@@ -275,7 +275,39 @@ async fn run_server_start(
         let _ = writeln!(std::io::stderr(), "{message}");
         return Ok(());
     }
-    apply_server_start_defaults(with_server_config(args, config)).run().await
+    let at_startup = args.at_startup;
+    let result = apply_server_start_defaults(with_server_config(args, config)).run().await;
+    startup_service_outcome(at_startup, result)
+}
+
+/// The startup service's exit beside a daemon that is already serving.
+///
+/// An on-demand start that finds the instance lock held fails with
+/// `DaemonAlreadyRunning`, which `main` maps to exit status 3. The startup
+/// service (`--at-startup`) instead ends with success, 0: the daemon it would
+/// have started is already serving, so the service has nothing left to do.
+/// Exit 0 is what lets launchd keep the LaunchAgent's
+/// `KeepAlive = { SuccessfulExit = false; }`, which restarts only a job that
+/// exited unsuccessfully, i.e. a real crash: launchd has no counterpart of
+/// systemd's `SuccessExitStatus=` with which to exempt status 3. The unit's
+/// `SuccessExitStatus=3` stays, for units written before this.
+fn startup_service_outcome(at_startup: bool, result: Result<()>) -> Result<()> {
+    match result {
+        Err(error)
+            if at_startup
+                && error
+                    .downcast_ref::<crate::daemon::runtime::DaemonAlreadyRunning>()
+                    .is_some() =>
+        {
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "{error:#}; the startup service has nothing to start, so it exits successfully"
+            );
+            Ok(())
+        }
+        other => other,
+    }
 }
 
 /// Hand `ah server start` the server keys of the configuration `ah` loaded

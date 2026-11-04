@@ -117,7 +117,12 @@ fn user_command(user: &UserHost) -> Command {
         std::env::var("PATH").unwrap_or_default()
     );
     let mut cmd = user.command();
-    cmd.env("_AH_TEST_HOME", &user.home).env("PATH", path);
+    // `XDG_CONFIG_HOME` under the test home, so an inherited value (the
+    // developer's) reaches neither the engine nor the daemons these tests
+    // start; the engine ignores it under `_AH_TEST_HOME` anyway.
+    cmd.env("_AH_TEST_HOME", &user.home)
+        .env("XDG_CONFIG_HOME", user.home.join(".config"))
+        .env("PATH", path);
     cmd
 }
 

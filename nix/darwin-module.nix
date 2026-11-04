@@ -158,9 +158,10 @@ in
     # The per-user startup service, under the label `ah server autostart` uses
     # (com.agent-harbor.daemon), so launchd holds one job and the CLI's status
     # sees it. `--at-startup` exits 0 unless the user's run-at-startup setting
-    # (daemon.autostart) is on, and exits 3 beside a daemon that is already
-    # serving. launchd's KeepAlive cannot exempt one exit status from a
-    # restart, so the job is not kept alive, exactly like the CLI's plist.
+    # (daemon.autostart) is on, and also exits 0 beside a daemon that is
+    # already serving. Every deliberate end is therefore a success, so
+    # KeepAlive { SuccessfulExit = false; } restarts the job only after a crash,
+    # as the CLI's own plist and the systemd unit's Restart=on-failure do.
     # AH_STARTUP_SERVICE_MANAGER marks the job as this module's: nix-darwin
     # copies the plist into ~/Library/LaunchAgents, where the CLI writes its
     # own, and the marker is what keeps the CLI from rewriting it.
@@ -177,7 +178,9 @@ in
           cfg.pidFile
         ];
         RunAtLoad = true;
-        KeepAlive = false;
+        KeepAlive = {
+          SuccessfulExit = false;
+        };
         ProcessType = "Background";
         StandardOutPath = "${cfg.logDir}/server.out.log";
         StandardErrorPath = "${cfg.logDir}/server.err.log";

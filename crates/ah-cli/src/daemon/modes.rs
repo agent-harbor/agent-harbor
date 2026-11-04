@@ -186,7 +186,11 @@ pub fn daemon_autostart_spec() -> Result<AutostartSpec> {
     Ok(AutostartSpec::new(DAEMON_APP, program)
         .with_args(args)
         .with_environment(daemon_identity_environment())
-        .with_success_exit_statuses([super::runtime::DAEMON_ALREADY_RUNNING_EXIT_STATUS]))
+        .with_success_exit_statuses([super::runtime::DAEMON_ALREADY_RUNNING_EXIT_STATUS])
+        // Under `--at-startup` every deliberate end is exit 0 ("run at startup
+        // is off", "a daemon is already serving"), so launchd may restart the
+        // job after a crash, as the unit's `Restart=on-failure` does.
+        .with_keep_alive_after_failure(true))
 }
 
 /// The `ah server start` flag the startup service passes
@@ -241,7 +245,18 @@ pub(crate) fn run_autostart(verb: ModeVerb, config: &ConfigResult) -> Result<Aut
                 .with_context(|| format!("record {key} = {desired} in {}", target.display()))?;
             start_deferred = desired && daemon_running();
             let start_now = desired && !start_deferred;
-            let outcome = engine.enable(&spec.with_start_now(start_now)).map_err(naming_error)?;
+            // The setting is already written (the service reads it the moment
+            // it starts), so a registration that fails now leaves it saved.
+            // Say so rather than roll it back: the setting is what the user
+            // asked for, and the next `enable`/`disable` or the installer's
+            // own registration makes it effective.
+            let outcome = engine.enable(&spec.with_start_now(start_now)).map_err(|err| {
+                naming_error(err).context(format!(
+                    "{key} = {desired} was saved in {}, but the startup service could not be \
+                     registered, so the setting has no effect at login until it is",
+                    target.display()
+                ))
+            })?;
             (
                 Some(outcome.action.as_str()),
                 outcome.status,

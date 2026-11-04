@@ -444,8 +444,10 @@ OPTIONS (hidden / internal — used by the auto-daemonization spawner)
                               startup" setting (`daemon.autostart`) first:
                               unless it is true, exits with status 0 at
                               once, without taking the instance lock or
-                              starting a daemon. On-demand spawns and
-                              hot-upgrade successors never pass it.
+                              starting a daemon. Beside a daemon that holds
+                              the instance lock it also exits 0, not 3.
+                              On-demand spawns and hot-upgrade successors
+                              never pass it.
 ```
 
 BEHAVIOR:
@@ -474,9 +476,14 @@ BEHAVIOR:
   predecessor drained exits the same way. A start that fails with any other
   error exits with status 1. The distinct status lets a
   supervisor tell "a daemon is already serving" from "the daemon could not
-  start": the per-user startup unit lists 3 in `SuccessExitStatus=`, so its
-  `Restart=on-failure` does not start it again, every few seconds, beside a
-  daemon that is already running.
+  start". **Under `--at-startup` the same condition exits with status 0**,
+  after the same message: the startup service has nothing left to start, and
+  exit 0 is the only status launchd's `KeepAlive = { SuccessfulExit = false; }`
+  leaves alone, as launchd has no counterpart of systemd's
+  `SuccessExitStatus=`. Every deliberate end of the startup service is
+  therefore 0, and its supervisor restarts it only after a crash. The systemd
+  unit still lists 3 in `SuccessExitStatus=`, for units an earlier release
+  wrote, whose `ExecStart` lacks `--at-startup`.
 - With `--at-startup` and the "run at startup" setting off
   (`daemon.autostart` unset or not `true`), `ah server start` prints
   "run at startup is off" to standard error and exits with status **0**
@@ -648,7 +655,11 @@ ah server autostart
   `managed_by` (absent when AH owns the registration), `stale`, `last_run`
   (what the supervisor last recorded for the service, when it answers: on
   Linux `systemctl --user show`'s `ActiveState`, `Result` and
-  `ExecMainStatus`; on macOS `launchctl print`'s state and last exit code)
+  `ExecMainStatus`, omitted unless `LoadState` is `loaded`, since systemd
+  reports a unit it never loaded as inactive with result success; on macOS
+  `launchctl print`'s state and last exit code, whose leading integer is read
+  from forms such as `78: EX_CONFIG`, with a `last terminating signal`
+  reported as a failed run)
   and `mode_status`, whose `enabled` is true only when the setting is on and
   the registration is enabled. When the last run failed, the text output and
   `notes` say so, with the result and exit status.

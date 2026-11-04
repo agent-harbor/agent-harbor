@@ -199,8 +199,11 @@ pub struct AutostartSpec {
     /// supervisor that restarts a failed program must not restart it.
     ///
     /// Only the `systemd --user` unit needs them (`SuccessExitStatus=`, read by
-    /// its `Restart=on-failure`): the launchd job is not kept alive and the
-    /// Run key starts the program once.
+    /// its `Restart=on-failure`). launchd has no equivalent, which is why
+    /// [`AutostartSpec::keep_alive_after_failure`] requires every deliberate
+    /// end to be exit 0; the Run key starts the program once. The launchd
+    /// last-run probe also reads these, so a deliberate status is not
+    /// reported as a failure.
     pub success_exit_statuses: Vec<i32>,
     /// Whether [`AutostartEngine::enable`] also starts the registration in the
     /// session that is already running (`systemctl --user start`, `launchctl
@@ -212,6 +215,17 @@ pub struct AutostartSpec {
     /// log (issue 2026-11-04, "enable starts the unit beside a running
     /// daemon"). Not part of the artifact, so it never makes one stale.
     pub start_now: bool,
+    /// Whether the launchd job is restarted after an unsuccessful exit
+    /// (`KeepAlive = { SuccessfulExit = false; }`, launchd.plist(5)) rather
+    /// than not kept alive at all. Default false.
+    ///
+    /// Only sound for a program whose every deliberate end is exit 0, because
+    /// launchd cannot exempt a status the way systemd's `SuccessExitStatus=`
+    /// does. The daemon's startup service qualifies: under `--at-startup` both
+    /// "run at startup is off" and "a daemon is already serving" exit 0, so
+    /// only a crash is restarted — the parity of the unit's
+    /// `Restart=on-failure`.
+    pub keep_alive_after_failure: bool,
 }
 
 impl AutostartSpec {
@@ -223,7 +237,15 @@ impl AutostartSpec {
             environment: Vec::new(),
             success_exit_statuses: Vec::new(),
             start_now: true,
+            keep_alive_after_failure: false,
         }
+    }
+
+    /// See [`AutostartSpec::keep_alive_after_failure`].
+    #[must_use]
+    pub fn with_keep_alive_after_failure(mut self, keep_alive: bool) -> Self {
+        self.keep_alive_after_failure = keep_alive;
+        self
     }
 
     /// See [`AutostartSpec::start_now`].
@@ -468,13 +490,26 @@ impl AutostartPaths {
     pub fn from_env() -> anyhow::Result<Self> {
         let home_dir = crate::user_home::resolve_real_user_home()
             .ok_or_else(|| anyhow!("could not resolve the real user home directory"))?;
-        let xdg_config_home = env::var_os("XDG_CONFIG_HOME")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from);
-        // A test that redirected the real home (`_AH_TEST_HOME`) must not see
-        // the host's own system-wide units either: on a host with the NixOS
-        // module installed it would otherwise read the developer's unit.
-        let linux_system_unit_dirs = if env::var_os(crate::user_home::AH_TEST_HOME_ENV).is_some() {
+        // A test that redirected the real home (`_AH_TEST_HOME`) is isolated
+        // from every other root this resolves, not only the home:
+        //
+        // * an inherited `XDG_CONFIG_HOME` is the developer's (a shell, a dev
+        //   environment or a test runner exports it), and honouring it would
+        //   put the test's unit into the developer's own
+        //   `~/.config/systemd/user`; the unit directory follows the
+        //   redirected home instead;
+        // * the host's system-wide unit directories would show the
+        //   developer's own NixOS-installed unit.
+        let test_home =
+            env::var_os(crate::user_home::AH_TEST_HOME_ENV).is_some_and(|value| !value.is_empty());
+        let xdg_config_home = if test_home {
+            None
+        } else {
+            env::var_os("XDG_CONFIG_HOME")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        };
+        let linux_system_unit_dirs = if test_home {
             Vec::new()
         } else {
             LINUX_SYSTEM_USER_UNIT_DIRS.iter().map(PathBuf::from).collect()
@@ -1007,6 +1042,13 @@ pub fn render_macos_launchd_plist(spec: &AutostartSpec) -> anyhow::Result<String
         }
         environment.push_str("\t</dict>\n");
     }
+    // launchd.plist(5) `KeepAlive`: a dictionary with `SuccessfulExit = false`
+    // restarts the job only when it exited unsuccessfully.
+    let keep_alive = if spec.keep_alive_after_failure {
+        "\t<dict>\n\t\t<key>SuccessfulExit</key>\n\t\t<false/>\n\t</dict>\n"
+    } else {
+        "\t<false/>\n"
+    };
     Ok(format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
@@ -1022,7 +1064,7 @@ pub fn render_macos_launchd_plist(spec: &AutostartSpec) -> anyhow::Result<String
          \t<key>RunAtLoad</key>\n\
          \t<true/>\n\
          \t<key>KeepAlive</key>\n\
-         \t<false/>\n\
+         {keep_alive}\
          </dict>\n\
          </plist>\n",
         label = xml_escape(spec.app.app_id),
@@ -1470,7 +1512,7 @@ impl<'r> AutostartEngine<'r> {
                 "--user",
                 "show",
                 self.app.systemd_unit_name,
-                "--property=ActiveState,Result,ExecMainStatus",
+                "--property=LoadState,ActiveState,Result,ExecMainStatus",
             ],
         )) else {
             return;
@@ -2021,13 +2063,18 @@ fn describe_run(run: &ServiceRun) -> String {
     parts.join(", ")
 }
 
-/// Parse `systemctl --user show --property=ActiveState,Result,ExecMainStatus`.
+/// Parse `systemctl --user show --property=LoadState,ActiveState,Result,ExecMainStatus`.
 ///
-/// `None` when none of the three properties is present (no user bus, an old
-/// systemd), so a supervisor that did not answer is not reported as a run.
+/// `None` when none of the properties is present (no user bus, an old
+/// systemd), so a supervisor that did not answer is not reported as a run, and
+/// when `LoadState` is anything but `loaded`: `systemctl show` answers for a
+/// unit it never loaded (`not-found`, a unit file systemd has not read yet)
+/// with `ActiveState=inactive` and `Result=success`, which would read as a
+/// clean last run that never happened.
 /// An `ExecMainStatus` of 0 with no process ever started is still reported:
 /// `Result` and `ActiveState` are what decide `failed`.
 pub fn parse_systemctl_show_run(stdout: &str) -> Option<ServiceRun> {
+    let mut load_state = None;
     let mut state = None;
     let mut result = None;
     let mut last_exit_status = None;
@@ -2040,11 +2087,15 @@ pub fn parse_systemctl_show_run(stdout: &str) -> Option<ServiceRun> {
             continue;
         }
         match key {
+            "LoadState" => load_state = Some(value.to_owned()),
             "ActiveState" => state = Some(value.to_owned()),
             "Result" => result = Some(value.to_owned()),
             "ExecMainStatus" => last_exit_status = value.parse::<i32>().ok(),
             _ => {}
         }
+    }
+    if load_state.as_deref().is_some_and(|load_state| load_state != "loaded") {
+        return None;
     }
     if state.is_none() && result.is_none() && last_exit_status.is_none() {
         return None;
@@ -2059,38 +2110,65 @@ pub fn parse_systemctl_show_run(stdout: &str) -> Option<ServiceRun> {
     })
 }
 
-/// Parse `launchctl print gui/<uid>/<label>` for the job's `state` and `last
-/// exit code`. launchctl(1) documents `print` as human-readable and unstable,
-/// so only these two well-known lines are read and anything else is ignored.
+/// The `last exit code = N` line of `launchctl print gui/<uid>/<label>`:
+/// `0`, `1`, or `78: EX_CONFIG` (launchd appends the sysexits(3) name). `None`
+/// for `(never exited)` and when the line is absent.
+///
+/// Scans every line: `launchctl print` emits about a hundred and this one is in
+/// the middle, so a parser that stopped at the first unrecognised line would
+/// read every finished job as "not finished yet".
+pub fn parse_launchctl_last_exit_code(printed: &str) -> Option<i32> {
+    for line in printed.lines() {
+        let Some(rest) = line.trim().strip_prefix("last exit code = ") else {
+            continue;
+        };
+        // `(never exited)` is what launchd prints for a job that has not run
+        // yet — explicitly not a status.
+        if rest.starts_with("(never") {
+            return None;
+        }
+        return rest
+            .split(|c: char| !c.is_ascii_digit() && c != '-')
+            .find(|s| !s.is_empty())
+            .and_then(|s| s.parse::<i32>().ok());
+    }
+    None
+}
+
+/// Parse `launchctl print gui/<uid>/<label>` for the job's `state`, `last exit
+/// code` and `last terminating signal`. launchctl(1) documents `print` as
+/// human-readable and unstable, so only these well-known lines are read and
+/// anything else is ignored.
 ///
 /// A last exit code that is 0 or one of `success_exit_statuses` is not a
 /// failure: launchd has no notion of "success statuses", the registration
-/// does.
+/// does. A `last terminating signal` line means the job was killed by a signal
+/// (launchd prints it instead of an exit code), which is a failure.
 pub fn parse_launchctl_print_run(
     stdout: &str,
     success_exit_statuses: &[i32],
 ) -> Option<ServiceRun> {
     let mut state = None;
-    let mut last_exit_status = None;
+    let mut signal = None;
     for line in stdout.lines() {
         let Some((key, value)) = line.trim().split_once(" = ") else {
             continue;
         };
         match key.trim() {
             "state" if state.is_none() => state = Some(value.trim().to_owned()),
-            // `(never exited)` does not parse, which is the right answer.
-            "last exit code" => last_exit_status = value.trim().parse::<i32>().ok(),
+            "last terminating signal" => signal = Some(value.trim().to_owned()),
             _ => {}
         }
     }
-    if state.is_none() && last_exit_status.is_none() {
+    let last_exit_status = parse_launchctl_last_exit_code(stdout);
+    if state.is_none() && last_exit_status.is_none() && signal.is_none() {
         return None;
     }
-    let failed =
-        last_exit_status.is_some_and(|code| code != 0 && !success_exit_statuses.contains(&code));
+    let failed = signal.is_some()
+        || last_exit_status.is_some_and(|code| code != 0 && !success_exit_statuses.contains(&code));
     Some(ServiceRun {
         state,
-        result: None,
+        result: signal.map(|signal| format!("signal: {signal}")),
         last_exit_status,
         failed,
     })

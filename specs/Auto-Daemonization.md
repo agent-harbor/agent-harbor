@@ -104,8 +104,9 @@ demand, with the same lifecycle that `ah acp` already proves out**.
 - **Modes, not installs**: the service artifacts are laid down once by the
   installer/OS package; what the user chooses afterwards is which modes are
   live. The two that onboarding asks about — "start at startup" and "accept
-  remote tasks" — are a per-user registration and a data row respectively, so
-  neither costs a privilege prompt. See _Resident modes_ below.
+  remote tasks" — are a setting read by the always-installed startup service
+  and a data row respectively, so neither costs a privilege prompt. See
+  _Resident modes_ below.
 
 ## Non-goals
 
@@ -120,9 +121,10 @@ demand, with the same lifecycle that `ah acp` already proves out**.
   handled there ([Packaging.md](Packaging.md)). On-demand spawn remains the
   floor: a fresh install with every mode off still works the first time any
   `ah` command runs. What this spec adds is the **activation** of modes on
-  already-installed software — a per-user login registration and a data row,
-  neither of which is a system-wide LaunchDaemon, a root systemd unit, or a
-  privileged operation. See _Resident modes_ below.
+  already-installed software — the run-at-startup setting the per-user
+  startup service reads (registering that service where no installer did) and
+  a data row, none of which is a system-wide LaunchDaemon, a root systemd
+  unit, or a privileged operation. See _Resident modes_ below.
 - **Changing the REST contract.** This spec adds endpoints (AHR
   streaming) and clarifies who hosts them; it does not redesign
   [REST-Service/API.md](REST-Service/API.md).
@@ -1541,20 +1543,26 @@ Tier-1 launcher rather than growing a fourth:
 
 | Platform | Mechanism                                                                                                                                                                                                                                                                                                                                       |
 | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| macOS    | LaunchAgent `com.agent-harbor.daemon` in `~/Library/LaunchAgents` + `launchctl bootstrap gui/<uid>`, `RunAtLoad`, `KeepAlive` false                                                                                                                                                                                                             |
+| macOS    | LaunchAgent `com.agent-harbor.daemon` in `~/Library/LaunchAgents` + `launchctl bootstrap gui/<uid>`, `RunAtLoad`, `KeepAlive = { SuccessfulExit = false; }`                                                                                                                                                                                     |
 | Linux    | `systemd --user` unit `agent-harbor-daemon.service` (under `$XDG_CONFIG_HOME/systemd/user/`, or a system-wide user-unit directory when the NixOS module installs it), `WantedBy=default.target`, `Restart=on-failure`, `SuccessExitStatus=3`; `loginctl enable-linger` is _explained_, never applied, since lingering is a system policy change |
 | Windows  | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value `Agent Harbor` (no UAC prompt, unlike an SCM service)                                                                                                                                                                                                                                |
 
 At every login the service starts whether or not an on-demand daemon is
 already running. Beside a running daemon, with the setting on, its daemon finds
-the instance lock held and exits with status 3 ([CLI/server.md](CLI/server.md)
-§ `ah server start`). The unit lists 3 in `SuccessExitStatus=`, and the
-LaunchAgent is not kept alive, so the service ends instead of restarting in a
-loop, and the running daemon keeps serving. When that daemon later idles out
+the instance lock held and, being the startup service, exits with status 0
+rather than the 3 an on-demand start reports ([CLI/server.md](CLI/server.md)
+§ `ah server start`). Every deliberate end of the service is thus a success:
+the unit's `Restart=on-failure` and the LaunchAgent's
+`KeepAlive = { SuccessfulExit = false; }` restart it only after a crash, and
+the running daemon keeps serving. The unit also lists 3 in
+`SuccessExitStatus=`, for registrations an earlier release wrote. When that daemon later idles out
 or stops, the service is not started again until the next login; the next
 `ah` command spawns a daemon on demand. A registration AH wrote without that
 status, or without `--at-startup`, reads stale, so the next `enable`,
-`disable` or daemon self-heal rewrites it.
+`disable` or daemon self-heal rewrites it. The self-heal registers the
+rewritten service for the next login without starting it: the daemon running
+the heal is the one serving, and a start would only put the service beside
+it.
 
 Four properties are non-negotiable:
 
@@ -1997,9 +2005,12 @@ inherits. The new spec inherits and extends those tests:
   server, assert `ah task` still runs a local session to completion and that
   the enrollment failure is visible in `ah enroll status` and nowhere else.
 - **Resident modes**: `ah server autostart enable` then `status` reports
-  `enabled` and names a per-user registration; the registration's program path
-  is rewritten after the binary moves; `disable` removes it and `status`
-  reports `disabled`. `ah server remote-tasks disable` drops the automatic
+  `run_at_startup: true`, `enabled`, and names a per-user registration; the
+  registration's program path is rewritten after the binary moves; `disable`
+  sets `run_at_startup: false` and leaves the registration in place, and the
+  service's own `ExecStart` then exits 0 without starting a daemon, while with
+  the setting on it brings a daemon up and keeps it running.
+  `ah server remote-tasks disable` drops the automatic
   enrollment while leaving the platform session, credential sync, and
   cross-machine attach working. No step in either command prompts for
   elevation, and with both modes off every local feature still works through

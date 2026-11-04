@@ -118,6 +118,18 @@ in
     # in SuccessExitStatus keeps Restart=on-failure from restarting the unit in a
     # loop beside that daemon. AH_STARTUP_SERVICE_MANAGER tells the CLI this
     # unit is Home Manager's, so it never rewrites it.
+    # The unit lives at the very path `ah server autostart enable` (and
+    # onboarding) writes as a regular file when Home Manager does not manage
+    # it. Without `force`, a user who registered the service before enabling
+    # this module would see `home-manager switch` abort in checkLinkTargets on
+    # that file. The paths are the ones Home Manager's systemd module emits for
+    # a unit and its `WantedBy=default.target` link; both are AH's own name, so
+    # replacing whatever is there replaces AH's earlier registration.
+    xdg.configFile = lib.mkIf cfg.enableDaemon {
+      "systemd/user/agent-harbor-daemon.service".force = true;
+      "systemd/user/default.target.wants/agent-harbor-daemon.service".force = true;
+    };
+
     systemd.user.services.agent-harbor-daemon = lib.mkIf cfg.enableDaemon {
       Unit = {
         Description = "Agent Harbor per-user daemon";

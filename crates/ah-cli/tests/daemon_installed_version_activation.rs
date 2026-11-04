@@ -968,11 +968,12 @@ fn eval_module_expr(expr: &str, label: &str, log: &mut TestLog) -> Value {
 /// afterwards"; Packaging.md § "Installed Services vs. Activated Modes";
 /// product-owner decision of 2026-11-04).
 ///
-/// Each unit starts `ah server start --at-startup`, which exits 0 when "run at
-/// startup" (`daemon.autostart`) is off and 3 beside a daemon that is already
-/// running. Both exits must end the job: on systemd, 3 is listed in
-/// `SuccessExitStatus=` so `Restart=on-failure` leaves it alone; on launchd,
-/// whose `KeepAlive` cannot exempt one status, the job is not kept alive.
+/// Each unit starts `ah server start --at-startup`, which exits 0 both when
+/// "run at startup" (`daemon.autostart`) is off and beside a daemon that is
+/// already running, so a supervisor restarts it only after a crash. On
+/// systemd, 3 (the on-demand "already running" status) stays listed in
+/// `SuccessExitStatus=` for units an earlier release wrote; on launchd the job
+/// is `KeepAlive = { SuccessfulExit = false; }`, as in the CLI's own plist.
 /// Each unit also names the installer that owns it, which is how the CLI knows
 /// not to rewrite it.
 #[cfg(unix)]
@@ -1025,6 +1026,21 @@ fn nix_modules_install_the_startup_service_the_cli_manages() {
         log.failure_hint()
     );
 
+    // A user who ran `ah server autostart enable` (or onboarding) before
+    // enabling the module has a regular file at the unit's path; Home Manager
+    // must replace it rather than abort the switch in checkLinkTargets.
+    for path in [
+        "systemd/user/agent-harbor-daemon.service",
+        "systemd/user/default.target.wants/agent-harbor-daemon.service",
+    ] {
+        assert_eq!(
+            hm["configFile"][path]["force"],
+            true,
+            "Home Manager must take over {path} from an earlier CLI registration; {}",
+            log.failure_hint()
+        );
+    }
+
     // --- NixOS (system-wide systemd user unit) ------------------------------
     let nixos = eval_module_expr(NIXOS_USER_DAEMON_EVAL_EXPR, "nixos_eval", &mut log);
     let service = &nixos["service"];
@@ -1070,8 +1086,9 @@ fn nix_modules_install_the_startup_service_the_cli_manages() {
     );
     assert_eq!(
         service_config["KeepAlive"],
-        false,
-        "launchd must not restart the startup service's deliberate exits; {}",
+        serde_json::json!({ "SuccessfulExit": false }),
+        "launchd restarts the startup service after a crash and never after its \
+         deliberate exit 0; {}",
         log.failure_hint()
     );
     assert_eq!(service_config["RunAtLoad"], true, "{}", log.failure_hint());
@@ -1194,13 +1211,12 @@ fn darwin_activation_uses_launch_agent_without_rust_nix_logic() {
         "LaunchAgent should load the daemon at login; {}",
         log.failure_hint()
     );
-    // The CLI's own plist shape: launchd's `KeepAlive` cannot exempt the
-    // "already running" exit status 3 from a restart, so the job is not kept
-    // alive (nix_modules_install_the_startup_service_the_cli_manages).
+    // Under `--at-startup` every deliberate end is exit 0, so launchd restarts
+    // only a crash (nix_modules_install_the_startup_service_the_cli_manages).
     assert_eq!(
-        service_config["KeepAlive"],
+        service_config["KeepAlive"]["SuccessfulExit"],
         false,
-        "LaunchAgent must not restart the startup service's deliberate exits; {}",
+        "LaunchAgent should restart failed daemon exits without pretending to be a socket unit; {}",
         log.failure_hint()
     );
     assert!(
@@ -1798,6 +1814,7 @@ in
 {
   activation = result.config.home.activation.agentHarborActivateInstalledVersion;
   env = result.config.home.sessionVariables;
+  configFile = result.config.xdg.configFile;
   service = result.config.systemd.user.services.agent-harbor-daemon;
 }
 "#;

@@ -1441,11 +1441,11 @@ per-user startup service, with the same identity everywhere, so every installer
 and `ah server autostart` manage one and the same job
 (product-owner decision of 2026-11-04):
 
-| Platform | Registration                                                                   |
-| -------- | ------------------------------------------------------------------------------ |
-| Linux    | `systemd --user` unit `agent-harbor-daemon.service`, `WantedBy=default.target` |
-| macOS    | LaunchAgent labelled `com.agent-harbor.daemon`, `RunAtLoad`, not kept alive    |
-| Windows  | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value `Agent Harbor`      |
+| Platform | Registration                                                                                                                          |
+| -------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| Linux    | `systemd --user` unit `agent-harbor-daemon.service`, `WantedBy=default.target`                                                        |
+| macOS    | LaunchAgent labelled `com.agent-harbor.daemon`, `RunAtLoad`, restarted only after a crash (`KeepAlive = { SuccessfulExit = false; }`) |
+| Windows  | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value `Agent Harbor`                                                             |
 
 The service runs `ah server start --no-access-point-loop --at-startup`
 ([CLI/server.md](CLI/server.md) § `ah server start`). Registering it decides
@@ -1466,7 +1466,7 @@ or removes it; the installer's next activation is what updates it.
 
 | Channel                                      | Who registers the startup service                                                                                                                                                          |
 | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Home Manager module                          | `programs.agent-harbor` (`enableDaemon`, Linux), into `~/.config/systemd/user`                                                                                                             |
+| Home Manager module                          | `programs.agent-harbor` (`enableDaemon`, Linux), into `~/.config/systemd/user`, taking over a unit `ah server autostart` wrote at that path (`force` on the unit and its wants link)       |
 | NixOS module                                 | `services.agent-harbor.user-daemon` (`enableService`), as a system-wide user unit                                                                                                          |
 | nix-darwin module                            | `services.agent-harbor` (`enableLaunchAgent`), into the primary user's LaunchAgents                                                                                                        |
 | deb/rpm, DMG/Homebrew, Windows installer     | The package **MUST** register it at install; until each does, the first `ah server autostart enable` or `disable` (onboarding calls one of them) registers it under the user's own profile |

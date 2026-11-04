@@ -3661,7 +3661,7 @@ fn heal_stale_autostart_registration(config: &crate::config::ConfigResult) {
         );
         return;
     }
-    match engine.enable(&spec) {
+    match engine.enable(&self_heal_spec(spec)) {
         Ok(outcome) => info!(
             action = outcome.action.as_str(),
             registration = ?outcome.status.registration,
@@ -3673,6 +3673,19 @@ fn heal_stale_autostart_registration(config: &crate::config::ConfigResult) {
              `ah server autostart enable` will"
         ),
     }
+}
+
+/// The registration the daemon-start self-heal writes: `spec`, registered for
+/// the next login but **not started now**.
+///
+/// The process running the heal is itself the serving daemon, so starting the
+/// unit beside it would only find the instance lock held and exit — the
+/// spurious start `ah server autostart enable` no longer makes beside a running
+/// daemon, reached by another path. It matters most on upgrade: every
+/// registration an earlier release wrote lacks `--at-startup` and reads stale,
+/// so the first daemon to start after the upgrade is the one that rewrites it.
+fn self_heal_spec(spec: ah_core::resident::AutostartSpec) -> ah_core::resident::AutostartSpec {
+    spec.with_start_now(false)
 }
 
 /// The "run at startup" setting (`daemon.autostart`): whether the user asked
@@ -3930,6 +3943,36 @@ mod tests {
                 "AH_SANDBOX_VM_ORCHESTRATOR={value:?} must resolve gosti-selection to {expected}"
             );
         }
+    }
+
+    /// The daemon-start self-heal rewrites a stale registration without
+    /// starting it: the daemon running the heal is the one serving, so a start
+    /// would put a second daemon beside it (review of autostart-knob, item 2).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_self_heal_registers_without_starting_the_unit() {
+        let log = create_test_log("the_self_heal_registers_without_starting_the_unit");
+        let spec = ah_core::resident::AutostartSpec::new(
+            ah_core::resident::DAEMON_APP,
+            "/opt/agent-harbor/bin/ah",
+        );
+        assert!(
+            spec.start_now,
+            "the default spec starts; log={}",
+            log.display()
+        );
+        let healed = self_heal_spec(spec.clone());
+        assert!(
+            !healed.start_now,
+            "the self-heal must not start the unit beside itself; log={}",
+            log.display()
+        );
+        assert_eq!(
+            healed.with_start_now(true),
+            spec,
+            "nothing else about the registration changes; log={}",
+            log.display()
+        );
     }
 
     /// The startup service's gate: only `--at-startup` consults the setting,

@@ -504,7 +504,8 @@ Agent Harbor since the computer last started.
 
 Neither checkbox installs anything. The service artifacts are laid down once by
 the installer or the OS package with the privileges that step already has;
-"start at startup" activates a **per-user login registration** and "start tasks
+"start at startup" sets the **run-at-startup setting** (`daemon.autostart`) that
+the always-installed per-user startup service reads at login, and "start tasks
 from anywhere" sets a **config key plus a data row** in `enrollments.toml`. That
 is why onboarding can offer both without an admin prompt. The CLI equivalents
 are `ah server autostart` and `ah server remote-tasks`

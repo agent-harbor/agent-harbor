@@ -1470,3 +1470,118 @@ fn test_status_reports_the_startup_services_last_failure() {
         log.hint()
     );
 }
+
+/// The supervisor parsers on the forms the status probe must not misread.
+///
+/// **The inputs are hand-written**, not captured: no macOS host is available
+/// to this suite. The `launchctl print` lines follow the shape of the fixture
+/// in `ah-cli`'s `use_cmd::desktop::macos_isolated` tests and the
+/// `last exit code = 78: EX_CONFIG` form recorded in
+/// `nix/vm-recipes/macos-executor/README.md`; the `last terminating signal`
+/// line follows launchd's documented `print` output and is unverified against
+/// a real capture. The `systemctl show` forms are systemd's `KEY=VALUE`
+/// property output (org.freedesktop.systemd1(5)).
+#[test]
+fn test_supervisor_run_parsers_read_suffixed_codes_signals_and_unloaded_units() {
+    use ah_core::resident::autostart::{
+        parse_launchctl_last_exit_code, parse_launchctl_print_run, parse_systemctl_show_run,
+    };
+    let mut log = TestLog::create(
+        "test_supervisor_run_parsers_read_suffixed_codes_signals_and_unloaded_units",
+    );
+
+    // launchd appends the sysexits(3) name to the code.
+    let suffixed = "gui/501/com.agent-harbor.daemon = {\n\tstate = not running\n\tlast exit code = 78: EX_CONFIG\n}\n";
+    assert_eq!(
+        parse_launchctl_last_exit_code(suffixed),
+        Some(78),
+        "{}",
+        log.hint()
+    );
+    let run = parse_launchctl_print_run(suffixed, &[3]).expect("a run");
+    log.record(format!("suffixed: {run:?}"));
+    assert!(
+        run.failed && run.last_exit_status == Some(78),
+        "{}",
+        log.hint()
+    );
+
+    // A job killed by a signal reports the signal instead of an exit code.
+    let signalled = "gui/501/com.agent-harbor.daemon = {\n\tstate = not running\n\tlast terminating signal = Killed: 9\n}\n";
+    let run = parse_launchctl_print_run(signalled, &[3]).expect("a run");
+    log.record(format!("signalled: {run:?}"));
+    assert!(
+        run.failed,
+        "a terminating signal is a failure; {}",
+        log.hint()
+    );
+    assert_eq!(
+        run.result.as_deref(),
+        Some("signal: Killed: 9"),
+        "{}",
+        log.hint()
+    );
+
+    // The deliberate exits stay successes.
+    let already_running = "\tlast exit code = 3\n";
+    assert!(!parse_launchctl_print_run(already_running, &[3]).expect("a run").failed);
+    assert_eq!(
+        parse_launchctl_last_exit_code("\tlast exit code = (never exited)\n"),
+        None
+    );
+
+    // systemd answers for a unit it never loaded with inactive/success, which
+    // must not read as a clean last run.
+    assert_eq!(
+        parse_systemctl_show_run(
+            "LoadState=not-found\nActiveState=inactive\nResult=success\nExecMainStatus=0\n"
+        ),
+        None,
+        "{}",
+        log.hint()
+    );
+    let loaded = parse_systemctl_show_run(
+        "LoadState=loaded\nActiveState=failed\nResult=exit-code\nExecMainStatus=1\n",
+    )
+    .expect("a loaded unit's run");
+    assert!(
+        loaded.failed && loaded.last_exit_status == Some(1),
+        "{}",
+        log.hint()
+    );
+}
+
+/// The LaunchAgent restarts after a crash only when the spec asks for it
+/// (`KeepAlive = { SuccessfulExit = false; }`, launchd.plist(5)); the default,
+/// which the background process keeps, is not kept alive at all.
+#[test]
+fn test_launch_agent_keep_alive_after_failure_renders_successful_exit_false() {
+    use ah_core::resident::autostart::render_macos_launchd_plist;
+    let mut log =
+        TestLog::create("test_launch_agent_keep_alive_after_failure_renders_successful_exit_false");
+    let fixture = Fixture::new();
+
+    let default = render_macos_launchd_plist(&fixture.spec()).expect("render");
+    log.record(format!("--- default ---\n{default}"));
+    assert!(
+        default.contains("\t<key>KeepAlive</key>\n\t<false/>\n"),
+        "the default plist is not kept alive; {}",
+        log.hint()
+    );
+
+    let kept = render_macos_launchd_plist(&fixture.spec().with_keep_alive_after_failure(true))
+        .expect("render");
+    log.record(format!("--- keep alive after failure ---\n{kept}"));
+    assert!(
+        kept.contains(
+            "\t<key>KeepAlive</key>\n\t<dict>\n\t\t<key>SuccessfulExit</key>\n\t\t<false/>\n\t</dict>\n"
+        ),
+        "the daemon's plist restarts only an unsuccessful exit; {}",
+        log.hint()
+    );
+    assert!(
+        parse_macos_plist_argv(&kept).is_some(),
+        "the dictionary form keeps the plist parseable; {}",
+        log.hint()
+    );
+}

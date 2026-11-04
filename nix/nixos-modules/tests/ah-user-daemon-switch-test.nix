@@ -329,7 +329,7 @@ let
 
         run_system_switch "n-plus-one" "$SWITCH_N_PLUS_ONE"
 
-        grep -Eq 'NOT restarting the following user units:.*agent-harbor\.service|NOT restarting the following user units: agent-harbor\.service' \
+        grep -Eq 'NOT restarting the following user units:.*agent-harbor-daemon\.service|NOT restarting the following user units: agent-harbor-daemon\.service' \
           "$EVIDENCE_DIR/system-switch-n-plus-one.stderr.log" ||
           fail "system switch did not report restartIfChanged=false skip for agent-harbor-daemon.service"
 

@@ -113,6 +113,11 @@ impl ScopedMachine {
             // override a test that accepts the autostart default would write a
             // LaunchAgent into the developer's own `~/Library/LaunchAgents`.
             .env(ah_core::AH_TEST_HOME_ENV, self.home.to_string_lossy())
+            // Never the developer's: see `write_supervisor_shims`.
+            .env(
+                "XDG_CONFIG_HOME",
+                self.home.join(".config").to_string_lossy(),
+            )
             .env("PATH", path)
             // Never let a scoped run reach a real platform session.
             .env_remove("AH_REMOTE_SERVER")
@@ -405,6 +410,10 @@ fn wizard_on(user: &UserHost, root: &Path) -> tui_testing::TestedTerminalProgram
         // See `ScopedMachine::start_wizard`: without this a run that confirms
         // autostart files a login item in the developer's real home.
         .env(ah_core::AH_TEST_HOME_ENV, user.home.to_string_lossy())
+        .env(
+            "XDG_CONFIG_HOME",
+            user.home.join(".config").to_string_lossy(),
+        )
         .env("AH_HOME", user.ah_home.to_string_lossy())
         .env("XDG_STATE_HOME", user.state.to_string_lossy())
         .env("XDG_RUNTIME_DIR", user.runtime.to_string_lossy())

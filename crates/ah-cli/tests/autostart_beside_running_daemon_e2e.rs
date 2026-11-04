@@ -77,8 +77,11 @@ fn write_supervisor_shims(bin: &Path, calls: &Path) -> Result<()> {
     Ok(())
 }
 
-/// One isolated user: its profile, its own `XDG_CONFIG_HOME` (where the unit
-/// is written) and record-only supervisor stand-ins first on `PATH`.
+/// One isolated user: its profile, its own `XDG_CONFIG_HOME` under the test
+/// home (where the unit is written: under `_AH_TEST_HOME` the engine follows the
+/// test home and ignores any inherited `XDG_CONFIG_HOME`; exporting the
+/// matching value keeps the daemon's own environment off the developer's) and
+/// record-only supervisor stand-ins first on `PATH`.
 struct Fixture {
     _tmp: tempfile::TempDir,
     root: PathBuf,
@@ -93,7 +96,7 @@ impl Fixture {
         let tmp = tempfile::tempdir().context("create tempdir")?;
         let root = canonical_root(&tmp)?;
         let user = UserHost::new(&root)?;
-        let config_home = root.join("user-config");
+        let config_home = user.home.join(".config");
         let bin = root.join("supervisor-bin");
         let calls = root.join("supervisor-calls.log");
         write_supervisor_shims(&bin, &calls)?;
@@ -263,6 +266,16 @@ async fn test_login_unit_beside_a_running_daemon_ends_without_a_restart() -> Res
         "beside a running daemon the unit's process must end with a status the unit counts as \
          success (0 or SuccessExitStatus=), or Restart=on-failure starts it again every few \
          seconds; it exited {status:?}; {}",
+        log.context()
+    );
+    // And specifically 0: launchd has no SuccessExitStatus=, so the
+    // LaunchAgent's `KeepAlive = { SuccessfulExit = false; }` restarts any
+    // non-zero exit. The startup service (`--at-startup`) therefore ends with
+    // success beside a serving daemon, unlike an on-demand start (status 3).
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "the startup service exits 0 beside a running daemon; it exited {status:?}; {}",
         log.context()
     );
 
