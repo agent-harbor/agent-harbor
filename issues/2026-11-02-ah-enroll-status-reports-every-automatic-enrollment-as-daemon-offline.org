@@ -75,3 +75,17 @@
   daemon's side. HL1 of the dotfiles plan
   =milestones/2026-11-02-Hub-Launched-Fleet-Sessions.milestones.org= found
   this.
+
+  2026-11-04, confirmed from the pool side while adding the per-user
+  daemon's idle shutdown (Auto-Daemonization.md § Activity and idle
+  shutdown): =ah enroll pause= on an =auto= row never reaches the daemon's
+  pool. =run_pause= (=crates/ah-cli/src/enroll/mod.rs=) talks only to the
+  enrollment-agent socket, =EnrollmentPool::reload= never sets
+  =RuntimeState::Paused= from a row's =state=, and =spawn_task= always starts
+  =Connecting=. CLI/login.md tells users to pause an =auto= row with
+  =ah enroll pause <name>= to stop fleet enrollment, so today that command
+  leaves the machine connected. It also keeps the daemon up: a paused
+  enrollment does not hold the idle timer, but the auto loop is never paused.
+  The fix belongs with this issue's: tell the row's owner, here the per-user
+  daemon over its control socket (or reconcile with paused rows left out of
+  =connectable_auto_rows=).
