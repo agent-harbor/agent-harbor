@@ -204,3 +204,33 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
 pub fn declaration_for(agent: &str) -> Option<&'static LiveUpgradeDeclaration> {
     DECLARATIONS.iter().find(|declaration| declaration.agent == agent)
 }
+
+/// The declaration of the agent a launch names with `--agent-software` (the
+/// software name the launcher passes, which is not always the declaration's
+/// name). `None` when the spec names no such agent.
+pub fn declaration_for_software(software: &str) -> Option<&'static LiveUpgradeDeclaration> {
+    let name = match software.trim().to_ascii_lowercase().as_str() {
+        "claude" | "claude-code" | "claude code" => "claude-code",
+        "codex" => "codex",
+        "grok" => "grok",
+        "opencode" | "open-code" => "opencode",
+        "agy" | "antigravity" | "anti-gravity" => "agy",
+        "amp" => "amp",
+        _ => return None,
+    };
+    declaration_for(name)
+}
+
+impl LiveUpgradeDeclaration {
+    /// The classes a capture may read for this agent: a class the declaration
+    /// does not observe is captured as unobservable.
+    pub fn capture_sources(&self) -> crate::CaptureSources {
+        crate::CaptureSources {
+            background: self.observability.background,
+            watchers: self.observability.watchers,
+            schedules: self.observability.schedules,
+            ui: true,
+            queued_input: self.observability.queued_input,
+        }
+    }
+}

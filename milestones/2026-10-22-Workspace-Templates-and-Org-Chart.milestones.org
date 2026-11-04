@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M2: ship the six built-in workspace-template Extensions under ah-lib/extensions/ (BuiltinCatalog::workspace_templates already lists them), routing only categories of the closed RequestCategory vocabulary (legal.approve, requirements.change, publication.approve, spend.approve, ...)
+  :next_steps: Implement M3: ah workspace init --template, templates list|show, --set/--with/--dry-run and the idempotent materializer. It must map the zero-human option contract (question_automation_mode, min_review_vendors, daily/monthly spend caps) and treat practice ids that Enabled-Practices.md does not define as reported setup hints (see issues/2026-11-04-workspace-templates-name-practices-the-standard-practice-set-does-not-define.org)
   :last_updated: 2026-11-04
-  :current_milestone: M2
+  :current_milestone: M3
   :executive_summary: Workspace Templates (ah workspace init --template) with 4 Department-Owner and 2 Zero-Human built-in templates in ah-lib, parameter overrides, dry-run preview, and the WebUI Org-Chart & Heartbeat view rendered from [org.roles], [org.escalation], [org.spend], and scheduled tasks.
   :status: active
   :END:
@@ -229,32 +229,44 @@
 
 ** M2: Six Built-In Workspace Templates in ah-lib
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1, M1b
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Author built-in template manifests and starter README payloads under `ah-lib/extensions/solo-full-company/`, `ah-lib/extensions/engineering-department/`, `ah-lib/extensions/marketing-and-docs/`, and `ah-lib/extensions/finance-and-legal/`.
-    - [ ] Author built-in Zero-Human template manifests and governance payloads under `ah-lib/extensions/zero-human-company/` and `ah-lib/extensions/zero-human-maintainer/`.
-    - [ ] Wire each template's `enabled_practices`, `recommended_connectors`, `[workspace_template.roles]`, `[workspace_template.escalation]`, and `[[workspace_template.schedules]]` to match `specs/Workspace-Templates.md`.
-    - [ ] Add an embedded-catalog integrity test in `crates/ah-extensions/src/builtin.rs` asserting all 6 built-in templates load and pass `ExtraManifest::validate` with zero problems.
+    - [X] Author built-in template manifests and starter README payloads under `ah-lib/extensions/solo-full-company/`, `ah-lib/extensions/engineering-department/`, `ah-lib/extensions/marketing-and-docs/`, and `ah-lib/extensions/finance-and-legal/`.
+    - [X] Author built-in Zero-Human template manifests and governance payloads under `ah-lib/extensions/zero-human-company/` and `ah-lib/extensions/zero-human-maintainer/`.
+    - [X] Wire each template's `enabled_practices`, `recommended_connectors`, `[workspace_template.roles]`, `[workspace_template.escalation]`, and `[[workspace_template.schedules]]` to match `specs/Workspace-Templates.md`.
+    - [X] Add an embedded-catalog integrity test in `crates/ah-extensions/src/builtin.rs` asserting all 6 built-in templates load and pass `ExtraManifest::validate` with zero problems.
 
 *** Verification
     - test_name: test_all_six_builtin_workspace_templates_load_and_validate
       file: crates/ah-extensions/src/builtin.rs
       description: Verifies that BuiltinCatalog::discover(&AhLib::embedded()) resolves solo-full-company, engineering-department, marketing-and-docs, finance-and-legal, zero-human-company, and zero-human-maintainer with zero validation errors
-      status: pending
+      status: passed
 
     - test_name: test_builtin_templates_declare_expected_autonomy_modes_and_roles
       file: crates/ah-extensions/src/builtin.rs
       description: Verifies that the 4 department-owner templates declare AutonomyMode::DepartmentOwner and the 2 zero-human templates declare AutonomyMode::ZeroHuman with non-empty escalation chains and schedules
-      status: pending
+      status: passed
 
 *** Implementation Details
     Place each built-in template under `ah-lib/extensions/<template-name>/extension.toml`
     with an accompanying `README.md`. Update `specs/ah-lib/ah-lib-file-inventory.md`
-    if required by the ah-lib inventory check.
+    if required by the ah-lib inventory check. No such inventory file or check
+    exists in this repository, so none was updated. A third test,
+    =test_builtin_templates_org_blocks_pass_ah_org_context_validation= (same
+    file), feeds every template's roles, escalation and spend through
+    =ah_org_context::parse=. Adding the templates changed the embedded built-in
+    set, so =test_layered_store_filters_workspace_template_category= now looks
+    only at its =tpl-*= fixtures.
+
+*** Spec Changes
+    - spec: specs/Workspace-Templates.md
+      sections: Extension Manifest example (spend-cap label); new "Shipped Manifests and Their Option Contract"
+      summary: Records what the shipped manifests decide where the spec was silent (practices of the templates without a bundled list, extra roles and grants, schedule targets, the maintainer trigger and sweep ids, the zero-human option contract, and that a spend cap of 0 is not unlimited).
+      approval: pending human review (agent-proposed amendment; report lists it)
 
 *** Key Source Files
     - ah-lib/extensions/solo-full-company/extension.toml - Full-company 1-human-per-department template
