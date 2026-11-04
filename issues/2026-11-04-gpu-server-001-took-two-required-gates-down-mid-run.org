@@ -110,3 +110,47 @@
 
   The budget stays. The three gates want a re-run, which is what a
   demonstrably non-code failure is for.
+
+* A third kill, on a different host, in the next run (run 41772877444)
+
+  =Sandbox isolation | x86_64-linux= failed again, and again without failing
+  anything. Runner =garm-qiwxb5auhdyq=, job 142.2 minutes of a 180-minute
+  budget, so not a timeout. Steps 1-8 succeeded; step 9 =Run Linux sandbox
+  isolation suites= has a null conclusion, and so does every step after it
+  including =Post Setup Nix= and the runner's own closing steps. Its completed
+  steps sum to about 44 minutes against the job's 142, so step 9 ran roughly
+  98 minutes and then the job stopped.
+
+  That is the signature this file established for =gpu-server-001=: a test
+  failure leaves its step =failure= and the post-steps =success=, while a host
+  that stops leaves nulls all the way down. Three required-gate kills in two
+  runs, on two different hosts:
+
+  | run        | gate                | runner              | job/budget  |
+  |------------+---------------------+---------------------+-------------|
+  | 4174204517 | lint                | gpu-server-001-…002 | 68 of 240   |
+  | 4174204517 | Postgres            | gpu-server-001-…001 | 73 of 240   |
+  | 4177287744 | Sandbox isolation   | garm-qiwxb5auhdyq   | 142 of 180  |
+
+** What I can and cannot say about the 98 minutes
+
+  The isolation step's duration across the last four runs: 27.4 and 19.7
+  minutes in the two that passed, then 99.6 (killed by the 180-minute budget)
+  and ~98 (killed with its runner). A five-fold jump, twice.
+
+  I could not establish a cause and am not going to guess at one. One commit
+  in the window between the last green run and the first slow one touches this
+  area -- =bd68cff901 fix(proc-contain): reap the helpers long-lived ah
+  processes spawn and drop= -- but its =reap_on_drop.rs= uses a non-blocking
+  =try_wait= on a reaper thread, with no sleep or bounded wait that would be
+  paid per drop, so the obvious mechanism is not there. The suite is
+  Linux-only (namespaces, cgroups, mounts) and cannot be run on the macOS
+  workstation this campaign works from.
+
+  What cuts against blaming the suite: in this run =Run plugin-host namespace
+  tests= took 6.2 minutes, inside its own range of 1.6-4.8-19.2, so the runner
+  was not uniformly slow the way 41742045171's was. What cuts against blaming
+  the runner: two different runners produced ~98 minutes for this one step.
+
+  Both readings are live. The measurement is recorded so the next run is read
+  against it rather than from scratch.
