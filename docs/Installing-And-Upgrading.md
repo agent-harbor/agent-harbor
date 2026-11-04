@@ -45,6 +45,46 @@ sessions use the version selected by the profile or activation store. Existing
 `ah agent record` runners continue from their old Nix store path until they
 exit, with wrapper-created pins keeping that path available when possible.
 
+### Run at startup, and the renamed startup service
+
+The Home Manager, NixOS and nix-darwin modules install the per-user startup
+service under the same name the `ah` CLI uses: the systemd user unit
+`agent-harbor-daemon.service` (Home Manager and NixOS) and the LaunchAgent
+`com.agent-harbor.daemon` (nix-darwin). Earlier releases installed
+`agent-harbor.service` and `org.nixos.agent-harbor` instead.
+
+Installing the service no longer decides whether the daemon runs at login.
+The service starts the daemon only when your **run at startup** setting is on:
+
+```bash
+ah server autostart enable    # start Agent Harbor when you log in
+ah server autostart disable   # keep the service installed, start nothing
+ah server autostart status    # the setting, the registration, its last run
+```
+
+The setting is `daemon.autostart` in your configuration file. Onboarding asks
+about it; signing in with `ah login` does not change it.
+
+What changes on the first switch to this release:
+
+- The switch removes the old unit or LaunchAgent, and the supervisor may stop
+  the daemon it started (Home Manager stops units that leave the
+  configuration, and nix-darwin unloads removed LaunchAgents). Agents already
+  running in sessions keep running, and the next `ah` command starts a daemon
+  on demand.
+- If you never turned run at startup on (the setting is unset), the new
+  service starts nothing at your next login. Nothing enrolls this computer
+  with your fleet until you run an `ah` command or the app. Run
+  `ah server autostart enable` once to have the daemon start at login, as the
+  old unit did.
+- A unit you registered yourself with `ah server autostart enable`, at
+  `~/.config/systemd/user/agent-harbor-daemon.service`, is replaced by the
+  Home Manager one on the next `home-manager switch`. The module takes over
+  that path instead of stopping with a "file is in the way" error.
+
+The activation scripts never turn run at startup on for you. It is your
+choice, and the module leaves it to you.
+
 ## Native Linux Packages
 
 Native Linux packages use the ordinary package-manager upgrade path, such as
