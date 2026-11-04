@@ -400,3 +400,49 @@
   garbage collection of such leftovers. This issue covers the test harness;
   the test-side Git worktree leak is HL16 in
   milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org.
+
+* Status 2026-11-04: leaked agent processes pin branch *snapshots* through private =.zfs/snapshot= automounts
+
+  A second shape of the same leak class, found on nixos-ci-bare-003 while
+  reclaiming =/home= after the whole-home snapshot leak (milestone HSL1 in
+  =milestones/2026-11-02-Host-Home-Snapshot-Leak.milestones.org=; its issue
+  file is closed).
+
+  - *What was pinned.* Five =zfs_root/root/home@ah_snapshot_branch-*=
+    snapshots from 2026-10-09..18: orphaned ephemeral origins with expired
+    leases, no clones, no holds, no owner record. They were the only
+    snapshots on the dataset, so they held all of its 2.11 TB
+    =usedbysnapshots=. =ah gc zfs-snapshots --apply= (the hourly infra reaper
+    and manual runs) selected them from 2026-11-03 23:00 on. Every destroy
+    failed with "cannot destroy snapshot …: dataset is busy".
+  - *Who held them.* 22 processes, each the top of its own mount namespace.
+    Each namespace had =/home/.zfs/snapshot/ah_snapshot_branch-*= mounted,
+    the ZFS snapshot automounts. None held them in the host namespace. They
+    were 3 =codex app-server --listen unix:// --analytics-default-enabled
+    --managed-daemon= (codex 0.162.1) and 19 =gemini-cli= of many versions
+    (0.40.1 … 0.64.0), started 2026-10-26 17:55–18:30. All were reparented
+    to =systemd= (ppid 1), nearly idle, and in no tmux pane's process tree
+    (7 tmux sockets, 26 panes checked). The spread of gemini-cli versions
+    looks like an agent-version matrix run; which run leaked them was not
+    determined.
+  - *Why nothing here reaped them.* There is no =agent-harbor-sandbox-setup=
+    in their ancestry, so the orphaned-sandbox half of the leak GC does not
+    recognize them. =codex app-server --managed-daemon= daemonizes by
+    design. They predate the 2026-10-27 death-signal chain. A namespace
+    created while a snapshot was automounted keeps a private copy of that
+    mount for as long as any process in it lives, so the snapshot stays
+    busy.
+  - *Resolution on the host (operator decision, 2026-11-04).* Each pid was
+    re-verified (start time, ppid 1, the snapshot mount in its own
+    namespace, outside every tmux pane tree), then sent =SIGTERM= (all 22
+    ignored it) and =SIGKILL= 20 s later. The next hourly reaper run
+    reported "Result: 5 destroyed, 0 failed" through the snapshots daemon.
+    =/home= went from 73 GB free (92 %) to 1.8 TB free (30 %), with about
+    450 GB more still being freed.
+  - *Open.*
+    1. Agent processes that leave their launcher's process tree (a
+       =--managed-daemon=, a re-parented CLI) are not tied to a session's
+       lifetime, so nothing ends them. The leak GC's orphan rule only knows
+       the sandbox setup helper.
+    2. The leak GC's holder scan and =ah gc='s busy error should name such
+       holders. On this host the error said only "dataset is busy".

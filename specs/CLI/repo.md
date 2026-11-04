@@ -294,10 +294,19 @@ OPTIONS
   --branch <NAME>                          Branch name for the delegated task (default: repo-init)
   --agent <TYPE>                           Agent launcher to use for the delegated task
   --dry-run                                Print the composed task prompt without launching the task
+                                           (with --template: print the template plan, write nothing)
+  --template <NAME>                        Apply a workspace template to the repository as a single-repo
+                                           workspace instead of delegating to an agent; an alias for
+                                           `ah workspace init --template <NAME> <PATH>`. Conflicts with
+                                           PROJECT-DESCRIPTION and --agent.
+  --set <KEY=VALUE>                        With --template: override a template option (repeatable)
+  --with <CONNECTOR>                       With --template: enable a department SaaS connector (repeatable)
 
 ARGUMENTS
   PROJECT-DESCRIPTION                      Description of the project
 ```
+
+Workspace templates: `ah repo init --template <NAME>` runs no agent. It forwards `--path` (default: the current directory), `--dry-run`, `--set`, `--with` and the global `--json` to [`ah workspace init`](workspace.md#ah-workspace-init) with the repository as the workspace root, so the result is exactly what that command produces; the other flags of this command are the agent-driven flow's and do not apply.
 
 Behavior and defaults:
 

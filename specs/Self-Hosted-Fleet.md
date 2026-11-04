@@ -1025,10 +1025,10 @@ proxy and the home hub, because it travels off the home network. Its entry lists
 
 **Open questions.**
 
-- <a id="oq-sf1"></a>**OQ-SF1 (operator), DECIDED:** the re-probe interval is 60 s. The
-  operator confirmed the recommended value.
-- <a id="oq-sf2"></a>**OQ-SF2 (operator), DECIDED:** the per-address cap is 1000 ms and bounds
-  connection establishment only. The operator confirmed the recommended value. It is
+- <a id="oq-sf1"></a>**OQ-SF1, DECIDED (operator, 2026-11-04):** the re-probe interval is 60 s.
+  The operator confirmed the recommended value.
+- <a id="oq-sf2"></a>**OQ-SF2, DECIDED (operator, 2026-11-04):** the per-address cap is 1000 ms
+  and bounds connection establishment only. The operator confirmed the recommended value. It is
   measured against the 3 s budget of the account-limits reader.
   Input from account-limits AL49 (2026-11-03): its readers apply the cap to
   connection establishment only (name resolution, TCP, TLS), which is what
@@ -1042,8 +1042,9 @@ proxy and the home hub, because it travels off the home network. Its entry lists
   one request until the deadline, after which the order restarts at `url`.
   1000 ms is ample for a connection on a LAN or a NetBird tunnel; it bounds
   how long a dropped route costs each walk.
-  The cap bounds connection establishment of the one attempt of a single-address entry
-  too, as the text above reads, and that is the decided scope.
+  Scope: the cap applies to multi-address entries only. A single-address entry
+  (no `fallback_urls`) keeps its existing connect timeout; the 1000 ms cap is not
+  applied to it. Decided by the operator on 2026-11-04.
 - <a id="oq-sf3"></a>**OQ-SF3 (operator):** the daemon pool's connect deadline,
   default 3 s, the budget of one walk over a catalog entry's addresses. The
   original contract does not name it; the implementer chose it on 2026-11-03 so

@@ -2,7 +2,8 @@
 
 <!-- cspell:ignore outbox outboxes SVID SVIDs ahpx ahps ahct QUIC jsonl wchans reregistrations notAfter -->
 
-> **Status:** Draft, awaiting operator approval. Nothing in
+> **Status:** Draft, awaiting operator approval, except D6, which the operator
+> decided on 2026-11-04 ([§7](#d6-the-daemons-version-in-a-registration)). Nothing in
 > [§3](#3-key-events-each-process-logs) beyond what
 > [Logging-Guidelines.md](Logging-Guidelines.md) already requires, and nothing
 > in [§4](#4-introspection-rpcs-and-the-ah-commands-that-read-them) or
@@ -158,7 +159,7 @@ credentials); fixed together with the logging below
 | `upstream_session_owed`                      | INFO                                                        | `session_id`, `servers` (comma-separated; empty when no server is configured)                                                                                                                                                               | A session starts. ✓ [§8](#8-landed-before-approval)                                                                                                                                                                                                                                                                            |
 | `upstream_session_owed_late`                 | INFO                                                        | `session_id`, `server`                                                                                                                                                                                                                      | A live session has no outbox for a server (the server joined later, or it could not be written at session start): the worker creates it on every pass, online or not (if it cannot, `upstream_session_outbox_unwritable`). Once per session and server. ✓                                                                      |
 | `upstream_session_not_owed`                  | WARN                                                        | `session_id`, `server`                                                                                                                                                                                                                      | A server has no outbox for an ended session (it joined later). Once per session and server. ✓ An outbox that exists and cannot be read is `upstream_session_outbox_unreadable`; one that cannot be written at session start is `upstream_session_outbox_unwritable`, and that server is left out of `upstream_session_owed`. ✓ |
-| `upstream_session_registered`                | INFO; WARN when `local_record=false`                        | `session_id`, `server`, `status`, `ended`, `host`, `agent`, `agent_version`, `local_record`, `recovered`                                                                                                                                    | The hub accepted a registration (first on a connection, or after the status or identity changed). ✓                                                                                                                                                                                                                            |
+| `upstream_session_registered`                | INFO; WARN when `local_record=false`                        | `session_id`, `server`, `status`, `ended`, `host`, `agent`, `agent_version`, `daemon_version`, `daemon_commit`, `daemon_instance`, `local_record`, `recovered`                                                                              | The hub accepted a registration (first on a connection, or after the status or identity changed). ✓                                                                                                                                                                                                                            |
 | `upstream_session_registration_failed`       | WARN once per streak                                        | `session_id`, `server`, `acked`, `error`                                                                                                                                                                                                    | A registration is retried. ✓                                                                                                                                                                                                                                                                                                   |
 | `upstream_session_upload_failed`             | WARN once per streak                                        | `session_id`, `server`, `acked`, `error`                                                                                                                                                                                                    | An append or finalize is retried. ✓                                                                                                                                                                                                                                                                                            |
 | `upstream_session_upload_recovered`          | INFO                                                        | `session_id`, `server`, `acked`                                                                                                                                                                                                             | The append that ends a failure streak. ✓                                                                                                                                                                                                                                                                                       |
@@ -178,19 +179,19 @@ issues, under the same conventions (`b3f0262e33`), and
 
 ### 3.3 Hub
 
-| Event                                 | Level                                                        | Fields                                                                                                                                                                                                                                                                                                           | When                                                                                                                                                                                                            |
-| ------------------------------------- | ------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `direct_session_registered`           | INFO                                                         | `session_id`, `origin_device_id`, `host`, `agent`, `status`                                                                                                                                                                                                                                                      | First registration. ✓                                                                                                                                                                                           |
-| `direct_session_updated`              | INFO when the status, host or agent changed; DEBUG otherwise | `session_id`, `origin_device_id`, `status`, `previous_status`, `host`, `previous_host`, `agent`, `previous_agent`                                                                                                                                                                                                | A re-registration. ✓                                                                                                                                                                                            |
-| `direct_session_host_dropped`         | WARN                                                         | `session_id`, `origin_device_id`, `previous_host`                                                                                                                                                                                                                                                                | A re-registration names no host where an earlier one did. ✓                                                                                                                                                     |
-| `direct_session_registration_refused` | WARN                                                         | `session_id` (when it is a safe id), `origin_device_id` (when valid), `reason` (`missing_origin`, `invalid_session_id`, `invalid_registration`, `origin_mismatch`, `not_a_direct_session`), `registered_origin` (for `origin_mismatch`), `detail` (for `invalid_registration`: the rule broken, never the value) | Every refusal the handler makes. ✓ A body that is not JSON is refused by the extractor before the handler runs, and a multi-tenant hub answers `404` as for any route it does not serve; neither is logged yet. |
-| `daemon_channel_opened` / `_closed`   | INFO                                                         | `origin_device_id`, `generation` (a newer stream of the origin has a larger one, so a replaced stream is told from a disconnect), `lived_ms` (close)                                                                                                                                                             | A daemon's reverse stream opens, or ends. ✓                                                                                                                                                                     |
-| `daemon_channel_replaced`             | INFO                                                         | `origin_device_id`                                                                                                                                                                                                                                                                                               | A newer stream of one origin replaces the older.                                                                                                                                                                |
-| `daemon_channel_request_failed`       | WARN                                                         | `origin_device_id`, `session_id`, `reason` (`origin_unreachable`, `no_answer`, `malformed_answer`)                                                                                                                                                                                                               | A relayed request is answered `503`.                                                                                                                                                                            |
-| `recording_append_refused`            | WARN                                                         | `session_id`, `status`, `reason` (`token_scope`, `token_session`, `unknown_session`, `framing`, `finalized`, `stale_generation`, `not_configured`)                                                                                                                                                               | Every refused append not already logged; the existing `direct_session_upload_refused` (wrong origin) and `recording_upload_refused` (not placed on the token's executor) keep their names.                      |
-| `executor_accepted`                   | INFO                                                         | `executor_id`, `remote`                                                                                                                                                                                                                                                                                          | The gateway accepts an executor connection (today debug).                                                                                                                                                       |
-| `executor_heartbeat_rejected`         | WARN                                                         | `executor_id`, `reason`                                                                                                                                                                                                                                                                                          | A heartbeat fails validation (today dropped silently).                                                                                                                                                          |
-| `executor_svid_issued`                | INFO                                                         | `executor_id`, `not_after`                                                                                                                                                                                                                                                                                       | An SVID is issued (today debug).                                                                                                                                                                                |
+| Event                                 | Level                                                                | Fields                                                                                                                                                                                                                                                                                                           | When                                                                                                                                                                                                            |
+| ------------------------------------- | -------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `direct_session_registered`           | INFO                                                                 | `session_id`, `origin_device_id`, `host`, `agent`, `status`, `daemon_version`, `daemon_commit`, `daemon_instance`                                                                                                                                                                                                | First registration. ✓                                                                                                                                                                                           |
+| `direct_session_updated`              | INFO when the status, host, agent or daemon changed; DEBUG otherwise | `session_id`, `origin_device_id`, `status`, `previous_status`, `host`, `previous_host`, `agent`, `previous_agent`, `daemon_version`, `previous_daemon_version`, `daemon_commit`, `previous_daemon_commit`, `daemon_instance`, `previous_daemon_instance`                                                         | A re-registration. ✓                                                                                                                                                                                            |
+| `direct_session_host_dropped`         | WARN                                                                 | `session_id`, `origin_device_id`, `previous_host`                                                                                                                                                                                                                                                                | A re-registration names no host where an earlier one did. ✓                                                                                                                                                     |
+| `direct_session_registration_refused` | WARN                                                                 | `session_id` (when it is a safe id), `origin_device_id` (when valid), `reason` (`missing_origin`, `invalid_session_id`, `invalid_registration`, `origin_mismatch`, `not_a_direct_session`), `registered_origin` (for `origin_mismatch`), `detail` (for `invalid_registration`: the rule broken, never the value) | Every refusal the handler makes. ✓ A body that is not JSON is refused by the extractor before the handler runs, and a multi-tenant hub answers `404` as for any route it does not serve; neither is logged yet. |
+| `daemon_channel_opened` / `_closed`   | INFO                                                                 | `origin_device_id`, `generation` (a newer stream of the origin has a larger one, so a replaced stream is told from a disconnect), `lived_ms` (close)                                                                                                                                                             | A daemon's reverse stream opens, or ends. ✓                                                                                                                                                                     |
+| `daemon_channel_replaced`             | INFO                                                                 | `origin_device_id`                                                                                                                                                                                                                                                                                               | A newer stream of one origin replaces the older.                                                                                                                                                                |
+| `daemon_channel_request_failed`       | WARN                                                                 | `origin_device_id`, `session_id`, `reason` (`origin_unreachable`, `no_answer`, `malformed_answer`)                                                                                                                                                                                                               | A relayed request is answered `503`.                                                                                                                                                                            |
+| `recording_append_refused`            | WARN                                                                 | `session_id`, `status`, `reason` (`token_scope`, `token_session`, `unknown_session`, `framing`, `finalized`, `stale_generation`, `not_configured`)                                                                                                                                                               | Every refused append not already logged; the existing `direct_session_upload_refused` (wrong origin) and `recording_upload_refused` (not placed on the token's executor) keep their names.                      |
+| `executor_accepted`                   | INFO                                                                 | `executor_id`, `remote`                                                                                                                                                                                                                                                                                          | The gateway accepts an executor connection (today debug).                                                                                                                                                       |
+| `executor_heartbeat_rejected`         | WARN                                                                 | `executor_id`, `reason`                                                                                                                                                                                                                                                                                          | A heartbeat fails validation (today dropped silently).                                                                                                                                                          |
+| `executor_svid_issued`                | INFO                                                                 | `executor_id`, `not_after`                                                                                                                                                                                                                                                                                       | An SVID is issued (today debug).                                                                                                                                                                                |
 
 ### 3.4 Relay and tunnel
 
@@ -249,11 +250,14 @@ resolves. Whether it is brought under the rule is part of D1.)
 
 - **`GET /api/v1/sessions/{id}`** gains, for a direct session, an `origin`
   object: `deviceId`, `registeredAt`, `lastRegisteredAt`, `lastUploadAt`,
-  `acknowledgedSeq`, `channelConnected`, `daemonVersion` and
+  `acknowledgedSeq`, `channelConnected`, `daemonVersion`, `daemonCommit` and
   `daemonInstance`
   ([decisions D6](#d6-the-daemons-version-in-a-registration) and
   [D11](#d11-what-the-hub-records-of-an-origin-and-what-last-heard-means)).
-  `ah session show --server <hub>` prints `Origin:` and `Last heard:` lines.
+  The three daemon fields are decided (D6) and implemented: `origin` exists
+  with them alone until D11 settles the rest. `ah session show --server
+<hub>` prints them as a `Daemon:` line; its `Origin:` and `Last heard:`
+  lines wait for D11 too.
   (That it omits the `Host:` line instead of printing `not reported` is an
   existing AD-AREQ6 defect, recorded in issue
   `2026-11-03-a-direct-session-registered-without-a-host-stays-unidentifiable-for-its-whole-life`.)
@@ -418,33 +422,57 @@ stderr no one reads:
 
 ### D6. The daemon's version in a registration
 
+**Decided by the operator, 2026-11-04: (a) and (i).** Implemented; see
+[§8](#8-landed-before-approval).
+
 - (a) A registration carries the daemon's `version` and `commit`; the hub
   shows them in `origin`. Settles "is this host on an older daemon" from the
-  hub. **Recommended**: a version is not a secret. This amends AD-AREQ6,
-  whose operator decision lists what the hub's record carries.
+  hub. A version is not a secret. This amends AD-AREQ6, whose operator
+  decision lists what the hub's record carries. **Chosen.**
 - (b) No: the hub learns only what AD-AREQ6 lists today.
 
-In both cases a second question: does a registration also say **which
-daemon** on the host sent it? A shell that has loaded an agent-harbor dev
-environment gives the installed `ah` its own worktree-suffixed daemon
-(`agent-harbor-<hash>`). That daemon keeps its own data directory and
-outlives every pin rollout, which replaces only the primary daemon. The hub
-then receives a session with only what that old build sends. Nothing on
-either side names that daemon (issue
+The second question: does a registration also say **which daemon** on the
+host sent it? A shell that has loaded an agent-harbor dev environment gives
+the installed `ah` its own worktree-suffixed daemon (`agent-harbor-<hash>`).
+That daemon keeps its own data directory and outlives every pin rollout,
+which replaces only the primary daemon. The hub then receives a session with
+only what that old build sends. Nothing on either side names that daemon
+(issue
 `2026-11-04-a-session-launched-inside-an-agent-harbor-dev-shell-is-recorded-by-a-stale-worktree-daemon`).
 
 - (i) The registration carries `daemon_instance`: `primary`, or the worktree
-  suffix. The suffix is the checkout's directory name and a short hash of
-  its path (`<dirname>-<hash>`, from
+  suffix. **Chosen.** The suffix is the checkout's directory name and a short
+  hash of its path (`<dirname>-<hash>`, from
   `ah_domain_types::workspace::workspace_identifier`). It never contains the
-  full path.
-  `upstream_session_registered` and the hub's `direct_session_registered`
-  log it next to the build from (a), and the hub shows it in `origin`.
-  **Recommended**: with (a), the hub shows a stale or isolated daemon
-  directly.
-- (ii) Only the host says so: `daemon_started` already logs `isolated`, and
-  `GetUpstreamSessions` names the instance. Seeing it means a log or RPC on
-  each host.
+  full path. `upstream_session_registered` and the hub's
+  `direct_session_registered` log it next to the build from (a), and the hub
+  shows it in `origin`.
+- (ii) Only the host says so. Seeing it means a log or RPC on each host.
+
+What the decision means in detail, as implemented:
+
+- `daemonVersion` is what `ah --version` prints for the daemon's binary,
+  which includes the branch a development build came from
+  (`0.6.16-dev+<sha>.<branch>`). A character outside ASCII letters, digits,
+  `.`, `+`, `-` and `_` is sent as `-`, and the value is cut to 128
+  characters. `daemonCommit` is the commit the binary was built from, 7 to 64
+  lowercase hexadecimal characters, sent only when the build embeds one; a
+  build that does not sends none, and the hub shows it as not reported.
+  Release builds embed none today (issue
+  `2026-11-04-a-release-build-embeds-no-commit-so-a-hub-cannot-tell-fleet-pins-apart`).
+- `daemonInstance` is `primary` for the daemon that holds the machine's
+  reverse stream, the worktree suffix of a daemon a dev shell started, or
+  `isolated` for any other daemon (an `AH_HOME`, an `AH_SOCKET_DIR` or a
+  custom `--acp-uds`). `isolated` is not in the operator's wording: without
+  it such a daemon would have to call itself `primary`, which is false. A
+  character of the directory name outside ASCII letters, digits, `-`, `_` and
+  `.` is sent as `_`, and the value is at most 128 characters.
+- A daemon from before this change sends none of the three. The hub then
+  shows an empty `origin`, every field not reported, which marks the
+  session's daemon as older than this change. A session the hub recorded
+  before it kept the daemon has no `origin` until its daemon registers it
+  again (on its next connection or status change), and that re-registration
+  is not logged as a change of daemon.
 
 Whether such a launch should use the isolated daemon at all, and who
 upgrades one that holds live sessions, are product decisions recorded in
@@ -630,3 +658,38 @@ still rename them.
   never less.
 
 No CLI flag, RPC or metric was added.
+
+Landed after the operator decided D6 (2026-11-04):
+
+- Every registration carries `daemonVersion`, `daemonCommit` (when the build
+  embeds a commit) and `daemonInstance`
+  (`ah_rest_api_contract::DirectSessionDaemon`; the daemon fills it from
+  `ah --version`, `GIT_SHA` and its worktree suffix or isolation). The daemon
+  logs them in `upstream_session_registered`. The hub logs them in
+  `direct_session_registered`, logs a change of daemon at INFO in
+  `direct_session_updated` with the daemon it replaced, keeps them in the
+  session's record, and shows them as `origin` in `GET
+/api/v1/sessions/{id}`. `ah session show` prints a `Daemon:` line. Tests:
+  `direct_registration_names_the_daemon_that_sends_it`,
+  `direct_registration_daemon_fields_are_bounded`,
+  `a_daemon_instance_is_primary_isolated_or_its_worktree_suffix`,
+  `a_daemon_version_keeps_what_a_registration_can_carry` (contract);
+  `a_registration_names_this_daemon_and_only_the_primary_claims_primary`
+  (daemon runtime); `a_registration_names_the_daemon_that_sends_it`,
+  `a_daemon_without_a_commit_registers_it_as_not_reported` (daemon);
+  `a_registration_logs_and_shows_the_daemon_that_sent_it`,
+  `a_change_of_daemon_is_logged_with_the_daemon_it_replaced`,
+  `a_daemon_that_names_nothing_is_shown_as_not_reported`,
+  `an_invalid_daemon_field_is_refused_without_echoing_it`,
+  `a_change_of_commit_alone_is_logged_with_both_commits`,
+  `a_record_from_before_the_hub_kept_the_daemon_is_not_a_change`,
+  `a_stored_origin_is_shown_only_when_it_still_validates` (hub);
+  `a_direct_sessions_daemon_is_shown_with_what_it_did_not_report` (CLI).
+- Not delivered for the fleet yet: release builds embed no commit, and
+  `ah --version` prints the same `0.6.16-dev` across fleet pins, so a hub
+  cannot tell two pins apart by `daemonVersion` or `daemonCommit` (issue
+  `2026-11-04-a-release-build-embeds-no-commit-so-a-hub-cannot-tell-fleet-pins-apart`).
+  What the hub can tell today is the instance (a stale worktree daemon is
+  named), and a daemon from before D6, which sends nothing. The operator
+  decided (2026-11-04) that fleet builds bump the build number, so the
+  version tells pins apart once that is done.

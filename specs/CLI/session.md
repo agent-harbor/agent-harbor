@@ -1388,7 +1388,11 @@ whose working directory, prompt and repository that machine withholds
 its host (runs on <host>)` and `Prompt: not disclosed by its host` and no
 repository lines, and an agent version or model the machine did not report
 prints as `not reported` (`Agent: claude 1.2.3 (model: not reported, count:
-1)`).
+1)`). For a session another machine registered, `show` also prints the daemon
+that recorded it, as the server's `origin` names it: `Daemon: 0.6.16, commit
+3c6591578f8a, instance primary`, with a field the daemon did not report printed
+as `not reported`. A daemon that reported none of them prints `Daemon: not
+reported (registered by a daemon older than this field)`.
 
 `show` has alias `get`, and `logs` has alias `tail`. With `--around`, `show`
 prints the turns of the session around the turns that match QUERY, from the
