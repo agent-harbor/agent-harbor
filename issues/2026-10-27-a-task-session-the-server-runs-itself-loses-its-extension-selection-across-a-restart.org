@@ -1,0 +1,60 @@
+#+TITLE: A task session the server runs itself loses its task request's Extension selection if the server restarts before the session starts
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-27
+  :observed_in: agent-harbor @ 81b98c1e838 (=enabled-practices=, with the uncommitted Enabled-Practices EP2 gap closure, which leaves this path as it was)
+  :area: =crates/ah-rest-server/src/extras_consume.rs= (=register_task_extras=, =take_task_extras=, the =PENDING= registry); =crates/ah-rest-server/src/handlers/tasks.rs= (=create_task=); =crates/ah-rest-server/src/executor.rs= (=start_task_inner=, =claimable_queued_sessions=)
+  :END:
+
+* Observed
+
+  Inferred from the code, not reproduced. =POST /api/v1/tasks= keeps the
+  request's =extras= (=ExtrasRequest=: =with=, =without=, per-task options and
+  the per-role selections =roles.<role>=) only in the process-global =PENDING=
+  map of =extras_consume= (=register_task_extras=); its own comment says "the
+  request itself is not persisted with the session row". The server's own task
+  executor takes it (=take_task_extras=) in =start_task_inner= when it starts
+  the session, and uses it twice there: to materialize the session's
+  Extensions (=consume_task_extras=) and to assemble its prompt
+  (=session_prompt::session_prompt_snapshot=).
+
+  A session waits in the database queue until the executor picks it up
+  (=claimable_queued_sessions=, which also leaves sessions queued while
+  =max_concurrent_tasks= are running). If the server restarts in between, the
+  restarted executor still finds the queued session and starts it, but the
+  map is empty: the session is materialized and its prompt assembled without
+  the request's selection, with nothing recorded to say so.
+
+  Sessions placed on an organization's executor are not affected: since the
+  EP2 gap closure their prompt is assembled and recorded when they are placed
+  (=hosted_placement::place_session=), and their selection is never parked in
+  the map.
+
+* Expected
+
+  [[file:../specs/Enabled-Practices.md][Enabled-Practices.md]], "Prompt assembly":
+  "Assembly happens once per session, at creation", and "A REST task request's
+  per-role selection (=extras.roles.<role>.with/without=) shapes that role's
+  prompt as it shapes the role's materialized Extensions". A session created
+  with a selection must run with it whether or not the server restarted before
+  the session started.
+
+  How the selection should survive is not specified. Proposed: persist the
+  request's =ExtrasRequest= with the session (or its task) when the session is
+  created, and have =start_task_inner= read it from there instead of from
+  =PENDING=; or, for the prompt alone, assemble and record the snapshot when
+  the session is created, as placed sessions now do — which leaves
+  materialization exposed, so persisting the request covers both.
+
+* Evidence
+
+  The symbols named in =:area:=; =claimable_queued_sessions= lists queued
+  sessions from the session store, so a session queued before a restart is
+  started after it. No run reproduced the restart.
+
+* Related
+
+  - =issues/2026-10-02-rest-task-creation-silently-ignores-extensions-and-idempotency-key.org= — the same request field's other gap.
+  - [[file:../milestones/2026-10-06-Enabled-Practices.milestones.org][Enabled-Practices EP2]] — closed the hosted-placement half of this.
