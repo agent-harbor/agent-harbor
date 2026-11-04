@@ -546,8 +546,9 @@ commands is [CLI → Workspace](CLI/workspace.md#ah-workspace-init)._
   directories and READMEs to create or keep, and the setup hints) and validates
   all of it before the first write. `--dry-run` stops there; `--json` prints the
   plan as `{ "dry_run", "plan", "applied" }`. A refused `--set`, an unknown
-  template, a pinned key, a directory that is a symlink leaving the workspace or
-  a merged organization that does not validate (`OrgContext::from_config`)
+  template, a pinned key, a directory or a managed path (`.agents`,
+  `.agents/workspace.toml`, `.ah-workspace`) that is a symlink leaving the
+  workspace or a merged organization that does not validate (`OrgContext::from_config`)
   changes nothing.
 - **Keys written** at the workspace-file scope, as a format-preserving
   compare-and-swap patch:
@@ -611,7 +612,12 @@ commands is [CLI → Workspace](CLI/workspace.md#ah-workspace-init)._
 - **Directories and READMEs.** A directory is created if missing; its `README.md`
   is written with `create_new` only if absent, so a file that appears between
   planning and writing is kept. A template directory that is, or passes through,
-  a symlink leaving the workspace or a non-directory is refused.
+  a symlink leaving the workspace or a non-directory is refused. So is `.agents`,
+  `.agents/workspace.toml` or `.ah-workspace` when it is a symlink leaving the
+  workspace, dangling, or of the wrong kind (a directory where a file is needed);
+  a symlink that stays inside the workspace is accepted for all of them. The
+  check runs before anything is read through or written to those paths, in the
+  dry run, and again immediately before writing.
 - **Pins.** A key an admin pinned below the workspace-file scope is refused by
   the dry run and the real run alike, as `ah config set` refuses it.
 

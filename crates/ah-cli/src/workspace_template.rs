@@ -666,6 +666,7 @@ pub fn plan_workspace_template(
     if root_exists && !root.is_dir() {
         bail!("{} exists and is not a directory", root.display());
     }
+    check_managed_paths(&root)?;
     let config_path = root.join(WORKSPACE_FILE_PATH);
     let base_text = match std::fs::read_to_string(&config_path) {
         Ok(text) => text,
@@ -1064,6 +1065,47 @@ fn check_directory_path(root: &Path, rel: &str) -> Result<()> {
     Ok(())
 }
 
+/// Refuse `rel` (a file the template manages) when it is a symlink that leaves
+/// `root` or dangles. A symlink that stays inside the workspace is accepted,
+/// exactly as [`check_directory_path`] accepts one for a directory; a symlink
+/// to a directory where a file is needed is refused.
+fn check_file_path(root: &Path, rel: &str) -> Result<()> {
+    let path = root.join(rel);
+    match path.symlink_metadata() {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            let target = path
+                .canonicalize()
+                .with_context(|| format!("{} is a broken symlink", path.display()))?;
+            if !target.starts_with(root.canonicalize()?) {
+                bail!(
+                    "{} is a symlink that leaves the workspace; refusing to write through it",
+                    path.display()
+                );
+            }
+            if target.is_dir() {
+                bail!("{} exists and is a directory, not a file", path.display());
+            }
+            Ok(())
+        }
+        Ok(metadata) if metadata.is_dir() => {
+            bail!("{} exists and is a directory, not a file", path.display())
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("cannot inspect {}", path.display())),
+    }
+}
+
+/// Refuse the paths the template writes outside its own directories: the
+/// `.agents` directory, `.agents/workspace.toml` and `.ah-workspace`. Pure
+/// validation; it runs before anything is read through, or written to, them,
+/// at plan time and again at apply time.
+fn check_managed_paths(root: &Path) -> Result<()> {
+    check_directory_path(root, ".agents")?;
+    check_file_path(root, WORKSPACE_FILE_PATH)?;
+    check_file_path(root, workspace::WORKSPACE_MARKER)
+}
+
 fn plan_directories(root: &Path, spec: &WorkspaceTemplateSpec) -> Result<Vec<DirectoryPlan>> {
     spec.directories
         .iter()
@@ -1345,6 +1387,8 @@ pub struct ApplyReport {
 /// last.
 pub fn apply_plan(plan: &WorkspaceTemplatePlan, pins: &Provenance) -> Result<ApplyReport> {
     let mut report = ApplyReport::default();
+    // Validate everything before the first write.
+    check_managed_paths(&plan.root)?;
     std::fs::create_dir_all(&plan.root)
         .with_context(|| format!("cannot create {}", plan.root.display()))?;
 
