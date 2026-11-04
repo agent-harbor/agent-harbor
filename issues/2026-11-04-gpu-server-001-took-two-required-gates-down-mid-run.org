@@ -154,3 +154,74 @@
 
   Both readings are live. The measurement is recorded so the next run is read
   against it rather than from scratch.
+
+* A fourth, different shape: a GC took a test's own derivation (run 41802581961)
+
+  =lint= failed at =Verify Cargo registry policy=, a step that passed in both
+  runs before it (41742045171, 41772877444). Its uploaded log ends:
+
+  #+begin_example
+  ContractError: offline buildRustPackage compile/install failed:
+  don't know how to build these paths:
+    /nix/store/anxiirxcgdjcaj8l8xr5k303gy7zmhp7-cargo-registry-contract-0.1.0.drv
+  error: failed to obtain derivation of '...cargo-registry-contract-0.1.0.drv'
+  #+end_example
+
+  "Don't know how to build" a =.drv= the step itself instantiated is what a
+  store GC between instantiate and build looks like. The same log carries the
+  GC: =finding garbage collector roots...= at line 781, then *39833* =deleting
+  ...= lines. =tests/cargo_registry_contract.py= contains no GC call of its
+  own -- grep for =delete=, =gc=, =collect-garbage= finds nothing -- so that
+  collection came from outside the test, on runner =agent-harbor-002=.
+
+  Four infrastructure failures of required gates across three consecutive
+  runs now, in three different shapes: a host stopping (=lint=, =Postgres=),
+  a runner stopping mid-step (=Sandbox isolation=), and a store GC deleting a
+  running step's derivation (=lint= again). None of the four says anything
+  about the tree, and each one reads, on the checks page, exactly like a test
+  that failed.
+
+* A fifth: the darwin runner lost its fs-snapshots daemon (run 41802581961)
+
+  =Rust tests | aarch64-darwin= failed before running a single test. Its
+  =check-test-environment= step refused the runner:
+
+  #+begin_example
+  Error: /private/var/lib/github-runners/agent-harbor-001/.cache/ah/cargo-target/
+         552cd144b1c25630/release/ah-fs-snapshots-daemonctl not found.
+         Build it with 'cargo build...'
+  ⚠️  FS snapshots daemon: Not running
+  Fix: Run 'just start-ah-fs-snapshots-daemon'
+  #+end_example
+
+  =test-rust-package-focused= and =test-rust-unit-shard= then both exited 78
+  (=EX_CONFIG=), which is the right exit for an unconfigured host: nothing was
+  tested and nothing claimed to be. The shard ran 20332 tests on this same
+  runner one run earlier, so the daemon was there and is not now.
+
+  The fix is the one the check prints, on the runner, and
+  [[file:../CLAUDE.md][the operator's standing rule]] puts runner daemons on m3
+  out of this campaign's hands.
+
+  *Not caused by this campaign's disk work.* That path is the
+  =github-runners= service account's own home. Every cargo-target deletion
+  made here was under =/Users/zahary/.cache/ah/cargo-target/= -- a different
+  home, which the runner's own tree is not reachable from -- and the sweeper
+  that ran under approval removed only =incremental/= subdirectories, never a
+  =release/= binary. I checked rather than assumed, because the timing invites
+  the assumption.
+
+* The ledger so far
+
+  Five infrastructure failures of required gates across four consecutive runs,
+  in five distinct shapes, none of them about the tree:
+
+  | run        | gate              | shape                                      |
+  |------------+-------------------+--------------------------------------------|
+  | 4174204517 | lint              | host stopped mid-step (gpu-server-001)     |
+  | 4174204517 | Postgres          | same host, same minute                     |
+  | 4177287744 | Sandbox isolation | runner stopped mid-step (garm-qiwxb5a...)  |
+  | 4180258196 | lint              | store GC deleted the step's own derivation |
+  | 4180258196 | darwin shard      | runner missing its fs-snapshots daemon     |
+
+  Each one appears on the checks page as a failing test.

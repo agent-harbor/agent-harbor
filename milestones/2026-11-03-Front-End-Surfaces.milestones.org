@@ -95,7 +95,7 @@
   | Host              | Milestones, in order                                | Why                                                  |
   |-------------------+-----------------------------------------------------+------------------------------------------------------|
   | nixos-ci-bare-003 | FES-M0, FES-M1, FES-M2, FES-M3, FES-M12, FES-M4      | Linux; lifecycle, initiatives, review record, diff   |
-  | nixos-ci-bare-001 | FES-M13, FES-M5, FES-M6, FES-M15                     | Linux; inbox, presence, trace URLs, input commands   |
+  | nixos-ci-bare-001 | FES-M13, FES-M5, FES-M6, FES-M15, FES-M16            | Linux; inbox, presence, trace URLs, input commands, suggested actions |
   | high-mem-server   | FES-M7, FES-M14, FES-M10, FES-M11                    | Linux; test runs, replay, Reprobuild backend, WebUI  |
   | m3                | FES-M8                                              | macOS executor (=:requires: os.macos=)                |
   | eli-gpu-laptop    | FES-M9 (executor under test: eli-pc)                | Windows (=:requires: os.windows=)                     |
@@ -144,6 +144,7 @@
     - [ ] A base-relative diff: =ah session diff --base [<rev>]= and =GET /sessions/{id}/diff?base=<rev>=, against the merge base with the landing branch (committed work included), over all three diff paths.
     - [ ] =specs/Scenario-Format.md=: fleet scenarios (several sessions with their own timelines, plus fleet-level events: a session started elsewhere, status changes, inbox items, initiative progress, test-run events), played by the mock server.
     - [ ] =specs/Input-Commands.md= (FES-AREQ1..5, committed with this plan as =status: proposed=): get the operator's confirmation and settle its Open Decisions, first D1 (how input commands share the launcher's =/= with workflows).
+    - [ ] Get the operator's confirmation of FES-AREQ6 (suggested UI actions, =specs/UI-Introspection-and-Steering-Broker.md=), FES-AREQ7 (inbox auto-switch, =specs/Inbox-Prioritization.md=), FES-AREQ8 (gaze context, =specs/Voice-Channel.md=) and the Initiative entry of =specs/Glossary.md=.
     - [ ] Record the moves of this plan's Introduction in the FCM file (FM5, FM9: "delivered by FES-M12 / FES-M13"; FM10: reads FES-M3) and the UI-Broker file (M4: =ah agent ui presence --json= delivered by FES-M5). Re-point or retire the moved deliverables' verification entries there (FM5's =test_milestone_parser_all_three_wiki_layouts_and_review_record= becomes FES-M12's =test_milestone_parser_all_three_layouts_and_review_record=; FM9's cursor tests become FES-M13's), so no plan demands a test under a second name.
     - [ ] Every changed spec has a =*** Spec Changes= entry with =approval: approved … (feedback <id>)=, or the milestone stays =partially_completed=.
 
@@ -610,3 +611,33 @@
     - =specs/Input-Commands.md=; =specs/Federated-Session-Search.md= (the streaming search it reuses).
     - =crates/ah-background/src/mentions.rs= =scan_sigil_tokens=; =crates/ah-background/src/view_model.rs= =resolve_token= (the launcher's autocomplete).
     - =crates/ah-rest-server/src/server.rs= (the =/chat-history/*= and =/search/sessions= routes).
+
+** FES-M16: Suggested UI actions, inbox auto-switch and gaze context
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FES-M5 FES-M13
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] =suggest_actions= in the UI broker (FES-AREQ6): front-end descriptors advertise an action vocabulary; a suggestion is delivered to the active front-end as one approval card; =auto_approve_actions= performs listed actions without the card and records them in the session's activity; an unadvertised action is refused.
+    - [ ] Inbox auto-switch (FES-AREQ7) in the WebUI and the TUI: after the operator's own action takes the item on screen out of its waiting state, move to the next item with its input box focused; never while typing; off by default.
+    - [ ] Gaze context (FES-AREQ8): the REST and voice-call surfaces accept a front-end's semantic gaze records for a span and deliver them with the transcript to the manager.
+
+*** Verification
+    - test_name: test_suggest_actions_approval_and_auto_approve
+      file: crates/ah-rest-server/tests/ui_broker_suggest_actions.rs
+      description: A suggestion of two advertised actions reaches the active front-end as one card; approval performs both; with one of them in auto_approve_actions it is performed without the card and the other still asks; an unadvertised action is refused.
+      status: pending
+      negative_control: With auto_approve_actions empty nothing is performed before approval.
+    - test_name: auto-switch moves to the next item only after the operator's own action
+      file: webui/e2e-tests/tests/inbox-auto-switch.spec.ts
+      description: Against the mock server, sending an instruction to an idle session moves to the next waiting item with its input focused; a session that resumes by itself does not move the page.
+      status: pending
+    - test_name: test_gaze_context_reaches_manager_with_transcript
+      file: crates/ah-rest-server/tests/gaze_context.rs
+      description: Semantic gaze records posted for an utterance's span are delivered with that utterance's transcript; raw coordinates are refused.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =specs/UI-Introspection-and-Steering-Broker.md= (operations, =[ui_broker]=); =specs/Inbox-Prioritization.md= § Navigation; =specs/Voice-Channel.md= (assistant context).

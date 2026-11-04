@@ -1,0 +1,53 @@
+#+TITLE: A daemon with its own PID file can bind the primary daemon's socket paths, so a lab or test daemon takes over the primary's sockets
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-04
+  :observed_in: nixos-ci-bare-001, 2026-11-04 (reported by the fleet manager), fleet pin before 4m6i5f2r and agents
+  :area: crates/ah-server/src/paths.rs (default socket paths), crates/ah-cli/src/rest_cli.rs (local_daemon_acp_socket_path), crates/ah-cli/src/daemon/runtime.rs (socket binding at startup)
+  :END:
+
+* Observed
+
+  On nixos-ci-bare-001 a daemon (pid 2008435) ran with
+  =--acp-uds /run/user/1004/agentharbor/acp.sock=, the primary daemon's ACP
+  socket path, while the primary (pid 2600284) held the PID file and the
+  instance lock. Its only live connections were to sockets under
+  =~/.cache/lu-m5-lab/probe/=: it was a lab daemon, with a PID file of its
+  own, ended later by that lab's teardown.
+
+  The paths explain how. =ah_server::paths::default_control_socket_path=
+  puts the control socket in =AH_SOCKET_DIR=, else =AH_HOME=, else
+  =${XDG_RUNTIME_DIR}/agentharbor/= (Linux); the client puts the ACP socket
+  beside the control socket (=local_daemon_acp_socket_path=), and an explicit
+  =--acp-uds= can name any path. The PID file is resolved separately
+  (=AH_DAEMON_PID_FILE=, =AH_HOME=). Nothing ties a daemon's sockets to its
+  PID file, so a daemon isolated only by its PID file (or by a lab
+  =XDG_RUNTIME_DIR= that a child does not inherit) binds the user's default
+  socket paths, replacing the primary's socket files. Clients that connect by
+  path then reach the lab daemon, and the primary keeps listening on an
+  unlinked socket nobody can find.
+
+* Expected
+
+  specs/Auto-Daemonization.md: one per-user daemon; its coordinates are the
+  PID file and the sockets it names. specs/Live-Upgrades.md § Daemon
+  replacement: the store governs the daemon of one PID file, and a test or an
+  isolated =AH_HOME= runs a daemon of its own. A daemon must never take over
+  another live daemon's socket paths.
+
+* Direction
+
+  Two guards, either sufficient for the observed case:
+
+  - At startup, before replacing an existing socket file, a daemon connects
+    to it; if a listener answers, it refuses to start, naming the path and
+    the PID file whose daemon serves it.
+  - Default socket paths follow the PID file: a daemon whose PID file is not
+    the user's default one gets socket paths beside its PID file unless it is
+    given explicit ones.
+
+  Test: start the primary on the default paths, then a second daemon with
+  its own PID file and default socket paths; the second refuses, and the
+  primary's socket still answers.
