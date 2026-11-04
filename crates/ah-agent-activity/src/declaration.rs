@@ -67,7 +67,7 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
         resume_argv: "claude --resume {id}",
         idle_prompt: "❯ ",
         turn_end_report: Some("Stop hook"),
-        sub_agent_report: Some("SubagentStop hook"),
+        sub_agent_report: None,
         background_store: "background shells are relay keepers reparented to the supervisor",
         watcher_classes: "a non-relayed child shell of claude is a Monitor",
         observability: Observability {
@@ -84,7 +84,7 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
             rearms_background: false,
         }),
         tested_versions: &["2.1.312"],
-        quirks: "the harness blocks a standalone `sleep` in tool calls",
+        quirks: "the harness blocks a standalone `sleep` in tool calls. SubagentStop is the spec's unmeasured assumption, so no sub-agent report is declared until a scenario shows it. The turn-end signal is AH's awaiting-input state, fed by its Stop hook.",
     },
     LiveUpgradeDeclaration {
         agent: "codex",
@@ -203,4 +203,34 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
 /// The declaration of `agent`, if the spec names it.
 pub fn declaration_for(agent: &str) -> Option<&'static LiveUpgradeDeclaration> {
     DECLARATIONS.iter().find(|declaration| declaration.agent == agent)
+}
+
+/// The declaration of the agent a launch names with `--agent-software` (the
+/// software name the launcher passes, which is not always the declaration's
+/// name). `None` when the spec names no such agent.
+pub fn declaration_for_software(software: &str) -> Option<&'static LiveUpgradeDeclaration> {
+    let name = match software.trim().to_ascii_lowercase().as_str() {
+        "claude" | "claude-code" | "claude code" => "claude-code",
+        "codex" => "codex",
+        "grok" => "grok",
+        "opencode" | "open-code" => "opencode",
+        "agy" | "antigravity" | "anti-gravity" => "agy",
+        "amp" => "amp",
+        _ => return None,
+    };
+    declaration_for(name)
+}
+
+impl LiveUpgradeDeclaration {
+    /// The classes a capture may read for this agent: a class the declaration
+    /// does not observe is captured as unobservable.
+    pub fn capture_sources(&self) -> crate::CaptureSources {
+        crate::CaptureSources {
+            background: self.observability.background,
+            watchers: self.observability.watchers,
+            schedules: self.observability.schedules,
+            ui: true,
+            queued_input: self.observability.queued_input,
+        }
+    }
 }

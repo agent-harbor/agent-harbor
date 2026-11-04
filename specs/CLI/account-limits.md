@@ -7,7 +7,7 @@
 ---
 
 > **Status:** ⚠ Implemented (milestone AL42 in
-> [2026-10-21-Account-Limits-Dashboard.milestones.org](../../milestones/2026-10-21-Account-Limits-Dashboard.milestones.org),
+> [2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org](../../milestones/2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org),
 > operator decision of 2026-10-30; the verb itself is AL34's): the hub as the
 > source, the hub options, the exit statuses, `view`, and the dense table. Its
 > tests pass; the live check on the operator's workstation has not run yet.

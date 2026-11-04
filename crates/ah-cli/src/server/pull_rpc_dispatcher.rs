@@ -792,6 +792,11 @@ pub struct ExecuteAgentRequest<'a> {
     pub credential_files: &'a [AgentCredentialFile],
     pub credential_env: &'a [AgentCredentialEnv],
     pub output_files: &'a [String],
+    /// The session's server-assembled prompt, as the JSON
+    /// `ah_prompt_assembly::PromptSnapshot` document `ExecuteAgent` carries
+    /// (Enabled-Practices EP2); the executor delivers it to the agent
+    /// unchanged.
+    pub prompt_snapshot: Option<&'a str>,
 }
 
 /// Owned counterpart of [`ExecuteAgentRequest`].
@@ -813,6 +818,7 @@ pub struct OwnedExecuteAgentRequest {
     pub credential_files: Vec<AgentCredentialFile>,
     pub credential_env: Vec<AgentCredentialEnv>,
     pub output_files: Vec<String>,
+    pub prompt_snapshot: Option<String>,
 }
 
 impl OwnedExecuteAgentRequest {
@@ -829,6 +835,7 @@ impl OwnedExecuteAgentRequest {
             credential_files: request.credential_files.to_vec(),
             credential_env: request.credential_env.to_vec(),
             output_files: request.output_files.to_vec(),
+            prompt_snapshot: request.prompt_snapshot.map(ToString::to_string),
         }
     }
 
@@ -845,6 +852,7 @@ impl OwnedExecuteAgentRequest {
             credential_files: self.credential_files.as_slice(),
             credential_env: self.credential_env.as_slice(),
             output_files: self.output_files.as_slice(),
+            prompt_snapshot: self.prompt_snapshot.as_deref(),
         }
     }
 }
@@ -1198,6 +1206,7 @@ pub async fn dispatch(services: &dyn LocalServices, request: PullRpcRequest) -> 
             credential_reference: None,
             credential_projection: None,
             output_files,
+            prompt_snapshot,
         } => {
             let req = ExecuteAgentRequest {
                 session_id: session_id.as_deref(),
@@ -1211,6 +1220,7 @@ pub async fn dispatch(services: &dyn LocalServices, request: PullRpcRequest) -> 
                 credential_files: credential_files.as_slice(),
                 credential_env: credential_env.as_slice(),
                 output_files: output_files.as_slice(),
+                prompt_snapshot: prompt_snapshot.as_deref(),
             };
             match services.execute_agent(req).await {
                 Ok(p) => PullRpcResponse::AgentExited(p),
@@ -1846,6 +1856,7 @@ mod tests {
             credential_reference: reference.map(str::to_string),
             credential_projection: None,
             output_files: Vec::new(),
+            prompt_snapshot: None,
         }
     }
 
@@ -2204,6 +2215,7 @@ mod tests {
                 credential_reference: None,
                 credential_projection: None,
                 output_files: Vec::new(),
+                prompt_snapshot: None,
             },
         )
         .await;
@@ -2242,6 +2254,7 @@ mod tests {
             credential_reference: None,
             credential_projection: None,
             output_files: Vec::new(),
+            prompt_snapshot: None,
         };
         let peer_closed = async move {
             started.notified().await;
@@ -2285,6 +2298,7 @@ mod tests {
             credential_reference: None,
             credential_projection: None,
             output_files: Vec::new(),
+            prompt_snapshot: None,
         };
         let activity_for_task = activity.clone();
         let task = tokio::spawn(async move {

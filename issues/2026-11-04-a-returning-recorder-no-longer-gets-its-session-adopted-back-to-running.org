@@ -1,0 +1,103 @@
+#+TITLE: A returning recorder no longer gets its session adopted back to =running= after a daemon restart
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-04
+  :observed_in: CI =Rust tests | x86_64-linux= runs 41742045171 and 41772877444 (two different runners)
+  :area: crates/ah-server/src/recorder.rs (=RegisterSession= adoption), crates/ah-rest-server/src/handlers/sessions.rs (=reconcile_session_with_live_recorder_process=)
+  :spec: specs/Auto-Daemonization.md § Foreground reconnection, "Adoption"
+  :regressed_between: f077db27a5 (green) and 0c1b9169eb (first red)
+  :END:
+
+* Observed
+
+  =daemon_rest session_list_reconciles_running_recordings_after_daemon_restart=
+  fails, twice, on two different runners (16.2 s and 15.1 s, so not a
+  starvation artifact):
+
+  #+begin_example
+  Error: the returning recorder's session is listed running again
+  Caused by:
+      timed out waiting for session daemon-restart-stale-session to be running
+  #+end_example
+
+  The session's own record at the timeout, from the JUnit report:
+
+  #+begin_example
+  "status": "stopped",
+  "recent_events": [
+    {"type":"status","status":"running","timestamp":1793778040633},
+    {"type":"status","status":"stopped","timestamp":1793778043093}
+  ]
+  #+end_example
+
+  Running, then stopped 2.46 s later, and never running again.
+
+* What the test does, and what the spec says it should get
+
+  1. Registers =daemon-restart-stale-session= and drives it to =running=.
+  2. Drops the recorder's control stream.
+  3. Restarts the daemon. The test *expects* =stopped= here and gets it --
+     that assertion passes, and so does the one that the stale session must
+     not appear in =--status running=.
+  4. Connects a *returning* recorder to the restarted daemon's task-manager
+     socket and sends =RegisterSession { session_id, last_event_seq: 0 }=.
+  5. Expects the restarted daemon to adopt it and list it =running= again,
+     citing Auto-Daemonization.md § Foreground reconnection, "Adoption". Its
+     own comment: "Only the start stopped it: when its recorder does come
+     back, the restarted daemon adopts it and lists it running again".
+
+  Step 5 is what no longer happens.
+
+* What I established about the mechanism
+
+  The REST list's reconciliation cannot be what flips it, and cannot be what
+  blocks it either. =reconcile_session_with_live_recorder_process= raises a
+  *terminal* status to =Running= only when
+  =session_has_live_agent_record_process= finds a live =ah agent record= OS
+  process for the id, and it never lowers a status. The test's returning
+  recorder is a test process speaking IPC, not an =ah agent record= process,
+  so that path legitimately declines -- and since reconciliation only ever
+  upgrades, a session already marked =running= in the store would still have
+  listed as =running=.
+
+  So the store was never marked: the adoption on =RegisterSession= in
+  =crates/ah-server/src/recorder.rs= (the arm at =recorder.rs:447=) is where
+  this went, not the REST layer.
+
+* What I did not establish
+
+  Which change did it. Five commits in the window touch =recorder.rs=,
+  =session_adoption.rs= or =handlers/sessions.rs=, several of them part of
+  work still landing:
+
+  - =a96e989859= fix(daemon): never downgrade the current daemon, and keep it
+    out of agent trees -- adds =RECORDER_PROCESS_FILE= and a =RecorderProcess
+    { pid, start_ticks }= liveness check to =session_adoption.rs=. The most
+    suggestive of the five: a returning recorder after a restart *is* a new
+    process, so a liveness check against a recorded pid would decline exactly
+    this case. I did not confirm it reaches the =RegisterSession= path.
+  - =3711c45b5b= fix(server): record a non-zero agent exit as the session's
+    failure reason -- note that =reconcile_session_with_live_recorder_flag=
+    refuses to upgrade a =Failed= session by design, but the status observed
+    here is =stopped=, not =failed=.
+  - =a5d3c8c2d5= feat(webui): fleet sessions in the local WebUI (SHF M15)
+  - =eaed370e85= feat(activity): live signals, declarations, version probe
+  - =5d966fd91f= fix(activity): keep the SSZ session-event union compatible
+
+  I stopped here deliberately. Adoption semantics are entangled with the K2b
+  landing work, the hot-upgrade handover tests and the activity-signal change
+  all arriving in this same window, and a guess at the fix could break work in
+  flight that I cannot see the intent of. The diagnosis above is specific
+  enough to act on; the choice of remedy belongs to whoever owns § Foreground
+  reconnection.
+
+* For whoever picks this up
+
+  The question to answer first: should =RegisterSession= on a session the
+  startup grace has already marked =stopped= raise it back to =running= on its
+  own, or is it now expected to require a live recorder process -- in which
+  case this test encodes the old contract and the spec section wants
+  amending, and =daemon_rest.rs='s comment with it. One of the two has to
+  move; they currently disagree.

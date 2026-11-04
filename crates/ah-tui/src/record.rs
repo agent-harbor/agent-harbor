@@ -8699,6 +8699,28 @@ async fn record_anti_halting_event(
     }
 }
 
+/// The `SessionDeepResearchCompleted` event a recorder IPC notification
+/// records (`specs/Public-Telemetry-Badges.md` § "Deep research briefs"),
+/// attributed to the recording's own session. A recording without a session
+/// id has no session to attribute the brief to, so the notification is
+/// refused rather than recorded under an invented one.
+fn deep_research_event(
+    session_id: Option<&str>,
+    provider: ah_rest_api_contract::DeepResearchProvider,
+    brief_id: &str,
+    completed_at: u64,
+) -> std::result::Result<SessionEvent, String> {
+    let session_id = session_id
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| "this recording has no session to attribute the brief to".to_string())?;
+    Ok(SessionEvent::session_deep_research_completed(
+        session_id,
+        provider,
+        brief_id,
+        completed_at,
+    ))
+}
+
 async fn forward_passthrough_activity(
     feed: &mpsc::Sender<ah_recorder::passthrough_recorder::SessionEventFeed>,
     events: Option<&mpsc::Sender<SessionEvent>>,
@@ -9010,6 +9032,25 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             None => (args.command, args.args),
         };
 
+    // The recording's control connection to the task manager, which carries
+    // its terminal to the task manager's followers (the WebUI terminal panel,
+    // `/pty`) and their input back (`passthrough_control_bridge`).
+    let control_bridge = match (
+        args.task_manager_socket.as_ref(),
+        args.session_id.as_ref(),
+        args.session_socket.as_ref(),
+    ) {
+        (Some(task_manager_socket), Some(session_id), Some(session_socket)) => {
+            Some(crate::passthrough_control_bridge::BridgeConfig {
+                task_manager_socket: PathBuf::from(task_manager_socket),
+                session_id: session_id.clone(),
+                session_socket: PathBuf::from(session_socket),
+                pty_size: (pty_cols, pty_rows),
+            })
+        }
+        _ => None,
+    };
+
     // Configure the passthrough recorder
     let config = ah_recorder::passthrough_recorder::PassthroughRecorderConfig {
         before_teardown: args.session_id.clone().zip(args.before_teardown.clone()),
@@ -9128,8 +9169,16 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     let hook_feed = feed_tx.clone();
     let hook_events = event_forwarder.as_ref().map(|sink| sink.sender());
     let hook_stop = session_watcher_stop.clone();
+    let hook_observability = activity_observability(args.agent_software.as_deref());
+    // The session's activity record, shared by the hook task and the codex settle task (LU-M5).
+    let activity = std::sync::Arc::new(std::sync::Mutex::new(
+        ah_agent_activity::ActivityTracker::new(hook_observability),
+    ));
+    let hook_activity = activity.clone();
+    let hook_session_id = args.session_id.clone();
     let hook_task = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(100));
+        let activity = hook_activity;
         loop {
             tokio::select! {
                 _ = tick.tick() => if hook_stop.load(std::sync::atomic::Ordering::SeqCst) { break; },
@@ -9152,6 +9201,12 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                                 break;
                             }
                         }
+                        let signal = if awaiting_input {
+                            ah_agent_activity::Signal::Parked(ah_agent_activity::ParkKind::TurnEnded)
+                        } else {
+                            ah_agent_activity::Signal::TurnStarted
+                        };
+                        apply_activity_and_forward(&activity, signal, awaiting_input, &hook_feed, hook_events.as_ref()).await;
                         let response = match result {
                             Ok(()) => ah_recorder::ipc::Response::success(0, 0, ah_recorder::now_ns()),
                             Err(error) => ah_recorder::ipc::Response::error(error.to_string()),
@@ -9169,6 +9224,22 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                         let _ = response_tx.send(ah_recorder::ipc::Response::error(
                             "the passthrough recorder hosts no TUI injection; queued events stay queued".into(),
                         ));
+                    }
+                    Some(ah_recorder::ipc::IpcCommand::DeepResearchCompleted { provider, brief_id, completed_at, response_tx }) => {
+                        // A deep-research brief of this session
+                        // (Public-Telemetry-Badges), under the recorder's own
+                        // session id.
+                        let result = match deep_research_event(hook_session_id.as_deref(), provider, &brief_id, completed_at) {
+                            Ok(event) => forward_passthrough_session_event(&hook_feed, hook_events.as_ref(), event, EVENT_TAG_SESSION_INFO)
+                                .await
+                                .map_err(|error| error.to_string()),
+                            Err(reason) => Err(reason),
+                        };
+                        let response = match result {
+                            Ok(()) => ah_recorder::ipc::Response::success(0, 0, ah_recorder::now_ns()),
+                            Err(reason) => ah_recorder::ipc::Response::error(reason),
+                        };
+                        let _ = response_tx.send(response);
                     }
                     Some(ah_recorder::ipc::IpcCommand::Shutdown) | None => break,
                 }
@@ -9192,6 +9263,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                 let feed_tx = feed_tx.clone();
                 let structured_event_tx = event_forwarder.as_ref().map(|sink| sink.sender());
                 let anti_halting_input = anti_halting_input.clone();
+                let codex_activity = activity.clone();
                 watcher_forward_handle = Some(tokio::spawn(async move {
                     let mut agent_file_writes = ah_agents::AgentFileWrites::default();
                     // M12: the agent's own tool calls, file reads and the
@@ -9219,6 +9291,14 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                                             warn!(%error, "Failed to forward native turn settlement");
                                         }
                                     }
+                                    apply_activity_and_forward(
+                                        &codex_activity,
+                                        ah_agent_activity::Signal::Parked(ah_agent_activity::ParkKind::TurnEnded),
+                                        true,
+                                        &feed_tx,
+                                        structured_event_tx.as_ref(),
+                                    )
+                                    .await;
                                 }
                                 continue;
                             }
@@ -9363,8 +9443,15 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
 
     // Only the producers retain feed senders during finalization.
     drop(feed_tx);
+    let control_bridge_task =
+        control_bridge.map(|config| tokio::spawn(crate::passthrough_control_bridge::run(config)));
     // Run until completion.
     let recorder_result = recorder.run().await;
+    // The bridge ends with the session socket; give its link the time to
+    // deliver what is queued, but never hold the recording's exit for it.
+    if let Some(task) = control_bridge_task {
+        let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
+    }
     session_watcher_stop.store(true, std::sync::atomic::Ordering::SeqCst);
     hook_server.shutdown().await;
     let _ = hook_task.await;
@@ -10564,6 +10651,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         session_socket: args.session_socket.as_ref().map(PathBuf::from),
                         capability,
                         start_offset: 0,
+                        initial_size: Some((pty_cols, pty_rows)),
                     },
                     crate::recorder_control_link::InboundRoutes {
                         inject: tm_inject_tx.clone(),
@@ -11503,6 +11591,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     let mut direct_api_projector = ah_agents::NativeSessionApiProjector::default();
     let use_settle_heuristic = args.agent_software.as_deref() == Some("codex");
     let mut turn_settle = NativeTurnSettle::default();
+    // The session's activity record, fed by the heuristic settle and the question pipe (LU-M5).
+    let mut activity = ah_agent_activity::ActivityTracker::new(activity_observability(
+        args.agent_software.as_deref(),
+    ));
     // M11: the watched agent's own wording for a command it left running in
     // the background, read in its results only (none without a watcher).
     let mut background_launches = recorder_watcher_agent_type
@@ -12805,6 +12897,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 if use_settle_heuristic {
                     if let Some(events) = turn_settle.settled(std::time::Instant::now()) {
                         tui_injection.turn_ended(std::time::Instant::now());
+                        activity.apply(ah_agent_activity::Signal::Parked(ah_agent_activity::ParkKind::TurnEnded));
                         for event in events {
                             let _ = write_session_event_record(&session, &event, agent_event_idx, EVENT_TAG_AGENT_MESSAGE);
                             agent_event_idx = agent_event_idx.saturating_add(1);
@@ -12841,6 +12934,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 if let Some(pipe) = question_pipe.as_mut() {
                     for event in pipe.on_settled() {
                         debug!(?event, "native-TUI question pipe emitting lifecycle event");
+                        if let Some(signal) = signal_for_pipe_event(&event) {
+                            activity.apply(signal);
+                        }
                         if let Err(e) = send_sse_event(&mut daemon_client, event).await {
                             warn!("Failed to send native-TUI question event: {}", e);
                         }
@@ -13563,6 +13659,27 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 warn!(component = "ah-tui", operation = "tui_inject", %reason, "refused a TUI injection decision");
                                 ah_recorder::ipc::Response::error(reason)
                             }
+                        };
+                        let _ = response_tx.send(response);
+                    }
+                    Some(ah_recorder::ipc::IpcCommand::DeepResearchCompleted { provider, brief_id, completed_at, response_tx }) => {
+                        // A deep-research brief of this session
+                        // (Public-Telemetry-Badges): recorded with the
+                        // recorder's own session id, never one the sender
+                        // supplied.
+                        let response = match deep_research_event(args.session_id.as_deref(), provider, &brief_id, completed_at) {
+                            Ok(event) => {
+                                let written = write_session_event_record(&session, &event, agent_event_idx, EVENT_TAG_SESSION_INFO);
+                                agent_event_idx = agent_event_idx.saturating_add(1);
+                                match written {
+                                    Ok(()) => match send_sse_event(&mut daemon_client, event).await {
+                                        Ok(()) => ah_recorder::ipc::Response::success(0, session.current_byte_offset(), ah_recorder::now_ns()),
+                                        Err(error) => ah_recorder::ipc::Response::error(error.to_string()),
+                                    },
+                                    Err(error) => ah_recorder::ipc::Response::error(error.to_string()),
+                                }
+                            }
+                            Err(reason) => ah_recorder::ipc::Response::error(reason),
                         };
                         let _ = response_tx.send(response);
                     }
@@ -17347,10 +17464,11 @@ mod headless_pane_filter_tests {
     const PANE_RESTORE: &[u8] = b"\x1b[?1049l\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[r";
 
     /// An agent's output that draws two full-screen frames, and the recorded
-    /// terminal state it leaves, which has frame scrollback to dump.
+    /// terminal state it leaves, which has frame scrollback to dump. Frame lines
+    /// count toward the scrollback cap, so the cap must leave room for them.
     fn framed_agent() -> (&'static [u8], ah_recorder::TerminalState) {
         let output: &[u8] = b"\x1b[?1049h\x1b[HFRAME-ONE\r\n\x1b[HFRAME-TWO\x1b[?1049lANSWER\r\n";
-        let mut state = ah_recorder::TerminalState::new_with_scrollback(5, 40, 0);
+        let mut state = ah_recorder::TerminalState::new_with_scrollback(5, 40, 100);
         state.process_data(output);
         assert!(
             state.frame_scrollback_line_count() > 0,
@@ -18192,6 +18310,151 @@ mod native_session_lease_tests {
                 .expect("independent workspaces do not contend");
             assert!(plan.is_some(), "{name} must ingest natively");
             plans.push(plan);
+        }
+    }
+}
+
+/// The observability of the agent a recording names, from its live-upgrade
+/// declaration. An agent the spec does not name observes nothing, so its
+/// checkpoint is never reached on a guess (LU-M5).
+fn activity_observability(agent_software: Option<&str>) -> ah_agent_activity::Observability {
+    agent_software
+        .and_then(ah_agent_activity::declaration_for_software)
+        .map_or_else(ah_agent_activity::Observability::none, |declaration| {
+            declaration.observability
+        })
+}
+
+/// Applies one signal to the session's activity record, then forwards what the
+/// record now holds: a snapshot when `snapshot` is set (a turn's end, the
+/// checkpoint point), and every discrepancy logged since the last call (LU-M5).
+/// The lock is released before anything is awaited.
+async fn apply_activity_and_forward(
+    activity: &std::sync::Mutex<ah_agent_activity::ActivityTracker>,
+    signal: ah_agent_activity::Signal,
+    snapshot: bool,
+    feed: &mpsc::Sender<ah_recorder::passthrough_recorder::SessionEventFeed>,
+    events: Option<&mpsc::Sender<SessionEvent>>,
+) {
+    let (snapshot_json, discrepancies) = {
+        let mut tracker = activity.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        tracker.apply(signal);
+        let snapshot_json = snapshot.then(|| ah_agent_activity::snapshot_json(tracker.record()));
+        (snapshot_json, tracker.take_discrepancies())
+    };
+    let now = chrono::Utc::now().timestamp_millis() as u64;
+    if let Some(snapshot) = snapshot_json {
+        let event = SessionEvent::session_activity_observation(
+            ah_agent_activity::SNAPSHOT_EVENT,
+            snapshot,
+            now,
+        );
+        if let Err(error) = forward_passthrough_activity(feed, events, event).await {
+            warn!(%error, "Failed to forward the activity snapshot");
+        }
+    }
+    for discrepancy in discrepancies {
+        let payload = serde_json::to_string(&discrepancy).unwrap_or_default();
+        let event = SessionEvent::session_activity_observation(
+            ah_agent_activity::DISCREPANCY_EVENT,
+            payload,
+            now,
+        );
+        if let Err(error) = forward_passthrough_activity(feed, events, event).await {
+            warn!(%error, "Failed to forward an activity discrepancy");
+        }
+    }
+}
+
+/// The activity signal a native question pipe event means for the session's
+/// record (LU-M5): a question the agent is blocked on keeps its turn open, and a
+/// resume means the turn runs again.
+fn signal_for_pipe_event(event: &SessionEvent) -> Option<ah_agent_activity::Signal> {
+    match event {
+        SessionEvent::SessionAwaitingInputKind(kind)
+            if kind.kind == ah_rest_api_contract::AwaitingInputKind::QuestionPending =>
+        {
+            Some(ah_agent_activity::Signal::Parked(
+                ah_agent_activity::ParkKind::QuestionPending,
+            ))
+        }
+        SessionEvent::SessionResumed(_) => Some(ah_agent_activity::Signal::TurnStarted),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod activity_wiring_tests {
+    use super::*;
+
+    /// A native question parks the turn open; its resume reopens the turn. The
+    /// checkpoint is blocked by the question, and a question alone never reads as
+    /// a turn end (LU-M5).
+    #[test]
+    fn a_question_park_blocks_the_checkpoint_until_it_resumes() {
+        let mut activity =
+            ah_agent_activity::ActivityTracker::new(ah_agent_activity::Observability::all());
+        activity.apply(ah_agent_activity::Signal::TurnStarted);
+        activity.apply(ah_agent_activity::Signal::Screen(
+            ah_agent_activity::Ui::IdlePrompt,
+        ));
+
+        let park = SessionEvent::awaiting_input_pair(
+            "native-question:1",
+            ah_rest_api_contract::AwaitingInputKind::QuestionPending,
+            1_000,
+        );
+        let signal = signal_for_pipe_event(&park[1]).expect("a question park is a signal");
+        activity.apply(signal);
+        assert!(!ah_agent_activity::is_safe_checkpoint(activity.record()));
+
+        let resumed =
+            SessionEvent::session_resumed(ah_rest_api_contract::SessionDeliverer::Human, 2_000);
+        activity.apply(signal_for_pipe_event(&resumed).expect("a resume is a signal"));
+        assert_eq!(activity.record().turn, ah_agent_activity::Turn::Running);
+    }
+
+    /// Events the pipe emits that do not change the turn (the legacy park, the
+    /// question payload) send no signal.
+    #[test]
+    fn other_pipe_events_send_no_signal() {
+        let legacy = SessionEvent::session_awaiting_input("native-question:1", 1_000);
+        assert!(signal_for_pipe_event(&legacy).is_none());
+    }
+}
+
+#[cfg(test)]
+mod deep_research_event_tests {
+    use super::deep_research_event;
+    use ah_rest_api_contract::{DeepResearchProvider, SessionEvent};
+
+    /// A recorder IPC brief notification is recorded under the recording's
+    /// own session id, with the provider, the blinded id and the completion
+    /// time it carried; a recording with no session id refuses it.
+    #[test]
+    fn briefs_are_attributed_to_the_recordings_own_session() {
+        let brief_id = "c".repeat(64);
+        let event = deep_research_event(
+            Some("ses-recorded"),
+            DeepResearchProvider::ClaudeResearch,
+            &brief_id,
+            1_700_000_000,
+        )
+        .expect("an event for a recorded session");
+        let SessionEvent::SessionDeepResearchCompleted(event) = event else {
+            panic!("expected a deep-research event, got {event:?}");
+        };
+        assert_eq!(event.session_id, b"ses-recorded");
+        assert_eq!(event.provider, DeepResearchProvider::ClaudeResearch);
+        assert_eq!(event.brief_id, brief_id.as_bytes());
+        assert_eq!(event.completed_at, b"2023-11-14T22:13:20Z");
+        assert_eq!(event.timestamp, 1_700_000_000);
+
+        for missing in [None, Some("")] {
+            assert!(
+                deep_research_event(missing, DeepResearchProvider::Other, &brief_id, 1).is_err(),
+                "{missing:?}"
+            );
         }
     }
 }

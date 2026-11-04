@@ -354,8 +354,20 @@ Assistants must be able to discover:
   references, and user-approved OCR/vision summaries.
 - Voice call context: current transcript, partial utterance, VAD state, TTS
   playback state, selected ASR/TTS engines, and call lifecycle events.
-- Future eye-tracking signals: gaze target, dwell time, and attention shifts,
+- Eye-tracking signals: gaze target, dwell time, and attention shifts,
   only after an explicit opt-in capability and disclosure surface exists.
+  (☐ FES-AREQ8, stated by the developer on 2026-11-04: in continuous-listening
+  mode, voice input is correlated with eye-tracking data, so the user can
+  comment on what they are currently looking at or scrolling through.) A
+  front-end that tracks gaze reports **gaze context** for the moments an
+  utterance spans: timestamped records of the semantic object under the gaze
+  (the front-end's own identifier and kind for it, a short label, and a
+  reference the agent can resolve, such as a file and line or a resource URL),
+  dwell time and scroll movement. Mapping screen positions to semantic objects
+  is the front-end's job, because only it knows what it shows; Agent Harbor
+  receives semantic records, never raw gaze coordinates or camera frames. The
+  transcript and the gaze context of the same span reach the manager together,
+  and the routing decides what of it to cite, as for any other context.
 
 Assistants may intervene in active projects, tasks, and sessions through
 existing Agent Harbor orchestration APIs only inside consent boundaries:

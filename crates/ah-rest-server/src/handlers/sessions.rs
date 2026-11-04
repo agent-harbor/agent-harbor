@@ -298,7 +298,14 @@ pub(crate) async fn caller_may_address_session(
         // the org-only handler lookup. Single-user legacy recordings are the one
         // explicit non-row representation and are verified before proceeding.
         None if allow_unscoped_sessions(state) => {
-            legacy_session_material_exists(state, tenant_ctx, session_id).await
+            if legacy_session_material_exists(state, tenant_ctx, session_id).await? {
+                return Ok(true);
+            }
+            // Self-Hosted-Fleet M15: on the workstation's daemon, a session of
+            // one of its connected servers, which the session handlers answer
+            // through the daemon's fleet (`handlers::fleet_sessions`); every
+            // other session route still finds no such session here.
+            Ok(fleet_session_of(state, session_id).is_some())
         }
         None => Ok(false),
         Some(Some(owning_team)) => {
@@ -1244,6 +1251,10 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::InvestigationVerdict(_) => "investigation_verdict",
         SessionEvent::SessionActivityObservation(_) => "session_activity_observation",
         SessionEvent::SessionAwaitingInputKind(_) => "session_awaiting_input_kind",
+        SessionEvent::SessionGitCommitAttributed(_) => "session_git_commit_attributed",
+        SessionEvent::SessionPullRequestAttributed(_) => "session_pull_request_attributed",
+        SessionEvent::SessionRepoInventorySample(_) => "session_repo_inventory_sample",
+        SessionEvent::SessionDeepResearchCompleted(_) => "session_deep_research_completed",
     }
 }
 
@@ -1426,6 +1437,25 @@ fn event_label(event: &SessionEvent) -> String {
         ),
         SessionEvent::SessionAwaitingInputKind(event) => {
             format!("Session awaiting input kind: {:?}", event.kind)
+        }
+        // Badge attribution labels carry counts only: never a repository
+        // name, a commit message or a fingerprint.
+        SessionEvent::SessionGitCommitAttributed(event) => format!(
+            "Commit attributed: +{} / -{} lines",
+            event.lines_added, event.lines_removed
+        ),
+        SessionEvent::SessionPullRequestAttributed(event) => format!(
+            "Pull request attributed: {} #{} {}",
+            event.forge_kind.as_str(),
+            event.pr_number,
+            event.state.as_str()
+        ),
+        SessionEvent::SessionRepoInventorySample(event) => format!(
+            "Repository inventory: {} code lines, {} doc lines, {} tests",
+            event.tracked_code_loc, event.tracked_doc_loc, event.tracked_test_count
+        ),
+        SessionEvent::SessionDeepResearchCompleted(event) => {
+            format!("Deep research brief completed: {}", event.provider.as_str())
         }
         SessionEvent::InvestigationVerdict(event) => format!(
             "Silence investigation: {}{}",
@@ -1860,6 +1890,22 @@ pub(crate) async fn require_tenant_session(
     }
 
     Err(ServerError::SessionNotFound(session_id.to_string()))
+}
+
+/// Self-Hosted-Fleet M15: the daemon's fleet and its session `session_id`,
+/// when this server does not hold the session itself but one of its connected
+/// servers does (see [`crate::handlers::fleet_sessions`]). Callers ask only
+/// after the local lookup answered "not found".
+fn fleet_session_of(
+    state: &AppState,
+    session_id: &str,
+) -> Option<(
+    Arc<dyn crate::fleet_upstream::FleetUpstream>,
+    crate::fleet_upstream::FleetSession,
+)> {
+    let upstream = crate::handlers::fleet_sessions::upstream(state)?;
+    let entry = crate::handlers::fleet_sessions::find_fleet_session(upstream.as_ref(), session_id)?;
+    Some((upstream, entry))
 }
 
 /// Resolve an executor route after the caller has already established that
@@ -3658,9 +3704,16 @@ pub(crate) async fn place_hosted_session(
         }
         None => None,
     };
+    // A session whose role the server assembles a prompt for runs only where
+    // the executor delivers it (Enabled-Practices EP2).
+    let required_features = crate::hosted_placement::prompt_snapshot_requirements(
+        &spec.internal.session.task.labels,
+        &spec.internal.session.agent.agent.software.to_string(),
+    );
     let query = crate::hosted_placement::PlacementQuery {
         team: spec.team.as_ref().map(ah_local_db::TeamId::as_str),
         preferred_executor: preferred.as_deref(),
+        required_features: &required_features,
         owner_user: spec.owner_user.as_deref(),
         ..Default::default()
     };
@@ -3688,6 +3741,8 @@ pub(crate) async fn place_hosted_session(
             team: spec.team,
             executor_id,
             request: execute,
+            extras_request: None,
+            workspace_uid: None,
         },
     )
     .await
@@ -4160,6 +4215,26 @@ pub async fn list_sessions(
         &persisted_legacy_ids,
         &mut filtered_sessions,
     );
+    // Self-Hosted-Fleet M15: on the workstation's daemon, the sessions of its
+    // connected servers, from its lifecycle index, with their origin. Added
+    // before sorting and paging like the legacy recordings above: the page is
+    // a window over local and fleet sessions together, and the store's prefix
+    // still holds every local session that window can show.
+    let fleet_candidates = crate::handlers::fleet_sessions::fleet_session_ids(&state, &filters);
+    let local_fleet_ids = if fleet_candidates.is_empty() {
+        HashSet::new()
+    } else {
+        state
+            .session_store
+            .existing_session_ids_for_team(&fleet_candidates, &org_id, team, allow_unscoped)
+            .await?
+    };
+    let appended_fleet = crate::handlers::fleet_sessions::append_fleet_sessions(
+        &state,
+        &filters,
+        &local_fleet_ids,
+        &mut filtered_sessions,
+    );
     sort_sessions_newest_first(&mut filtered_sessions);
 
     let removed_store_candidates =
@@ -4171,6 +4246,7 @@ pub async fn list_sessions(
             .total
             .saturating_sub(removed_store_candidates)
             .saturating_add(appended_legacy)
+            .saturating_add(appended_fleet)
     };
     let (start, end, next_page) = session_list_page_window(&filters, total)?;
     filtered_sessions = filtered_sessions[start..end].to_vec();
@@ -4598,7 +4674,22 @@ pub async fn get_session(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> ServerResult<Json<SessionView>> {
-    let mut internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let mut internal_session = match require_tenant_session(&state, &tenant_ctx, &session_id).await
+    {
+        Ok(session) => session,
+        // Self-Hosted-Fleet M15: a session of one of the daemon's connected
+        // servers, as that server reports it, with its origin.
+        Err(ServerError::SessionNotFound(missing)) => {
+            if let Some((upstream, entry)) = fleet_session_of(&state, &session_id) {
+                let session =
+                    crate::handlers::fleet_sessions::fleet_session_view(upstream.as_ref(), &entry)
+                        .await;
+                return Ok(Json(SessionView::new(session)));
+            }
+            return Err(ServerError::SessionNotFound(missing));
+        }
+        Err(error) => return Err(error),
+    };
     if allow_unscoped_sessions(&state)
         && internal_session.session.status == SessionStatus::Failed
         && internal_session.session.activity.failure_reason.is_none()
@@ -4625,7 +4716,39 @@ pub async fn get_session(
     // session (Session-Lifecycle M0). A dormant session resolved here is fully
     // addressable; clients deserializing a bare `Session` ignore the extra
     // `liveness` field (it is `#[serde(flatten)]`ed).
-    Ok(Json(SessionView::new(internal_session.session)))
+    // A session another machine's daemon registered names that daemon
+    // (`specs/Fleet-Observability.md` D6). Only such a session withholds
+    // anything (only `direct_sessions::runtime_config` sets `withheld`; the
+    // record's round trip keeps it), so no other session pays for the extra
+    // read. The origin
+    // is supplementary: a failed read leaves it out rather than failing the
+    // whole answer.
+    let origin = if internal_session.session.withheld.is_empty() {
+        None
+    } else {
+        use ah_local_db::models::SessionStore as DbSessionStore;
+        match DbSessionStore::for_database(state.db.as_ref(), &tenant_ctx)
+            .get(&session_id)
+            .await
+        {
+            Ok(record) => record.and_then(|record| {
+                super::direct_sessions::stored_origin(record.runtime_config.as_deref())
+            }),
+            Err(error) => {
+                tracing::warn!(
+                    session_id = %session_id,
+                    error = %format!("{error:#}"),
+                    "cannot read a direct session's origin; answering without it"
+                );
+                None
+            }
+        }
+    };
+    let view = SessionView::new(internal_session.session);
+    Ok(Json(match origin {
+        Some(origin) => view.with_origin(origin),
+        None => view,
+    }))
 }
 
 /// Why a branch is being created, and therefore what it owes (M35).
@@ -5159,6 +5282,8 @@ async fn create_hosted_session_branch(
             team: parent_team,
             executor_id: workspace.executor_id().to_string(),
             request: execute,
+            extras_request: None,
+            workspace_uid: None,
         },
     )
     .await?;
@@ -11891,7 +12016,20 @@ pub async fn stream_session_events(
     headers: HeaderMap,
 ) -> ServerResult<Sse<SessionSseStream>> {
     tracing::info!(session_id = %session_id, "SSE: stream_session_events called");
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    match require_tenant_session(&state, &tenant_ctx, &session_id).await {
+        Ok(_) => {}
+        // Self-Hosted-Fleet M15: a fleet session's status, from the daemon's
+        // lifecycle index.
+        Err(ServerError::SessionNotFound(missing)) => {
+            return match fleet_session_of(&state, &session_id) {
+                Some((upstream, entry)) => Ok(
+                    crate::handlers::fleet_sessions::fleet_session_events(upstream, entry),
+                ),
+                None => Err(ServerError::SessionNotFound(missing)),
+            };
+        }
+        Err(error) => return Err(error),
+    }
 
     let after = session_event_resume_cursor(&query, &headers);
     // Session-Sharing M4: a shared/grantee view (`?view=shared`) has its content
@@ -12104,18 +12242,27 @@ pub async fn stream_session_pty(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> ServerResult<Sse<SessionSseStream>> {
-    let session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let session = match require_tenant_session(&state, &tenant_ctx, &session_id).await {
+        Ok(session) => session,
+        // Self-Hosted-Fleet M15: a fleet session's PTY stream, relayed from
+        // its server with the session raised to its full stream (how the
+        // terminal panel plays an ended fleet session).
+        Err(ServerError::SessionNotFound(missing)) => {
+            return match fleet_session_of(&state, &session_id) {
+                Some((upstream, entry)) => {
+                    crate::handlers::fleet_sessions::fleet_session_pty(upstream.as_ref(), &entry)
+                }
+                None => Err(ServerError::SessionNotFound(missing)),
+            };
+        }
+        Err(error) => return Err(error),
+    };
     let controller = state
         .task_controller
         .as_ref()
         .ok_or_else(|| ServerError::NotImplemented("PTY streaming not available".into()))?;
 
-    let recording = match state.config.recordings_dir.as_ref() {
-        Some(recordings_dir) => {
-            crate::handlers::recording_rpc::held_recording_path(recordings_dir, &session_id)?
-        }
-        None => None,
-    };
+    let recording = session_recording_path(&state, &session_id)?;
 
     let stream = crate::pty_stream::PtyStream::open(
         Arc::clone(controller),
@@ -12189,25 +12336,112 @@ impl TerminalWsQuery {
     }
 
     /// The viewport to advertise, defaulting to the conventional terminal size.
-    fn viewport(&self) -> (u16, u16) {
+    pub(crate) fn viewport(&self) -> (u16, u16) {
         (
             self.cols.unwrap_or(80).max(1),
             self.rows.unwrap_or(24).max(1),
         )
     }
 
-    fn is_observer(&self) -> bool {
+    pub(crate) fn is_observer(&self) -> bool {
         let truthy = |v: &Option<String>| {
             matches!(
                 v.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref(),
                 Some("1") | Some("true") | Some("yes") | Some("observer") | Some("readonly")
             )
         };
-        matches!(
-            self.mode.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref(),
-            Some("observer") | Some("readonly") | Some("read-only")
-        ) || truthy(&self.observer)
-            || truthy(&self.readonly)
+        let mode_is_read_only = match self.mode.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
+            None => false,
+            // `auto` is resolved to one of the others before anything asks
+            // (`resolve_auto_mode`); an unresolved one must not grant input.
+            Some(mode) => !matches!(mode.as_str(), "" | "rw" | "readwrite" | "read-write"),
+        };
+        mode_is_read_only || truthy(&self.observer) || truthy(&self.readonly)
+    }
+
+    /// Whether the client asked for `mode=auto`: read-write if the caller may
+    /// type, else read-only (API.md § "Attach Session Terminal").
+    fn is_auto(&self) -> bool {
+        self.mode
+            .as_deref()
+            .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("auto"))
+    }
+
+    /// Settle `mode=auto` to the mode it resolved to.
+    fn settle_mode(&mut self, mode: ah_passthrough_protocol::attach::AttachMode) {
+        use ah_passthrough_protocol::attach::AttachMode;
+        self.mode = Some(
+            match mode {
+                AttachMode::ReadWrite => "rw",
+                AttachMode::ReadOnly => "observer",
+            }
+            .to_string(),
+        );
+    }
+
+    /// The backlog the client asked for, as far as the local path serves it:
+    /// the screen snapshot unless it asked for none or for a byte count.
+    fn wants_screen_snapshot(&self) -> bool {
+        match self.backlog.as_deref().map(str::trim) {
+            None | Some("") | Some("screen") => true,
+            Some(_) => false,
+        }
+    }
+
+    fn wants_no_backlog(&self) -> bool {
+        self.backlog.as_deref().map(str::trim) == Some("none")
+    }
+}
+
+/// The reason a `mode=auto` attachment of a caller without
+/// `executor.attach_terminal` is read-only, shown by the terminal panel.
+pub const AUTO_READ_ONLY_REASON: &str = "You can watch this session; typing into it requires the executor.attach_terminal \
+     permission.";
+
+/// Resolve `mode=auto` for a caller with `grants`: read-write when it may
+/// type, else read-only, with the reason to show. A caller that may not even
+/// watch is resolved to read-only too, and the ordinary gate then refuses it.
+fn resolve_auto_mode(
+    grants: &ah_passthrough_protocol::attach_authz::AttachGrants,
+) -> (
+    ah_passthrough_protocol::attach::AttachMode,
+    Option<&'static str>,
+) {
+    use ah_passthrough_protocol::attach::AttachMode;
+    if grants.attach_terminal {
+        (AttachMode::ReadWrite, None)
+    } else {
+        (AttachMode::ReadOnly, Some(AUTO_READ_ONLY_REASON))
+    }
+}
+
+/// Test hook for [`resolve_auto_mode`] composed with a membership role, the
+/// composition the handler performs.
+pub fn resolve_auto_mode_for_role_for_test(
+    role: Option<&str>,
+) -> (
+    ah_passthrough_protocol::attach::AttachMode,
+    Option<&'static str>,
+) {
+    resolve_auto_mode(&attach_grants_for_role_for_test(role))
+}
+
+/// The `hello` frame of the JSON framing: the mode the attachment was
+/// granted, and why it is read-only when it is.
+pub(crate) fn terminal_hello(read_only: bool, reason: Option<&str>) -> WsMessage {
+    let mut hello = json!({ "type": "hello", "mode": if read_only { "ro" } else { "rw" } });
+    if let Some(reason) = reason.filter(|_| read_only) {
+        hello["reason"] = json!(reason);
+    }
+    WsMessage::Text(hello.to_string())
+}
+
+/// Send `hello` (JSON framing only) on a freshly upgraded socket; `false` when
+/// the client is already gone.
+async fn greet(socket: &mut WebSocket, hello: &Option<WsMessage>) -> bool {
+    match hello {
+        Some(hello) => socket.send(hello.clone()).await.is_ok(),
+        None => true,
     }
 }
 
@@ -12242,10 +12476,47 @@ pub async fn stream_session_terminal(
     Extension(principal): Extension<crate::middleware::tenant::AuthenticatedTenantPrincipal>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
-    Query(query): Query<TerminalWsQuery>,
+    Query(mut query): Query<TerminalWsQuery>,
     ws: WebSocketUpgrade,
 ) -> ServerResult<Response> {
-    let session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let auto = query.is_auto();
+    let session = match require_tenant_session(&state, &tenant_ctx, &session_id).await {
+        Ok(session) => session,
+        // Self-Hosted-Fleet M15: a session of one of the daemon's connected
+        // servers is attached through the daemon's connection to it, with the
+        // catalog entry's credential; that server decides who may type.
+        Err(ServerError::SessionNotFound(missing)) => {
+            return match fleet_session_of(&state, &session_id) {
+                Some((upstream, entry)) => {
+                    // `auto` asks that server to type (explicit read-only
+                    // flags still apply); see `fleet_terminal_response`.
+                    if auto {
+                        query.settle_mode(ah_passthrough_protocol::attach::AttachMode::ReadWrite);
+                    }
+                    crate::handlers::fleet_sessions::fleet_terminal_response(
+                        upstream.as_ref(),
+                        &entry,
+                        &query,
+                        auto,
+                        ws,
+                    )
+                    .await
+                }
+                None => Err(ServerError::SessionNotFound(missing)),
+            };
+        }
+        Err(error) => return Err(error),
+    };
+
+    // `mode=auto` (the WebUI panel): type if this caller may, else watch. It
+    // is settled here, before the gate, so everything after sees an ordinary
+    // `rw` or `observer` request.
+    let mut read_only_reason = None;
+    if auto {
+        let (mode, reason) = resolve_auto_mode(&attach_grants_for_role(principal.role.as_deref()));
+        query.settle_mode(mode);
+        read_only_reason = reason;
+    }
 
     // Fleet-Connect M10: watching is not controlling.
     //
@@ -12254,6 +12525,12 @@ pub async fn stream_session_terminal(
     // asked only the first would let anyone who can audit an agent also steer
     // it.
     gate_attach_permission(&state, &tenant_ctx, &principal, &session, &query).await?;
+
+    let can_inject = !query.is_observer();
+    let binary_framing = query.is_binary_framing();
+    // The JSON framing opens with the granted mode (API.md § "Attach Session
+    // Terminal"); the binary framing carries the follower protocol only.
+    let hello = (!binary_framing).then(|| terminal_hello(!can_inject, read_only_reason));
 
     // Self-Hosted-Fleet M20: a direct session runs on the machine that
     // registered it, and is attached over that machine's reverse stream
@@ -12289,9 +12566,10 @@ pub async fn stream_session_terminal(
                 return Ok(crate::handlers::direct_sessions::origin_unreachable_response(&err));
             }
         };
-        let can_inject = !query.is_observer();
-        return Ok(ws.on_upgrade(move |socket| async move {
-            relay_terminal_ws_direct(socket, attached, can_inject).await;
+        return Ok(ws.on_upgrade(move |mut socket| async move {
+            if greet(&mut socket, &hello).await {
+                relay_terminal_ws_direct(socket, attached, can_inject, binary_framing).await;
+            }
         }));
     }
 
@@ -12309,9 +12587,10 @@ pub async fn stream_session_terminal(
         Err(refusal) => return Ok(refusal),
         Ok(None) => {}
         Ok(Some(attached)) => {
-            let can_inject = !query.is_observer();
-            return Ok(ws.on_upgrade(move |socket| async move {
-                relay_terminal_ws_remote(socket, attached, can_inject).await;
+            return Ok(ws.on_upgrade(move |mut socket| async move {
+                if greet(&mut socket, &hello).await {
+                    relay_terminal_ws_remote(socket, attached, can_inject, binary_framing).await;
+                }
             }));
         }
     }
@@ -12322,13 +12601,45 @@ pub async fn stream_session_terminal(
         .ok_or_else(|| ServerError::NotImplemented("terminal streaming not available".into()))?
         .clone();
 
-    let (backlog, receiver) = controller.subscribe_pty(&session_id).await.map_err(|_| {
-        ServerError::NotImplemented("terminal streaming not available for this session".into())
-    })?;
-
-    let can_inject = !query.is_observer();
-
-    let binary_framing = query.is_binary_framing();
+    // The backlog. The JSON framing (the browser panel) is painted from a
+    // screen snapshot unless it asked for none or for a byte count (which
+    // only the remote path slices). The binary framing (`ah session attach`)
+    // keeps the retained frames: its viewer repaints the user's own
+    // terminal, and how it does so is Live-Upgrades LU-M3's (a snapshot
+    // starts with a full terminal reset).
+    let not_available =
+        |_| ServerError::NotImplemented("terminal streaming not available for this session".into());
+    let resync = if query.wants_screen_snapshot() && !binary_framing {
+        Some(ScreenResync {
+            recording: session_recording_path(&state, &session_id)?,
+        })
+    } else {
+        None
+    };
+    let start = match &resync {
+        Some(resync) => crate::terminal_snapshot::subscribe_screen(
+            controller.as_ref(),
+            &session_id,
+            resync.recording.clone(),
+        )
+        .await
+        .map_err(not_available)?,
+        None => {
+            let (backlog, receiver) =
+                controller.subscribe_pty(&session_id).await.map_err(not_available)?;
+            crate::terminal_snapshot::ScreenBacklog {
+                backlog: if query.wants_no_backlog() {
+                    Vec::new()
+                } else {
+                    backlog
+                },
+                painted: false,
+                offset: None,
+                skip: 0,
+                receiver,
+            }
+        }
+    };
 
     // Listed among the session's attachments for as long as the socket lives.
     let presence = state.session_presence.attach(
@@ -12341,25 +12652,47 @@ pub async fn stream_session_terminal(
         false,
     );
 
-    Ok(ws.on_upgrade(move |socket| async move {
+    Ok(ws.on_upgrade(move |mut socket| async move {
         let _presence = presence;
+        if !greet(&mut socket, &hello).await {
+            return;
+        }
         if binary_framing {
             relay_terminal_ws_binary(
-                socket, controller, session_id, backlog, receiver, can_inject,
+                socket,
+                controller,
+                session_id,
+                start.backlog,
+                start.receiver,
+                can_inject,
             )
             .await;
         } else {
-            relay_terminal_ws(
-                socket, controller, session_id, backlog, receiver, can_inject,
-            )
-            .await;
+            relay_terminal_ws(socket, controller, session_id, start, can_inject, resync).await;
         }
     }))
 }
 
+/// The session's `recording.ahr` this server holds, if any — the source of
+/// what precedes the in-memory backlog (`/pty`, the screen snapshot).
+fn session_recording_path(state: &AppState, session_id: &str) -> ServerResult<Option<PathBuf>> {
+    match state.config.recordings_dir.as_ref() {
+        Some(recordings_dir) => {
+            crate::handlers::recording_rpc::held_recording_path(recordings_dir, session_id)
+        }
+        None => Ok(None),
+    }
+}
+
+/// How a JSON follower that fell behind the live stream is brought back: a
+/// fresh screen snapshot, painted over what it shows, instead of a gap.
+struct ScreenResync {
+    recording: Option<PathBuf>,
+}
+
 /// Serialize a PTY frame to the text JSON envelope the xterm.js client consumes.
 /// Returns `None` for frames the terminal panel does not render.
-fn pty_to_ws_message(msg: &TaskManagerMessage) -> Option<WsMessage> {
+pub(crate) fn pty_to_ws_message(msg: &TaskManagerMessage) -> Option<WsMessage> {
     let payload = match msg {
         TaskManagerMessage::PtyData(bytes) => {
             json!({ "type": "pty", "encoding": "base64", "data": B64.encode(bytes) })
@@ -12503,17 +12836,7 @@ async fn gate_attach_permission(
         AttachMode::ReadWrite
     };
 
-    let role = principal.role.as_deref();
-    let grants = AttachGrants {
-        read_logs: role_grants_permission(
-            role,
-            ah_platform_api::middleware::Permission::ReadSessionLogs,
-        ),
-        attach_terminal: role_grants_permission(
-            role,
-            ah_platform_api::middleware::Permission::AttachTerminal,
-        ),
-    };
+    let grants: AttachGrants = attach_grants_for_role(principal.role.as_deref());
 
     // The session reached here through `require_tenant_session`, so it is this
     // tenant's and it is live as far as this server knows. Reachability is
@@ -12609,6 +12932,13 @@ fn role_grants_permission(
 /// grants → decision — and a test that built its own `AttachGrants` would
 /// assert its own copy of the matrix rather than the one the handler reads.
 pub fn attach_grants_for_role_for_test(
+    role: Option<&str>,
+) -> ah_passthrough_protocol::attach_authz::AttachGrants {
+    attach_grants_for_role(role)
+}
+
+/// The grants a membership role carries for attachment.
+fn attach_grants_for_role(
     role: Option<&str>,
 ) -> ah_passthrough_protocol::attach_authz::AttachGrants {
     ah_passthrough_protocol::attach_authz::AttachGrants {
@@ -12800,7 +13130,7 @@ async fn open_remote_attach(
 /// Only the 4-byte prefix is read; the body crosses untouched. This is what
 /// makes one WebSocket message carry exactly one frame, so a client needs the
 /// same reassembly for a remote session as for a local one.
-fn take_leading_frame(carried: &mut Vec<u8>) -> Option<Vec<u8>> {
+pub(crate) fn take_leading_frame(carried: &mut Vec<u8>) -> Option<Vec<u8>> {
     if carried.len() < 4 {
         return None;
     }
@@ -12859,6 +13189,7 @@ async fn relay_terminal_ws_remote(
     socket: WebSocket,
     attached: ah_connectivity::attach_client::AttachedStream,
     can_inject: bool,
+    binary: bool,
 ) {
     let ah_connectivity::attach_client::AttachedStream {
         mut send,
@@ -12875,7 +13206,10 @@ async fn relay_terminal_ws_remote(
         let mut carried = leading;
         loop {
             while let Some(frame) = take_leading_frame(&mut carried) {
-                if ws_tx.send(WsMessage::Binary(frame)).await.is_err() {
+                let Some(message) = downstream_message(frame, binary) else {
+                    continue;
+                };
+                if ws_tx.send(message).await.is_err() {
                     return;
                 }
             }
@@ -12889,21 +13223,15 @@ async fn relay_terminal_ws_remote(
 
     let upstream = async move {
         while let Some(Ok(message)) = ws_rx.next().await {
-            let bytes = match message {
-                WsMessage::Binary(bytes) => bytes,
-                WsMessage::Close(_) => break,
-                // As on the local binary path, a text frame here means the
-                // client picked the wrong framing; guessing would corrupt the
-                // stream for every frame after it.
-                _ => continue,
+            // Read-only is enforced here, at the executor, and at the edge: a
+            // read-only viewer has nothing to say that the session needs to
+            // hear. A message of the other framing is skipped, as guessing
+            // would corrupt the stream for every frame after it.
+            let bytes = match upstream_step(message, can_inject, binary) {
+                UpstreamStep::Close => break,
+                UpstreamStep::Skip => continue,
+                UpstreamStep::Write(bytes) => bytes,
             };
-            // Read-only is enforced here, at the executor, and at the edge.
-            // Dropping the whole upstream rather than filtering by variant
-            // keeps this path free of frame inspection: a read-only viewer
-            // has nothing to say that the session needs to hear.
-            if !can_inject {
-                continue;
-            }
             if send.write_all(&bytes).await.is_err() {
                 break;
             }
@@ -12930,6 +13258,7 @@ async fn relay_terminal_ws_direct(
     socket: WebSocket,
     attached: crate::daemon_channel::DirectAttachment,
     can_inject: bool,
+    binary: bool,
 ) {
     let crate::daemon_channel::DirectAttachment {
         ok: _,
@@ -12944,7 +13273,10 @@ async fn relay_terminal_ws_direct(
         let mut carried = leading;
         loop {
             while let Some(frame) = take_leading_frame(&mut carried) {
-                if ws_tx.send(WsMessage::Binary(frame)).await.is_err() {
+                let Some(message) = downstream_message(frame, binary) else {
+                    continue;
+                };
+                if ws_tx.send(message).await.is_err() {
                     return;
                 }
             }
@@ -12960,14 +13292,11 @@ async fn relay_terminal_ws_direct(
 
     let upstream = async move {
         while let Some(Ok(message)) = ws_rx.next().await {
-            let bytes = match message {
-                WsMessage::Binary(bytes) => bytes,
-                WsMessage::Close(_) => break,
-                _ => continue,
+            let bytes = match upstream_step(message, can_inject, binary) {
+                UpstreamStep::Close => break,
+                UpstreamStep::Skip => continue,
+                UpstreamStep::Write(bytes) => bytes,
             };
-            if !can_inject {
-                continue;
-            }
             if !input.send(&bytes) {
                 break;
             }
@@ -12982,6 +13311,55 @@ async fn relay_terminal_ws_direct(
     }
     // Ends the daemon's POST.
     let _ = done.send(());
+}
+
+/// One follower frame (length-prefixed) as the WebSocket message of the
+/// client's framing: the frame itself for `framing=binary`, else its JSON
+/// envelope, or nothing for a frame the JSON envelope does not render. Shared
+/// by every relay that pumps a session socket's frames, so a session reached
+/// on another machine reads exactly like a local one in the browser.
+pub(crate) fn downstream_message(frame: Vec<u8>, binary: bool) -> Option<WsMessage> {
+    if binary {
+        Some(WsMessage::Binary(frame))
+    } else {
+        decode_framed(&frame).as_ref().and_then(pty_to_ws_message)
+    }
+}
+
+/// What a relay to a session socket does with one WebSocket message from the
+/// client.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum UpstreamStep {
+    /// The client closed the socket: end the relay.
+    Close,
+    /// Nothing reaches the session.
+    Skip,
+    /// Write these session-socket bytes (one length-prefixed frame).
+    Write(Vec<u8>),
+}
+
+/// Decide what one client message sends up a session socket.
+///
+/// A read-only viewer sends nothing at all. With `binary` framing a binary
+/// message is a whole frame, passed on; otherwise a text message is the JSON
+/// envelope (`input`, `resize`). A message of the other framing is skipped:
+/// guessing would corrupt the stream.
+pub(crate) fn upstream_step(message: WsMessage, can_inject: bool, binary: bool) -> UpstreamStep {
+    match message {
+        WsMessage::Close(_) => UpstreamStep::Close,
+        _ if !can_inject => UpstreamStep::Skip,
+        WsMessage::Binary(bytes) if binary => UpstreamStep::Write(bytes),
+        WsMessage::Text(text) if !binary => match parse_terminal_ws_text(&text) {
+            Some(TerminalWsInput::Input(bytes)) => UpstreamStep::Write(
+                TaskManagerMessage::InjectInput(bytes).to_length_prefixed_bytes(),
+            ),
+            Some(TerminalWsInput::Resize { cols, rows }) => UpstreamStep::Write(
+                TaskManagerMessage::PtyResize((cols, rows)).to_length_prefixed_bytes(),
+            ),
+            None => UpstreamStep::Skip,
+        },
+        _ => UpstreamStep::Skip,
+    }
 }
 
 /// Test hook for [`pty_to_sse`].
@@ -13020,7 +13398,7 @@ fn framed_bytes(msg: &TaskManagerMessage) -> Vec<u8> {
 }
 
 /// Decode one length-prefixed frame, or `None` when it is malformed.
-fn decode_framed(bytes: &[u8]) -> Option<TaskManagerMessage> {
+pub(crate) fn decode_framed(bytes: &[u8]) -> Option<TaskManagerMessage> {
     use ssz::Decode;
     if bytes.len() < 4 {
         return None;
@@ -13037,39 +13415,89 @@ async fn relay_terminal_ws(
     socket: WebSocket,
     controller: Arc<dyn crate::dependencies::TaskController>,
     session_id: String,
-    backlog: Vec<TaskManagerMessage>,
-    mut receiver: tokio::sync::broadcast::Receiver<TaskManagerMessage>,
+    start: crate::terminal_snapshot::ScreenBacklog,
     can_inject: bool,
+    resync: Option<ScreenResync>,
 ) {
     let (mut ws_tx, mut ws_rx) = socket.split();
 
-    // Outbound: flush backlog, then follow the live broadcast.
+    // Outbound: the backlog (a snapshot, or the retained frames), then the
+    // live broadcast.
     let outbound_session = session_id.clone();
+    let outbound_controller = Arc::clone(&controller);
     let outbound = async move {
-        for msg in backlog {
-            if let Some(frame) = pty_to_ws_message(&msg) {
-                if ws_tx.send(frame).await.is_err() {
-                    return;
-                }
-            }
+        let crate::terminal_snapshot::ScreenBacklog {
+            backlog,
+            painted,
+            offset,
+            skip,
+            mut receiver,
+        } = start;
+        if !send_terminal_start(&mut ws_tx, backlog, painted, offset, false).await {
+            return;
         }
+        let mut resent = crate::task_socket::ResentFilter::new(skip);
         loop {
-            match receiver.recv().await {
+            let repaint_reason = match receiver.recv().await {
+                // A recorder that reconnected resends output, or skipped some;
+                // either way a terminal that drew on from here would draw a
+                // duplicate or a hole. With a snapshot to hand, repaint.
+                Ok(TaskManagerMessage::BacklogFloor(_)) if resync.is_some() => "the stream moved",
                 Ok(msg) => {
+                    let Some(msg) = resent.admit(msg) else {
+                        continue;
+                    };
                     if let Some(frame) = pty_to_ws_message(&msg) {
                         if ws_tx.send(frame).await.is_err() {
                             return;
                         }
                     }
+                    continue;
                 }
+                // The frames skipped are gone; repaint instead of going on
+                // from a screen the terminal never received.
                 Err(RecvError::Lagged(skipped)) => {
-                    warn!(
-                        session_id = %outbound_session,
-                        skipped,
-                        "Terminal WS subscriber lagged; continuing"
-                    );
+                    if resync.is_none() {
+                        warn!(
+                            session_id = %outbound_session,
+                            skipped,
+                            "Terminal WS subscriber lagged; continuing"
+                        );
+                        continue;
+                    }
+                    "the follower lagged"
                 }
                 Err(RecvError::Closed) => return,
+            };
+            let Some(resync) = resync.as_ref() else {
+                continue;
+            };
+            let Ok(painted) = crate::terminal_snapshot::subscribe_screen(
+                outbound_controller.as_ref(),
+                &outbound_session,
+                resync.recording.clone(),
+            )
+            .await
+            else {
+                return;
+            };
+            tracing::debug!(
+                session_id = %outbound_session,
+                reason = repaint_reason,
+                "repainting a terminal follower from a snapshot"
+            );
+            receiver = painted.receiver;
+            resent = crate::task_socket::ResentFilter::new(painted.skip);
+            if !send_terminal_start(
+                &mut ws_tx,
+                painted.backlog,
+                painted.painted,
+                painted.offset,
+                true,
+            )
+            .await
+            {
+                return;
             }
         }
     };
@@ -13106,6 +13534,55 @@ async fn relay_terminal_ws(
     }
 }
 
+/// Send a JSON follower the frames it starts (or starts over) from.
+///
+/// A snapshot's `PtyData` is marked `"snapshot": true`, with the PTY offset
+/// the snapshot stands at when known, so the panel can rebase what it knows
+/// about PTY offsets (the executor's link spans are anchored by them) instead
+/// of counting the snapshot's bytes as output. A repaint (`reset_first`)
+/// that is not a snapshot is preceded by a terminal reset, so the retained
+/// frames are not drawn over what the terminal already shows. Returns
+/// `false` when the client is gone.
+async fn send_terminal_start(
+    ws_tx: &mut futures::stream::SplitSink<WebSocket, WsMessage>,
+    backlog: Vec<TaskManagerMessage>,
+    painted: bool,
+    offset: Option<u64>,
+    reset_first: bool,
+) -> bool {
+    if reset_first && !painted {
+        let reset = TaskManagerMessage::PtyData(b"\x1bc".to_vec());
+        if let Some(frame) = pty_to_ws_message(&reset) {
+            if ws_tx.send(frame).await.is_err() {
+                return false;
+            }
+        }
+    }
+    for msg in backlog {
+        let frame = match (&msg, painted) {
+            (TaskManagerMessage::PtyData(bytes), true) => {
+                let mut payload = json!({
+                    "type": "pty",
+                    "encoding": "base64",
+                    "data": B64.encode(bytes),
+                    "snapshot": true,
+                });
+                if let Some(offset) = offset {
+                    payload["offset"] = json!(offset);
+                }
+                Some(WsMessage::Text(payload.to_string()))
+            }
+            _ => pty_to_ws_message(&msg),
+        };
+        if let Some(frame) = frame {
+            if ws_tx.send(frame).await.is_err() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Decode and dispatch a text control frame from the terminal WS. Observer
 /// connections (`can_inject == false`) silently drop every input/resize frame.
 async fn handle_terminal_ws_text(
@@ -13114,37 +13591,56 @@ async fn handle_terminal_ws_text(
     text: &str,
     can_inject: bool,
 ) {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+    if !can_inject {
         return;
-    };
+    }
+    match parse_terminal_ws_text(text) {
+        Some(TerminalWsInput::Input(bytes)) => {
+            let _ = controller.inject_bytes(session_id, &bytes).await;
+        }
+        Some(TerminalWsInput::Resize { cols, rows }) => {
+            let _ = controller.inject_resize(session_id, cols, rows).await;
+        }
+        None => {}
+    }
+}
+
+/// What a text frame of the terminal WebSocket's JSON envelope asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TerminalWsInput {
+    /// Keystrokes (`{"type":"input","data":..}`, `encoding: "base64"` or
+    /// plain text); never empty.
+    Input(Vec<u8>),
+    /// `{"type":"resize","cols":c,"rows":r}`.
+    Resize { cols: u16, rows: u16 },
+}
+
+/// Decode a text frame of the terminal WebSocket's JSON envelope; `None` for
+/// anything that is not input or a resize (or is malformed, or empty).
+/// Shared by the local relay and the fleet relay
+/// ([`crate::handlers::fleet_sessions`]), so both read the WebUI's frames
+/// the same way.
+pub(crate) fn parse_terminal_ws_text(text: &str) -> Option<TerminalWsInput> {
+    let value = serde_json::from_str::<serde_json::Value>(text).ok()?;
     match value.get("type").and_then(|v| v.as_str()) {
         Some("input") => {
-            if !can_inject {
-                return;
-            }
             let bytes = match value.get("encoding").and_then(|v| v.as_str()) {
                 Some("base64") => {
                     value.get("data").and_then(|v| v.as_str()).and_then(|s| B64.decode(s).ok())
                 }
                 _ => value.get("data").and_then(|v| v.as_str()).map(|s| s.as_bytes().to_vec()),
-            };
-            if let Some(bytes) = bytes {
-                if !bytes.is_empty() {
-                    let _ = controller.inject_bytes(session_id, &bytes).await;
-                }
-            }
+            }?;
+            (!bytes.is_empty()).then_some(TerminalWsInput::Input(bytes))
         }
         Some("resize") => {
-            if !can_inject {
-                return;
-            }
-            let cols = value.get("cols").and_then(|v| v.as_u64());
-            let rows = value.get("rows").and_then(|v| v.as_u64());
-            if let (Some(cols), Some(rows)) = (cols, rows) {
-                let _ = controller.inject_resize(session_id, cols as u16, rows as u16).await;
-            }
+            let cols = value.get("cols").and_then(|v| v.as_u64())?;
+            let rows = value.get("rows").and_then(|v| v.as_u64())?;
+            Some(TerminalWsInput::Resize {
+                cols: u16::try_from(cols).unwrap_or(u16::MAX),
+                rows: u16::try_from(rows).unwrap_or(u16::MAX),
+            })
         }
-        _ => {}
+        _ => None,
     }
 }
 

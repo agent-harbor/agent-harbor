@@ -1,0 +1,58 @@
+#+TITLE: =test_bi2b_installation_limits_hold_under_concurrent_reports_pg= took a 500 after four green runs
+
+* Issue
+  :PROPERTIES:
+  :status: open -- one occurrence, cause not established
+  :recorded: 2026-11-04
+  :observed_in: CI =Commercial platform Postgres tests=, run 41886276407 (runner gpu-server-001-agent-harbor-001)
+  :area: crates/ah-breakage-ingest/tests/limits_pg.rs:607, and whatever serves the report endpoint under concurrency
+  :END:
+
+* Observed
+
+  1661 of 1662 tests passed. The one:
+
+  #+begin_example
+  FAIL [7.857s] (298/1662) ah-breakage-ingest::limits_pg
+    test_bi2b_installation_limits_hold_under_concurrent_reports_pg
+
+  panicked at crates/ah-breakage-ingest/tests/limits_pg.rs:607:22:
+  unexpected 500: {"detail": "The service could not complete the request;
+                   retry later.", "request_id": "7f348e05-..."}
+
+  2026-11-04 21:00:17.343 EET LOG:  unexpected EOF on client connection
+                                    with an open transaction
+  #+end_example
+
+  A dropped database connection mid-transaction, and the service's generic
+  overload reply to the caller.
+
+* What is and is not established
+
+  This gate passed the four runs before it (41742045171 excepted, where its
+  host stopped mid-step), so the behaviour is not constant.
+
+  *Not established: a link to the host's disk.* The same runner *slot name*,
+  =gpu-server-001-agent-harbor-001=, ran out of disk in this same run -- 0 MB
+  free, recorded in the companion file -- but that was the =lint= job, and
+  slots are reused sequentially, so the two need not have overlapped. This
+  job's log carries no disk warning and no Postgres =FATAL=. I am noting the
+  coincidence as context and not as cause, because the evidence for the link
+  is not there.
+
+  So two readings remain open, and one run cannot separate them:
+
+  - contention on a busy host dropped a connection, and the service answered
+    what it answers when a dependency fails;
+  - the concurrent-reports path has a race or a connection-handling gap that
+    shows under enough parallelism.
+
+* What would settle it
+
+  A re-run of this job. If it passes, the first reading holds and the entry is
+  closed as environmental. If it fails again -- particularly on a quiet runner
+  -- the second holds, and the place to look is what the endpoint does with a
+  connection that dies inside a transaction while the limit is being
+  enforced: a 500 saying "retry later" is the right answer to a lost
+  dependency and the wrong answer to a limit decision that has already been
+  made.

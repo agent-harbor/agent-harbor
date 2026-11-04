@@ -212,8 +212,8 @@ impl<'a> OperationsStore<'a> {
                 (lease_id, org_id, session_id, session_group_id,
                  orchestrator, lease_kind, state, desired,
                  region, team_id, shard_id, attributes,
-                 created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, 'creating', 'running', ?, ?, ?, ?, ?, ?)
+                 created_at, updated_at, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?, 'creating', 'running', ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(lease_id) DO NOTHING
             "#,
         )
@@ -232,6 +232,7 @@ impl<'a> OperationsStore<'a> {
             .bind(&params.attributes)
             .bind(&now)
             .bind(&now)
+            .bind(&params.expires_at)
             .execute(&mut *tx)
             .await?;
         Self::enqueue_in_tx(&mut tx, op, &now).await?;

@@ -1,7 +1,7 @@
 ---
 title: Auto-Daemonization — Unified Per-User Daemon for the AH CLI
 status: Implemented, Production
-last_updated: 2026-05-18
+last_updated: 2026-11-04
 ---
 
 ## Summary
@@ -150,9 +150,11 @@ The design that serves these requirements is
 
 Every session that runs on this machine — including one launched directly
 from a terminal (`ah claude`, …) — reports only to this machine's
-automatically launched daemon. The daemon makes the session known to each
-upstream server this machine is connected to and streams its events there,
-over the daemon's one connection per server. No session process opens a
+automatically launched daemon. The daemon makes the session known to the
+upstream server the session is routed to and streams its events there, over
+the daemon's one connection per server. Which server that is, is
+[Session-Routing.md](Session-Routing.md)'s (☐ planned; today the daemon
+registers each session with every connected server). No session process opens a
 connection of its own to an upstream server, and none needs the user to have
 run an interactive `ah login`.
 
@@ -210,16 +212,20 @@ that is down, slow or refusing; the daemon reconnects in the background.
 
 ### AD-AREQ5: Several upstream servers are served alike
 
-✗ Not met.
+✗ Not met. ☐ The routing sentence below is a planned change
+([Session-Routing.md](Session-Routing.md)).
 
 When this machine is connected to more than one upstream server, AD-AREQ1 to
 AD-AREQ4 hold for each of them independently: one server being down, slow or
-refusing delays nothing that goes to another.
+refusing delays nothing that goes to another. Each session goes to the one
+server it is routed to ([Session-Routing.md](Session-Routing.md)), and the
+daemon shows the sessions of every server (SR-AREQ3).
 
 - _Rationale:_ the operator expects one upstream typically, but more are
   allowed ("there could be more").
-- _Observed:_ with two servers configured and one of them stopped, a direct
-  launch reaches the live one at once and the stopped one after it is back.
+- _Observed:_ with two servers configured and one of them stopped, a session
+  routed to the live one reaches it at once, and one routed to the stopped
+  one reaches it after it is back.
 
 ### AD-AREQ6: The server's record of a session identifies it without its working directory
 
@@ -234,6 +240,15 @@ identifies the session in place of the working directory the server never
 learns. A field the server does not know is shown as not reported or
 withheld, never as a placeholder value. With no `--description`, the session
 has no label on the server: none is derived from the working directory.
+
+Decision of the operator, 2026-11-04
+([Fleet-Observability.md D6](Fleet-Observability.md#d6-the-daemons-version-in-a-registration)):
+the record also names the daemon that registers the session. That is its
+version and, when the build embeds one, its commit. It is also its instance:
+`primary`, `isolated` (another daemon of the machine), or the `<dirname>-<hash>` suffix of a daemon a dev shell
+started for an agent-harbor checkout, never the checkout's path. A server can
+then tell a session recorded by an old or isolated daemon from one recorded by
+the primary daemon.
 
 - _Rationale:_ with several sessions running, a manager on another machine
   must tell them apart without opening each one's logs, and the working
@@ -1144,7 +1159,7 @@ When the user has one or more remote servers configured under `[servers]`:
 
 The reverse stream of item 6 has three rules that settle how it is held:
 
-- **Only the primary daemon holds it.** Every session of the machine registers under one device id, and a server keeps one reverse stream per device, a newer one replacing the older. So only the user's primary daemon, the one listening on the default ACP socket in an environment that gives it no state of its own (no `AH_HOME`, no `AH_SOCKET_DIR`, no dev-mode worktree), opens the stream. A secondary daemon, on a custom `--acp-uds` or an isolated state root, does not claim the machine's device id on `/api/v1/daemon-channel`: its sessions are still registered and uploaded, but the server reaches them only through the primary's stream, which does not know them, and a secondary daemon never evicts it.
+- **Only the primary daemon holds it.** Every session of the machine registers under one device id, and a server keeps one reverse stream per device, a newer one replacing the older. So only the user's primary daemon, the one listening on the default ACP socket in an environment that gives it no state of its own (no `AH_HOME`, no `AH_SOCKET_DIR`, no dev-mode worktree of a `dev` build; a `release` build never takes one, [Local-State-Channels.md § Build channels](Local-State-Channels.md#build-channels)), opens the stream. A secondary daemon, on a custom `--acp-uds` or an isolated state root, does not claim the machine's device id on `/api/v1/daemon-channel`: its sessions are still registered and uploaded, but the server reaches them only through the primary's stream, which does not know them, and a secondary daemon never evicts it.
 - **One stream per server.** Catalog entries whose URLs name the same server share its one stream, held by the first name in name order. Two URLs name the same server when their parsed forms agree: scheme and host in lower case, the default port dropped, `/` for an empty path. The server reports no identity, so two URLs that reach one server by different addresses (a LAN name and a VPN name, say) are not detected.
 - **Reopening backs off unless the stream was healthy.** A stream that ends within a third of `channel_idle_timeout` (15 s by default) of opening, or whose open fails, is retried after a delay that starts at the poll interval (at least 100 ms) and doubles up to `max_backoff`. A stream that lived longer than that is reopened at once. The first open, and the open after a healthy stream ended or an open failed, are logged at `info`; other reopenings at `debug`.
 
@@ -1190,6 +1205,9 @@ AD-AREQ5):
    item 1) when the connection is live — at once, or when it comes back.
    A server added to the catalog while the session runs is owed it from
    then on, as if it had been connected when the session registered.
+   ☐ Planned change ([Session-Routing.md](Session-Routing.md)): the session
+   is owed to the one server it is routed to, from the moment it is routed;
+   a server added later is not owed sessions routed elsewhere.
    The registration precedes the session's first upload to that server.
    A server that answers an upload for the session as unknown gets the
    registration again rather than ending the session's upload. The

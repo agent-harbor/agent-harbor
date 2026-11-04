@@ -416,6 +416,7 @@ mod tests {
             feature_set_hint: Vec::new(),
             expires_at: None,
             session: None,
+            managed: None,
         }
     }
 

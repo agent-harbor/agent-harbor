@@ -515,6 +515,15 @@ pub fn stage_for_vm(vm_id: &str, cfg: &VmStageConfig<'_>) -> Result<VmStageOutco
         cfg.project_id.map(str::to_string),
         &session_id,
         cfg.lease_id.map(str::to_string),
+        // The session's hard deadline (Executor-Enrollment §3.1.1, K2, D5):
+        // the in-process path has no server configuration to read, so it
+        // takes the default maximum session lifetime.
+        Some(
+            ah_rest_server::handlers::vm_sessions::session_deadline_from(
+                chrono::Utc::now().timestamp(),
+                ah_local_db::DEFAULT_MAX_SESSION_LIFETIME_SECS,
+            ),
+        ),
     );
     scope.feature_set_hint = cfg.feature_set_hint.to_vec();
     let minted = cfg
@@ -843,6 +852,7 @@ impl AgentSessionDispatcher for QuicExecuteAgentDispatcher {
             credential_reference: None,
             credential_projection: None,
             output_files: args.collect_output_files_as_wire_paths()?,
+            prompt_snapshot: None,
         };
         tracing::info!(
             vm_id = %vm_id,
@@ -1092,11 +1102,21 @@ mod tests {
             launch_session_id("k2a-vm", &outcome.token_jti),
             "the derived session id is the REST route's"
         );
+        // K2b (D5): the token carries the session's hard deadline, the
+        // default maximum session lifetime from now.
+        let deadline = claims.session_deadline.expect("the token names a deadline");
+        let expected = chrono::Utc::now().timestamp()
+            + i64::try_from(ah_local_db::DEFAULT_MAX_SESSION_LIFETIME_SECS).expect("fits");
+        assert!(
+            (expected - 60..=expected).contains(&deadline),
+            "deadline {deadline} is not the 24 h default from now ({expected})"
+        );
         assert_eq!(
             claims.session_scope().expect("a known scope"),
             Some(ah_local_db::SvidSessionScope {
                 session_id: outcome.session_id.clone(),
                 lease_id: None,
+                deadline: Some(deadline),
             }),
         );
         assert_eq!(claims.vm_id, "k2a-vm");
@@ -1111,6 +1131,7 @@ mod tests {
             Some(ah_local_db::SvidSessionScope {
                 session_id: "k2a-session".to_string(),
                 lease_id: Some("lease-k2a".to_string()),
+                deadline: claims.session_deadline,
             }),
             "a caller's session and lease are what the token names"
         );

@@ -1,0 +1,270 @@
+#+TITLE: =gpu-server-001= stopped mid-run and took =lint= and =Commercial platform Postgres tests= with it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-04
+  :observed_in: CI run 41742045171 (branch =agents-to-dev-2026-10-29=, head 0c1b9169eb)
+  :area: self-hosted runner host =gpu-server-001= (slots =agent-harbor-001=, =agent-harbor-002=)
+  :see_also: ~/m/dev/infra/docs/dossiers/gpu-servers.md, ~/m/dev/infra/docs/host-health/
+  :END:
+
+* Observed
+
+  Two required gates failed in the same run without a single failing step
+  between them, five seconds apart, on the two runner slots of one machine:
+
+  | runner slot                     | job                                | conclusion | ended    |
+  |---------------------------------+------------------------------------+------------+----------|
+  | gpu-server-001-agent-harbor-001 | Commercial platform Postgres tests | failure    | 02:03:13 |
+  | gpu-server-001-agent-harbor-002 | lint                               | failure    | 02:03:18 |
+
+  Both slots had completed an earlier job successfully on the same host in the
+  same run -- =Editor support benchmarks= at 00:49:54 on slot 001, =webui= at
+  00:54:58 on slot 002 -- so the host was healthy half an hour earlier.
+
+  Neither job recorded a step failure. Their last steps simply have a null
+  conclusion, as does every step after them, including =Complete runner=:
+
+  - =lint=: steps 1-31 all succeeded, among them =Check Cargo.lock satisfies
+    --locked= and =Verify Cargo registry policy=. Step 32 =Run Lint= never
+    concluded. Its log ends part-way through a =nix develop= environment dump,
+    mid-variable, with no error, no hook result and no summary. *No hook
+    reported =Failed= anywhere in 10048 lines.*
+  - =Postgres=: steps up to 11 succeeded, including =Run commercial platform
+    tests against real Postgres= and =Run database migration policy suite
+    against real Postgres=. Step 12 =Run hosted migration/serving split=
+    never concluded.
+
+  =lint= ran 68 minutes against a 240-minute budget, and its completed steps
+  sum to 14.6 minutes, so this was not a timeout of any kind.
+
+* Reading
+
+  A job whose log stops mid-line, whose remaining steps have no conclusion,
+  and which was nowhere near its budget, was killed rather than failed. Two of
+  them, on one host, within five seconds, after both slots had passed earlier
+  work: the host stopped, not the jobs.
+
+  The host came back inside the same run -- =Rust tests | x86_64-linux= was
+  running on slot =agent-harbor-001= shortly afterwards -- so whatever this
+  was, it was not fatal to the machine.
+
+* Why it matters beyond one run
+
+  =lint= and =Commercial platform Postgres tests= are both required. Two
+  required gates live on the two slots of this one host, so a single host
+  event fails the promotion gate regardless of the code, and reads afterwards
+  as two unrelated red checks. That is the same confusion this campaign has
+  repeatedly had to undo by hand: a red gate that says nothing about the tree.
+
+  What a reader should *not* conclude from that run: that =lint= has a failing
+  hook (it has none) or that the hosted migration/serving split is broken (the
+  two Postgres steps before it passed).
+
+* Next
+
+  The jobs are re-runnable and nothing in the tree needs changing for them.
+  For the operator: =gpu-server-001='s dossier and health log are the place to
+  look for what happened at 02:03 on 2026-11-04 -- the campaign has no access
+  to the host's own logs, so this entry records only what GitHub's side shows.
+
+* The same run lost a third gate, to a uniform slowdown
+
+  =Sandbox isolation | x86_64-linux= ran *181.8 minutes against a 180-minute
+  budget* in this run and was killed -- GitHub reports a job timeout as
+  =cancelled=, which is what its conclusion says. It had passed the previous
+  three runs.
+
+  The reason is not one slow step. Every step was 4-5x its own normal:
+
+  | step                               | 41362274436 | 41657925477 | 41742045171 |
+  |------------------------------------+-------------+-------------+-------------|
+  | Setup Nix                          |        41.7 |        21.7 |        60.5 |
+  | Run Linux sandbox isolation suites |        27.4 |        19.7 | 99.6 killed |
+  | Run plugin-host namespace tests    |         3.6 |         4.8 |        19.2 |
+  | *job total*                        |        81.0 |        51.8 |       181.8 |
+  | *conclusion*                       |     success |     success |   cancelled |
+
+  =Setup Nix= is the one this repository had already filed, and at 60.5 minutes
+  it set another record (the series in its own file reads 1-16, 13-21, 29-39,
+  now 60.5). But the isolation suites went from 19.7 to 99.6 minutes and the
+  plugin-host tests from 4.8 to 19.2. Those are not cache steps. The runner
+  itself -- =garm-ogy6leqexfdi= -- was several times slower than the runners
+  that ran the same job green twice before.
+
+  So this run had two infrastructure faults, not one: =gpu-server-001= stopping
+  at 02:03, and a Linux runner delivering a fraction of its usual throughput.
+  Three of the seven required gates were lost between them, none of them to
+  anything in the tree.
+
+* What *not* to do about it
+
+  The 180-minute budget is not too small. The same job finished in 51.8 and
+  81.0 minutes on healthy runners, both less than half of it, and the gate has
+  three green runs behind it. Raising the cap would hide a runner fault behind
+  a bigger number and make the next occurrence harder to see, which is the
+  opposite of what the Windows caps in this campaign were raised for -- those
+  were raised because measurement showed the *work* genuinely needed the time
+  (51.4 minutes of it, measured, for a step bounded at 30).
+
+  The budget stays. The three gates want a re-run, which is what a
+  demonstrably non-code failure is for.
+
+* A third kill, on a different host, in the next run (run 41772877444)
+
+  =Sandbox isolation | x86_64-linux= failed again, and again without failing
+  anything. Runner =garm-qiwxb5auhdyq=, job 142.2 minutes of a 180-minute
+  budget, so not a timeout. Steps 1-8 succeeded; step 9 =Run Linux sandbox
+  isolation suites= has a null conclusion, and so does every step after it
+  including =Post Setup Nix= and the runner's own closing steps. Its completed
+  steps sum to about 44 minutes against the job's 142, so step 9 ran roughly
+  98 minutes and then the job stopped.
+
+  That is the signature this file established for =gpu-server-001=: a test
+  failure leaves its step =failure= and the post-steps =success=, while a host
+  that stops leaves nulls all the way down. Three required-gate kills in two
+  runs, on two different hosts:
+
+  | run        | gate                | runner              | job/budget  |
+  |------------+---------------------+---------------------+-------------|
+  | 4174204517 | lint                | gpu-server-001-…002 | 68 of 240   |
+  | 4174204517 | Postgres            | gpu-server-001-…001 | 73 of 240   |
+  | 4177287744 | Sandbox isolation   | garm-qiwxb5auhdyq   | 142 of 180  |
+
+** What I can and cannot say about the 98 minutes
+
+  The isolation step's duration across the last four runs: 27.4 and 19.7
+  minutes in the two that passed, then 99.6 (killed by the 180-minute budget)
+  and ~98 (killed with its runner). A five-fold jump, twice.
+
+  I could not establish a cause and am not going to guess at one. One commit
+  in the window between the last green run and the first slow one touches this
+  area -- =bd68cff901 fix(proc-contain): reap the helpers long-lived ah
+  processes spawn and drop= -- but its =reap_on_drop.rs= uses a non-blocking
+  =try_wait= on a reaper thread, with no sleep or bounded wait that would be
+  paid per drop, so the obvious mechanism is not there. The suite is
+  Linux-only (namespaces, cgroups, mounts) and cannot be run on the macOS
+  workstation this campaign works from.
+
+  What cuts against blaming the suite: in this run =Run plugin-host namespace
+  tests= took 6.2 minutes, inside its own range of 1.6-4.8-19.2, so the runner
+  was not uniformly slow the way 41742045171's was. What cuts against blaming
+  the runner: two different runners produced ~98 minutes for this one step.
+
+  Both readings are live. The measurement is recorded so the next run is read
+  against it rather than from scratch.
+
+* A fourth, different shape: a GC took a test's own derivation (run 41802581961)
+
+  =lint= failed at =Verify Cargo registry policy=, a step that passed in both
+  runs before it (41742045171, 41772877444). Its uploaded log ends:
+
+  #+begin_example
+  ContractError: offline buildRustPackage compile/install failed:
+  don't know how to build these paths:
+    /nix/store/anxiirxcgdjcaj8l8xr5k303gy7zmhp7-cargo-registry-contract-0.1.0.drv
+  error: failed to obtain derivation of '...cargo-registry-contract-0.1.0.drv'
+  #+end_example
+
+  "Don't know how to build" a =.drv= the step itself instantiated is what a
+  store GC between instantiate and build looks like. The same log carries the
+  GC: =finding garbage collector roots...= at line 781, then *39833* =deleting
+  ...= lines. =tests/cargo_registry_contract.py= contains no GC call of its
+  own -- grep for =delete=, =gc=, =collect-garbage= finds nothing -- so that
+  collection came from outside the test, on runner =agent-harbor-002=.
+
+  Four infrastructure failures of required gates across three consecutive
+  runs now, in three different shapes: a host stopping (=lint=, =Postgres=),
+  a runner stopping mid-step (=Sandbox isolation=), and a store GC deleting a
+  running step's derivation (=lint= again). None of the four says anything
+  about the tree, and each one reads, on the checks page, exactly like a test
+  that failed.
+
+* A fifth: the darwin runner lost its fs-snapshots daemon (run 41802581961)
+
+  =Rust tests | aarch64-darwin= failed before running a single test. Its
+  =check-test-environment= step refused the runner:
+
+  #+begin_example
+  Error: /private/var/lib/github-runners/agent-harbor-001/.cache/ah/cargo-target/
+         552cd144b1c25630/release/ah-fs-snapshots-daemonctl not found.
+         Build it with 'cargo build...'
+  ⚠️  FS snapshots daemon: Not running
+  Fix: Run 'just start-ah-fs-snapshots-daemon'
+  #+end_example
+
+  =test-rust-package-focused= and =test-rust-unit-shard= then both exited 78
+  (=EX_CONFIG=), which is the right exit for an unconfigured host: nothing was
+  tested and nothing claimed to be. The shard ran 20332 tests on this same
+  runner one run earlier, so the daemon was there and is not now.
+
+  The fix is the one the check prints, on the runner, and
+  [[file:../CLAUDE.md][the operator's standing rule]] puts runner daemons on m3
+  out of this campaign's hands.
+
+  *Not caused by this campaign's disk work.* That path is the
+  =github-runners= service account's own home. Every cargo-target deletion
+  made here was under =/Users/zahary/.cache/ah/cargo-target/= -- a different
+  home, which the runner's own tree is not reachable from -- and the sweeper
+  that ran under approval removed only =incremental/= subdirectories, never a
+  =release/= binary. I checked rather than assumed, because the timing invites
+  the assumption.
+
+* The ledger so far
+
+  Five infrastructure failures of required gates across four consecutive runs,
+  in five distinct shapes, none of them about the tree:
+
+  | run        | gate              | shape                                      |
+  |------------+-------------------+--------------------------------------------|
+  | 4174204517 | lint              | host stopped mid-step (gpu-server-001)     |
+  | 4174204517 | Postgres          | same host, same minute                     |
+  | 4177287744 | Sandbox isolation | runner stopped mid-step (garm-qiwxb5a...)  |
+  | 4180258196 | lint              | store GC deleted the step's own derivation |
+  | 4180258196 | darwin shard      | runner missing its fs-snapshots daemon     |
+
+  Each one appears on the checks page as a failing test.
+
+* A sixth: the runner filled its disk (run 41886276407)
+
+  =lint= failed at =Verify the release shell carries the package extractors=,
+  and its =Post Setup Nix=, =Post Checkout=, =Post Generate token= and
+  =Complete runner= steps failed with it. The log says why:
+
+  #+begin_example
+  ##[warning]You are running out of disk space. The runner will stop working
+            when the machine runs out of disk space. Free space left: 0 MB
+  release shell tools regression failed: could not evaluate the release shell
+  error: Recipe `test-release-shell-tools` failed on line 4592 with exit code 1
+  ##[error]No space left on device : '.../_temp/_github_workflow/event.json'
+  #+end_example
+
+  Zero megabytes. The step could not evaluate a Nix expression, and the
+  runner could not write its own event file afterwards -- which is why four
+  post-steps failed too, a signature worth knowing on its own: a job whose
+  *cleanup* fails has usually lost the machine under it, not the check.
+
+  Runner =agent-harbor-001= (the Linux slot on gpu-server-001).
+
+* The ledger, six shapes
+
+  | run        | gate              | shape                                      |
+  |------------+-------------------+--------------------------------------------|
+  | 4174204517 | lint              | host stopped mid-step                      |
+  | 4174204517 | Postgres          | same host, same minute                     |
+  | 4177287744 | Sandbox isolation | runner stopped mid-step                    |
+  | 4180258196 | lint              | store GC deleted the step's own derivation |
+  | 4180258196 | darwin shard      | runner missing its fs-snapshots daemon     |
+  | 4188627640 | lint              | runner filled its disk (0 MB free)         |
+
+  Six failures of required gates across five consecutive runs, none of them
+  about the tree, every one of them rendered on the checks page as a failing
+  test. Three different hosts and four distinct causes. The campaign's own
+  fixes are visible underneath: =lint='s last real hook failure was a
+  milestone status, fixed in the same run this disk exhaustion masked.
+
+  For the operator: this is the same disk pressure the workstation has been
+  under all day (m3 reached eleven free file descriptors of 491520, and its
+  own disk twice went under 20 GB), now reaching the CI runners. It is one
+  condition, not six incidents.

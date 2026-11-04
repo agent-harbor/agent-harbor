@@ -775,6 +775,7 @@ Entries accept a short form (`{ "feature": "os.windows" }`, with an optional `at
 
 - The candidates are the organization's live executors that serve the active team, and the task's `requires` binds the task's own sessions too. `labels["agentHarbor.executorId"]` pins one executor.
 - No executor connected (or the pinned one not live) is `503`. Requirements no connected executor satisfies is `409 no_matching_executor`. Both are returned before any task row exists.
+- When the only executors that could take the work are managed executors the managed-host rule refuses ([Executor-Enrollment.md §3.1.1](../Executor-Enrollment.md#311-identity-domains), "Managed executors"), the answer is `409 {"error": "managed_windows_host_not_single_principal"}` (an unbound Windows managed host) or `409 {"error": "managed_host_sessions_not_isolated"}` (a multi-principal managed host whose sessions run on the host and can become root), with a `detail`. A customer's own executors are never refused this way.
 - `llmProvider` is refused: the agent's credentials stay on the executor host.
 - `workspace_path` is a path on the executor. The server does not validate it against its own allowed prefixes.
 - The session row, its launch parameters and its executor assignment commit in one transaction. The session's executor result ends the session, and the task is final once all of its sessions are.
@@ -1447,6 +1448,45 @@ bytes a local follower exchanges over the recorder's UNIX session socket
 inspect frame bodies, so the protocol has exactly one definition and a new
 frame type needs no server change.
 
+**JSON framing** (no `framing=binary`; the WebUI / Electron panel). Text
+messages, one JSON object each. Server→client: `{"type":"hello","mode":"rw"|"ro","reason"?}`
+first, then `{"type":"resize","cols","rows"}`, `{"type":"pty","encoding":"base64","data"}`
+and `{"type":"exit","code"}`. Client→server: `{"type":"input","encoding":"base64","data"}`
+(keystrokes or a paste, verbatim) and `{"type":"resize","cols","rows"}` (the explicit
+"Fit agent to window" only). A client ignores a `type` it does not know.
+
+**Mode.** `mode=rw` (default), `mode=ro` (alias `observer`), or `mode=auto`:
+read-write when the caller holds `executor.attach_terminal`, else read-only
+(a caller who may not even watch is still refused). For a connected server's
+session the daemon asks that server to type and attaches read-only when it
+answers `403`. The browser uses `auto`; the CLI keeps `rw`, whose refusal is
+the `403` below. `hello.reason` says why an `auto` attachment is read-only.
+Any other `mode` value is read-only.
+
+**Backlog `screen`** (the default) with the JSON framing is a **screen
+snapshot**, not a byte tail, wherever the serving side keeps a terminal model
+of the session (the server's `TaskSocketHub` for sessions it relays — local
+and direct sessions — and, after Live-Upgrades LU-M3, the recorder's session
+socket of a placed session). The binary framing of a local session keeps the
+retained frames until LU-M3 settles how `ah session attach` repaints the
+user's own terminal. A snapshot is
+a `PtyResize` to the agent's grid, then one `PtyData` that resets the terminal
+(`ESC c`) and repaints up to 500 lines of scrollback, the visible screen, the
+alternate screen, the cursor (position and visibility), the drawing
+attributes and the input modes (application cursor and keypad, bracketed
+paste, mouse protocol and encoding, focus reporting). The model is fed from
+PTY offset 0; when the server joined the stream late (it restarted, or the
+recorder skipped bytes) it is rebuilt for the attach from `recording.ahr` up
+to the in-memory backlog's floor, then the backlog. When neither is possible
+the retained frames are sent, as before. The builder is
+`ah_recorder::screen_snapshot`, shared by every serving side; what it does not
+restore is listed in WebUI-PRD.md ("Snapshot on attach"). A snapshot's JSON
+`pty` frame carries `"snapshot": true` and, when known, the PTY `offset` it
+stands at. Output a reconnecting recorder resends that the snapshot already
+holds is not sent again. A JSON follower of a session relayed from the hub
+that falls behind the live stream, or sees the recorder's stream move
+(`BacklogFloor`), is sent a fresh snapshot rather than a gap or a duplicate.
+
 **Routing.** The server resolves the session's executor row:
 
 - If the authoritative recorder is local to the server process, it connects to
@@ -2105,13 +2145,20 @@ them identically:
     "model": "opus",
     "host": "build-07",
     "description": "nightly flaky-test triage",
+    "daemonVersion": "0.6.16",
+    "daemonCommit": "3c6591578f8a0e2b9d1c4f7a6e5b3d2c1a0f9e8d",
+    "daemonInstance": "primary",
     "status": "running",
     "startedAt": "2026-10-27T10:00:00Z",
     "endedAt": null
   }
   ```
 
-  This is everything the server may learn of the session besides its events: the agent with its version and model, the name of the machine it runs on, the operator's description, the status and the times. `agent` is optional (1–64 ASCII letters, digits, `-`, `_`, `.`). `agentVersion` and `model` are optional, each 1–128 printable ASCII characters, and are sent only when the machine knows them: a launch-time stand-in (`latest`, `default`, `unknown`) is not a value and is omitted, and the server stores an omitted one as not reported (an empty string in `Session.agent`), never as a guess. `host` is optional: the machine's device name (its host name, or `AH_DEVICE_NAME` when set), 1–253 ASCII letters, digits, `-`, `_`, `.`. `description` is optional: the launch's `--description` ([CLI/session.md](../CLI/session.md#ah-session-new)), one line of at most 200 characters with no control characters; a launch without one sends none, and nothing derives one from the working directory. A machine whose host name or description would not pass these rules omits the field instead of having its registration refused. `status` is a session status; `endedAt` is set once the status is terminal. Every registration carries the whole identity, and a re-registration replaces the stored one.
+  This is everything the server may learn of the session besides its events: the agent with its version and model, the name of the machine it runs on, the operator's description, the daemon that sends it, the status and the times. `agent` is optional (1–64 ASCII letters, digits, `-`, `_`, `.`). `agentVersion` and `model` are optional, each 1–128 printable ASCII characters, and are sent only when the machine knows them: a launch-time stand-in (`latest`, `default`, `unknown`) is not a value and is omitted, and the server stores an omitted one as not reported (an empty string in `Session.agent`), never as a guess. `host` is optional: the machine's device name (its host name, or `AH_DEVICE_NAME` when set), 1–253 ASCII letters, digits, `-`, `_`, `.`. `description` is optional: the launch's `--description` ([CLI/session.md](../CLI/session.md#ah-session-new)), one line of at most 200 characters with no control characters; a launch without one sends none, and nothing derives one from the working directory. A machine whose host name or description would not pass these rules omits the field instead of having its registration refused. `status` is a session status; `endedAt` is set once the status is terminal. Every registration carries the whole identity, and a re-registration replaces the stored one.
+
+  `daemonVersion`, `daemonCommit` and `daemonInstance` name the daemon that sends the registration, so the server shows which build records each session (operator decision of 2026-11-04, [Fleet-Observability.md D6](../Fleet-Observability.md#d6-the-daemons-version-in-a-registration)). All three are optional. A daemon from before that decision sends none of them. `daemonVersion` is what `ah --version` prints for the daemon's binary (a development build's includes its branch), 1–128 ASCII letters, digits, `.`, `+`, `-`, `_`, with any other character sent as `-`. `daemonCommit` is the commit the binary was built from, 7–64 lowercase hexadecimal characters, and is sent only when the build embeds one. `daemonInstance` is `primary` for the daemon that holds the machine's reverse stream, `isolated` for another daemon without a worktree suffix (an `AH_HOME`, an `AH_SOCKET_DIR` or a custom `--acp-uds`), or the `<dirname>-<hash>` suffix of a daemon a dev shell started for an agent-harbor checkout: 1–128 ASCII letters, digits, `-`, `_`, `.`, with any other character of the directory name sent as `_`, and never the checkout's path. A daemon whose values would not pass these rules omits the field. Unlike the agent's version and model, a re-registration that omits one does not keep the stored value: it reports the daemon now sending, which may be a different build.
+
+  The server's `SessionView` of a direct session (`GET /api/v1/sessions/{id}`) carries an `origin` object with the same three fields, each absent when the daemon did not report it, and `{}` when it reported none. A session that is not a direct one has no `origin`, and neither has a direct session the server recorded before it kept the daemon, until its daemon registers it again.
 
   The server's `Session` of a direct session names its origin's host in `workspace.host` and carries the operator's `description` as the label that identifies it in place of the withheld working directory. What is withheld is listed in the session's `withheld` array (`workspace`, `prompt`, `vcs`) and is never filled in with a placeholder: `workspace.mountPath` and `task.prompt` are empty strings, `vcs` is all `null`, and `workspace.snapshotProvider` is empty until the session's own `session_metadata` event names the kind of workspace. Clients show a withheld field as withheld (`ah session show` prints `Workspace: not disclosed by its host (runs on <host>)`).
 
@@ -3471,6 +3518,35 @@ Endpoints for querying registered executor hosts and fleet availability.
   A server holding no connections refuses such a task with `400`. A task that
   names no repository, no `workspace_path` and no starting point runs in a
   scratch workspace created for it.
+
+- **Fleet sessions on the local daemon (Self-Hosted-Fleet M15).** On a
+  single-user server with connected servers — the workstation's resident
+  daemon — the session endpoints the local WebUI reads also answer the
+  sessions of those servers, from the daemon's lifecycle index. A session the
+  daemon holds itself is always answered locally first.
+  - `GET /api/v1/sessions` merges them into the list (sorted and paged with
+    the local sessions, counted in `total`, filtered by `status` and `agent`;
+    a list scoped by `task_id` or `project_id` has none). A fleet session's
+    origin is its task labels `agentHarbor.server` (the catalog name) and
+    `agentHarbor.executorId` (the enrolled executor, when it runs on one);
+    the index carries no prompt.
+  - `GET /api/v1/sessions/{id}` answers the connected server's own view of
+    the session, read over the daemon's connection, with the origin labels
+    added (the index's view while the server cannot be asked).
+  - `GET /api/v1/sessions/{id}/events` streams the session's `status` (a
+    `session` event now and on every change the index records) until it
+    leaves the index; it does not raise the session.
+  - `GET /api/v1/sessions/{id}/pty` relays the server's PTY stream of the
+    session, the session raised to its full stream while it is open; it ends
+    when the server's does (for an ended session, after its replay).
+  - `WS /api/v1/sessions/{id}/terminal` is bridged to the session's terminal
+    on its server, which the daemon opens with the catalog entry's credential
+    (the transport `ah session attach` uses through the daemon); the session
+    is raised to its full event and PTY stream while the socket is open.
+    `mode=observer` is passed on and enforced by the daemon too. Both
+    framings are served (the JSON envelope the WebUI panel reads, and
+    `framing=binary`). A failure to open is answered before the upgrade
+    (`503` while the server is unreachable, else the server's refusal).
 
   Response `200 OK`:
 

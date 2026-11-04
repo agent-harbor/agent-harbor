@@ -195,7 +195,7 @@ fn load_recording_from_path(path: &Path) -> ServerResult<LocalRecording> {
 
 /// Path of `session_id`'s held `recording.ahr`, or `None` when this server
 /// does not hold one.
-pub(crate) fn held_recording_path(
+pub fn held_recording_path(
     recordings_dir: &Path,
     session_id: &str,
 ) -> ServerResult<Option<std::path::PathBuf>> {

@@ -879,6 +879,47 @@ impl LoopModeTest {
         &self.workspace
     }
 
+    /// The mocked provider's base URL for this test's agent, as an
+    /// operator would configure it ([`provider_base_url`]).
+    pub fn provider_url(&self) -> String {
+        provider_base_url(&self.agent, self.proxy.root_url())
+    }
+
+    /// The `ah` binary every process of this test runs.
+    pub fn ah_binary_path(&self) -> &Path {
+        &self.ah
+    }
+
+    /// The environment of a further `ah` process of this test that runs agents
+    /// of its own — an enrollment daemon serving as an organization's
+    /// executor, say: the same provider pinning and agent home as every other
+    /// agent of this test ([`hermetic_agent_env`]) and this test's `PATH`, with
+    /// `ah_home` and `socket_dir` its own, so it shares no daemon state with
+    /// this test's private daemon.
+    pub fn agent_process_env(&self, ah_home: &Path, socket_dir: &Path) -> HashMap<String, String> {
+        let ipc_id = format!(
+            "{}-{}",
+            self.ipc_id,
+            ah_home.file_name().map(|name| name.to_string_lossy()).unwrap_or_default()
+        );
+        let mut env = hermetic_agent_env(
+            &self.agent,
+            self.proxy.root_url(),
+            &self.agent_home,
+            ah_home,
+            socket_dir,
+            &ipc_id,
+        );
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::env::join_paths(
+            std::iter::once(self.bin_dir.clone()).chain(std::env::split_paths(&inherited)),
+        )
+        .expect("the loop-mode binary directory is a valid PATH entry");
+        env.insert("PATH".to_string(), path.to_string_lossy().into_owned());
+        env.insert("AH_BIN".to_string(), self.ah.display().to_string());
+        env
+    }
+
     /// Everything the agents actually sent upstream, one entry per REQUEST.
     pub fn upstream_requests(&self) -> Vec<proxy::UpstreamRequest> {
         proxy::read_request_log(self.proxy.request_log_path())

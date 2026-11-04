@@ -207,7 +207,7 @@ All URLs should be purely declarative; don’t embed secrets. Reject unknown hos
 ### Delivery in the Electron app (AL46)
 
 ✓ Implemented for the Electron app
-([Account-Limits-Dashboard AL46](../milestones/2026-10-21-Account-Limits-Dashboard.milestones.org)).
+([Account-Limits-Dashboard AL46](../milestones/2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org)).
 This is the app side of the forms above, for every target the app accepts;
 it adds no form. The proposed design below (`portal/<page>`, `surface`, the
 TUI) is not part of it and builds on it.
@@ -314,14 +314,14 @@ agent-harbor://<target>[...]?surface=app|tui         # new: the surface
 
 ### Allow-list per surface
 
-| Target                                  | App (Electron / WebUI)                                                                              | TUI dashboard                                                                              |
-| --------------------------------------- | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| `task/<id>`, `task/<id>?feedback=<fid>` | `/tasks/<id>[?feedback=…]`                                                                          | the task's follow view ("TUI Window Reuse"); feedback opens the request in the dashboard   |
-| `shared/<id>?st=…`                      | `/shared/<id>`                                                                                      | `ah session join` in the dashboard's terminal                                              |
-| `portal/account-limits` (and the alias) | `/portal/account-limits` ([AL21](../milestones/2026-10-21-Account-Limits-Dashboard.milestones.org)) | the limits page ([AL43](../milestones/2026-10-21-Account-Limits-Dashboard.milestones.org)) |
-| `portal/<other>`                        | only pages added to the table, each with a test and a route                                         | only pages the TUI has; a page is added per surface                                        |
-| `fs/…` (fs, branch and code shares)     | unchanged (the existing route)                                                                      | not offered: falls back to the app (decision L4)                                           |
-| `create?spec=…`                         | confirmation dialog (unchanged)                                                                     | not offered: refused                                                                       |
+| Target                                  | App (Electron / WebUI)                                                                              | TUI dashboard                                                                                            |
+| --------------------------------------- | --------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `task/<id>`, `task/<id>?feedback=<fid>` | `/tasks/<id>[?feedback=…]`                                                                          | the task's follow view ("TUI Window Reuse"); feedback opens the request in the dashboard                 |
+| `shared/<id>?st=…`                      | `/shared/<id>`                                                                                      | `ah session join` in the dashboard's terminal                                                            |
+| `portal/account-limits` (and the alias) | `/portal/account-limits` ([AL21](../milestones/2026-10-21-Account-Limits-Dashboard.milestones.org)) | the limits page ([AL43](../milestones/2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org)) |
+| `portal/<other>`                        | only pages added to the table, each with a test and a route                                         | only pages the TUI has; a page is added per surface                                                      |
+| `fs/…` (fs, branch and code shares)     | unchanged (the existing route)                                                                      | not offered: falls back to the app (decision L4)                                                         |
+| `create?spec=…`                         | confirmation dialog (unchanged)                                                                     | not offered: refused                                                                                     |
 
 The table is data in one source (`PORTAL_PAGES` in `protocol-handler.ts`,
 mirrored by the Rust handler used by `ah open`), and the test suite reads the

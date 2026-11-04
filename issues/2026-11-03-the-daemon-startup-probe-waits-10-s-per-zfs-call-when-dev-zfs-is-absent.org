@@ -1,0 +1,88 @@
+#+TITLE: The daemon's startup snapshot probe waits 10 s per =zfs= call when the =zfs= tools are installed but =/dev/zfs= is absent, which delays the PID file past the GUI's 10 s budget
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-03
+  :observed_in: agent-harbor @ 06ee342f68 (origin/agents) plus the uncommitted BPP-M2 change; the bundled =resources/cli/ah= of the x64 AppImage built on home-pc (=0.6.16-dev=, static musl =ah-portable=), host =zfs= at =/run/current-system/sw/bin/zfs=
+  :area: crates/ah-fs-snapshots (=ZfsProvider::detect_capabilities=, =ZfsProvider::health= in src/resource_provider/zfs_identity.rs); crates/ah-cli/src/sandbox_jobs.rs (=daemon_starting_points=); crates/ah-cli/src/daemon/runtime.rs (startup step "sandbox-job manager")
+  :END:
+
+  When the =zfs= executable is on =PATH= but the ZFS kernel device
+  =/dev/zfs= is not present (ZFS userland installed and the module not
+  loaded, or a container or sandbox that does not expose the device), each
+  =zfs= invocation takes about 10 s before it fails. The daemon's startup step
+  "sandbox-job manager (frees jobs a previous daemon left live)" probes every
+  snapshot provider through =probe_all_providers=, and the ZFS probe runs
+  =zfs mount= and =zfs list -H -o name,mountpoint=. So that step takes 20 s,
+  and the daemon writes its PID file only after it. The GUI waits 10 s for the
+  PID file, then shows its "Agent Harbor - Error" page ("WebUI server failed
+  to create PID file within 10000ms").
+
+* Observed
+
+  - =ah agent fs status --path <dir>= with the packaged =ah=, on home-pc
+    (ZFS host, =/dev/zfs= present): 0.20 s.
+  - The same command under =bwrap --ro-bind / / --dev /dev --proc /proc= (a
+    private =/dev= without =/dev/zfs=): 40.20 s. Adding only
+    =--dev-bind /dev/zfs /dev/zfs=: 0.14 s. Adding only =/dev/fuse= instead:
+    40.13 s.
+  - =strace -f -e trace=execve= of that run: =zfs mount= at 22:37:36.13,
+    =zfs list -H -o name,mountpoint= at 22:37:46.18, the next probe at
+    22:37:56.22; each =zfs= process takes ~10 s. The reconciler's
+    =ZfsProvider::health= probe =zfs list -H -o name -d 0= fails the same way
+    ("ZFS control-plane probe failed: /dev/zfs and /proc/self/mounts are
+    required").
+  - The packaged daemon's own log in the BPP-M2 AppImage smoke test:
+    =daemon startup step was slow; it delays the PID file step="sandbox-job
+    manager (frees jobs a previous daemon left live)" elapsed_ms=20060=. The GUI
+    then reported =Failed to start ah webui: Error: WebUI server failed to create
+    PID file within 10000ms=.
+  - The 10 s matches OpenZFS's =ZFS_MODULE_TIMEOUT= (zfs(8), ENVIRONMENT: how
+    long libzfs waits for =/dev/zfs= to appear, default 10 s). Not verified
+    by setting it.
+
+* Expected
+
+  [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]] § "Startup:
+  what the PID file waits for": between taking the instance lock and writing
+  the PID file, the daemon awaits "only what accepting connections needs";
+  work that issues substrate commands runs in background tasks and is not
+  awaited. A =zfs= probe on that path breaks this rule, and
+  [[file:../specs/Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]] § "Readiness
+  Detection" gives the GUI only a 10 s window for the PID file.
+  =ZfsProvider::health= already treats a missing =zfs= executable as "ZFS is
+  not installed on this host" without running anything (the fix of the since
+  resolved issue
+  =2026-11-01-daemon-reconcilers-poll-local-nomad-and-zfs-without-checking-whether-either-is-configured-or-enabled=,
+  cited in =crates/ah-fs-snapshots/src/reconciler.rs=). A missing =/dev/zfs=
+  on Linux says the same thing about the control plane and could be answered
+  as quickly; the spec does not say so. Proposed: on Linux,
+  treat an absent =/dev/zfs= as ZFS-unavailable in both the capability probe
+  and the health probe, or run the =zfs= tools with =ZFS_MODULE_TIMEOUT=0=,
+  and keep provider probing out of the PID-file critical path.
+
+* Evidence
+
+  - Commands and timings above (home-pc, 2026-11-03).
+  - Smoke test logs:
+    =.result/test-logs/appimage-background-wj6m4mly/native-cli.log= and
+    =appimage.log=.
+  - Reproduced by the BPP-M2 review on 2026-11-04 with the same x64 AppImage
+    (sha256 =c3883216ec5b…=): a disposable copy of the smoke test without the
+    =/dev/zfs= pass-through failed with "the AppImage GUI shows its error page:
+    'Agent Harbor - Error'", and the GUI logged "WebUI server failed to create
+    PID file within 10000ms". The unmodified test passed on the same image.
+
+* Suggested direction
+
+  Fix it in =ah-fs-snapshots= with a test that runs the real probe in a
+  namespace without =/dev/zfs= and bounds its duration.
+  =tests/linux_appimage_background_smoke.py= passes =/dev/zfs= through to its
+  private =/dev= (a desktop on a ZFS host has it), so it does not hide this
+  defect deliberately and will not detect a fix either.
+
+* Related
+
+  - milestones/2026-11-02-Background-Process-Packaging.milestones.org, BPP-M2
+    (the AppImage smoke test where it surfaced).

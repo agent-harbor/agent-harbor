@@ -601,9 +601,26 @@ pub struct SessionJoinArgs {
 pub struct SessionAttachArgs {
     #[command(flatten)]
     pub rest: RestTargetArgs,
-    /// The session to attach to (omitted with `--running`).
-    #[arg(required_unless_present = "running", conflicts_with = "running")]
+    /// The session to attach to (omitted with `--running` or `--launched`).
+    #[arg(
+        required_unless_present_any = ["running", "launched"],
+        conflicts_with_all = ["running", "launched"]
+    )]
     pub session_id: Option<String>,
+    /// The viewer of a launch whose run was started detached: `ah <agent>` in a
+    /// terminal execs this (`specs/Live-Upgrades.md` § What the foreground
+    /// viewer still owes the person who launched it).
+    ///
+    /// The viewer attaches like `ah session attach <ID>`, through this machine's
+    /// daemon when the runner has no socket of its own, and when the session
+    /// ends it exits with the agent's exit status. Closing the viewer leaves the
+    /// session running.
+    #[arg(
+        long = "launched",
+        value_name = "SESSION_ID",
+        conflicts_with_all = ["running", "split", "title"]
+    )]
+    pub launched: Option<String>,
     /// Watch without typing.
     ///
     /// Enforced on the machine running the session, not merely in this client
@@ -1191,6 +1208,7 @@ pub async fn handle_session_command(
                 print_json_value(value)
             } else {
                 let mut rendered = format_session_detail(&response.session);
+                rendered.push_str(&format_session_origin(response.origin.as_ref()));
                 rendered.push_str(&format_session_account_affinity(
                     response.account_affinity.as_ref(),
                 ));
@@ -2141,15 +2159,19 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
     if let Some(split) = args.split {
         return crate::session_attach_placement::attach_placed(config, &args, split.into()).await;
     }
+    let launched = args.launched.is_some();
     let session_id = args
-        .session_id
+        .launched
         .clone()
+        .or_else(|| args.session_id.clone())
         .context("a session id is required unless --running is given")?;
 
     let server = attach_server_choice(config, &args.rest);
 
     // Local first, and answered without any network call: an explicit socket,
-    // or one discoverable under this machine's session-socket directory.
+    // or one discoverable under this machine's session-socket directory. A
+    // detached run has none (its viewers attach through the daemon), so a miss
+    // falls through to the daemon route, as for any other attach.
     let local_socket = discover_session_socket(&session_id, None).ok();
 
     // The fleet is asked ONLY when local missed. `resolve_attach` guarantees
@@ -2253,6 +2275,7 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
             prediction_threshold,
             // The terminal crosses the network behind the daemon.
             crate::show_execution::PredictionTransport::RemoteViaDaemon,
+            Some(stop_on_close(&session_id)),
         )
         .await?;
         report_attach_exit(&session_id, exit);
@@ -2285,10 +2308,12 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
                 prediction_mode,
                 prediction_threshold,
                 crate::show_execution::PredictionTransport::Local,
+                Some(stop_on_close(&session_id)),
             )
             .await?
         }
         AttachRoute::Fleet { session_id, server } => {
+            let close_target = session_id.clone();
             let (cols, rows) = crate::session_attach_terminal::current_viewport();
             let stream = crate::session_attach::connect_within(
                 crate::session_attach::AttachRequest {
@@ -2316,6 +2341,7 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
                 } else {
                     crate::show_execution::PredictionTransport::RemoteViaDaemon
                 },
+                Some(stop_on_close(&close_target)),
             )
             .await?
         }
@@ -2342,8 +2368,65 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
         }
     };
 
+    // A session that ended without a status the recorder reported exits 1: it
+    // must not look like the agent succeeded. A detach keeps the command's own 0.
+    let status = match &exit {
+        crate::session_attach_terminal::AttachExit::SessionEnded { status } => {
+            Some(status.unwrap_or(UNREPORTED_STATUS_EXIT))
+        }
+        crate::session_attach_terminal::AttachExit::Detached => None,
+    };
     report_attach_exit(&session_id, exit);
+    if launched {
+        exit_as_the_agent_did(status);
+    }
     Ok(())
+}
+
+/// What the viewer's close command does: stop the session through the same
+/// `ah session stop` the command line runs, in the background, so the viewer
+/// keeps showing the session until it ends (`specs/CLI/session.md`).
+///
+/// The stop runs as a child process rather than through this process's own
+/// session handler, so it takes the same route a person's `ah session stop`
+/// takes, including the daemon and any server the session lives on.
+fn stop_on_close(session_id: &str) -> crate::session_attach_terminal::OnClose {
+    let session_id = session_id.to_string();
+    std::sync::Arc::new(move || {
+        let Ok(program) = std::env::current_exe() else {
+            return;
+        };
+        let session_id = session_id.clone();
+        std::thread::spawn(move || {
+            let _ = std::process::Command::new(program)
+                .args(["session", "stop"])
+                .arg(&session_id)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        });
+    })
+}
+
+/// The exit status of a launched viewer whose session ended with no status the
+/// recorder reported: a failure, never a success the agent did not show.
+const UNREPORTED_STATUS_EXIT: u32 = 1;
+
+/// Exit with the agent's status, so a launch behaves in its pane as the agent
+/// ran in it (`specs/Live-Upgrades.md` § What the foreground viewer still owes).
+///
+/// Exits the process rather than returning: the viewer is the whole of this
+/// process, and the status must reach the shell that ran `ah <agent>`. The
+/// terminal guard has already been dropped by the time the attach returned.
+/// Without a status (the viewer detached) this returns and the command exits 0,
+/// as an ordinary attach does.
+fn exit_as_the_agent_did(status: Option<u32>) {
+    if let Some(code) = status {
+        // Shell exit statuses are a byte; a larger recorded value has no
+        // faithful form in one, so it is truncated as the shell would.
+        std::process::exit((code & 0xff) as i32);
+    }
 }
 
 /// Say which of the two things happened. "Detached" and "the session ended"
@@ -2360,7 +2443,7 @@ fn report_attach_exit(session_id: &str, exit: crate::session_attach_terminal::At
                 session_id
             );
         }
-        AttachExit::SessionEnded => {
+        AttachExit::SessionEnded { .. } => {
             println!("Session {session_id} ended.");
         }
     }
@@ -4882,6 +4965,35 @@ async fn handle_session_children(
     Ok(())
 }
 
+/// The `Daemon:` line of a session another machine registered
+/// (`specs/CLI/session.md`, `specs/Fleet-Observability.md` D6): which build
+/// and which daemon of that machine records it, so a session recorded by an
+/// old or isolated daemon stands out. A field the daemon did not report is
+/// printed as such; a daemon that reported none predates the fields. Empty
+/// for a session with no origin.
+fn format_session_origin(origin: Option<&ah_rest_api_contract::DirectSessionOrigin>) -> String {
+    let Some(origin) = origin else {
+        return String::new();
+    };
+    // Checked here as well as on the server: an older or hostile server
+    // could send anything, and what breaks the rules is not printed.
+    let daemon = origin.daemon.clone().sanitized();
+    if origin.daemon.is_empty() {
+        return "Daemon:    not reported (registered by a daemon older than this field)\n"
+            .to_string();
+    }
+    const NOT_REPORTED: &str = "not reported";
+    let commit = daemon
+        .commit
+        .as_deref()
+        .map_or(NOT_REPORTED, |commit| commit.get(..12).unwrap_or(commit));
+    format!(
+        "Daemon:    {}, commit {commit}, instance {}\n",
+        daemon.version.as_deref().unwrap_or(NOT_REPORTED),
+        daemon.instance.as_deref().unwrap_or(NOT_REPORTED),
+    )
+}
+
 /// The `Children:` line `ah session show` appends (milestone M2).
 ///
 /// Rendered unconditionally, zero included: a reader who did not know to ask is
@@ -6269,6 +6381,58 @@ mod tests {
             "demo-repo/feature\trunning\toutcome: partial\thost: executor-7"
         );
         assert!(format_session_detail(&session).contains("Reported:  outcome partial"));
+    }
+
+    /// A session another machine registered shows the daemon that records it
+    /// (`specs/CLI/session.md`, Fleet-Observability.md D6), with what that
+    /// daemon did not report said to be unreported; a value an older or
+    /// hostile server sends that breaks the registration rules is not
+    /// printed.
+    #[test]
+    fn a_direct_sessions_daemon_is_shown_with_what_it_did_not_report() {
+        use ah_rest_api_contract::{DirectSessionDaemon, DirectSessionOrigin};
+        let origin = |version: Option<&str>, commit: Option<&str>, instance: Option<&str>| {
+            DirectSessionOrigin {
+                daemon: DirectSessionDaemon {
+                    version: version.map(str::to_string),
+                    commit: commit.map(str::to_string),
+                    instance: instance.map(str::to_string),
+                },
+            }
+        };
+        assert_eq!(
+            format_session_origin(Some(&origin(
+                Some("0.6.16"),
+                Some("3c6591578f8a0e2b9d1c4f7a6e5b3d2c1a0f9e8d"),
+                Some("primary"),
+            ))),
+            "Daemon:    0.6.16, commit 3c6591578f8a, instance primary\n"
+        );
+        assert_eq!(
+            format_session_origin(Some(&origin(
+                Some("0.6.16"),
+                None,
+                Some("agent-harbor-db613607"),
+            ))),
+            "Daemon:    0.6.16, commit not reported, instance agent-harbor-db613607\n"
+        );
+        assert_eq!(
+            format_session_origin(Some(&DirectSessionOrigin::default())),
+            "Daemon:    not reported (registered by a daemon older than this field)\n"
+        );
+        // What breaks the registration rules is not printed: neither a
+        // terminal escape nor a multi-byte commit that a byte slice would
+        // split.
+        assert_eq!(
+            format_session_origin(Some(&origin(
+                Some("0.6.16\u{1b}[2J"),
+                Some(&format!("a{}", "\u{e9}".repeat(10))),
+                Some("primary"),
+            ))),
+            "Daemon:    not reported, commit not reported, instance primary\n"
+        );
+        // A session no other machine registered has no origin.
+        assert_eq!(format_session_origin(None), "");
     }
 
     /// A session another machine registered with the server (its working

@@ -9,7 +9,7 @@
 //! machine-wide snapshots daemon (`/run/agentharborfsd/…`), whose allowlist
 //! contains the host's real datasets — the user's home among them. On a fleet
 //! host thousands of retained snapshots of `/home` accumulated that way
-//! (`issues/2026-10-31-a-launch-with-fs-snapshots-disable-snapshots-the-whole-home-dataset-on-every-tool-call.org`).
+//! (milestone HSL1, `milestones/2026-11-02-Host-Home-Snapshot-Leak.milestones.org`).
 //!
 //! The rule (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Tests never
 //! reach a real dataset"): a process running **under the test harness** may

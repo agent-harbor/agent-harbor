@@ -1385,11 +1385,19 @@ impl RecordingAggregator {
                     return;
                 }
                 let seq = payload.seq;
-                match payload.decode_event() {
-                    Ok(event) => {
-                        self.write_event(session_id, &event);
-                        self.persist_selected_model(session_id, &event).await;
-                        self.enqueue_upstream(session_id, seq, &event);
+                match payload.decode_events() {
+                    Ok(events) => {
+                        // A legacy frame carries the park and its kind under one seq. Upstream
+                        // takes the park only: the kind would reuse the seq, and the uploader
+                        // rejects a batch whose seqs do not run on (the session upload would
+                        // then abort). The kind is still written locally.
+                        for (index, event) in events.iter().enumerate() {
+                            self.write_event(session_id, event);
+                            self.persist_selected_model(session_id, event).await;
+                            if index == 0 {
+                                self.enqueue_upstream(session_id, seq, event);
+                            }
+                        }
                     }
                     Err(err) => {
                         warn!(

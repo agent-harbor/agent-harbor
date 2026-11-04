@@ -1628,13 +1628,15 @@ export class ApiClient {
    * this socket to stream PTY output and forward keystrokes/resize.
    *
    * When `observer` is set the connection is read-only (output only; the server
-   * drops its input). The base URL may be relative (`/api/v1`) in the browser,
-   * so it is resolved against `window.location` and the scheme upgraded to
-   * `ws`/`wss`.
+   * drops its input). Otherwise it asks for `mode=auto`: read-write when the
+   * caller may type into the session, read-only (with the reason in the
+   * socket's first `hello` frame) when it may only watch. The base URL may be
+   * relative (`/api/v1`) in the browser, so it is resolved against
+   * `window.location` and the scheme upgraded to `ws`/`wss`.
    */
   getSessionTerminalWsUrl(id: string, opts?: { observer?: boolean }): string {
     const path = `${this.baseUrl}/sessions/${encodeURIComponent(id)}/terminal`;
-    const query = opts?.observer ? '?mode=observer' : '';
+    const query = opts?.observer ? '?mode=observer' : '?mode=auto';
     // Absolute base URL: swap http(s) -> ws(s) directly.
     if (/^https?:\/\//i.test(this.baseUrl)) {
       return this.activeTeamUrl(`${path.replace(/^http/i, 'ws')}${query}`);

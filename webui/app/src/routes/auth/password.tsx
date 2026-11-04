@@ -6,26 +6,50 @@
  * §3.9, step 2a). The form and the request live in `~/lib/password-sign-in`.
  *
  * The password is cleared from the form at submit, so it is not left in the
- * page while the request is in flight, and it is never stored. Passkeys are not
- * offered here (step 2b, `specs/WebUI-PRD.md`).
+ * page while the request is in flight, and it is never stored.
+ *
+ * When the hub requires both factors (`webui.sign-in = "password+passkey"`), the
+ * password step returns a sign-in ticket held only in this page's memory, and
+ * the passkey prompt follows on the same page. When the hub offers a passkey
+ * alone, the form is replaced by a link to `/auth/passkey`
+ * (`specs/WebUI-PRD.md`, `specs/Self-Hosted-Fleet.md` §3.9).
  */
 
-import { createSignal, Show } from 'solid-js';
+import { createSignal, onMount, Show } from 'solid-js';
 import { Title } from '@solidjs/meta';
-import { useSearchParams } from '@solidjs/router';
+import { A, useSearchParams } from '@solidjs/router';
 import { resolvePostLoginTarget } from '~/lib/auth-redirect';
 import {
   isInsecureRemoteOrigin,
   passwordSignInMessage,
   submitPassword,
 } from '~/lib/password-sign-in';
+import { fetchSignInMethods, passkeyMessage, signInWithPasskey } from '~/lib/passkey-sign-in';
+import type { SignInMethods } from '~/lib/passkey-sign-in';
 
 function PasswordSignInForm() {
   const [searchParams] = useSearchParams();
   const [password, setPassword] = createSignal('');
   const [message, setMessage] = createSignal<string | null>(null);
   const [busy, setBusy] = createSignal(false);
+  const [methods, setMethods] = createSignal<SignInMethods | null>(null);
   const insecure = () => isInsecureRemoteOrigin(new URL(window.location.href));
+  // Until the hub has answered, the form is shown; a hub that offers no password
+  // (`passkey` mode) replaces it with the link to the passkey page.
+  const passwordOffered = () => methods()?.password !== false;
+
+  onMount(() => {
+    fetchSignInMethods()
+      .then(setMethods)
+      .catch(() => setMethods(null));
+  });
+
+  const signedIn = () => {
+    // `next` is honoured only for a path on this document (see
+    // `resolvePostLoginTarget`), so it cannot send the viewer elsewhere.
+    const next = typeof searchParams['next'] === 'string' ? searchParams['next'] : undefined;
+    window.location.replace(resolvePostLoginTarget('/', next));
+  };
 
   const onSubmit = async (event: SubmitEvent) => {
     event.preventDefault();
@@ -39,10 +63,17 @@ function PasswordSignInForm() {
     try {
       const outcome = await submitPassword(value);
       if (outcome.kind === 'signed-in') {
-        // `next` is honoured only for a path on this document (see
-        // `resolvePostLoginTarget`), so it cannot send the viewer elsewhere.
-        const next = typeof searchParams['next'] === 'string' ? searchParams['next'] : undefined;
-        window.location.replace(resolvePostLoginTarget('/', next));
+        signedIn();
+        return;
+      }
+      if (outcome.kind === 'ticket') {
+        // Both factors are required: the passkey prompt completes the sign-in.
+        const passkey = await signInWithPasskey(outcome.ticket);
+        if (passkey.kind === 'signed-in') {
+          signedIn();
+          return;
+        }
+        setMessage(passkeyMessage(passkey));
         return;
       }
       setMessage(passwordSignInMessage(outcome));
@@ -62,25 +93,38 @@ function PasswordSignInForm() {
           over HTTPS, or on this computer at localhost.
         </p>
       </Show>
-      <form class="flex flex-col gap-3" onSubmit={onSubmit}>
-        <label class="flex flex-col gap-1 text-sm" for="webui-password">
-          Password
-          <input
-            id="webui-password"
-            name="password"
-            type="password"
-            autocomplete="current-password"
-            required
-            disabled={busy()}
-            value={password()}
-            onInput={event => setPassword(event.currentTarget.value)}
-            class="rounded border px-2 py-1"
-          />
-        </label>
-        <button type="submit" disabled={busy()} class="rounded border px-3 py-1">
-          Sign in
-        </button>
-      </form>
+      <Show
+        when={passwordOffered()}
+        fallback={
+          <p class="text-sm">
+            This hub signs in with a passkey.{' '}
+            <A href="/auth/passkey" class="underline">
+              Sign in with a passkey
+            </A>
+            .
+          </p>
+        }
+      >
+        <form class="flex flex-col gap-3" onSubmit={onSubmit}>
+          <label class="flex flex-col gap-1 text-sm" for="webui-password">
+            Password
+            <input
+              id="webui-password"
+              name="password"
+              type="password"
+              autocomplete="current-password"
+              required
+              disabled={busy()}
+              value={password()}
+              onInput={event => setPassword(event.currentTarget.value)}
+              class="rounded border px-2 py-1"
+            />
+          </label>
+          <button type="submit" disabled={busy()} class="rounded border px-3 py-1">
+            Sign in
+          </button>
+        </form>
+      </Show>
       <Show when={message()}>
         {text => (
           <p role="alert" class="text-sm">

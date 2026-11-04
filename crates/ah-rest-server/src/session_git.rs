@@ -31,6 +31,21 @@ struct Repository {
     /// full re-hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stat: Option<String>,
+    /// The commit `HEAD` named when the end tree was captured; with `head`
+    /// it bounds the session's `start..end` commit range for badge
+    /// attribution (`specs/Public-Telemetry-Badges.md`). `None` on an unborn
+    /// branch, and in a manifest written before badge attribution.
+    #[serde(default)]
+    end_head: Option<String>,
+    /// Every commit a ref pointed at when the session launched: history
+    /// that already existed, which is never attributed to the session.
+    #[serde(default)]
+    start_tips: Vec<String>,
+    /// The repository was part of the workspace at launch. A repository that
+    /// appeared later (a clone, a nested checkout) brought its history with
+    /// it, so no commit is attributed from its range.
+    #[serde(default)]
+    at_launch: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,6 +58,11 @@ pub(crate) struct Inspection {
     finalized: bool,
     #[serde(skip)]
     retained: bool,
+    /// When the baseline was captured, Unix seconds: commits committed
+    /// earlier are never the session's. 0 in a manifest written before
+    /// badge attribution.
+    #[serde(default)]
+    started_at: u64,
 }
 
 #[derive(Clone)]
@@ -719,6 +739,7 @@ fn capture_start(workspace: &Path, session_id: &str) -> Result<Inspection> {
         session_id: session_id.to_owned(),
         finalized: false,
         retained: false,
+        started_at: ah_badge_attribution::unix_now(),
     };
     for path in paths {
         let relative = path.strip_prefix(&workspace)?.to_path_buf();
@@ -740,6 +761,11 @@ fn capture_start(workspace: &Path, session_id: &str) -> Result<Inspection> {
         } else {
             None
         };
+        // The history that already existed: never the session's commits.
+        let start_tips = ah_badge_attribution::git::ref_tips(&path).unwrap_or_else(|error| {
+            tracing::debug!(%error, "no launch ref tips for badge attribution");
+            Vec::new()
+        });
         inspection.repositories.push(Repository {
             path: relative,
             head,
@@ -747,6 +773,9 @@ fn capture_start(workspace: &Path, session_id: &str) -> Result<Inspection> {
             end: None,
             capture_error: None,
             stat: None,
+            end_head: None,
+            start_tips,
+            at_launch: true,
         });
     }
     capture_baseline(inspection, BASELINE_PROGRESS_INTERVAL)
@@ -879,6 +908,9 @@ impl Inspection {
                     end: None,
                     capture_error: None,
                     stat: None,
+                    end_head: None,
+                    start_tips: Vec::new(),
+                    at_launch: false,
                 });
             }
         }
@@ -890,6 +922,10 @@ impl Inspection {
                 Ok(captured) => {
                     self.repositories[index].end = Some(captured.tree);
                     self.repositories[index].capture_error = None;
+                    self.repositories[index].end_head =
+                        repo_path(&self.workspace, &self.repositories[index].path)
+                            .ok()
+                            .and_then(|repo| ah_badge_attribution::git::head(&repo));
                 }
                 Err(error) => {
                     self.repositories[index].capture_error = Some(format!("{error:#}"));
@@ -1624,6 +1660,56 @@ impl Inspection {
         Ok(result)
     }
 
+    /// The badge attribution events of a finalized inspection
+    /// (`specs/Public-Telemetry-Badges.md` § "Session-Level Git & PR
+    /// Attribution"): for every repository whose end was captured, a
+    /// `SessionGitCommitAttributed` event per commit of its `start..end`
+    /// range — commits reachable from its end `HEAD` but from neither its
+    /// launch `HEAD` nor any ref that existed at launch, committed after the
+    /// session started — and one `SessionRepoInventorySample` of its end
+    /// tree. A repository that joined the workspace during the session
+    /// contributes only its inventory. Repositories are identified only by
+    /// blinded fingerprints; the project is the workspace root's repository
+    /// when the workspace root is one.
+    ///
+    /// Best effort per repository: one that cannot be read is logged and
+    /// skipped, and never blocks the session's finalization.
+    pub(crate) fn badge_attribution(&self) -> Vec<ah_rest_api_contract::SessionEvent> {
+        let timestamp = ah_badge_attribution::unix_now();
+        let started_at = i64::try_from(self.started_at).ok().filter(|at| *at > 0);
+        let mut events = Vec::new();
+        for repository in &self.repositories {
+            if repository.capture_error.is_some() {
+                continue;
+            }
+            let Ok(repo) = repo_path(&self.workspace, &repository.path) else {
+                continue;
+            };
+            let baseline = repository.at_launch.then(|| ah_badge_attribution::RangeBaseline {
+                start_head: repository.head.as_deref(),
+                start_tips: &repository.start_tips,
+                started_at,
+            });
+            match ah_badge_attribution::finalize_repository(
+                &self.session_id,
+                &repo,
+                Some(&self.workspace),
+                baseline.as_ref(),
+                repository.end_head.as_deref(),
+                repository.end.as_deref(),
+                timestamp,
+            ) {
+                Ok(repository_events) => events.extend(repository_events),
+                Err(error) => tracing::warn!(
+                    %error,
+                    path = ?repository.path,
+                    "session repository badge attribution unavailable"
+                ),
+            }
+        }
+        events
+    }
+
     /// Read the frozen end tree. Git symlink blobs are deliberately refused,
     /// matching the REST fallback's no-follow rule for live files.
     pub(crate) fn terminal_content(&self, path: &str) -> Result<Option<Vec<u8>>> {
@@ -1688,11 +1774,17 @@ pub async fn record_start(
 }
 
 /// First finalized publication wins, including explicit capture failures.
+///
+/// Returns the session's badge attribution events
+/// ([`Inspection::badge_attribution`]) when this call is the one that
+/// finalized the inspection, and none otherwise — so a session's commits are
+/// attributed once however many times its end is recorded. The caller records
+/// them with the session (its `events.ahr` and durable event log).
 pub async fn record_end(
     store: &(impl ah_local_db::session_git_state::Store + ?Sized),
     workspace: &Path,
     session_id: &str,
-) -> Result<()> {
+) -> Result<Vec<ah_rest_api_contract::SessionEvent>> {
     let cleanup_workspace = workspace.to_path_buf();
     let cleanup_id = session_id.to_owned();
     tokio::task::spawn_blocking(move || {
@@ -1701,11 +1793,11 @@ pub async fn record_end(
     .await??;
 
     let Some(expected) = store.inspection_load(session_id).await? else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let mut inspection: Inspection = serde_json::from_str(&expected)?;
     if inspection.finalized {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let workspace = workspace.to_path_buf();
     tracing::info!(
@@ -1729,23 +1821,35 @@ pub async fn record_end(
         elapsed_ms = started.elapsed().as_millis() as u64,
         "captured the session's final Git state"
     );
-    store
+    let won = store
         .inspection_cas(
             session_id,
             Some(&expected),
             &serde_json::to_string(&inspection)?,
         )
         .await?;
-    if let Some(winner) = load(store, session_id).await? {
-        tokio::task::spawn_blocking(move || winner.pin()).await??;
-    }
-    Ok(())
+    let Some(winner) = load(store, session_id).await? else {
+        return Ok(Vec::new());
+    };
+    tokio::task::spawn_blocking(move || -> Result<Vec<ah_rest_api_contract::SessionEvent>> {
+        winner.pin()?;
+        Ok(if won && winner.finalized {
+            winner.badge_attribution()
+        } else {
+            Vec::new()
+        })
+    })
+    .await?
 }
 
-pub(crate) async fn record_session(
-    store: &(impl ah_local_db::session_git_state::Store + ?Sized),
-    session: &ah_rest_api_contract::Session,
-) {
+/// Record `session`'s Git inspection: its baseline while it runs, its end
+/// once terminal. The end's badge attribution events are added to the
+/// session through `store`, like every other session event, so they reach
+/// its `events.ahr`, its durable event log and its live subscribers.
+pub(crate) async fn record_session<S>(store: &S, session: &ah_rest_api_contract::Session)
+where
+    S: ah_local_db::session_git_state::Store + crate::models::SessionStore + ?Sized,
+{
     if session.base_snapshot.is_some()
         || session.workspace.host.is_some()
         || matches!(
@@ -1760,7 +1864,17 @@ pub(crate) async fn record_session(
         return;
     }
     let result = if session.status.is_terminal() {
-        record_end(store, workspace, &session.id).await
+        match record_end(store, workspace, &session.id).await {
+            Ok(events) => {
+                for event in events {
+                    if let Err(error) = store.add_session_event(&session.id, event).await {
+                        tracing::warn!(session_id = %session.id, "could not record a badge attribution event: {error:#}");
+                    }
+                }
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     } else {
         record_start(store, workspace, &session.id).await
     };
@@ -1980,10 +2094,14 @@ mod tests {
                 end: None,
                 capture_error: None,
                 stat: None,
+                end_head: None,
+                start_tips: Vec::new(),
+                at_launch: true,
             }],
             session_id: f.session.clone(),
             finalized: false,
             retained: false,
+            started_at: 0,
         };
         // One repository's capture runs several Git processes, which takes far
         // longer than a millisecond, so the reporter must speak during it.
@@ -2635,7 +2753,9 @@ mod tests {
                 ah_local_db::SessionStore::new(db.pool(), &ah_local_db::TenantContext::default());
             match action.as_str() {
                 "start" => record_start(&store, &workspace, &session).await.unwrap(),
-                "finish" => record_end(&store, &workspace, &session).await.unwrap(),
+                "finish" => {
+                    record_end(&store, &workspace, &session).await.unwrap();
+                }
                 _ => panic!("unknown helper action"),
             }
             return;

@@ -226,7 +226,7 @@ through inheritance. "gated" means maintenance reads only through
 | `executor_features`                   | `org_id`                                    | G     | yes        | S                     | —             | —                             | S/I/D + U(3 columns)  | S (gated)        | gateway `ah_gateway_inventory` (`true`); key `(executor_id, feature_name, org_id)`; gateway UPDATE of `health`, `health_detail`, `updated_at` only                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `executor_credential_grants`          | `org_id`                                    | G     | yes        | —                     | —             | S/I/U/D                       | S + U(2 columns)      | S (gated)        | sealed single-use credential grants of credentialed commands (Batch S2); key `command_id`, deleted with the command; background login `ah_session_delivery_worker` (`true`) installs and deletes them; gateway `ah_executor_gateway_credential_redeem` (`true`), UPDATE of `sealed_bundle` and `redeemed_at` only                                                                                                                                                                                                                                                                                            |
 | `executor_gateways`                   | `org_id`                                    | G     | yes        | —                     | —             | —                             | S/I/U                 | S (gated)        | gateway `ah_executor_gateway` (`true`); key `(cell_id, executor_id, org_id)`; `ah_schema_owner` SELECT policy and grant for `executor_gateway_presence`                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| `issued_svids`                        | `tenant`                                    | G     | yes        | S/I + U(`revoked_at`) | —             | —                             | S                     | S (gated)        | gateway `ah_executor_gateway_svid_lookup` (SELECT, `true`); `ah_schema_owner` SELECT grant for `executor_gateway_presence`; `scope` (`executor` or `session`), `session_id` and `lease_id` bind a per-session VM's identity to its session (Batch K1, migration `20261028000200`), which no placement reads as a candidate; `lease_id` is set when the VM's launcher keeps an instance lease, whose intent it commits before the token is minted (Batch K2a); a managed-class column is pending (K2b, owner decision D4)                                                                                     |
+| `issued_svids`                        | `tenant`                                    | G     | yes        | S/I + U(`revoked_at`) | —             | —                             | S                     | S (gated)        | gateway `ah_executor_gateway_svid_lookup` (SELECT, `true`); `ah_schema_owner` SELECT grant for `executor_gateway_presence`; `scope` (`executor` or `session`), `session_id` and `lease_id` bind a per-session VM's identity to its session (Batch K1, migration `20261028000200`), which no placement reads as a candidate; `lease_id` is set when the VM's launcher keeps an instance lease, whose intent it commits before the token is minted (Batch K2a); the managed class and session deadline columns (Batch K2b)                                                                                     |
 | `agents`                              | `org_id`                                    | U     | yes        | —                     | —             | —                             | —                     | S (gated)        | local SQLite stores only; no grant on its sequence                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `operations`                          | `org_id`                                    | U     | yes        | —                     | —             | —                             | —                     | S (gated)        | local daemon and HA harness stores only                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `org_cell_route_cache`                | `org_id`                                    | U     | yes        | —                     | —             | —                             | —                     | S (gated)        | org→cell directory; see [below](#the-orgcell-directory-tables)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
@@ -708,15 +708,23 @@ and the candidate set admits only a lease bound to an `executor`-scoped
 issuance (`ExecutorGatewayStore::list_active_for_team_on`; the local matcher
 applies the same scope). The gateway delivers such an identity nothing but
 its own session's work.
-**Pending (K2b; owner decisions of 2026-10-28,
-[Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains)):**
-hosted work is placed only on managed-class executors. The class is a claim
-the platform mints into a managed host's enrollment token and the issuance
-records (`issued_svids`, D4); a `Hello` cannot claim it. A Windows managed
-host bound to more than one principal is refused hosted work with `409` (D6).
-Until K2b lands, the candidate set is the one described above. The
-session-root label an executor reports (`session.root_access`, Batch K2a) is
-informational and is not part of the candidate set's predicate.
+A managed executor passes one more rule (Batch K2b; owner decisions of
+2026-10-28,
+[Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains),
+"Managed executors"). "Managed" is a class the platform mints into a managed
+host's enrollment token and the issuance records (`issued_svids`, D4); a
+`Hello` cannot claim it. For a managed-class candidate, and only for one,
+placement reads the issuance in the organization's signed transaction and
+the host's own report: a host bound to a single principal takes that
+principal's work only; an unbound Windows host takes nobody's (D6); an
+unbound host otherwise takes work only when it runs each session in a guest
+of its own (`session.shape`) or its session account cannot become root
+(`session.root_access`). When the only candidates are managed hosts the rule
+refuses, the placement answers `409` with the refusal's code
+(`managed_windows_host_not_single_principal`,
+`managed_host_sessions_not_isolated`). Every other executor (BYO, operator,
+personal) is a candidate exactly as described above, and its labels are
+informational.
 When nothing is connected, a sub-session's `409` names the pseudo-feature
 `executor.connected`. `unmet` names what is missing, never which executors were
 considered
@@ -763,6 +771,65 @@ or task-less (`recover_jobs`). Enqueue is idempotent by the assignment's
 command id, and terminal updates converge. A session whose task was cancelled,
 or which itself ended `cancelled` or `stopped`, has its command cancelled
 instead.
+
+### Assembled prompts
+
+A placed agent session gets the prompt Agent Harbor assembles for its role
+([Enabled-Practices.md → Prompt assembly](Enabled-Practices.md#prompt-assembly))
+exactly as a session the server's own executor runs: the server assembles it
+through the same function (`crate::session_prompt`), records it in
+`session_prompt_snapshots`, and the executor delivers it to the agent
+unchanged. Assembly happens once, when the session is placed
+(`hosted_placement::place_session`), before its row exists: from the request
+that creates it — a task request's Extension selection, its per-role
+selections (`extras.roles.<role>`) included, is consumed there and kept
+nowhere in memory — at the configuration scope the session will have (its
+organization, team, workspace and repository), or from its parent's recorded
+snapshot for a sub-session and its parent's snapshot for a fork. The snapshot
+is recorded in the same signed transaction that writes the session's row, its
+launch parameters and its placement, so no placement exists without its
+prompt. Every dispatch — the first, or one a replica recovers after a restart
+— reads that row and sends it in the command as `ExecuteAgent`'s
+`prompt_snapshot` (the JSON document, instruction text and never a
+credential), not in the request the assignment stores, and assembles nothing.
+An assembly failure refuses the creating request (`422`, naming the reason)
+and nothing is placed.
+
+An executor built before the field would ignore it and run the agent without
+its instructions. So a session whose role is a built-in one is placed only on
+an executor that advertises `sessions.prompt_snapshot`
+([Executor-Enrollment.md §6.8](Executor-Enrollment.md#68-capability-advertisement)),
+on every path above that places agent work (`POST /api/v1/tasks` with engine
+`native`, `POST /api/v1/sessions`, `POST .../sub-sessions` and task-graph
+nodes); nothing qualifying is the path's usual refusal, naming the capability.
+A role the deployment configured itself is known only once the prompt is
+assembled, so placement then checks that the chosen executor advertises the
+capability and refuses (`409`, naming it) otherwise; every dispatch checks it
+again before it sends the snapshot, and fails the session if the executor no
+longer advertises it. The executor refuses a snapshot it cannot verify
+(`prompt_snapshot_refused`) before anything runs. The `manager-harness` agent
+receives none.
+
+Resumes reuse the snapshot. The continuation of an archived session that a
+single-user hub places on an enrolled executor
+(`POST /api/v1/sessions/{id}/continuations/launch`,
+[Fleet-Session-Archive.md §5](Fleet-Session-Archive.md)) records its source's
+snapshot byte for byte when it is placed, and its `ResumeAgent` carries it in
+`prompt_snapshot`; when the source has one, the continuation is placed only on
+an executor that advertises `sessions.prompt_snapshot`. The executor applies
+the system text again on the agent's own system-prompt channel (Claude Code's
+`--append-system-prompt` or `--system-prompt`), which is not part of the
+transcript it resumes; what rode the source's first user turn (the task
+fragments, and the system text of an agent with no such channel) is in that
+transcript already, and is not repeated. A native session resumed in place
+(`POST /api/v1/native-sessions/resume`, FSA7b) was never recorded by the hub,
+so it has no snapshot and its `ResumeAgent` carries none (an executor refuses
+one that does): Agent Harbor adds no prompt to it, and the resumed run has only
+what the agent's own resume restores from its store.
+
+`session_prompt_snapshots` is a request-signed tenant relation on hosted
+PostgreSQL: forced row-level security keyed by `org_id`, SELECT and INSERT for
+the request login, nothing for either worker.
 
 ### Engines
 
@@ -1378,6 +1445,12 @@ future hosted reaper gets its own named worker policy when it is designed
 The request role holds SELECT, INSERT and UPDATE only. No accessor deletes a
 lease, and a deleted lease would hide a live billable host from reconciliation
 and from organization deletion.
+
+The session-instance deadline column `expires_at` (Batch K2b, product
+migration `20261102000100`; the platform schema adds it with
+`ADD COLUMN IF NOT EXISTS`) is covered by the same table-level grants and
+policy. A `managed_executor_host` lease leaves it NULL; the hosted relation
+holds no `session_instance` lease today.
 
 ### `org_deletion_jobs`
 

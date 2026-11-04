@@ -153,7 +153,8 @@ impl Env {
         std::fs::write(
             &wrapper,
             format!(
-                "#!/bin/sh\nexport AH_BIN=\"${{AH_BIN:-$0}}\"\nexec '{}' \"$@\"\n",
+                "#!/bin/sh\nexport AH_BIN=\"${{AH_BIN:-$0}}\"\nexport AH_RUNTIME_ROOT=\"${{AH_RUNTIME_ROOT:-{}}}\"\nexec '{}' \"$@\"\n",
+                runtime_root.display(),
                 self.ah_bin.display()
             ),
         )?;
@@ -236,7 +237,11 @@ fn wait_for_pid_file(env: &Env, timeout: Duration) -> Result<DaemonPidFile> {
 }
 
 fn spawn_daemon(env: &Env, program: &Path) -> Result<Owned> {
-    let mut cmd = env.command(program);
+    spawn_daemon_with(env, env.command(program))
+}
+
+/// [`spawn_daemon`] from a prepared `cmd` (the program and environment).
+fn spawn_daemon_with(env: &Env, mut cmd: Command) -> Result<Owned> {
     cmd.args([
         "server",
         "start",
@@ -474,6 +479,199 @@ fn daemon_spawned_in_an_agent_tree_outlives_the_session() -> Result<()> {
         pid_running(daemon.pid),
         "the daemon started from inside the agent tree died with the session; inner: {:?}; {}",
         std::fs::read_to_string(env.root.join("inner.log")).unwrap_or_default(),
+        env.hint()
+    );
+    env.passed();
+    Ok(())
+}
+
+/// `home-switch` runs the activation on every switch, also when the pin did not
+/// change. Activating the installed version the running daemon already runs
+/// must leave that daemon alone: a hand-over there restarts the daemon for
+/// nothing, on every switch.
+#[test]
+fn activating_the_version_the_daemon_runs_keeps_the_daemon() -> Result<()> {
+    let env = Env::new()?;
+    let launcher = env.wrapper_in(&env.current_root())?;
+    let _daemon = spawn_daemon(&env, &launcher)?;
+    let before = wait_for_pid_file(&env, Duration::from_secs(60))?;
+
+    let output = env
+        .command(&launcher)
+        .args([
+            "server",
+            "activate-installed-version",
+            "--storage-mode",
+            "external-immutable",
+        ])
+        .arg("--installed-version-dir")
+        .arg(env.current_root())
+        .args(["--runtime-channel", "test", "--activation-store"])
+        .arg(&env.activation_store)
+        .arg("--pid-file")
+        .arg(&env.pid_file)
+        .output()
+        .context("running activate-installed-version")?;
+    std::fs::write(env.root.join("activation.stderr.log"), &output.stderr)?;
+    assert!(
+        output.status.success(),
+        "activation failed: {}; {}",
+        String::from_utf8_lossy(&output.stderr),
+        env.hint()
+    );
+    let after = read_pid_file_opt(&env.pid_file)?.context("no PID file after the activation")?;
+    let _cleanup = (after.pid != before.pid).then(|| DaemonPid(after.pid));
+    assert_eq!(
+        after.pid,
+        before.pid,
+        "activating the version the daemon already runs replaced the daemon; {}",
+        env.hint()
+    );
+    assert!(
+        pid_running(before.pid),
+        "the daemon is gone; {}",
+        env.hint()
+    );
+    let current = ah_server::current_build::CurrentBuild::read_store(&env.activation_store)
+        .map_err(anyhow::Error::msg)?
+        .context("the activation published no current pointer")?;
+    assert_eq!(
+        current.root(),
+        env.current_root().canonicalize()?,
+        "{}",
+        env.hint()
+    );
+    env.passed();
+    Ok(())
+}
+
+/// The activation of another installed version under the same running daemon
+/// still hands over: the check keeps only a daemon that already runs what the
+/// activation would start.
+#[test]
+fn activating_another_version_still_hands_over() -> Result<()> {
+    let env = Env::new()?;
+    let running = env.wrapper_in(&env.current_root())?;
+    let _daemon = spawn_daemon(&env, &running)?;
+    let before = wait_for_pid_file(&env, Duration::from_secs(60))?;
+    let other_root = env.root.join("other-root");
+    let other = env.wrapper_in(&other_root)?;
+    let after = activate(&env, &other, &other_root)?;
+    let _cleanup = (after.pid != before.pid).then(|| DaemonPid(after.pid));
+    assert_ne!(
+        after.pid,
+        before.pid,
+        "the activation of another version kept the daemon; {}",
+        env.hint()
+    );
+    env.passed();
+    Ok(())
+}
+
+/// A daemon of the installed version that runs without the activation's
+/// environment (no `AH_ACTIVATION_STORE`: started before the Home Manager
+/// module was enabled) records no live reference and no GC root. The
+/// activation hands it over, which repairs that, rather than keeping it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_daemon_without_the_activation_environment_is_handed_over() -> Result<()> {
+    let env = Env::new()?;
+    let launcher = env.wrapper_in(&env.current_root())?;
+    let mut cmd = env.command(&launcher);
+    cmd.env_remove("AH_ACTIVATION_STORE");
+    let _daemon = spawn_daemon_with(&env, cmd)?;
+    let before = wait_for_pid_file(&env, Duration::from_secs(60))?;
+    let after = activate(&env, &launcher, &env.current_root())?;
+    let _cleanup = (after.pid != before.pid).then(|| DaemonPid(after.pid));
+    assert_ne!(
+        after.pid,
+        before.pid,
+        "a daemon without the activation environment was kept; {}",
+        env.hint()
+    );
+    env.passed();
+    Ok(())
+}
+
+/// Run `ah server activate-installed-version` of `root` with `launcher`, and
+/// return the PID file after it.
+fn activate(env: &Env, launcher: &Path, root: &Path) -> Result<DaemonPidFile> {
+    let output = env
+        .command(launcher)
+        .args([
+            "server",
+            "activate-installed-version",
+            "--storage-mode",
+            "external-immutable",
+        ])
+        .arg("--installed-version-dir")
+        .arg(root)
+        .args(["--runtime-channel", "test", "--activation-store"])
+        .arg(&env.activation_store)
+        .arg("--pid-file")
+        .arg(&env.pid_file)
+        .output()
+        .context("running activate-installed-version")?;
+    std::fs::write(env.root.join("activation.stderr.log"), &output.stderr)?;
+    if !output.status.success() {
+        bail!(
+            "activation failed: {}; {}",
+            String::from_utf8_lossy(&output.stderr),
+            env.hint()
+        );
+    }
+    read_pid_file_opt(&env.pid_file)?.context("no PID file after the activation")
+}
+
+/// A daemon asked to stop exits even when one of its exit handlers never
+/// returns. The shutdown watchdog fires at its deadline, and it must end the
+/// process without running exit handlers again: a second `exit` blocks on the
+/// lock the wedged one holds, and the daemon would live on with its PID file
+/// and instance lock released.
+#[test]
+fn a_daemon_whose_exit_handler_hangs_still_exits() -> Result<()> {
+    let env = Env::new()?;
+    let mut cmd = env.command(&env.ah_bin);
+    cmd.env("AH_DAEMON_TEST_HANG_IN_EXIT_HANDLER", "1")
+        .env("AH_DAEMON_SHUTDOWN_DEADLINE_SECS", "3");
+    let mut daemon = spawn_daemon_with(&env, cmd)?;
+    let pid_file = wait_for_pid_file(&env, Duration::from_secs(60))?;
+    let pid = daemon.0.id();
+    assert_eq!(pid_file.pid, pid, "{}", env.hint());
+    Command::new("kill").args(["-TERM", &pid.to_string()]).status()?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut exited = None;
+    while Instant::now() < deadline {
+        if let Some(status) = daemon.0.try_wait()? {
+            exited = Some(status);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        exited.is_some(),
+        "the daemon did not exit within 30 s of SIGTERM with a hanging exit handler \
+         (watchdog deadline 3 s); {}",
+        env.hint()
+    );
+    // The watchdog ended it (not a crash), with the status of a shutdown the
+    // daemon was asked for, and the hook really was armed.
+    assert_eq!(
+        exited.and_then(|status| status.code()),
+        Some(0),
+        "{}",
+        env.hint()
+    );
+    let stderr = std::fs::read_to_string(env.root.join("daemon.stderr.log")).unwrap_or_default();
+    assert!(
+        stderr.contains("exceeded its drain deadline"),
+        "the watchdog did not fire; {}",
+        env.hint()
+    );
+    let log = std::fs::read_to_string(env.root.join("daemon.log")).unwrap_or_default();
+    assert!(
+        log.contains("registering an exit handler that never returns"),
+        "the test hook was not armed, so the test proves nothing; {}",
         env.hint()
     );
     env.passed();

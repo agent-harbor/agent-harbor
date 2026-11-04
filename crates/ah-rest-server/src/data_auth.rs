@@ -342,7 +342,12 @@ pub fn is_human_ui_route(path: &str) -> bool {
         path.strip_prefix(prefix)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     });
-    prefixed || is_endpoint_approval_route(path)
+    // Enrolling a passkey is a sign-in factor, so only a human UI credential may
+    // add one. An API key or a login code would otherwise mint a passkey that
+    // signs in to the WebUI without the password (Self-Hosted-Fleet §3.9).
+    let passkey_enrolment = path == crate::webui_passkey::PASSKEY_REGISTRATION_OPTIONS_PATH
+        || path == crate::webui_passkey::PASSKEY_REGISTRATION_PATH;
+    prefixed || is_endpoint_approval_route(path) || passkey_enrolment
 }
 
 /// Whether `path` is under `/api/v1/sessions/{id}/endpoint-approvals`.
@@ -437,6 +442,10 @@ pub struct UiAuth {
     /// hash store and the throttle that guards its endpoint. It mints its
     /// sessions into `secrets` above.
     password_sign_in: crate::webui_password::WebuiPasswordSignIn,
+    /// The WebUI passkey sign-in (`crate::webui_passkey`): the sign-in mode, the
+    /// relying party, the enrolled passkeys and the single-use challenges. It
+    /// mints its sessions into `secrets` above.
+    passkey_sign_in: crate::webui_passkey::WebuiPasskeySignIn,
 }
 
 impl std::fmt::Debug for UiAuth {
@@ -462,10 +471,28 @@ impl UiAuth {
     /// daemon builds its store this way; tests that need no password use
     /// [`Self::new`].
     pub fn with_password_file(password_file: Option<std::path::PathBuf>) -> Self {
+        Self::with_sign_in(
+            password_file,
+            crate::webui_passkey::WebuiSignInConfig::default(),
+        )
+    }
+
+    /// A credential store whose WebUI sign-in is `sign_in`: its mode, its
+    /// relying party and its passkey file, beside the password in `password_file`.
+    pub fn with_sign_in(
+        password_file: Option<std::path::PathBuf>,
+        sign_in: crate::webui_passkey::WebuiSignInConfig,
+    ) -> Self {
         Self {
             secrets: Mutex::new(HashMap::new()),
             password_sign_in: crate::webui_password::WebuiPasswordSignIn::new(password_file),
+            passkey_sign_in: crate::webui_passkey::WebuiPasskeySignIn::new(sign_in),
         }
+    }
+
+    /// The WebUI passkey sign-in: its mode, relying party, passkeys and challenges.
+    pub fn passkey_sign_in(&self) -> &crate::webui_passkey::WebuiPasskeySignIn {
+        &self.passkey_sign_in
     }
 
     /// The WebUI password sign-in: its store and its throttle.

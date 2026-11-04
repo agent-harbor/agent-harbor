@@ -1,0 +1,92 @@
+#+TITLE: The anti-halting engine's progress verdict is racy: =Kill= for a command that is demonstrably writing
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-04
+  :observed_in: CI =Rust tests | x86_64-linux=, run 41802581961 (and 41657925477 before the partial fix)
+  :area: crates/ah-command-trace-server/src/anti_halting (the engine's progress-aware diagnosis), test at crates/ah-command-trace-server/src/anti_halting/tests.rs
+  :END:
+
+* Observed
+
+  =test_a_progressing_command_gets_its_deadline_extended= fails with the
+  engine concluding a stall for a command that is writing:
+
+  #+begin_example
+  a progressing command's deadline is extended, not concluded
+  (last action Some(Kill))
+  #+end_example
+
+  21256 of 21257 tests in that step passed; this was the only failure.
+
+* Why this is now an engine question, not a test-setup one
+
+  The test used to assume rather than establish its precondition: it slept
+  150 ms after the fixture signalled READY and checked, where =progress_download=
+  signals READY *before* it creates its download file. `0c1b9169eb` replaced
+  that sleep with a wait for two observed increases in the file's length, so
+  the command is provably writing at the moment the check runs.
+
+  That assertion did not fire. The panic is the original one at =tests.rs:1828=,
+  not the precondition at ~1790, and the whole test took 0.451 s -- so the two
+  size increases were seen almost immediately, and the engine *still* answered
+  "stalled" and the monitor killed it.
+
+  So "the fixture had not written yet" is ruled out. Whatever the engine keys
+  progress on, an actively growing output file is not reliably enough.
+
+* The rate
+
+  With the precondition fix in place, across three runs of the same step:
+
+  | run        | library-unit step | this test |
+  |------------+-------------------+-----------|
+  | 4174204517 | success           | passed    |
+  | 4177287744 | success           | passed    |
+  | 4180258196 | failure           | failed    |
+
+  Two passes, one failure. Before the fix it failed on 41657925477. So the fix
+  narrowed the window without closing it, which is worth stating plainly: it
+  is a partial fix, not a fix.
+
+* Corrected: production is not protected either
+
+  The first version of this file said a reader should not conclude the monitor
+  is broken in production, because =check_until_decided= stops at the first
+  decisive action while production gives a command the whole extension ladder.
+  *That is wrong*, and reading =finish_diagnosis= settles it:
+
+  #+begin_src rust
+  match result {
+      Ok(DiagnosisOutcome { verdict: Verdict::Progressing { reason }, .. })
+          if progress_aware => { /* extend the deadline */ }
+      Ok(outcome) => { /* -> bundle -> conclusion -> Kill */ }
+  }
+  #+end_src
+
+  One progress-aware diagnosis that does not come back =Progressing= concludes
+  the command. There is no second sample and no retry.
+  =max_timeout_extensions= bounds how many times progress may be *rewarded*
+  (and is what makes "a command that keeps progressing forever is still
+  concluded" true); it does not buy a command another chance at being seen.
+
+  So the test is not stricter than production. It reports exactly what
+  production does: *a command writing 4 KiB every 50 ms can be killed because
+  one diagnosis did not see it.* The CI failure is the behaviour, not an
+  artifact of the harness.
+
+  That raises what this is. Not "a flaky test in the anti-halting suite" but
+  "the anti-halting monitor can kill a progressing command on a single
+  unlucky sample", which is the opposite of what the feature exists for.
+
+* For whoever owns the engine
+
+  The question is what the progress-aware diagnosis samples, and over what
+  window, when it is asked at the deadline: =RecoveryAction::shows_progress=
+  counts a written file or a clean exit, but something between the engine's
+  sampling and that definition is missing a file that is growing continuously.
+  The fixture is deterministic (4096 bytes every 50 ms, 50 chunks) and the
+  reproduction is one Linux run of
+  =cargo nextest run -p ah-command-trace-server test_a_progressing_command=
+  under load.

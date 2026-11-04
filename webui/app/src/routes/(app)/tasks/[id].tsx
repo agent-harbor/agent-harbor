@@ -49,6 +49,7 @@ import {
   createResource,
   createEffect,
   on,
+  untrack,
   onCleanup,
   onMount,
   type JSX,
@@ -146,6 +147,13 @@ import { useLoginRequests } from '../../../hooks/useLoginRequests';
 import { LoginRequiredCard } from '../../../components/task-details/cards/LoginRequiredCard';
 import type { StatusFilter } from '../../../viewmodel/modified-files-vm';
 import { TaskDetailsLayoutVM } from '../../../viewmodel/task-details-layout-vm';
+import {
+  centerViewFor,
+  readCenterViewPreference,
+  sessionHasTerminal,
+  writeCenterViewPreference,
+  type CenterView,
+} from '../../../viewmodel/center-view-vm';
 import type { DiffSummaryStats } from '../../../viewmodel/task-diff-summary-vm';
 import { MilestoneProgressVM } from '../../../viewmodel/milestone-progress-vm';
 import type { SessionTimeline as ScrubberTimeline } from '../../../viewmodel/timeline-vm';
@@ -833,7 +841,17 @@ function TaskDetailsPageInner() {
   // sidebar to widen the center column for the agent's fixed grid; the prior
   // files-panel visibility is restored on switch-back. We never resize the
   // shared agent PTY to fit — only the surrounding layout adapts.
-  const [centerView, setCenterView] = createSignal<'activity' | 'terminal'>('activity');
+  //
+  // Which view shows is derived (`center-view-vm`): the Terminal for a session
+  // that has one, unless the viewer chose Activity, whose choice is kept per
+  // browser. The effect that applies it is below, where `task` is known.
+  const [centerViewChoice, setCenterViewChoice] = createSignal<CenterView | null>(
+    readCenterViewPreference(),
+  );
+  // Set when an ended session's recording played back without a byte of
+  // terminal output: it has nothing to show in the Terminal view.
+  const [recordingHadNoTerminal, setRecordingHadNoTerminal] = createSignal(false);
+  const [centerView, setCenterView] = createSignal<CenterView>('activity');
   const [terminalGrid, setTerminalGrid] = createSignal<TerminalGridSize>({ cols: 80, rows: 24 });
   let filesVisibleBeforeTerminal = true;
 
@@ -853,7 +871,7 @@ function TaskDetailsPageInner() {
     }),
   );
 
-  const switchCenterView = (next: 'activity' | 'terminal') => {
+  const applyCenterView = (next: CenterView) => {
     if (next === centerView()) return;
     if (next === 'terminal') {
       filesVisibleBeforeTerminal = isFilesVisible();
@@ -1008,7 +1026,11 @@ function TaskDetailsPageInner() {
   // M8 — terminal panel is read-only (observer) for finished/recorded sessions
   // (replay), interactive for live sessions. Defined here so it can read the
   // resolved `task`/`focusedSessionId` without a temporal-dead-zone hazard.
-  const terminalReadOnly = createMemo(() => {
+  // The viewer's own choice to watch a live session's terminal without typing
+  // (the WebSocket's `mode=observer`, enforced by the server and, for a fleet
+  // session, by the daemon and the server it runs on; Self-Hosted-Fleet M15).
+  const [terminalWatchOnly, setTerminalWatchOnly] = createSignal(false);
+  const terminalEnded = createMemo(() => {
     const status = String(
       (task() as { status?: unknown } | null | undefined)?.status ?? '',
     ).toLowerCase();
@@ -1025,6 +1047,31 @@ function TaskDetailsPageInner() {
       'reclaimed',
     ].includes(status);
   });
+  const terminalReadOnly = createMemo(() => terminalEnded() || terminalWatchOnly());
+
+  // The view the page shows (see `center-view-vm`), applied with its sidebar
+  // transition whenever an input changes: the session, the viewer's choice,
+  // or a recording that turned out to hold no terminal.
+  createEffect(
+    on(
+      () => focusedSessionId(),
+      () => setRecordingHadNoTerminal(false),
+    ),
+  );
+  createEffect(() => {
+    const hasTerminal = sessionHasTerminal(task());
+    const next = centerViewFor({
+      hasTerminal: hasTerminal === undefined ? undefined : hasTerminal && !recordingHadNoTerminal(),
+      preference: centerViewChoice(),
+    });
+    // The transition reads layout state it must not subscribe to.
+    if (next) untrack(() => applyCenterView(next));
+  });
+  /** A tab click: the viewer's choice, remembered for every session page. */
+  const switchCenterView = (next: CenterView) => {
+    setCenterViewChoice(next);
+    writeCenterViewPreference(next);
+  };
   const terminalWsUrl = createMemo(() => {
     // Only build the WS URL when the Terminal view is active — avoids opening a
     // socket for sessions the user never inspects, and keeps the memo inert
@@ -2949,6 +2996,22 @@ function TaskDetailsPageInner() {
                     >
                       Terminal
                     </button>
+                    <Show when={centerView() === 'terminal' && !terminalEnded()}>
+                      <button
+                        type="button"
+                        aria-pressed={terminalWatchOnly()}
+                        data-testid="terminal-watch-only-toggle"
+                        title="Watch the terminal without typing into it"
+                        onClick={() => setTerminalWatchOnly(value => !value)}
+                        class={`ml-auto rounded px-2 py-1 text-xs font-medium transition-colors ${
+                          terminalWatchOnly()
+                            ? 'bg-amber-500/15 text-amber-300'
+                            : 'text-secondary hover:text-primary'
+                        }`}
+                      >
+                        Watch only
+                      </button>
+                    </Show>
                   </div>
                   <Show
                     when={centerView() === 'terminal'}
@@ -2990,19 +3053,37 @@ function TaskDetailsPageInner() {
                         'min-width': `${terminalViewLayout().desiredCenterWidthPx}px`,
                       }}
                     >
-                      {/* Remounted when the session ends while it is shown: the
-                        live socket is replaced by the recording playback. */}
-                      <Show when={terminalRecordingUrl() ? 'recording' : 'live'} keyed>
+                      {/* Remounted when the session ends while it is shown (the
+                        live socket is replaced by the recording playback) and
+                        when the viewer switches to watching only (the socket is
+                        reopened as an observer). */}
+                      <Show
+                        when={
+                          terminalRecordingUrl()
+                            ? 'recording'
+                            : terminalReadOnly()
+                              ? 'live-read-only'
+                              : 'live'
+                        }
+                        keyed
+                      >
                         <TerminalPanel
                           sessionId={focusedSessionId()!}
                           wsUrl={terminalWsUrl()}
                           recordingUrl={terminalRecordingUrl()}
                           readOnly={terminalReadOnly()}
+                          {...(terminalWatchOnly() && !terminalEnded()
+                            ? {
+                                readOnlyReason:
+                                  'Watching only: what you type is not sent to the session.',
+                              }
+                            : {})}
                           initialCols={terminalGrid().cols}
                           initialRows={terminalGrid().rows}
                           onGrid={grid => setTerminalGrid(grid)}
                           spans={terminalLinkSpans()}
                           onOpenFileLink={handleOpenFileLink}
+                          onRecordingWithoutTerminal={() => setRecordingHadNoTerminal(true)}
                         />
                       </Show>
                     </div>

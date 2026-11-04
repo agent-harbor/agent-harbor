@@ -4,10 +4,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: FM1 Workspace Index, Org-Mode Manager Journal Linter & Config
-  :last_updated: 2026-11-03
+  :next_steps: Resume FM1 using reviewed oq fb039741fdb769aa62fb90ef61d9a7bf5ca4a0cc; reconcile platform lock alignment and finish integration gates; bootstrap-index and M0 decisions remain pending
+  :last_updated: 2026-11-04
   :current_milestone: FM1
-  :executive_summary: Implements the Two-Tier Fleet & Campaign Manager (@fleet-manager and @<plan-slug>), Three-Part Manager Context (Workspace Index, Manager Behavior Files, Org-mode Manager Journal), fork-based zero-bloat orchestration (--loop smart Fork-from-Main-Manager and Fork-to-Distill), Post-Hoc Review Sidebar, Bandwidth-Aware Self-Adjusting Autonomy, ah session status & rewind, Executive Trajectory Reviews, Fleet Capacity signals, Inbox CLI/SSE cursors and Unified Task-Details Navigation, Observed Session Trees & Multiplexer Capability Tiers, --shared-context-fork Variant Sweeps, Day-1 Starter Packs, and GitHub/Linear issue-tracker intake.
+  :executive_summary: FM1P published and verified; FM1 integration awaits final pins, acceptance checks, and bootstrap-index/M0 decisions.
   :END:
 
 * Introduction
@@ -34,19 +34,24 @@ Every authoritative requirement in `specs/Manager-Agent.md` (`FM-AREQ1` through 
 - `FM11`: Variant Sweeps (`--shared-context-fork`), Multi-Agent Variant Execution, Day-1 Engineering Starter Packs & Issue-Tracker Work Intake (`FM-AREQ9`, `FM-AREQ10`, `FM-AREQ26`, `FM-AREQ27`, `FM-AREQ28`)
 - `FM12`: Repeatable Empirical Upstream Prompt-Cache Validation Suite (`just probe-prompt-cache-expectations`) (`FM-AREQ8`, `FM-AREQ9`, `FM-AREQ12`)
 
-Fleet execution across the home fleet (`m4:management:fm-mgr` shepherding driver sessions via `fleet-campaign`) follows this dependency wave and executor assignment table (checking `fleet-campaign capacity` before every launch and never running build/test sessions on `m1-mini`):
+Execution follows the operator's schedule below. The =:depends_on:= properties are authoritative for admission to each milestone. =fm-mgr= assigns executors after checking fleet capacity; the schedule makes no host allocations.
 
-| Wave | Milestone(s) | Primary / Fallback Fleet Host(s) | Parallelism & Scope Notes |
-|------+--------------+----------------------------------+---------------------------|
-| Wave 1 | `FM1` (+ `github.com/agent-harbor/oq`) | `xps-nixos`, `nixos-ci-bare-003`, `arch` | Foundation wave: creates standalone `agent-harbor/oq` (`oq` CLI + `oq-core` crate), declarative `.schema.toml` validation, `[manager_agent.*]` / `[fleet_manager]` config, and `ah spec bootstrap-index`. Companion independent plans (`OTSC1`, `SCOT1`, `TBCL1`, `UOWI1`) can run concurrently on free Linux slots (`gpu-server-001`, `gpu-server-002`, `nixos-ci-bare-001`). |
-| Wave 2 | `FM2` ∥ `FM8` | `xps-nixos` (`FM2`), `nixos-ci-bare-003` / `gpu-server-001` (`FM8`) | Both depend only on `FM1` and touch disjoint crates (`ah-workspace-index` / `ah-session-seed` vs `ah-fleet-capacity` / `ah-daemon` telemetry). |
-| Wave 3 | `FM3` ∥ `FM10` ∥ `FM12` | `arch` / `home-pc` (`FM3`), `xps-nixos` (`FM10`), `nixos-ci-bare-001` (`FM12`) | All three depend on `FM2` and execute in parallel across disjoint subsystems (`ah-manager-agent` Two-Tier Manager vs `ah-mux` / `ah session tree --observed` vs `just probe-prompt-cache-expectations`). |
-| Wave 4 | `FM4` | `arch` / `home-pc` | Depends on `FM3`; implements `--loop smart` Fork-from-Main-Manager and pre-teardown experience preservation. |
-| Wave 5 | `FM5` ∥ `FM6` ∥ `FM7` ∥ `FM9` ∥ `FM11` | `xps-nixos` (`FM5`), `nixos-ci-bare-003` (`FM6`), `gpu-server-001` (`FM7`), `gpu-server-002` (`FM9`, after `FM4`+`FM8`), `nixos-ci-bare-001` (`FM11`), plus `m1`/`m3` for macOS multiplexer verification | All five leaf milestones unlock once `FM4` (and `FM8` for `FM9`) lands and can be driven concurrently across separate per-host campaign worktrees before merging into `agents`. |
+| Wave | Milestone(s) | Scope |
+|------+--------------+-------|
+| Wave 1 | `FM1` | Consume verified `FM1P`; finish Workspace Index, declarative Org schemas, journal lint, and configuration integration. |
+| Wave 2 | `FM2` | File-group delta watchers, cross-agent context seeding, and notification routing after `FM1`. |
+| Wave 3 | `FM3` | Two-tier persistent Manager and initiative coordination after `FM2`. |
+| Wave 4 | `FM4` ∥ `FM6` ∥ `FM8` ∥ `FM11` | Execution forks, autonomy, capacity signals, and variants/intake once each milestone's dependencies are complete. |
+| Wave 5 | `FM5` ∥ `FM7` ∥ `FM9` | Distillation, session review/rewind, and inbox/navigation once each milestone's dependencies are complete. |
+| Wave 6 | `FM10` | Observed session trees and multiplexer views after `FM8` and `FM9`. |
+| Wave 7 | `FM12` | Empirical prompt-cache probes after `FM2`, `FM4`, `FM5`, and `FM11`. |
+
+Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-Org-Chart.milestones.org][Workspace Templates and Org Chart]], [[file:2026-10-22-Department-SaaS-Connectors.milestones.org][Department SaaS Connectors]], [[file:2026-10-22-Spend-Circuit-Breakers.milestones.org][Spend Circuit Breakers]], [[file:2026-10-22-OpenTelemetry-Observability-Export.milestones.org][OpenTelemetry Observability Export]], [[file:2026-10-22-Public-Telemetry-Badges.milestones.org][Public Telemetry Badges]], [[file:2026-10-22-One-Click-Cloud-Launchers.milestones.org][One-Click Cloud Launchers]], and [[file:2026-10-22-Login-First-Onboarding-and-Vault-Sync.milestones.org][Login-First Onboarding and Vault Sync]]. =fm-mgr= coordinates their allocation. The current implementation queue remains =FM1=, then =FM2=.
 
 * Milestones
 
 - [X] FM0: Specification and Prompt Alignment for Fleet & Campaign Manager
+- [X] FM1P: oq Consumer Compatibility and Display Projections
 - [ ] FM1: Workspace Index, Declarative Org-Mode Manager Journal Schema Enforcer & Config
 - [ ] FM2: File-Group Delta Watchers, Cross-Agent Context Cloning & Notification Routing
 - [ ] FM3: Two-Tier Persistent Manager, Initiative Pipeline, Conflict Detection & Reorganization
@@ -92,10 +97,70 @@ Fleet execution across the home fleet (`m4:management:fm-mgr` shepherding driver
     - =ah-lib/agents/manager/Executive-Trajectory-Review.md= — Executive / CEO trajectory review prompt template
     - =ah-lib/roles/default-autonomy.md= — Built-in default autonomy guide
 
+** FM1P: oq Consumer Compatibility and Display Projections
+   :PROPERTIES:
+   :status: completed
+   :depends_on: FM0
+   :complexity: medium
+   :END:
+
+   Provide FM1's standalone public Org engine prerequisite through reviewed immutable source. Published revision =fb039741fdb769aa62fb90ef61d9a7bf5ca4a0cc= includes compatibility/display projections, source-isolated producer provenance, and compiler-independent Git source archives with actual consumer-side Rust WASM compilation. FM0 is completed in the synced =origin/agents= plan. Agent Harbor's integration and final dependency-pin changes remain FM1 work.
+
+*** Spec Changes
+    - =../oq/docs/contract.md= — Specified and technically reviewed additive, read-only title/item plaintext and source-located paragraph projections, lowercase completion, empty table columns, and raw/lossless non-regression behavior. No authoritative requirement was changed and no human approval is claimed.
+    - =../oq/docs/contributors/bindings-build.md= and =../oq/docs/contributors/source-packages.md= — Specified source-isolated artifact provenance and source-only Git archives whose strict Yarn checksum/lock is stable across consumer compiler changes; installed public exports still execute the actual Rust WASM engine.
+
+*** Deliverables
+    - [X] Specify and technically review the precise additive generic projection contract before changing the standalone public engine; include minimal examples and document legitimate display compatibility separately from confirmed legacy raw-field defects.
+    - [X] Preserve empty table columns and lossless mutation positions, and accept lowercase completed checkbox input with a normalized completed projection while retaining untargeted source bytes.
+    - [X] Implement the specified display projections in oq-core and the official Rust WASM/TypeScript bindings, with native/WASM/CLI parity, direct positive cases, one-variable rejection twins, exact parsed fields/spans, and lossless mutation controls.
+    - [X] Independently review the owning-source changes, run its complete gates, and publish the reviewed immutable revision before Agent Harbor's final Rust/npm pin update. No sibling-path dependency, duplicate consumer parser, or consumer-side provisioning workaround was used.
+    - [X] Isolate each oq npm/WASM source build/artifact namespace and prove actual artifact provenance with inherited =CARGO_TARGET_DIR= and =RUSTC_WORKSPACE_WRAPPER=. The warm same-version old-source to new-source regression uses normalized mtimes, retains the foreign target, and discriminates the old producer after a successful real build, pack, and install. No binary replacement, cache deletion, checksum waiver, or local-path dependency was used.
+    - [X] Keep Git source archives independent of consumer compilation while compiling the actual installed Rust WASM from those sources. Rust 1.94.1 and 1.95.0 consumers use the same strict Yarn source ZIP, checksum, and lock; the former compiled-archive producer is rejected by a real cross-compiler checksum counterfactual.
+
+*** Verification
+    - test_name: bash -c 'cd ../oq && nix develop --command just test'
+      description: Passed native/core and constructor tests, actual WASM/CLI parity, npm consumer/package checks, warm build provenance, source-archive regressions, and native distribution controls. This aggregate includes build-bindings; its tests exercise actual Rust WASM/TypeScript exports, not a JavaScript parser or installed global oq.
+      status: passed
+      falsifying_mutation: Dropping the empty cell or lowercase checkbox projection, or changing a raw field while adding display projections, fails exact source-grounded assertions. The old producer completes real compilation, package creation, and installation, then fails the literal lowercase-checkbox assertion with null !== X; archive counterfactuals fail strict Yarn checksum validation after real compilation.
+      vacuity_guard: The reviewed suite ran 22 native and 9 actual WASM tests; installed consumer probes assert literal raw/plain fields, CRLF/Unicode spans, empty cells, mutations, declarations, and absence of a native oq runtime dependency.
+    - test_name: bash -c 'cd ../oq && nix develop --command just lint'
+      description: Passed discovery/toolchain synchronization, Rust and constructor formatting, Clippy with warnings denied, TypeScript declarations, and workflow validation, with no disabled lint or weakened assertion.
+      status: passed
+    - test_name: bash -c 'cd ../oq && nix develop --command just build'
+      description: Passed the native oq CLI release build. Actual WASM/TypeScript compilation is covered by just test through build-bindings and by package/source-consumer tests; just build alone builds the native CLI.
+      status: passed
+    - test_name: bash -c 'cd ../oq && nix develop --command just package'
+      description: Passed npm release-package creation from the validated prebuilt layout. Actual archive/consumer checks, warm-target provenance, and compiler-independent Git source archives are covered by just test and the explicit provenance/source tests below.
+      status: passed
+    - test_name: bash -c 'cd ../oq && nix develop --command just test-build-provenance'
+      description: Passed real selected-source build/package/install probes against a warm foreign target with normalized source mtimes and inherited wrapper; the old-producer counterfactual fails a literal runtime assertion after successful compilation and installation.
+      status: passed
+      negative_control: Standalone build-provenance tests preserve their complete owned foreign target snapshot. Separately, the post-publication official consumers preserve all 26 foreign files, including stale 6171368f WASM; the selected producer's source-isolated artifact namespace supplies the installed engine.
+    - test_name: bash -c 'cd ../oq && nix develop --command just test-source-packages'
+      description: Passed source-archive invariance and installed-engine tests. Separate release-opt-level-3 and post-publication official HTTPS Git receipts verify actual Rust 1.94.1/1.95.0 compilers, AH vendored Yarn 4.13, strict immutable checksum/locks, and npm consumption from the published revision.
+      status: passed
+      falsifying_mutation: The old compiled Git archive passes its first actual installed-engine probe but fails the second compiler's yarn install --immutable with YN0018; no checksum setting is relaxed.
+
+*** Modules to Study & Entry Points
+    - =../oq/AGENTS.md= and =../oq/docs/contract.md= — Standalone public engine governance and raw/display, span, schema, and mutation contracts.
+    - =../oq/crates/oq-core/src/document.rs= — =Builder::body= / =Builder::item= table/list projections and the orgize CST boundary.
+    - =../oq/bindings/js/src/index.ts= — Official typed transport; all parsing remains Rust.
+    - =../oq/scripts/build-bindings.mjs=, =../oq/scripts/build-wasm.mjs=, =../oq/scripts/prepare-package.mjs=, and =../oq/scripts/install-bindings.mjs= — Producer provenance and source/archive versus installed-artifact boundaries.
+    - =js-libs/milestones-file/tests/reference/= and =crates/ah-cli/tests/fixtures/fm1-legacy-native-diagnostics.json= — Frozen pre-migration semantic reference and ordered native diagnostic baseline for the still-pending AH migration.
+
+*** Implementation Details
+    - Published source: compatibility =64c3468d81f750da172388c080e1347ba87de468=, warm producer provenance =b4b6d79f35aa65dff54f0849af2574e28850863b=, and final source-archive integrity =fb039741fdb769aa62fb90ef61d9a7bf5ca4a0cc=. The final commit is signed, published, and verified on =origin/agents=. Independent review covered all 31 changed/new files; exact source/Nix audits covered all 91 selected files, bytes, executable modes, and symlink targets. No human approval claim is made.
+    - Full independent gate evidence: [[file:../../oq/.result/independent-review-verdict.json][review verdict]], [[file:../../oq/.result/logs/independent-review-full-gates-2026-11-04T02-22-43.389Z-951855.log][full local gates]], and [[file:../../oq/.result/independent-review-exact-nix-audit.json][exact Nix audit]]. Release package/signing, versioning, workflow-trigger, and halt-mutation controls also passed in that gate run.
+    - Freshness regression evidence: [[file:../../oq/.result/logs/final-stale-producer-counterfactual-2026-11-04T01-40-11.845Z-726086.log][old producer counterfactual]]. The old producer genuinely builds, packs, and installs before the expected =null !== X= runtime assertion; a compiler error is not the rejection proof.
+    - Archive regression evidence: [[file:../../oq/.result/logs/actual-release3-toolchain-archives-2026-11-04T02-00-17.850Z-840463.log][actual release-3 compiler/archive controls]]. Correct source ZIP SHA-256 =dd1a319537d93f29bf2f6833bcdb4b5634f3cabfeede45172e445048d1226835= and the strict Yarn checksum/lock remain identical while the actual Rust 1.94.1 and 1.95.0 WASM bytes correctly differ (=43e2856f...= / =1cdf5594...=).
+    - After-publication official consumers passed: AH vendored Yarn 4.13 with actual inherited wrapper/CARGO_HOME/shared target under Rust 1.94.1, then Rust 1.95.0 with a cold build and the same lock/source ZIP under =--immutable=, plus npm under Rust 1.94.1. All 26 foreign files, including stale WASM SHA-256 =6171368f43823fa652f2b8d5d5d43bc29da9e33cd7ce1656780ad802daddd9d5=, remained unchanged. See [[file:../../oq/.result/logs/published-official-git-consumers-resumed-2026-11-04T03-02-17.077Z-1198452.log][official Git consumer log]] and [[file:../../.repro/oq-archive-publication-20261104T024812Z-_a3xrt7l/final-publication-acceptance-proof.json][publication acceptance proof]].
+    - Validation was local Linux validation; no Windows/macOS execution or complete AH integration acceptance is claimed. An earlier missing-SDK precondition failed before installation, was restored through the unchanged canonical Nix declaration, and is not counted as passing acceptance. The listed resumed consumer receipts are the passing runs.
+
 ** FM1: Workspace Index, Standalone `agent-harbor/oq` Org Query/Schema Tool Integration & Config
    :PROPERTIES:
-   :status: in_progress
-   :depends_on: FM0
+   :status: blocked
+   :depends_on: FM0, FM1P
    :complexity: medium
    :END:
 
@@ -149,6 +214,20 @@ Fleet execution across the home fleet (`m4:management:fm-mgr` shepherding driver
       description: Higher-layer CLI integration test running `ah spec bootstrap-index` on a multi-repo fixture workspace, verifying `.ah/workspace-index.md` and `.ah/manager-journal/standing-state.org` are created, and running `ah lint` on both valid and invalid journal entries and milestone files.
       status: pending
       vacuity_guard: Asserts `.ah/workspace-index.md` contains both `# Part 1` and `# Part 2` headings and links every fixture spec file
+
+*** Implementation Details
+    - 2026-11-03 integration checkpoint: Rust and npm consume public oq at immutable revision =a50a4e323e97a338772e04d0eb63171bc915baae=. Clean npm Git-source installation built the actual Rust WASM after declaring =wasm32-unknown-unknown= in the existing Agent Harbor Rust 1.94.1 Nix toolchain; no local-path dependency or JavaScript parser substitute was used.
+    - Configuration types/defaults, config-core schema/snapshot, CLI typed views, both declarative Org assets, native Manager Journal wrapper/discovery/runtime overlay wiring, and official-WASM workflow helpers are drafted. The production TypeScript general Org driver is retired; its committed pre-migration implementation survives only as a frozen test oracle.
+    - Executed and passed the named native journal rejection test, the named two-schema/query/mutation/overlay test, and the ah-config-types named configuration/default test. Two official-WASM journal tests passed exact parsed-field/diagnostic, warning-only, 20-line body, lossless edit, runtime-schema, and schema-failure controls. These focused results do not claim the still-pending full FM1 acceptance below.
+    - Native full-corpus ordered diagnostics were captured from unchanged committed =ed60c1bf93= code into a literal fixture. Public parser comparisons retain every original semantic field and expose actual oq/legacy differences; expected outputs have not been regenerated from the new parser. Full native/WASM document, source-coordinate, and schema-diagnostic parity is an additional test, not the semantic oracle.
+
+*** Outstanding Tasks
+    - [ ] Consume verified FM1P revision =fb039741fdb769aa62fb90ef61d9a7bf5ca4a0cc= in the final AH Rust/npm pins and validate parser/schema/CLI integration. The standalone compatibility, warm producer, and source-archive defects are resolved; AH acceptance and canonical platform lock alignment remain pending.
+    - [ ] Resume the owning AH Markdown-example exemption over oq keyword data and fix the documented closing-fence suppression bug with positive/rejection twins; never add Markdown masking or altered heading semantics to oq.
+    - [ ] Settle and approve the governing bootstrap-index contract before implementing it. Current Spec-Index-Agent text still describes the older uncommitted oracle artifact; the concrete proposal preserves optional oracle capability and existing manual journal bytes.
+    - [ ] Obtain the operator decision on the original M0 graduation gate versus the current per-change spec approval contract. The original gate deliverable and its Verification remain pending, with no out-of-spec gate implemented.
+    - [ ] Coordinate the reusable Windows Rust WASM standard-library prerequisite in its owning toolchain source and reconcile the platform consumer lock graph through its repository rules; no consumer downloader/rustup or hand-edited lock workaround is authorized.
+    - [ ] Finish all required package, CLI, parser, typecheck, lint, and explicit changed/untracked-file hook gates after the source prerequisite, then independently review before marking any composite FM1 deliverable complete. Public website/theme and artifact-store onboarding decisions remain outside this integration checkpoint.
 
 *** Modules to Study & Entry Points
     - =crates/ah-config-types/src/lib.rs= & =crates/config-core/src/schema.rs= — Configuration types and schema validation
@@ -875,7 +954,7 @@ Fleet execution across the home fleet (`m4:management:fm-mgr` shepherding driver
 ** FM12: Repeatable Empirical Upstream Prompt-Cache Validation Suite (just probe-prompt-cache-expectations)
    :PROPERTIES:
    :status: planned
-   :depends_on: FM2, FM4, FM11
+   :depends_on: FM2, FM4, FM5, FM11
    :external_prereqs: 2026-10-14-Inbox-Prioritization.milestones.org#M1, 2026-10-14-Inbox-Prioritization.milestones.org#M9
    :complexity: medium
    :END:

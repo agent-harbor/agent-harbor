@@ -175,7 +175,7 @@ filled a fleet host: an `ah claude --fs-snapshots disable` launch still
 installed the hook, which auto-detected ZFS and took a retained snapshot of
 the user's whole home dataset after every Bash or Edit call — 6,685 snapshots,
 2.9 TB
-([issue](../../issues/2026-10-31-a-launch-with-fs-snapshots-disable-snapshots-the-whole-home-dataset-on-every-tool-call.org)).
+([milestone HSL1](../../milestones/2026-11-02-Host-Home-Snapshot-Leak.milestones.org)).
 
 ### What a retained ZFS snapshot may capture
 
@@ -409,11 +409,18 @@ During development, different git worktrees may contain incompatible modificatio
 - Workspace ID format: `{dirname}-{hash}` (e.g., `release-management-583df8bb`)
 - Linux socket: `/run/user/{uid}/agentharborfsd/{workspace-id}/ah-fs-snapshots-daemon`
 - Linux mount: `/run/user/{uid}/agentharborfs-{workspace-id}`
-- macOS socket: `/var/run/agent-harbor/ah-fs-snapshots-daemon`
+- macOS socket: `~/Library/Caches/agent-harbor/run/{workspace-id}/ah-fs-snapshots-daemon`
 - macOS mount: `/tmp/agentharborfs-fuse-{workspace-id}`
 
 This ensures tests and CLI commands only interact with their worktree's daemon. Dev
 mode never resolves to the Linux system socket.
+
+A `release` build resolves these paths as if `AH_DEV_MODE` were unset
+([Local-State-Channels.md § Build channels](../Local-State-Channels.md#build-channels)):
+no workspace identifier, and the production socket above. `AH_DEV_MODE` still
+sets the daemon's `--unrestricted` default in both channels, but only for a
+daemon serving a per-user socket: on the Linux or macOS system-wide socket it
+opens nothing, and only an explicit `--unrestricted` does.
 
 #### Tests never reach a real dataset
 

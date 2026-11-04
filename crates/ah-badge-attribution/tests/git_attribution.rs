@@ -1,0 +1,435 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Badge attribution against real Git repositories.
+//!
+//! No mocks: every test builds real repositories in a temporary directory
+//! with the system `git` and reads them back through the crate's hardened
+//! plumbing. Commit dates are set explicitly (`GIT_AUTHOR_DATE` /
+//! `GIT_COMMITTER_DATE`) so "before the session" and "during the session" are
+//! deterministic instead of depending on wall-clock seconds.
+//!
+//! Each test writes its git transcript to a log file under the temporary
+//! directory and prints the path only on failure.
+
+use ah_badge_attribution::{
+    RangeBaseline, RepoFingerprints, finalize_repository, git, is_fingerprint,
+};
+use ah_rest_api_contract::SessionEvent;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// A temporary directory with a transcript log of every git command run.
+struct Sandbox {
+    dir: tempfile::TempDir,
+    log: PathBuf,
+}
+
+impl Sandbox {
+    fn new(test: &str) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join(format!("{test}.log"));
+        std::fs::write(&log, "").expect("log");
+        Self { dir, log }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    /// Run git in `repo` with commits dated `at` (Unix seconds).
+    fn git_at(&self, repo: &Path, at: i64, args: &[&str]) -> String {
+        let date = format!("@{at} +0000");
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args([
+                "-c",
+                "user.name=Session Agent",
+                "-c",
+                "user.email=agent@example.invalid",
+            ])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_DATE", &date)
+            .env("GIT_COMMITTER_DATE", &date)
+            .output()
+            .expect("run git");
+        let transcript = format!(
+            "$ git {}\n{}{}\n",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut log = std::fs::read_to_string(&self.log).unwrap_or_default();
+        log.push_str(&transcript);
+        std::fs::write(&self.log, log).expect("append log");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed; log: {} ({} bytes)",
+            self.log.display(),
+            std::fs::metadata(&self.log).map(|m| m.len()).unwrap_or(0)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    fn init(&self, name: &str) -> PathBuf {
+        let repo = self.path(name);
+        std::fs::create_dir_all(&repo).expect("mkdir");
+        self.git_at(&repo, 0, &["init", "-q"]);
+        repo
+    }
+
+    fn commit_file(&self, repo: &Path, at: i64, file: &str, contents: &str) -> String {
+        let path = repo.join(file);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(&path, contents).expect("write");
+        self.git_at(repo, at, &["add", "-A"]);
+        self.git_at(
+            repo,
+            at,
+            &[
+                "commit",
+                "-q",
+                "-m",
+                &format!("private message about {file}"),
+            ],
+        );
+        self.git_at(repo, at, &["rev-parse", "HEAD"])
+    }
+}
+
+const BEFORE: i64 = 1_700_000_000;
+const SESSION_START: i64 = 1_700_100_000;
+const DURING: i64 = 1_700_100_500;
+
+fn commits(events: &[SessionEvent]) -> Vec<(String, u64, u64, i64)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvent::SessionGitCommitAttributed(e) => Some((
+                String::from_utf8_lossy(&e.commit_sha).into_owned(),
+                e.lines_added,
+                e.lines_removed,
+                e.doc_lines_delta,
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn ssh_and_https_remotes_of_one_repository_share_a_fingerprint() {
+    let sandbox = Sandbox::new("ssh_and_https");
+    let ssh = sandbox.init("ssh");
+    sandbox.git_at(
+        &ssh,
+        0,
+        &["remote", "add", "origin", "git@github.com:Acme/Widgets.git"],
+    );
+    let https = sandbox.init("https");
+    sandbox.git_at(
+        &https,
+        0,
+        &["remote", "add", "origin", "https://github.com/acme/widgets"],
+    );
+    // A different `upstream` must not change the choice: `origin` wins.
+    sandbox.git_at(
+        &https,
+        0,
+        &["remote", "add", "aaa", "https://example.com/other/repo"],
+    );
+
+    let a = RepoFingerprints::of(&ssh, None).expect("ssh identity");
+    let b = RepoFingerprints::of(&https, None).expect("https identity");
+    assert_eq!(a, b);
+    assert!(is_fingerprint(&a.repo) && is_fingerprint(&a.project));
+    assert!(!a.repo.contains("widgets"));
+}
+
+#[test]
+fn a_repository_without_a_remote_is_identified_by_its_root_commit() {
+    let sandbox = Sandbox::new("root_commit");
+    let original = sandbox.init("original");
+    assert_eq!(
+        RepoFingerprints::of(&original, None),
+        None,
+        "unborn, no remote"
+    );
+    sandbox.commit_file(&original, BEFORE, "a.txt", "one\n");
+    let clone = sandbox.path("clone");
+    sandbox.git_at(
+        sandbox.dir.path(),
+        0,
+        &[
+            "clone",
+            "-q",
+            original.to_str().expect("utf8"),
+            clone.to_str().expect("utf8"),
+        ],
+    );
+    // The clone's `origin` is a local path, which has no canonical form, so
+    // both fall back to the shared root commit.
+    let a = RepoFingerprints::of(&original, None).expect("original");
+    let b = RepoFingerprints::of(&clone, None).expect("clone");
+    assert_eq!(a.repo, b.repo);
+}
+
+#[test]
+fn workspace_root_repository_is_the_project_of_its_members() {
+    let sandbox = Sandbox::new("project");
+    let root = sandbox.init("workspace");
+    sandbox.git_at(
+        &root,
+        0,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/acme/workspace",
+        ],
+    );
+    let member = root.join("member");
+    std::fs::create_dir_all(&member).expect("mkdir");
+    sandbox.git_at(&member, 0, &["init", "-q"]);
+    sandbox.git_at(
+        &member,
+        0,
+        &["remote", "add", "origin", "https://github.com/acme/member"],
+    );
+    let in_project = RepoFingerprints::of(&member, Some(&root)).expect("member");
+    let alone = RepoFingerprints::of(&member, None).expect("member alone");
+    let root_fps = RepoFingerprints::of(&root, Some(&root)).expect("root");
+    assert_eq!(in_project.repo, alone.repo);
+    assert_eq!(in_project.project, root_fps.project);
+    assert_ne!(in_project.project, alone.project);
+}
+
+#[test]
+fn range_excludes_pre_existing_and_fetched_history_and_counts_lines() {
+    let sandbox = Sandbox::new("range");
+    let upstream = sandbox.init("upstream");
+    sandbox.commit_file(&upstream, BEFORE, "src/lib.rs", "fn a() {}\n");
+    let repo = sandbox.path("work");
+    sandbox.git_at(
+        sandbox.dir.path(),
+        0,
+        &[
+            "clone",
+            "-q",
+            upstream.to_str().expect("utf8"),
+            repo.to_str().expect("utf8"),
+        ],
+    );
+    // Pre-existing local history on another branch, merged during the
+    // session: never attributed even though it is in `start..end`.
+    sandbox.git_at(&repo, BEFORE, &["checkout", "-q", "-b", "old-topic"]);
+    let old = sandbox.commit_file(&repo, BEFORE + 10, "old.txt", "old\n");
+    sandbox.git_at(&repo, BEFORE, &["checkout", "-q", "main"]);
+    // Upstream work committed before the session, fetched during it.
+    let fetched = sandbox.commit_file(&upstream, BEFORE + 20, "src/up.rs", "fn up() {}\n");
+
+    let start_head = git::head(&repo).expect("start head");
+    let start_tips = git::ref_tips(&repo).expect("tips");
+    assert!(start_tips.contains(&old));
+
+    // ── the session ──
+    let first = sandbox.commit_file(&repo, DURING, "src/lib.rs", "fn a() {}\nfn b() {}\n\n");
+    let docs = sandbox.commit_file(&repo, DURING + 1, "docs/guide.md", "# Guide\n\ntext\n");
+    sandbox.git_at(&repo, DURING + 2, &["fetch", "-q", "origin"]);
+    sandbox.git_at(
+        &repo,
+        DURING + 3,
+        &["merge", "-q", "--no-edit", "origin/main"],
+    );
+    let merge = git::head(&repo).expect("merge head");
+    sandbox.git_at(
+        &repo,
+        DURING + 4,
+        &["merge", "-q", "--no-edit", "old-topic"],
+    );
+    let merge_old = git::head(&repo).expect("second merge");
+    std::fs::write(repo.join("blob.bin"), [0u8, 1, 2, 0, 255]).expect("binary");
+    std::fs::rename(repo.join("docs/guide.md"), repo.join("docs/renamed.md")).expect("rename");
+    std::fs::write(repo.join("docs/renamed.md"), "# Guide\n\ntext\nmore\n").expect("edit");
+    sandbox.git_at(&repo, DURING + 5, &["add", "-A"]);
+    sandbox.git_at(
+        &repo,
+        DURING + 5,
+        &["commit", "-q", "-m", "binary and rename"],
+    );
+    let last = git::head(&repo).expect("end head");
+    let end_tree = sandbox.git_at(&repo, 0, &["rev-parse", "HEAD^{tree}"]);
+
+    let baseline = RangeBaseline {
+        start_head: Some(&start_head),
+        start_tips: &start_tips,
+        started_at: Some(SESSION_START),
+    };
+    let events = finalize_repository(
+        "ses-range",
+        &repo,
+        None,
+        Some(&baseline),
+        Some(&last),
+        Some(&end_tree),
+        DURING as u64 + 10,
+    )
+    .expect("finalize");
+    let attributed = commits(&events);
+    let shas: Vec<&str> = attributed.iter().map(|(sha, ..)| sha.as_str()).collect();
+    assert_eq!(
+        shas,
+        vec![
+            first.as_str(),
+            docs.as_str(),
+            merge.as_str(),
+            merge_old.as_str(),
+            last.as_str()
+        ]
+    );
+    assert!(!shas.contains(&old.as_str()), "pre-existing branch commit");
+    assert!(!shas.contains(&fetched.as_str()), "fetched external commit");
+    assert!(!shas.contains(&start_head.as_str()), "launch HEAD");
+    // first: +2 lines (one blank counts: numstat counts lines), -0.
+    assert_eq!(attributed[0].1, 2);
+    assert_eq!(attributed[0].2, 0);
+    assert_eq!(attributed[0].3, 0);
+    // docs: three added lines, all documentation.
+    assert_eq!(
+        (attributed[1].1, attributed[1].2, attributed[1].3),
+        (3, 0, 3)
+    );
+    // merges count zero lines.
+    assert_eq!((attributed[2].1, attributed[2].2), (0, 0));
+    assert_eq!((attributed[3].1, attributed[3].2), (0, 0));
+    // binary excluded; the rename counts only its one added line.
+    assert_eq!(
+        (attributed[4].1, attributed[4].2, attributed[4].3),
+        (1, 0, 1)
+    );
+
+    let inventory = events
+        .iter()
+        .find_map(|event| match event {
+            SessionEvent::SessionRepoInventorySample(e) => Some(e.clone()),
+            _ => None,
+        })
+        .expect("inventory sample");
+    // src/lib.rs: 2 non-blank, src/up.rs: 1, old.txt: 1; docs/renamed.md: 3.
+    assert_eq!(inventory.tracked_code_loc, 4);
+    assert_eq!(inventory.tracked_doc_loc, 3);
+
+    // No raw names anywhere in the encoded frames.
+    for event in &events {
+        let json = serde_json::to_string(event).expect("json");
+        for secret in [
+            "upstream",
+            "work",
+            "lib.rs",
+            "guide",
+            "private message",
+            "Session Agent",
+            "main",
+        ] {
+            assert!(!json.contains(secret), "{secret} leaked in {json}");
+        }
+    }
+}
+
+#[test]
+fn a_repository_that_appeared_during_the_session_attributes_no_range() {
+    let sandbox = Sandbox::new("appeared");
+    let repo = sandbox.init("cloned");
+    sandbox.git_at(
+        &repo,
+        0,
+        &["remote", "add", "origin", "https://github.com/acme/cloned"],
+    );
+    let head = sandbox.commit_file(&repo, DURING, "a.rs", "fn a() {}\n");
+    let tree = sandbox.git_at(&repo, 0, &["rev-parse", "HEAD^{tree}"]);
+    let events = finalize_repository("ses", &repo, None, None, Some(&head), Some(&tree), 1)
+        .expect("finalize");
+    assert!(commits(&events).is_empty());
+    assert_eq!(events.len(), 1, "inventory only");
+}
+
+#[test]
+fn unborn_at_launch_attributes_every_commit_of_the_session() {
+    let sandbox = Sandbox::new("unborn");
+    let repo = sandbox.init("fresh");
+    let start_tips = git::ref_tips(&repo).expect("tips");
+    assert!(start_tips.is_empty());
+    let one = sandbox.commit_file(&repo, DURING, "a.rs", "fn a() {}\n");
+    let two = sandbox.commit_file(&repo, DURING + 1, "b.rs", "fn b() {}\n");
+    let baseline = RangeBaseline {
+        start_head: None,
+        start_tips: &start_tips,
+        started_at: Some(SESSION_START),
+    };
+    let events = finalize_repository("ses", &repo, None, Some(&baseline), Some(&two), None, 1)
+        .expect("finalize");
+    let shas: Vec<String> = commits(&events).into_iter().map(|(sha, ..)| sha).collect();
+    assert_eq!(shas, vec![one, two]);
+}
+
+#[test]
+fn commits_created_since_stops_at_history_older_than_the_command() {
+    let sandbox = Sandbox::new("since");
+    let repo = sandbox.init("repo");
+    sandbox.commit_file(&repo, BEFORE, "a.rs", "a\n");
+    let topic_old = {
+        sandbox.git_at(&repo, BEFORE, &["checkout", "-q", "-b", "topic"]);
+        let sha = sandbox.commit_file(&repo, BEFORE + 1, "t.rs", "t\n");
+        sandbox.git_at(&repo, BEFORE, &["checkout", "-q", "main"]);
+        sha
+    };
+    // A fast-forward merge creates nothing.
+    sandbox.git_at(&repo, DURING, &["merge", "-q", "--ff-only", "topic"]);
+    assert!(git::commits_created_since(&repo, DURING).expect("ff").is_empty());
+    assert_eq!(git::head(&repo).as_deref(), Some(topic_old.as_str()));
+    // Two commits and a cherry-pick during the command window.
+    let c1 = sandbox.commit_file(&repo, DURING + 1, "b.rs", "b\n");
+    let c2 = sandbox.commit_file(&repo, DURING + 2, "c.rs", "c\nc\n");
+    let created = git::commits_created_since(&repo, DURING + 1).expect("created");
+    let shas: Vec<&str> = created.iter().map(|c| c.sha.as_str()).collect();
+    assert_eq!(shas, vec![c1.as_str(), c2.as_str()]);
+    assert_eq!(created[1].lines_added, 2);
+}
+
+#[test]
+fn inventory_counts_tests_and_skips_vendored_trees() {
+    let sandbox = Sandbox::new("inventory");
+    let repo = sandbox.init("inv");
+    std::fs::create_dir_all(repo.join("src")).expect("mkdir");
+    std::fs::create_dir_all(repo.join("vendor/dep")).expect("mkdir");
+    std::fs::create_dir_all(repo.join("milestones")).expect("mkdir");
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "#[test]\nfn a() {}\n\n#[tokio::test]\nasync fn b() {}\n",
+    )
+    .expect("write");
+    std::fs::write(repo.join("src/t.py"), "def test_x():\n    pass\n").expect("write");
+    std::fs::write(repo.join("vendor/dep/lib.rs"), "#[test]\nfn v() {}\n").expect("write");
+    std::fs::write(repo.join("milestones/plan.txt"), "one\ntwo\n").expect("write");
+    std::fs::write(repo.join("NOTES.org"), "* note\n").expect("write");
+    sandbox.git_at(&repo, DURING, &["add", "-A"]);
+    sandbox.git_at(&repo, DURING, &["commit", "-q", "-m", "x"]);
+    let tree = sandbox.git_at(&repo, 0, &["rev-parse", "HEAD^{tree}"]);
+    let inventory = git::inventory(&repo, &tree).expect("inventory");
+    assert_eq!(inventory.code_loc, 6, "src only; vendor excluded");
+    assert_eq!(inventory.doc_loc, 3, "milestones/ and *.org");
+    assert_eq!(
+        inventory.test_count, 3,
+        "two Rust tests and one Python test"
+    );
+}

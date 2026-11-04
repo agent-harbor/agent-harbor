@@ -67,19 +67,30 @@ let
       ++ map (m: "${m}/package.json\n${builtins.readFile (../. + "/${m}/package.json")}") localMembers
     )
   );
-  # Moved for bd442f4bee, which added `@electron/fuses` (^1.8.0, the fuse
-  # flipper `electron-app/build-resources/flip-fuses.cjs` requires) to
-  # electron-app's devDependencies without a yarn.lock entry or a repin, and
-  # so broke evaluation on `agents`. The review this assertion exists to
-  # force: the dependency SET changed -- yarn.lock gains `@electron/fuses@1.8.0`
-  # and widens two existing descriptors (`chalk@^4.1.1`, `minimist@^1.2.5`)
-  # that resolve to the versions already locked -- so the offline cache's
-  # CONTENT changed and the fixed-output hash below moved with this pin.
+  # Moved for db609145a3 (`feat(electron): add the Health window with per-issue
+  # fix actions`), which edited two `scripts` entries in
+  # electron-app/package.json -- `build` and `build:dev` swap
+  # `electron-builder` for a second `vite build --config
+  # vite.onboarding.config` -- without a repin, and so broke evaluation on
+  # `agents`.
+  #
+  # The review this assertion exists to force, and its answer this time: the
+  # dependency SET is UNCHANGED. The fingerprint above hashes each manifest in
+  # full, so a `scripts` edit moves it; `git diff` over that file is six lines
+  # and none of them is a dependency, and yarn.lock is untouched. The offline
+  # cache's content follows resolutions, not scripts, so the fixed-output hash
+  # below correctly did NOT move with this pin -- which is the case the
+  # `just repin-webui-deps` output asks to have explained here.
+  #
+  # Contrast the previous move, bd442f4bee, which added `@electron/fuses`
+  # (^1.8.0) to electron-app's devDependencies: there the SET changed, so the
+  # cache's content changed and the fixed-output hash moved with the pin.
+  #
   # `scripts/hooks/check-webui-deps-fingerprint.py` recomputes this value at
   # commit time, and the `webui-deps-pin` pre-push hook evaluates it for the
   # pushed commit, so the next such change is refused there; both name
   # `just repin-webui-deps`, which moves every pin in one step.
-  expectedDependencyManifestFingerprint = "605805f67c68fea70180312a16e98ffc02e6b5636183f3787a9da3d8ddb7af2f";
+  expectedDependencyManifestFingerprint = "2feda4b58fba1915860bc5776abcc0efb155b837849850e950b04c831046bc67";
 
   # cp commands that place each workspace member's package.json into a staging
   # dir, used to build the deps-only source for the cache FOD.

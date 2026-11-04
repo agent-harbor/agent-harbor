@@ -1004,7 +1004,7 @@ test-rust-rerun-failed *args: build-rust-test-binaries
 [positional-arguments]
 test-rust *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driver
     status=0; \
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}}'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status' || status=$?; \
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" AH_TEST_OUTER_CARGO_SELECTION="{{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}}'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status' || status=$?; \
     if [ "$#" -eq 0 ]; then \
       just test-platform || status=$?; \
     else \
@@ -1058,7 +1058,7 @@ test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries build-lo
     if [ "$package_selected" -eq 1 ]; then \
       selector=''; \
     fi; \
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} '"$selector"' --profile single'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status' || status=$?; \
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" AH_TEST_OUTER_CARGO_SELECTION="'"$selector"'" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} '"$selector"' --profile single'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status' || status=$?; \
     if [ "$status" -eq 4 ] && [ "$package_selected" -eq 0 ] && [ -f "{{commercial-manifest}}" ]; then \
       echo "No match in this workspace — retrying in the commercial platform workspace..."; \
       status=0; \
@@ -2263,7 +2263,7 @@ test-tui-integration *args: build-rust-test-binaries
 # Run Rust tests with verbose output
 [positional-arguments]
 test-rust-verbose *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driver
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --verbose'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" AH_TEST_OUTER_CARGO_SELECTION="{{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --verbose'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
 
 # Run Rust tests with sharding (for CI parallelization)
 # Usage: just test-rust-shard <shard> <total>
@@ -2273,7 +2273,7 @@ test-rust-verbose *args: clean-ci-skipped-tests build-rust-test-binaries build-l
 # `ah review`, which runs the compiled ah-lib loop.
 [positional-arguments]
 test-rust-shard shard total *args: build-rust-test-binaries build-loop-driver
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --partition hash:{{shard}}/{{total}}'"$(shift 2; {{quote-args}})"
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" AH_TEST_OUTER_CARGO_SELECTION="{{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --partition hash:{{shard}}/{{total}}'"$(shift 2; {{quote-args}})"
 
 # Run the library-unit baseline used by generic PR workers. The complete
 # workspace suite also contains real-agent, VM, remote-SSH, editor, and
@@ -2491,6 +2491,44 @@ test-shf-m14-webui-e2e *args: webui-build-libs webui-build-csr
         AH_WEBUI_DIR="{{root-dir}}/webui/app/dist/client" \
         "{{root-dir}}/scripts/xvfb-run-test.sh" \
         node ../../node_modules/playwright/cli.js test --config=shf-m14/playwright.config.ts "$@"
+
+# Self-Hosted-Fleet M15 browser tests: fleet sessions in the local WebUI —
+# the merged session list with origin badges, and the terminal panel driving
+# a session on a hub's enrolled executor through the workstation daemon
+# (interactive and watch-only). The same real processes as M14
+# (shf-m14/fleet-harness.ts); builds the `ah` binary, the WebUI libraries and
+# the CSR WebUI first. Runs under Xvfb like the other browser e2e targets.
+[positional-arguments]
+test-shf-m15-webui-e2e *args: webui-build-libs webui-build-csr
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build -p ah-cli --bin ah
+    target_dir="${CARGO_TARGET_DIR:-{{root-dir}}/target}"
+    cd "{{root-dir}}/webui/e2e-tests"
+    AH_BIN="$target_dir/debug/ah" \
+        AH_WEBUI_DIR="{{root-dir}}/webui/app/dist/client" \
+        "{{root-dir}}/scripts/xvfb-run-test.sh" \
+        node ../../node_modules/playwright/cli.js test --config=shf-m15/playwright.config.ts "$@"
+
+# The WebUI terminal bridge against a real session (specs/WebUI-PRD.md,
+# "Terminal bridge decisions"): a real workstation daemon with an isolated
+# AH_HOME launches a real session, and headless Chromium checks that the task
+# page opens on its native terminal, paints a screen drawn before the in-memory
+# backlog's horizon, and that typed keys, application-cursor arrows and a
+# bracketed paste reach the session. Builds the `ah` binary, the WebUI
+# libraries and the CSR WebUI first; runs under Xvfb like the other browser
+# e2e targets.
+[positional-arguments]
+test-webui-term-e2e *args: webui-build-libs webui-build-csr
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build -p ah-cli --bin ah
+    target_dir="${CARGO_TARGET_DIR:-{{root-dir}}/target}"
+    cd "{{root-dir}}/webui/e2e-tests"
+    AH_BIN="$target_dir/debug/ah" \
+        AH_WEBUI_DIR="{{root-dir}}/webui/app/dist/client" \
+        "{{root-dir}}/scripts/xvfb-run-test.sh" \
+        node ../../node_modules/playwright/cli.js test --config=webui-term/playwright.config.ts "$@"
 
 # Run mock chat interface tests (M0.2 - standalone, no Electron required)
 # Uses headless Chromium via Playwright to test the /chat endpoint
@@ -2844,6 +2882,10 @@ legacy-test:
 # Run codex-setup integration tests (Docker-based)
 legacy-test-codex-setup-integration:
     ./setup-tests/test-runner.sh
+
+# Run the Claude Code cloud setup tests (claude-code-setup + SessionStart hook; no Docker)
+legacy-test-claude-code-setup:
+    ./setup-tests/claude-code-setup-test.sh
 
 # Run only snapshot-related tests (ZFS, Btrfs, and Git providers)
 legacy-test-snapshot:
@@ -4594,6 +4636,27 @@ test-server-socket-cleanup-musl:
 test-background-linux-dbus binary:
     python3 "{{root-dir}}/tests/background_linux_dbus_runtime.py" "{{binary}}"
 
+# Exercise Linux runtime closure assembly/staging with real GTK/fontconfig ELF.
+test-linux-background-package:
+    @python3 "{{root-dir}}/tests/linux_background_package_test.py"
+
+# Focused GUI resolver/lifecycle checks for the packaged Background Process.
+test-background-process-gui:
+    cd electron-app && yarn exec playwright test --project=unit src/main/__tests__/background-process.test.ts
+
+# Actual AppImage, isolated headless desktop/session bus and real Waybar tray host.
+test-linux-appimage-background image:
+    @python3 "{{root-dir}}/tests/linux_appimage_background_smoke.py" "{{image}}"
+
+# The actual portable helper registers its tray with no Nix store or host libs.
+test-linux-background-runtime package:
+    @python3 "{{root-dir}}/tests/linux_appimage_background_smoke.py" --helper-package "{{package}}"
+
+# Inspect and execute the real helper payload from each built Linux installer.
+[positional-arguments]
+test-linux-background-artifacts package appimage deb rpm:
+    @python3 "{{root-dir}}/tests/linux_background_artifacts.py" "$@"
+
 # Validate that CI collects Nix store garbage only when the runner is short of space.
 test-ci-reclaim-nix-store:
     @"{{root-dir}}/tests/ci-reclaim-nix-store-test"
@@ -4610,6 +4673,12 @@ test-devops-modules-ci-contract:
 # submodules with a scoped, read-only, unpersisted App token.
 test-private-submodule-checkout-contract:
     @bash "{{root-dir}}/tests/private-submodule-checkout-contract-test"
+
+# Validate that no workflow passes repro a REPROBUILD_* path with a `..`
+# segment, which repro v0.2.10+ refuses, and that release.yml's Windows x64
+# job exports REPROBUILD_REPO_ROOT before its first repro step.
+test-workflow-reprobuild-paths-contract:
+    @bash "{{root-dir}}/tests/workflow-reprobuild-paths-contract-test"
 
 # Validate that the manual release publisher keeps least-privilege tokens,
 # env-only inputs and a fail-closed expected artifact set.
@@ -7927,7 +7996,9 @@ build-electron-linux-x64: electron-build-webui build-cli-linux-x64
     # (and its @agent-harbor/rest-client import), which resolve through their
     # package `exports` to dist/ — absent on a fresh checkout.
     cd electron-app && yarn generate-build-info && yarn build:libs && yarn vite build
-    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true USE_SYSTEM_MKSQUASHFS=true yarn electron-builder --publish never --linux --x64
+    # Explicit formats keep CLI architecture selection authoritative; a bare
+    # --linux lets the YAML target list re-add every configured architecture.
+    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true USE_SYSTEM_MKSQUASHFS=true yarn electron-builder --publish never --linux AppImage deb rpm --x64
     @echo "Linux x64 packages built in electron-app/release/"
 
 # Inspect or stage the exact portable outputs consumed by the x64 installer.
@@ -7948,7 +8019,7 @@ build-electron-linux-arm64: electron-build-webui build-cli-linux-arm64
     # (and its @agent-harbor/rest-client import), which resolve through their
     # package `exports` to dist/ — absent on a fresh checkout.
     cd electron-app && yarn generate-build-info && yarn build:libs && yarn vite build
-    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true USE_SYSTEM_MKSQUASHFS=true yarn electron-builder --publish never --linux --arm64
+    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true USE_SYSTEM_MKSQUASHFS=true yarn electron-builder --publish never --linux AppImage deb rpm --arm64
     @echo "Linux arm64 packages built in electron-app/release/"
 
 # Build Electron for Linux without building CLI binaries
@@ -8127,26 +8198,17 @@ build-ai-agents-darwin:
 # Build CLI binaries for Linux (both architectures)
 # Note: Cross-compilation from macOS requires appropriate toolchains
 # Output: target/{x86_64,aarch64}-unknown-linux-gnu/release/{ah,ah-fs-snapshots-daemon,llm-api-proxy}
-build-cli-linux:
-    @echo "Building CLI binaries for Linux x64..."
-    cargo build --release --target x86_64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
-    @echo "Building CLI binaries for Linux arm64..."
-    cargo build --release --target aarch64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
-    @echo "CLI binaries built:"
-    @echo "  target/x86_64-unknown-linux-gnu/release/ah"
-    @echo "  target/x86_64-unknown-linux-gnu/release/ah-fs-snapshots-daemon"
-    @echo "  target/x86_64-unknown-linux-gnu/release/llm-api-proxy"
-    @echo "  target/aarch64-unknown-linux-gnu/release/ah"
-    @echo "  target/aarch64-unknown-linux-gnu/release/ah-fs-snapshots-daemon"
-    @echo "  target/aarch64-unknown-linux-gnu/release/llm-api-proxy"
+build-cli-linux: build-cli-linux-x64 build-cli-linux-arm64
 
 # Build CLI binaries for Linux x64 only
 build-cli-linux-x64:
     cargo build --release --target x86_64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
+    bash "{{root-dir}}/scripts/stage-linux-cli-binaries.sh" x64
 
 # Build CLI binaries for Linux arm64 only
 build-cli-linux-arm64:
     cargo build --release --target aarch64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
+    bash "{{root-dir}}/scripts/stage-linux-cli-binaries.sh" arm64
 
 # Build CLI binaries for Windows x64
 # Output: target/x86_64-pc-windows-msvc/release/

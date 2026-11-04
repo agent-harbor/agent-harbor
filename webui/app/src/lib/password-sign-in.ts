@@ -19,6 +19,8 @@ export const PASSWORD_SESSION_ROUTE = '/api/v1/auth/password/session';
 export type PasswordSignInOutcome =
   /** The hub set the session cookie. */
   | { kind: 'signed-in' }
+  /** The password is right and a passkey must follow (`password+passkey`). */
+  | { kind: 'ticket'; ticket: string }
   /** A wrong password, or none set yet: the hub does not say which. */
   | { kind: 'refused' }
   /** The hub makes this address wait before its next attempt. */
@@ -38,6 +40,13 @@ export async function submitPassword(password: string): Promise<PasswordSignInOu
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ password }),
   });
+  if (response.status === 200) {
+    const body = (await response.json()) as { ticket?: unknown };
+    if (typeof body.ticket === 'string') {
+      return { kind: 'ticket', ticket: body.ticket };
+    }
+    return { kind: 'failed', status: response.status };
+  }
   if (response.ok) {
     return { kind: 'signed-in' };
   }
@@ -70,6 +79,8 @@ export function isInsecureRemoteOrigin(url: URL): boolean {
 export function passwordSignInMessage(outcome: PasswordSignInOutcome): string {
   switch (outcome.kind) {
     case 'signed-in':
+      return '';
+    case 'ticket':
       return '';
     case 'refused':
       return 'The password was not recognized. If the hub has no password yet, run `ah server set-password` on the hub.';

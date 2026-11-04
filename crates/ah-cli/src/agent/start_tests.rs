@@ -17023,3 +17023,125 @@ fn a_sandboxed_launch_dials_a_loopback_llm_endpoint_at_the_slirp_host() {
         assert_eq!(sandbox_reachable_llm_api(unchanged), unchanged);
     }
 }
+
+/// Continuous snapshots are opt-in for every agent, not only Claude Code
+/// (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Continuous snapshots are
+/// opt-in"): a launch hands its agent a snapshot command only when
+/// `--fs-snapshots` names a provider, never for `disable`, `auto` or no flag,
+/// and never under the orchestrator's `--continuous-snapshots off`. The
+/// turn-boundary activity command is handed over in every case, and the agent
+/// is told the decision in `AH_CONTINUOUS_SNAPSHOTS`.
+///
+/// Each agent that installs a snapshot hook keys it on `snapshot_cmd` alone:
+/// Claude Code's `PostToolUse` hook, OpenCode's
+/// `.opencode/plugin/ah-snapshot.ts`, Muse's hooks and ACP's
+/// `ACP_SNAPSHOT_CMD`. `tests/fs_snapshot_leak_zfs.rs` drives Claude Code and
+/// OpenCode end to end; Muse and ACP are covered here only. The configured
+/// `fs-snapshots` opt-in is process state the `ah` entry point sets, so the
+/// configuration-file cases are in that end-to-end file as well; this unit
+/// test process never sets it, so the configuration cannot decide a case
+/// here.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn only_a_named_provider_hands_any_agent_a_snapshot_command() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    use super::super::account_resolution::ResolvedCredentials;
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    assert_eq!(
+        crate::continuous_snapshots::configured_fs_snapshots(),
+        None,
+        "this test assumes no configured fs-snapshots selector in the unit-test process"
+    );
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let log = create_test_log("only_a_named_provider_hands_any_agent_a_snapshot_command");
+    let _failure_log = FailureLog(log.clone());
+    let _home = EnvVarGuard::set_path("AH_HOME", home.path());
+    let _real_home = EnvVarGuard::set_path("_AH_TEST_HOME", home.path());
+    let _db = EnvVarGuard::set_path("AH_DAEMON_DB_PATH", &home.path().join("daemon.db"));
+    let cwd = work.path().to_string_lossy().into_owned();
+
+    // (launch arguments, the provider the snapshot hook must name, if any)
+    let cases: [(&[&str], Option<&str>); 6] = [
+        (&["--fs-snapshots", "disable"], None),
+        (&[], None),
+        (&["--fs-snapshots", "auto"], None),
+        (&["--fs-snapshots", "zfs"], Some("zfs")),
+        (&["--fs-snapshots", "git"], Some("git")),
+        (
+            &["--fs-snapshots", "zfs", "--continuous-snapshots", "off"],
+            None,
+        ),
+    ];
+    for agent in [
+        AgentSoftware::Claude,
+        AgentSoftware::Opencode,
+        AgentSoftware::Muse,
+        AgentSoftware::Acp,
+    ] {
+        for (launch_args, expected_provider) in cases {
+            let mut argv = vec![
+                "cmd",
+                "--agent",
+                agent.cli_arg(),
+                "--home-isolation",
+                "host",
+                "--working-copy",
+                "in-place",
+                "--cwd",
+                &cwd,
+                "--prompt",
+                "edit a file",
+            ];
+            argv.extend(launch_args);
+            let args = Wrapper::parse_from(&argv).args;
+            let config = args
+                .build_agent_config(agent, &ResolvedCredentials::EnvironmentFallback)
+                .await
+                .unwrap_or_else(|error| panic!("{agent:?} {launch_args:?}: {error:#}"));
+            let continuous: Vec<&str> = config
+                .env_vars
+                .iter()
+                .filter(|(key, _)| key == crate::continuous_snapshots::CONTINUOUS_SNAPSHOTS_ENV)
+                .map(|(_, value)| value.as_str())
+                .collect();
+            let line = format!(
+                "{agent:?} {launch_args:?}: snapshot_cmd={:?} activity_cmd={:?} \
+                 AH_CONTINUOUS_SNAPSHOTS={continuous:?}\n",
+                config.snapshot_cmd, config.activity_cmd
+            );
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&log)
+                .and_then(|mut file| std::io::Write::write_all(&mut file, line.as_bytes()))
+                .unwrap();
+            match expected_provider {
+                None => assert_eq!(config.snapshot_cmd, None, "no snapshot command: {line}"),
+                Some(provider) => assert!(
+                    config.snapshot_cmd.as_deref().is_some_and(|cmd| cmd
+                        .contains(&format!(" agent fs snapshot --fs-snapshots {provider}"))),
+                    "the snapshot command must name its provider: {line}"
+                ),
+            }
+            assert_eq!(
+                continuous,
+                [if expected_provider.is_some() {
+                    "on"
+                } else {
+                    "off"
+                }],
+                "the agent must be told the decision exactly once: {line}"
+            );
+            assert!(
+                config.activity_cmd.as_deref().is_some_and(|cmd| {
+                    cmd.contains(" agent fs snapshot") && !cmd.contains("--fs-snapshots")
+                }),
+                "the activity command must be handed over in every case: {line}"
+            );
+        }
+    }
+}

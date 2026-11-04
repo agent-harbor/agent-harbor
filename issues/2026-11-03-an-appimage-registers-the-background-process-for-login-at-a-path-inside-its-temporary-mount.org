@@ -1,0 +1,79 @@
+#+TITLE: An AppImage registers the Background Process for login at a path inside its temporary mount, so the next login starts nothing
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-03
+  :observed_in: agent-harbor @ 06ee342f68 (origin/agents) plus the uncommitted BPP-M2 Linux packaging change, read in the source and confirmed on home-pc in the private headless desktop of =just test-linux-appimage-background=
+  :area: electron-app/src/main/background-process.ts (=ensureBackgroundProcessRunning=); electron-app/src/main/index.ts (the =ensureBackgroundProcessRunning= call); crates/ah-core/src/resident/autostart.rs (=render_linux_systemd_unit=)
+  :END:
+
+  Every packaged launch runs =ah-background install --binary <path>=, where
+  =<path>= is =<resourcesPath>/cli/ah-background=. For an AppImage,
+  =resourcesPath= is inside the image's mount, which the AppImage runtime
+  creates under a fresh random name (=/tmp/.mount_<name><random>/=) on each
+  launch and removes when the GUI exits. So the =systemd --user= unit
+  =agent-harbor-background.service= gets an =ExecStart= that names a path
+  which no longer exists after the GUI quits, and certainly not at the next
+  login.
+
+* Observed
+
+  - =background-process.ts= passes =['install', '--binary', binary]= with
+    =binary = getBackgroundProcessBinaryPath(...)=, which for a packaged Linux
+    app is =join(process.resourcesPath, 'cli', 'ah-background')=.
+  - =index.ts= already knows the stable path of the image: it passes
+    =AH_BACKGROUND_APP_BIN= as =process.env['APPIMAGE'] ?? process.execPath=,
+    so the tray's "Open Agent Harbor" relaunches through the image. The
+    login registration has no such indirection.
+  - =render_linux_systemd_unit= writes =ExecStart= from the spec's argv
+    verbatim, with =Restart=on-failure= and =RestartSec=5s=.
+  - On home-pc the BPP-M2 smoke test (=appimage-run=, which extracts the image
+    into =$XDG_CACHE_HOME/appimage-run/<sha256>/= rather than mounting it)
+    recorded =ExecStart= under that extraction directory; see the
+    =login_registration_exec_start= field of its =evidence.json.log=. With
+    =appimage-run= that directory happens to persist. With the AppImage
+    runtime's own FUSE mount it does not.
+
+* Expected
+
+  Not fully specified. [[file:../specs/Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]]
+  § "Native OS Integration" requires the GUI to make sure Tier 1 is
+  installed and running, and to pass "the AppImage path for an AppImage" so
+  that Tier 1 can start the GUI. § "Background Process Problems (proposed)",
+  Scope, records that the expected path "for an AppImage is inside its
+  temporary mount", but neither section says what the login registration
+  should name. [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]]
+  (the =systemd --user= row of the autostart table) requires a registration
+  that starts Tier 1 at login, and one that names a vanished path does not.
+
+  Proposed: an AppImage registers a command that survives the mount. For
+  example, the image path itself with an argument that makes the GUI's main
+  process exec the bundled launcher and exit, or a copy of the launcher and
+  its runtime (=resources/lib/ah-background/=) under the side-by-side
+  AppImage root that [[file:../specs/Packaging.md][Packaging.md]] already
+  defines for AppImage installs.
+
+* Evidence
+
+  - Source: =electron-app/src/main/background-process.ts=
+    (=ensureBackgroundProcessRunning=, the =execFile(binary, ['install',
+    '--binary', binary], ...)= call); =electron-app/src/main/index.ts= (the
+    =appBinary: ... process.env['APPIMAGE'] ...= argument).
+  - Runtime: =tests/linux_appimage_background_smoke.py= now asserts the
+    registration lands in the private =XDG_CONFIG_HOME= and names the
+    packaged launcher; its evidence records the =ExecStart= it saw.
+
+* Suggested direction
+
+  Decide the registration target for AppImages in Agent-Harbor-GUI.md (with
+  BPP-M3's proposal, which already lists the per-platform registration), then
+  make =ensureBackgroundProcessRunning= pass it when =APPIMAGE= is set, with a
+  test that runs the AppImage through its own runtime (not =appimage-run=),
+  quits it, and checks that the registered =ExecStart= still exists.
+
+* Related
+
+  - milestones/2026-11-02-Background-Process-Packaging.milestones.org, BPP-M2
+    (Linux packages ship the Background Process; the AppImage starts it) and
+    BPP-M3 (a missing Background Process is visible).

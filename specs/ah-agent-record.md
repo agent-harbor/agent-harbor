@@ -72,10 +72,13 @@ Usage: ah agent record [OPTIONS] -- <CMD> [ARGS...]
 #### `--fast`
 
 - Replay the complete `.ahr` file immediately, producing the file state of all lines. Print the final state to the current terminal.
+- The final state is every line the replay still holds, oldest to newest, one per output line: the scrollback above the screen and then every row of the screen, a row the agent never wrote printing as an empty line. The lines are walked in the absolute numbering of §7.7, so past the scrollback cap printing starts at the oldest held line.
+- Each line is the row as the terminal formats it: the agent's colors and attributes (bold, dim, italic, underline, inverse) as SGR escapes, starting from default attributes; a run of cells the agent skipped as a cursor-forward (`ESC[<n>C`); and cells that hold only a background color as an erase (`ESC[<n>X`, or `ESC[K` to the end of the row). Every line ends with an SGR reset (`ESC[0m`), so an attribute a line ends in reaches neither the next line nor the shell prompt after the output. Colors are printed whether or not stdout is a terminal; `--no-colors` turns them off.
+- When stdout's reader closes early (`ah agent replay --fast | head -1`), the replay ends silently by `SIGPIPE`, as other `ah` commands do.
 
 #### `--no-colors`
 
-Don't emit ANSI color codes when replaying or emitting the final state.
+Don't emit ANSI color codes when replaying or emitting the final state. With `--fast`, each line is the plain text the colored line shows on a terminal, with no escape sequence and no trailing reset; cells the agent never wrote between two written ones are spaces.
 
 #### `--print-meta`
 
@@ -390,6 +393,20 @@ contents at the snapshot point, which the viewer renders in the main viewport.
   `keys:move-to-next-snapshot`): Move to the previous/next moment
 - The timeline: select a moment to move to it
 - The instructions box at the bottom always stays visible
+
+**A pane shorter than the instructions box:** the viewer renders at any pane
+size. An instructions box given fewer rows than it needs first shortens its text
+area, down to the box's shortest layout, keeping its title and its action bar.
+Given fewer rows than that, it shows its top rows, from its title down, and is
+cut off at the bottom: the row the user types into stays visible when the box
+has at least four rows, its action bar is cut off, and the text cursor is
+hidden while its row is cut off. When the box needs at least as many rows as
+the pane has above the status row, no terminal lines are shown beside it; drawn
+inline at the moment's line, it starts on the pane's top row, with the window
+starting at that line even when that is past the newest full screen. A box
+that fits beside terminal lines is drawn inline just above the moment's line,
+which stays visible below it as the branch point, and a jump to the moment
+scrolls until both are on screen.
 
 ### 6.0.2 Runtime UI Switch (native TUI ⇄ Agent Activity)
 
@@ -1200,6 +1217,15 @@ producing output. Lines therefore have two numberings:
   have dropped off the top; an absolute line older than the oldest held one has
   no content.
 
+The frames a full-screen agent leaves in the frame scrollback (7.2, "Alternate
+screen") are lines above the screen too, and the same cap holds them together
+with the scrollback. Frames are captured only while the scrollback is empty, so
+every frame line is older than every scrollback line: frame lines come first in
+the absolute numbering, and when frame lines and scrollback together pass the
+cap the oldest frame lines are discarded first. They count among the lines
+that have dropped off the top, so only the oldest lines are ever discarded and
+no held line's absolute index shifts.
+
 The SessionViewer works in the absolute numbering end to end: its scroll
 position, the window it renders, the moment it lands on, the click-to-open line
 map and the scroll indicator (§6) are all absolute, and only `TerminalState`
@@ -1283,6 +1309,20 @@ The recorder's confirmation process:
 - `Snapshot`
   - `snapshot_id`: uint64 - ID of the filesystem snapshot that was created
   - `label`: string (optional) - human-readable label for this snapshot
+- `DeepResearchCompleted` (appended after every earlier request, so their union
+  selectors are unchanged) - a deep-research run inside the recorded session
+  (`ah ask --deep-research`) produced a brief
+  ([Public-Telemetry-Badges.md](Public-Telemetry-Badges.md) item 6, "Deep
+  research briefs")
+  - `provider`: tagged enum - the research provider
+  - `brief_id`: string - `hex(SHA256("ah-badge-brief-v1:" || brief))`; the
+    server answers an error, and the recorder never sees the request, unless it
+    is 64 lowercase hex characters
+  - `completed_at`: uint64 - Unix seconds at which the brief completed
+
+  The recorder appends a `SessionDeepResearchCompleted` session event under its
+  own session id to the `.ahr` file and forwards it to the daemon, then answers
+  success; a recording without a session id answers an error.
 
 **Response**
 

@@ -216,6 +216,7 @@ fn route_response(resp: ControlResponse, pending: &Arc<Pending>, events: &Arc<Ev
                 ControlResponse::Desktop(r) => r.request_id,
                 ControlResponse::DesktopGrants(r) => r.request_id,
                 ControlResponse::MintDesktopCapability(r) => r.request_id,
+                ControlResponse::DesktopRequestGrant(r) => r.request_id,
                 // This client opens no elevated subscription, so a frame of
                 // one is no reply to anything it waits for.
                 ControlResponse::SessionStreamFrame(_) => return,
@@ -1290,6 +1291,37 @@ pub async fn desktop_grants_on_stream(
     match resp {
         ControlResponse::DesktopGrants(r) if r.request_id == request_id => Ok(r),
         other => Err(format!("unexpected reply to DesktopGrants: {other:?}")),
+    }
+}
+
+/// GA8 / DMI-AREQ1: ask the daemon to raise the OS prompt for `grant` (its
+/// name, `Grant::as_str`), from the user's own client.
+pub async fn desktop_request_grant_on_stream(
+    stream: &mut BoxedIpcStream,
+    request_id: u64,
+    grant: &str,
+) -> std::result::Result<ah_core::control_plane_wire::DesktopRequestGrantResponse, String> {
+    use ah_core::control_plane_wire::DesktopRequestGrantRequest;
+    let req = ControlRequest::DesktopRequestGrant(DesktopRequestGrantRequest {
+        request_id,
+        grant: grant.as_bytes().to_vec(),
+    });
+    req.write_to(stream)
+        .await
+        .map_err(|e| format!("write DesktopRequestGrant: {e}"))?;
+    let resp = ControlResponse::read_from(stream)
+        .await
+        .map_err(|e| format!("read DesktopRequestGrant response: {e}"))?;
+    match resp {
+        ControlResponse::DesktopRequestGrant(r) if r.request_id == request_id => Ok(r),
+        ControlResponse::Error(e) => Err(format!(
+            "daemon error (kind={}): {}",
+            e.kind,
+            String::from_utf8_lossy(&e.message)
+        )),
+        other => Err(format!(
+            "unexpected reply to DesktopRequestGrant: {other:?}"
+        )),
     }
 }
 
