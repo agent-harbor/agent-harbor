@@ -129,6 +129,15 @@ pub enum PageMode {
     /// [`PageMode::Verified`]'s page with its JSON route answering 404: the
     /// DOM fallback, without the "Current session" bar.
     VerifiedNoJson,
+    /// Milestone AL50: the page, with its JSON carrying its windows only in
+    /// `limits[]`, neither `five_hour` nor `seven_day`
+    /// ([`claude_usage_json_limits_only`]; invented). Other sites answer as
+    /// [`PageMode::Normal`].
+    LimitsOnly,
+    /// Milestone AL50: the page, with its JSON carrying an empty `limits[]`
+    /// and no window member ([`claude_usage_json_limits_empty`]): "no
+    /// subscription windows". Other sites answer as [`PageMode::Normal`].
+    LimitsEmpty,
 }
 
 /// What each site answers; an unset site is [`PageMode::Normal`].
@@ -213,6 +222,37 @@ pub fn claude_usage_json_verified() -> Value {
                 "scope": {"model": {"display_name": "Opus"}}}]),
     );
     body
+}
+
+/// claude.ai's usage JSON with its windows only in `limits[]` (milestone
+/// AL50; invented, shape only): a `session`, a `weekly` and a per-model
+/// `weekly_scoped` entry with the values of [`claude_usage_json`], and one
+/// entry of a kind no parser knows, which is skipped. The layout is **U**
+/// until AL50's live capture.
+pub fn claude_usage_json_limits_only() -> Value {
+    json!({
+        "limits": [
+            {"kind": "session", "group": "session", "percent": 37.0,
+             "resets_at": FIVE_HOUR_RESET, "severity": "normal", "is_active": true,
+             "scope": null},
+            {"kind": "weekly", "group": "weekly", "percent": 12.0,
+             "resets_at": WEEK_RESET, "severity": "normal", "is_active": false,
+             "scope": null},
+            {"kind": "weekly_scoped", "group": "weekly", "percent": 5.0,
+             "resets_at": WEEK_RESET, "severity": "normal", "is_active": false,
+             "scope": {"model": {"display_name": "Opus"}}},
+            {"kind": "fixture_unknown_kind", "group": "fixture", "percent": 99.0,
+             "resets_at": WEEK_RESET, "severity": "normal", "is_active": false,
+             "scope": null}
+        ],
+        "organization_name": "Fixture Org AL13"
+    })
+}
+
+/// claude.ai's usage JSON with an empty `limits[]` and no window member
+/// (milestone AL50; invented): "no subscription windows".
+pub fn claude_usage_json_limits_empty() -> Value {
+    json!({"limits": [], "organization_name": "Fixture Org AL13"})
 }
 
 /// chatgpt.com's `/backend-api/wham/usage`.
@@ -461,7 +501,11 @@ fn json_gate(app: &AppState, site: BrowserSite) -> Option<Response> {
         state.mode(site)
     });
     match mode {
-        PageMode::Normal | PageMode::ThrottledPage | PageMode::Verified => None,
+        PageMode::Normal
+        | PageMode::ThrottledPage
+        | PageMode::Verified
+        | PageMode::LimitsOnly
+        | PageMode::LimitsEmpty => None,
         PageMode::NoJson | PageMode::Drifted | PageMode::VerifiedNoJson => Some(
             (
                 StatusCode::NOT_FOUND,
@@ -509,12 +553,12 @@ async fn claude_usage(State(app): State<AppState>, Path(org): Path<String>) -> R
         )
             .into_response();
     }
-    let verified =
-        app.with_browser_usage(|state| state.mode(BrowserSite::Claude)) == PageMode::Verified;
-    axum::Json(if verified {
-        claude_usage_json_verified()
-    } else {
-        claude_usage_json()
+    let mode = app.with_browser_usage(|state| state.mode(BrowserSite::Claude));
+    axum::Json(match mode {
+        PageMode::Verified => claude_usage_json_verified(),
+        PageMode::LimitsOnly => claude_usage_json_limits_only(),
+        PageMode::LimitsEmpty => claude_usage_json_limits_empty(),
+        _ => claude_usage_json(),
     })
     .into_response()
 }

@@ -135,7 +135,7 @@ pub const ACCOUNT_LIMITS: SubsystemSpec = SubsystemSpec {
             id: "anthropic.oauth_usage",
             provider: "anthropic",
             collection_paths: USAGE_BODY_PATHS,
-            variants: &["v1"],
+            variants: &["v1", "v2"],
         },
         SurfaceSpec {
             id: "openai_chatgpt.wham_usage",
@@ -236,7 +236,7 @@ pub const ACCOUNT_LIMITS: SubsystemSpec = SubsystemSpec {
             id: "anthropic.claude_ai_usage_page",
             provider: "anthropic",
             collection_paths: BROWSER_PAGE_PATHS,
-            variants: &["claude_json_v1", "claude_dom_meters_v1"],
+            variants: &["claude_json_v1", "claude_json_v2", "claude_dom_meters_v1"],
         },
         SurfaceSpec {
             id: "openai_chatgpt.usage_page",
@@ -491,8 +491,9 @@ mod tests {
             .surface_for("anthropic.oauth_usage", "anthropic", "proxy_body")
             .expect("registered");
         assert!(surface.accepts_variant("v1"));
+        assert!(surface.accepts_variant("v2"));
         assert!(surface.accepts_variant(UNKNOWN_VARIANT));
-        assert!(!surface.accepts_variant("v2"));
+        assert!(!surface.accepts_variant("v99"));
         // cfg(test) includes the self-test subsystem.
         assert!(subsystem("breakage-selftest").is_some());
         assert!(!PRODUCTION_SUBSYSTEMS.iter().any(|s| s.id == "breakage-selftest"));

@@ -75,6 +75,12 @@ pub enum SessionCommands {
     /// have been hits, and subscription traffic's API-equivalent cost beside
     /// the plan quota it consumed (EP14).
     Cost(crate::session_cost::SessionCostArgs),
+    /// A session's LLM traffic: every request and response the agent
+    /// exchanged with its provider, in time order, sub-agents branching off
+    /// and rejoining, each one open for inspection. Opens a live terminal
+    /// view; `--list`, `--export har|jsonl`, `--url` and `--open` print or
+    /// open instead (`specs/LLM-Traffic-Visualizer.md`).
+    Traffic(crate::session_traffic::SessionTrafficArgs),
     /// Tail or fetch session logs.
     Logs(SessionLogsArgs),
     /// Follow running sessions in terminal-multiplexer panes, one each.
@@ -1226,6 +1232,7 @@ pub async fn handle_session_command(
         // answers after every worker workspace is gone.
         SessionCommands::Report(args) => crate::session_report::run(args, json).await,
         SessionCommands::Cost(args) => crate::session_cost::run(args, json).await,
+        SessionCommands::Traffic(args) => crate::session_traffic::run(config, args, json).await,
         SessionCommands::Watch(args) => crate::session_watch::run(args),
         SessionCommands::Logs(args) | SessionCommands::Tail(args) => {
             if args.follow {
@@ -1983,6 +1990,15 @@ fn session_id_slots(
         SessionCommands::View(a) => {
             if a.session_socket.is_none() && !a.remote_via_daemon {
                 slots.push((a.rest.clone(), LocalFirst, &mut a.session_id));
+            }
+        }
+        // A recording named with `--ahr` is read by path; only a session id
+        // is looked up.
+        SessionCommands::Traffic(a) => {
+            if a.ahr.is_none() {
+                if let Some(session_id) = a.session_id.as_mut() {
+                    slots.push((a.rest.clone(), Rest { spawn: true }, session_id));
+                }
             }
         }
         SessionCommands::Attach(a) => {

@@ -97,9 +97,15 @@ impl Env {
     }
 
     /// Variables a developer's own session or host would leak into the test:
-    /// its `ah` (Home Manager's `AH_BIN`), and its recorder's daemon route.
-    const SCRUBBED: [&'static str; 6] = [
+    /// its `ah` (Home Manager's `AH_BIN`) and the runtime its package names
+    /// (`AH_RUNTIME_ROOT` and what a launcher derives from it, which Home
+    /// Manager also exports), and its recorder's daemon route.
+    const SCRUBBED: [&'static str; 10] = [
         "AH_BIN",
+        "AH_RUNTIME_ROOT",
+        "AH_RUNTIME_ROOT_CHANNEL",
+        "AH_LIB_DIR",
+        "AH_SANDBOX_TOOLS_DIR",
         "AH_DAEMON_PAYLOAD_VERSION",
         "AH_DAEMON_SPAWN_SOCKET",
         "AH_DAEMON_SPAWN_OWNER_PID",
@@ -483,6 +489,152 @@ fn daemon_spawned_in_an_agent_tree_outlives_the_session() -> Result<()> {
     );
     env.passed();
     Ok(())
+}
+
+/// A daemon started through a wrapper (its identity names the wrapper, as the
+/// activation's hand-over successor names the package's `bin/ah`) is the same
+/// package as a client running the binary that wrapper execs under the same
+/// runtime root (its identity names that binary, as `ah review` and every
+/// client without `AH_BIN` do). The client must use the daemon. On
+/// nixos-ci-bare-001 such a client replaced the hand-over successor with a
+/// daemon of the very same package, ending its sessions for nothing
+/// (`specs/Live-Upgrades.md` § Daemon identity).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_client_of_the_binary_a_wrapper_execs_keeps_that_wrappers_daemon() -> Result<()> {
+    let env = Env::new()?;
+    let outcome = strict_binary_client_against_wrapper_daemon(&env, &env.current_root())?;
+    assert!(
+        outcome.client_succeeded,
+        "the client did not reach a daemon: {}; {}",
+        outcome.client_stderr,
+        env.hint()
+    );
+    assert_eq!(
+        outcome.after,
+        outcome.before,
+        "a client of the wrapped binary replaced the wrapper's daemon of the same package; {}",
+        env.hint()
+    );
+    let log = std::fs::read_to_string(env.root.join("daemon.log")).unwrap_or_default();
+    assert!(
+        log.contains("another launcher of this client's own package"),
+        "the client kept the daemon without the same-package rule, so the test proves nothing; {}",
+        env.hint()
+    );
+    env.passed();
+    Ok(())
+}
+
+/// The same binary under another runtime root is another package (a Nix
+/// package that wraps one unchanged binary with other libraries or sandbox
+/// tools): its client still replaces the daemon, as the identity rule says
+/// when no build is current.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_client_of_the_same_binary_from_another_package_replaces_the_daemon() -> Result<()> {
+    let env = Env::new()?;
+    let other_root = env.root.join("other-root");
+    std::fs::create_dir_all(&other_root)?;
+    let outcome = strict_binary_client_against_wrapper_daemon(&env, &other_root)?;
+    assert!(
+        outcome.client_succeeded,
+        "the client did not reach a daemon: {}; {}",
+        outcome.client_stderr,
+        env.hint()
+    );
+    assert_ne!(
+        outcome.after.0,
+        outcome.before.0,
+        "a client of another package of the same binary kept the daemon; {}",
+        env.hint()
+    );
+    env.passed();
+    Ok(())
+}
+
+/// What [`strict_binary_client_against_wrapper_daemon`] observed: the
+/// daemon's `(pid, version)` before and after the client ran.
+#[cfg(target_os = "linux")]
+struct ClientOutcome {
+    before: (u32, String),
+    after: (u32, String),
+    client_succeeded: bool,
+    client_stderr: String,
+}
+
+/// Starts a daemon through a wrapper of this build under
+/// [`Env::current_root`], then runs a strict client of the binary itself
+/// (no `AH_BIN`, so its identity names the binary) with `AH_RUNTIME_ROOT` set
+/// to `client_runtime_root`. Every daemon involved is stopped gracefully
+/// before returning, so the client's sandbox job ends with it.
+#[cfg(target_os = "linux")]
+fn strict_binary_client_against_wrapper_daemon(
+    env: &Env,
+    client_runtime_root: &Path,
+) -> Result<ClientOutcome> {
+    let wrapper = env.wrapper_in(&env.current_root())?;
+    let daemon = spawn_daemon(env, &wrapper)?;
+    let before = wait_for_pid_file(env, Duration::from_secs(60))?;
+    assert_ne!(
+        before.version,
+        ah_cli::daemon::payload_version_for_executable(&env.ah_bin),
+        "the wrapper's daemon must publish another identity than the binary for this test to mean anything"
+    );
+
+    // A strict client: an observer such as `ah session list` never replaces
+    // a daemon. A detached sandbox job ensures the daemon, then posts a job
+    // that runs `true`; its success shows the client reached a daemon.
+    let output = env
+        .command(&env.ah_bin)
+        .env("AH_RUNTIME_ROOT", client_runtime_root)
+        .args(["sandbox", "--detach", "--ttl", "60", "--", "true"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .context("running ah sandbox --detach")?;
+    std::fs::write(env.root.join("client.stdout.log"), &output.stdout)?;
+    std::fs::write(env.root.join("client.stderr.log"), &output.stderr)?;
+    // Read without `?`: a replacement daemon is not this test's child, so it
+    // must be stopped before any early return.
+    let after = read_pid_file_opt(&env.pid_file);
+
+    let replacement = after.as_ref().ok().and_then(Option::as_ref).map(|pf| pf.pid);
+    for pid in replacement.into_iter().chain([before.pid]) {
+        stop_gracefully(pid);
+    }
+    drop(daemon);
+    let after = after?.context("no PID file after the client ran")?;
+    Ok(ClientOutcome {
+        before: (before.pid, before.version),
+        after: (after.pid, after.version),
+        client_succeeded: output.status.success() && !output.stdout.is_empty(),
+        client_stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
+}
+
+/// SIGTERM `pid` (a daemon this test started or its PID file names) and wait
+/// up to 30 s for it to exit, so it retires what it launched. A daemon that is
+/// this test's own child stays a zombie until it is reaped, which counts as
+/// exited.
+#[cfg(target_os = "linux")]
+fn stop_gracefully(pid: u32) {
+    let alive = || {
+        pid_running(pid)
+            && std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
+                // `pid (comm) state …`: the state follows the last `)`.
+                stat.rsplit_once(')')
+                    .is_none_or(|(_, rest)| !rest.trim_start().starts_with('Z'))
+            })
+    };
+    if !alive() {
+        return;
+    }
+    let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).status();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while alive() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// `home-switch` runs the activation on every switch, also when the pin did not

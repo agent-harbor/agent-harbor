@@ -1,0 +1,302 @@
+{
+  "data": {
+    "r0": {
+      "dev": {
+        "compare": {
+          "aheadBy": 26,
+          "behindBy": 0
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "dbbeff80a198313c3365539c33876813875fccb1"
+        }
+      },
+      "a2d": {
+        "nodes": [
+          {
+            "name": "agents-to-dev-2026-10-03",
+            "target": {
+              "oid": "c8c88d0e61827ff8d19b6ac84c8a0dbf0e3457f6",
+              "committedDate": "2026-10-02T11:30:15Z"
+            },
+            "toDev": {
+              "behindBy": 13
+            }
+          }
+        ]
+      },
+      "prs": {
+        "nodes": [
+          {
+            "number": 37,
+            "headRefName": "relock/trace-format-call-stream",
+            "state": "MERGED",
+            "mergedAt": "2026-09-30T16:48:34Z",
+            "url": "https://github.com/metacraft-labs/codetracer-wasm-recorder/pull/37",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 36,
+            "headRefName": "relock/committed-develop-set",
+            "state": "MERGED",
+            "mergedAt": "2026-09-30T15:57:52Z",
+            "url": "https://github.com/metacraft-labs/codetracer-wasm-recorder/pull/36",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 35,
+            "headRefName": "fix/nim-ffi-ci-and-arm64-vet",
+            "state": "MERGED",
+            "mergedAt": "2026-09-30T11:36:01Z",
+            "url": "https://github.com/metacraft-labs/codetracer-wasm-recorder/pull/35",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 34,
+            "headRefName": "ci/cancel-superseded-pr-runs",
+            "state": "MERGED",
+            "mergedAt": "2026-09-29T23:21:20Z",
+            "url": "https://github.com/metacraft-labs/codetracer-wasm-recorder/pull/34",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 33,
+            "headRefName": "ci/publish-workspace-lock",
+            "state": "MERGED",
+            "mergedAt": "2026-09-11T01:38:12Z",
+            "url": "https://github.com/metacraft-labs/codetracer-wasm-recorder/pull/33",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "r1": {
+      "dev": {
+        "compare": {
+          "aheadBy": 3,
+          "behindBy": 0
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "4674052648990acaa4d5950e9ed723254ef33853"
+        }
+      },
+      "a2d": {
+        "nodes": [
+          {
+            "name": "agents-to-dev-2026-10-04",
+            "target": {
+              "oid": "3e5851cbb5dde3b0bd23e71db09e9b496a4fe569",
+              "committedDate": "2026-10-04T06:48:01Z"
+            },
+            "toDev": {
+              "behindBy": 1
+            }
+          }
+        ]
+      },
+      "prs": {
+        "nodes": [
+          {
+            "number": 3,
+            "headRefName": "chore/devops-modules-rename",
+            "state": "MERGED",
+            "mergedAt": "2026-09-14T07:07:23Z",
+            "url": "https://github.com/metacraft-labs/ctfs-poc/pull/3",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 2,
+            "headRefName": "codex/attic-nix-config",
+            "state": "MERGED",
+            "mergedAt": "2026-06-20T20:44:29Z",
+            "url": "https://github.com/metacraft-labs/ctfs-poc/pull/2",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "r2": {
+      "dev": {
+        "compare": {
+          "aheadBy": 10,
+          "behindBy": 0
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "0509e34aa40e45f5783a817c8f3862ec25e30070"
+        }
+      },
+      "a2d": {
+        "nodes": []
+      },
+      "prs": {
+        "nodes": []
+      }
+    },
+    "r3": {
+      "dev": {
+        "compare": {
+          "aheadBy": 1,
+          "behindBy": 0
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "f0470dd0e98a883c98301035a8f2c4d6c31fc5a0"
+        }
+      },
+      "a2d": {
+        "nodes": []
+      },
+      "prs": {
+        "nodes": []
+      }
+    },
+    "r4": {
+      "dev": {
+        "compare": {
+          "aheadBy": 3,
+          "behindBy": 0
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "faa5e0071d06ca2221274911020a8cb0fc777eec"
+        }
+      },
+      "a2d": {
+        "nodes": []
+      },
+      "prs": {
+        "nodes": []
+      }
+    },
+    "r5": {
+      "dev": {
+        "compare": {
+          "aheadBy": 3,
+          "behindBy": 0
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "465573f9e6996045e2882d5be3c08f4281cda174"
+        }
+      },
+      "a2d": {
+        "nodes": []
+      },
+      "prs": {
+        "nodes": []
+      }
+    },
+    "r6": {
+      "dev": {
+        "compare": {
+          "aheadBy": 1,
+          "behindBy": 0
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "b5c4675b0b649f3a13ed4bb0eeb7bbb40025f0e4"
+        }
+      },
+      "a2d": {
+        "nodes": []
+      },
+      "prs": {
+        "nodes": []
+      }
+    },
+    "r7": {
+      "dev": {
+        "compare": {
+          "aheadBy": 32,
+          "behindBy": 0
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "475464207af67005a21dceb76821e36b91230dd1"
+        }
+      },
+      "a2d": {
+        "nodes": []
+      },
+      "prs": {
+        "nodes": []
+      }
+    }
+  }
+}

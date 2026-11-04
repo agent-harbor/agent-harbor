@@ -101,6 +101,10 @@ export default defineConfig(
             // Making it `**/fixtures/**` would drop all 82 out of linting to
             // fix one parse error.
             'crates/*/tests/fixtures/*.js',
+            // The reference plugins plugin-host ships (hello-panel,
+            // promotion-monitor) are plain ESM loaded by a worker with no build
+            // step, so no tsconfig includes them: same parse error, same remedy.
+            'js-libs/plugin-host/plugins/*/*.mjs',
           ],
         },
       },

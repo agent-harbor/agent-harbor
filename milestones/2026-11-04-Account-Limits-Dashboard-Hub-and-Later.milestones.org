@@ -2808,7 +2808,7 @@
     - =crates/ah-cli/src/daemon/account_limits_sync.rs= (=TargetResolver=, =RestSyncTransport=, =walk=)
 ** AL50: claude.ai usage JSON that carries only limits[] is read through limits[]
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: AL12 AL13 AL24 AL48
    :external_prereqs: none
    :complexity: small
@@ -2857,7 +2857,66 @@
       gains the two variant ids, append-only.
 
 *** Status
-    Planned (2026-11-04). The spec text is written; no code has changed.
+    Partially completed (2026-11-04). The parsers, the verdict, the fixtures,
+    the breakage registry's two variant ids and every named test are
+    implemented, and each falsifying mutation was run red and restored.
+    Pending: the NEEDS-LIVE step, after which the spec's **U** mark is
+    replaced.
+
+    *Breakage registry* (appended in this landing with the operator's
+    approval of 2026-11-04, although the crate belongs to the Breakage
+    Ingestion API): ="v2"= after ="v1"= on =anthropic.oauth_usage=, and
+    ="claude_json_v2"= between ="claude_json_v1"= and
+    ="claude_dom_meters_v1"= on =anthropic.claude_ai_usage_page=, in
+    =crates/ah-breakage-report/src/registry.rs= and
+    =tests/fixtures/registry-v1.snapshot= (two lines added, none changed).
+    =test_bi1_registry_account_limits_entry_matches_the_model= compares the
+    registry with the declared variants and is red without it. The unit
+    test =registry::tests::lookups_close_the_tuple= used ="v2"= as its
+    example of an unregistered variant; it now asserts ="v2"= accepted and
+    uses ="v99"= for the refusal.
+
+    *As implemented* (also in the spec, Provider sources, "As implemented
+    (AL50)"):
+    - =anthropic_v2_recognise= / =anthropic_v2_parse= in =bodies.rs=; the
+      verdict's absent case now needs the account-wide weekly window labelled
+      =seven_day= (=ANTHROPIC_SEVEN_DAY=), not any account-wide weekly window.
+    - =claude_json_v2= in =browser_pages.rs= reads through
+      =json_body_windows= (=json_body_parse= without =non_empty=).
+    - A =v2= window's label is its =kind= (=session=, =weekly=), or
+      =seven_day_<scope>= for a scoped entry as in =v1=; a second
+      =weekly_scoped= entry of one model is skipped as in =v1=; a second
+      account-wide =session= or =weekly= is =out_of_range= at
+      =limits[].kind=; a non-RFC 3339 =resets_at= string is =type_mismatch=;
+      an entry with no =kind= is skipped. =v2= reads no =extra_usage=.
+    - =ah credentials status= words a successful refresh with no window "(no
+      subscription windows)" (=window_count= in
+      =crates/ah-cli/src/credentials/status.rs=, test
+      =test_al50_a_refresh_with_no_window_says_no_subscription_windows=).
+    - Fixtures: =anthropic.oauth_usage/v2.json= and =v2_empty.json=;
+      =claude_usage_json_limits_only= / =_limits_empty= and
+      =PageMode::LimitsOnly= / =LimitsEmpty= (=browser_usage.rs=);
+      =anthropic_usage_body_limits_only= / =_limits_empty= (=usage.rs=).
+    - Also =test_al50_a_body_with_five_hour_and_limits_keeps_the_v1_path=
+      (=bodies.rs=), the mixed case.
+
+    Rust runs, inside =scripts/nix-env.sh= with the proxy variables unset (905 GB free on =/home=):
+
+    | Run | Result |
+    |-----+--------|
+    | ah-account-limits and ah-breakage-report (=cargo nextest=) | 254 of 254 |
+    | =just test-rust-package-focused ah-account-limits= (this worktree's snapshot daemon running) | 204 of 204 |
+    | ah-rest-server =account_limits_executor_report= through =scripts/with-ephemeral-postgres.sh= | 7 of 7 |
+    | ah-cli account-limits binaries and =credentials::status= | 96 of 98 |
+    | =cargo clippy --all-targets -- -D warnings= on ah-account-limits, ah-cred-test-server, ah-rest-server, ah-cli, ah-breakage-report | clean |
+    | =rustfmt --check= on every touched Rust file | clean |
+
+    The two ah-cli failures are =account_limits_capture_launch='s
+    =ah_claude_on_a_stored_account_records_its_limits_through_the_capture_wrapper=
+    and its sandboxed sibling. They fail identically at the base
+    =f7a9be15d98= without AL50 (=ah claude= exits 1 before the agent runs),
+    also with =TMPDIR=/tmp=, and are recorded in
+    =issues/2026-11-04-the-capture-launch-tests-fail-before-the-agent-runs-at-agents.org=.
 
     *Design decisions* (recorded in the spec):
     - *Variant ids.* The body variant is =v2= of =anthropic.oauth_usage=; the
@@ -2881,13 +2940,13 @@
       =non_empty= rule is relaxed for this variant only.
 
 *** Deliverables
-    - [ ] Spec: the sections above (done with this plan, 2026-11-04; checked again when the code lands).
-    - [ ] Body parser: the =v2= variant of =anthropic.oauth_usage= in =crates/ah-account-limits/src/bodies.rs= (recogniser: an object with neither =five_hour= nor =seven_day= and a =limits= array; parser: the mapping of the Goal), shared by =parse_anthropic_oauth_usage=, the proxy's body recorder and =json_body_parse=.
-    - [ ] Page parser: =claude_json_v2= in =crates/ah-account-limits/src/browser_pages.rs=, delegating to the body variants as =claude_json_v1= does, with "no subscription windows" in place of =non_empty='s drift.
-    - [ ] Five-hour verdict: =anthropic_five_hour_verdict= reads =absent= only from a weekly window that =seven_day= yielded (today it accepts any account-wide weekly window, which a =v2= body would supply).
-    - [ ] Invented fixtures: =anthropic.oauth_usage/v2.json= (=session=, =weekly=, two =weekly_scoped= entries and one entry of an unknown kind), =v2_empty.json=, and the fixture site's =PageMode::LimitsOnly= and =LimitsEmpty= in =crates/ah-cred-test-server/src/browser_usage.rs=; the usage server's matching modes in =usage.rs=.
-    - [ ] Breakage registry: the two variant ids appended to =crates/ah-breakage-report/src/registry.rs= and its =registry-v1.snapshot= (append-only, server first, as AL29 did; the registry belongs to the Breakage Ingestion API, so the change is coordinated with that spec's owner).
-    - [ ] Tests below, each with its falsifying mutation run red and restored.
+    - [X] Spec: the sections above (done with this plan, 2026-11-04; moved to the implemented tense with "As implemented (AL50)", 2026-11-04; the **U** mark stays).
+    - [X] Body parser: the =v2= variant of =anthropic.oauth_usage= in =crates/ah-account-limits/src/bodies.rs= (recogniser: an object with neither =five_hour= nor =seven_day= and a =limits= array; parser: the mapping of the Goal), shared by =parse_anthropic_oauth_usage=, the proxy's body recorder and =json_body_parse=.
+    - [X] Page parser: =claude_json_v2= in =crates/ah-account-limits/src/browser_pages.rs=, delegating to the body variants as =claude_json_v1= does, with "no subscription windows" in place of =non_empty='s drift.
+    - [X] Five-hour verdict: =anthropic_five_hour_verdict= reads =absent= only from a weekly window that =seven_day= yielded (today it accepts any account-wide weekly window, which a =v2= body would supply).
+    - [X] Invented fixtures: =anthropic.oauth_usage/v2.json= (=session=, =weekly=, two =weekly_scoped= entries and one entry of an unknown kind), =v2_empty.json=, and the fixture site's =PageMode::LimitsOnly= and =LimitsEmpty= in =crates/ah-cred-test-server/src/browser_usage.rs=; the usage server's matching modes in =usage.rs=.
+    - [X] Breakage registry: the two variant ids appended to =crates/ah-breakage-report/src/registry.rs= and its =registry-v1.snapshot= (operator approval 2026-11-04; see Status).
+    - [X] Tests below, each with its falsifying mutation run red and restored.
     - [ ] The NEEDS-LIVE step below, then the **U** mark replaced in the spec.
 
 *** Verification
@@ -2896,47 +2955,47 @@
     - test_name: test_al50_a_limits_only_body_reads_through_limits
       file: crates/ah-account-limits/src/bodies.rs
       description: The =v2= fixture gives =rolling_5h= (its share and reset), =weekly=, =weekly/opus= and =weekly/fable= with the =percent= scale kept; the unknown kind adds nothing; =resets_at: null= is no reset.
-      status: pending
+      status: passed
       falsifying_mutation: the =v2= variant left out of =ANTHROPIC_VARIANTS=: red (=UnknownVariant=).
     - test_name: test_al50_an_empty_limits_array_is_no_subscription_windows
       file: crates/ah-account-limits/src/bodies.rs
       description: =v2_empty.json= and a body whose only entries are of unknown kinds parse to zero windows and no marker, without a =Drift=.
-      status: pending
+      status: passed
       falsifying_mutation: zero windows read as =MissingField=: red.
     - test_name: test_al50_unknown_limit_kinds_are_skipped_not_drift
       file: crates/ah-account-limits/src/bodies.rs
       description: An entry of =kind= =monthly_beta= beside a =session= entry is skipped and the =session= window is read.
-      status: pending
+      status: passed
       falsifying_mutation: an unknown kind answered as a type mismatch: red.
     - test_name: test_al50_a_known_limits_entry_of_the_wrong_shape_is_drift
       file: crates/ah-account-limits/src/bodies.rs
       description: =percent= missing, a string or 140; =resets_at= a number; two account-wide =session= entries: each is =Drift= naming =limits[].percent=, =limits[].resets_at= or =limits[].kind=, and nothing is recorded.
-      status: pending
+      status: passed
       falsifying_mutation: a missing =percent= read as 0: red.
     - test_name: test_al50_a_limits_only_body_never_reads_absent
       file: crates/ah-account-limits/tests/five_hour_limit.rs
       description: A =v2= body with a =session= entry carries a =present= marker; one with =weekly= and no =session= carries no marker (no verdict); the AL48 fixtures keep their verdicts.
-      status: pending
+      status: passed
       falsifying_mutation: the verdict accepting any account-wide weekly window (the code as it stands): red, =absent=.
     - test_name: test_al50_every_anthropic_fixture_matches_exactly_one_variant
       file: crates/ah-account-limits/tests/variants.rs
       description: The =v1= and =v2= body fixtures and the =claude_json_v1= and =claude_json_v2= page captures each match exactly one variant of their surface.
-      status: pending
+      status: passed
       falsifying_mutation: the =v2= recogniser accepting a body with =five_hour=: red (two variants).
     - test_name: test_al50_the_claude_json_route_reads_a_limits_only_body
       file: crates/ah-account-limits/tests/browser_pages.rs
       description: A capture whose JSON is the =v2= fixture is =claude_json_v2= with =browser_page= windows; the empty one is a successful read with no window.
-      status: pending
+      status: passed
       falsifying_mutation: =claude_json_recognise= unchanged and no =claude_json_v2=: red.
     - test_name: e2e_al50_the_provider_api_collector_reads_a_limits_only_usage_body
       file: crates/ah-rest-server/tests/account_limits_scheduler.rs
       description: A manual refresh against the invented usage server answering the =v2= body records the four windows; answering =v2_empty= it ends =ok= with "no subscription windows", the earlier rows unchanged and no breakage report.
-      status: pending
+      status: passed
       falsifying_mutation: covered by the parser mutations above (the collector adds no rule of its own).
     - test_name: e2e_al50_browser_collector_records_a_limits_only_claude_page
       file: crates/ah-cli/tests/account_limits_browser.rs
       description: Real Electron and Chromium against the fixture site's =PageMode::LimitsOnly=: the windows are stored with =source_detail= the JSON route and a =present= page-JSON marker; =LimitsEmpty= stores nothing and drifts nothing.
-      status: pending
+      status: passed
       falsifying_mutation: not rerun separately (it needs the browser); the parser mutations cover what it drives.
 
 *** Manual steps required
