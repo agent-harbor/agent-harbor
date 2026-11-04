@@ -851,9 +851,11 @@ individually defensible ones.
 ☐ Kinds requested by [Fleet-Monitoring.md](Fleet-Monitoring.md) (draft, awaiting
 operator approval; each needs the detector that spec names before it is
 registered): `session.provider_blocked`, `session.idle`, `session.lost`,
-`session.children_lost`, `session.completed`, `session.hidden`, `executor.problem`,
-`executor.unreachable` and `executor.recovered` (class 1 and 2), and
-`session.finished` gaining `outcome` and `abnormal`.
+`session.children_lost`, `session.completed`, `session.hidden`, `session.continued`,
+`executor.problem`, `executor.unreachable` and `executor.recovered` (class 1 and 2), and
+`session.finished` gaining `outcome` and `abnormal`. `session.resumed` (the lifecycle
+event `SessionResumed`, already mirrored in the workspace feed) is relayed to the feed
+unchanged.
 
 ## The command
 
@@ -932,8 +934,9 @@ command streams this session's own queue, merged with the sessions it launched,
 transitively. Event ids stay per queue; the global key of an event is its queue, epoch
 and id, assigned once by the origin when the event is written. Each line carries its
 cursor, any number of monitors may run over one scope (the presence record above
-becomes per monitor instance, a pending change: presence means at least one live
-monitor), and a missing fleet route is reported in-band (`scope.narrowed`).
+and the `monitor-delivered` record become per monitor instance, a pending change:
+presence means at least one live monitor, and the Active Proxy note skips at the
+minimum of the live instances' delivery positions), and a missing fleet route is reported in-band (`scope.narrowed`).
 
 ### Event shape
 

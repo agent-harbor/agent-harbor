@@ -3,12 +3,15 @@
 
 //! Signal (a) of accounts with no 5-hour limit: the usage API body
 //! (`specs/Account-Limits-Dashboard.md` § "Accounts with no 5-hour limit
-//! (AL48, operator 2026-11-03)"; milestone AL48).
+//! (AL48, operator 2026-11-03)"; milestones AL48 and AL50 of
+//! `milestones/2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org`).
 //!
-//! Every body is the existing invented fixture
+//! Every AL48 body is the existing invented fixture
 //! `fixtures/usage_bodies/anthropic.oauth_usage/v1.json` with members removed
 //! or nulled: how a verified account's body really looks is unconfirmed (spec
-//! Open Question 25), so no member or value beyond the fixture's is used. No
+//! Open Question 25), so no member or value beyond the fixture's is used.
+//! AL50's limits-only bodies are invented in the `limits[]` entry shape of
+//! that fixture. No
 //! provider is called and nothing is mocked: the parser is a pure function.
 //!
 //! @spec specs/Account-Limits-Dashboard.md
@@ -136,4 +139,44 @@ fn test_al48_the_marker_is_recorded_with_the_bodys_source() {
     assert_eq!(values.source, LimitSource::ProviderApi);
     assert_eq!(values.source_detail.as_deref(), Some("/api/oauth/usage"));
     assert_eq!(values.observed_at_ms, NOW_MS);
+}
+
+/// Milestone AL50: a body with only `limits[]` (the `v2` variant) follows
+/// signal (a) as stated. A `session` entry is 5-hour evidence (`present`);
+/// without one the body yields no verdict, never `absent`, because the
+/// absent case needs the weekly window `seven_day` yielded and such a body
+/// has no `seven_day` (its `weekly` entry is a weekly window, but not
+/// `seven_day`). The `v2` bodies are invented, shape only.
+#[test]
+fn test_al50_a_limits_only_body_never_reads_absent() {
+    let entry = |kind: &str| {
+        json!({"kind": kind, "group": kind, "percent": 20.0,
+                                    "resets_at": "2026-10-30T09:00:00Z"})
+    };
+    let opus = json!({"kind": "weekly_scoped", "group": "weekly", "percent": 5.0,
+                      "resets_at": null, "scope": {"model": {"display_name": "Opus"}}});
+    // A `session` entry: present.
+    let with_session = json!({"limits": [entry("session"), entry("weekly"), opus.clone()]});
+    let read = windows(&with_session);
+    assert_eq!(verdict(&read), Some("present"));
+    assert!(read.iter().any(|window| window.window_kind == WindowKind::Rolling5h));
+    // `weekly` and no `session`: no verdict, although the account-wide
+    // weekly window is read.
+    let weekly_only = json!({"limits": [entry("weekly"), opus.clone()]});
+    let read = windows(&weekly_only);
+    assert!(
+        read.iter()
+            .any(|window| window.window_kind == WindowKind::Weekly && window.scope.is_empty()),
+        "the weekly entry is read: {read:#?}"
+    );
+    assert_eq!(verdict(&read), None, "never absent: {read:#?}");
+    // An empty `limits[]`: no verdict and no window.
+    let empty = windows(&json!({"limits": []}));
+    assert!(empty.is_empty(), "{empty:#?}");
+    // The AL48 fixtures keep their verdicts.
+    assert_eq!(verdict(&windows(&verified_body())), Some("absent"));
+    assert_eq!(verdict(&windows(&fixture())), Some("present"));
+    let mut no_limits = verified_body();
+    no_limits.as_object_mut().expect("an object").remove("limits");
+    assert_eq!(verdict(&windows(&no_limits)), None);
 }

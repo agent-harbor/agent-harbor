@@ -286,12 +286,9 @@ consequence: a fleet pin is not cut at a commit that carries the same
 version as an earlier pin. The step belongs to the pin rollout
 ([Live-Upgrades.md § Fleet Procedure](Live-Upgrades.md#fleet-procedure)).
 
-> **Decision Needed:** What the build number is. Options: (a) a patch bump
-> per pin (`just bump-patch`, committed, no tag), so a later release takes the
-> next patch number; (b) a pre-release suffix, `X.Y.Z-fleet.N`, which sorts
-> before the `X.Y.Z` release it leads to; (c) SemVer build metadata,
-> `X.Y.Z+fleet.N`, which tools ignore when comparing versions, so the daemon's
-> strict version check could not tell two pins apart either.
+The build number is the patch version (operator decision, 2026-11-04): each
+fleet pin is `just bump-patch`, committed without a tag, and the next release
+takes the following patch number.
 
 ## macOS Version Numbering
 

@@ -26,7 +26,12 @@
 //!   ([`RING_BYTES`]), which covers what the recorder may not have flushed to
 //!   `recording.ahr` yet. Whenever it had to skip bytes it announces the new
 //!   offset again, so a follower knows exactly which bytes to read from the
-//!   recording instead;
+//!   recording instead. Right after that floor it announces the PTY's current
+//!   size (`PtyResize`): the task manager keeps a terminal model of the
+//!   session to give attaching followers a screen snapshot
+//!   (`specs/REST-Service/API.md` § "Attach Session Terminal"), and the PTY
+//!   reports its size only when it changes, so without this the model would
+//!   lay the agent's output out on a grid the agent never drew on;
 //! * the recorder's main loop never waits on the socket: frames are queued
 //!   ([`QUEUE_FRAMES`]) and a full queue drops PTY data — the next frame's
 //!   offset then tells the task manager about the gap.
@@ -83,6 +88,9 @@ pub struct LinkConfig {
     pub capability: RecorderControlCapability,
     /// PTY byte offset of the first output the recorder will forward.
     pub start_offset: u64,
+    /// The PTY's size (cols, rows) at spawn. Later sizes are learned from the
+    /// `PtyResize` frames the recorder forwards.
+    pub initial_size: Option<(u16, u16)>,
 }
 
 enum Command {
@@ -189,6 +197,8 @@ struct Link {
     next_offset: u64,
     /// [`Command::Reliable`] frames not yet written to a connection.
     pending: VecDeque<TaskManagerMessage>,
+    /// The PTY's most recent size, announced after every registration.
+    size: Option<(u16, u16)>,
     /// Whether a refusal was already logged.
     refused_before: bool,
 }
@@ -203,6 +213,7 @@ enum Outcome {
 async fn run(config: LinkConfig, routes: InboundRoutes, commands: mpsc::Receiver<Command>) {
     let mut link = Link {
         next_offset: config.start_offset,
+        size: config.initial_size,
         config,
         routes,
         commands,
@@ -252,7 +263,9 @@ async fn run(config: LinkConfig, routes: InboundRoutes, commands: mpsc::Receiver
                 _ = &mut sleep => break,
                 command = link.commands.recv() => match command {
                     Some(Command::Pty { offset, data }) => link.remember(offset, &data),
-                    Some(Command::Frame(_)) => {}
+                    // Not sent (there is no connection), but a resize still
+                    // changes the size the next registration announces.
+                    Some(Command::Frame(frame)) => link.note_size(&frame),
                     Some(Command::Reliable(frame)) => link.pending.push_back(*frame),
                     Some(Command::Close(done)) => {
                         let _ = done.send(());
@@ -272,6 +285,13 @@ type Halves = (
 );
 
 impl Link {
+    /// Track the PTY size from a forwarded frame.
+    fn note_size(&mut self, frame: &TaskManagerMessage) {
+        if let TaskManagerMessage::PtyResize(size) = frame {
+            self.size = Some(*size);
+        }
+    }
+
     fn remember(&mut self, offset: u64, data: &[u8]) {
         self.ring.push(offset, data);
         self.next_offset = offset + data.len() as u64;
@@ -353,6 +373,12 @@ impl Link {
         if TaskManagerMessage::BacklogFloor(floor).write_to(writer).await.is_err() {
             return Outcome::Lost;
         }
+        // The grid the output that follows is drawn on (see the module docs).
+        if let Some(size) = self.size {
+            if TaskManagerMessage::PtyResize(size).write_to(writer).await.is_err() {
+                return Outcome::Lost;
+            }
+        }
         let mut sent_up_to = floor;
         for (offset, chunk) in &self.ring.chunks {
             if TaskManagerMessage::PtyData(chunk.clone()).write_to(writer).await.is_err() {
@@ -384,7 +410,10 @@ impl Link {
                     sent_up_to = offset + data.len() as u64;
                     TaskManagerMessage::PtyData(data)
                 }
-                Some(Command::Frame(frame)) => *frame,
+                Some(Command::Frame(frame)) => {
+                    self.note_size(&frame);
+                    *frame
+                }
                 Some(Command::Reliable(frame)) => {
                     if frame.write_to(writer).await.is_err() {
                         self.pending.push_back(*frame);
@@ -524,6 +553,7 @@ mod tests {
                 session_socket: None,
                 capability: capability.clone(),
                 start_offset: 0,
+                initial_size: None,
             },
             routes,
         );
@@ -618,6 +648,7 @@ mod tests {
                 session_socket: None,
                 capability: RecorderControlCapability::mint(),
                 start_offset: 40,
+                initial_size: None,
             },
             routes.clone(),
         );
@@ -649,6 +680,7 @@ mod tests {
                 session_socket: None,
                 capability: RecorderControlCapability::mint(),
                 start_offset: 0,
+                initial_size: None,
             },
             routes,
         );
@@ -699,6 +731,7 @@ mod tests {
                 session_socket: None,
                 capability: RecorderControlCapability::mint(),
                 start_offset: 0,
+                initial_size: None,
             },
             routes,
         );
@@ -723,6 +756,65 @@ mod tests {
         assert!(
             inject_rx.try_recv().is_err(),
             "the recorder must not obey a sandboxed listener"
+        );
+        link.close(Duration::from_secs(5)).await;
+    }
+
+    /// Every registration announces the PTY's size right after its floor: the
+    /// size at spawn on the first, and on a reconnect the latest size, even
+    /// one the recorder took while no task manager was listening. The task
+    /// manager's screen model lays the output out on that grid.
+    #[tokio::test]
+    async fn every_registration_announces_the_pty_size() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("tm.sock");
+        let (routes, _inject_rx, _signal_rx, _resize_rx) = routes();
+
+        let mut listener = ah_core::task_manager_ipc::IpcListener::bind(&socket).expect("bind");
+        let link = RecorderControlLink::spawn(
+            LinkConfig {
+                socket: socket.clone(),
+                session_id: "ses-size".into(),
+                session_socket: None,
+                capability: RecorderControlCapability::mint(),
+                start_offset: 0,
+                initial_size: Some((120, 40)),
+            },
+            routes,
+        );
+        let (mut first, _) = accept_registration(&mut listener, RECORDER_CONTROL_ACCEPTED).await;
+        assert_eq!(
+            next_frame(&mut first).await,
+            TaskManagerMessage::BacklogFloor(0)
+        );
+        assert_eq!(
+            next_frame(&mut first).await,
+            TaskManagerMessage::PtyResize((120, 40)),
+            "the spawn size follows the first floor"
+        );
+        link.forward_frame(TaskManagerMessage::PtyResize((100, 30)));
+        assert_eq!(
+            next_frame(&mut first).await,
+            TaskManagerMessage::PtyResize((100, 30))
+        );
+
+        drop(first);
+        drop(listener);
+        let _ = std::fs::remove_file(&socket);
+        // Resized while disconnected: the frame itself is dropped, its size is not.
+        link.forward_frame(TaskManagerMessage::PtyResize((90, 20)));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let mut listener = ah_core::task_manager_ipc::IpcListener::bind(&socket).expect("rebind");
+        let (mut second, _) = accept_registration(&mut listener, RECORDER_CONTROL_ACCEPTED).await;
+        assert_eq!(
+            next_frame(&mut second).await,
+            TaskManagerMessage::BacklogFloor(0)
+        );
+        assert_eq!(
+            next_frame(&mut second).await,
+            TaskManagerMessage::PtyResize((90, 20)),
+            "a reconnect announces the latest size"
         );
         link.close(Duration::from_secs(5)).await;
     }

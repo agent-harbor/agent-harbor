@@ -6,55 +6,61 @@
 
 ## Planned Changes
 
-☐ Planned. Operator decision of 2026-11-04
-([Fleet-Observability.md](../Fleet-Observability.md) FOBS-AREQ7, FOBS-AREQ8;
-plan
+☐ Planned. Operator decisions of 2026-11-04
+([Fleet-Observability.md](../Fleet-Observability.md) FOBS-AREQ7, FOBS-AREQ8,
+FOBS-AREQ16; plan
 [2026-11-04-Fleet-Observability.milestones.org](../../milestones/2026-11-04-Fleet-Observability.milestones.org)).
 The rest of this page describes the commands as they are today.
 
-`ah daemon` names this machine's own per-user daemon, and `ah server` is only
-for running a hub. Both run the one consolidated process described below
-(§ 10); the command says which role the machine plays. This reverses the
-direction of SC2, which made `ah server start` the canonical spelling and
-`ah daemon serve` the deprecated one. No subcommand exists under both.
-This resolves issue
+`ah daemon` names this machine's own per-user daemon, and `ah hub` runs a
+hub, the central Agent Harbor server machines connect to. Both run the one
+consolidated process described below (§ 10); the command says which role the
+machine plays. This reverses the direction of SC2, which made
+`ah server start` the canonical spelling and `ah daemon serve` the deprecated
+one. The `ah server` group is removed, and no subcommand exists under both
+`ah daemon` and `ah hub`. This resolves issue
 `2026-11-02-resident-mode-commands-exist-as-ah-daemon-and-ah-server-but-specs-name-only-ah-server`.
 
-| Today                                                                                               | Planned                                                              |
-| --------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
-| `ah server start` on a workstation (loopback, no fleet port)                                        | `ah daemon start`                                                    |
-| `ah daemon serve` (the on-demand spawn)                                                             | `ah daemon start` (hidden `serve` kept for the spawn)                |
-| `ah server autostart`, `ah daemon autostart`                                                        | `ah daemon autostart`                                                |
-| `ah server remote-tasks`, `ah daemon remote-tasks`                                                  | `ah daemon remote-tasks`                                             |
-| `ah server status`, `ah daemon status`                                                              | `ah daemon status` (adds `version`, `commit`, `log_file`)            |
-| —                                                                                                   | `ah daemon logs [--follow] [--since <DURATION>]`                     |
-| —                                                                                                   | `ah daemon metrics`                                                  |
-| `ah server footprint`, `ah daemon footprint`                                                        | `ah daemon footprint`                                                |
-| `ah server activate-installed-version` / `cleanup-installed-version` and the `ah daemon` duplicates | `ah daemon activate-installed-version` / `cleanup-installed-version` |
-| `ah server start` with the fleet or public listeners (a hub)                                        | `ah server start`                                                    |
-| `ah server executor-gateway`, `ah server set-password`                                              | unchanged                                                            |
+| Today                                                                                                                                                               | Planned                                                              |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| `ah server start` on a workstation (loopback, no fleet port)                                                                                                        | `ah daemon start`                                                    |
+| `ah daemon serve` (the on-demand spawn)                                                                                                                             | `ah daemon start` (hidden `serve` kept for the spawn)                |
+| `ah server autostart`, `ah daemon autostart`                                                                                                                        | `ah daemon autostart`                                                |
+| `ah server remote-tasks`, `ah daemon remote-tasks`                                                                                                                  | `ah daemon remote-tasks`                                             |
+| `ah server status`, `ah daemon status`                                                                                                                              | `ah daemon status` (adds `version`, `commit`, `log_file`)            |
+| —                                                                                                                                                                   | `ah daemon logs [--follow] [--since <DURATION>]`                     |
+| —                                                                                                                                                                   | `ah daemon metrics`                                                  |
+| `ah server footprint`, `ah daemon footprint`                                                                                                                        | `ah daemon footprint`                                                |
+| `ah server activate-installed-version` / `cleanup-installed-version` and the `ah daemon` duplicates                                                                 | `ah daemon activate-installed-version` / `cleanup-installed-version` |
+| `ah server install` (macOS LaunchAgent/LaunchDaemon)                                                                                                                | `ah daemon install`                                                  |
+| `ah server enrollment-agent` (the per-host enrollment daemon)                                                                                                       | `ah daemon enrollment-agent`                                         |
+| hidden `ah server drop-privs-exec`, `run-as-user`, `native-session-events`, `collect-output-files`, `read-workspace-file`, `workspace-op`, `bootstrap-from-carrier` | the same, hidden, under `ah daemon`                                  |
+| `ah server start` with the fleet or public listeners (a hub)                                                                                                        | `ah hub start`                                                       |
+| `ah server executor-gateway`, `ah server set-password`                                                                                                              | `ah hub executor-gateway`, `ah hub set-password`                     |
+| `ah servers …` (the hubs this machine connects to)                                                                                                                  | `ah hubs …`                                                          |
+| `ah servers proxy`                                                                                                                                                  | `ah hubs proxy`                                                      |
+| `--server <NAME\|URL>` on every command                                                                                                                             | `--hub <NAME\|URL>`                                                  |
+| `[servers.<name>]` in the configuration                                                                                                                             | `[hubs.<name>]`, old entries migrated when loaded                    |
 
-Service units and package hooks that run `ah server start` for a
-workstation (the home-manager and nix-darwin modules, the macOS LaunchAgent)
-move to `ah daemon start`; those that run a hub keep `ah server start`.
+The commands that act on this machine (its daemon, its service units, its
+enrollment daemon, the in-VM helpers) are under `ah daemon` whatever role the
+machine plays, executor host and VM included (operator decision, 2026-11-04).
 
-Connected servers keep their own group, `ah servers`; it gains
-`ah servers origins <NAME>` and `ah servers metrics <NAME>` and shows no
-per-session state ([Fleet-Observability.md](../Fleet-Observability.md) § 4).
-The LLM proxy's state is read by a new `ah proxy status [--server <NAME>]`
+Service units and package hooks that start a workstation daemon (the
+home-manager and nix-darwin modules, the macOS LaunchAgent) move to
+`ah daemon start`; those that run a hub move to `ah hub start`; the
+enrollment and carrier units move to `ah daemon enrollment-agent` and
+`ah daemon bootstrap-from-carrier`.
+
+`ah hubs` gains `ah hubs origins <NAME>` and `ah hubs metrics <NAME>` and
+shows no per-session state ([Fleet-Observability.md](../Fleet-Observability.md)
+§ 4). The LLM proxy's state is read by a new `ah proxy status [--hub <NAME>]`
 (FOBS-AREQ13).
 
-The decision names the split; the mapping of each subcommand in the table,
-`ah daemon metrics`, `ah servers origins`, `ah servers metrics` and the
-`--server` option of `ah proxy status` are this spec's proposal.
-
-> **Decision Needed:** Which group holds `ah server install` (the macOS
-> LaunchAgent/LaunchDaemon), `ah server enrollment-agent` (the per-host
-> enrollment daemon) and the hidden in-VM helpers (`drop-privs-exec`,
-> `run-as-user`, `native-session-events`, `collect-output-files`,
-> `read-workspace-file`, `workspace-op`, `bootstrap-from-carrier`)? They serve
-> this machine, which suggests `ah daemon`, but they run on executor hosts and
-> VMs, not on a user's workstation.
+The decisions name the split, the `hub` term and where the machine's own
+commands go; the mapping of each remaining subcommand in the table,
+`ah daemon metrics`, `ah hubs origins`, `ah hubs metrics` and the `--hub`
+option of `ah proxy status` are this spec's proposal.
 
 ## 10) Server & Executor
 

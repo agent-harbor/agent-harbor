@@ -294,6 +294,21 @@ fn same_file_path(a: &Path, b: &Path) -> bool {
     normalize(a) == normalize(b)
 }
 
+/// A payload version without its `|bin:…` part: the release version and the
+/// runtime tools, which a wrapper and the binary it execs share. Two clients
+/// of one binary file may publish different `bin:` parts (one names the Nix
+/// wrapper, one the binary), so [`runs_this_package`] decides about the file
+/// and this about everything else.
+pub fn payload_version_without_binary(payload_version: &str) -> String {
+    let Some((release, rest)) = payload_version.split_once("|bin:") else {
+        return payload_version.to_string();
+    };
+    match rest.split_once("|runtime-tools:") {
+        Some((_, tools)) => format!("{release}|runtime-tools:{tools}"),
+        None => release.to_string(),
+    }
+}
+
 /// The identity executable a payload version names
 /// (`ah_cli::daemon::payload_version_for_executable`:
 /// `<version>|bin:<canonical path>:<numeric fields…>[|runtime-tools:…]`), or
@@ -333,6 +348,62 @@ pub enum Replacement {
     /// Keep it: the activation store exists but cannot be read, so whether
     /// the daemon is current is unknown, and replacing it could downgrade.
     KeepUnreadable,
+    /// Keep it: no build is current, and the daemon is the package the
+    /// client would start ([`runs_this_package`]), whatever launcher
+    /// identity each side published (the Nix wrapper script or the binary it
+    /// execs; `ah review` identifies by its own binary).
+    KeepSamePackage,
+}
+
+/// The environment variable naming the runtime root (the installed package)
+/// a launcher runs from. The Nix wrapper exports it; the binary does not
+/// derive it.
+pub const RUNTIME_ROOT_ENV: &str = "AH_RUNTIME_ROOT";
+
+/// Whether the process `pid` runs the package this client would start: the
+/// same executable file (device and inode of `/proc/<pid>/exe`, which the
+/// kernel resolves to the binary actually running, past every wrapper
+/// script) and the same runtime root (`AH_RUNTIME_ROOT` in its
+/// `/proc/<pid>/environ`, against `client_runtime_root`, the value the
+/// client's spawn would pass). `None` where that cannot be read (another
+/// user's process, a pid of another namespace, not Linux).
+///
+/// The binary alone does not name the package: two Nix packages may wrap one
+/// unchanged binary with different libraries and sandbox tools, which the
+/// runtime root tells apart. A rebuilt binary is a new file (cargo and Nix
+/// write new inodes), so a stale development daemon is told apart too. A
+/// client with no runtime root (one run without its wrapper) never matches.
+pub fn runs_this_package(pid: u32, client_runtime_root: Option<&OsStr>) -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        let theirs = std::fs::metadata(format!("/proc/{pid}/exe")).ok()?;
+        let ours = std::fs::metadata("/proc/self/exe").ok()?;
+        if theirs.dev() != ours.dev() || theirs.ino() != ours.ino() {
+            return Some(false);
+        }
+        let Some(client_root) = client_runtime_root.filter(|root| !root.is_empty()) else {
+            return Some(false);
+        };
+        let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+        let prefix = format!("{RUNTIME_ROOT_ENV}=");
+        let daemon_root = environ
+            .split(|byte| *byte == 0)
+            .find_map(|entry| entry.strip_prefix(prefix.as_bytes()))
+            .filter(|root| !root.is_empty());
+        Some(daemon_root.is_some_and(|daemon_root| {
+            same_file_path(
+                Path::new(OsStr::from_bytes(daemon_root)),
+                Path::new(client_root),
+            )
+        }))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (pid, client_runtime_root);
+        None
+    }
 }
 
 /// [`Replacement`] for a daemon whose PID file advertises `daemon_version`,
@@ -341,12 +412,20 @@ pub enum Replacement {
 /// What the client would start is the current build when its own executable
 /// is, or when the current build has a launcher: every spawn of a governed
 /// daemon is rewritten to it ([`CurrentBuild::daemon_spawn`]).
+///
+/// Without a current build the payload identity decides, except that a
+/// daemon of the very package the client would start (`same_package`,
+/// [`runs_this_package`]) is kept: the two identities differ only in which
+/// launcher of that package each side names. With a current build, the
+/// current build decides alone.
 pub fn decide_replacement(
     current: &CurrentLookup,
     daemon_version: &str,
     client_executable: Option<&Path>,
+    same_package: bool,
 ) -> Replacement {
     let current = match current {
+        CurrentLookup::None if same_package => return Replacement::KeepSamePackage,
         CurrentLookup::None => return Replacement::Replace,
         CurrentLookup::Unreadable(_) => return Replacement::KeepUnreadable,
         CurrentLookup::Current(current) => current,
@@ -419,12 +498,123 @@ mod tests {
     }
 
     #[test]
+    fn the_binary_part_is_dropped_and_the_rest_kept() {
+        assert_eq!(
+            payload_version_without_binary(
+                "0.6.16|bin:/s/a/bin/ah:1:2:3:4:5|runtime-tools:qemu=/x"
+            ),
+            "0.6.16|runtime-tools:qemu=/x"
+        );
+        assert_eq!(
+            payload_version_without_binary("0.6.16|bin:/s/a/bin/ah:1:2:3:4:5"),
+            "0.6.16"
+        );
+        assert_eq!(payload_version_without_binary("0.6.16"), "0.6.16");
+    }
+
+    #[test]
+    fn without_a_current_build_a_daemon_of_this_package_is_kept() {
+        // nixos-ci-bare-001, 2026-11-04: a client identifying by the binary
+        // the Nix wrapper execs replaced the hand-over successor, the same
+        // package started through that wrapper.
+        assert_eq!(
+            decide_replacement(
+                &CurrentLookup::None,
+                "0.6.16|bin:/s/out/bin/ah:1:2:3:4:5",
+                Some(Path::new("/s/cli/bin/.ah-wrapped")),
+                true
+            ),
+            Replacement::KeepSamePackage
+        );
+    }
+
+    #[test]
+    fn with_a_current_build_the_same_package_does_not_override_it() {
+        // The daemon runs the client's package, but another build is
+        // current: moving to it wins.
+        let (_dir, build, launcher) = build_with_launcher();
+        let old = PathBuf::from("/s/old/bin/ah");
+        assert_eq!(
+            decide_replacement(
+                &CurrentLookup::Current(build),
+                &format!("0.6.16|bin:{}:1:2:3:4:5", old.display()),
+                Some(&launcher),
+                true
+            ),
+            Replacement::Replace
+        );
+    }
+
+    /// A child running this test binary under the runtime root the client
+    /// names runs this package; under another root, under none, or running
+    /// another program, it does not.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn runs_this_package_compares_the_binary_and_the_runtime_root() {
+        let spawn_self = |root: Option<&str>| {
+            let mut cmd = std::process::Command::new("/proc/self/exe");
+            cmd.args([
+                "--exact",
+                "current_build::tests::helper_wait_for_stdin",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env_remove(RUNTIME_ROOT_ENV)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+            if let Some(root) = root {
+                cmd.env(RUNTIME_ROOT_ENV, root);
+            }
+            cmd.spawn().unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (ours, theirs) = (dir.path().join("ours"), dir.path().join("theirs"));
+        std::fs::create_dir_all(&ours).unwrap();
+        std::fs::create_dir_all(&theirs).unwrap();
+        let mut children = [
+            spawn_self(Some(ours.to_str().unwrap())),
+            spawn_self(Some(theirs.to_str().unwrap())),
+            spawn_self(None),
+            std::process::Command::new("sleep")
+                .arg("30")
+                .env(RUNTIME_ROOT_ENV, &ours)
+                .spawn()
+                .unwrap(),
+        ];
+        // `spawn` returns once the child has exec'd, so its exe and environ
+        // are already the ones compared.
+        let client_root = Some(ours.as_os_str());
+        let results: Vec<_> = children
+            .iter()
+            .map(|child| runs_this_package(child.id(), client_root))
+            .collect();
+        let without_client_root = runs_this_package(children[0].id(), None);
+        for child in &mut children {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert_eq!(results, [Some(true), Some(false), Some(false), Some(false)]);
+        assert_eq!(without_client_root, Some(false));
+    }
+
+    /// Helper process for [`runs_this_package_compares_the_binary_and_the_runtime_root`]:
+    /// waits until its stdin closes. Ignored, so it never runs on its own.
+    #[test]
+    #[ignore = "helper process of runs_this_package_compares_the_binary_and_the_runtime_root"]
+    fn helper_wait_for_stdin() {
+        let mut sink = String::new();
+        let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut sink);
+    }
+
+    #[test]
     fn without_a_current_build_the_identity_policy_replaces() {
         assert_eq!(
             decide_replacement(
                 &CurrentLookup::None,
                 "0.6.16|bin:/a/ah:1:2:3:4:5",
-                Some(Path::new("/b/ah"))
+                Some(Path::new("/b/ah")),
+                false
             ),
             Replacement::Replace
         );
@@ -436,7 +626,8 @@ mod tests {
             decide_replacement(
                 &CurrentLookup::Unreadable("permission denied".into()),
                 "0.6.16|bin:/a/ah:1:2:3:4:5",
-                Some(Path::new("/b/ah"))
+                Some(Path::new("/b/ah")),
+                false
             ),
             Replacement::KeepUnreadable
         );
@@ -449,12 +640,12 @@ mod tests {
         std::fs::write(&old, b"").unwrap();
         let current = CurrentLookup::Current(build);
         assert_eq!(
-            decide_replacement(&current, &version_for(&launcher), Some(&old)),
+            decide_replacement(&current, &version_for(&launcher), Some(&old), false),
             Replacement::KeepCurrent
         );
         // OD-18 (b): the current build's own client, with other host tools.
         assert_eq!(
-            decide_replacement(&current, &version_for(&launcher), Some(&launcher)),
+            decide_replacement(&current, &version_for(&launcher), Some(&launcher), false),
             Replacement::KeepCurrent
         );
     }
@@ -468,12 +659,17 @@ mod tests {
         std::fs::write(&other_client, b"").unwrap();
         let current = CurrentLookup::Current(build);
         assert_eq!(
-            decide_replacement(&current, &version_for(&old_daemon), Some(&launcher)),
+            decide_replacement(&current, &version_for(&old_daemon), Some(&launcher), false),
             Replacement::Replace
         );
         // An older client too: its spawn is rewritten to the current launcher.
         assert_eq!(
-            decide_replacement(&current, &version_for(&old_daemon), Some(&other_client)),
+            decide_replacement(
+                &current,
+                &version_for(&old_daemon),
+                Some(&other_client),
+                false
+            ),
             Replacement::Replace
         );
         // Without a launcher, only a current client's own spawn would be current.
@@ -484,11 +680,21 @@ mod tests {
         std::fs::write(&other_client, b"").unwrap();
         let current = CurrentLookup::Current(build);
         assert_eq!(
-            decide_replacement(&current, &version_for(&old_daemon), Some(&executable)),
+            decide_replacement(
+                &current,
+                &version_for(&old_daemon),
+                Some(&executable),
+                false
+            ),
             Replacement::Replace
         );
         assert_eq!(
-            decide_replacement(&current, &version_for(&old_daemon), Some(&other_client)),
+            decide_replacement(
+                &current,
+                &version_for(&old_daemon),
+                Some(&other_client),
+                false
+            ),
             Replacement::KeepNeitherCurrent
         );
     }

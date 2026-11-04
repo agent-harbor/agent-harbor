@@ -102,6 +102,26 @@ export class TerminalAnchorTracker {
     return this.byteToLine.get(anchorByte);
   }
 
+  /**
+   * Paint the terminal from a screen snapshot that stands at PTY offset
+   * `offset` (`undefined` when unknown), writing `snapshot` with `write`.
+   *
+   * A snapshot is not PTY output: what the tracker knew of earlier lines no
+   * longer describes the buffer, and the next byte fed is PTY byte `offset`,
+   * on the line the cursor is on once the snapshot is drawn. The byte count
+   * moves at once, so output fed right after is counted from `offset`; the
+   * line is sampled when the terminal has parsed the snapshot. Spans anchored
+   * before the snapshot have no line any more, and with an unknown offset
+   * nothing is anchored until the next snapshot.
+   */
+  paintSnapshot(snapshot: Uint8Array, offset: number | undefined, write: WriteSegment): void {
+    this.byteToLine.clear();
+    this.writtenBytes = offset ?? Number.NaN;
+    write(snapshot, () => {
+      if (offset !== undefined) this.byteToLine.set(offset, this.currentBufferLine());
+    });
+  }
+
   /** Total PTY bytes fed so far (the running global byte offset). */
   get bytesWritten(): number {
     return this.writtenBytes;

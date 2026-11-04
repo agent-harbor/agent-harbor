@@ -60,11 +60,15 @@ use tracing::{debug, error, info};
 
 // Anti-halting subsystem for hang detection and diagnosis
 pub mod anti_halting;
+/// Public-telemetry-badge attribution of the commits and pull/merge requests
+/// the session's traced processes create. @spec specs/Public-Telemetry-Badges.md
+pub mod badge_attribution;
 /// The exec-time veto's removal policy: versioned data judged over resolved
 /// paths. @spec specs/Agent-Safety-Prompts.md § "The destructive class and
 /// the policy"
 pub mod exec_policy;
 pub use anti_halting::{AgentFeedback, AntiHaltingConfig, AntiHaltingMonitor};
+pub use badge_attribution::{AttributionJob, BadgeAttributionObserver};
 pub use exec_policy::{
     Criticality, ExecDecision, REMOVAL_POLICY_VERSION, RemovalPolicy, handle_exec_check_request,
 };

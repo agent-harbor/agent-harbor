@@ -17,21 +17,21 @@ The rest of this page describes the commands as they are today.
   becomes `ah sessions file` is decided with the rename.)
 - **`ah sessions` with no subcommand is `ah sessions list`**, and it lists
   every session this machine can see: the sessions its daemon records and the
-  sessions of every connected server, one row per session, naming where it
-  is (`local`, the server's catalog name, or both). Filters:
+  sessions of every connected hub, one row per session, naming where it is
+  (`local`, the hub's catalog name, or both). Filters:
 
   ```text
   ah sessions [list] [OPTIONS]
 
   OPTIONS:
-    --server <NAME>        Only sessions on this connected server
+    --hub <NAME>           Only sessions on this connected hub
     --executor <ID>        Only sessions that run on this executor
     --repo <URL|NAME>      Only sessions of this repository
-    --upload <STATE>       Only local sessions in this upload state on their server:
+    --upload <STATE>       Only local sessions in this upload state on their hub:
                            owed, registered, failing, finalized, abandoned, not-owed,
                            unrouted
-    --local | --remote     Only this machine's sessions, or only the servers'
-    --all-origins          With --server <hub>: every connected machine's sessions,
+    --local | --remote     Only this machine's sessions, or only the hubs'
+    --all-origins          With --hub <NAME>: every connected machine's sessions,
                            including those the hub never received (admin credential)
   ```
 
@@ -39,9 +39,9 @@ The rest of this page describes the commands as they are today.
 
 - **`ah sessions show <id>`** adds, for a session this machine records, a
   `Routed:` line ([Session-Routing.md](../Session-Routing.md)) and one
-  `Upstream:` line per server the session is owed to: upload state, records
+  `Upstream:` line for the hub the session is owed to: upload state, records
   acknowledged of recorded, last attempt, failing since, last error. With
-  `--server <hub>`, for a session another machine registered, it prints
+  `--hub <NAME>`, for a session another machine registered, it prints
   `Origin:` (the device id, connected or not), `Last heard:` and `Daemon:`
   (✓ `Daemon:` today, as `ah session show`). `--json` carries `upstream`,
   `route`, `origin` and the live recorder's `relay` state.
@@ -51,8 +51,14 @@ listing of local and upstream sessions and filtering by such criteria as
 servers, executors and repositories. The option names above, and the
 `Routed:` and `Upstream:` lines, are this spec's proposal.
 
-> **Decision Needed:** Does the separate top-level `ah session-file` become
-> `ah sessions file`, or keep its own name?
+- **`ah session-file` becomes `ah sessions file`** (operator decision,
+  2026-11-04); the top-level command is removed.
+- **`ah sessions move <ID> --hub <NAME>`** moves a session to another
+  connected hub ([Session-Routing.md](../Session-Routing.md) SR-AREQ4; the
+  name is this spec's proposal).
+- **`--hub <NAME>`** replaces `--server` on every command of the group, and
+  `ah sessions new` takes it to route the session explicitly
+  ([Fleet-Observability.md](../Fleet-Observability.md) FOBS-AREQ16).
 
 ## 3) Sessions
 
@@ -322,6 +328,7 @@ ah session attach <SESSION_ID> [--read-only] [--server <NAME|URL>]
 ah session attach --running [--executor <ID>] [--server <NAME|URL>]
                             [--split <MODE>] [--multiplexer <MULTIPLEXER>]
                             [--read-only] [--backlog <screen|N|none>]
+ah session attach --launched <SESSION_ID>
 
 OPTIONS
   --read-only            Watch without typing. Enforced on the machine running
@@ -333,6 +340,11 @@ OPTIONS
   --backlog <screen|N|none>
                          How much of the current screen to repaint before live
                          output resumes. Default `screen`.
+  --launched <SESSION_ID>
+                         Internal: the viewer a launch replaces itself with, so
+                         the terminal it ran in shows the run from now on.
+                         Conflicts with --running, --split and --title. Attaching
+                         does not restart the session's own process.
   --token <TOKEN>        Capability token, when the id names a session shared
                          from outside your fleet. Alias: `--st`. Not accepted
                          with --split or --running (see PLACEMENT).
@@ -404,6 +416,12 @@ BEHAVIOR
   - On attach the current screen is repainted from the session's scrollback
     before live output resumes, so you never land on a blank terminal.
     `--backlog` selects how much: `screen` (default), a byte count, or `none`.
+    The WebUI and Electron terminal panel are painted from a snapshot of the
+    serving side's terminal model instead (screen, scrollback, cursor and
+    terminal modes; REST-Service/API.md § "Attach Session Terminal"). This
+    command keeps the byte backlog on a local session until Live-Upgrades
+    LU-M3 gives its viewer the snapshot; an attach to a direct session through
+    a server already starts from one, beginning with a terminal reset.
   - Detaching (Ctrl-b d by default, or just closing the terminal) does not stop
     the agent, does not end the session, and does not lose output — the session
     keeps recording. Reattaching later replays and resumes.
@@ -754,6 +772,45 @@ OPTIONS
                           window, else its 5-hour window); defaults to the
                           daemon database
   --json                  (global) Print the report as JSON
+```
+
+### ah session traffic
+
+```text
+ah session traffic <SESSION_ID> [OPTIONS]
+
+DESCRIPTION
+  A session's LLM traffic: every request and response the agent exchanged
+  with its provider, in time order. Sub-agents and side calls branch off the
+  main conversation in lanes and rejoin it, and each exchange is open for
+  inspection: system prompt, tools, messages, tool calls and results,
+  response, headers, raw bodies, timing, account and route. Credentials are
+  never shown. See LLM-Traffic-Visualizer.md.
+
+  With no mode flag it opens a live terminal view, which follows the session
+  while it runs. Without a server named, it uses the local daemon and starts
+  it if needed. The tmux side-by-side button runs this command.
+
+ARGS
+  SESSION_ID   The session (a unique prefix is accepted); ignored with --ahr
+
+OPTIONS
+  --ahr <PATH>               Read this AHR recording instead of the server
+  --list                     Print the exchange list and exit
+  --export <har|jsonl>       Write a HAR 1.2 or claude-trace-shaped JSONL
+                             export to stdout and exit
+  --url                      Print the WebUI page's address and exit
+  --open                     Open the WebUI page in the browser and exit
+  --query <TEXT>             Search the requests and responses first
+  --all                      Include non-inference traffic (model lists,
+                             telemetry)
+  --server, --remote-server  The REST target, as for the other session
+                             commands
+  --json                     (global) With --list: print the list as JSON
+
+KEYS (terminal view)
+  j/k ↑/↓ move · Enter/Tab detail · Space fold · 1-4 tabs · / search ·
+  e errors · a all traffic · t thread · f follow · o timeline · q quit
 ```
 
 ### ah session migrate
@@ -2172,9 +2229,12 @@ ah session prompt <SESSION_ID> --keys <KEY>... --question <QUESTION_ID>
 `complete` marks an `ended` session complete (the `session.complete` grant for a human; for
 an agent, the consent-boundary flag `allow_session_complete`, default launcher chain only):
 its attention ends, it leaves the standard views at once, and the reaper is told the owner
-has finished. It destroys nothing and `ah session resume` reverses it; an ended session
-otherwise leaves the standard views after `view_clear_after`
-([Fleet-Monitoring.md](../Fleet-Monitoring.md) § After a session ends). A refused call changes nothing and exits 3; the exit-status tables are in Fleet-Monitoring.md § The command.
+has finished. It destroys nothing: an in-place `ah session resume` of a dormant session reverses it,
+while `ah session resume --agent` registers a continuation (a new session, `continuesFrom`;
+its launcher and incognito flag are copied from the original and the caller is recorded as
+`resumed_by`) and leaves the original completed. A session whose ending is only `lost` is
+refused until the reconciler confirms it. An ended session otherwise leaves the standard views after `view_clear_after`
+([Fleet-Monitoring.md](../Fleet-Monitoring.md) § After a session ends). A refused call changes nothing and exits 3 (a session the caller may not see is "no such session", exit 1); the exit-status tables are in Fleet-Monitoring.md § The command.
 `prompt --answer` answers a question or modal menu a text prompt cannot dismiss. The
 monitor line (or `ah session show`) lists the options as software-issued ids
 (`opt=a1:Yes a2:No`); the agent gives one id, and no question id, position or keys.
@@ -2184,11 +2244,12 @@ highlight), and takes the session's input lock (which an attached person's input
 takes). It re-verifies the remembered question against the live screen before and
 during sending, and otherwise sends nothing, prints the current question with its new
 option ids and exits with status 3, with the reason on stderr like the failed-prompt
-case above. A repeated option id is idempotent. `--text` fills a free-text option;
+case above. A repeated option id is idempotent. `--text` fills a free-text option (no control characters, at most `answer_text_max` characters, delivered as a bracketed paste where the TUI enables it and verified before Enter);
 `--keys ... --question` is the escape hatch for a TUI with no recognized option list.
 This is not the `--prompt <TEXT>` of the resume and summarize forms. Driving needs
-`task.steer` for the session's project (Session-Sharing.md), and the call is recorded
-with the caller. `--since` on `ah agent monitor` takes a cursor a monitor line carried,
+`task.steer` for the session's project (Session-Sharing.md), and, for an agent caller, the
+consent-boundary flag `allow_answer_blocking`; a `login_prompt` is never answered by an agent.
+The call is recorded with the caller. `--since` on `ah agent monitor` takes a cursor a monitor line carried,
 beside the event id `ah inbox watch --since` takes.
 
 ---

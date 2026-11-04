@@ -33,9 +33,11 @@
 //! first address that answers, in the order `url`, then the fallbacks. While a
 //! fallback serves, `url` is re-probed on the re-probe interval, and the pool
 //! reconnects there once it answers. The server stays online through that switch.
-//! Each address's connection establishment is capped at
+//! In a multi-address entry each address's connection establishment is capped at
 //! [`ServerPoolConfig::address_attempt_cap`] (OQ-SF2), so a dead address moves the
-//! walk on quickly. A connected address that is slow to answer is not moved past:
+//! walk on quickly. A single-address entry keeps its own connect timeout,
+//! [`ServerPoolConfig::single_address_connect_timeout`]. A connected address that
+//! is slow to answer is not moved past:
 //! its response headers may take until the connect deadline
 //! ([`ServerPoolConfig::connect_deadline`], OQ-SF3).
 //!
@@ -222,11 +224,25 @@ pub struct ServerPoolConfig {
     /// until an address answers (Self-Hosted-Fleet.md §3.10, OQ-SF3). Default 3 s.
     pub connect_deadline: Duration,
     /// The cap on connection establishment (name resolution, TCP, TLS) at one
-    /// address (OQ-SF2). It does not bound the wait for response headers, which
-    /// the connect deadline bounds. Default 1000 ms.
+    /// address of a multi-address entry (OQ-SF2). It does not bound the wait for
+    /// response headers, which the connect deadline bounds. Default 1000 ms.
     pub address_attempt_cap: Duration,
+    /// The connect timeout of a single-address entry (no `fallback_urls`), which
+    /// keeps its pre-change value: the per-address cap does not apply to it
+    /// (OQ-SF2). Default 5 s.
+    pub single_address_connect_timeout: Duration,
     /// How long a fallback serves before `url` is re-probed (OQ-SF1). Default 60 s.
     pub reprobe_interval: Duration,
+}
+
+/// The connect timeout of one address of `entry`: the per-address cap for a
+/// multi-address entry, the single-address timeout otherwise (OQ-SF2).
+fn connect_timeout_for(entry: &ServerEntry, config: &ServerPoolConfig) -> Duration {
+    if entry.fallback_urls.is_empty() {
+        config.single_address_connect_timeout
+    } else {
+        config.address_attempt_cap
+    }
 }
 
 impl Default for ServerPoolConfig {
@@ -243,6 +259,7 @@ impl Default for ServerPoolConfig {
             catalog_poll_interval: Duration::from_secs(5),
             connect_deadline: Duration::from_secs(3),
             address_attempt_cap: DEFAULT_ADDRESS_ATTEMPT_CAP,
+            single_address_connect_timeout: Duration::from_secs(5),
             reprobe_interval: DEFAULT_REPROBE_INTERVAL,
         }
     }
@@ -865,6 +882,7 @@ impl ClientCache {
         target: &UpstreamTarget,
         address: &str,
         index: usize,
+        connect_timeout: Duration,
         config: &ServerPoolConfig,
         version: HttpVersionPreference,
     ) -> Result<RestClient, Ending> {
@@ -873,11 +891,11 @@ impl ClientCache {
         {
             return Ok(client.clone());
         }
-        // The per-address cap is this client's connect timeout (OQ-SF2): it
-        // bounds connection establishment for this address and nothing after it.
+        // The connect timeout is this client's (OQ-SF2): it bounds connection
+        // establishment for this address and nothing after it.
         let transport = PersistentTransport {
             version,
-            connect_timeout: config.address_attempt_cap,
+            connect_timeout,
             ..config.transport.clone()
         };
         // Derive from an existing client when there is one: the clone shares
@@ -1131,7 +1149,11 @@ async fn open_address(
                 }
             },
         };
-        let client = state.clients.client(target, &address, index, config, version)?;
+        let connect_timeout = connect_timeout_for(entry, config);
+        let client =
+            state
+                .clients
+                .client(target, &address, index, connect_timeout, config, version)?;
         // Publish the client before the attempt, so the slot's client and the
         // connection being opened are the same pool.
         if !with_slot(weak, name, generation, |slot, _| {
@@ -1254,7 +1276,8 @@ async fn connect_and_serve(
     // The primary's client for the re-probe, built before the server is marked
     // online so that a failure here leaves the slot as it was.
     let primary = if fallback {
-        match state.clients.client(&resolved, &entry.url, 0, config, version) {
+        let connect_timeout = connect_timeout_for(entry, config);
+        match state.clients.client(&resolved, &entry.url, 0, connect_timeout, config, version) {
             Ok(primary) => Some(primary),
             Err(ending) => return Some((Ended::Failed(ending), false)),
         }
@@ -1679,5 +1702,42 @@ mod tests {
         assert_eq!(json["last_failure"], "probe_failed");
         let back: ServerConnectionStatus = serde_json::from_value(json).unwrap();
         assert_eq!(back, status);
+    }
+}
+
+#[cfg(test)]
+mod connect_timeout_tests {
+    use super::*;
+    use ah_config_types::server::ServerAuthMode;
+
+    /// A catalog entry for `url`, with `fallbacks` as its further addresses.
+    fn entry(url: &str, fallbacks: &[&str]) -> ServerEntry {
+        ServerEntry {
+            url: url.to_string(),
+            fallback_urls: fallbacks.iter().map(|f| f.to_string()).collect(),
+            auth_mode: ServerAuthMode::ApiKey,
+            api_key: Some("key".to_string()),
+            api_key_file: None,
+            user_id: None,
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn a_single_address_entry_keeps_its_own_connect_timeout() {
+        let config = ServerPoolConfig::default();
+        let timeout = connect_timeout_for(&entry("https://hub.home.arpa:39030", &[]), &config);
+        assert_eq!(timeout, Duration::from_secs(5));
+        assert_ne!(timeout, config.address_attempt_cap);
+    }
+
+    #[test]
+    fn a_multi_address_entry_is_capped_per_address() {
+        let config = ServerPoolConfig::default();
+        let timeout = connect_timeout_for(
+            &entry("https://hub.home.arpa:39030", &["https://10.0.0.5:39030"]),
+            &config,
+        );
+        assert_eq!(timeout, config.address_attempt_cap);
     }
 }

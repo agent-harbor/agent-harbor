@@ -1,7 +1,7 @@
 ---
 title: Public Telemetry Badges
 status: Draft
-last_updated: 2026-10-22
+last_updated: 2026-11-03
 ---
 
 # Public Telemetry Badges
@@ -116,6 +116,24 @@ When an Agent Harbor session executes on an enrolled executor, local daemon, or 
    `repo_fingerprint = hex(SHA256("ah-badge-repo-v1:" || canonical_remote_or_root_commit))`
    Raw repository names, file paths, and commit messages are **not** included in the badge
    attribution record.
+   - **Canonical remote** (`crates/ah-badge-attribution/src/identity.rs`): every URL form Git
+     accepts (`scheme://[user[:password]@]host[:port]/path` for `ssh`, `git`, `http(s)`,
+     `ftp(s)`, `git+ssh`, and the scp-like `[user@]host:path`) maps to `host/path`: the scheme,
+     user info and port are dropped, host and path are lowercased (GitHub, GitLab and Gitea
+     resolve owner and repository names case-insensitively), a leading `/` or `~/`, a trailing
+     `/` and a trailing `.git` are removed, and repeated slashes collapse. A local path or
+     `file://` URL has no canonical form.
+   - **Which remote**: `origin`, else the first other remote by name with a canonical form, read
+     from the repository's own `remote.<name>.url` (no `insteadOf` rewriting). A repository with
+     none is identified by its root commit (the smallest id when its history has several roots),
+     which every clone of that history shares; one with neither (unborn, no remote) is not
+     attributed.
+   - **Project fingerprint**:
+     `project_fingerprint = hex(SHA256("ah-badge-project-v1:" || identity))`, where the identity is
+     that of the Git repository at the session's workspace root when the workspace root is
+     one, and otherwise the repository's own. Every member of a multi-repository workspace
+     therefore shares one project fingerprint, and the domain prefix keeps a project and a
+     repository with the same identity apart.
 4. **Recorded `.ahr` Event Payloads**:
    The session recorder (`crates/ah-server/src/recorder.rs`) appends typed attribution events to
    `events.ahr` (and maps them to `ah_rest_api_contract::SessionEvent` variants):
@@ -128,7 +146,8 @@ When an Agent Harbor session executes on an enrolled executor, local daemon, or 
      - `authored_at`: RFC 3339 timestamp
      - `lines_added`: `u64` (`git diff-tree --numstat` additions excluding binary files)
      - `lines_removed`: `u64` (`git diff-tree --numstat` deletions excluding binary files)
-     - `doc_lines_delta`: `i64` (net line delta in documentation paths: `*.md`, `*.org`, `*.rst`, `docs/**`, `specs/**`)
+     - `doc_lines_delta`: `i64` (net line delta in documentation paths: `*.md`, `*.org`, `*.rst`, `docs/**`, `specs/**`; SSZ carries it as the two's-complement bits of a `u64`, since SSZ has no signed integer)
+     - `timestamp`: Unix seconds at which the commit was observed (every `SessionEvent` carries one)
    - `SessionPullRequestAttributed`:
      - `session_id`: UUID / session identifier
      - `repo_fingerprint`: 64-hex-char digest
@@ -137,16 +156,79 @@ When an Agent Harbor session executes on an enrolled executor, local daemon, or 
      - `head_sha`: commit OID at the tip of the PR branch created/updated by the session
      - `state`: `opened` | `updated` | `merged`
      - `observed_at`: RFC 3339 timestamp
+     - `timestamp`: Unix seconds (the same instant as `observed_at`)
+
+     `head_sha` is empty when the session's checkout does not show the request's head: a request
+     merged or edited by number or URL rather than from its branch, or one in a repository that
+     is not the command's checkout.
+
    - `SessionRepoInventorySample`:
+     - `session_id`: UUID / session identifier
      - `repo_fingerprint`: 64-hex-char digest
      - `tracked_code_loc`: `u64` (total tracked non-blank, non-vendored lines of code in the workspace repository at session end)
      - `tracked_doc_loc`: `u64` (total tracked documentation lines in `docs/`, `specs/`, `milestones/`, `*.md`, `*.org`)
-     - `tracked_test_count`: `u64` (discovered test count from `cargo-test-catalog` or session test runner metadata)
+     - `tracked_test_count`: `u64` (discovered test count from `cargo-test-catalog` or session test runner metadata; until one of those reports a count, the lines declaring a test in code paths: Rust `#[test]` / `#[tokio::test]` / `#[rstest]`, Python `def test_…`, Go `func Test…`, JavaScript/TypeScript `it(` / `test(` with a string name)
+     - `timestamp`: Unix seconds of the sample
+
+     Line counts are of non-blank lines (`git grep -I`, binary files skipped) in the session's
+     end tree. "Vendored" paths, excluded from every count, are any path under a `vendor/`,
+     `third_party/`, `third-party/`, `node_modules/` or `.yarn/` directory.
+
    - `SessionDeepResearchCompleted`:
      - `session_id`: UUID / session identifier
      - `provider`: `chatgpt_pro` | `gemini_deep_research` | `claude_research` | `perplexity` | `other`
-     - `brief_id`: stable hash of the produced research brief artifact
+     - `brief_id`: stable hash of the produced research brief artifact (`hex(SHA256("ah-badge-brief-v1:" || brief))`, item 6)
      - `completed_at`: RFC 3339 timestamp
+     - `timestamp`: Unix seconds
+
+   The four variants are appended after every earlier `SessionEvent` variant, so their SSZ
+   union indices are new and every earlier one is unchanged (`specs/Session-Events.md`).
+
+5. **Which commits and requests are the session's** (`crates/ah-badge-attribution`):
+   - **Range at finalization** (`session_git`): at launch the inspection records, per workspace
+     repository, its `HEAD` and the commit every ref points at (branches, tags, remote-tracking
+     refs), and the session's start time. At finalization it records the end `HEAD` and attributes
+     the commits reachable from it but from neither the launch `HEAD` nor any launch ref tip, and
+     committed at or after the session's start — so neither history that existed at launch, on
+     any ref, nor work another party committed before the session and the session merely fetched,
+     is ever counted. At most 10,000 commits per repository (the newest) are attributed. A
+     repository that joined the workspace during the session (a clone, a nested checkout)
+     brought its history with it and contributes no range commits, only its inventory sample.
+     The events are produced once, by the call that wins the inspection's finalization.
+   - **Command trace**: a traced `git commit`, `merge`, `cherry-pick`, `revert`, `am` or `rebase`
+     (honouring `git -C <dir>` and `--work-tree`) that exits 0 attributes `HEAD`'s first-parent
+     chain back to the first commit committed before the command started; a fast-forward that
+     created nothing attributes nothing. A traced `gh pr create|merge|edit|ready|reopen` or
+     `glab` (also run as `gitlab-cli`) `mr create|new|merge|accept|update|reopen` that exits 0
+     attributes the request its output reports (a request URL, else `pull request [OWNER/REPO]#N`
+     / `!N`), else the number its command line names; the repository is the one the URL or
+     `-R/--repo` names, else the checkout's. Read-only commands (`gh pr view`, `list`, …) and
+     failed commands attribute nothing. Only the command line and the command's own output are
+     read; no forge API is called.
+   - **Line counts** follow `git diff-tree -r -M --numstat --root`: binary files are excluded,
+     renames are detected so a moved file counts only its edits, a root commit counts its tree as
+     added, and a merge commit counts zero lines (its merged-in lines belong to the merged
+     commits, which may not be the session's).
+   - The same commit may be recorded by both producers; readers deduplicate (below).
+
+6. **Deep research briefs** (`ah ask --deep-research`, which `ah research` delegates to): when
+   the run is inside a recorded Agent Harbor session — the recorder's IPC endpoint is in its
+   environment (`AH_RECORDER_IPC_SOCKET`) — `ah ask` sends the recorder one `DeepResearchCompleted`
+   IPC request (`specs/ah-agent-record.md` § "Snapshot IPC") per provider whose brief completed
+   without an error and with non-empty content. The request carries only the provider, the
+   brief id and the completion time; the recorder records it as a `SessionDeepResearchCompleted`
+   event under **its own** session id (a request never names a session, and a recording without
+   a session id refuses it) in `events.ahr` and to the daemon.
+   - `brief_id = hex(SHA256("ah-badge-brief-v1:" || brief))`, computed by `ah ask` over the
+     answer text; the brief never leaves `ah ask`. The recorder refuses a `brief_id` that is not
+     64 lowercase hex characters.
+   - `provider` maps the service that answered: ChatGPT → `chatgpt_pro`, Gemini →
+     `gemini_deep_research`, Claude → `claude_research`, Perplexity → `perplexity`, any other
+     service and every local agent → `other`.
+   - Recording is best effort: a recorder that is absent, refuses or does not answer within 3
+     seconds never fails the ask. Outside a recorded session nothing is recorded. A
+     deep-research ask made through `POST /api/v1/ask` (the SDK's `ask()`) is not attributed by
+     this version.
 
 ### 2. Server-Side Verification & Deduplication
 
@@ -195,6 +277,16 @@ with badge-specific derivations that plug into `MetricProcessor`:
 | `Metric::LinesRemoved`        | `Counter`     | `repo_fingerprint`                                                 | `SessionGitCommitAttributed` (deduplicated)    |
 | `Metric::DeepResearchBriefs`  | `Counter`     | `provider`                                                         | `SessionDeepResearchCompleted`                 |
 | `Metric::WorkspaceInventory`  | `SamplePoint` | `repo_fingerprint`, `field` (`code_loc`, `doc_loc`, `tests`)       | `SessionRepoInventorySample` (latest per repo) |
+
+`GitThroughputDerivation` (commits, lines, requests, inventory) and `DeepResearchDerivation`
+(`crates/ah-analytics/src/badge.rs`) write these at the session tier. A derivation counts an
+event only when its `session_id` is the session being replayed and its fingerprints (64
+lowercase hex) and commit id (40 or 64 lowercase hex) are well formed; any other attribution
+frame — one recorded for another session, or carrying a raw name where a fingerprint belongs —
+is ignored. Within a session, commits deduplicate on `(repo_fingerprint, commit_sha)` (the range
+and the command trace may both record one), requests on `(repo_fingerprint, forge_kind,
+pr_number, state)`, and briefs on `brief_id`; an `updated` request is recorded but not counted.
+Cross-session deduplication is the ledger's (§2).
 
 `UserBadgeRollup` in `crates/ah-analytics/src/user_rollup.rs` aggregates a user's sessions across
 rolling time windows (`7d`, `30d`, `90d`) anchored at the rollup evaluation timestamp:

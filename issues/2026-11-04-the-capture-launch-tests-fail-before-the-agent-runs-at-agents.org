@@ -1,0 +1,49 @@
+#+TITLE: The account-limits capture-launch tests fail at agents: =ah claude= exits 1 before the agent runs
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-04
+  :observed_in: agent-harbor =agents= at f7a9be15d98 (the base of the AL50 landing), Linux, inside =scripts/nix-env.sh=
+  :area: crates/ah-cli/tests/account_limits_capture_launch.rs; the capture-wrapped =ah claude= launch it drives
+  :END:
+
+* Observed
+
+  Both tests of =crates/ah-cli/tests/account_limits_capture_launch.rs= fail:
+
+  - =ah_claude_on_a_stored_account_records_its_limits_through_the_capture_wrapper=
+    panics at line 520: "ah claude exited exit status: 1", with the stderr
+    "Error: Process exited with non-zero status: 1";
+  - =ah_claude_sandboxed_on_a_stored_account_records_its_limits_through_the_ingest_endpoint=
+    panics at line 882 with the same message.
+
+  The kept launch directory has empty =capture/= and =agent/= directories, and
+  its =agent-harbor.log= and =daemon.log= are both empty. So the launch ends
+  before the stand-in agent or the capture recorder writes anything, and it
+  logs no cause.
+
+* Expected
+
+  Milestone AL2c (milestones/2026-10-21-Account-Limits-Dashboard.milestones.org)
+  made these tests the proof that a capture-wrapped launch of a stored account
+  records its limit headers. On a supported Linux development shell they pass.
+
+* Evidence
+
+  - Run with =AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-cli --test
+    account_limits_capture_launch=, with the proxy variables unset:
+    - fails at f7a9be15d98 with AL50's changes stashed (0 of 2);
+    - fails with AL50 applied (0 of 2);
+    - fails with =TMPDIR=/tmp= too (0 of 2). That rules out the nix-shell
+      temporary-directory gap of
+      =issues/2026-10-23-a-sandboxed-capture-launch-fails-under-a-nix-shell-tmpdir.org=
+      as the only cause.
+  - Recent changes to the test file on =agents=: 092a6ec0295 (the collectors'
+    loopback-only guard), a4a58de3c07 (Git worktree removal on every exit),
+    72b9fb2cd36 (stand-in writes). Which change broke the launch has not been
+    bisected.
+
+* Related
+
+  - =issues/2026-10-23-a-sandboxed-capture-launch-fails-under-a-nix-shell-tmpdir.org=

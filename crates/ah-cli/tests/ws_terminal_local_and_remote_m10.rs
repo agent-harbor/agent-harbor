@@ -238,3 +238,112 @@ async fn e2e_ws_terminal_attaches_to_local_and_remote_identically() -> Result<()
     harness.shutdown();
     Ok(())
 }
+
+/// Read the JSON envelope (the WebUI / Electron panel's framing) until
+/// `needle` appears in the decoded output: the frame types seen in order, and
+/// the output. A binary message is recorded as `"<binary>"`: the panel cannot
+/// read one, so a session reached that way paints nothing in the browser.
+async fn read_json_until<S>(ws: &mut S, needle: &str, secs: u64) -> (Vec<String>, String)
+where
+    S: futures_util::Stream<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>>
+        + Unpin,
+{
+    use base64::Engine as _;
+    let mut types = Vec::new();
+    let mut output = Vec::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+    while std::time::Instant::now() < deadline {
+        if String::from_utf8_lossy(&output).contains(needle) {
+            break;
+        }
+        let Ok(Some(Ok(message))) =
+            tokio::time::timeout(Duration::from_millis(500), ws.next()).await
+        else {
+            continue;
+        };
+        match message {
+            WsMessage::Text(text) => {
+                let value: serde_json::Value = serde_json::from_str(&text).expect("JSON frame");
+                let kind = value["type"].as_str().unwrap_or_default().to_string();
+                if kind == "pty" {
+                    let data = value["data"].as_str().unwrap_or_default();
+                    output.extend(base64::engine::general_purpose::STANDARD.decode(data).unwrap());
+                }
+                types.push(kind);
+            }
+            WsMessage::Binary(_) => types.push("<binary>".to_string()),
+            WsMessage::Close(_) => break,
+            _ => continue,
+        }
+    }
+    (types, String::from_utf8_lossy(&output).to_string())
+}
+
+/// The browser panel's JSON framing reaches a session on another executor
+/// just as it reaches a local one: a `hello` naming the granted mode, then
+/// the terminal as JSON frames, and typed `input` frames reach the PTY.
+///
+/// Regression: the server byte-pumped the executor's binary frames whatever
+/// framing the client asked for, so the WebUI attached through a hub to a
+/// placed session parsed nothing and painted a blank terminal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_ws_terminal_json_framing_reaches_a_remote_session() -> Result<()> {
+    const REMOTE_MARKER: &str = "HELLO-JSON-REMOTE";
+
+    let controller = Arc::new(TestTaskController::new());
+    let harness = RestHarness::start(controller.clone()).await;
+    let root = socket_root("ah-wt-")?;
+    let session = RecordedSession::start(root.clone(), "wt-remote", REMOTE_MARKER).await?;
+    let executor = ExecutorFixture::connect(session.socket.clone()).await?;
+    let remote_id = harness.create_session().await;
+    harness
+        .executor_presence
+        .register("wt-executor", "wt-vm", std::time::Instant::now())
+        .await;
+    harness
+        .executor_presence
+        .set_connection("wt-executor", executor.connection.clone())
+        .await;
+    harness
+        .executor_router
+        .set_executor_route_alias(
+            remote_id.clone(),
+            "wt-remote",
+            "wt-executor",
+            Arc::new(ah_rest_server::executor_routing::QuicPullClient::new(
+                executor.connection.clone(),
+            )),
+        )
+        .await;
+
+    let (mut ws, _) = connect_async(&harness.terminal_ws_url(&remote_id, "mode=auto")).await?;
+    let (types, output) = read_json_until(&mut ws, REMOTE_MARKER, 20).await;
+    assert_eq!(
+        types.first().map(String::as_str),
+        Some("hello"),
+        "the first frame names the granted mode; saw {types:?}"
+    );
+    assert!(
+        !types.iter().any(|kind| kind == "<binary>"),
+        "a JSON client must never be sent a binary frame; saw {types:?}"
+    );
+    assert!(output.contains(REMOTE_MARKER), "saw {output:?}");
+
+    use base64::Engine as _;
+    let typed = base64::engine::general_purpose::STANDARD.encode(b"echo TYPED-JSON\r");
+    ws.send(WsMessage::Text(
+        serde_json::json!({"type": "input", "encoding": "base64", "data": typed}).to_string(),
+    ))
+    .await?;
+    let (_, echoed) = read_json_until(&mut ws, "TYPED-JSON", 20).await;
+    assert!(
+        echoed.contains("TYPED-JSON"),
+        "typed input must reach the remote PTY; saw {echoed:?}"
+    );
+
+    drop(ws);
+    executor.shutdown();
+    session.cleanup().await;
+    harness.shutdown();
+    Ok(())
+}

@@ -6,15 +6,15 @@
 > model's extension points in manifests and enablement are implemented
 > (milestone EP1: categories, slots, `depends_on`/`conflicts`, the final
 > enablement step, `duration` options, built-in Extensions,
-> `ah extensions enable|disable` and `list --category`). ◐ Prompt assembly
-> is partially implemented (milestone EP2: base-prompt keys,
-> `[[prompt_fragments]]`, prompt programs, one assembly function and
-> per-session snapshots on the CLI launch paths and the open server's spawn
-> paths). Not yet: SDK spawns placed on a hosted deployment's organization
-> executors and `ah acp client` launches receive no assembled prompt, and a
-> local CLI launch refuses an admin `ah-db://` fragment (only the server's
-> spawn paths read one). The other consuming subsystems below are not
-> implemented.
+> `ah extensions enable|disable` and `list --category`). ✓ Prompt assembly
+> is implemented (milestone EP2: base-prompt keys, `[[prompt_fragments]]`,
+> prompt programs, one assembly function and per-session snapshots on every
+> launch path: the CLI launchers, `ah acp client`, the open server's spawn
+> paths and sessions placed on an organization's executors, assembled when
+> they are placed; resumes and continuations of archived sessions on enrolled
+> executors reuse the snapshot; admin `ah-db://` fragments on server sessions
+> and on local launches with no server configured). The other consuming
+> subsystems below are not implemented.
 
 ## Overview
 
@@ -120,9 +120,9 @@ refused with the pinning scope named. No provider for a slot is valid and means
 
 ### Prompt assembly
 
-◐ Partially implemented (EP2). The assembly function is
+✓ Implemented (EP2). The assembly function is
 `ah_prompt_assembly::assemble` (`crates/ah-prompt-assembly`), shared by the CLI
-launchers and the REST server's task executor. The CLI assembles a `--role`
+launchers and the REST server's task executor and hosted dispatch. The CLI assembles a `--role`
 launch from its own configuration, once per launch: the refusal check before
 any side effect, the delivered prompt and an empty start's first follow-up
 read that one assembly, and a relaunch of the same launch (the delegated
@@ -141,21 +141,61 @@ task request's per-role selection (`extras.roles.<role>.with/without`) shapes
 that role's prompt as it shapes the role's materialized Extensions, its
 options layered over the task's.
 
-Not yet implemented: an SDK spawn placed on a hosted deployment's
-organization executor carries no system-prompt channel and gets no assembled
-prompt (`session_prompt_snapshots` is unserved on hosted PostgreSQL); an
-`ah acp client` launch, which starts an external ACP agent, gets none either.
-An admin `ah-db://` fragment is read by the server's spawn paths only; a local
-CLI launch, which has no organization context, refuses it.
+A session the server places on an organization's executor (a hosted
+deployment's sessions, and a single-user hub's sessions that name an enrolled
+executor) is assembled the same way when the server places it, from the
+request that creates it (a task request's per-role selections included), and
+its snapshot is recorded in the transaction that places it; every dispatch,
+including one recovered after a restart, sends that recorded snapshot in the
+executor command (`ExecuteAgent`'s `prompt_snapshot`) and assembles nothing.
+The executor delivers it unchanged, as `--prompt-snapshot` does. Such a
+session is placed only on an executor that advertises
+`sessions.prompt_snapshot`, because one built before the field would run the
+agent without its instructions
+([Hosted-Tenant-Isolation.md → Assembled prompts](Hosted-Tenant-Isolation.md#assembled-prompts)).
+On hosted PostgreSQL `session_prompt_snapshots` is a request-signed tenant
+relation.
+
+A resumed session reuses its snapshot on every resume path. The server's own
+executor re-applies a session's recorded snapshot when it resumes it. The
+continuation of an archived session that a hub places on an enrolled executor
+([Fleet-Session-Archive.md §5](Fleet-Session-Archive.md)) records its source's
+snapshot byte for byte, as a fork does, and its `ResumeAgent` carries it; the
+executor applies the system text again on the agent's own system-prompt
+channel, which the resumed transcript does not hold, while what rode the
+source's first user turn (the task fragments, and the system text of an agent
+without such a channel) is in the transcript already. Such a continuation is
+placed only on an executor that advertises `sessions.prompt_snapshot`. A
+native session resumed in place on an executor (FSA7b) is one Agent Harbor
+never recorded, so it has no snapshot: Agent Harbor adds no prompt to it, and
+the resumed run has only what the agent's own resume restores from its store.
+
+`ah acp client` takes the snapshot like every launcher, and assembles a
+`--role` launch itself. An external ACP agent has no system-prompt channel, so
+its delivery is `assembly`: the system text, then the task fragments, in front
+of the first user turn; a server session whose agent is an ACP launch command
+is assembled for that delivery.
+
+An admin `ah-db://` fragment is read from the virtual-files store at the
+session's scope. The server's spawn paths read it from the organization's
+`config_files`. A local CLI launch with no server configured runs in the local
+deployment, whose organization is tenant zero and whose database this
+machine's server shares, and reads the file there (`$org` is that
+organization; `$workspace` the enrolled workspace of the launch's DB workspace
+layer; the launch has no team or catalog repository). A local launch configured
+to use a remote server (`AH_REMOTE_SERVER`, a configured `remote-server`,
+`AH_API_BASE_URL`) cannot read that server's virtual files and refuses the
+fragment, naming `--server`, the route through which that server assembles
+the prompt.
 
 A launch that is a _sub-session launch_ (launched by another agent session)
 additionally receives the sub-session reporting fragment; which launches qualify
 and what it says are owned by [Sub-Session-Reporting.md](Sub-Session-Reporting.md).
 
 All launch paths that give an agent Agent Harbor instructions — `ah agent start
---role`, the `ah <agent>` and `ah session new` launchers, SDK and workflow
-spawns (including sub-sessions a session spawns for itself), and review agents —
-use one assembly function:
+--role`, the `ah <agent>`, `ah acp client` and `ah session new` launchers, SDK
+and workflow spawns (including sub-sessions a session spawns for itself,
+wherever they are placed), and review agents — use one assembly function:
 
 1. Resolve and validate the effective configuration, including the session's
    resolved Extension set (task set ∪ role set, minus the role's `without`, per

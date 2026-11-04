@@ -542,6 +542,10 @@ describe('ApiClient', () => {
     expect(terminalUrl.protocol).toBe('wss:');
     expect(terminalUrl.searchParams.get('mode')).toBe('observer');
     expect(terminalUrl.searchParams.get(SELECTED_TEAM_QUERY_PARAM)).toBe(team);
+    // Interactive unless the viewer may only watch, which the server decides.
+    const interactiveUrl = new URL(client.getSessionTerminalWsUrl('session/cross'));
+    expect(interactiveUrl.searchParams.get('mode')).toBe('auto');
+    expect(interactiveUrl.searchParams.get(SELECTED_TEAM_QUERY_PARAM)).toBe(team);
 
     const usageUrl = new URL(
       client.getUsageExportUrl('org-cross', {

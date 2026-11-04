@@ -1448,6 +1448,45 @@ bytes a local follower exchanges over the recorder's UNIX session socket
 inspect frame bodies, so the protocol has exactly one definition and a new
 frame type needs no server change.
 
+**JSON framing** (no `framing=binary`; the WebUI / Electron panel). Text
+messages, one JSON object each. Server→client: `{"type":"hello","mode":"rw"|"ro","reason"?}`
+first, then `{"type":"resize","cols","rows"}`, `{"type":"pty","encoding":"base64","data"}`
+and `{"type":"exit","code"}`. Client→server: `{"type":"input","encoding":"base64","data"}`
+(keystrokes or a paste, verbatim) and `{"type":"resize","cols","rows"}` (the explicit
+"Fit agent to window" only). A client ignores a `type` it does not know.
+
+**Mode.** `mode=rw` (default), `mode=ro` (alias `observer`), or `mode=auto`:
+read-write when the caller holds `executor.attach_terminal`, else read-only
+(a caller who may not even watch is still refused). For a connected server's
+session the daemon asks that server to type and attaches read-only when it
+answers `403`. The browser uses `auto`; the CLI keeps `rw`, whose refusal is
+the `403` below. `hello.reason` says why an `auto` attachment is read-only.
+Any other `mode` value is read-only.
+
+**Backlog `screen`** (the default) with the JSON framing is a **screen
+snapshot**, not a byte tail, wherever the serving side keeps a terminal model
+of the session (the server's `TaskSocketHub` for sessions it relays — local
+and direct sessions — and, after Live-Upgrades LU-M3, the recorder's session
+socket of a placed session). The binary framing of a local session keeps the
+retained frames until LU-M3 settles how `ah session attach` repaints the
+user's own terminal. A snapshot is
+a `PtyResize` to the agent's grid, then one `PtyData` that resets the terminal
+(`ESC c`) and repaints up to 500 lines of scrollback, the visible screen, the
+alternate screen, the cursor (position and visibility), the drawing
+attributes and the input modes (application cursor and keypad, bracketed
+paste, mouse protocol and encoding, focus reporting). The model is fed from
+PTY offset 0; when the server joined the stream late (it restarted, or the
+recorder skipped bytes) it is rebuilt for the attach from `recording.ahr` up
+to the in-memory backlog's floor, then the backlog. When neither is possible
+the retained frames are sent, as before. The builder is
+`ah_recorder::screen_snapshot`, shared by every serving side; what it does not
+restore is listed in WebUI-PRD.md ("Snapshot on attach"). A snapshot's JSON
+`pty` frame carries `"snapshot": true` and, when known, the PTY `offset` it
+stands at. Output a reconnecting recorder resends that the snapshot already
+holds is not sent again. A JSON follower of a session relayed from the hub
+that falls behind the live stream, or sees the recorder's stream move
+(`BacklogFloor`), is sent a fresh snapshot rather than a gap or a duplicate.
+
 **Routing.** The server resolves the session's executor row:
 
 - If the authoritative recorder is local to the server process, it connects to
@@ -2396,6 +2435,48 @@ Content (all formats share the same logical structure; presentation differs):
 - File edit sections (`## File Edit: {path}` / `<section data-role="file-edit">`) with line counts and (in HTML/PDF) a syntax-highlighted unified-diff block.
 - Plan sections with entry status.
 - Error sections.
+
+#### LLM Traffic
+
+A session's LLM traffic: every request and response the agent exchanged with
+its provider, assembled from the session's `LlmRequest` and `LlmTraffic`
+events. Each exchange is parsed per provider API and placed on a conversation
+thread. The data model, the thread and lane rules and the surfaces are in
+[LLM-Traffic-Visualizer.md](../LLM-Traffic-Visualizer.md).
+
+- `GET /api/v1/sessions/{id}/llm-traffic`: `{ sessionId, captured,
+capReached?, exchanges: [ExchangeSummary], threads: [TrafficThread], links:
+{ web?, timeline? } }`. It takes these query parameters:
+  - `q`: a case-insensitive search of the summaries and the redacted bodies;
+  - `model`, `thread`, `state`, `tool`;
+  - `inference` (default `true`, which hides non-inference traffic);
+  - `errors`.
+
+  Exchanges are listed in time order.
+
+- `GET /api/v1/sessions/{id}/llm-traffic/exchanges/{exchangeId}`: one
+  exchange's summary, its headers and raw bodies, its request parsed into a
+  conversation, and its response parsed into content blocks. An unknown
+  exchange is `404`.
+- `GET /api/v1/sessions/{id}/llm-traffic/stream`: SSE. It opens with one
+  `snapshot` event: the list with no filter. After that it sends:
+  - `exchange`, a new or updated summary;
+  - `threads`, the full thread list;
+  - `cap_reached`;
+  - `end`, once the session has ended. Nothing follows it.
+
+  Events carry no id, so a reconnecting client gets a new snapshot. While the
+  session runs, the stream also follows its AHR recording, which is where the
+  recorder writes captured traffic.
+
+- `GET /api/v1/sessions/{id}/llm-traffic/export?format=har|jsonl`: a
+  download, either HAR 1.2 or claude-trace-shaped JSONL. It takes the list's
+  filter, and an unknown format is `400`.
+
+The routes take the ordinary session ownership rule. Every body and header
+value is redacted again (`ah_credentials::traffic_redaction`) before it is
+served. A shared-viewer scope (`?view=shared` or `?st=`) is refused with
+`403 {"code": "llm_traffic_owner_only", "detail": …}`.
 
 #### Feedback
 

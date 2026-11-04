@@ -351,6 +351,39 @@ pub fn anthropic_usage_body() -> Value {
     })
 }
 
+/// An invented `/api/oauth/usage` body with its windows only in `limits[]`
+/// (milestone AL50, the body variant `v2`; shape only, **U** until AL50's
+/// live capture): a `session`, a `weekly` and two per-model `weekly_scoped`
+/// entries with [`anthropic_usage_body`]'s values, and one entry of a kind
+/// no parser knows, which is skipped. Four windows.
+pub fn anthropic_usage_body_limits_only() -> Value {
+    json!({
+        "limits": [
+            {"kind": "session", "group": "session", "percent": 31.0,
+             "resets_at": "2026-10-22T15:00:00.000000+00:00", "severity": "normal",
+             "is_active": true, "scope": null},
+            {"kind": "weekly", "group": "weekly", "percent": 58.0,
+             "resets_at": "2026-10-27T09:00:00.000000+00:00", "severity": "normal",
+             "is_active": false, "scope": null},
+            {"kind": "weekly_scoped", "group": "weekly", "percent": 12.0,
+             "resets_at": "2026-10-27T09:00:00.000000+00:00", "severity": "normal",
+             "is_active": false, "scope": {"model": {"display_name": "Opus"}}},
+            {"kind": "weekly_scoped", "group": "weekly", "percent": 44.0,
+             "resets_at": null, "severity": "normal",
+             "is_active": false, "scope": {"model": {"display_name": "Sonnet"}}},
+            {"kind": "fixture_unknown_kind", "group": "fixture", "percent": 99.0,
+             "resets_at": null, "severity": "normal", "is_active": false, "scope": null}
+        ],
+        "organization_uuid": "fixture-org-al8-0001"
+    })
+}
+
+/// An invented `/api/oauth/usage` body with an empty `limits[]` and no window
+/// member (milestone AL50): "no subscription windows".
+pub fn anthropic_usage_body_limits_empty() -> Value {
+    json!({"limits": [], "organization_uuid": "fixture-org-al8-0001"})
+}
+
 /// An invented `/backend-api/wham/usage` body: the plan windows, an
 /// additional limit and the credits balance.
 pub fn chatgpt_usage_body() -> Value {

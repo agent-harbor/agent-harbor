@@ -407,6 +407,9 @@ ah-authenticator = { workspace = true }
 # and the account-limits browser collector's run pacing (milestone AL13).
 ah-automation-pacing = { workspace = true }
 ah-automation-sessions = { workspace = true }
+# `ah ask --deep-research` identifies the briefs it records with its session
+# (Public-Telemetry-Badges).
+ah-badge-attribution = { workspace = true }
 ah-bot-manager = { workspace = true }
 # Breakage Ingestion BI5b: `ah breakage-reports` and the device daemon's
 # outbox and sender run the client runtime (`breakage_reports_cmd`).
@@ -502,6 +505,8 @@ ah-git-materializer = { workspace = true }
 # SDS9: `ah history sync` reports and the Apple Messages store reader.
 ah-history-adapters = { workspace = true }
 ah-llm-cost = { workspace = true }
+# `ah session traffic` (`specs/LLM-Traffic-Visualizer.md`).
+ah-llm-traffic = { workspace = true }
 ah-mux = { workspace = true, features = ["ah-native"] }
 ah-mux-core = { workspace = true }
 # TPWI M23: the native root of trust that gates credential unwrap on a local
@@ -572,6 +577,7 @@ blake3 = "1.8"
 browser-credentials-migration = { workspace = true }
 cap-fs-ext = { workspace = true }
 cap-std = { workspace = true }
+urlencoding = "2.1"
 
 # Time handling
 chrono = { workspace = true }

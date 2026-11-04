@@ -112,5 +112,6 @@ pub use plan::{AppliedMigration, ChecksumUpgrade, MigrationPlan, plan_migrations
 #[cfg(feature = "runner")]
 pub use runner::{
     BoxFuture, postgres_schema_generation, postgres_schema_markers, run_postgres_migrations,
-    run_sqlite_migrations, sqlite_schema_generation, sqlite_schema_markers,
+    run_sqlite_migrations, sqlite_migrations_are_current, sqlite_schema_generation,
+    sqlite_schema_markers,
 };
