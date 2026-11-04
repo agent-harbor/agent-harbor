@@ -115,6 +115,33 @@
   this repository's list and not =platform='s. Commit
   =41fff0b075ed8fa22f1562a7591d16996e255493=.
 
+* What DID catch it: CI, an hour later
+
+  Recorded after this issue was filed, because it completes the account and
+  because it is the cost. The nine errors were caught by the **parent
+  repository's =lint= job**, not by any local hook: =a56321c4e1d= ("fix(lint):
+  bump the platform pin past a doc lint, and one status back to pending") says
+
+  #+begin_quote
+  =lint= failed two hooks on run 41772877444 … clippy, on nine lines of one doc
+  comment in the submodule:
+  error: doc list item without indentation
+     --> platform/crates/ah-platform-api/src/third_party/real_plane/claims.rs:279:9
+  #+end_quote
+
+  So the parent's CI *does* lint the submodule's Rust — the gap is local only.
+  That is the worse shape rather than the better one: it is the
+  "turns =lint= red an hour later, in a job that names neither the bump nor its
+  author" failure that =scripts/hooks/check-platform-pin-agreement.py='s own
+  header already describes for the pin, happening again for Clippy. The fix
+  that ends it is the same: say it at =git commit=, where the fix is one edit
+  away.
+
+  The episode cost three commits in one morning — the platform-side fix
+  (=9a904f4e=), the parent-side pin bump past it (=a56321c4e1d=), and a second,
+  independent platform-side fix written by TPWI M29 unit D4 that had to be
+  dropped as a duplicate — for a defect one blank documentation line long.
+
 * Direction
 
   Three separate changes. The third is the one that closes the hole; the first
