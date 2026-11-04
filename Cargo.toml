@@ -70,6 +70,8 @@ members = [
   "crates/ah-background",
   # Interactive background process management for agent systems
   "crates/ah-background-proc",
+  # Agent Harbor session Git/PR attribution for public telemetry badges
+  "crates/ah-badge-attribution",
   "crates/ah-bot-manager",
   # Breakage report contract (Breakage-Ingestion-API.md, BI1): closed types,
   # registry, validator and detectors shared by the clients and the platform
@@ -508,6 +510,7 @@ ah-automation-pacing = { path = "./crates/ah-automation-pacing" }
 ah-automation-sessions = { path = "./crates/ah-automation-sessions" }
 ah-background = { path = "./crates/ah-background" }
 ah-background-proc = { path = "./crates/ah-background-proc" }
+ah-badge-attribution = { path = "./crates/ah-badge-attribution" }
 ah-bot-manager = { path = "./crates/ah-bot-manager" }
 ah-breakage-report = { path = "./crates/ah-breakage-report" }
 ah-browser-detect = { path = "./crates/ah-browser-detect" }

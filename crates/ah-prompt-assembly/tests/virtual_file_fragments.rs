@@ -167,7 +167,7 @@ async fn test_ah_db_fragments_resolve_at_the_session_scope_and_refuse_without_on
     // Read at a scope with a team: both files.
     let files = resolve_virtual_fragments(
         [&extension],
-        db.pool(),
+        &db,
         ScopeContext {
             org_id: ORG.to_string(),
             team_key: Some(TEAM.to_string()),
@@ -216,7 +216,7 @@ async fn test_ah_db_fragments_resolve_at_the_session_scope_and_refuse_without_on
     // A session with no team: the `$team` file is absent at its scope, and
     // assembly refuses rather than dropping that fragment.
     let teamless =
-        resolve_virtual_fragments([&extension], db.pool(), ScopeContext::for_org(ORG), &ah_lib)
+        resolve_virtual_fragments([&extension], &db, ScopeContext::for_org(ORG), &ah_lib)
             .await
             .expect("read the virtual files");
     assert!(teamless.contains_key(ORG_FILE) && !teamless.contains_key(TEAM_FILE));

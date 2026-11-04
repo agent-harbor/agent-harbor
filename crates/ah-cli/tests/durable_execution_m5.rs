@@ -1222,6 +1222,7 @@ fn fenced_execute_agent(operation_id: &str, shard: &str, epoch: i64) -> FencedPu
             credential_reference: None,
             credential_projection: None,
             output_files: Vec::new(),
+            prompt_snapshot: None,
         },
     }
 }
@@ -1636,6 +1637,7 @@ fn fenced_resume_agent(command_id: &str, shard: &str) -> FencedPullRpcRequest {
             },
             prompt: "go on".to_string(),
             cwd: None,
+            prompt_snapshot: None,
         }),
     }
 }

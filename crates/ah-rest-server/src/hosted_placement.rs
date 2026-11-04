@@ -39,6 +39,12 @@
 //!   sub-session finishing while the task's own session still runs leaves the
 //!   task running. Recovery after a restart resumes task-bound and task-less
 //!   sessions alike ([`recover_jobs`]).
+//! - **A placement carries its assembled prompt.** The prompt of an agent
+//!   session (Enabled-Practices EP2) is assembled when it is placed, from the
+//!   request that creates it, and recorded in `session_prompt_snapshots` in
+//!   that same transaction ([`place_session`]); every dispatch of it — the
+//!   first, or one recovered after a restart — sends the recorded snapshot and
+//!   assembles nothing ([`placed_prompt_snapshot`]).
 //!
 //! A `script` or `workflow` operation's EXECUTION session is placed the same
 //! way, but only on an executor that advertises `operations.program`
@@ -57,8 +63,8 @@ use crate::state::AppState;
 use ah_domain_types::executor_features::{FeatureName, RequiredFeature};
 use ah_executor_control_proto::{
     AdvertisedWorkflowCommand, AgentCredentialEnv, OPERATION_PROGRAM_FEATURE,
-    OperationExecutionRequest, PullRpcRequest, PullRpcResponse, WORKFLOW_COMMANDS_ATTRIBUTE,
-    WORKFLOW_PINS_ATTRIBUTE,
+    OperationExecutionRequest, PullRpcRequest, PullRpcResponse, ResumeAgentRequest, ResumeSource,
+    WORKFLOW_COMMANDS_ATTRIBUTE, WORKFLOW_PINS_ATTRIBUTE,
 };
 use ah_local_db::placement::{
     ManagedHostAdmission, ManagedHostRefusal, PlacementError, PlacementScope, UnmetFeatureReason,
@@ -69,7 +75,7 @@ use ah_local_db::{
     TaskLaunchParamsRecord, TaskLaunchParamsStore, TaskStore, TeamId, TenantContext, TenantId,
     UpdateTaskParams,
 };
-use ah_rest_api_contract::{SessionEvent, SessionLogLevel, SessionStatus};
+use ah_rest_api_contract::{ExtrasRequest, SessionEvent, SessionLogLevel, SessionStatus};
 
 /// How a deployment runs a session that any path creates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -760,6 +766,36 @@ async fn executor_connected(
     Ok(live.is_some())
 }
 
+/// The placement requirement of a session whose prompt the server assembles
+/// (Enabled-Practices EP2, `specs/Enabled-Practices.md` § "Prompt
+/// assembly"): an executor that delivers an `ExecuteAgent`'s
+/// `prompt_snapshot` (`sessions.prompt_snapshot`, major version one). An
+/// executor built before the field would ignore it and run the agent without
+/// its instructions, so it is refused before anything is placed.
+pub fn prompt_snapshot_requirement() -> RequiredFeature {
+    serde_json::from_value(serde_json::json!({
+        "feature": ah_executor_control_proto::PROMPT_SNAPSHOT_FEATURE,
+        "versionReq": "^1",
+    }))
+    .expect("the sessions.prompt_snapshot requirement is a well-formed RequiredFeature")
+}
+
+/// The requirements a session with `labels`, running `agent`, adds to its
+/// placement because the server will assemble its prompt
+/// ([`prompt_snapshot_requirement`]; none when its role is not a built-in
+/// one: a deployment's own roles are checked when the session is dispatched,
+/// [`require_prompt_snapshot_delivery`]).
+pub fn prompt_snapshot_requirements(
+    labels: &std::collections::HashMap<String, String>,
+    agent: &str,
+) -> Vec<RequiredFeature> {
+    if crate::session_prompt::certainly_assembles(labels, agent) {
+        vec![prompt_snapshot_requirement()]
+    } else {
+        Vec::new()
+    }
+}
+
 /// The executor a session was placed on, read in its organization's signed
 /// transaction; `None` for a session with no placement.
 pub async fn placed_executor(
@@ -830,6 +866,9 @@ pub fn execute_agent_request(
         credential_reference: None,
         credential_projection: None,
         output_files: Vec::new(),
+        // Filled in at dispatch (`placed_prompt_snapshot`), from the
+        // snapshot `place_session` recorded.
+        prompt_snapshot: None,
     }
 }
 
@@ -849,6 +888,15 @@ pub struct PlacedSession {
     pub executor_id: String,
     /// What that executor is asked to run.
     pub request: PullRpcRequest,
+    /// The task request's Extension selection (`extras`: its `with`,
+    /// `without`, per-task options and per-role selections), which shapes the
+    /// session's assembled prompt. Only `POST /api/v1/tasks` has one; it is
+    /// consumed here, at placement, and kept nowhere in memory.
+    pub extras_request: Option<ExtrasRequest>,
+    /// The catalog workspace (WA1) the session runs for, when its creator
+    /// knows it before the session's row exists (`POST /api/v1/tasks` records
+    /// it after placing its sessions); otherwise its task's, read here.
+    pub workspace_uid: Option<String>,
 }
 
 /// One placed session's execution on its executor.
@@ -887,6 +935,8 @@ pub async fn place_session(
         team,
         executor_id,
         request,
+        extras_request,
+        workspace_uid,
     } = placed;
     // Whatever built the request, the persisted request and the job carry no
     // dispatch-minted bearer: `dispatch_request` mints it at every dispatch.
@@ -894,6 +944,31 @@ pub async fn place_session(
     let session_id = record.id.clone();
     let org_id = tenant.org_id().as_ref().to_string();
     record.task_id = task_id.clone();
+    // The session's prompt, assembled now, from the request that creates it,
+    // and recorded below in the transaction that places it.
+    let prompt = placement_prompt(
+        state,
+        tenant,
+        &PromptPlacement {
+            session_id: &session_id,
+            session: &internal.session,
+            request: &request,
+            team: team.as_ref(),
+            task_id: task_id.as_deref(),
+            repo_id: record.repo_id,
+            workspace_uid,
+            extras_request: extras_request.as_ref(),
+        },
+    )
+    .await?;
+    if prompt.is_some() {
+        require_prompt_snapshot_delivery(state, tenant, &executor_id)
+            .await
+            .map_err(|error| match error {
+                PromptDeliveryError::Unsupported(message) => ServerError::Conflict(message),
+                PromptDeliveryError::Database(error) => ServerError::Database(error),
+            })?;
+    }
     let request_payload = serde_json::to_string(&request).map_err(|err| {
         ServerError::Internal(format!("Failed to encode hosted executor command: {err}"))
     })?;
@@ -937,6 +1012,11 @@ pub async fn place_session(
         )
         .await
         .map_err(|err| persist_failed("hosted executor assignment", err.to_string()))?;
+    if let Some(prompt) = prompt.as_ref() {
+        ah_local_db::PromptSnapshotStore::record_on(tx.as_mut(), prompt)
+            .await
+            .map_err(|err| persist_failed("hosted session prompt snapshot", err.to_string()))?;
+    }
     tx.commit()
         .await
         .map_err(|err| persist_failed("hosted session placement", err.to_string()))?;
@@ -1191,21 +1271,35 @@ fn without_dispatch_minted_credentials(mut request: PullRpcRequest) -> PullRpcRe
 /// only the grant's single-use reference, which the executor redeems over its
 /// SVID-authenticated connection when the run starts
 /// ([`crate::executor_routing::seal_execute_agent_credentials`]).
+///
+/// Any other agent session, and the continuation of an archived session, is
+/// given the prompt [`place_session`] assembled and recorded for it
+/// ([`placed_prompt_snapshot`]) the same way: read back from its
+/// `session_prompt_snapshots` row at every dispatch and carried in the command
+/// rather than the stored request, which keeps one record of the prompt and
+/// lets a dispatch recovered after a restart carry exactly what the first one
+/// did.
 async fn dispatch_request(
     state: &AppState,
     tenant: &TenantContext,
     job: &HostedByoExecutionJob,
 ) -> anyhow::Result<PullRpcRequest> {
     let mut request = without_dispatch_minted_credentials(job.request.clone());
+    if let PullRpcRequest::ResumeAgent(resume) = &mut request {
+        resume.prompt_snapshot = placed_prompt_snapshot(state, tenant, &job.session_id).await?;
+        return Ok(request);
+    }
     let PullRpcRequest::ExecuteAgent {
         agent,
         credential_env,
+        prompt_snapshot,
         ..
     } = &mut request
     else {
         return Ok(request);
     };
     if agent.as_str() != ah_executor_control_proto::MANAGER_HARNESS_AGENT {
+        *prompt_snapshot = placed_prompt_snapshot(state, tenant, &job.session_id).await?;
         return Ok(request);
     }
     let session = ah_local_db::SessionStore::new(state.background_db.pool(), tenant)
@@ -1228,6 +1322,213 @@ async fn dispatch_request(
         },
     );
     Ok(request)
+}
+
+/// What [`placement_prompt`] reads of a session about to be placed.
+struct PromptPlacement<'a> {
+    session_id: &'a str,
+    session: &'a ah_rest_api_contract::Session,
+    request: &'a PullRpcRequest,
+    team: Option<&'a TeamId>,
+    task_id: Option<&'a str>,
+    repo_id: Option<i64>,
+    workspace_uid: Option<String>,
+    extras_request: Option<&'a ExtrasRequest>,
+}
+
+/// The prompt snapshot a session about to be placed is recorded with
+/// (`specs/Enabled-Practices.md` § "Prompt assembly": assembly happens once
+/// per session, at creation), or `None` when it gets none:
+///
+/// * an agent session (`ExecuteAgent`, not the `manager-harness`): the one
+///   server-side assembly the local task executor uses
+///   ([`crate::session_prompt::placement_prompt_snapshot`]: a fork's parent's
+///   snapshot, a sub-session's from its parent's, otherwise assembled from
+///   the session's organization, team, workspace and repository
+///   configuration and the task request's Extension selection);
+/// * the continuation of an archived session (`ResumeAgent` of a
+///   [`ResumeSource::Archived`] source): its source's snapshot, byte for byte,
+///   as a fork's — the resumed agent continues the conversation its source
+///   began under those instructions;
+/// * anything else (an operation, a native session the hub never recorded):
+///   none.
+///
+/// # Errors
+///
+/// An assembly failure (a missing or empty base prompt, a missing fragment or
+/// virtual file, a failing prompt program, an unresolved option) is
+/// `422 Unprocessable Entity` naming the reason, and a database failure is a
+/// database error: nothing is placed, since a launch with its instructions
+/// silently dropped is what assembly exists to prevent.
+async fn placement_prompt(
+    state: &AppState,
+    tenant: &TenantContext,
+    placement: &PromptPlacement<'_>,
+) -> ServerResult<Option<ah_local_db::StoredPromptSnapshot>> {
+    let org_id = tenant.org_id().as_ref().to_string();
+    let session_id = placement.session_id;
+    let failed = |error: anyhow::Error| match error.downcast::<ah_local_db::Error>() {
+        Ok(error) => ServerError::Database(error),
+        Err(error) => ServerError::UnprocessableEntity(format!(
+            "the prompt of session {session_id} could not be assembled: {error:#}"
+        )),
+    };
+    let snapshot = match placement.request {
+        PullRpcRequest::ExecuteAgent { agent, .. }
+            if agent.as_str() != ah_executor_control_proto::MANAGER_HARNESS_AGENT =>
+        {
+            let workspace_uid = match (&placement.workspace_uid, placement.task_id) {
+                (Some(uid), _) => Some(uid.clone()),
+                (None, Some(task_id)) => {
+                    let mut tx = state.db.begin_tenant_tx(&org_id).await?;
+                    let uid =
+                        ah_local_db::WorkspaceReferences::task_workspace_uid(tx.as_mut(), task_id)
+                            .await?;
+                    tx.commit().await.map_err(|error| ServerError::Database(error.into()))?;
+                    uid
+                }
+                (None, None) => None,
+            };
+            let scope = ah_local_db::SessionConfigScope {
+                org_id: org_id.clone(),
+                team_id: placement.team.map(|team| team.as_str().to_string()),
+                workspace_uid,
+                repo_key: placement.repo_id.map(|id| id.to_string()),
+            };
+            let entitlement = crate::extras_entitlement::platform_entitlement_source(&state.config);
+            crate::session_prompt::placement_prompt_snapshot(
+                state.db.as_ref(),
+                &org_id,
+                session_id,
+                placement.session,
+                scope,
+                placement.extras_request,
+                &entitlement,
+            )
+            .await
+            .map_err(failed)?
+        }
+        PullRpcRequest::ResumeAgent(ResumeAgentRequest {
+            source: ResumeSource::Archived { session_id: source },
+            ..
+        }) => {
+            // The source's recorded document itself, verified, so the
+            // continuation's row is its source's byte for byte.
+            let Some(recorded) = ah_local_db::PromptSnapshotStore::for_database(state.db.as_ref())
+                .get(&org_id, source)
+                .await?
+            else {
+                return Ok(None);
+            };
+            ah_prompt_assembly::PromptSnapshot::from_json(&recorded.snapshot).map_err(|error| {
+                failed(error.context(format!(
+                    "the recorded prompt snapshot of session {source}, which session \
+                     {session_id} continues"
+                )))
+            })?;
+            return Ok(Some(ah_local_db::StoredPromptSnapshot {
+                session_id: session_id.to_string(),
+                org_id: org_id.clone(),
+                created_at: chrono::Utc::now().timestamp_millis(),
+                ..recorded
+            }));
+        }
+        _ => None,
+    };
+    snapshot
+        .map(|snapshot| crate::session_prompt::stored_snapshot(&org_id, session_id, &snapshot))
+        .transpose()
+        .map_err(|error| ServerError::Internal(format!("{error:#}")))
+}
+
+/// The prompt a placed session's executor delivers: the JSON snapshot
+/// [`place_session`] recorded for it, read in the organization's signed
+/// transaction. `None` for a session recorded with none (no role, an unknown
+/// one, an execution session, a native resume). Nothing is assembled here:
+/// the first dispatch and one recovered after a restart send the same row.
+///
+/// # Errors
+///
+/// A recorded snapshot that does not verify, an executor that does not (any
+/// longer) advertise `sessions.prompt_snapshot`, and a database failure. The
+/// caller fails the session on any of them: a launch with its instructions
+/// silently dropped is what assembly exists to prevent.
+async fn placed_prompt_snapshot(
+    state: &AppState,
+    tenant: &TenantContext,
+    session_id: &str,
+) -> anyhow::Result<Option<String>> {
+    use anyhow::Context as _;
+    let Some(recorded) = ah_local_db::PromptSnapshotStore::for_database(state.db.as_ref())
+        .get(tenant.org_id().as_ref(), session_id)
+        .await?
+    else {
+        return Ok(None);
+    };
+    // Verified before it is sent, and sent as recorded, byte for byte.
+    ah_prompt_assembly::PromptSnapshot::from_json(&recorded.snapshot)
+        .with_context(|| format!("the recorded prompt snapshot of session {session_id}"))?;
+    let executor_id = placed_executor(state, tenant, session_id)
+        .await
+        .map_err(|err| anyhow::anyhow!("reading the session's placement: {err}"))?
+        .ok_or_else(|| anyhow::anyhow!("the session {session_id} has no placement"))?;
+    require_prompt_snapshot_delivery(state, tenant, &executor_id).await.map_err(
+        |error| match error {
+            PromptDeliveryError::Unsupported(message) => anyhow::anyhow!(message),
+            PromptDeliveryError::Database(error) => anyhow::Error::from(error),
+        },
+    )?;
+    Ok(Some(recorded.snapshot))
+}
+
+/// Why [`require_prompt_snapshot_delivery`] refused.
+enum PromptDeliveryError {
+    /// The executor does not advertise the capability (the message names it).
+    Unsupported(String),
+    /// Its advertised inventory could not be read.
+    Database(ah_local_db::Error),
+}
+
+impl From<ah_local_db::Error> for PromptDeliveryError {
+    fn from(error: ah_local_db::Error) -> Self {
+        Self::Database(error)
+    }
+}
+
+/// Refuse to send a prompt snapshot to `executor_id` unless it advertises
+/// `sessions.prompt_snapshot`, `Available`. Placement already requires it of
+/// a session whose role is built in ([`prompt_snapshot_requirements`]) and of
+/// a continuation whose source has a snapshot; a role the deployment
+/// configured itself is known only once the session's prompt is assembled, so
+/// its executor is checked against the inventory it advertised when the
+/// session is placed, and again at every dispatch, before anything reaches
+/// it.
+async fn require_prompt_snapshot_delivery(
+    state: &AppState,
+    tenant: &TenantContext,
+    executor_id: &str,
+) -> Result<(), PromptDeliveryError> {
+    let mut tx = state.db.begin_tenant_tx(tenant.org_id().as_ref()).await?;
+    let advertised =
+        ah_local_db::ExecutorFeaturesStore::list_for_executor_on(tx.as_mut(), executor_id).await?;
+    tx.commit().await.map_err(|error| PromptDeliveryError::Database(error.into()))?;
+    let requirement = prompt_snapshot_requirement();
+    let delivers = advertised.iter().any(|feature| {
+        requirement.matches(feature)
+            && matches!(
+                feature.health,
+                ah_domain_types::executor_features::FeatureHealth::Available
+            )
+    });
+    if delivers {
+        Ok(())
+    } else {
+        Err(PromptDeliveryError::Unsupported(format!(
+            "executor {executor_id} does not advertise {} (major version 1, available), so it \
+             would run the agent without the session's assembled prompt; upgrade the executor",
+            ah_executor_control_proto::PROMPT_SNAPSHOT_FEATURE
+        )))
+    }
 }
 
 /// The credential environment an operation's execution is dispatched with:

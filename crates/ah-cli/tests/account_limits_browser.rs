@@ -558,6 +558,76 @@ async fn e2e_al48_browser_collector_reads_a_verified_claude_page_as_no_five_hour
     assert_eq!(world.instances_left(), 0, "every run's instance was killed");
 }
 
+/// Milestone AL50: real Chromium through the automation host on the Claude
+/// fixture page whose JSON carries its windows only in `limits[]`
+/// (`PageMode::LimitsOnly`, invented): the page variant `claude_json_v2`
+/// stores the 5-hour, weekly and per-model weekly windows with the JSON
+/// route as their `source_detail` and the usage-API marker `present`; the
+/// unknown kind adds nothing. With an empty `limits[]`
+/// (`PageMode::LimitsEmpty`) the run ends `ok` and stores nothing: the
+/// earlier rows stay, and nothing drifts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_al50_browser_collector_records_a_limits_only_claude_page() {
+    require_automation_host!("e2e_al50_browser_collector_records_a_limits_only_claude_page");
+    let world = World::new(&[(AgentSoftware::Claude, "work-a", "work-a-profile")]).await;
+    let daemon = Daemon::start(&world, world.collector(Arc::new(world.runner())), false);
+
+    world.script(BrowserUsageScript::default().with(BrowserSite::Claude, PageMode::LimitsOnly));
+    let outcome = daemon.scheduler.refresh_account("claude:work-a").await;
+    assert_eq!(called(&outcome), (CollectorOutcome::Ok, 3), "{outcome:?}");
+    let windows = daemon.windows("claude:work-a").await;
+    assert_eq!(
+        summary(&windows),
+        vec![
+            (
+                WindowKind::Rolling5h,
+                String::new(),
+                Some(3700),
+                Some(ms(FIVE_HOUR_RESET)),
+            ),
+            (
+                WindowKind::Weekly,
+                String::new(),
+                Some(1200),
+                Some(ms(WEEK_RESET)),
+            ),
+            (
+                WindowKind::Weekly,
+                "opus".to_string(),
+                Some(500),
+                Some(ms(WEEK_RESET)),
+            ),
+        ]
+    );
+    assert_eq!(
+        five_hour_markers(&windows),
+        vec![(FIVE_HOUR_LIMIT_API_SCOPE.to_string(), "present".to_string())]
+    );
+    assert_eq!(
+        source_details(&windows),
+        vec!["/api/organizations/{org}/usage".to_string()]
+    );
+    let state = daemon.state("claude:work-a").await;
+    assert_eq!(state.last_variant.as_deref(), Some("claude_json_v2"));
+
+    // An empty `limits[]`, 16 minutes later (the account's spacing): no
+    // subscription windows.
+    world.script(BrowserUsageScript::default().with(BrowserSite::Claude, PageMode::LimitsEmpty));
+    daemon.clock.advance(Duration::from_secs(16 * 60));
+    let outcome = daemon.scheduler.refresh_account("claude:work-a").await;
+    assert_eq!(called(&outcome), (CollectorOutcome::Ok, 0), "{outcome:?}");
+    assert_eq!(
+        daemon.windows("claude:work-a").await,
+        windows,
+        "the earlier rows are unchanged"
+    );
+    let state = daemon.state("claude:work-a").await;
+    assert_eq!(state.last_outcome, Some(CollectorOutcome::Ok));
+    assert_eq!(state.last_error_code, None, "nothing drifted");
+    assert_eq!(state.last_variant.as_deref(), Some("claude_json_v2"));
+    assert_eq!(world.instances_left(), 0, "every run's instance was killed");
+}
+
 /// The ChatGPT, Cursor and Grok fixture pages yield their windows through
 /// the in-page JSON. With the JSON route removed, the ChatGPT and Cursor DOM
 /// fallbacks yield the same windows, and Grok yields no window and no error.

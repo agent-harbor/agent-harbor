@@ -24,7 +24,7 @@ use std::time::Duration;
 use ah_config_types::server::{ServerAuthMode, ServerEntry};
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_rest_api_contract::{
-    DaemonDiffAnswer, DirectSessionRegistration, SessionEvent, SessionStatus,
+    DaemonDiffAnswer, DirectSessionDaemon, DirectSessionRegistration, SessionEvent, SessionStatus,
 };
 use ah_rest_server::daemon_channel::DaemonChannels;
 use ah_server::direct_upstream::{
@@ -1008,6 +1008,134 @@ async fn an_accepted_registration_is_logged_with_what_the_server_was_told() {
         !log.contents().contains("nightly triage"),
         "the description is sent to the server, never logged"
     );
+    upstream.shutdown();
+    pool.shutdown();
+}
+
+/// Every registration names the daemon that sends it (Fleet-Observability.md
+/// D6), the one the daemon can describe and the bare one it cannot alike,
+/// and the daemon's log says which daemon it told the server.
+#[tokio::test(flavor = "current_thread")]
+async fn a_registration_names_the_daemon_that_sends_it() {
+    let log = TestLog::new("registration-names-daemon");
+    let daemon = DirectSessionDaemon {
+        version: Some("0.6.16-dev+3c6591578f".to_string()),
+        commit: Some("3c6591578f8a0e2b9d1c4f7a6e5b3d2c1a0f9e8d".to_string()),
+        instance: Some("agent-harbor-db613607".to_string()),
+    };
+    for (session_id, described) in [
+        ("s-described", Some(identified("described"))),
+        ("s-bare", None),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let url = start_recording_server(bodies.clone()).await;
+        let pool = pool_for(Some(&url));
+        let upstream = DirectUpstream::start(
+            pool.clone(),
+            tmp.path().to_path_buf(),
+            "device-a".to_string(),
+            Arc::new(DescribedSessions(described)),
+            DirectUpstreamConfig {
+                daemon: daemon.clone(),
+                ..fast_config()
+            },
+        );
+        assert!(wait_until(Duration::from_secs(10), || !pool.status().is_empty()).await);
+        upstream.session_started(session_id);
+        assert!(
+            wait_until(Duration::from_secs(20), || {
+                !log.lines_with(&[
+                    "upstream_session_registered",
+                    &format!("session_id={session_id}"),
+                ])
+                .is_empty()
+            })
+            .await,
+            "{session_id} is registered; log: {}",
+            log.path.display()
+        );
+        let body = bodies.lock().unwrap()[0].clone();
+        assert_eq!(
+            body["daemonVersion"], "0.6.16-dev+3c6591578f",
+            "{session_id}: {body}"
+        );
+        assert_eq!(
+            body["daemonCommit"], "3c6591578f8a0e2b9d1c4f7a6e5b3d2c1a0f9e8d",
+            "{session_id}: {body}"
+        );
+        assert_eq!(
+            body["daemonInstance"], "agent-harbor-db613607",
+            "{session_id}: {body}"
+        );
+        let line = log
+            .lines_with(&[
+                "upstream_session_registered",
+                &format!("session_id={session_id}"),
+            ])
+            .remove(0);
+        for field in [
+            "daemon_version=0.6.16-dev+3c6591578f",
+            "daemon_commit=3c6591578f8a0e2b9d1c4f7a6e5b3d2c1a0f9e8d",
+            "daemon_instance=agent-harbor-db613607",
+        ] {
+            assert!(
+                line.contains(field),
+                "{session_id}: missing {field}: {line}"
+            );
+        }
+        upstream.shutdown();
+        pool.shutdown();
+    }
+}
+
+/// A daemon that does not know its commit says so in its log rather than
+/// leaving the field out, and sends none.
+#[tokio::test(flavor = "current_thread")]
+async fn a_daemon_without_a_commit_registers_it_as_not_reported() {
+    let log = TestLog::new("registration-daemon-no-commit");
+    let tmp = tempfile::tempdir().unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let url = start_recording_server(bodies.clone()).await;
+    let pool = pool_for(Some(&url));
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        tmp.path().to_path_buf(),
+        "device-a".to_string(),
+        Arc::new(DescribedSessions(Some(identified("no commit")))),
+        DirectUpstreamConfig {
+            daemon: DirectSessionDaemon {
+                version: Some("0.6.16".to_string()),
+                commit: None,
+                instance: Some("primary".to_string()),
+            },
+            ..fast_config()
+        },
+    );
+    assert!(wait_until(Duration::from_secs(10), || !pool.status().is_empty()).await);
+    upstream.session_started("s-no-commit");
+    assert!(
+        wait_until(Duration::from_secs(20), || !bodies
+            .lock()
+            .unwrap()
+            .is_empty())
+        .await,
+        "the session is registered"
+    );
+    let body = bodies.lock().unwrap()[0].clone();
+    assert!(body.get("daemonCommit").is_none(), "{body}");
+    assert_eq!(body["daemonInstance"], "primary", "{body}");
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            !log.lines_with(&["upstream_session_registered", "session_id=s-no-commit"])
+                .is_empty()
+        })
+        .await
+    );
+    let line = log
+        .lines_with(&["upstream_session_registered", "session_id=s-no-commit"])
+        .remove(0);
+    assert!(line.contains("daemon_commit=not reported"), "{line}");
     upstream.shutdown();
     pool.shutdown();
 }

@@ -123,6 +123,20 @@ pub fn platform_token_from_env() -> Option<String> {
     std::env::var(PLATFORM_TOKEN_ENV).ok().filter(|v| !v.trim().is_empty())
 }
 
+/// The deployment's paid-Extra entitlement source: the platform endpoint at
+/// `config`'s billing-service URL with the `AH_PLATFORM_TOKEN` bearer, which
+/// answers every paid-Extra query fail-closed `Unknown` when no platform is
+/// configured. The task executor and the hosted dispatch, which assembles a
+/// placed session's prompt, resolve Extensions through the same source.
+pub fn platform_entitlement_source(
+    config: &crate::config::ServerConfig,
+) -> std::sync::Arc<dyn EntitlementSource + Send + Sync> {
+    std::sync::Arc::new(PlatformEntitlementSource::new(
+        config.platform.billing_service_url.clone(),
+        platform_token_from_env(),
+    ))
+}
+
 /// Minimal percent-encoding for a path segment (org / sku identifiers are
 /// catalog slugs, but encode conservatively so a stray character can't break the
 /// path or inject a segment).
