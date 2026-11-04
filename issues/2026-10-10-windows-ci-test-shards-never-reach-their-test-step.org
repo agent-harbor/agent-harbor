@@ -694,3 +694,93 @@
    firing. If it still fires with a reachable cache in place, THEN the
    `runquotad` hang is the live hypothesis and the witness capture is the
    evidence for it.
+
+** What run 41362274436 answered (2026-11-03)
+
+   The 30-minute step bound fired on all three shards, at 30.1 minutes each,
+   to the tenth of a minute -- so =timeout-minutes= is honoured on a step that
+   calls a composite action, and the earlier doubt about that can be dropped.
+
+   The bound also made the witness capture reachable, and it carries the
+   measurement the section above asked for. =repro dev-env= *succeeds*, inside
+   the bound:
+
+   #+begin_example
+   repro dev-env: preparing the environment for C:\actions-runner\_work\agent-harbor\agent-harbor
+   [########################] checked=1/1 built=1/1 running=0 executed C:\action...
+   repro dev-env: ready in 1275.3s (provider compiled, environment re-derived)
+   repro dev-env: warning: Strawberry Perl is not installed, so a Windows build
+     that reaches ah-local-db (e.g. `ah-cli`) will fail compiling openssl-...
+   #+end_example
+
+   299652 bytes of stderr folding to 8 distinct lines: the rest is a progress
+   bar redrawing.
+
+   So the 30 minutes divide into two parts, and only the first was understood:
+
+   - *21.3 minutes* preparing an environment that is "provider compiled,
+     environment re-derived" -- the uncached cost this file already attributes
+     to the runners substituting nothing. It is now a number rather than an
+     estimate.
+   - *~9 minutes* in which the witness =repro exec= writes *0 bytes* to stdout
+     and does not return. =setup-dev-env-witness.592.out= is empty; the step
+     ends on the clock, not on a verdict.
+
+   The step bound is 60 minutes now (inside the 240-minute job cap) so that
+   the second part gets a real window and reports its own verdict. If the
+   witness still writes nothing with 40 minutes to do it in, the =runquotad=
+   hang this file hypothesised is the live explanation, and the empty =.out=
+   beside a succeeded =dev-env= is the evidence for it.
+
+** A second, independent blocker: Strawberry Perl is absent
+
+   The warning above is not cosmetic. =ah-local-db= pulls =openssl-sys=, whose
+   build needs Perl, so the shards would fail compiling it even with the setup
+   step passing and a warm cache. Enrolling the runners in the Reprobuild
+   caches is therefore necessary but not sufficient: the runner image also
+   needs Strawberry Perl.
+
+   Both are operator actions on the runner image, and neither is reachable
+   from this repository -- the =setup-dev-env= action takes no input for
+   either. The repository-side work that was available is done: the pin is
+   forwarded and honoured (v0.2.10), the step is bounded so a failure arrives
+   diagnosably, the diagnostic prints the witness capture, and the bound is
+   now large enough that the clock is not what the shards report.
+
+** Run 41657925477: the step passes, once (2026-11-04)
+
+   With the bound at 60 minutes, *shard 3/3 passed =Set up the Reprobuild dev
+   environment=* in 51.4 minutes. That is the first time this step has
+   succeeded, and it settles what the bound was costing: the step was never
+   hanging, it was under-budgeted.
+
+   3/3 then went five steps further than any Windows shard in this file's
+   history:
+
+   | step                                           | outcome   |
+   |------------------------------------------------+-----------|
+   | Set up the Reprobuild dev environment          | success   |
+   | The pinned repro CLI is the one that will run  | success   |
+   | Ensure sibling repos are junctioned            | success   |
+   | Install JS dependencies                        | success   |
+   | Install Playwright browsers                    | cancelled |
+
+   The cancellation is the matrix's, not the shard's: 1/3 and 2/3 had failed,
+   so this job was cancelled while installing Playwright browsers. Nothing it
+   ran failed.
+
+   So the step's 51.4 minutes divide into the two halves the previous section
+   measured separately: ~22 minutes of uncached preparation (=ready in
+   1344.4s= in this run, against 1275.3s in the last) and ~29 minutes of
+   witness. 30 minutes never had room for either half, and the witness's empty
+   =.out= was a step killed mid-work rather than a =runquotad= hang -- the
+   hypothesis this file has carried since October can be set aside for the
+   shard that got the time it needed.
+
+   1/3 and 2/3 stopped at 60.1 minutes in the same run. Two shards racing each
+   other need more than the ~51 minutes the least contended one took, so the
+   bound is 90 minutes now (150 of the 240-minute job budget still left for
+   the tests). The expectation to check next run: all three clear the step, and
+   the shards then fail where the Strawberry Perl gap puts them -- compiling
+   =openssl-sys= under =ah-local-db= -- which is a runner-image action and the
+   next thing in the way.

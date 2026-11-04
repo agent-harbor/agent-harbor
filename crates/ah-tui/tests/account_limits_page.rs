@@ -120,6 +120,8 @@ fn account(id: &str, provider: &str, windows: Vec<AccountLimitWindow>) -> Accoun
         reset_credits: None,
         pacing: None,
         limit_eta: None,
+        five_hour_limit: None,
+        plan: None,
         created_at_ms: None,
         vault_credentials: Vec::new(),
         view: None,
@@ -526,6 +528,167 @@ fn tui_al43_the_fallback_header_and_the_open_detail_render() {
         "the plan of the local copy's snapshot"
     );
     insta::assert_snapshot!("al43_fallback_detail_100", text);
+}
+
+// ---------------------------------------------------------------------------
+// No 5-hour limit (AL48)
+// ---------------------------------------------------------------------------
+
+/// AL48's scenario: a verified Ultra account with no 5-hour limit (its
+/// superseded 5-hour window at 93 % still in `windows`, as a hub that
+/// predates AL48 would leave it), a Max account, and an Ultra account whose
+/// signals disagree, read as before.
+fn al48_list(now: i64) -> AccountLimitsList {
+    let window =
+        |kind: &str, used: f64, reset: i64, seconds: i64, observed: i64| AccountLimitWindow {
+            window_kind: kind.into(),
+            scope: String::new(),
+            label: None,
+            used_percent: Some(used),
+            used: None,
+            limit_value: None,
+            unit: None,
+            status: "ok".into(),
+            reset_at_ms: Some(now + reset),
+            window_seconds: Some(seconds),
+            observed_at_ms: now - observed,
+            freshness: "fresh".into(),
+            source: "provider_api".into(),
+            source_detail: None,
+            device_id: "dev-al48-a".into(),
+        };
+    let plan = |label: &str, tier: &str, raw: &str| ah_rest_api_contract::AccountPlan {
+        tier: tier.into(),
+        label: Some(label.into()),
+        raw_tier: Some(raw.into()),
+    };
+    let limit = |state: &str, reason: Option<&str>, verified: Option<bool>| {
+        ah_rest_api_contract::AccountFiveHourLimit {
+            state: state.into(),
+            reason: reason.map(str::to_string),
+            verified,
+            evidence: None,
+        }
+    };
+    let day = 24 * HOUR;
+
+    let mut ultra = account(
+        "claude:ultra",
+        "anthropic",
+        vec![
+            window("rolling_5h", 93.0, 2 * HOUR, 18_000, MINUTE),
+            window("weekly", 10.0, 5 * day, 604_800, 12 * MINUTE),
+        ],
+    );
+    ultra.plan_tier = Some("max_20x".into());
+    ultra.plan = Some(plan("Ultra", "ultra", "max_20x"));
+    let mut absent = limit("absent", None, Some(true));
+    absent.evidence = Some(ah_rest_api_contract::AccountFiveHourEvidence {
+        signal: "usage_api".into(),
+        verdict: "absent".into(),
+        source: "provider_api".into(),
+        source_detail: Some("/api/oauth/usage".into()),
+        observed_at_ms: now - 12 * MINUTE,
+        device_id: "dev-al48-a".into(),
+    });
+    ultra.five_hour_limit = Some(absent);
+
+    let mut max = account(
+        "claude:max",
+        "anthropic",
+        vec![
+            window("rolling_5h", 42.0, 150 * MINUTE, 18_000, 2 * MINUTE),
+            window("weekly", 30.0, 5 * day, 604_800, 2 * MINUTE),
+        ],
+    );
+    max.plan_tier = Some("max_5x".into());
+    max.plan = Some(plan("Max", "max", "max_5x"));
+    max.five_hour_limit = Some(limit("present", None, None));
+
+    let mut disagree = account(
+        "claude:disagree",
+        "anthropic",
+        vec![
+            window("rolling_5h", 60.0, 2 * HOUR, 18_000, 2 * MINUTE),
+            window("weekly", 30.0, 5 * day, 604_800, 2 * MINUTE),
+        ],
+    );
+    disagree.plan_tier = Some("ultra".into());
+    disagree.plan = Some(plan("Ultra", "ultra", "ultra"));
+    disagree.five_hour_limit = Some(limit("unknown", Some("signals_disagree"), None));
+
+    AccountLimitsList {
+        now_ms: now,
+        accounts: vec![disagree, max, ultra],
+        sync_status: None,
+        view: Some(hub_view(now)),
+    }
+}
+
+/// AL48: the 5h column of an account with no 5-hour limit draws `no 5h cap`
+/// (muted, in the column's place and width), never its superseded window's
+/// bar, share or ETA; its weekly bar, the `- ·` 5-hour side of Resets in,
+/// the `Ultra` plan, and the detail's absent limit with its evidence and its
+/// weekly pace; the Max account and the disagreeing one draw their 5-hour
+/// bars as before, and the disagreement is named in its detail.
+#[test]
+fn tui_al48_an_account_with_no_five_hour_limit_draws_no_5h_cap() {
+    let (mut log, log_path) = log_file("al48_no_five_hour_cap");
+    let (now, _) = vectors();
+    let zone = ClockZone::Fixed(chrono::FixedOffset::east_opt(0).expect("UTC"));
+    let mut model = AccountLimitsPageModel::new(DenseOrder::Underutilization);
+    assert!(model.apply(PageMsg::Snapshot(al48_list(now)), now));
+    assert!(model.apply(PageMsg::Live, now));
+    let order: Vec<String> = project(&model, now, zone)
+        .rows
+        .iter()
+        .map(|row| row.account_id.clone())
+        .collect();
+    // Ultra paced on its weekly window (0.35), Max on its 5-hour one (0.84),
+    // the disagreeing account on its 5-hour one (1.0).
+    assert_eq!(order, ["claude:ultra", "claude:max", "claude:disagree"]);
+    model.toggle_detail(now);
+    let view = project(&model, now, zone);
+    let (text, buffer) = frame(&view, 100);
+    writeln!(log, "{text}").expect("log");
+    let rows = table_lines(&text);
+    let ultra = rows
+        .iter()
+        .position(|line| line.contains("claude:ultra"))
+        .expect("the Ultra row");
+    assert!(
+        rows[ultra].contains("no 5h cap"),
+        "{} (log: {})",
+        rows[ultra],
+        log_path.display()
+    );
+    assert!(!text.contains("93%"), "the superseded window:\n{text}");
+    assert!(rows[ultra + 1].contains("anthropic · Ultra"), "{text}");
+    for line in [
+        "Verified: no 5-hour limit (usage API, 12m ago)",
+        "Pace: 0.35× ideal pace (weekly)",
+        "Weekly: 10% used",
+    ] {
+        assert!(text.contains(line), "the detail holds {line:?}:\n{text}");
+    }
+    assert_eq!(text.matches("no 5h cap").count(), 1, "{text}");
+    // The words are drawn muted, as the other placeholders are.
+    let theme = Theme::default();
+    let y = text.lines().position(|line| line.contains("claude:ultra")).expect("the row") as u16;
+    let cap: Vec<String> = "no 5h cap".chars().map(String::from).collect();
+    let x = (0..buffer.area.width.saturating_sub(9))
+        .find(|x| (0..9u16).all(|i| buffer[(x + i, y)].symbol() == cap[usize::from(i)]))
+        .unwrap_or_else(|| panic!("the cell is drawn:\n{text}"));
+    assert_eq!(buffer[(x, y)].fg, theme.muted, "the cell is muted");
+
+    // The disagreeing account's detail.
+    model.toggle_detail(now);
+    model.move_selection(2, now);
+    model.toggle_detail(now);
+    let (text, _) = frame(&project(&model, now, zone), 100);
+    assert!(text.contains("5-hour limit: signals disagree"), "{text}");
+    assert!(text.contains("5h: 60% used"), "{text}");
+    insta::assert_snapshot!("al48_no_five_hour_cap_100", frame(&view, 100).0);
 }
 
 // ---------------------------------------------------------------------------

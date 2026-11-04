@@ -1165,3 +1165,102 @@ describe('AccountLimitsDashboard view banner (AL41)', () => {
     expect(push.getAttribute('data-tone')).toBe('warning');
   });
 });
+
+describe('AccountLimitsDashboard accounts with no 5-hour limit (AL48)', () => {
+  const weekly = (used: number) =>
+    window({
+      window_kind: 'weekly',
+      used_percent: used,
+      reset_at_ms: NOW + 5 * DAY,
+      window_seconds: 604_800,
+    });
+  const NO_CAP_NAME = 'No 5-hour limit: verified account; the weekly limit is the only one';
+
+  it('draws "No 5h cap" in the 5h cell, with no bar, marker, share or ETA, and the plan and evidence', () => {
+    const accounts = [
+      // A hub that predates AL48 still sends the superseded 5-hour row.
+      account(
+        'claude:verified',
+        {
+          plan_tier: 'max_20x',
+          plan: { tier: 'ultra', label: 'Ultra', raw_tier: 'max_20x' },
+          five_hour_limit: {
+            state: 'absent',
+            verified: true,
+            evidence: {
+              signal: 'usage_api',
+              verdict: 'absent',
+              source: 'provider_api',
+              observed_at_ms: NOW - 12 * MINUTE,
+              device_id: 'device-a',
+            },
+          },
+        },
+        [window({ used_percent: 90, reset_at_ms: NOW + HOUR }), weekly(10)],
+      ),
+      account('claude:capped', { plan_tier: 'pro' }, [window({ used_percent: 30 }), weekly(10)]),
+    ];
+    renderDashboard(
+      toDashboardModel(accounts, 'underutilization', DEFAULT_FILTERS, NOW, UTC),
+      'underutilization',
+    );
+    const cap = screen.getByTestId('account-limits-5h-claude-verified-no-cap');
+    expect(cap.textContent).toBe('No 5h cap');
+    expect(cap.getAttribute('aria-label')).toBe(NO_CAP_NAME);
+    expect(cap.getAttribute('title')).toBe(NO_CAP_NAME);
+    expect(screen.getByRole('img', { name: NO_CAP_NAME })).toBe(cap);
+    const cell = cap.closest('td')!;
+    expect(cell.querySelector('[role="meter"], [role="progressbar"], meter, progress')).toBeNull();
+    expect(cell.textContent).not.toMatch(/\d+%|limit in|ok until reset|idle|limited/);
+    expect(screen.queryByTestId('account-limits-5h-claude-verified')).toBeNull();
+    expect(screen.queryByTestId('account-limits-5h-claude-verified-eta')).toBeNull();
+    expect(screen.queryByTestId('account-limits-5h-claude-verified-marker')).toBeNull();
+    // The weekly bar is drawn as before; the Resets-in cell's 5-hour side is a dash.
+    expect(screen.getByTestId('account-limits-weekly-claude-verified-meter')).toBeTruthy();
+    expect(screen.queryByTestId('account-limits-reset-claude-verified-rolling_5h')).toBeNull();
+    const resetDash = screen.getByTestId('account-limits-reset-claude-verified-rolling_5h-no-cap');
+    // No countdown to the superseded row's reset: the dash and its name only.
+    expect(resetDash.textContent).toBe(`5h —${NO_CAP_NAME}`);
+    // The capped account keeps its 5-hour bar.
+    expect(screen.getByTestId('account-limits-5h-claude-capped-meter')).toBeTruthy();
+    expect(screen.queryByTestId('account-limits-5h-claude-capped-no-cap')).toBeNull();
+    // The plan line by its renamed tier; the raw one without a served plan.
+    expect(screen.getByTestId('account-limits-plan-claude-verified').textContent).toBe(
+      'Claude · Ultra',
+    );
+    expect(screen.queryByTestId('account-limits-plan-claude-capped')).toBeNull();
+    expect(screen.getByTestId('account-limits-row-claude-capped').textContent).toContain('pro');
+    // The detail: the verdict with its evidence, the weekly pace, and no 5h meter.
+    screen.getByTestId('account-limits-toggle-claude-verified').click();
+    expect(screen.getByTestId('account-limits-five-hour-limit-claude-verified').textContent).toBe(
+      'Verified: no 5-hour limit (usage API, 12m ago)',
+    );
+    expect(screen.getByTestId('account-limits-pacing-claude-verified').textContent).toMatch(
+      /^Pace: \d+\.\d{2}× ideal pace \(weekly\)$/,
+    );
+    expect(screen.queryByTestId('limit-window-claude-verified-rolling_5h--percent')).toBeNull();
+  });
+
+  it('draws the 5-hour bar as before when the signals disagree, and says so in the detail', () => {
+    const accounts = [
+      account(
+        'claude:disagree',
+        { five_hour_limit: { state: 'unknown', reason: 'signals_disagree', verified: null } },
+        [window({ used_percent: 30 }), weekly(10)],
+      ),
+    ];
+    renderDashboard(
+      toDashboardModel(accounts, 'underutilization', DEFAULT_FILTERS, NOW, UTC),
+      'underutilization',
+    );
+    expect(screen.getByTestId('account-limits-5h-claude-disagree-meter')).toBeTruthy();
+    expect(screen.queryByTestId('account-limits-5h-claude-disagree-no-cap')).toBeNull();
+    screen.getByTestId('account-limits-toggle-claude-disagree').click();
+    expect(screen.getByTestId('account-limits-five-hour-limit-claude-disagree').textContent).toBe(
+      '5-hour limit: signals disagree',
+    );
+    expect(screen.getByTestId('account-limits-pacing-claude-disagree').textContent).toMatch(
+      /^5h pace: /,
+    );
+  });
+});

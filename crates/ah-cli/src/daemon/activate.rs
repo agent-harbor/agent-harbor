@@ -302,6 +302,12 @@ pub fn run_activate_installed_version(args: ActivationRequest) -> Result<()> {
     if let Some(version_id) = args.version_id.as_ref() {
         metadata.insert("version_id".to_string(), version_id.clone());
     }
+    // The daemon this activation hands over: clients apply the current build
+    // only to it (`ah_server::current_build::CurrentBuild::governs`).
+    metadata.insert(
+        ah_server::current_build::PID_FILE_METADATA_KEY.to_string(),
+        resolve_pid_file_path(args.pid_file.as_deref()).to_string_lossy().into_owned(),
+    );
 
     let publication = match args.storage_mode {
         InstalledVersionStorageMode::ExternalImmutable => {
@@ -407,9 +413,9 @@ pub fn run_activate_installed_version(args: ActivationRequest) -> Result<()> {
         match (current_restore, rollback) {
             (Ok(current_restore), Ok(rollback_pid)) => {
                 bail!(
-                    "activation failed after successor daemon takeover before publishing current pointer: {error}; {current_restore}; daemon rollback succeeded with pid {} and version {}",
+                    "activation failed after successor daemon takeover before publishing current pointer: {error}; {current_restore}; daemon rollback succeeded with pid {} from {}",
                     rollback_pid.pid,
-                    rollback_pid.version
+                    restored_root_display(previous_current_runtime.as_ref())
                 );
             }
             (Ok(current_restore), Err(rollback_error)) => {
@@ -419,9 +425,9 @@ pub fn run_activate_installed_version(args: ActivationRequest) -> Result<()> {
             }
             (Err(current_restore_error), Ok(rollback_pid)) => {
                 bail!(
-                    "activation failed after successor daemon takeover before publishing current pointer: {error}; {current_restore_error}; daemon rollback succeeded with pid {} and version {}",
+                    "activation failed after successor daemon takeover before publishing current pointer: {error}; {current_restore_error}; daemon rollback succeeded with pid {} from {}",
                     rollback_pid.pid,
-                    rollback_pid.version
+                    restored_root_display(previous_current_runtime.as_ref())
                 );
             }
             (Err(current_restore_error), Err(rollback_error)) => {
@@ -695,4 +701,15 @@ fn previous_runtime_gc_root(current: &ah_activation_store::CurrentRuntime) -> Op
         .get("runtime_gc_root")
         .or_else(|| current.metadata.get("runtime_pin"))
         .map(PathBuf::from)
+}
+
+/// The installed-version root a rollback restored, for its report. The PID
+/// file's `version` would not say which generation it is: it is the payload
+/// identity (`super::own_payload_version`), whose display version is often the
+/// same for both generations and whose rest is hundreds of characters.
+fn restored_root_display(previous_current: Option<&ah_activation_store::CurrentRuntime>) -> String {
+    previous_current.map_or_else(
+        || "an unknown root".to_string(),
+        |current| current.root.display().to_string(),
+    )
 }

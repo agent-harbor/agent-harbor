@@ -110,8 +110,12 @@ Every `--json` answer, and the first NDJSON event of a watch, carries `view`
 
 `origin` is `hub`, `local_fallback`, `local` (`--local`) or `local_only` (no hub
 configured). `reason` comes from a fixed vocabulary (`unreachable`, `timeout`,
-`refused`, `unavailable`, `unsupported`, `forced_local`, `not_configured`),
-never from response text. `hub` is the catalog name, never its URL.
+`refused`, `unavailable`, `unsupported`, `forced_local`, `not_configured`, and
+from AL49, for a hub whose catalog entry names several addresses,
+`all_addresses_unreachable` and `all_addresses_timeout`), never from response
+text. `hub` is the catalog name, never its URL or any of its addresses. A hub
+answering through one of its `fallback_urls` is `origin: hub`, with no line
+(`specs/Account-Limits-Dashboard.md` § "As implemented (AL49)").
 
 ## ah account-limits
 
@@ -198,13 +202,15 @@ amp:main            -          -          -             -             no limit s
 ```
 
 - **ACCOUNT** is `<agent>:<name>`, then the plan when one is known (with the
-  `Family · Tier` of the subscription model when it is served).
+  `Family · Tier` of the subscription model when it is served; for Claude,
+  from AL48, `Pro`, `Max`, `Ultra` or `Max or Ultra`).
 - **5H** and **WEEKLY** are the account-wide `rolling_5h` and `weekly` windows:
   the used share and how it compares with the ideal-burn marker
   (`expected_pct`): `under` at or below it, `over` above it, `full` for a
   depleted window (limited, or 100 % used). A window whose reset passed since it
   was observed reads `0% (reset, not observed since)`. `—` is no data yet, `-` a
-  window the account does not have.
+  window the account does not have. An account whose 5-hour limit is absent
+  (a verified Ultra account, AL48) reads `no 5h cap` in 5H.
 - **RESETS IN** is the time to the 5-hour reset, then to the weekly one (the
   WebUI's "Resets in"); `-` for a side with no reset ahead.
 - **RESETS** is the banked-reset reading's label (`3 banked`, `1 available`,

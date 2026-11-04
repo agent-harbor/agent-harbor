@@ -1,0 +1,76 @@
+#+TITLE: Account selection still reads a verified Ultra account's superseded 5-hour window, so it ranks the account on a limit that no longer applies
+
+* Issue
+  :PROPERTIES:
+  :status: open (routed to the credential-acquisition and account-selection campaign; proposed text in specs/Credentials-Management.md, "Proposed by account-limits AL48")
+  :recorded: 2026-11-03
+  :observed_in: agent-harbor @ fadea0ad592 (code read, not a measured run)
+  :area: crates/ah-credentials/src/selection.rs (five_hour_risk_score, the 5-hour admission inputs), crates/ah-credentials/src/claude_rotation.rs (pick_claude_account, RotationReadings::five_hour_used_percent), the LimitSnapshotSource readers of account_limit_windows
+  :END:
+
+* Observed
+
+  This is inferred from the code, not measured: no verified Ultra account was observed.
+
+  The operator relayed an Anthropic announcement on 2026-11-03 (@claudeai, 2026-10-30, with
+  secondary reports). A verified Ultra account (formerly Max 20x) has no 5-hour limit. An
+  unverified one keeps a temporary 5-hour cap. Max (formerly Max 5x) keeps its 5-hour cap.
+  Weekly caps are unchanged.
+
+  Account-limits AL48 now records when an account's 5-hour limit is absent: a marker row in
+  =account_limit_windows= (=window_kind= =other=, scope =five_hour_limit/api= or
+  =five_hour_limit/page=). It also stops serving the account's account-wide =rolling_5h= row when
+  the state is absent. The row itself stays in the store, as it was last read before verification.
+
+  Selection reads that row directly:
+  - =five_hour_risk_score= in =selection.rs= reads =candidate.limits.rolling_5h= (its
+    =remaining_fraction=);
+  - the 5-hour admission stage (=MAS-INV1= / =MAS-INV2=) reads the same window;
+  - =pick_claude_account= (=ah accounts rotate=) ranks on =five_hour_used_percent=.
+
+  None of them knows about the marker. A verified Ultra account is therefore still ranked, and
+  could be refused by admission, on a 5-hour share that Anthropic no longer enforces. A stale high
+  share makes it look exhausted. A stale low share hides that it has no 5-hour term at all. That
+  same account is the one with the most burst capacity for heavy or parallel sessions.
+
+* Expected
+
+  Not specified in the selection policy. Proposed: the text appended to
+  =specs/Credentials-Management.md= under "Proposed by account-limits AL48: accounts with no 5-hour
+  limit (for the account-selection campaign to adopt)".
+
+  In short:
+  - an absent 5-hour limit has no 5-hour term (no =five_hour_risk=, no admission constraint) and
+    is neither a 0 % nor a 100 % window;
+  - the weekly terms bind alone;
+  - such an account is preferred for heavy and multi-slot launches while its weekly share allows;
+  - =unknown= (including signals that disagree) stays as today.
+
+  The account-limits side is specified in =specs/Account-Limits-Dashboard.md= § "Accounts with no
+  5-hour limit (AL48, operator 2026-11-03)", including the derivation
+  =ah_account_limits::five_hour_limit_state= that a selection reader can apply to the stored rows.
+
+* Evidence
+
+  - =crates/ah-credentials/src/selection.rs=, =five_hour_risk_score=: reads
+    =candidate.limits.rolling_5h= with no other condition.
+  - =crates/ah-credentials/src/claude_rotation.rs=, =pick_claude_account= and
+    =RotationReadings::five_hour_used_percent=.
+  - =crates/ah-account-limits/src/five_hour_limit.rs= (AL48): the marker rows and the derivation.
+
+* Suggested direction
+
+  Selection's =LimitSnapshotSource= can drop the account-wide =rolling_5h= window of an account
+  whose =five_hour_limit_state= is absent, for =anthropic= accounts. That needs only a read of the
+  two marker rows beside the windows it already reads. The trade-off is that the facts are
+  unconfirmed until AL48's live step (spec Open Question 25). The derivation is conservative:
+  disagreeing signals, or a shape it does not know, read as =unknown=, never =absent=. So adopting
+  it before the live step risks only keeping today's behavior.
+
+  The alternative is to wait for the live step and Open Question 25 before changing selection.
+
+* Related
+
+  - =milestones/2026-10-21-Account-Limits-Dashboard.milestones.org= AL48 (and AL38, =ah accounts rotate=).
+  - =specs/Credentials-Management.md= § Multi-Account Selection Policy, § Five-hour admission.
+  - =specs/Account-Limits-Dashboard.md= Open Question 25.

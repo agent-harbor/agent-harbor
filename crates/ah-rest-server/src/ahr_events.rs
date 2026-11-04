@@ -17,17 +17,21 @@
 //! This file is separate from `recording.ahr` (PTY output managed by the
 //! recorder process) to avoid cross-process coordination.
 
+use ah_config_types::session_trust::SessionTrustClass;
 use ah_core::EventStoragePolicy;
-use ah_recorder::format::{EVENT_TAG_SESSION_INFO, RecAgentEvent, Record, session_event_kind_tag};
+use ah_recorder::format::{
+    EVENT_TAG_AGENT_MESSAGE, EVENT_TAG_SESSION_INFO, RecAgentEvent, Record, session_event_kind_tag,
+};
 use ah_recorder::reader::AhrReader;
 use ah_recorder::writer::{AhrWriter, WriterConfig, now_ns};
 use ah_rest_api_contract::SessionEvent;
+use ah_third_party_sinks::ahr_event_stream::event_stream_payload;
 use anyhow::{Context, Result};
 use fs2::FileExt;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use tracing::{debug, trace, warn};
 
 const DELIVERY_OPERATION_ID_FIELD: &str = "_ah_delivery_operation_id";
@@ -387,7 +391,7 @@ impl AhrEventWriterRegistry {
             }
         };
 
-        let record = session_event_to_record(event, event_idx);
+        let record = session_event_to_record(event, event_idx, session_id);
 
         let mut writer_guard = writer.lock().map_err(|e| {
             anyhow::anyhow!("AHR writer lock poisoned for session {}: {}", session_id, e)
@@ -443,7 +447,7 @@ impl AhrEventWriterRegistry {
             .with_context(|| format!("flushing AHR before idempotence scan for {session_id}"))?;
 
         let events_path = events_ahr_path(&self.recordings_dir, session_id);
-        let expected_payload = serde_json::to_vec(event)?;
+        let expected_payload = session_event_payload(event, event_idx, session_id);
         let expected_tag = session_event_kind_tag(event);
         let mut existing: Option<(u8, Vec<u8>)> = None;
         let mut matching_index_count = 0_usize;
@@ -480,7 +484,7 @@ impl AhrEventWriterRegistry {
         }
 
         writer_guard
-            .append_record(session_event_to_record(event, event_idx))
+            .append_record(session_event_to_record(event, event_idx, session_id))
             .with_context(|| {
                 format!("appending event {event_idx} to AHR for session {session_id}")
             })?;
@@ -513,7 +517,19 @@ impl AhrEventWriterRegistry {
         let _file_lock = self.lock_session_events(session_id)?;
         let operation_event_index = u64::try_from(operation_event_index)
             .context("delivery operation event index exceeds AHR metadata")?;
-        let expected_payload = delivery_event_payload(event, operation_id, operation_event_index)?;
+        // `preferred_event_idx` rather than the index this record may end up at:
+        // the payload has to be rebuildable from the caller's arguments alone,
+        // because the identity scan below compares a stored payload against a
+        // freshly built one. The index the record is finally written at is
+        // carried by the `RecAgentEvent` header, which is where every reader
+        // takes it from.
+        let expected_payload = delivery_event_payload(
+            event,
+            preferred_event_idx,
+            session_id,
+            operation_id,
+            operation_event_index,
+        )?;
         let expected_tag = session_event_kind_tag(event);
         let writer = self.get_or_create_writer(session_id)?;
         let mut writer_guard = writer.lock().map_err(|error| {
@@ -995,26 +1011,101 @@ impl AhrEventWriterRegistry {
     }
 }
 
+/// This process's session trust class, resolved once from the
+/// executor-propagated environment marker.
+///
+/// # Why the environment and not a parameter
+///
+/// Because the class is **fixed at launch** and the registry is per *server*
+/// while the class is per *session* — threading it through
+/// `AhrEventWriterRegistry::new` would put a per-session fact in a per-server
+/// value and would still have to come from somewhere. The marker
+/// (`ah_config_types::session_trust::THIRD_PARTY_GRANT_ENV`) exists for exactly
+/// this: its own doc comment says it is "one spelling, in one place" because
+/// unrelated call sites read it, and `llm-api-proxy` already resolves its class
+/// the same way.
+///
+/// `SessionTrustClass::from_env` is **fail-safe**: anything other than an
+/// explicitly falsy or absent marker reads as a grant, so a marker whose
+/// spelling drifts errs toward the stricter class rather than toward recording
+/// payloads.
+///
+/// Resolved once rather than per record: a class that could change between two
+/// records of one session would make the stream half-redacted, which is worse
+/// than either consistent answer.
+fn process_session_trust_class() -> &'static SessionTrustClass {
+    static CLASS: OnceLock<SessionTrustClass> = OnceLock::new();
+    CLASS.get_or_init(SessionTrustClass::from_env)
+}
+
+/// The AHR event-stream payload for one `SessionEvent`.
+///
+/// **The one funnel.** Every payload this module writes, and every payload it
+/// builds to *compare* against one already on disk, comes from here — see
+/// [`AhrEventWriterRegistry::write_event_once`], whose idempotence scan would
+/// raise a hard integrity error if the two disagreed.
+///
+/// TPWI **M29** unit D2: the payload is built through
+/// `ah_third_party_sinks::ahr_event_stream::event_stream_payload`, so the
+/// `ahr_event_stream` plane's boundary is on the write path rather than beside
+/// it. For a trusted-local session the bytes are `serde_json::to_vec(event)`
+/// exactly as before; for a session under a third-party grant they are the
+/// event's tag, index, correlation digest, length and SHA-256 — which is the
+/// *metadata/hash-only* construction
+/// `platform/specs/Third-Party-Web-Integration.md` §"Data handling, no-store,
+/// and redaction" permits, and which supplies the thing that section recorded as
+/// missing — "a tag type on a third-party payload whose only constructor takes
+/// the trust class".
+///
+/// It closes **this** writer and says so narrowly: other crates append AHR
+/// agent-event records without coming through here and serialize the event
+/// themselves (`ah-tui`'s `write_session_event_record`, `ah-recorder`'s PTY
+/// link-span and passthrough writers), so the published bullet reads PARTIALLY
+/// ENFORCED and names them.
+fn session_event_payload(event: &SessionEvent, event_idx: u32, session_id: &str) -> Vec<u8> {
+    let serialized = serde_json::to_vec(event).unwrap_or_else(|_| b"{}".to_vec());
+    event_stream_payload(
+        process_session_trust_class(),
+        session_event_kind_tag(event),
+        event_idx,
+        session_id,
+        &serialized,
+    )
+}
+
 /// Convert a `SessionEvent` to an AHR `Record`.
 ///
-/// Serializes the full `SessionEvent` as JSON in the payload for maximum
-/// fidelity. The event_kind_tag enables fast filtering without deserializing.
-fn session_event_to_record(event: &SessionEvent, event_idx: u32) -> Record {
+/// The payload comes from [`session_event_payload`]: the full serialized
+/// `SessionEvent` for a trusted-local session, and a redaction-by-construction
+/// summary for a session under a third-party grant. The `event_kind_tag` is
+/// unchanged in both cases, so every reader that filters on the tag before
+/// decoding keeps working.
+fn session_event_to_record(event: &SessionEvent, event_idx: u32, session_id: &str) -> Record {
     let tag = session_event_kind_tag(event);
-    let payload = serde_json::to_vec(event).unwrap_or_else(|_| b"{}".to_vec());
+    let payload = session_event_payload(event, event_idx, session_id);
 
     Record::AgentEvent(RecAgentEvent::new(now_ns(), event_idx, tag, payload))
 }
 
 fn delivery_event_payload(
     event: &SessionEvent,
+    event_idx: u32,
+    session_id: &str,
     operation_id: &str,
     operation_event_index: u64,
 ) -> Result<Vec<u8>> {
-    let mut value = serde_json::to_value(event)?;
+    // TPWI M29 unit D2: the SAME funnel as the ordinary event path, so the
+    // delivery projection is not a second writer that escapes the boundary.
+    // The two reserved fields are inserted AFTER the redaction, into whichever
+    // JSON object it produced — the serialized event for a trusted-local
+    // session, the summary for a granted one — so `delivery_event_identity`
+    // reads them back in both classes and the identity scan is unaffected.
+    let payload = session_event_payload(event, event_idx, session_id);
+    let mut value = serde_json::from_slice::<serde_json::Value>(&payload)
+        .context("the AHR event-stream payload is not JSON")?;
     let object = value
         .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("serialized SessionEvent is not a JSON object"))?;
+        .ok_or_else(|| anyhow::anyhow!("the AHR event-stream payload is not a JSON object"))?;
     object.insert(
         DELIVERY_OPERATION_ID_FIELD.to_string(),
         serde_json::Value::String(operation_id.to_string()),
@@ -1116,12 +1207,19 @@ pub fn visit_session_events(
     Ok(count)
 }
 
-/// Visit only session-info [`SessionEvent`] records in an AHR events file.
+/// Visit only session-info [`SessionEvent`] records in an AHR events file,
+/// and the session's `error` events.
 ///
 /// Session list/status surfaces only need lifecycle and orchestration metadata.
 /// Filtering by the binary event-kind tag before JSON deserialization avoids
 /// replaying large tool/log payloads when a directory contains many historic
 /// recordings. Full event replay should continue using [`visit_session_events`].
+///
+/// An `error` event is tagged as an agent message, among the payloads the tag
+/// filter exists to skip, but it is what a listed session's `failure_reason`
+/// comes from (`specs/REST-Service/API.md` § "List Sessions"), and a session
+/// has few of them. So an agent-message payload is decoded when it begins as
+/// an `error` event does ([`is_error_event_payload`]), and no other one is.
 pub fn visit_session_info_events(
     events_ahr_path: &Path,
     mut visit: impl FnMut(SessionEvent),
@@ -1144,7 +1242,9 @@ pub fn visit_session_info_events(
     let mut session_info_count = 0;
     let agent_event_count = reader
         .visit_agent_event_records(|_ts_ns, _event_idx, event_kind_tag, payload| {
-            if event_kind_tag != EVENT_TAG_SESSION_INFO {
+            if event_kind_tag != EVENT_TAG_SESSION_INFO
+                && !(event_kind_tag == EVENT_TAG_AGENT_MESSAGE && is_error_event_payload(payload))
+            {
                 return Ok(());
             }
             match serde_json::from_slice::<SessionEvent>(payload) {
@@ -1177,6 +1277,16 @@ pub fn visit_session_info_events(
     );
 
     Ok(agent_event_count)
+}
+
+/// Whether an AHR payload is, by its first bytes, a JSON `SessionEvent::Error`.
+///
+/// `SessionEvent` is internally tagged (`#[serde(tag = "type")]`), and serde
+/// writes the tag before the variant's fields, so every payload a writer
+/// serialized from an `error` event starts with exactly this prefix. A cheap
+/// pre-filter, not a decoder: the payload is still deserialized afterwards.
+fn is_error_event_payload(payload: &[u8]) -> bool {
+    payload.starts_with(br#"{"type":"error","#)
 }
 
 /// Count all agent-event records in an AHR events file without decoding their
@@ -1652,6 +1762,50 @@ mod tests {
         assert_eq!(statuses, vec![SessionStatus::Running]);
     }
 
+    /// A listed session's `failure_reason` comes from its `error` events
+    /// (`specs/REST-Service/API.md` § "List Sessions"), which are tagged as
+    /// agent messages: the session-info visitor decodes them, and still no
+    /// other agent message (an error-level log included).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn session_info_visitor_also_yields_error_events() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("events.ahr");
+        let events = [
+            SessionEvent::status(SessionStatus::Running, 1),
+            SessionEvent::thought("thinking".into(), None, 2),
+            SessionEvent::log(
+                ah_rest_api_contract::SessionLogLevel::Error,
+                "stderr line".into(),
+                None,
+                3,
+            ),
+            SessionEvent::error("agent exited with status 1".into(), 4),
+            SessionEvent::status(SessionStatus::Failed, 5),
+        ];
+        let mut writer = AhrWriter::create(&path, WriterConfig::default()).unwrap();
+        for (index, event) in events.iter().enumerate() {
+            writer
+                .append_record(Record::AgentEvent(RecAgentEvent::new(
+                    now_ns(),
+                    index as u32,
+                    session_event_kind_tag(event),
+                    serde_json::to_vec(event).unwrap(),
+                )))
+                .unwrap();
+        }
+        writer.finalize().unwrap();
+
+        let mut visited = Vec::new();
+        let count = visit_session_info_events(&path, |event| visited.push(event)).unwrap();
+        assert_eq!(count, events.len());
+        assert_eq!(
+            visited,
+            vec![events[0].clone(), events[3].clone(), events[4].clone()],
+            "the visitor yields lifecycle events and error events, and no other agent message"
+        );
+    }
+
     /// Fleet-Session-Archive.md §3: a re-import truncates an imported
     /// session's recording. A writer that another registry (another REST
     /// process sharing the recordings directory) cached still holds the
@@ -1677,7 +1831,7 @@ mod tests {
                 None,
                 u64::from(event_idx),
             );
-            session_event_to_record(&event, event_idx)
+            session_event_to_record(&event, event_idx, "imported")
         };
 
         first

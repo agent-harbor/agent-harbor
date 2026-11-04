@@ -19,19 +19,19 @@ mic ─► Silero VAD + Smart Turn v3 ─┬─► talker (Realtime WS) ──�
 
 ## As built
 
-| File              | What it does                                                                                                                                                                                                                                                                                                    |
-| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `conductor.py`    | CLI, the `Conductor` (state, fan-out, barge-in, brain loop, note delivery), file-mode driver, summary                                                                                                                                                                                                           |
-| `turns.py`        | Silero VAD + Smart Turn v3 (the ONNX models bundled in `pipecat-ai`, driven directly, CPU), pre-roll                                                                                                                                                                                                            |
-| `talkers.py`      | `RealtimeTalker` (our Realtime subset, and OpenAI's GA dialect), `GeminiTalker` (Gemini Live), one normalized event stream                                                                                                                                                                                      |
-| `stt.py`          | `POST /v1/audio/transcriptions` client, or MLX Whisper in-process                                                                                                                                                                                                                                               |
-| `brain_client.py` | The brain protocol (below)                                                                                                                                                                                                                                                                                      |
-| `transcripts.py`  | When a partial transcript is stable, and how the final one differs from it ("Early partials")                                                                                                                                                                                                                   |
-| `scheduler.py`    | When a note may be spoken (pure logic)                                                                                                                                                                                                                                                                          |
-| `audio_io.py`     | PortAudio mic/speaker (`sounddevice`), a droppable playback buffer, file-mode clock, stereo recorder                                                                                                                                                                                                            |
-| `timeline.py`     | The live timeline                                                                                                                                                                                                                                                                                               |
-| `fake_talker.py`  | A Realtime-subset server with canned replies (`say -o` audio), honours text injection, cancel and truncate; `--dialect ga` speaks OpenAI's event names                                                                                                                                                          |
-| `tests/`          | Protocol handling (both dialects against the fake, Gemini against a mock exchange), note scheduling, conductor flow, brain prompts/parsing, early partials against the real brain process (`test_brain_amend.py`, a scripted ACP agent), the brain's latency breakdown; live cloud tests (skipped without keys) |
+| File              | What it does                                                                                                                                                                                                                                                                                                                                                                     |
+| ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `conductor.py`    | CLI, the `Conductor` (state, fan-out, barge-in, brain loop, note delivery), file-mode driver, summary                                                                                                                                                                                                                                                                            |
+| `turns.py`        | Silero VAD + Smart Turn v3 (the ONNX models bundled in `pipecat-ai`, driven directly, CPU) on a worker thread, as a gate or a veto ("Turn end: gate or veto"), pre-roll                                                                                                                                                                                                          |
+| `talkers.py`      | `RealtimeTalker` (our Realtime subset, and OpenAI's GA dialect), `GeminiTalker` (Gemini Live), one normalized event stream                                                                                                                                                                                                                                                       |
+| `stt.py`          | `POST /v1/audio/transcriptions` client, or MLX Whisper in-process                                                                                                                                                                                                                                                                                                                |
+| `brain_client.py` | The brain protocol (below)                                                                                                                                                                                                                                                                                                                                                       |
+| `transcripts.py`  | When a partial transcript is stable, and how the final one differs from it ("Early partials")                                                                                                                                                                                                                                                                                    |
+| `scheduler.py`    | When a note may be spoken (pure logic)                                                                                                                                                                                                                                                                                                                                           |
+| `audio_io.py`     | PortAudio mic/speaker (`sounddevice`), a droppable playback buffer, file-mode clock, stereo recorder                                                                                                                                                                                                                                                                             |
+| `timeline.py`     | The live timeline                                                                                                                                                                                                                                                                                                                                                                |
+| `fake_talker.py`  | A Realtime-subset server with canned replies (`say -o` audio), honours text injection, cancel and truncate; `--dialect ga` speaks OpenAI's event names                                                                                                                                                                                                                           |
+| `tests/`          | Protocol handling (both dialects against the fake, Gemini against a mock exchange), note scheduling, conductor flow, brain prompts/parsing, early partials against the real brain process (`test_brain_amend.py`, a scripted ACP agent), the brain's latency breakdown, Smart Turn off the loop as gate and veto (`test_turn_modes.py`); live cloud tests (skipped without keys) |
 
 Per user turn:
 
@@ -41,8 +41,11 @@ Per user turn:
    user actually heard is estimated from the played audio. Then the turn's
    audio (with 0.5 s pre-roll) streams to the talker as
    `input_audio_buffer.append` (resampled to 24 kHz; Gemini gets 16 kHz).
-2. VAD pause → Smart Turn judges the audio so far; "incomplete" keeps the
-   turn open, "complete" (or 3 s of silence) ends it.
+2. VAD pause → Smart Turn judges the audio so far, on its worker thread
+   while the audio keeps streaming. With `--smart-turn gate` (the default)
+   "incomplete" keeps the turn open and "complete" (or 3 s of silence) ends
+   it; with `--smart-turn veto` the pause ends the turn at once and
+   "incomplete" retracts that end ("Turn end: gate or veto" below).
 3. Turn end, in parallel: `input_audio_buffer.commit` + `response.create`
    to the talker, and the turn's 16 kHz audio to STT.
 4. STT text goes to the brain once the user has finished (a turn split by a
@@ -51,7 +54,8 @@ Per user turn:
    already answered. One brain request at a time; anything that happens
    meanwhile goes with the next one.
 5. A note from the brain waits in the scheduler until the user is not
-   speaking and has no turn open, the talker is idle (nothing requested,
+   speaking and has no turn open (with `--smart-turn veto`, nor a turn end
+   Smart Turn may still retract), the talker is idle (nothing requested,
    generating or playing), and both have been quiet for `--note-grace`
    (0.6 s). Then it is inserted as `conversation.item.create` (role
    `system` by default, `--note-role user`), text
@@ -68,6 +72,108 @@ response is still winding down is deferred until that response ends (and
 retried if the talker refuses it); late audio of cancelled responses is
 dropped; playback stalls (a talker streaming slower than real time) are
 reported, not mistaken for the end of the reply.
+
+## Turn end: gate or veto
+
+`turns.TurnDetector` (`--smart-turn off | gate | veto`, `--vad-stop-secs`,
+`--turn-fallback-secs`). Smart Turn never runs on the event loop: at the
+VAD pause the turn's audio (from 0.5 s plus the VAD's start window before
+speech was reported, as Pipecat builds it, at most 8 s) is copied and handed
+to a one-thread worker (`SmartTurnWorker`); frames keep going to the VAD and
+to the talker while it runs, and the verdict is applied, under the same lock
+as the frames' events, the moment it is ready (`TurnDetector.listener` →
+`Conductor._verdict`). The ONNX model releases the GIL while it runs, so a
+thread is enough; the bench measures the event loop's lag during real
+inference (`../latency/README.md` "Turn end").
+
+- **off**: every VAD pause ends the turn.
+- **gate**: a pause starts a judgement; "complete" ends the turn,
+  "incomplete" keeps it open. Speech that resumes before the verdict makes
+  it stale (ignored). After `--turn-fallback-secs` (3 s) of silence the turn
+  ends whatever Smart Turn said. This does NOT behave identically to
+  the inline gate VMP-M2 measured (`turns.py` at c580f4809 and fadea0ad5),
+  which awaited Pipecat's analyzer at the pause:
+  - The judged audio differs by a frame at each end. On the same VAD
+    script, with speech reported at frame 40 and the pause at frame 60,
+    the inline gate judged frames 6-59 and this one judges 5-60. It
+    includes the pause frame (the inline gate appended it only after the
+    verdict) and one more pre-speech frame: 35 frames before the speech
+    report, counted in frames, where Pipecat's wall-clock window of 0.7 s
+    left out the 35th frame back at real-time pacing. After a Smart Turn
+    end the next turn's audio starts at the frame after the judged pause;
+    the inline gate's restarted at the pause frame itself.
+  - The verdicts can differ. Offline on the same Silero VAD states with
+    the real model (`../latency/gate_compare.py`), dropping only the pause
+    frame flips 7 of 94 verdicts on VMP-M4's 50 utterances at VAD stop
+    0.2 s, 7 of 86 at 0.4 s and 4 of 76 at 0.6 s; the inline gate itself
+    makes different decisions in 7, 7 and 5 of the 50. On the VMP-M2/M3/M5
+    utterances no decision changes, but probabilities move by up to 0.12
+    (`long.wav`'s mid-sentence pause: 0.882 inline, 0.765 now).
+  - The pause frame and the frames that arrive while Smart Turn runs (its
+    step is about 33 ms, so one or two 20 ms frames) now go to the talker
+    and to STT's turn audio before the commit; the inline gate sent no
+    frame after the pause of a turn it ended.
+    `../latency/tests/test_gate_compare.py` pins both gates' segments, so a
+    change to either is deliberate. The fallback is the same 3 s of silence,
+    counted in frames.
+- **veto**: the pause ends the turn at once ("provisional"): commit and
+  `response.create` go to the talker as for any turn end, but STT waits.
+  Then:
+  - "complete" confirms it (`turn_confirmed`): STT runs on the turn's audio
+    and the rest goes on as after any turn end;
+  - "incomplete", or speech that resumes before the verdict, **retracts** it
+    (`turn_retracted`). The reply it started is cancelled, whatever state it
+    is in: a reply not yet started is cancelled as soon as the talker starts
+    it; one being generated gets `response.cancel` and its later audio is
+    dropped; one already playing stops at once, as at a barge-in (the
+    talker is told what was played, `conversation.item.truncate`, and the
+    brain later gets what was heard). The turn re-opens: it is the same turn
+    (its number, its audio), the audio since the pause is streamed after all,
+    Gemini gets a new `activityStart` (which stops its reply), and the
+    Realtime input buffer is cleared for the rest. The next pause ends the
+    turn provisionally again; the talker then has two user items and answers
+    them together. A turn retracted while the user stays silent ends by the
+    silence fallback (not provisional: it cannot be retracted). STT and the
+    brain only ever see the whole turn.
+  - What the user hears: normally nothing of the cancelled reply. Smart Turn
+    answers 30-40 ms after the pause on m4, while our talker's first audible
+    audio comes at least 0.6 s after `response.create` (VMP-M3). Only a
+    verdict later than that would let the start of the reply be heard and cut,
+    exactly like a barge-in. What a retraction always costs is one started
+    and cancelled talker response (its prefill work).
+
+The report has, per turn, `turn_end_how` (`pause, Smart Turn may veto` for
+a provisional end), `turn_confirmed` and `retractions` (when, how, the lag
+after the provisional end, the reply's state then: `requested`,
+`generating`, `playing`, `played`; audio received and heard); the events
+log has `smart_turn_submitted`, `smart_turn_verdict` (p, inference seconds,
+outcome: complete, incomplete, confirmed, vetoed, stale), `turn_confirmed`
+and `turn_retracted`.
+
+Chosen turn-end configuration: `vad0.6-veto` (`--vad-stop-secs 0.6 --smart-turn veto`), provisional: its latency is diagnostic until the bench's idle-m4 runs land ([../latency/results/2026-11-03-m4-turn-end.md](../latency/results/2026-11-03-m4-turn-end.md); `../latency/README.md` "Turn end").
+
+Why. On 50 `say` utterances with 44 mid-sentence pauses no configuration
+met the bounds fixed before the runs (false cut-offs ≤ 10 %, fallback ends
+≤ 10 %): Smart Turn v3 called 30-57 % of the pauses complete. The
+criterion's rule for that case (lowest false cut-off plus fallback rate,
+then the lower median latency, compared exactly) gives VAD stop 0.6 s with
+Smart Turn: 13 of 44 pauses cut (none of the 300 and 500 ms ones), 3 of 50
+turns ending only by the 3 s fallback, against 20/44 and 2/50 at 0.4 s and
+25/44 and 6/50 at 0.2 s. Gate and veto make the same decisions there, so
+both have the same rate, 0.355 (0.295 + 0.06). Picking veto over gate rests
+only on the latency, and that is diagnostic: veto ends the turn 33 ms sooner
+(median 0.62 s against 0.65 s after the true end of speech, at m4 load
+3.7-9.1). Its 16 retractions all came 32-37 ms after the provisional end,
+long before the talker's first audible audio. The cost of the 0.6 s window
+is 0.4 s more than 0.2 s on every turn.
+
+The default stays `--smart-turn gate --vad-stop-secs 0.2` for now: the
+VMP-M3 and VMP-M5 benches still have runs to take, and changing the default
+under them would mix two turn-end gates in one export. Since the gate
+itself is not the inline gate VMP-M2 measured (above), their resumed runs
+come from a worktree at c580f4809, the inline gate, not from this code
+(VMP-M4 in the milestone file has the policy). Switch the default once
+they and this choice's idle latency have landed.
 
 ## The brain protocol
 
@@ -121,8 +227,18 @@ agent that a new conversation began (the agent session outlives conductor
 runs and would otherwise skip questions it already answered).
 
 An `amends` request does not queue behind the one it names. The brain marks
-that request superseded at once: if it is still waiting, it never runs; if
-it is running, the brain sends `session/cancel` for its turn (only if that
+that request superseded at once: if it is still waiting, it never runs, and
+the context it carried (everything but the partial words the amend
+corrects: screen readings, what the talker said, note fates) goes to the
+agent with the amending request instead, ahead of its own events, so it is
+delivered exactly once (`carried_events` in the brain's trace). That
+includes what the waiting request had itself carried over from one it
+amended, so a chain of amends delivers each event once. If the waiting
+request had itself stopped a running turn, the agent was never told so, and
+the amending prompt tells it instead (once, `stopped` in the trace): reuse
+the work only if both amends were `"extends"`, otherwise drop it. If
+it is running, nothing is carried from it (its prompt has already reached
+the agent); the brain sends `session/cancel` for its turn (only if that
 turn is the one in flight), its stream ends with `status: "superseded"` and
 no note, and the amending prompt tells the agent its work on the partial was
 stopped (with `"change": "extends"`: reuse what it found; `"differs"`: drop
@@ -217,7 +333,10 @@ request, before that turn's user event, and only the newest one. The talker
 gets the item only while the user is silent and the talker idle (no reply
 requested, generating or playing): not mid-reply, and not during the user's
 turn (the talker would prefill it after the user's audio, on the reply's
-path). It waits until then, and a newer reading replaces it. A reading
+path). With `--smart-turn veto`, a turn end Smart Turn may still retract
+counts as the user's turn, as it does for brain notes: the verdict may
+re-open the turn, and the item would then sit inside it. It waits until
+then, and a newer reading replaces it. A reading
 whose item equals the last one queued is not sent again (`unchanged`), nor
 is a reading whose content (everything but the trigger) equals the last one
 the brain was given.
@@ -324,7 +443,12 @@ seconds since its end of speech, and the event:
 ```
 
 Other events: `speech again: same turn` (a pause Smart Turn judged
-incomplete), `interrupted: talker stops (1.5s of its reply was heard)`,
+incomplete), `pause (0.2s of silence): turn ends -> talker (Smart Turn may
+still veto; STT once it stands)`, `turn end stands (smart turn, p=0.97, 33
+ms after it) -> STT`, `turn end withdrawn (Smart Turn says the user is not
+done, p=0.08, 33 ms after it): reply cancelled, nothing of the reply was
+heard; the turn goes on` (`--smart-turn veto`), `Smart Turn's verdict
+(p=…) came too late to count`, `interrupted: talker stops (1.5s of its reply was heard)`,
 `talker was cut off; it had generated …, the user heard ~…`, `the user went
 on before the talker spoke` (a turn that ended too early: the pending reply
 is cancelled and the talker answers both parts), `talker still stopping its
@@ -359,6 +483,7 @@ only the VAD's.
 | `talker_first_append`, `talker_last_append`              | first and last audio batch sent; every batch is in `talker_appends`          |
 | `vad_eos`, `vad_pause`                                   | the VAD's end-of-speech estimate; its pause event (after `--vad-stop-secs`)  |
 | `turn_complete`                                          | end of turn (Smart Turn, its probability in `smart_turn_p`, or the pause)    |
+| `turn_confirmed`                                         | `--smart-turn veto`: when Smart Turn confirmed the provisional end           |
 | `commit_sent`, `talker_committed`                        | `input_audio_buffer.commit` sent; `input_audio_buffer.committed` received    |
 | `talker_response_created`, `talker_first_text`           | `response.created`; first transcript delta                                   |
 | `talker_first_audio_chunk`, `talker_first_audible_audio` | first audio chunk; first chunk with a window above `--audible-rms`           |
@@ -419,7 +544,12 @@ File mode, `say` (Samantha) WAVs, real brain (Claude Code, `--responder none`).
   names, truncate), Gemini against a mock exchange. `tests/test_live_cloud.py`
   runs when `OPENAI_API_KEY` / `GEMINI_API_KEY` are set. Model names
   (`gpt-realtime`, `gemini-2.5-flash-native-audio-preview-09-2025`) may need
-  `--talker-model`.
+  `--talker-model`. The Gemini key is read from the environment only and
+  sent in the `x-goog-api-key` header, never in the WebSocket URL, so no
+  handshake error or log that repeats the URL carries it. Keep the key in
+  the process environment for one run; do not write it to a file here.
+  As of 2026-11-03 the operator's vault holds no Gemini API key (VMP-M8 in
+  `milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org`).
 - gpu-server-002 talker: streams slower than real time (1 s audio chunks
   with gaps, up to 7 stalls and 4.9 s of silence in one reply), takes 1–10 s
   to finish a `response.cancel`, and once began the reply after a cancel

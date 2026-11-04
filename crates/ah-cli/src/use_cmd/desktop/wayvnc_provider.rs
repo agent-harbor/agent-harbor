@@ -25,7 +25,8 @@
 //! environment (the active desktop session's nested compositor).
 
 use ah_domain_types::remote_view::*;
-use std::process::{Child, Command, Stdio};
+use ah_proc_contain::ReapOnDrop;
+use std::process::{Command, Stdio};
 
 /// Detach a child into its own session so it survives the CLI process exit
 /// (the remote-view host must keep running for the login request's lifetime,
@@ -213,8 +214,14 @@ fn wayvnc_log_path(runtime_dir: &str, host_id: &str) -> String {
 pub struct WayvncProvider {
     config: Option<RemoteViewConfig>,
     state: RemoteViewConnectionState,
-    wayvnc: Option<Child>,
-    novnc: Option<Child>,
+    /// A reap-on-drop handle: once `session_remote_view::start_surface` lets
+    /// the provider go, the host is reaped when a pid-only teardown ends it
+    /// (`specs/Auto-Daemonization.md` § "Reaping what a long-lived process
+    /// spawns"). [`RemoteViewOperations::stop`] still reaps it through the
+    /// handle.
+    wayvnc: Option<ReapOnDrop>,
+    /// The noVNC proxy, held like `wayvnc`.
+    novnc: Option<ReapOnDrop>,
     /// PID of the `wayvnc` host process (the primary remote-view host).
     host_pid: Option<u32>,
     /// Per-host wayvnc control-socket path to clean up on stop.
@@ -331,7 +338,7 @@ impl RemoteViewOperations for WayvncProvider {
             .spawn()
             .map_err(|e| format!("failed to launch wayvnc (is it installed?): {e}"))?;
         self.host_pid = Some(wayvnc_child.id());
-        self.wayvnc = Some(wayvnc_child);
+        self.wayvnc = Some(ReapOnDrop::new(wayvnc_child));
 
         // Verify wayvnc actually came up on the VNC port. If it died (e.g. it
         // could not attach to the compositor), fail loudly rather than leave a
@@ -377,7 +384,7 @@ impl RemoteViewOperations for WayvncProvider {
                 .stderr(Stdio::null());
             detach(&mut nv_cmd);
             match nv_cmd.spawn() {
-                Ok(child) => self.novnc = Some(child),
+                Ok(child) => self.novnc = Some(ReapOnDrop::new(child)),
                 Err(e) => {
                     // Roll back the wayvnc child so we don't leak it.
                     if let Some(mut c) = self.wayvnc.take() {

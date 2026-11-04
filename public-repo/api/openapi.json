@@ -363,6 +363,17 @@
             "format": "int64",
             "description": "The server time of the event (Unix milliseconds)."
           },
+          "plan": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountPlan",
+                "description": "The account's plan tier after the change (AL48), for an `anthropic`\naccount; omitted otherwise and by a server that predates it."
+              }
+            ]
+          },
           "plan_tier": {
             "type": [
               "string",
@@ -384,6 +395,85 @@
                 "description": "The account's subscription view after the change (AL31); omitted by a\nserver that predates it."
               }
             ]
+          }
+        }
+      },
+      "AccountFiveHourEvidence": {
+        "type": "object",
+        "description": "The evidence behind an [`AccountFiveHourLimit`] (milestone AL48).",
+        "required": [
+          "signal",
+          "verdict",
+          "source",
+          "observed_at_ms",
+          "device_id"
+        ],
+        "properties": {
+          "device_id": {
+            "type": "string",
+            "description": "The device that observed it."
+          },
+          "observed_at_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it was observed (Unix milliseconds)."
+          },
+          "signal": {
+            "type": "string",
+            "description": "`usage_api` (the usage API body), `usage_page` (the Settings > Usage\npage's \"Current session\" bar) or `window` (a 5-hour reading)."
+          },
+          "source": {
+            "type": "string",
+            "description": "The observation's source (`provider_api`, `proxy_body`,\n`browser_page`, …)."
+          },
+          "source_detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The endpoint path or page, with no identifier."
+          },
+          "verdict": {
+            "type": "string",
+            "description": "What it said: `present` or `absent`."
+          }
+        }
+      },
+      "AccountFiveHourLimit": {
+        "type": "object",
+        "description": "An account's 5-hour limit (milestone AL48; `specs/Account-Limits-Dashboard.md`\n§ \"Accounts with no 5-hour limit\"): whether the provider enforces one,\nderived by `ah_account_limits::five_hour_limit_state` from the account's\n5-hour-limit markers and its 5-hour window when the server reads them.\nAbsent is not 0 %, not 100 % and not a stale reading.",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "evidence": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountFiveHourEvidence",
+                "description": "The evidence that decided the state, its provenance and as-of time;\nomitted when nothing did."
+              }
+            ]
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For `unknown`: `no_evidence`, or `signals_disagree` (the usage API\nand the usage page disagree; never read as absent)."
+          },
+          "state": {
+            "type": "string",
+            "description": "`present`, `absent` or `unknown` ([`five_hour_limit_state`])."
+          },
+          "verified": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the account is verified: `true` when its 5-hour limit is\nabsent, `false` for an Ultra account with a 5-hour limit (its\ntemporary cap), `null` when the evidence cannot say (Pro, Max, or no\nevidence)."
           }
         }
       },
@@ -1309,6 +1399,17 @@
             "$ref": "#/components/schemas/AccountAvailability",
             "description": "The account's availability after the change."
           },
+          "five_hour_limit": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountFiveHourLimit",
+                "description": "The account's 5-hour limit after the change (milestone AL48), for an\n`anthropic` account; omitted otherwise and by a server that predates\nit. A change of the 5-hour-limit state is sent as an event for one of\nthe account's windows carrying it."
+              }
+            ]
+          },
           "now_ms": {
             "type": "integer",
             "format": "int64",
@@ -1381,6 +1482,17 @@
             },
             "description": "Credential facts, one entry per device."
           },
+          "five_hour_limit": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountFiveHourLimit",
+                "description": "The account's 5-hour limit (milestone AL48;\n`specs/Account-Limits-Dashboard.md` § \"Accounts with no 5-hour\nlimit\"): `absent` for a verified Ultra account, whose superseded\n`rolling_5h` window is then left out of `windows`, `pacing` and\n`limit_eta`. Served for `anthropic` accounts; omitted for the others\nand by a server that predates it, which a client reads as `unknown`."
+              }
+            ]
+          },
           "last_fallback": {
             "oneOf": [
               {
@@ -1434,6 +1546,17 @@
               {
                 "$ref": "#/components/schemas/AccountPacing",
                 "description": "The account's pacing (milestone AL28, AL-WEBUI-SORT;\n`specs/Account-Limits-Dashboard.md` § \"Pacing and the underutilization\nscore\"): the 5-hour underutilization score the dashboard sorts by\ndefault, its inputs and the nearest reset, computed by\n`ah_account_limits::pacing` over `windows` at the response's `now_ms`.\nOmitted only by a server that predates it; a client then evaluates the\nsame rule over `windows`."
+              }
+            ]
+          },
+          "plan": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountPlan",
+                "description": "The plan tier after the 2026-10-30 rename (milestone AL48): Pro, Max\nor Ultra. Served for `anthropic` accounts; omitted otherwise."
               }
             ]
           },
@@ -2199,6 +2322,13 @@
           "state"
         ],
         "properties": {
+          "basis": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The window `score`, `used_fraction` and `expected_fraction` are\ncomputed on (milestone AL48): `weekly` for an account with no 5-hour\nlimit ([`AccountFiveHourLimit`], state `absent`), whose weekly window\nis the sole binding; omitted, or `rolling_5h`, otherwise. A server\nthat predates AL48 omits it."
+          },
           "depleted_window": {
             "type": [
               "string",
@@ -2241,6 +2371,33 @@
             ],
             "format": "double",
             "description": "The account-wide `rolling_5h` window's used share, 0-1 (above 1 only\nwhen depleted); `null` without one."
+          }
+        }
+      },
+      "AccountPlan": {
+        "type": "object",
+        "description": "An account's plan tier after Anthropic's 2026-10-30 rename (milestone\nAL48): Max 5x is Max, Max 20x is Ultra. Served for `anthropic` accounts.",
+        "required": [
+          "tier"
+        ],
+        "properties": {
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The label surfaces show: `Pro`, `Max`, `Ultra`; for an unknown tier\n`Max or Ultra` (the bare `max` that spans both Max plans) or the plan\nas stated; `null` with no plan."
+          },
+          "raw_tier": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The plan string it was read from (`plan_tier`)."
+          },
+          "tier": {
+            "type": "string",
+            "description": "`pro`, `max`, `ultra` or `unknown` (`ah_account_limits::ClaudePlanTier`)."
           }
         }
       },
@@ -4423,6 +4580,15 @@
             "description": "Suggested term"
           }
         }
+      },
+      "AwaitingInputKind": {
+        "type": "string",
+        "description": "Why a session awaits input (Live-Upgrades.md § Safe checkpoint).\n\n`TurnEnded` is the agent's own turn-finished signal (its hook, notify or\nrollout record). `QuestionPending` is a question or permission prompt the\nagent is blocked on, which the checkpoint detector counts as a pending tool\nexecution (OD-19). `Unknown` is a park whose producer names no kind; a\ncheckpoint never reads it as a turn end.",
+        "enum": [
+          "turn_ended",
+          "question_pending",
+          "unknown"
+        ]
       },
       "BatchFailure": {
         "type": "object",
@@ -15316,6 +15482,41 @@
           }
         }
       },
+      "SessionActivityObservationEvent": {
+        "type": "object",
+        "description": "An activity observation the runner records (LU-M5): its name as the spec\nwrites it, and its JSON payload.",
+        "required": [
+          "name",
+          "payload",
+          "timestamp"
+        ],
+        "properties": {
+          "name": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The event's name as the spec writes it: `session.restart.capture` or\n`session.activity.discrepancy`. UTF-8 encoded for SSZ."
+          },
+          "payload": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The event's payload as a JSON document in UTF-8 text."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp.",
+            "minimum": 0
+          }
+        }
+      },
       "SessionAgentQuestionEvent": {
         "type": "object",
         "description": "Session-lifecycle event: the native/third-party agent is **blocked on a\nquestion** and the session has parked awaiting an answer.\n\nThis is the first-class contract signal for a synchronous, blocking\n`agentQuestion` — a category distinct from an async feedback request. It is\nemitted **alongside** [`SessionEvent::SessionAwaitingInput`] when the session\nparks on a question (see [`crate::SessionEvent::agent_question`]) and is\nreleased **only** by delivering an answer through `Session::deliver` (which\nemits `SessionResumed{deliverer}`). The inline human-answer card (WebUI/TUI)\nand the analytics key off this event; see\n`specs/Agent-Question-Automation.md`.\n\nThe [`options`](Self::options) are stored as a JSON-encoded byte string (an\narray of `{ id?, label, description?, preview?, recommended? }` objects,\nmirroring the scenario-format `QuestionOption`) so the SSZ union stays a flat\nlist of byte-string / scalar fields while the JSON surface round-trips the\nstructured option list.",
@@ -15498,6 +15699,36 @@
               "minimum": 0
             },
             "description": "The request that opened the wait (e.g. a feedback-request id). UTF-8\nencoded for SSZ compatibility."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp.",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionAwaitingInputKindEvent": {
+        "type": "object",
+        "description": "What a session's wait is for (LU-M5), carried by\n[`SessionEvent::SessionAwaitingInputKind`]. Its SSZ layout is the\nappended union variant's; [`SessionAwaitingInputEvent`] keeps the layout it\nhad before LU-M5, so a peer that predates the kind decodes every park.",
+        "required": [
+          "request",
+          "timestamp",
+          "kind"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/AwaitingInputKind",
+            "description": "Readers decide on this field, never on `request`, which is a\nproducer's label."
+          },
+          "request": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The request the wait opened. Matches the `request` of the\n[`SessionAwaitingInputEvent`] it refines. UTF-8 encoded for SSZ."
           },
           "timestamp": {
             "type": "integer",
@@ -17461,6 +17692,52 @@
               }
             ],
             "description": "An investigating agent session reached its verdict on why this\nsession went silent (HD-AREQ3/HD-AREQ4, `specs/Halt-Discovery.md` §\n\"Investigation of silent sessions\"). Appended after every earlier\nvariant so their SSZ union indices are unchanged."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionAwaitingInputKindEvent",
+                "description": "The kind of the wait that the preceding `SessionAwaitingInput` opened\n(LU-M5, `specs/Live-Upgrades.md` § Safe checkpoint). Appended last so\nevery earlier SSZ union index is unchanged. Producers emit it after the\n`SessionAwaitingInput` it refines, so a peer that does not know it still\nsees the park."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "session_awaiting_input_kind"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "The kind of the wait that the preceding `SessionAwaitingInput` opened\n(LU-M5, `specs/Live-Upgrades.md` § Safe checkpoint). Appended last so\nevery earlier SSZ union index is unchanged. Producers emit it after the\n`SessionAwaitingInput` it refines, so a peer that does not know it still\nsees the park."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionActivityObservationEvent",
+                "description": "An activity observation the runner records for a restart or a\ndiscrepancy (LU-M5, `specs/Live-Upgrades.md` § The restart capture and\n§ The agent's own report). Appended last, like every LU-M5 variant, so\nan older peer drops it and keeps the stream."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "session_activity_observation"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "An activity observation the runner records for a restart or a\ndiscrepancy (LU-M5, `specs/Live-Upgrades.md` § The restart capture and\n§ The agent's own report). Appended last, like every LU-M5 variant, so\nan older peer drops it and keeps the stream."
           }
         ]
       },

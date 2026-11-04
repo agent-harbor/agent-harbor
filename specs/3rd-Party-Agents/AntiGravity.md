@@ -464,3 +464,27 @@ Measured 2026-10-26.
 **Selected strategy:** Every measured version: **M6**.
 
 **Needs a real test account:** The Google sign-in at start.
+
+## Live-upgrade declaration
+
+The per-agent part of [Live-Upgrades.md § Session Activity, Checkpoints and Restart Capture](../Live-Upgrades.md#session-activity-checkpoints-and-restart-capture)
+(fields defined in its § Per-agent declarations). "Verified" means observed on
+real traffic; "assumption" means not yet observed, to be verified by LU-M5
+with the version probe and tests that `RecoveryCapability`
+([Agent-Session-Supervision.md §6](../Agent-Session-Supervision.md#6-versioned-recovery-capability-contract))
+records for each version range.
+
+| Field              | Declaration                                                                                                                                                                                                                                   |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `resume`           | `agy --conversation=<id>`; the id names `~/.gemini/antigravity-cli/conversations/<id>.db` (§ Session continuation). **Not in code**: AH declares agy `Stateless` and restores it by prompt replay (`session_forker.rs`); LU-M6 adds the argv. |
+| `quit`             | assumption: `/exit`.                                                                                                                                                                                                                          |
+| `idle_prompt`      | assumption.                                                                                                                                                                                                                                   |
+| `turn_end_report`  | the `Stop` hook → turn boundary (in code; not observed in this work).                                                                                                                                                                         |
+| `sub_agent_report` | assumption: none.                                                                                                                                                                                                                             |
+| `background_store` | assumption: none beyond the process tree.                                                                                                                                                                                                     |
+| `watcher_classes`  | assumption: as the generic relay rules.                                                                                                                                                                                                       |
+| `rearm`            | the resume summary names background commands.                                                                                                                                                                                                 |
+| `resume_behavior`  | unmeasured (measured by `resume_behavior_agy`).                                                                                                                                                                                               |
+| `draft`            | assumption: read from the input box on screen.                                                                                                                                                                                                |
+| `quirks`           | none recorded.                                                                                                                                                                                                                                |
+| `tested_versions`  | none yet.                                                                                                                                                                                                                                     |

@@ -1,0 +1,123 @@
+#+TITLE: An in-place launch's Git baseline re-hashes every file of every repository before the agent starts
+
+* Issue
+  :PROPERTIES:
+  :status: in-progress (gpu-server-001:fix-an-in-place-launchs-git-baseline-rehashe)
+  :recorded: 2026-11-04
+  :observed_in: agent-harbor @ d1cc792b
+  :area: crates/ah-rest-server/src/session_git.rs, crates/ah-cli/src/run_sessions.rs
+  :END:
+
+* Observed
+
+  =ai --ah-lite claude --resume <id>= on high-mem-server, launched from
+  =~/m/repro-fixes= (a workspace of 332 Git repositories, 294 of them
+  worktrees of one repository), runs
+
+  #+begin_example
+  ah claude --no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation host -- --dangerously-skip-permissions --resume <id>
+  #+end_example
+
+  The agent does not start. After 41 minutes =ah= had not spawned it, had read
+  12.5 GB and written 11.6 GB (=/proc/<pid>/io= =rchar=/=wchar=), and was on
+  repository 57 of 332 (in sorted order). Its open files walk the
+  repositories' tracked and untracked files one by one (vendored tarballs,
+  test fixtures), and it writes one =blob-N= file per input into a
+  =/tmp/.tmpXXXX/= directory (5,871 files and 549 MB at one sample). Neither
+  =agent-harbor.log= nor =daemon.log= has any line for the launch, so the
+  operator sees an empty pane and nothing explains it.
+
+  The work is =session_git::record_start=, which =RunSessions::upsert=
+  (crates/ah-cli/src/run_sessions.rs) awaits before the agent is launched.
+  =capture_start= runs =Inspection::capture= for every repository =discover=
+  returns, and =capture=:
+
+  - rebuilds each repository's tree from an empty temporary index
+    (=read-tree --empty=), so no file is skipped on the strength of Git's
+    index;
+  - copies every file in full into the temporary =blob-N= spool before
+    =hash-object -w --no-filters --stdin-paths=, so each byte is read once,
+    written once and read again;
+  - reuses only the host stat cache (=stat_caches=), which lives in process
+    memory, keeps an entry for 60 seconds and is cleared once it holds 8
+    repositories. A new =ah= process always starts with it empty, and a
+    workspace with more than 8 repositories cannot keep it warm.
+
+  The cost of a launch is therefore the size of every repository in the
+  workspace, not the size of what is dirty in it.
+
+* Expected
+
+  Not specified. Proposed:
+
+  The launch baseline covers every repository in the workspace, as
+  specs/CLI/session.md § "ah session files/file/diff" ("For local Git
+  fallback inspection, each session records its working-tree baseline at
+  launch") requires, and costs about what =git status= costs in each of them
+  plus hashing the files that differ from the index. The baseline is recorded
+  as it is now: a tree id in the host store, pinned by a private ref.
+
+  The same section requires that "Agent-writable index flags and stat data
+  cannot suppress inspection." At launch the agent has not run, so the
+  user's index is not agent-written: starting the capture from a copy of it
+  with its assume-unchanged and skip-worktree flags cleared lets Git skip
+  unchanged files without letting any flag hide a change. The end capture,
+  which must not trust the index, can instead compare against host-owned
+  fingerprints recorded with the launch baseline in the host store (not in
+  process memory), so it too only re-reads files whose metadata changed.
+
+  A launch also logs that it is capturing the baseline, with progress, so an
+  operator can tell a long capture from a hang.
+
+* Evidence
+
+  Measured on high-mem-server, 2026-11-04, =ah= 0.6.16 from agent-harbor
+  d1cc792b (=session_git.rs= and =run_sessions.rs= are unchanged from there
+  to =agents= 1f39764c0):
+
+  #+begin_example
+  $ ps -o etime=,time= -p 706975
+        41:31 00:02:02
+  $ grep -E '^(rchar|wchar)' /proc/706975/io
+  rchar: 12522910596
+  wchar: 11608838901
+  #+end_example
+
+  The fast path on one of the same repositories (=wt-b1rev=, 5,870 tracked
+  files, 683 MB), with the real index left untouched:
+
+  #+begin_example
+  cp "$(git rev-parse --path-format=absolute --git-path index)" $tmp/index
+  GIT_INDEX_FILE=$tmp/index git add -A
+  GIT_INDEX_FILE=$tmp/index git write-tree     # 237 ms in total
+  #+end_example
+
+  =git status --porcelain= in five of the worktrees took 1.28 s together. At
+  that rate the whole 332-repository baseline is a minute or two; the
+  current capture had done 57 repositories in 41 minutes.
+
+* Suggested direction
+
+  Launch capture per repository: copy the real index to a temporary file,
+  clear assume-unchanged and skip-worktree in the copy, =add -A= with
+  =--no-filters= semantics (or =update-index --add --remove= over
+  =ls-files -m -o --exclude-standard=), =write-tree=, and store the stat
+  fingerprints of the result in the host store beside the tree id. Read files
+  in place rather than through the copy spool, and re-read one whose
+  metadata changed while it was hashed, instead of guarding the symlink-swap
+  case by copying every file. The LFS-pointer and no-filters rules of
+  specs/CLI/session.md still apply to whatever is hashed.
+
+  Trade-off: the launch baseline then trusts the user's index stat data. In
+  overlapping in-place sessions another agent may have written that index;
+  the spec already gives overlapping sessions shared attribution
+  (issues/2026-10-12-overlapping-in-place-session-attribution.org), and the
+  baseline only decides which files are re-hashed, not what a changed file
+  is recorded as.
+
+* Related
+
+  - issues/2026-11-02-session-inspection-deadlines-and-slow-first-captures-left-open-by-the-in-progress-answer.org
+    (its last open question names the first capture's own speed as separate
+    work; this is that work for the launch capture).
+  - issues/2026-10-12-overlapping-in-place-session-attribution.org

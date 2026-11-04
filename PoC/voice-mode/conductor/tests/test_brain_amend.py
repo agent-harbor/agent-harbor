@@ -28,6 +28,11 @@ Doubles, and why each is justified:
   exact frames instead of Silero VAD + Smart Turn.
 - fake_talker.py (test_realtime.Server) stands in for the GPU talker, as in
   test_conductor.py.
+- LateReturnAgent is brain.py's real AcpAgent (driving fake_acp_agent.py)
+  whose open_turn returns only once the agent's first tool call is in the
+  turn's trace. That is what a loaded host can do between sending the
+  prompt and the caller's next line; nothing else makes that interleaving
+  certain, and it is the one that lost a request's "working" event.
 
 Each test writes the brain's and the scripted agent's logs under its
 tmp_path; a failing assertion names them.
@@ -55,6 +60,9 @@ from timeline import Timeline
 
 HERE = Path(__file__).resolve().parent
 BRAIN = HERE.parents[1] / "brain" / "brain.py"
+sys.path.insert(0, str(BRAIN.parent))
+
+import brain as brain_py  # noqa: E402
 FAKE_AGENT = HERE / "fake_acp_agent.py"
 
 PLATFORM = "NOTE: The platform repo is on the dev branch."
@@ -209,6 +217,20 @@ def user_requests(c):
     return [r for r in c.brain_requests if any(e["type"] == "user" for e in r["events"])]
 
 
+CONVERSATION_START = "A new voice conversation has started"
+
+
+def assert_a_running_target_carries_nothing(brain, early, amend, where):
+    """The early request was running when it was amended, so its prompt (and
+    the context in it: here the conversation start) had already reached the
+    agent; the amend must not send that context again."""
+    trace = {r["id"]: r for r in brain.trace()}
+    assert trace[early["id"]]["carried_events"] == 0 and trace[amend["id"]]["carried_events"] == 0, (trace, where)
+    prompts = brain.thinker_prompts()
+    assert CONVERSATION_START in prompts[0], (prompts, where)
+    assert "\n".join(prompts).count(CONVERSATION_START) == 1, (prompts, where)
+
+
 async def test_final_equal_to_the_partial_keeps_the_early_answer(brain_process):
     brain = brain_process([{"match": "platform", "reply": PLATFORM}])
     q = "Which branch is the platform repo on?"
@@ -263,6 +285,7 @@ async def test_a_different_final_cancels_the_running_request_and_restarts(brain_
     prompt = brain.thinker_prompts()[-1]
     assert 'the partial "Which branch is the platform repo on?" was wrong' in prompt, (prompt, where)
     assert "drop it and answer the final words" in prompt, (prompt, where)
+    assert_a_running_target_carries_nothing(brain, early, amend, where)
     # No stale answer: only the infra note was spoken.
     notes = spoken_notes(c)
     assert len(notes) == 1 and "live branch" in notes[0], (notes, lines, where)
@@ -289,6 +312,7 @@ async def test_a_final_that_goes_on_amends_the_running_request(brain_process):
     prompt = brain.thinker_prompts()[-1]
     assert 'they went on after the partial "Which branch is the platform repo"' in prompt, (prompt, where)
     assert "reuse what you already found" in prompt, (prompt, where)
+    assert_a_running_target_carries_nothing(brain, early, amend, where)
     notes = spoken_notes(c)
     assert len(notes) == 1 and "Right now" in notes[0], (notes, where)
 
@@ -387,3 +411,236 @@ async def test_a_note_that_arrives_after_the_request_was_superseded_is_dropped()
     assert c.scheduler.pending == []
     # The brain hears, with the next request, that its answer was withdrawn.
     assert {"type": "note", "turn": 1, "text": req["dropped_note"], "status": "withdrawn"} in c.brain_events
+
+
+async def test_an_amend_of_a_queued_request_delivers_its_context_once(brain_process):
+    # r1 waits behind r0, whose answer is held by its gate, and carries context
+    # (a screen reading and what the talker said) with its partial. The amend r2
+    # supersedes r1 before it runs: r1 never reaches the agent, so its context
+    # must go with r2, once, and r1 must end with no note.
+    brain = brain_process([{"match": "infra", "reply": INFRA},
+                           {"match": "platform", "reply": PLATFORM, "gate": "platform"}])
+    client = BrainClient(brain.url, "Harbor")
+    marker = "carried_marker_ident"
+    screen = {"type": "screen", "trigger": "speech_start", "app": "Visual Studio Code", "window": "infra.nix",
+              "identifiers": [marker], "text": f"let {marker} = 1;", "sources": ["window", "ocr"]}
+    talker = {"type": "talker", "text": "Give me a second to look."}
+    partial = "Which branch is the infra repo"
+    streams = {"r0": [], "r1": [], "r2": []}
+
+    def recorder(rid):
+        return lambda e, t: streams[rid].append(e)
+
+    try:
+        r0 = asyncio.create_task(client.send([{"type": "user", "text": "Which branch is the platform repo on?"}],
+                                             on_event=recorder("r0"), request_id="r0"))
+        await until(lambda: any(e["event"] == "working" for e in streams["r0"]), "r0 is running")
+        r1 = asyncio.create_task(client.send([screen, talker, {"type": "user", "text": partial, "partial": True}],
+                                             on_event=recorder("r1"), request_id="r1"))
+        await until(lambda: any(e["event"] == "accepted" for e in streams["r1"]), "r1 was accepted")
+        assert {r["id"]: r["state"] for r in brain.trace()}["r1"] == "queued", brain.where()
+        r2 = asyncio.create_task(client.send(
+            [{"type": "user", "text": "Which branch is the infra repo on?", "corrects": partial, "change": "extends"}],
+            on_event=recorder("r2"), request_id="r2", amends="r1", change="extends"))
+        await until(lambda: any(e["event"] == "accepted" for e in streams["r2"]), "r2 was accepted")
+        brain.release("platform")
+        done0, done1, done2 = await asyncio.wait_for(asyncio.gather(r0, r1, r2), 30)
+    finally:
+        await client.close()
+    where = brain.where()
+    accepted = next(e for e in streams["r2"] if e["event"] == "accepted")
+    assert accepted["amends"] == {"id": "r1", "state": "queued"}, (accepted, where)
+    # The stale request: superseded before it ran, no note, nothing sent to the agent for it.
+    assert done1["status"] == "superseded" and done1["note"] is None, (done1, where)
+    assert done1["superseded_by"] == "r2" and not any(e["event"] == "note" for e in streams["r1"]), where
+    assert done0["status"] == "completed" and done2["status"] == "completed", (done0, done2, where)
+    assert "live branch" in done2["note"], (done2, where)
+    # The agent got two prompts (r0, r2): r1's context once, in r2's prompt; never its partial.
+    prompts = brain.thinker_prompts()
+    assert len(prompts) == 2, (prompts, where)
+    everything = "\n".join(prompts)
+    assert everything.count(marker) == 2 and prompts[1].count(marker) == 2, (prompts, where)  # identifiers + text
+    assert everything.count('Talker: "Give me a second to look."') == 1 and talker["text"] in prompts[1], where
+    assert "partial transcript" not in everything and "Your work on the partial" not in prompts[1], where
+    assert prompts[1].index(marker) < prompts[1].index("Which branch is the infra repo on?"), (prompts[1], where)
+    assert {r["id"]: r["carried_events"] for r in brain.trace()} == {"r0": 0, "r1": 0, "r2": 2}, where
+
+
+def screen_event(marker, window):
+    return {"type": "screen", "trigger": "speech_start", "app": "Visual Studio Code", "window": window,
+            "identifiers": [marker], "text": f"let {marker} = 1;", "sources": ["window", "ocr"]}
+
+
+async def test_a_second_amend_of_a_queued_amend_delivers_both_contexts_once(brain_process):
+    # r1 (a partial, with a screen reading and what the talker said) waits behind
+    # r0, whose answer is held by its gate. r2 amends r1 while r1 is queued, so it
+    # takes over r1's context and adds a screen reading of its own; r3 amends r2
+    # while r2 is still queued. Neither r1 nor r2 ever runs: r3 must deliver all
+    # three events, once each, and none of the user words r2 and r3 replace.
+    brain = brain_process([{"match": "infra", "reply": INFRA},
+                           {"match": "platform", "reply": PLATFORM, "gate": "platform"}])
+    client = BrainClient(brain.url, "Harbor")
+    first, second = "first_screen_ident", "second_screen_ident"
+    talker = {"type": "talker", "text": "Give me a second to look."}
+    partial = "What is the docs repo"
+    middle = "What branch is the docs repo on?"
+    final = "Which branch is the infra repo on?"
+    streams = {rid: [] for rid in ("r0", "r1", "r2", "r3")}
+
+    def send(rid, events, **kw):
+        return asyncio.create_task(client.send(events, on_event=lambda e, t: streams[rid].append(e),
+                                               request_id=rid, **kw))
+
+    def accepted(rid):
+        return any(e["event"] == "accepted" for e in streams[rid])
+
+    try:
+        r0 = send("r0", [{"type": "user", "text": "Which branch is the platform repo on?"}])
+        await until(lambda: any(e["event"] == "working" for e in streams["r0"]), "r0 is running")
+        r1 = send("r1", [screen_event(first, "docs.md"), talker, {"type": "user", "text": partial, "partial": True}])
+        await until(lambda: accepted("r1"), "r1 was accepted")
+        r2 = send("r2", [screen_event(second, "infra.nix"),
+                         {"type": "user", "text": middle, "corrects": partial, "change": "differs"}],
+                  amends="r1", change="differs")
+        await until(lambda: accepted("r2"), "r2 was accepted")
+        assert {r["id"]: r["state"] for r in brain.trace()}["r2"] == "queued", brain.where()
+        r3 = send("r3", [{"type": "user", "text": final, "corrects": middle, "change": "differs"}],
+                  amends="r2", change="differs")
+        await until(lambda: accepted("r3"), "r3 was accepted")
+        brain.release("platform")
+        done = dict(zip(streams, await asyncio.wait_for(asyncio.gather(r0, r1, r2, r3), 30)))
+    finally:
+        await client.close()
+    where = brain.where()
+    assert next(e for e in streams["r3"] if e["event"] == "accepted")["amends"] == {"id": "r2", "state": "queued"}
+    for rid, successor in (("r1", "r2"), ("r2", "r3")):
+        assert done[rid]["status"] == "superseded" and done[rid]["note"] is None, (done[rid], where)
+        assert done[rid]["superseded_by"] == successor, (done[rid], where)
+        assert not any(e["event"] == "note" for e in streams[rid]), (streams[rid], where)
+    assert done["r3"]["status"] == "completed" and "live branch" in done["r3"]["note"], (done["r3"], where)
+    prompts = brain.thinker_prompts()
+    assert len(prompts) == 2 and final in prompts[1], (prompts, where)  # r0 and r3
+    everything = "\n".join(prompts)
+    for marker in (first, second):
+        assert everything.count(marker) == 2 and prompts[1].count(marker) == 2, (marker, prompts, where)
+    assert everything.count(f'Talker: "{talker["text"]}"') == 1 and talker["text"] in prompts[1], (prompts, where)
+    # No partial words: r1's partial is gone, r2's words appear only as what r3 corrects.
+    assert partial not in everything and "partial transcript" not in everything, (prompts, where)
+    assert everything.count(middle) == 1 and f'the partial "{middle}" was wrong' in prompts[1], (prompts, where)
+    assert "Your work on the partial" not in everything, (prompts, where)
+    assert prompts[1].index(first) < prompts[1].index(second) < prompts[1].index(final), (prompts[1], where)
+    carried = {r["id"]: r["carried_events"] for r in brain.trace()}
+    assert carried == {"r0": 0, "r1": 0, "r2": 2, "r3": 3}, (carried, where)
+
+
+REUSE = "reuse what you already found if it still applies.)"
+DROP = "drop it and answer the final words.)"
+
+
+@pytest.mark.parametrize("second, third, middle, final, combined", [
+    # r2 goes on from r1's partial, r3 changes r2's words: the work on the partial may not apply.
+    ("extends", "differs", "Which branch is the platform repo on?", "Which branch is the infra repo on?", "differs"),
+    # Both go on from the words before: what the agent found for the partial still applies.
+    ("extends", "extends", "Which branch is the platform repo on?",
+     "Which branch is the platform repo on right now?", "extends"),
+    # r2 already changed the partial's words; r3 going on from r2 does not make the work apply again.
+    ("differs", "extends", "Which branch is the infra repo", "Which branch is the infra repo on?", "differs"),
+], ids=["extends-then-differs", "extends-then-extends", "differs-then-extends"])
+async def test_an_amend_of_a_queued_amend_tells_the_agent_its_turn_was_stopped(brain_process, second, third, middle,
+                                                                               final, combined):
+    # r1's partial is running; r2 amends it (`second`), which stops r1's turn,
+    # but the scripted agent holds the cancelled turn's result (its cancel_gate),
+    # so r2 is still queued when r3 amends it (`third`). r2 never runs, so its
+    # prompt, which would have said that the work on r1's partial was stopped,
+    # is never sent: r3's must say so, once, and tell the agent to reuse that
+    # work only if both amends went on from the words before (inherit_stop).
+    partial = "Which branch is the platform repo"
+    brain = brain_process([{"match": "right now", "reply": RIGHT_NOW}, {"match": "infra", "reply": INFRA},
+                           {"match": "platform", "reply": PLATFORM, "gate": "platform",
+                            "cancel_gate": "platform-cancel"}])
+    client = BrainClient(brain.url, "Harbor")
+    streams = {rid: [] for rid in ("r1", "r2", "r3")}
+
+    def send(rid, events, **kw):
+        return asyncio.create_task(client.send(events, on_event=lambda e, t: streams[rid].append(e),
+                                               request_id=rid, **kw))
+
+    try:
+        r1 = send("r1", [{"type": "user", "text": partial, "partial": True}])
+        await until(lambda: any(e["event"] == "working" for e in streams["r1"]), "r1 is running")
+        r2 = send("r2", [{"type": "user", "text": middle, "corrects": partial, "change": second}],
+                  amends="r1", change=second)
+        await until(lambda: any(e["event"] == "accepted" for e in streams["r2"]), "r2 was accepted")
+        await until(lambda: brain.agent_events("cancel"), "r1's turn was cancelled")
+        assert {r["id"]: r["state"] for r in brain.trace()}["r2"] == "queued", brain.where()
+        r3 = send("r3", [{"type": "user", "text": final, "corrects": middle, "change": third}],
+                  amends="r2", change=third)
+        await until(lambda: any(e["event"] == "accepted" for e in streams["r3"]), "r3 was accepted")
+        brain.release("platform-cancel")
+        done = dict(zip(streams, await asyncio.wait_for(asyncio.gather(r1, r2, r3), 30)))
+    finally:
+        await client.close()
+    where = brain.where()
+    assert [e["amends"] for e in (streams["r2"][0], streams["r3"][0])] == [
+        {"id": "r1", "state": "running"}, {"id": "r2", "state": "queued"}], (streams, where)
+    assert done["r1"]["status"] == "superseded" and done["r2"]["status"] == "superseded", (done, where)
+    assert done["r1"]["note"] is None and done["r2"]["note"] is None, (done, where)
+    expected_note = RIGHT_NOW if "right now" in final else INFRA
+    assert done["r3"]["status"] == "completed" and done["r3"]["note"] == expected_note[len("NOTE: "):], (done, where)
+    assert [r["stop_reason"] for r in brain.agent_events("result")[1:]] == ["cancelled", "end_turn"], where
+    prompts = brain.thinker_prompts()
+    assert len(prompts) == 2 and "partial transcript" in prompts[0] and final in prompts[1], (prompts, where)
+    everything = "\n".join(prompts)
+    assert everything.count("Your work on the partial") == 1, (prompts, where)
+    wanted, unwanted = (REUSE, DROP) if combined == "extends" else (DROP, REUSE)
+    assert f'(Your work on the partial "{partial}" was stopped' in prompts[1] and wanted in prompts[1], (
+        prompts[1], where)
+    assert unwanted not in everything, (prompts, where)
+    trace = {r["id"]: r for r in brain.trace()}
+    assert trace["r2"]["stopped"] == {"partial": partial, "change": second}, (trace["r2"], where)
+    assert trace["r3"]["stopped"] == {"partial": partial, "change": combined}, (trace["r3"], where)
+    assert [trace[rid]["carried_events"] for rid in ("r1", "r2", "r3")] == [0, 0, 0], where
+
+
+class LateReturnAgent(brain_py.AcpAgent):
+    """open_turn returns only after the agent's tool call was recorded (or,
+    for a turn without one such as the warm-up, after it ended): the reader
+    thread got there before the caller of open_turn ran again."""
+
+    def open_turn(self, text, *args, **kwargs):
+        turn = super().open_turn(text, *args, **kwargs)
+        deadline = time.time() + 30
+        while not (any(e["what"] == "tool_call" for e in turn.trace) or turn.ended.is_set()):
+            if time.time() > deadline:
+                raise AssertionError(f"the scripted agent neither called a tool nor ended its turn: {turn.trace}")
+            time.sleep(0.01)
+        return turn
+
+
+def test_a_tool_call_reported_before_open_turn_returns_still_reaches_the_client(tmp_path):
+    # The agent's first session/update can be recorded, on AcpAgent's reader
+    # thread, before open_turn returns to Brain._run. The request's progress
+    # listener must already be on the turn by then, or the "working" event
+    # for that tool call is lost and a client waiting for it (the amend tests
+    # above: "r1 is running") hangs.
+    script = tmp_path / "script.json"
+    script.write_text(json.dumps({"rules": [{"match": "platform", "reply": PLATFORM}], "default": "NOTHING"}))
+    agent_log = tmp_path / "agent.jsonl"
+    env = dict(os.environ, FAKE_ACP_SCRIPT=str(script), FAKE_ACP_GATES=str(tmp_path), FAKE_ACP_LOG=str(agent_log))
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    agent = LateReturnAgent([sys.executable, str(FAKE_AGENT)], str(workspace), False, env)
+    try:
+        agent.start(str(workspace))
+        b = brain_py.Brain(agent, None, "Harbor", str(workspace))
+        req = b.submit({"id": "r1", "events": [{"type": "user", "text": "Which branch is the platform repo on?"}]})
+        events = []
+        while not events or events[-1]["event"] != "done":
+            events.append(req.out.get(timeout=30))
+    finally:
+        agent.proc.terminate()
+        agent.proc.wait(timeout=10)
+    where = f"(agent log {agent_log})"
+    assert [(e["event"], e.get("status")) for e in events] == [
+        ("accepted", None), ("working", "started"), ("working", "completed"), ("note", None),
+        ("done", "completed")], (events, where)

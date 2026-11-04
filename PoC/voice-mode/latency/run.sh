@@ -13,6 +13,8 @@
 #   ./run.sh brain --repeat 3 ...   brain first-useful-event bench (brain_bench.py; starts its own brains)
 #   ./run.sh stt-prompt --export S  STT word error rate with and without the on-screen identifiers as prompt
 #   ./run.sh context-limit --export S  the talker's context limit and its OOM cleanup (context_limit.py)
+#   ./run.sh turn-end --stamp S ...  end-of-turn decision latency and false cut-offs (turn_bench.py)
+#   ./run.sh browser --service S ... the utterances through a web voice mode in Chromium (browser_bench.py)
 # Uses the conductor's environment: ../flake.nix (../dev-shell.sh), and the
 # conductor's venv (~/.cache/agent-harbor/voice-poc/conductor/venv).
 # Results: ~/.cache/agent-harbor/voice-poc/latency/results/ (--out DIR).
@@ -51,6 +53,14 @@ fi
 if [[ "${1:-}" == context-limit ]]; then
   shift
   exec "$CACHE/venv/bin/python" "$HERE/context_limit.py" "$@"
+fi
+if [[ "${1:-}" == turn-end ]]; then
+  shift
+  exec "$CACHE/venv/bin/python" "$HERE/turn_bench.py" "$@"
+fi
+if [[ "${1:-}" == browser ]]; then
+  shift
+  exec "$CACHE/venv/bin/python" "$HERE/browser_bench.py" "$@"
 fi
 if [[ "${1:-}" == first-audio ]]; then
   shift

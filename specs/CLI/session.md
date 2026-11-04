@@ -190,6 +190,15 @@ SESSION IDENTIFIERS:
 - If the same branch exists in multiple repos, we use `<repo>/<branch_name>` as the session ID where `<repo>` is the VCS root directory name.
 - If still ambiguous (multiple sessions with same `<repo>/<branch_name>`), numeric suffix: `<repo>/<branch_name>.<N>` (N starts at 1).
 - `ah session list` includes repo name and creation time; output is sorted by creation time (most recent first).
+- Without `--json`, a list with no rows says so on stderr, naming where it
+  looked — the local daemon or the server, with its address — and the filters
+  that matched nothing (for example
+  `No sessions on the local daemon at <URL> that match --status running.`).
+  When the server reports matching sessions but the
+  requested `--page` is past them, the note says that page is empty and gives
+  the total and `--per-page`. stdout stays empty, so a script counting rows
+  still counts zero, and the exit status is 0. `--json` prints the empty page
+  unchanged (`{"items":[],"total":0}`) and adds nothing to stderr.
 - Every `<SESSION_ID>` argument of the `ah session` commands (and
   `ah agent monitor --session`) accepts a unique prefix of the id, as git
   accepts an abbreviated sha — see [Session id prefixes](#session-id-prefixes).

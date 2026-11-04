@@ -1374,6 +1374,7 @@ Each session object includes:
 - `allowedTools`: (optional) The task's tool allow-list as the session's launch applies it ([Per-task tool allow-list](#per-task-tool-allow-list)). Absent when the task set none: the agent then holds every tool of its CLI.
 - `description`: (optional) The one-line label the operator gave the launch (`--description`), shown by `ah session list` and `show`. Absent when the launch had none.
 - `withheld`: (optional) The fields this server does not know because the machine running the session withholds them — `workspace` (its path), `prompt`, `vcs` — for a session registered by another machine's daemon (`PUT /api/v1/sessions/{id}/direct`). A withheld field is empty or `null`, never a placeholder. Absent when nothing is withheld.
+- `failure_reason`: (optional) Why a `failed` session failed, in words for a person: what `ah session show` prints as `Failure:`. Absent for every other status, and cleared when a later `running` or `paused` status shows the session recovered. It is the first error the session recorded: a task refused before it started ([its Extensions](#create-task--session), for one), an error the agent reported (a turn its model rejected), or the agent's exit. An agent whose recorder reports a non-zero exit status `N` fails its session with `agent exited with status N`. When `N` is `128 + S` for one of the standard signals `S` that end a process on the host running the agent (`SIGTERM`, `SIGKILL`, `SIGSEGV`, `SIGINT`, ...), the signal is named, as in `agent exited with status 143 (SIGTERM)`: that is the shell's report of a process the signal ended. It is a convention, not proof, because an agent can also exit with such a status itself, so the number is always kept. An agent whose recorder saw no exit status at all (its terminal closed first) reads `agent ended without reporting an exit status`. The exit is also logged as `[exit] status=N`. An earlier error stays the reason, because it is the more specific one.
 - `recent_events`: Array of the last 3 events for active sessions (for SSR pre-population)
   - Only included for active sessions (`running`, `queued`, `provisioning`, `paused`)
   - Empty array `[]` for completed/failed/cancelled sessions
@@ -5804,7 +5805,16 @@ weekly?: {state, at_ms}}`: when each account-wide window runs out at the
   report is left out), computed beside `pacing` from the same inputs and
   optional on the wire in the same way
   ([Account-Limits-Dashboard.md § Pacing and the underutilization score](../Account-Limits-Dashboard.md#pacing-and-the-underutilization-score),
-  "The ETA to a limit"). Freshness (`held`,
+  "The ETA to a limit"). From milestone AL48 an `anthropic` account also
+  carries `five_hour_limit {state, reason?, verified, evidence?}` (`state` is
+  `present`, `absent` or `unknown`) and `plan {tier, label, raw_tier?}`
+  (`tier` is `pro`, `max`, `ultra` or `unknown`), both optional on the wire
+  and also on the SSE `window_updated` (`five_hour_limit`). When the state is
+  `absent`, the superseded `rolling_5h` window is left out of `windows`, and
+  `pacing` (`basis: "weekly"`) and `limit_eta` are computed on the weekly
+  window alone
+  ([Account-Limits-Dashboard.md § Accounts with no 5-hour limit](../Account-Limits-Dashboard.md#accounts-with-no-5-hour-limit-al48-operator-2026-11-03)).
+  Freshness (`held`,
   `rolled_over`, `fresh`, `stale`) and availability are computed at `now_ms`; a `rolled_over` window is served as surfaces show
   it, `used_percent` the presumed 0 and `status` `unknown`. `sort=availability`
   (the default) is the spec's four-group order. `sort=provider` groups by

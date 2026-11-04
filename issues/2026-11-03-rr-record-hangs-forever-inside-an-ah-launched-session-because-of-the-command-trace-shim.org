@@ -1,0 +1,66 @@
+#+TITLE: =rr record= hangs forever inside an ah-launched agent session: the command-trace shim spins rr before the tracee execs
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-03
+  :observed_in: agent-harbor @ 7611e7b66 (agents); session shim from =/nix/store/03fbvq7y0pg04155zkjp86z5sa1khram-agent-harbor-cli-0.6.16/lib/libah_command_trace_shim.so=; rr 5.9.0 (codetracer-native-backend soft build) and stock nixpkgs rr 5.9.0; high-mem-server (Linux 6.18, Xeon E5-2650)
+  :area: crates/ah-command-trace-shim (the LD_PRELOAD shim), the =AH_CMDTRACE_SOCKET= handshake; affects CodeTracer's rr backend (=ct record --backend rr=) run by any fleet agent
+  :END:
+
+* Observed
+
+  A fleet agent launched through =ai --ah-lite= (i.e. =ah claude ...=) runs every
+  tool command with =LD_PRELOAD=libah_command_trace_shim.so= and a live
+  =AH_CMDTRACE_SOCKET=. In that environment =rr record <anything>= never
+  finishes: no output, no trace beyond =cpu_lock=, and one inner =rr= process
+  at 100% CPU. The tracee is never exec'd (=ps --forest= shows only the two
+  =.rr-wrapped= processes; the inner one is =R= with no children).
+
+  Bisected with =env -i= (same rr binary, same target =ls /=, 15 s timeout):
+
+  | environment                                   | result        |
+  |-----------------------------------------------+---------------|
+  | clean                                         | rc 0          |
+  | =LD_PRELOAD= = shim only                      | rc 0          |
+  | =AH_CMDTRACE_SOCKET= only                     | rc 0          |
+  | =LD_PRELOAD= = shim + =AH_CMDTRACE_SOCKET=    | hang (killed) |
+
+  So the shim, once it has a socket to talk to, interferes with rr itself
+  (rr is preloaded too, and forks/execs its tracee) — not with the recorded
+  program.
+
+* Why it matters
+
+  CodeTracer's rr backend is the obvious post-mortem tool for fleet bugs, and
+  the agents that would use it all run inside ah sessions. Today the first
+  =ct record --backend rr= an agent tries hangs silently, and ah-lite's
+  anti-halt reaper then kills it after 5 minutes with exit 130 — which reads as
+  a CodeTracer failure.
+
+* Reproducer
+
+  From a tool shell of any =ah claude= session (the variables are already set):
+
+  #+begin_src sh
+  R=$(command -v rr)   # any rr 5.9.0
+  env -i PATH=/run/current-system/sw/bin HOME=$HOME _RR_TRACE_DIR=$(mktemp -d) \
+      LD_PRELOAD=$LD_PRELOAD AH_CMDTRACE_SOCKET=$AH_CMDTRACE_SOCKET \
+      timeout 15 $R record $(command -v ls) / ; echo rc=$?    # rc=124 / 137
+  env -i PATH=/run/current-system/sw/bin HOME=$HOME _RR_TRACE_DIR=$(mktemp -d) \
+      timeout 15 $R record $(command -v ls) / ; echo rc=$?    # rc=0
+  #+end_src
+
+* Workaround
+
+  =env -u LD_PRELOAD ct record ...= (or unset =AH_CMDTRACE_SOCKET=). The
+  recording then also lacks the shim in the recorded program, which is what a
+  debugger wants anyway.
+
+* Suggested direction
+
+  The shim could detect it is loaded into a ptrace-based recorder/debugger
+  (=rr=, =gdb=, =strace=; e.g. by =/proc/self/exe= basename or an opt-out
+  variable such as =AH_CMDTRACE_DISABLE=1= that =ct record= sets) and stay
+  inert, and it must never busy-wait on the socket. A regression test can run
+  =rr record true= under the shim with a live fake cmdtrace socket.

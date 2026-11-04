@@ -4586,6 +4586,10 @@ test-electron-playwright-package *cases:
 test-key-custody-musl:
     nix build .#checks.{{arch()}}-linux.key-custody-musl --no-link --print-out-paths
 
+# Run production daemon socket cleanup regressions with the pinned musl libc.
+test-server-socket-cleanup-musl:
+    nix build .#checks.{{arch()}}-linux.server-socket-cleanup-musl --no-link --print-out-paths
+
 # Exercise a production Background Process binary on private X11 and D-Bus.
 test-background-linux-dbus binary:
     python3 "{{root-dir}}/tests/background_linux_dbus_runtime.py" "{{binary}}"
@@ -5029,6 +5033,18 @@ test-sign-macos-cli:
 # Layout tests run on any host; the signature, DMG and staging tests need macOS.
 test-check-macos-background-process:
     cd "{{root-dir}}" && python3 -m unittest -q scripts/test_check_macos_background_process.py
+
+# gui_reports_missing_background_process, packaged part (specs/Agent-Harbor-GUI.md
+# § "Background Process Problems", Tests). It launches the GUI, so it is not a
+# hook; run it on a Mac against a built app, e.g. the Nix one:
+#   just check-gui-reports-missing-background-process "<out>/Applications/Agent Harbor.app"
+# Runs a copy of a packaged macOS app without ah-background (AH_HOME isolated) and checks it reports it
+check-gui-reports-missing-background-process app_path:
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: check-gui-reports-missing-background-process requires macOS"; \
+        exit 1; \
+    fi
+    cd "{{root-dir}}" && ./scripts/check-gui-reports-missing-background-process.sh "{{ app_path }}"
 
 # Sign a DMG file using the configured codesign identity.
 # Uses the same keychain unlock + codesign pattern as the app signing recipe,

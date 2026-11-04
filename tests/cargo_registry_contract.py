@@ -136,16 +136,21 @@ def validate_source_contract(sources: SourceFiles) -> None:
     """Require the exact shared builder at all existing Rust consumers."""
 
     packages = sources.packages
-    native_build = re.compile(r"workspaceRustPlatform\.buildRustPackage\s+rec\s*\{")
+    # `rec` is optional: it is a Nix idiom for an attrset whose attributes
+    # reference each other, not part of the builder call, and requiring it
+    # here put a hole in this very inventory -- see the note below.
+    native_build = re.compile(
+        r"workspaceRustPlatform\.buildRustPackage\s+(?:rec\s*)?\{"
+    )
     static_build = re.compile(
-        r"workspaceStaticRustPlatform\.buildRustPackage\s+rec\s*\{"
+        r"workspaceStaticRustPlatform\.buildRustPackage\s+(?:rec\s*)?\{"
     )
     build_starts = sorted(
         match.start()
         for pattern in (native_build, static_build)
         for match in pattern.finditer(packages)
     )
-    # 17 native + 5 static. The 17th native builder is
+    # 17 native + 7 static. The 17th native builder is
     # `ah-command-trace-shim-binary`, added by 9824a26d15 (2026-10-21) for
     # transparent request capture; reviewed here, it takes
     # `workspaceRustPlatform.buildRustPackage` and `cargoLock =
@@ -153,11 +158,29 @@ def validate_source_contract(sources: SourceFiles) -> None:
     # it is admitted to the inventory rather than exempted from it. These
     # counts exist so a NEW consumer cannot reach the registry without this
     # review, which is why they are updated by hand.
+    #
+    # The 6th and 7th static builders are `key-custody-musl`
+    # (`ah-key-custody-musl-check`) and `server-socket-cleanup-musl`
+    # (`ah-server-socket-cleanup-musl-check`). Reviewed on the same terms:
+    # both take `workspaceStaticRustPlatform.buildRustPackage` and
+    # `cargoLock = workspaceCargoLock;`, and neither `pkgs.rustPlatform` nor
+    # `staticPkgs.rustPlatform` appears anywhere in the file, so both are
+    # admitted rather than exempted.
+    #
+    # They are also why `rec` is now optional above. Both write
+    # `buildRustPackage {` rather than `buildRustPackage rec {`, so the
+    # builder-start patterns did not see them at all: `build_starts` still
+    # counted 22 and passed, the native and static counts still matched, and
+    # the only check that noticed was the `cargoLock` count at 24. A new
+    # consumer could leave this hand-maintained inventory simply by omitting a
+    # keyword it does not need -- which is the one thing these counts exist to
+    # prevent. Matching the call with or without `rec` closes that, and the
+    # inventory then agrees with the lock-policy count: 24 either way.
     require(len(native_build.findall(packages)) == 17, "native builder count changed")
-    require(len(static_build.findall(packages)) == 5, "static builder count changed")
+    require(len(static_build.findall(packages)) == 7, "static builder count changed")
     require(
-        len(build_starts) == 22,
-        "nix/packages.nix must retain exactly 22 workspace Rust packages",
+        len(build_starts) == 24,
+        "nix/packages.nix must retain exactly 24 workspace Rust packages",
     )
     require(
         "pkgs.rustPlatform.buildRustPackage" not in packages
@@ -165,9 +188,9 @@ def validate_source_contract(sources: SourceFiles) -> None:
         "a Rust package bypasses the workspace builder",
     )
     require(
-        packages.count("cargoLock = workspaceCargoLock;") == 22
-        and packages.count("cargoLock =") == 22,
-        "all 22 Rust packages must use only the shared Cargo.lock policy",
+        packages.count("cargoLock = workspaceCargoLock;") == 24
+        and packages.count("cargoLock =") == 24,
+        "all 24 Rust packages must use only the shared Cargo.lock policy",
     )
     for index, start in enumerate(build_starts):
         end = (

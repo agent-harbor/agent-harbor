@@ -63,8 +63,10 @@ export interface NotificationResult {
 /**
  * Focus the main application window when a notification is clicked.
  * This brings the app to the foreground and restores/focuses the window.
+ * Exported for notifications with their own click action that also bring the
+ * app forward (the Background Process status, `background-process-status.ts`).
  */
-function focusAppWindow(): void {
+export function focusAppWindow(): void {
   // Get all windows and find the main one (typically the first non-destroyed window)
   const windows = BrowserWindow.getAllWindows();
   const mainWindow = windows.find(w => !w.isDestroyed());

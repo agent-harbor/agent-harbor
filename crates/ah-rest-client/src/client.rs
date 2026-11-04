@@ -195,6 +195,12 @@ impl PersistentTransport {
 pub struct RestClient {
     http_client: HttpClient,
     base_url: Url,
+    /// Further base URLs of the same server (a `[servers.<name>]` entry's
+    /// `fallback_urls`, Self-Hosted-Fleet.md §3.10): the other origins
+    /// [`Self::get_response_via`] and [`Self::request_json_with_headers_via`]
+    /// may address. Each shares the base URL's scheme, port and path
+    /// ([`Self::with_alternate_bases`]).
+    alternate_bases: Arc<Vec<Url>>,
     auth: AuthConfig,
     /// Renews the credential after a `401` ([`Self::with_credential_renewal`]).
     renewal: Option<RenewalHook>,
@@ -233,9 +239,82 @@ impl RestClient {
         Self {
             http_client,
             base_url,
+            alternate_bases: Arc::new(Vec::new()),
             auth,
             renewal: None,
         }
+    }
+
+    /// Name further addresses of the same server, tried by a caller that
+    /// walks them in order (Self-Hosted-Fleet.md §3.10, "Server address
+    /// resolution and fallback"): `alternates` are a catalog entry's
+    /// `fallback_urls`. Each must share the base URL's scheme, port and path,
+    /// so the client's credential is never presented over another scheme or
+    /// to another route; one that does not is refused, and the error names no
+    /// address (it may reach a log). The client's identity becomes the set of
+    /// origins: [`Self::get_response_via`] addresses any of them and nothing
+    /// else.
+    pub fn with_alternate_bases(mut self, alternates: &[String]) -> RestClientResult<Self> {
+        let shape = |url: &Url| {
+            (
+                url.scheme().to_string(),
+                url.port_or_known_default(),
+                url.path().trim_end_matches('/').to_string(),
+            )
+        };
+        let primary = shape(&self.base_url);
+        let mut parsed = Vec::with_capacity(alternates.len());
+        for alternate in alternates {
+            let mut url = Url::parse(alternate.trim()).map_err(|_| {
+                RestClientError::UnexpectedResponse(
+                    "a fallback address of the server is not a URL".to_string(),
+                )
+            })?;
+            if url.host_str().is_none_or(str::is_empty) || shape(&url) != primary {
+                return Err(RestClientError::UnexpectedResponse(
+                    "a fallback address of the server does not share the scheme, port and path of its url"
+                        .to_string(),
+                ));
+            }
+            // The same path as the base URL's, trailing `/` included, so a
+            // relative request path resolves to the same route at every
+            // address.
+            url.set_path(self.base_url.path());
+            url.set_query(None);
+            url.set_fragment(None);
+            parsed.push(url);
+        }
+        self.alternate_bases = Arc::new(parsed);
+        Ok(self)
+    }
+
+    /// Every address of this server, the base URL first, then the
+    /// alternates in order ([`Self::with_alternate_bases`]). The strings are
+    /// the ones [`Self::get_response_via`] accepts.
+    pub fn addresses(&self) -> Vec<String> {
+        std::iter::once(&self.base_url)
+            .chain(self.alternate_bases.iter())
+            .map(|url| url.as_str().to_string())
+            .collect()
+    }
+
+    /// The base URL `address` names, when it is one of this client's
+    /// addresses ([`Self::addresses`]); every other address is refused, so a
+    /// request can go only to one of the server's validated origins.
+    fn base_for(&self, address: &str) -> RestClientResult<&Url> {
+        let wanted = Url::parse(address).map_err(|_| {
+            RestClientError::UnexpectedResponse(
+                "the address is not one of this server's".to_string(),
+            )
+        })?;
+        std::iter::once(&self.base_url)
+            .chain(self.alternate_bases.iter())
+            .find(|base| base.origin() == wanted.origin() && base.path() == wanted.path())
+            .ok_or_else(|| {
+                RestClientError::UnexpectedResponse(
+                    "the address is not one of this server's".to_string(),
+                )
+            })
     }
 
     /// Renew the credential through `renewal` when the server answers `401`,
@@ -445,46 +524,93 @@ impl RestClient {
     /// input can never send this client's credential elsewhere, nor to
     /// another route of the same server.
     pub async fn get_response(&self, path: &str, accept: &str) -> RestClientResult<Response> {
-        let url = self.confined_url(path)?;
+        let url = confined_url_on(&self.base_url, path)?;
         let request = self.http_client.get(url).header(reqwest::header::ACCEPT, accept);
         self.send_authenticated(request).await
     }
 
-    /// `path` resolved against the base URL, refused unless the result stays
-    /// on the base URL's origin **and under its path**. A dot segment (`..`,
-    /// `.`, and their percent-encoded spellings `%2e%2e`, `.%2E`, …, which the
-    /// URL standard resolves exactly like `..` and `.`) is refused outright:
-    /// it would move a request built from a value such as an account id onto
-    /// another route of the same server
-    /// (<https://url.spec.whatwg.org/#double-dot-path-segment>).
+    /// [`Self::get_response`] at `address`, one of this client's addresses
+    /// ([`Self::addresses`], Self-Hosted-Fleet.md §3.10), with the same
+    /// credential (and the same renewal). An address outside the set is
+    /// refused, and `path` is confined to `address`'s origin and path exactly
+    /// as [`Self::get_response`] confines it to the base URL's, before
+    /// anything is sent.
+    pub async fn get_response_via(
+        &self,
+        address: &str,
+        path: &str,
+        accept: &str,
+    ) -> RestClientResult<Response> {
+        let url = confined_url_on(self.base_for(address)?, path)?;
+        let request = self.http_client.get(url).header(reqwest::header::ACCEPT, accept);
+        self.send_authenticated(request).await
+    }
+
+    /// Send an authenticated request (a JSON `body` for `POST`/`PUT`, `None`
+    /// for `GET`) carrying `headers` besides the credential to `address`, one
+    /// of this client's addresses (Self-Hosted-Fleet.md §3.10), and return
+    /// the response **whatever its status**, its body unread, once its
+    /// headers arrived: a caller that walks the addresses classifies the
+    /// status itself (a `421` moves on) and decodes the answer with
+    /// [`Self::json_from_response`]. An address outside the set is refused,
+    /// and `path` (absolute, `/api/v1/...`, or relative) must stay on
+    /// `address`'s origin: an absolute URL naming another server is refused
+    /// before anything is sent. The credential is renewed as for every other
+    /// call.
+    pub async fn send_with_headers_via<B>(
+        &self,
+        address: &str,
+        method: Method,
+        path: &str,
+        headers: reqwest::header::HeaderMap,
+        body: Option<&B>,
+    ) -> RestClientResult<Response>
+    where
+        B: serde::Serialize,
+    {
+        let base = self.base_for(address)?;
+        let url = base.join(path)?;
+        if url.origin() != base.origin() {
+            return Err(RestClientError::UnexpectedResponse(
+                "the request path names another server".to_string(),
+            ));
+        }
+        let mut request = self.http_client.request(method, url).headers(headers);
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        self.send_authenticated(request).await
+    }
+
+    /// The JSON answer of `response`, or the server's error for a status
+    /// other than `2xx`, as every typed call of this client reads it.
+    pub async fn json_from_response<T: DeserializeOwned>(
+        &self,
+        response: Response,
+    ) -> RestClientResult<T> {
+        self.handle_response(response).await
+    }
+
+    #[cfg(test)]
     fn confined_url(&self, path: &str) -> RestClientResult<Url> {
-        let refuse = |why: &str| Err(RestClientError::UnexpectedResponse(why.to_string()));
-        let path_part = path.split(['?', '#']).next().unwrap_or_default();
-        let is_dot_segment = |segment: &str| {
-            let decoded = segment.to_ascii_lowercase().replace("%2e", ".");
-            decoded == "." || decoded == ".."
-        };
-        if path_part.split(['/', '\\']).any(is_dot_segment) {
-            return refuse("the request path holds a dot segment");
-        }
-        let url = self.base_url.join(path)?;
-        if url.origin() != self.base_url.origin() {
-            return refuse("the request path names another server");
-        }
-        // The base's directory: everything up to its last `/`, which is what
-        // a relative path resolves under.
-        let base_path = self.base_url.path();
-        let base_dir = &base_path[..base_path.rfind('/').map_or(0, |at| at + 1)];
-        if !url.path().starts_with(base_dir) {
-            return refuse("the request path leaves the base URL");
-        }
-        Ok(url)
+        confined_url_on(&self.base_url, path)
     }
 
     /// Create a client from a base URL string
     pub fn from_url(base_url: &str, auth: AuthConfig) -> RestClientResult<Self> {
         let base_url = Url::parse(base_url)?;
         Ok(Self::new(base_url, auth))
+    }
+
+    /// This client aimed at `base_url`, another address of the same server
+    /// (Self-Hosted-Fleet.md §3.10). The credential, its renewal hook and the
+    /// HTTP settings carry over, so one renewal serves every address. The
+    /// caller is responsible for `base_url` naming the same server.
+    pub fn with_base_url(&self, base_url: &str) -> RestClientResult<Self> {
+        Ok(Self {
+            base_url: Url::parse(base_url)?,
+            ..self.clone()
+        })
     }
 
     /// Get the base URL
@@ -3223,6 +3349,38 @@ fn count_length_prefixed_frames(buf: &[u8]) -> Option<usize> {
     Some(count)
 }
 
+/// `path` resolved against `base_url` (a client's base URL or one of its
+/// alternates), refused unless the result stays
+/// on the base URL's origin **and under its path**. A dot segment (`..`,
+/// `.`, and their percent-encoded spellings `%2e%2e`, `.%2E`, …, which the
+/// URL standard resolves exactly like `..` and `.`) is refused outright:
+/// it would move a request built from a value such as an account id onto
+/// another route of the same server
+/// (<https://url.spec.whatwg.org/#double-dot-path-segment>).
+fn confined_url_on(base_url: &Url, path: &str) -> RestClientResult<Url> {
+    let refuse = |why: &str| Err(RestClientError::UnexpectedResponse(why.to_string()));
+    let path_part = path.split(['?', '#']).next().unwrap_or_default();
+    let is_dot_segment = |segment: &str| {
+        let decoded = segment.to_ascii_lowercase().replace("%2e", ".");
+        decoded == "." || decoded == ".."
+    };
+    if path_part.split(['/', '\\']).any(is_dot_segment) {
+        return refuse("the request path holds a dot segment");
+    }
+    let url = base_url.join(path)?;
+    if url.origin() != base_url.origin() {
+        return refuse("the request path names another server");
+    }
+    // The base's directory: everything up to its last `/`, which is what
+    // a relative path resolves under.
+    let base_path = base_url.path();
+    let base_dir = &base_path[..base_path.rfind('/').map_or(0, |at| at + 1)];
+    if !url.path().starts_with(base_dir) {
+        return refuse("the request path leaves the base URL");
+    }
+    Ok(url)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3303,6 +3461,116 @@ mod tests {
             url.as_str(),
             "http://127.0.0.1:9/hub/api/v1/account-limits/claude%3Awork-a%2E%2E?provider=.."
         );
+    }
+
+    /// A client's alternate addresses (a catalog entry's `fallback_urls`,
+    /// Self-Hosted-Fleet.md §3.10, milestone AL49) must share its scheme,
+    /// port and path; the refusal names no address.
+    #[test]
+    fn alternate_bases_share_the_scheme_port_and_path() {
+        let base = || {
+            RestClient::from_url("http://127.0.0.1:9/hub/", AuthConfig::with_api_key("k")).unwrap()
+        };
+        for other in [
+            "https://127.0.0.2:9/hub/",
+            "http://127.0.0.2:10/hub/",
+            "http://127.0.0.2:9/other/",
+            "http://127.0.0.2:9/",
+            "not a url",
+        ] {
+            let error =
+                base().with_alternate_bases(&[other.to_string()]).expect_err(other).to_string();
+            assert!(!error.contains("127.0.0.2"), "{error}");
+        }
+        let client = base()
+            .with_alternate_bases(&["http://127.0.0.2:9/hub".to_string()])
+            .expect("the same scheme, port and path");
+        assert_eq!(
+            client.addresses(),
+            ["http://127.0.0.1:9/hub/", "http://127.0.0.2:9/hub/"]
+        );
+    }
+
+    /// Origin confinement by set (milestone AL49): a request through
+    /// `get_response_via` or `send_with_headers_via` goes only to one of the
+    /// client's addresses, and its path is confined at that address as
+    /// `get_response` confines it at the base. A request naming another
+    /// origin is refused before anything is sent: a real listener at that
+    /// origin sees no connection.
+    #[tokio::test]
+    async fn requests_via_an_address_stay_within_the_entrys_origins() {
+        // A loopback origin outside the set, on a port of its own, whose
+        // listener counts what reaches it.
+        let outside = tokio::net::TcpListener::bind("127.0.0.3:0").await.expect("bind");
+        let outside_url = format!("http://{}/hub/", outside.local_addr().unwrap());
+        let reached = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&reached);
+        let accepting = tokio::spawn(async move {
+            while let Ok((_socket, _)) = outside.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let client = RestClient::from_url("http://127.0.0.1:9/hub/", AuthConfig::with_api_key("k"))
+            .unwrap()
+            .with_alternate_bases(&["http://127.0.0.2:9/hub/".to_string()])
+            .unwrap();
+        let refused = client
+            .get_response_via(&outside_url, "api/v1/account-limits", "application/json")
+            .await
+            .expect_err("an origin outside the set");
+        assert!(
+            matches!(refused, RestClientError::UnexpectedResponse(_)),
+            "{refused}"
+        );
+        let refused = client
+            .send_with_headers_via::<()>(
+                &outside_url,
+                Method::GET,
+                "/api/v1/account-limits",
+                reqwest::header::HeaderMap::new(),
+                None,
+            )
+            .await
+            .expect_err("an origin outside the set");
+        assert!(
+            matches!(refused, RestClientError::UnexpectedResponse(_)),
+            "{refused}"
+        );
+        // An address of the set with a path naming another server, or a dot
+        // segment: refused there too.
+        let refused = client
+            .send_with_headers_via::<()>(
+                "http://127.0.0.2:9/hub/",
+                Method::GET,
+                &format!("{outside_url}api"),
+                reqwest::header::HeaderMap::new(),
+                None,
+            )
+            .await
+            .expect_err("a path naming another server");
+        assert!(
+            matches!(refused, RestClientError::UnexpectedResponse(_)),
+            "{refused}"
+        );
+        let refused = client
+            .get_response_via(
+                "http://127.0.0.2:9/hub/",
+                "api/v1/account-limits/%2E%2E",
+                "application/json",
+            )
+            .await
+            .expect_err("a dot segment at an alternate");
+        assert!(
+            matches!(refused, RestClientError::UnexpectedResponse(_)),
+            "{refused}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(
+            reached.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "nothing reached the origin outside the set"
+        );
+        accepting.abort();
     }
 
     /// Verifies that FilterQuery structs are correctly serialized into URL query parameters,

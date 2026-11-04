@@ -8,10 +8,15 @@
  */
 
 import { Menu, shell, app } from 'electron';
+import { BACKGROUND_PROCESS_STATUS_MENU_LABEL } from './background-process-status';
+import { REPORT_ISSUE_URL } from './external-links';
 import { showWizard } from './onboarding-wizard/wizard-window';
 
 /** The id of the "Account limits" menu item, for tests and lookups. */
 export const ACCOUNT_LIMITS_MENU_ITEM_ID = 'account-limits';
+
+/** The id of the Help menu's "Background Process Status…" item. */
+export const BACKGROUND_PROCESS_STATUS_MENU_ITEM_ID = 'background-process-status';
 
 /** What the application menu's own entries do. */
 export interface ApplicationMenuActions {
@@ -20,6 +25,12 @@ export interface ApplicationMenuActions {
    * (`specs/Account-Limits-Dashboard.md` § Electron app, AL21).
    */
   openAccountLimits: () => void;
+  /**
+   * Open the Background Process status dialog
+   * (`specs/Agent-Harbor-GUI.md` § "Background Process Problems"). Only a
+   * packaged app has one; without it the Help menu has no such item.
+   */
+  showBackgroundProcessStatus?: () => void;
 }
 
 export function createApplicationMenu(actions: ApplicationMenuActions): void {
@@ -131,10 +142,19 @@ export function createApplicationMenu(actions: ApplicationMenuActions): void {
           },
         },
         { type: 'separator' as const },
+        ...(actions.showBackgroundProcessStatus
+          ? [
+              {
+                id: BACKGROUND_PROCESS_STATUS_MENU_ITEM_ID,
+                label: BACKGROUND_PROCESS_STATUS_MENU_LABEL,
+                click: actions.showBackgroundProcessStatus,
+              },
+            ]
+          : []),
         {
           label: 'Report Issue',
           click: async () => {
-            await shell.openExternal('https://github.com/agent-harbor/agent-harbor/issues');
+            await shell.openExternal(REPORT_ISSUE_URL);
           },
         },
       ],

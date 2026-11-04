@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed
   :recorded: 2026-10-31
   :observed_in: agent-harbor d64b90934f (debug =ah= built from origin/agents)
   :area: crates/ah-cli/src/daemon/runtime.rs (startup step "marking stale persisted sessions stopped"), crates/ah-server/src/recorder.rs (spawn_startup_stale_recording_reconciliation, mark_stale_recordings_stopped_except), crates/ah-server/src/direct_upstream.rs (step 3 finalize), crates/ah-rest-server/src/session_git.rs, specs/Auto-Daemonization.md § Foreground reconnection (daemon restart)
@@ -148,3 +148,173 @@
   after the daemon restarts, the recorder reconnects, and the new daemon
   "adopts the session by reading SQLite + the partial =events.ahr= and
   resumes event aggregation. No agent state is lost."
+
+* Reproduced in an isolated lab, 2026-11-03
+
+  Fleet pin 7521d7f30 and agents 2abe08905 on nixos-ci-bare-003. Every
+  non-hand-over daemon start (a recorder respawning a daemon that was
+  stopped, and a strict launch replacing a daemon whose payload version
+  differed, issue
+  [[file:2026-11-03-first-launch-after-a-hot-upgrade-replaces-the-upgraded-daemon.org][2026-11-03-first-launch-after-a-hot-upgrade-replaces-the-upgraded-daemon]])
+  logged both passes:
+
+  #+begin_example
+  INFO ah_cli::daemon::runtime: marked stale persisted running sessions as stopped before publishing daemon REST endpoint stopped_sessions=2
+  INFO ah_server::recorder: marked stale non-terminal recording sessions as stopped on daemon startup marked=2
+  #+end_example
+
+  Both agents kept running. Their next turns (=TURN-3=) executed and their
+  timeline events reached the new daemon after a =Status: stopped= moment,
+  while the session list kept reporting =stopped=. A hand-over
+  (=--upgrade-from=) skips both passes (=should_reconcile_stale_recordings_on_startup=)
+  and the sessions stayed =running=.
+
+* Resolution
+
+  Fixed by bfac0ed935 (fix(daemon): adopt live sessions after a daemon
+  restart instead of stopping them), with its startup and adoption events
+  logged since b3f0262e33.
+
+  The new daemon now adopts a session when its recorder reconnects, as
+  specs/Auto-Daemonization.md § Foreground reconnection requires. The
+  section's new "Adoption" text and § AHR streaming upstream step 3
+  specify it.
+
+  - *The pre-REST pass spares what the aggregator can still decide.*
+    =runtime.rs= now calls
+    =ah_server::session_adoption::stop_persisted_running_sessions=. It
+    stops every =running= row except those whose =events.ahr= still awaits
+    its recorder: the latest status is not terminal and no agent exit is
+    recorded after it (=SessionStore::mark_running_sessions_stopped_except=).
+    It reads only the recordings of =running= rows, so the daemon's start
+    does not read every recording it ever kept before it serves. A direct
+    session (=DirectSessions=) is never spared: it has no recorder here and
+    the aggregator never decides it, so it is stopped as before and its
+    origin registers it again.
+  - *The grace covers the control link, and the control link counts.* The
+    startup reconciliation waits 12 s (=DEFAULT_STARTUP_RECONCILIATION_GRACE=),
+    which is twice the control link's 5 s maximum backoff. The 2 s
+    disconnect grace is unchanged. A =RegisterRecorderControl= connection
+    is now an active connection: it spares the session, appears in the set
+    handed to the workspace cleanup, and takes part in the disconnect
+    marker. The marker is now owed when the session's *last* connection
+    closes. Before, a producer and a control link that closed in the
+    "wrong" order left no marker.
+  - *The start's stop is marked and revivable.* The aggregator's stop now
+    writes an orchestration event of kind =daemon_restart_stopped= before the
+    =stopped= status, and it also stops the row
+    (=publish_terminal_status=). A recorder that registers later on either
+    connection, for a session whose latest status is such a marked stop,
+    writes =running= and sets the row =running= with =ended_at= cleared
+    (=SessionStore::revive_stopped_session=). A stop and the revival that
+    follows it are serialized, row writes included. These sessions are not
+    revived: one ended by its own terminal status, one ended by the
+    disconnect marker, one whose agent's exit (=[exit]= / =[pty:exit]=) is
+    recorded (its start-time stop is unmarked), and every recording from
+    before this change.
+  - *Hub: option (a).* API.md says =recording/finalize= "marks the end of
+    the recording stream"; the hub answers a later append =409=. So the
+    upstream does not finalize a session that is a marked stop until
+    =DirectUpstreamConfig::adoption_window= (10 min) has passed since the
+    stop. It still registers the stop. If the recorder returns, the session
+    is registered =running= again and its records keep uploading. The hub
+    is unchanged.
+  - *The resume cursor follows the producer's claim.* Before this change,
+    on a producer's first registration after a restart the de-dup cursor was the
+    record count of =events.ahr=. That count includes the records the
+    daemon wrote itself (status marks, command output and exit logs, and
+    now the stop mark, =stopped= and =running=). So the producer's first
+    events after every restart, as many as those records, were dropped as
+    duplicates, including the event it reconnected with. The cursor is now
+    the =last_event_seq= the producer claims
+    (=initialize_session_cursor=): =DaemonSessionClient= resends only
+    what follows its claim.
+
+  Tests:
+  - =crates/ah-server/tests/daemon_restart_adoption.rs= runs the production
+    start: the row pass, then the aggregator over the same database and
+    recordings. Against the unfixed code its first version failed with
+    =assertion `left == right` failed: the recording's latest status is
+    running again: [Running, Stopped]= (=left: Some(Stopped)=,
+    =right: Some(Running)=). It now has three scenarios: revived by the
+    event producer and by a slow control link; spared by a control link
+    back within the grace; not revived after completed, disconnect-marker
+    or exited endings. Two more cover the review's findings. One checks that
+    the event a producer reconnects with is recorded, for a spared session
+    and for a stopped one. Against the unfixed code it failed with
+    =sess-spared-producer: the producer's resent event is recorded:
+    ["working", "command output"]=. The other checks that a direct
+    session's row is stopped by the row pass and nothing is written into
+    its recording. Before the review fix it failed with =left: "running"=,
+    =right: "stopped"=. Against the unfixed code, the revival scenario failed
+    on its first assertion, the row pass (=left: "stopped"=,
+    =right: "running"=), and the control-link scenario failed with
+    =left: [Running, Stopped]=, =right: [Running]=.
+  - =crates/ah-cli/tests/daemon_rest.rs=
+    (=session_list_reconciles_running_recordings_after_daemon_restart=)
+    runs the daemon: after the start's grace stops the session, a recorder
+    that registers again makes =ah session list= report it =running=. The
+    wait for the stop grew from 8 s to 25 s to cover the 12 s grace.
+  - =crates/ah-server/tests/direct_upstream_m20.rs= has two loopback-hub
+    tests. One checks that the session is not finalized while its recorder
+    may return, and that it is registered =running= again with appends
+    accepted when it does. The other checks that it is finalized once the
+    window passes.
+  - There are unit tests in =session_adoption= and in ah-local-db.
+
+  Left open (product decisions, not decided here):
+  - Sessions already stopped, and the five already finalized on the hub,
+    by daemons before this change carry no mark, so they stay =stopped=
+    locally and on the hub until something resumes them. Reviving them
+    would need a rule that trusts an unmarked =stopped= followed by a live
+    recorder, for example the control link's capability.
+  - The stale =running= hub entries whose origin daemon is gone (the
+    "Two other hosts" case), and the no-host entries from daemons older
+    than 6b292044f5, are not addressed. The hub has no way to expire a
+    direct session. That needs a lease or heartbeat rule on the hub.
+  - The 10 min adoption window bounds the wait for an idle session whose
+    only link back is its event producer (no control link, for example an
+    older recorder binary). If such a recorder returns after the window,
+    the session revives locally but its hub recording is already sealed.
+  - A session whose recorder died with the previous daemon is listed
+    =running= for up to the 12 s grace after a restart (before, its row was
+    stopped before REST was served). The spec accepts this as the cost of
+    not stopping live sessions.
+  - The de-dup cursor is per session, and the ACP client opens two
+    =DaemonSessionClient=s (task events and command traces) that number
+    their events independently. Within one daemon's life, the one that is
+    behind may have events dropped. This was not reproduced here.
+  - A session revived after its task-manager worktree was removed by the
+    post-grace workspace cleanup (=reconcile_session_workspaces=) runs
+    without that worktree. The longer grace makes this less likely, but an
+    in-place session is the only kind it cannot affect.
+
+  Defects the review found in the fix, not decisions, are in
+  [[file:2026-11-03-after-restart-adoption-a-user-stop-can-be-revived-and-a-revived-sessions-row-misses-its-later-stop.org][2026-11-03-after-restart-adoption-a-user-stop-can-be-revived-and-a-revived-sessions-row-misses-its-later-stop]].
+
+* 2026-11-04: the first daemon restart onto the fixed build, on L1
+
+  L1's per-user daemon moved to the pin carrying bfac0ed935 at
+  2026-11-03T22:23:06Z, on one probe launch. Its log (the events of
+  b3f0262e33 and 1ec4acaad1) shows the restart adopting every live
+  session:
+  - all ten live sessions' control links reconnected within 2 s
+    (=recorder_reconnected kind="control_link" previous_daemon=true);
+  - neither startup pass stopped anything: no
+    =daemon_startup_session_marked_stale= line at all;
+  - the hub accepted a =running= registration for six of them, with the
+    host and agent version (=upstream_session_registered status=running
+    host=… local_record=true=).
+
+  The other four (0120827e, ad1e9981, f6d66f37, 284dd464) are live in
+  tmux, and their recorders reconnected and are still writing.
+  =0120827e='s =events.ahr= grew a minute before the restart. But
+  pre-fix restarts had already stopped them, on 2026-11-03 at 06:04,
+  12:54, 17:55 and 19:44 UTC. Those stops carry no mark, so the fixed
+  daemon does not revive them: they read =stopped= locally. Their outboxes
+  say =finalized: true=, so the hub holds them sealed and gets nothing
+  more. This is the first item under "Left open" above, measured: on L1
+  it is four of ten live sessions. It shrinks only as those sessions end.
+
+  The hub's side (=direct_session_registered=, =direct_session_updated=) is
+  pending: the hub still runs a build from before 1ec4acaad1.

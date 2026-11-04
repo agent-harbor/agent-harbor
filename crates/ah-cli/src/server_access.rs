@@ -87,6 +87,11 @@ impl ServerAccessContext {
 pub struct ServerAccess {
     /// The server's base URL.
     pub url: String,
+    /// The catalog entry's further addresses of the same server, tried in
+    /// order after `url` by a caller that walks them (Self-Hosted-Fleet.md
+    /// §3.10); empty for a raw URL or a single-address entry. They share
+    /// `url`'s scheme, port and path (checked when resolved).
+    pub fallback_urls: Vec<String>,
     /// The `[servers.<name>]` entry it resolved from, if any.
     pub catalog_name: Option<String>,
     /// The credential to present.
@@ -104,6 +109,7 @@ impl std::fmt::Debug for ServerAccess {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ServerAccess")
             .field("url", &self.url)
+            .field("fallback_urls", &self.fallback_urls.len())
             .field("catalog_name", &self.catalog_name)
             .field("method", &self.method)
             .field("renewal", &self.renewal.is_some())
@@ -115,14 +121,19 @@ impl std::fmt::Debug for ServerAccess {
 impl ServerAccess {
     /// A client for this server presenting this credential (renewing it when
     /// it is a stored session), carrying `template`'s non-credential headers
-    /// (tenant, team, user attribution).
+    /// (tenant, team, user attribution). The client knows every address of
+    /// the entry ([`RestClient::addresses`]); its plain calls go to `url`, and
+    /// a caller that walks the addresses (the account limits hub reader and
+    /// sync worker, milestone AL49) addresses the others through it.
     pub fn rest_client(&self, template: AuthConfig) -> Result<RestClient> {
         let auth = AuthConfig {
             method: self.method.clone(),
             ..template
         };
         let client = RestClient::from_url(&self.url, auth)
-            .with_context(|| format!("invalid REST base URL: {}", self.url))?;
+            .with_context(|| format!("invalid REST base URL: {}", self.url))?
+            .with_alternate_bases(&self.fallback_urls)
+            .context("the server's fallback_urls")?;
         Ok(match self.renewal.clone() {
             Some(renewal) => client.with_credential_renewal_due(
                 renewal as Arc<dyn CredentialRenewal>,
@@ -130,6 +141,20 @@ impl ServerAccess {
             ),
             None => client,
         })
+    }
+}
+
+impl ServerAccess {
+    /// What identifies this server for a caller's per-server state (the
+    /// account limits reader's outage, a cached client): the catalog name and
+    /// every address in order, so an edited entry starts afresh. It holds
+    /// addresses and is never shown or logged.
+    pub fn identity(&self, name: &str) -> String {
+        std::iter::once(name)
+            .chain(std::iter::once(self.url.as_str()))
+            .chain(self.fallback_urls.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 }
 
@@ -153,6 +178,7 @@ pub fn resolve_server_access(value: &str, ctx: &ServerAccessContext) -> Result<S
                 url: value.to_string(),
                 api_key: None,
                 catalog_name: None,
+                fallback_urls: Vec::new(),
             }
         })
     } else {
@@ -189,6 +215,7 @@ pub fn resolve_server_access(value: &str, ctx: &ServerAccessContext) -> Result<S
     };
     Ok(ServerAccess {
         url: target.url,
+        fallback_urls: target.fallback_urls,
         catalog_name: target.catalog_name,
         method,
         renewal,
@@ -281,6 +308,47 @@ mod tests {
         let raw = resolve_server_access("http://127.0.0.1:40000", &fx.ctx).expect("resolved");
         assert_eq!(raw.method, AuthMethod::None);
         assert!(raw.catalog_name.is_none());
+    }
+
+    /// Milestone AL49: an entry's `fallback_urls` reach the access (and the
+    /// client's address set) when they share `url`'s scheme, port and path;
+    /// one that does not makes the entry unusable, with an error that names
+    /// the entry and no address (Self-Hosted-Fleet.md §3.10). The catalog
+    /// loader does not check it (issue
+    /// 2026-11-03-the-servers-catalog-loader-does-not-validate-fallback-urls).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn fallback_urls_reach_the_access_only_when_they_share_the_urls_shape() {
+        let fx = fixture(
+            "[servers.hub]\nurl = \"http://127.0.0.1:39999\"\n\
+             fallback_urls = [\"http://127.0.0.2:39999\"]\n\
+             auth_mode = \"api_key\"\napi_key = \"catalog-key\"\n",
+        );
+        let access = resolve_server_access("hub", &fx.ctx).expect("resolved");
+        assert_eq!(access.fallback_urls, ["http://127.0.0.2:39999"]);
+        let client = access.rest_client(AuthConfig::default()).expect("a client");
+        assert_eq!(
+            client.addresses(),
+            ["http://127.0.0.1:39999/", "http://127.0.0.2:39999/"]
+        );
+        assert_ne!(access.identity("hub"), "hub\nhttp://127.0.0.1:39999");
+
+        for other in [
+            "https://127.0.0.2:39999",
+            "http://127.0.0.2:40000",
+            "http://127.0.0.2:39999/other",
+        ] {
+            let fx = fixture(&format!(
+                "[servers.hub]\nurl = \"http://127.0.0.1:39999\"\nfallback_urls = [\"{other}\"]\n\
+                 auth_mode = \"api_key\"\napi_key = \"catalog-key\"\n"
+            ));
+            let error = format!(
+                "{:#}",
+                resolve_server_access("hub", &fx.ctx).expect_err(other)
+            );
+            assert!(error.contains("server 'hub'"), "{error}");
+            assert!(!error.contains("127.0.0"), "{error}");
+        }
     }
 
     #[test]

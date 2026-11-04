@@ -366,8 +366,17 @@ class GeminiTalker(Talker):
     async def connect(self, timeout=15):
         from websockets.asyncio.client import connect
 
-        url = self.url or f"{GEMINI_URL}?key={self.api_key}"
-        self._ws = await asyncio.wait_for(connect(url, max_size=None, open_timeout=timeout), timeout)
+        # The key goes in the x-goog-api-key header, never in the URL: a URL
+        # is what handshake errors, proxies and logs repeat, and the key is
+        # supplied at run time (VMP-M8) and must not reach any of them. The
+        # header is the Gemini API's documented key header
+        # (https://aistudio.google.com/api-reference#authentication,
+        # "Base URL and authentication"); the google-genai SDK's
+        # Live client also connects without a key in the URL.
+        url = self.url or GEMINI_URL
+        headers = {"x-goog-api-key": self.api_key} if self.api_key else None
+        self._ws = await asyncio.wait_for(
+            connect(url, additional_headers=headers, max_size=None, open_timeout=timeout), timeout)
         self._ready = asyncio.get_running_loop().create_future()
         self._reader = asyncio.create_task(self._read_loop())
         await self._send(self.setup_message())

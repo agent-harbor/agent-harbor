@@ -344,15 +344,15 @@
     - test_name: health page renders every fix state
       file: electron-app/src/renderer/health/__tests__/health-page.test.tsx
       description: Planned. Component tests with a fake bridge (justified in the header: the real bridge needs a spawned ah) over idle, running, succeeded, needs-user-action, failed and the empty state.
-      status: planned
+      status: pending
     - test_name: health main process contract
       file: electron-app/src/main/__tests__/health.test.ts
       description: Planned. Injected command runner: action allow-list, field filtering, timeout and kill, invalid JSON, missing binary, hostile fixture with secret-shaped values never reaching the renderer.
-      status: planned
+      status: pending
     - test_name: health page works without a daemon
       file: electron-app/tests/health-page.spec.ts
       description: Planned. Playwright against a fake ah script printing fixtures (daemon stopped, daemon of another build, grant missing, daemon-not-eligible); axe pass and a keyboard-only run.
-      status: planned
+      status: pending
     - NEEDS-LIVE: the packaged app on a Mac raises the real prompt through the fix button and the entry listed is "Agent Harbor".
 
 *** Key Source Files
@@ -385,11 +385,11 @@
     - test_name: portal link parsing and refusals
       file: electron-app/src/main/__tests__/protocol-handler.test.ts
       description: Planned. Every form, every refusal of the spec (open-redirect vectors, encodings, Unicode look-alikes, extra segments, query, fragment), alias, surface handling, and a property test that accepted links yield only table routes.
-      status: planned
+      status: pending
     - test_name: portal link ends at sign-in with a safe return_to
       file: electron-app/tests/portal-deep-link.spec.ts
       description: Planned. Against the mock server with a gate returning 303: no portal markup before sign-in; return_to is the table route; after sign-in the page opens.
-      status: planned
+      status: pending
     - NEEDS-LIVE: a link clicked in a real browser on each OS reaches the app and lands on the page after sign-in.
 
 ** M11: Primary TUI dashboard and host-window focus (AUL-AREQ2)
@@ -415,11 +415,11 @@
     - test_name: primary selection
       file: crates/ah-tui/tests/dashboard_registry.rs
       description: Planned. Pure function over a registry table with a fake clock: earliest local live, remote-only, promotion, lease expiry, pid reuse, claims, two uids, unattested claim refused.
-      status: planned
+      status: pending
     - test_name: host window location
       file: crates/ah-desktop-focus/tests/locator_fixtures.rs
       description: Planned. A fake window-enumeration trait with a fixture of windows, process-tree fixtures and recorded tmux list-clients, swaymsg and hyprctl outputs; plain shell, tmux, nested tmux, ssh (none), duplicates (beacon, else app only); refused/unsupported results; throttling. Mocks justified in the header: no window manager or permission exists in CI.
-      status: planned
+      status: pending
     - NEEDS-LIVE: real raises on macOS (Terminal, iTerm2, Ghostty, inside tmux; with and without the Agent Harbor Accessibility grant), Windows Terminal and conhost, X11, sway, Hyprland, GNOME Wayland (expected unsupported), SSH-only host.
 
 * References

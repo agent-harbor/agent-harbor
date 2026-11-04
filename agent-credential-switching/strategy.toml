@@ -55,7 +55,7 @@ spec = "specs/3rd-Party-Agents/Goose.md#credential-switching"
 [[row]]
 agent = "claude"
 first = "2.1.140"
-last = "2.1.300"
+last = "2.1.316"
 pending_turn = "M1'"
 next_turn = "M2"
 retryable_status = 529

@@ -156,3 +156,64 @@ fn test_the_three_branch_named_commands_are_distinguishable_in_help() {
         );
     }
 }
+
+/// `ah session --help`, and the `session` line of `ah --help`, describe the
+/// whole command group rather than four of its least-used subcommands.
+///
+/// ## The defect
+///
+/// The group's one-line description was "Session management commands
+/// (export, import, resume, migrate)", while the group holds `new`, `list`,
+/// `show`, `logs`, `prompt`, `stop`, `attach` and some thirty more. A reader
+/// scanning `ah --help` for how to see their sessions was told this group is
+/// about import and migration
+/// (`issues/2026-10-31-ah-session-help-describes-the-command-as-export-import-resume-migrate.org`).
+///
+/// ## Why the assertions are shaped this way
+///
+/// As in the test above, no sentence is pinned. The description must name the
+/// verbs that open `specs/CLI/session.md` (starting and listing sessions) and
+/// must no longer be the four-subcommand list; a migration pointer may stay in
+/// the long help.
+///
+/// @tag ah-cli
+/// @tag session-lifecycle
+/// @tag integration
+/// @spec specs/CLI/session.md
+#[test]
+fn test_session_help_describes_the_whole_command_group() {
+    let bin = option_env!("CARGO_BIN_EXE_ah").unwrap_or("target/debug/ah");
+    let help_for = |argv: &[&str]| -> String {
+        let mut cmd = std::process::Command::new(bin);
+        cmd.args(argv).arg("--help");
+        let output = cmd.assert().success().get_output().stdout.clone();
+        String::from_utf8_lossy(&output).to_string()
+    };
+
+    let top_level = help_for(&[]);
+    let session_line = top_level
+        .lines()
+        .find(|line| line.trim_start().starts_with("session "))
+        .expect("`ah --help` lists `session`")
+        .trim()
+        .to_string();
+    let session_help = help_for(&["session"]);
+    let about = session_help.lines().next().unwrap_or_default().trim().to_string();
+
+    for (label, text) in [
+        ("`ah --help`", &session_line),
+        ("`ah session --help`", &about),
+    ] {
+        let lower = text.to_lowercase();
+        assert!(
+            !lower.contains("export, import, resume, migrate"),
+            "{label} still describes the group as four subcommands: {text}"
+        );
+        for verb in ["start", "list"] {
+            assert!(
+                lower.contains(verb),
+                "{label} must say the group is where sessions are {verb}ed: {text}"
+            );
+        }
+    }
+}

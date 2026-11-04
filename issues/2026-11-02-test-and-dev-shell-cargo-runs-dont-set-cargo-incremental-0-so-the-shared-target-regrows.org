@@ -2,10 +2,44 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-02
   :area: =scripts/run-test-suite.sh= (the test entrypoint) and the dev shell (=nix/devshell.nix= shellHook) — neither exports =CARGO_INCREMENTAL=0=, unlike the clippy pre-commit hook which does
   :END:
+
+* Resolution (2026-11-03 — filed in error; no change wanted)
+
+  This issue's premise is wrong. The project ALREADY disables incremental for
+  test and CI runs, at the correct layer, and deliberately does NOT force it in
+  the interactive dev shell. The report missed =CARGO_DEBUG_ENV=:
+
+  - =Justfile:390=: =CARGO_DEBUG_ENV := env('AH_CARGO_DEBUG_ENV',
+    'CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0')=, inserted immediately
+    before =cargo nextest run= in every test recipe — =test-rust= (:1007),
+    =test-rust-single= (:1049), =test-rust-package= (:1090),
+    =test-rust-package-focused=. CI runs tests through these recipes, so test
+    AND CI runs already run with =CARGO_INCREMENTAL=0=.
+  - A documented per-invocation opt-out exists for iterating on a single test
+    (=Justfile:389=): =AH_CARGO_DEBUG_ENV='CARGO_PROFILE_DEV_DEBUG=2
+    CARGO_INCREMENTAL=1' just test-rust-single foo=.
+  - =scripts/run-test-suite.sh= is a generic resource-isolation WRAPPER; the
+    caller sets the build env, which is the right layering — baking the flag
+    into the wrapper would force it on every consumer, including iteration.
+  - The dev shell intentionally leaves =CARGO_INCREMENTAL= unset so an
+    interactive =cargo build=/=cargo check= keeps incremental for the local
+    edit loop; forcing it off there would penalize normal development for no
+    disk benefit the test-recipe default does not already provide.
+  - Cargo targets are already worktree-specific: =CARGO_TARGET_DIR=
+    <base>/ah/cargo-target/$_ah_ws_id=, =_ah_ws_id= = sha256-of-canonical-path
+    (=nix/devshell.nix:739,768=). The =dd58b402= regrowth came from
+    path-preserved =--home-isolation host= clones intentionally hashing to the
+    canonical id to reuse its warm cache, plus the large test-harness binaries
+    in =debug/deps= (the dominant per-run footprint, orthogonal to incremental).
+
+  No change to =run-test-suite.sh= or the dev shell is wanted. If shared-host
+  target growth needs bounding, the lever is GC/reaping of =debug/deps= artifacts
+  (see =issues/2026-10-17-nothing-bounds-the-shared-cargo-target-root-on-dev-hosts.org=
+  and =issues/2026-10-20-...=), not disabling incremental.
 
 * Observed
 

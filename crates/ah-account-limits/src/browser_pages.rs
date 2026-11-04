@@ -36,6 +36,7 @@ use serde_json::Value;
 
 use crate::bodies::{BodyWindow, UsageEndpoint, read_usage_value};
 use crate::breakage::{ClassMapping, DriftDetail};
+use crate::five_hour_limit::{FiveHourSignal, FiveHourVerdict};
 use crate::headers::{ObservedAccount, parse_reset_time_ms, status_from_used_percent};
 use crate::model::{
     FIVE_HOURS_SECONDS, LimitProvider, LimitSource, ObservationId, ResetBasis, SEVEN_DAYS_SECONDS,
@@ -764,7 +765,50 @@ fn grok_json_parse(reading: &PageReading<'_>) -> PageField<Vec<PageWindow>> {
 }
 
 fn claude_dom_parse(reading: &PageReading<'_>) -> PageField<Vec<PageWindow>> {
-    dom_parse(reading, claude_meter_scope)
+    let mut windows = dom_parse(reading, claude_meter_scope)?;
+    if let Some(verdict) = claude_page_five_hour_verdict(&windows) {
+        windows.push(PageWindow {
+            route: PageRoute::Dom,
+            window_kind: WindowKind::Other,
+            scope: FiveHourSignal::UsagePage.scope().to_string(),
+            label: Some(verdict.as_str().to_string()),
+            used_percent: None,
+            used: None,
+            limit_value: None,
+            unit: None,
+            status: WindowStatus::Ok,
+            reset_at_ms: None,
+            reset_basis: ResetBasis::Absolute,
+            window_seconds: None,
+        });
+    }
+    Ok(windows)
+}
+
+/// What the claude.ai Settings > Usage page's meters say about the account's
+/// 5-hour limit (milestone AL48; spec § "Accounts with no 5-hour limit",
+/// signal (b)): the "Current session" bar (a meter of the 5-hour length, the
+/// account-wide `rolling_5h` window) is **present**: the account is still
+/// 5-hour limited. No such meter while the page drew an account-wide weekly
+/// meter is **absent**: per the provider's announcement, a verified account.
+/// Anything else is no evidence: only per-model meters, or a meter of a
+/// length no kind names (`other`), which could be the session bar drawn with
+/// another length, so the page cannot be said to lack it.
+fn claude_page_five_hour_verdict(windows: &[PageWindow]) -> Option<FiveHourVerdict> {
+    let account_wide = |kind| {
+        windows
+            .iter()
+            .any(|window| window.window_kind == kind && window.scope.is_empty())
+    };
+    if account_wide(WindowKind::Rolling5h) {
+        Some(FiveHourVerdict::Present)
+    } else if account_wide(WindowKind::Weekly)
+        && !windows.iter().any(|window| window.window_kind == WindowKind::Other)
+    {
+        Some(FiveHourVerdict::Absent)
+    } else {
+        None
+    }
 }
 
 fn plain_dom_parse(reading: &PageReading<'_>) -> PageField<Vec<PageWindow>> {

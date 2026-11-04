@@ -5,7 +5,7 @@
 * Document
   :PROPERTIES:
   :next_steps: FM1 Workspace Index, Org-Mode Manager Journal Linter & Config
-  :last_updated: 2026-10-28
+  :last_updated: 2026-11-03
   :current_milestone: FM1
   :executive_summary: Implements the Two-Tier Fleet & Campaign Manager (@fleet-manager and @<plan-slug>), Three-Part Manager Context (Workspace Index, Manager Behavior Files, Org-mode Manager Journal), fork-based zero-bloat orchestration (--loop smart Fork-from-Main-Manager and Fork-to-Distill), Post-Hoc Review Sidebar, Bandwidth-Aware Self-Adjusting Autonomy, ah session status & rewind, Executive Trajectory Reviews, Fleet Capacity signals, Inbox CLI/SSE cursors and Unified Task-Details Navigation, Observed Session Trees & Multiplexer Capability Tiers, --shared-context-fork Variant Sweeps, Day-1 Starter Packs, and GitHub/Linear issue-tracker intake.
   :END:
@@ -33,6 +33,16 @@ Every authoritative requirement in `specs/Manager-Agent.md` (`FM-AREQ1` through 
 - `FM10`: Observed Session Tree (`ah session tree --observed`), Multiplexer Capability Tiers (`MuxCapabilities`), 3-Group Session Views & Fleet Overview (`FM-AREQ11`, `FM-AREQ20`, `FM-AREQ21`, `FM-AREQ25`)
 - `FM11`: Variant Sweeps (`--shared-context-fork`), Multi-Agent Variant Execution, Day-1 Engineering Starter Packs & Issue-Tracker Work Intake (`FM-AREQ9`, `FM-AREQ10`, `FM-AREQ26`, `FM-AREQ27`, `FM-AREQ28`)
 - `FM12`: Repeatable Empirical Upstream Prompt-Cache Validation Suite (`just probe-prompt-cache-expectations`) (`FM-AREQ8`, `FM-AREQ9`, `FM-AREQ12`)
+
+Fleet execution across the home fleet (`m4:management:fm-mgr` shepherding driver sessions via `fleet-campaign`) follows this dependency wave and executor assignment table (checking `fleet-campaign capacity` before every launch and never running build/test sessions on `m1-mini`):
+
+| Wave | Milestone(s) | Primary / Fallback Fleet Host(s) | Parallelism & Scope Notes |
+|------+--------------+----------------------------------+---------------------------|
+| Wave 1 | `FM1` (+ `github.com/agent-harbor/oq`) | `xps-nixos`, `nixos-ci-bare-003`, `arch` | Foundation wave: creates standalone `agent-harbor/oq` (`oq` CLI + `oq-core` crate), declarative `.schema.toml` validation, `[manager_agent.*]` / `[fleet_manager]` config, and `ah spec bootstrap-index`. Companion independent plans (`OTSC1`, `SCOT1`, `TBCL1`, `UOWI1`) can run concurrently on free Linux slots (`gpu-server-001`, `gpu-server-002`, `nixos-ci-bare-001`). |
+| Wave 2 | `FM2` ∥ `FM8` | `xps-nixos` (`FM2`), `nixos-ci-bare-003` / `gpu-server-001` (`FM8`) | Both depend only on `FM1` and touch disjoint crates (`ah-workspace-index` / `ah-session-seed` vs `ah-fleet-capacity` / `ah-daemon` telemetry). |
+| Wave 3 | `FM3` ∥ `FM10` ∥ `FM12` | `arch` / `home-pc` (`FM3`), `xps-nixos` (`FM10`), `nixos-ci-bare-001` (`FM12`) | All three depend on `FM2` and execute in parallel across disjoint subsystems (`ah-manager-agent` Two-Tier Manager vs `ah-mux` / `ah session tree --observed` vs `just probe-prompt-cache-expectations`). |
+| Wave 4 | `FM4` | `arch` / `home-pc` | Depends on `FM3`; implements `--loop smart` Fork-from-Main-Manager and pre-teardown experience preservation. |
+| Wave 5 | `FM5` ∥ `FM6` ∥ `FM7` ∥ `FM9` ∥ `FM11` | `xps-nixos` (`FM5`), `nixos-ci-bare-003` (`FM6`), `gpu-server-001` (`FM7`), `gpu-server-002` (`FM9`, after `FM4`+`FM8`), `nixos-ci-bare-001` (`FM11`), plus `m1`/`m3` for macOS multiplexer verification | All five leaf milestones unlock once `FM4` (and `FM8` for `FM9`) lands and can be driven concurrently across separate per-host campaign worktrees before merging into `agents`. |
 
 * Milestones
 
@@ -84,7 +94,7 @@ Every authoritative requirement in `specs/Manager-Agent.md` (`FM-AREQ1` through 
 
 ** FM1: Workspace Index, Standalone `agent-harbor/oq` Org Query/Schema Tool Integration & Config
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: FM0
    :complexity: medium
    :END:

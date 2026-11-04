@@ -180,7 +180,7 @@ pub struct UnifiedServerConfig {
     pub llm_proxy: Option<ah_rest_server::config::TomlLlmProxyConfig>,
 }
 
-fn nonempty_env(name: &str) -> Option<String> {
+pub(crate) fn nonempty_env(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
         .and_then(|value| (!value.trim().is_empty()).then_some(value))
@@ -246,6 +246,38 @@ pub(crate) fn sandbox_vm_orchestrator_is_gosti() -> bool {
 /// a daemon really is running.
 const DAEMON_INSTANCE_LOCK_WAIT: Duration = Duration::from_secs(5);
 
+/// The exit status of a daemon start that found another daemon holding the
+/// instance lock (CLI/server.md § `ah server start`). It differs from the
+/// status of every other failed start so that a supervisor can tell "a daemon
+/// is already serving" from "the daemon could not start": the per-user login
+/// unit lists it in `SuccessExitStatus=`, so `Restart=on-failure` does not
+/// start the unit again beside the running daemon.
+pub const DAEMON_ALREADY_RUNNING_EXIT_STATUS: i32 = 3;
+
+/// A daemon start refused because another daemon holds the instance lock for
+/// the same PID file (Auto-Daemonization.md, "The instance lock"). `main`
+/// reports it and exits with [`DAEMON_ALREADY_RUNNING_EXIT_STATUS`].
+#[derive(Debug)]
+pub struct DaemonAlreadyRunning {
+    pid_file: PathBuf,
+    /// The running daemon's pid, when its PID file names one.
+    holder: Option<u32>,
+}
+
+impl std::fmt::Display for DaemonAlreadyRunning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let holder = self.holder.map(|pid| format!(" (pid {pid})")).unwrap_or_default();
+        write!(
+            f,
+            "another daemon is already running for {}{holder}: it holds {}",
+            self.pid_file.display(),
+            ah_server::pidfile::instance_lock_path(&self.pid_file).display()
+        )
+    }
+}
+
+impl std::error::Error for DaemonAlreadyRunning {}
+
 /// Take the per-PID-file daemon instance lock or explain who holds it.
 async fn acquire_daemon_instance_lock(
     pid_file_path: &Path,
@@ -254,18 +286,11 @@ async fn acquire_daemon_instance_lock(
     let deadline = std::time::Instant::now() + wait;
     match ah_server::pidfile::acquire_instance_lock(pid_file_path, deadline).await? {
         Some(lock) => Ok(lock),
-        None => {
-            let holder = read_pid_file_opt(pid_file_path)
-                .ok()
-                .flatten()
-                .map(|pf| format!(" (pid {})", pf.pid))
-                .unwrap_or_default();
-            bail!(
-                "another daemon is already running for {}{holder}: it holds {}",
-                pid_file_path.display(),
-                ah_server::pidfile::instance_lock_path(pid_file_path).display()
-            )
+        None => Err(DaemonAlreadyRunning {
+            pid_file: pid_file_path.to_path_buf(),
+            holder: read_pid_file_opt(pid_file_path).ok().flatten().map(|pf| pf.pid),
         }
+        .into()),
     }
 }
 
@@ -1210,6 +1235,8 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // in the set every sandbox hides
         // (`ah_domain_types::agent_harbor_state`).
         let step_up_factors_path = daemon_db_path.with_file_name("step-up-factors.json");
+        let webui_password_path =
+            ah_rest_server::webui_password::password_file_beside(&daemon_db_path);
         let database_path = daemon_db_path.to_string_lossy().into_owned();
         // M2: keep a copy for the cloud VM lease-store launcher install
         // below — `database_path` itself is moved into the ServerConfig.
@@ -1251,10 +1278,22 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     .mark_active_vm_sessions_failed(&ended_at)
                     .await
                     .context("marking stale persisted VM sessions failed")?;
-                let stopped_sessions = session_store
-                    .mark_running_sessions_stopped(&ended_at)
-                    .await
-                    .context("marking stale persisted running sessions stopped")?;
+                // A row whose recording still awaits its recorder is left to
+                // the recording aggregator's grace-aware reconciliation, which
+                // stops it only if no recorder returns and adopts it if one
+                // does (Auto-Daemonization.md § Foreground reconnection).
+                let aggregated_recordings = task_manager_sock_path.as_ref().map(|_| {
+                    recordings_dir
+                        .clone()
+                        .unwrap_or_else(ah_server::recorder::default_recordings_dir)
+                });
+                let stopped_sessions = mark_stale_persisted_running_sessions_stopped(
+                    db.pool(),
+                    &tenant,
+                    aggregated_recordings.as_deref(),
+                    &ended_at,
+                )
+                .await?;
                 (failed_vm_sessions, stopped_sessions)
             };
             reconcile_startup_image_artifacts(&db).await;
@@ -1342,6 +1381,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             chat_history_key_storage: crate::chat_history_cmd::configured_history_key_storage(),
             data_access_policy: crate::data_access_cmd::configured_data_access_policy(),
             step_up_factors_path: Some(step_up_factors_path),
+            // Self-Hosted-Fleet §3.9: the WebUI password hash, beside the same
+            // database (`ah server set-password` writes the same file).
+            webui_password_path: Some(webui_password_path),
             // SDS9: the Apple Messages history adapter reads its foreign store
             // through this binary's `ah history read-apple-messages`, in a
             // process that never holds the history key.
@@ -2876,8 +2918,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     //     `wait_for_pid_file_with_rest`).
     let contents = DaemonPidFile {
         pid: std::process::id(),
-        version: std::env::var("AH_DAEMON_PAYLOAD_VERSION")
-            .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string()),
+        version: crate::daemon::own_payload_version(),
         started_at: pid_started_at.clone(),
         control_sock: control_sock_path.clone(),
         rest: rest_endpoint.clone(),
@@ -3543,6 +3584,42 @@ fn autostart_self_heal_targets_this_daemon(
     ah_core::resident::daemon_profile_environment(registered_environment)
         == ah_core::resident::daemon_profile_environment(running_environment)
 }
+
+/// Mark the persisted `running` sessions a previous daemon left behind
+/// stopped, before REST is served, except those whose recording under
+/// `recordings_dir` still awaits its recorder
+/// (`ah_server::session_adoption::stop_persisted_running_sessions`), logging
+/// each one it stops
+/// (`specs/Auto-Daemonization.md` § AHR streaming upstream, "Logged events").
+/// Returns how many it stopped.
+async fn mark_stale_persisted_running_sessions_stopped(
+    pool: &ah_local_db::AnyPool,
+    tenant: &ah_local_db::TenantContext,
+    recordings_dir: Option<&Path>,
+    ended_at: &str,
+) -> Result<u64> {
+    let stopped = ah_server::session_adoption::stop_persisted_running_sessions(
+        pool,
+        tenant,
+        recordings_dir,
+        ended_at,
+    )
+    .await
+    .context("marking stale persisted running sessions stopped")?;
+    for session_id in &stopped {
+        info!(
+            event = "daemon_startup_session_marked_stale",
+            session_id = %session_id,
+            pass = "persisted_rows",
+            reason = "persisted running when this daemon started",
+            "marked a stale persisted session stopped"
+        );
+    }
+    Ok(stopped.len() as u64)
+}
+
+#[cfg(test)]
+mod reconciliation_logging_tests;
 
 #[cfg(test)]
 mod tests {

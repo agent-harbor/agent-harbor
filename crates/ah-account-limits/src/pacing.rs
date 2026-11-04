@@ -46,6 +46,15 @@
 //! shared vectors in `tests/fixtures/pacing/vectors.json` are checked by both
 //! this module's tests and the view model's, so the two cannot drift apart.
 //!
+//! **No 5-hour limit (milestone AL48).** For an account whose 5-hour limit
+//! is absent ([`crate::five_hour_limit`]; a verified Ultra account), the
+//! `_with` forms ([`pacing_with`], [`limit_etas_with`],
+//! [`depletion_key_with`]) leave the superseded account-wide `rolling_5h`
+//! window out and make the weekly window the sole binding: the score is
+//! `u / e` over the weekly window ([`PacingBasis::Weekly`]), on the same
+//! scale as the 5-hour scores, the account is depleted only by its weekly
+//! window, and it has no 5-hour ETA. Any other state reads as before.
+//!
 //! Everything is computed from windows *as served* at the reader's clock
 //! (after [`crate::view_window`]: a rolled-over window reads a presumed 0 %
 //! with status `unknown`), so it is a pure function of its inputs; nothing is
@@ -55,6 +64,7 @@ use std::cmp::Ordering;
 
 use serde::{Deserialize, Serialize};
 
+use crate::five_hour_limit::FiveHourLimitState;
 use crate::model::{
     FIVE_HOURS_SECONDS, RESET_CREDITS_SCOPE, SEVEN_DAYS_SECONDS, WindowKind, WindowStatus,
 };
@@ -133,6 +143,30 @@ impl PacingState {
     }
 }
 
+/// Which window an account's score is computed on (milestone AL48).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum PacingBasis {
+    /// The account-wide `rolling_5h` window: every account whose 5-hour
+    /// limit is not absent.
+    #[default]
+    #[serde(rename = "rolling_5h")]
+    Rolling5h,
+    /// The account-wide `weekly` window: an account with no 5-hour limit,
+    /// whose weekly window is the sole binding.
+    #[serde(rename = "weekly")]
+    Weekly,
+}
+
+impl PacingBasis {
+    /// The served spelling (`rolling_5h`, `weekly`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PacingBasis::Rolling5h => "rolling_5h",
+            PacingBasis::Weekly => "weekly",
+        }
+    }
+}
+
 /// An account's pacing at one moment: the underutilization score, its
 /// inputs, and the nearest reset of any of its windows.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -156,6 +190,10 @@ pub struct Pacing {
     /// banked-reset row excluded), Unix milliseconds; `None` when no window
     /// states one.
     pub nearest_reset_at_ms: Option<i64>,
+    /// The window the score, `used_fraction` and `expected_fraction` are
+    /// computed on: `rolling_5h`, or `weekly` for an account with no 5-hour
+    /// limit (milestone AL48).
+    pub basis: PacingBasis,
 }
 
 /// The length of a window of `kind` in milliseconds: its stated
@@ -212,12 +250,52 @@ pub fn nearest_reset_at_ms(windows: &[PacingWindow<'_>], now_ms: i64) -> Option<
 }
 
 /// An account's pacing at `now_ms`, from its windows as served (spec § Pacing
-/// and the underutilization score).
+/// and the underutilization score), with no knowledge of its 5-hour limit's
+/// state: [`pacing_with`] and [`FiveHourLimitState::Unknown`].
 pub fn pacing(windows: &[PacingWindow<'_>], now_ms: i64) -> Pacing {
+    pacing_with(windows, now_ms, FiveHourLimitState::Unknown)
+}
+
+/// `windows` without the account-wide `rolling_5h` window when the 5-hour
+/// limit is absent (milestone AL48): that row is superseded, and no rule
+/// reads it. Every window otherwise.
+pub fn binding_windows<'a>(
+    windows: &[PacingWindow<'a>],
+    five_hour: FiveHourLimitState,
+) -> Vec<PacingWindow<'a>> {
+    windows
+        .iter()
+        .filter(|window| {
+            five_hour != FiveHourLimitState::Absent
+                || !window.is_account_wide(WindowKind::Rolling5h)
+        })
+        .copied()
+        .collect()
+}
+
+/// An account's pacing at `now_ms`, from its windows as served and the state
+/// of its 5-hour limit (spec § Pacing and the underutilization score; §
+/// Accounts with no 5-hour limit). When the limit is absent the superseded
+/// 5-hour window is left out and the score is computed on the weekly window
+/// ([`PacingBasis::Weekly`]); otherwise this is the AL28 rule.
+pub fn pacing_with(
+    windows: &[PacingWindow<'_>],
+    now_ms: i64,
+    five_hour_limit: FiveHourLimitState,
+) -> Pacing {
+    let windows = binding_windows(windows, five_hour_limit);
+    let windows = windows.as_slice();
     let nearest_reset_at_ms = nearest_reset_at_ms(windows, now_ms);
     let five_hour = windows.iter().find(|window| window.is_account_wide(WindowKind::Rolling5h));
     let weekly = windows.iter().find(|window| window.is_account_wide(WindowKind::Weekly));
-    let used_fraction = five_hour
+    // The binding window the score reads: the weekly one when the 5-hour
+    // limit is absent (the 5-hour row was left out above).
+    let (basis, binding) = if five_hour_limit == FiveHourLimitState::Absent {
+        (PacingBasis::Weekly, weekly)
+    } else {
+        (PacingBasis::Rolling5h, five_hour)
+    };
+    let used_fraction = binding
         .and_then(|window| window.used_percent)
         .filter(|used| used.is_finite())
         .map(|used| used.max(0.0) / 100.0);
@@ -230,10 +308,10 @@ pub fn pacing(windows: &[PacingWindow<'_>], now_ms: i64) -> Pacing {
         None
     };
 
-    // The divisor: the elapsed share of the five-hour window, floored so an
+    // The divisor: the elapsed share of the binding window, floored so an
     // early request scores finite, and clamped at the window's end (a reset
     // time already passed reads as the whole window elapsed).
-    let expected_fraction = five_hour.and_then(|window| {
+    let expected_fraction = binding.and_then(|window| {
         let length_ms = window_length_ms(window.kind, window.window_seconds)?;
         let elapsed = elapsed_ms(window.reset_at_ms?, length_ms, now_ms).max(MIN_PACING_ELAPSED_MS);
         Some((elapsed as f64 / length_ms as f64).min(1.0))
@@ -258,6 +336,7 @@ pub fn pacing(windows: &[PacingWindow<'_>], now_ms: i64) -> Pacing {
         expected_fraction,
         depleted_window,
         nearest_reset_at_ms,
+        basis,
     }
 }
 
@@ -390,6 +469,17 @@ pub struct LimitEtas {
 
 /// [`LimitEtas`] of `windows` (as served) at `now_ms`.
 pub fn limit_etas(windows: &[PacingWindow<'_>], now_ms: i64) -> LimitEtas {
+    limit_etas_with(windows, now_ms, FiveHourLimitState::Unknown)
+}
+
+/// [`LimitEtas`] of `windows` at `now_ms` given the state of the 5-hour
+/// limit: an absent limit has no 5-hour ETA (milestone AL48).
+pub fn limit_etas_with(
+    windows: &[PacingWindow<'_>],
+    now_ms: i64,
+    five_hour_limit: FiveHourLimitState,
+) -> LimitEtas {
+    let windows = binding_windows(windows, five_hour_limit);
     let of = |kind| {
         windows
             .iter()
@@ -452,6 +542,17 @@ pub struct DepletionKey {
 /// clock, so a rolled-over window reads its presumed 0 % and is not
 /// depleted).
 pub fn depletion_key(windows: &[PacingWindow<'_>]) -> DepletionKey {
+    depletion_key_with(windows, FiveHourLimitState::Unknown)
+}
+
+/// [`depletion_key`] given the state of the 5-hour limit: an account with no
+/// 5-hour limit can only be weekly-depleted (milestone AL48), whatever its
+/// superseded 5-hour row read.
+pub fn depletion_key_with(
+    windows: &[PacingWindow<'_>],
+    five_hour_limit: FiveHourLimitState,
+) -> DepletionKey {
+    let windows = binding_windows(windows, five_hour_limit);
     let five_hour = windows.iter().find(|window| window.is_account_wide(WindowKind::Rolling5h));
     let weekly = windows.iter().find(|window| window.is_account_wide(WindowKind::Weekly));
     let (group, reset_at_ms) = match (weekly, five_hour) {
@@ -826,6 +927,201 @@ mod tests {
                 "{name}: nearest_reset_at_ms"
             );
         }
+    }
+
+    /// The AL48 vectors (accounts with no 5-hour limit), which the dense
+    /// table's tests and the WebUI view model's read too.
+    const FIVE_HOUR_LIMIT_VECTORS: &str =
+        include_str!("../tests/fixtures/pacing/five_hour_limit_vectors.json");
+
+    fn vector_windows(rows: &[serde_json::Value]) -> Vec<PacingWindow<'_>> {
+        rows.iter()
+            .map(|row| PacingWindow {
+                kind: WindowKind::parse(row["window_kind"].as_str().expect("kind"))
+                    .expect("a known kind"),
+                scope: row["scope"].as_str().expect("scope"),
+                used_percent: row["used_percent"].as_f64(),
+                status: WindowStatus::parse(row["status"].as_str().expect("status"))
+                    .expect("a known status"),
+                reset_at_ms: row["reset_at_ms"].as_i64(),
+                window_seconds: row["window_seconds"].as_i64(),
+            })
+            .collect()
+    }
+
+    fn vector_eta(name: &str, kind: &str, actual: Option<LimitEta>, expected: &serde_json::Value) {
+        match actual {
+            None => assert!(expected.is_null(), "{name}: {kind} ETA missing"),
+            Some(eta) => {
+                assert_eq!(
+                    eta.state.as_str(),
+                    expected["state"],
+                    "{name}: {kind} ETA state"
+                );
+                assert_eq!(
+                    eta.at_ms,
+                    expected["at_ms"].as_i64(),
+                    "{name}: {kind} ETA at"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_al48_the_shared_vectors_hold_for_accounts_with_no_five_hour_limit() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(FIVE_HOUR_LIMIT_VECTORS).expect("vectors");
+        let now_ms = fixture["now_ms"].as_i64().expect("now_ms");
+        let mut checked = 0;
+        for vector in fixture["vectors"].as_array().expect("vectors") {
+            let mut ranked: Vec<(String, Pacing, DepletionKey)> = Vec::new();
+            for account in vector["accounts"].as_array().expect("accounts") {
+                let name = account["account_id"].as_str().expect("id");
+                let state = account["five_hour_limit"]["state"]
+                    .as_str()
+                    .map_or(FiveHourLimitState::Unknown, FiveHourLimitState::parse);
+                let windows = vector_windows(account["windows"].as_array().expect("windows"));
+                let expected = &account["expected"];
+                let read = pacing_with(&windows, now_ms, state);
+                let served = &expected["pacing"];
+                assert_eq!(read.state.as_str(), served["state"], "{name}: state");
+                assert_eq!(read.basis.as_str(), served["basis"], "{name}: basis");
+                optional_close(name, "score", read.score, &served["score"]);
+                optional_close(
+                    name,
+                    "used_fraction",
+                    read.used_fraction,
+                    &served["used_fraction"],
+                );
+                optional_close(
+                    name,
+                    "expected_fraction",
+                    read.expected_fraction,
+                    &served["expected_fraction"],
+                );
+                assert_eq!(
+                    read.depleted_window.map(WindowKind::as_str),
+                    served["depleted_window"].as_str(),
+                    "{name}: depleted_window"
+                );
+                assert_eq!(
+                    read.nearest_reset_at_ms,
+                    served["nearest_reset_at_ms"].as_i64(),
+                    "{name}: nearest_reset_at_ms"
+                );
+                let etas = limit_etas_with(&windows, now_ms, state);
+                vector_eta(
+                    name,
+                    "5h",
+                    etas.rolling_5h,
+                    &expected["limit_eta"]["rolling_5h"],
+                );
+                vector_eta(
+                    name,
+                    "weekly",
+                    etas.weekly,
+                    &expected["limit_eta"]["weekly"],
+                );
+                let key = depletion_key_with(&windows, state);
+                let group = key.group.map(|group| match group {
+                    DepletedGroup::Weekly => "weekly",
+                    DepletedGroup::FiveHour => "five_hour",
+                });
+                assert_eq!(group, expected["depleted_group"].as_str(), "{name}: group");
+                optional_close(
+                    name,
+                    "weekly_remaining_percent",
+                    key.weekly_remaining_percent,
+                    &expected["weekly_remaining_percent"],
+                );
+                let tier = crate::ClaudePlanTier::of(account["plan_tier"].as_str());
+                assert_eq!(tier.as_str(), expected["plan"]["tier"], "{name}: tier");
+                assert_eq!(
+                    crate::ClaudePlanTier::label(account["plan_tier"].as_str()).as_deref(),
+                    expected["plan"]["label"].as_str(),
+                    "{name}: label"
+                );
+                assert_eq!(
+                    crate::verified(state, tier),
+                    expected["verified"].as_bool(),
+                    "{name}: verified"
+                );
+                ranked.push((name.to_string(), read, key));
+                checked += 1;
+            }
+            ranked.sort_by(|(a_id, a, a_key), (b_id, b, b_key)| {
+                pacing_order(a, b)
+                    .then_with(|| depleted_order(a_key, b_key))
+                    .then_with(|| a_id.cmp(b_id))
+            });
+            let order: Vec<&str> = ranked.iter().map(|(id, ..)| id.as_str()).collect();
+            let expected: Vec<&str> = vector["expected"]["underutilization"]
+                .as_array()
+                .expect("order")
+                .iter()
+                .map(|id| id.as_str().expect("id"))
+                .collect();
+            assert_eq!(order, expected, "the underutilization order");
+            ranked.sort_by(|(a_id, _, a_key), (b_id, _, b_key)| {
+                provider_member_order(a_key, b_key).then_with(|| a_id.cmp(b_id))
+            });
+            let order: Vec<&str> = ranked.iter().map(|(id, ..)| id.as_str()).collect();
+            let expected: Vec<&str> = vector["expected"]["provider"][0]["accounts"]
+                .as_array()
+                .expect("order")
+                .iter()
+                .map(|id| id.as_str().expect("id"))
+                .collect();
+            assert_eq!(order, expected, "the by-provider order");
+        }
+        assert!(checked >= 9, "the fixture lost its accounts");
+    }
+
+    #[test]
+    fn test_al48_an_absent_five_hour_limit_binds_on_the_weekly_window_alone() {
+        // A verified account's superseded 5-hour row at 90 % two hours before
+        // its reset, beside a weekly window two days in at 10 %.
+        let windows = [
+            five_hour(Some(90.0), Some(2 * HOUR)),
+            PacingWindow {
+                kind: WindowKind::Weekly,
+                scope: "",
+                used_percent: Some(10.0),
+                status: WindowStatus::Ok,
+                reset_at_ms: Some(NOW + 5 * DAY),
+                window_seconds: None,
+            },
+        ];
+        let absent = pacing_with(&windows, NOW, FiveHourLimitState::Absent);
+        assert_eq!(absent.basis, PacingBasis::Weekly);
+        close(absent.score, 0.1 / (2.0 / 7.0));
+        assert_eq!(absent.nearest_reset_at_ms, Some(NOW + 5 * DAY));
+        // Present and unknown read the 5-hour window, as before AL48.
+        for state in [FiveHourLimitState::Present, FiveHourLimitState::Unknown] {
+            let read = pacing_with(&windows, NOW, state);
+            assert_eq!(read.basis, PacingBasis::Rolling5h);
+            close(read.score, 0.9 / 0.6);
+            assert_eq!(read, pacing(&windows, NOW));
+        }
+        // A superseded depleted 5-hour row never depletes the account, and
+        // never puts it in the 5h-depleted group.
+        let mut out = windows;
+        out[0].status = WindowStatus::Limited;
+        out[0].used_percent = Some(100.0);
+        let read = pacing_with(&out, NOW, FiveHourLimitState::Absent);
+        assert_eq!(read.state, PacingState::Paced);
+        assert_eq!(
+            depletion_key_with(&out, FiveHourLimitState::Absent).group,
+            None
+        );
+        assert_eq!(
+            depletion_key_with(&out, FiveHourLimitState::Unknown).group,
+            Some(DepletedGroup::FiveHour)
+        );
+        assert_eq!(
+            limit_etas_with(&out, NOW, FiveHourLimitState::Absent).rolling_5h,
+            None
+        );
     }
 
     #[test]

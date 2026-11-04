@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M1: Add workspace-template category and [workspace_template] manifest schema to crates/ah-extensions/src/schema.rs
-  :last_updated: 2026-10-22
-  :current_milestone: M1
+  :next_steps: Implement M2: ship the six built-in workspace-template Extensions under ah-lib/extensions/ (BuiltinCatalog::workspace_templates already lists them), routing only categories of the closed RequestCategory vocabulary (legal.approve, requirements.change, publication.approve, spend.approve, ...)
+  :last_updated: 2026-11-04
+  :current_milestone: M2
   :executive_summary: Workspace Templates (ah workspace init --template) with 4 Department-Owner and 2 Zero-Human built-in templates in ah-lib, parameter overrides, dry-run preview, and the WebUI Org-Chart & Heartbeat view rendered from [org.roles], [org.escalation], [org.spend], and scheduled tasks.
   :status: active
   :END:
@@ -51,32 +51,36 @@
 
 ** M1: Workspace Template Extension Schema and BuiltinCatalog Support
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Add `"workspace-template"` to `REGISTERED_CATEGORIES` in `crates/ah-extensions/src/schema.rs`.
-    - [ ] Define `WorkspaceTemplateSpec`, `AutonomyMode` (`DepartmentOwner`, `ZeroHuman`), `TemplateDirectorySpec`, `TemplateRoleSpec`, `TemplateScheduleSpec`, and `TemplateTriggerSpec` in `crates/ah-extensions/src/schema.rs` with `#[serde(deny_unknown_fields)]`.
-    - [ ] Validate relative directory paths (rejecting `..` traversal or absolute paths), role ID uniqueness, escalation category references, and `${options.<key>}` interpolation across template fields in `ExtraManifest::validate`.
-    - [ ] Expose `BuiltinCatalog::workspace_templates()` and `LayeredExtensionStore::list_by_category("workspace-template")` in `crates/ah-extensions/src/builtin.rs` and `crates/ah-extensions/src/store.rs`.
+    - [X] Add `"workspace-template"` to `REGISTERED_CATEGORIES` in `crates/ah-extensions/src/schema.rs`.
+    - [X] Define `WorkspaceTemplateSpec`, `AutonomyMode` (`DepartmentOwner`, `ZeroHuman`), `TemplateDirectorySpec`, `TemplateRoleSpec`, `TemplateScheduleSpec`, and `TemplateTriggerSpec` in `crates/ah-extensions/src/schema.rs` with `#[serde(deny_unknown_fields)]`.
+    - [X] Validate relative directory paths (rejecting `..` traversal or absolute paths), role ID uniqueness, escalation category references, and `${options.<key>}` interpolation across template fields in `ExtraManifest::validate`.
+    - [X] Expose `BuiltinCatalog::workspace_templates()` and `LayeredExtensionStore::list_by_category("workspace-template")` in `crates/ah-extensions/src/builtin.rs` and `crates/ah-extensions/src/store.rs`.
+
+*** Spec Changes
+    - specs/Workspace-Templates.md, new subsection "Manifest Schema and Validation Rules": field tables for the `[workspace_template]` tables (including `[[triggers]]`, which the spec left undefined), the validation rules, the interpolating fields, and the listing/shadowing semantics.
+    - Known gap recorded there (the `RequestCategory` vocabulary) was settled by interim milestone M1b below.
 
 *** Verification
     - test_name: test_workspace_template_manifest_parses_and_validates_all_sections
       file: crates/ah-extensions/src/schema.rs
       description: Verifies that an extension.toml with categories = ["workspace-template"] and [workspace_template] roles, directories, schedules, escalation, and options parses cleanly and interpolates ${options.<key>} defaults
-      status: pending
+      status: passed
 
     - test_name: test_workspace_template_rejects_traversal_and_unknown_fields
       file: crates/ah-extensions/src/schema.rs
       description: Verifies that directory paths containing .. or absolute roots and unknown TOML keys in [workspace_template] fail validation with clear diagnostics
-      status: pending
+      status: passed
 
     - test_name: test_layered_store_filters_workspace_template_category
       file: crates/ah-extensions/src/builtin.rs
       description: Verifies that BuiltinCatalog and LayeredExtensionStore return all workspace-template extensions and allow installed overrides to shadow built-ins
-      status: pending
+      status: passed
 
 *** Implementation Details
     Extend `ExtraManifest` with `pub workspace_template: Option<WorkspaceTemplateSpec>`.
@@ -84,15 +88,149 @@
     `[workspace_template.practice_options]`, `[[workspace_template.roles]]`
     spend caps, and `[[workspace_template.schedules]]` cron expressions.
 
+    Implemented: `ExtraManifest::resolve_workspace_template(overrides)` validates
+    overrides against the option schema and interpolates the three fields
+    (practice option values, role `monthly_spend_usd`, schedule `cron`), then
+    re-checks the results; `resolve_options` itself is unchanged.
+    `ExtensionStore` gained a defaulted `extension_names()` (implemented by
+    `DirExtensionStore`) so `LayeredExtensionStore::list_by_category` can
+    enumerate installed Extensions; it returns a `CategoryListing` with
+    unreadable manifests as `problems`. Escalation and grant categories were
+    validated for shape only here (tightened to the closed vocabulary in M1b); the closed `RequestCategory` vocabulary gap is
+    recorded in `issues/2026-11-03-request-category-vocabulary-lacks-legal-requirements-release-approve.org`.
+    Verified: `just test-rust-package ah-extensions` (178 passed).
+
 *** Key Source Files
     - crates/ah-extensions/src/schema.rs - Extension manifest types and validation
     - crates/ah-extensions/src/builtin.rs - Built-in extension discovery and category filtering
     - crates/ah-extensions/src/store.rs - Layered extension store lookup
 
+** M1b: Request-Category Vocabulary for Workspace Templates (interim M1.5)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M1
+   :complexity: small
+   :END:
+
+   Interim milestone inserted between M1 and M2 (PM-6; the ID is =M1b= because
+   the milestone ID grammar in =ah-lib/specs/Milestones-Files.md= has no
+   =M1.5= form). It settles the =RequestCategory= vocabulary gap that M1 left
+   open, because M2 ships built-in templates that route these categories and
+   would otherwise fail when their =[org]= blocks are applied (M3).
+
+*** Deliverables
+    - [X] Add =legal.approve= to the closed =RequestCategory= vocabulary in =specs/Organizational-Context.md= § Request categories, with its Manager Agent consent-boundary mapping entry; do NOT add =requirements.approve= or =release.approve=.
+    - [X] Rewrite =specs/Workspace-Templates.md= onto the vocabulary: =requirements.approve= becomes =requirements.change= and =release.approve= becomes =publication.approve= (example manifest, per-template table, org-chart projection, escalation highlighter); replace the known-gap note with the resolved vocabulary. =specs/Department-SaaS-Connectors.md= only names =legal.approve= and needed no rewrite.
+    - [X] Add =RequestCategory::LegalApprove= (=legal.approve=) to =crates/ah-rest-api-contract/src/org.rs= (variant, =ALL=, =as_str=, =parse=); =ah-org-context= accepts it in grants and escalation keys and keeps rejecting unknown categories.
+    - [X] Tighten the =ah-extensions= workspace-template validation from shape-only to membership in the closed vocabulary, through a single shared test (=ah_org_context::is_request_category=), without a new crate dependency.
+    - [X] Close the vocabulary issue (=issues/2026-11-03-request-category-vocabulary-lacks-legal-requirements-release-approve.org=) by deleting its file in the fixing commit, per the issue-recording policy; the resolution is recorded here.
+
+*** Spec Changes
+    - spec: specs/Organizational-Context.md
+      sections: Request categories; Consent-boundary mapping; Implementation (RequestCategory enum)
+      summary: Adds the =legal.approve= request category (legal sign-off: contracts, MSAs/DPAs, compliance filings) and a consent-boundary mapping table stating that it, like =publication.approve= and =spend.approve=, has no auto-answer flag and is never exercised by the Manager on its own authority, and that it has no spend-envelope gate.
+      commits: d4a968ee1c
+      approval: approved 2026-11-03 by operator (human decision recorded in the task assignment for this milestone)
+
+    - spec: specs/Configuration.md
+      sections: org configuration (grant vocabulary)
+      summary: The fixed grant vocabulary list includes =legal.approve=.
+      commits: d4a968ee1c
+      approval: approved 2026-11-03 by operator (human decision recorded in the task assignment for this milestone)
+
+    - spec: specs/Workspace-Templates.md
+      sections: Manifest Schema and Validation Rules; The Six Built-In Workspace Templates; Org-Chart projection; Escalation Path Highlighter
+      summary: Templates route only categories of the closed vocabulary (=requirements.approve= becomes =requirements.change=, =release.approve= becomes =publication.approve=), and manifest validation checks grants and escalation keys against that vocabulary instead of shape only.
+      commits: d4a968ee1c
+      approval: approved 2026-11-03 by operator (human decision recorded in the task assignment for this milestone)
+
+*** Verification
+    - test_name: every_category_string_round_trips
+      file: crates/ah-rest-api-contract/src/org.rs
+      description: Verifies that all nine categories, including legal.approve, round-trip between as_str and parse and that ALL lists nine
+      status: passed
+
+    - test_name: legal_approve_is_a_category_and_serializes_kebab_case
+      file: crates/ah-rest-api-contract/src/org.rs
+      description: Verifies that legal.approve parses, is listed in ALL, and round-trips through serde as legal-approve
+      status: passed
+
+    - test_name: retired_draft_categories_are_not_in_the_vocabulary
+      file: crates/ah-rest-api-contract/src/org.rs
+      description: Verifies that requirements.approve, release.approve and other near-miss spellings do not parse
+      status: passed
+
+    - test_name: all_lists_each_category_once_and_matches_parse
+      file: crates/ah-rest-api-contract/src/org.rs
+      description: Verifies that ALL has no duplicates, every entry round-trips through parse, and the vocabulary has nine members
+      status: passed
+
+    - test_name: legal_approve_is_accepted_in_grants_and_escalation_keys
+      file: crates/ah-org-context/src/lib.rs
+      description: Verifies that ah-org-context accepts legal.approve as a role grant and an [escalation] key, resolves the holder, the founder wildcard and the escalation chain and people in order
+      status: passed
+
+    - test_name: legal_approve_suggester_authority_is_not_spend_gated
+      file: crates/ah-org-context/src/lib.rs
+      description: Verifies the consent-boundary mapping for legal.approve - a proposal carries authority exactly when the suggester holds the grant, with no spend-envelope gate
+      status: passed
+
+    - test_name: legal_approve_is_accepted_from_config_sections
+      file: crates/ah-org-context/src/lib.rs
+      description: Verifies that the kebab-case [org] configuration sections accept legal.approve through OrgContext::from_config
+      status: passed
+
+    - test_name: retired_draft_categories_are_still_rejected
+      file: crates/ah-org-context/src/lib.rs
+      description: Verifies that requirements.approve and release.approve are still rejected as grants (MalformedGrant) and escalation keys (MalformedEscalationCategory)
+      status: passed
+
+    - test_name: test_workspace_template_categories_are_checked_against_the_closed_vocabulary
+      file: crates/ah-extensions/src/schema.rs
+      description: Verifies that a workspace-template manifest accepts legal.approve and rejects requirements.approve, release.approve and other well-shaped but unknown categories as grants and escalation keys
+      status: passed
+
+*** Implementation Details
+    The vocabulary is a single closed enum, =RequestCategory=, in
+    =ah-rest-api-contract::org=; every consumer (=ah-org-context= grant and
+    escalation validation, =OrgContextAuthority2::unrestricted=, the REST
+    server's wildcard expansion in =cross_agent_human.rs=) iterates
+    =RequestCategory::ALL= or calls =RequestCategory::parse=, so adding the
+    variant there extended them with no further code. No webui type, OpenAPI
+    schema or generated doc enumerates the categories (the wire field is a
+    free string); the only other list was the one in
+    =specs/Configuration.md=, now updated.
+
+    Consent-boundary mapping: the Manager's =ConsentBoundary= has four flags
+    (continue, async feedback, answer-blocking, product decision) and no
+    per-=RequestCategory= table in code, so the mapping is specified, not coded.
+    =legal.approve= maps to no flag: the Manager never exercises it on its own
+    authority and a proposal in it carries authority only when the suggester
+    holds the grant (=OrgContextAuthority2::to_suggester_authority=), with no
+    spend-envelope gate. This is covered by
+    =legal_approve_suggester_authority_is_not_spend_gated=.
+
+    =ah-extensions= template validation now calls
+    =ah_org_context::is_request_category= (new, public, a thin wrapper over
+    =RequestCategory::parse=; =GRANT_WILDCARD= became public). =ah-extensions=
+    already depended on =ah-org-context=, which depends on
+    =ah-rest-api-contract=, so there is no new edge and no cycle.
+
+    Deviation: the plan asked for =M1.5=; the milestone ID grammar admits
+    =M1b= but not =M1.5=, so the heading uses =M1b=. =M2= now depends on =M1b=.
+
+*** Key Source Files
+    - crates/ah-rest-api-contract/src/org.rs - The closed RequestCategory vocabulary (gains LegalApprove)
+    - crates/ah-org-context/src/lib.rs - Grant and escalation validation against the vocabulary; is_request_category
+    - crates/ah-extensions/src/schema.rs - Workspace-template manifest validation now checks the closed vocabulary
+    - specs/Organizational-Context.md - Request categories table and consent-boundary mapping
+    - specs/Workspace-Templates.md - Templates rewritten onto the vocabulary
+    - issues/2026-11-03-request-category-vocabulary-lacks-legal-requirements-release-approve.org - Deleted: closing the issue is deleting its file
+
 ** M2: Six Built-In Workspace Templates in ah-lib
    :PROPERTIES:
    :status: planned
-   :depends_on: M1
+   :depends_on: M1, M1b
    :complexity: medium
    :END:
 

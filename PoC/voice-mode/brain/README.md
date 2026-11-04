@@ -52,7 +52,10 @@ Endpoints on `http://127.0.0.1:8787/v1`:
   the agent in full: app, window, focus, selection, identifiers and the
   visible text (`describe_screen`). A request with `"amends": <id>` supersedes request `<id>`: if
   that one is still running its turn is cancelled and it ends `superseded`
-  with no note. The first call primes the session as the silent thinking
+  with no note; if it is still queued it never runs, and its context events
+  (all but the user words the amend corrects, including what it had itself
+  carried over) go with the amending request, as does the notice that a
+  turn it had stopped was stopped. The first call primes the session as the silent thinking
   partner (so restart the brain before using it from the other prototypes
   again). The protocol is in `../conductor/README.md` ("The brain
   protocol").

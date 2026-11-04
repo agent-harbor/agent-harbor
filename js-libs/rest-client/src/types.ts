@@ -8427,6 +8427,16 @@ export interface AccountLimits {
    */
   created_at_ms?: number;
   /**
+   * The account's 5-hour limit (AL48; spec § "Accounts with no 5-hour
+   * limit"): `absent` for a verified Ultra account, whose superseded 5-hour
+   * window is then left out of `windows`, `pacing` and `limit_eta`. Served
+   * for `anthropic` accounts; absent for the others and from a server that
+   * predates it, which reads as `unknown`.
+   */
+  five_hour_limit?: AccountFiveHourLimit;
+  /** The plan tier after the 2026-10-30 rename (AL48): Pro, Max or Ultra; `anthropic` accounts only. */
+  plan?: AccountPlan;
+  /**
    * The credentials minted in the account, as the vault records them
    * (specs/Vault-Account-Credentials-Operations.md § CLI presentation, Q90).
    * Absent when the server reads no registry or the account has none.
@@ -8454,6 +8464,47 @@ export interface AccountPacing {
   depleted_window: string | null;
   /** The earliest reset still ahead among the windows (banked-reset row excluded), Unix ms. */
   nearest_reset_at_ms: number | null;
+  /**
+   * The window the score is computed on (AL48): `weekly` for an account with
+   * no 5-hour limit; absent (or `rolling_5h`) otherwise and from a server that
+   * predates it.
+   */
+  basis?: 'rolling_5h' | 'weekly' | (string & {});
+}
+
+/**
+ * An account's 5-hour limit (AL48; `ah_account_limits::five_hour_limit_state`).
+ * `absent` is not 0 %, not 100 % and not a stale reading: the weekly window is
+ * the sole binding. A state a later server adds reads as `unknown`.
+ */
+export interface AccountFiveHourLimit {
+  state: 'present' | 'absent' | 'unknown' | (string & {});
+  /** For `unknown`: `no_evidence` or `signals_disagree` (never read as absent). */
+  reason?: 'no_evidence' | 'signals_disagree' | (string & {});
+  /** `true` when absent; `false` for an Ultra with a 5-hour limit (its temporary cap); null when unknown. */
+  verified?: boolean | null;
+  /** The evidence that decided the state, its provenance and as-of time. */
+  evidence?: AccountFiveHourEvidence;
+}
+
+/** The evidence behind an {@link AccountFiveHourLimit} (AL48). */
+export interface AccountFiveHourEvidence {
+  /** `usage_api`, `usage_page` (the "Current session" bar) or `window` (a 5-hour reading). */
+  signal: 'usage_api' | 'usage_page' | 'window' | (string & {});
+  verdict: 'present' | 'absent' | (string & {});
+  source: string;
+  source_detail?: string;
+  /** When it was observed (Unix ms). */
+  observed_at_ms: number;
+  device_id: string;
+}
+
+/** A Claude plan tier after the 2026-10-30 rename (AL48): Max 5x is Max, Max 20x is Ultra. */
+export interface AccountPlan {
+  tier: 'pro' | 'max' | 'ultra' | 'unknown' | (string & {});
+  /** `Pro`, `Max`, `Ultra`, `Max or Ultra` (a bare `max`), the plan as stated, or null. */
+  label: string | null;
+  raw_tier?: string;
 }
 
 /**
@@ -8628,7 +8679,7 @@ export interface AccountLimitsView {
   as_of_ms: number | null;
   /** `local_fallback`: the first failure of the current outage (Unix ms). */
   hub_unreachable_since_ms?: number;
-  /** `unreachable`, `timeout`, `refused`, `unavailable`, `unsupported`, `forced_local`, `not_configured`; never response text. */
+  /** `unreachable`, `timeout`, `refused`, `unavailable`, `unsupported`, `forced_local`, `not_configured`, and (AL49, a hub named by several addresses) `all_addresses_unreachable`, `all_addresses_timeout`; never response text. A later value reads as "could not be read". */
   reason?: string;
   /** `fleet` (the merged copy) or `own_device` (this device's rows only: the copy is older than `fallback-max-age`). */
   scope?: 'fleet' | 'own_device' | (string & {});
@@ -8733,6 +8784,8 @@ export interface AccountLimitWindowUpdated {
   account_id: string;
   availability: AccountAvailability;
   window: AccountLimitWindow;
+  /** The account's 5-hour limit after the change (AL48); absent for other providers and from an older server. */
+  five_hour_limit?: AccountFiveHourLimit;
   now_ms: number;
 }
 
@@ -8743,6 +8796,8 @@ export interface AccountCredentialsUpdated {
   plan_tier: string | null;
   /** The subscription view after the change (AL31); absent from an older server. */
   subscription?: AccountSubscriptionView;
+  /** The plan tier after the change (AL48); absent for other providers and from an older server. */
+  plan?: AccountPlan;
   availability: AccountAvailability;
   credentials: AccountCredentialFacts[];
   /** AL4b; absent from servers that predate it. */

@@ -1,10 +1,30 @@
 ---
 title: Server Hot Upgrades
-status: Draft, Needs-Implementation
-last_updated: 2026-05-22
+status: Partially implemented (signal-based hand-over); runner adoption, sequenced frames and listener hand-off planned
+last_updated: 2026-11-03
 ---
 
 # Server Hot Upgrades
+
+> **Status (2026-11-03):**
+>
+> - ✓ `ah server activate-installed-version` and `ah server start --upgrade-from`:
+>   the signal-based hand-over (§ Current implementation), exercised with live
+>   `ah claude` sessions from the fleet pin `7521d7f30` to `agents` `2abe08905`.
+> - ✓ Runners survive the daemon and reconnect through `DaemonSessionClient`
+>   (`RegisterSession { last_event_seq }`); `RegisterRunner` exists on the wire.
+> - ⚠ After a hand-over the successor published a payload identity no client
+>   computed, so the next launch replaced it, and any non-hand-over restart
+>   marks live sessions `stopped`
+>   ([Live-Upgrades.md § Defects Found](Live-Upgrades.md#defects-found-2026-11-03)).
+> - ☐ Upgrade socket and negotiation, runner control socket, `AdoptByDaemon`,
+>   `frame_seq` acks, listener fd hand-off (M1 upgrade socket, M2–M5).
+> - ☐ The default `ah <agent>` launch is not the § Launch Shapes → Native TUI
+>   Agents shape: its recorder lives in the viewer process
+>   ([Live-Upgrades.md § Process Model Today](Live-Upgrades.md#process-model-today-measured-2026-11-03)).
+>
+> Viewer and third-party agent upgrades, and the target process model, are
+> specified in [Live-Upgrades.md](Live-Upgrades.md).
 
 ## Summary
 
@@ -254,8 +274,12 @@ can participate in interruption-free daemon upgrades.
   new process. Those connections must drain or reconnect.
 - Hot-patching Rust tasks, Tokio `JoinHandle`s, `Arc` graphs, or in-process
   memory.
-- Replacing session runner binaries for already-running sessions. Old runners
-  may keep running until their session ends.
+- Replacing session runner binaries for already-running sessions _within this
+  protocol_. The daemon hand-over never touches a runner. Runners (and the
+  agents they host) move to a new build only at a safe checkpoint or at a
+  recovery that restarts them anyway, by the upgrade policies of [Live-Upgrades.md](Live-Upgrades.md#agent-upgrades)
+  (amended 2026-11-03; previously old runners always ran until their session
+  ended).
 - Replacing OS service managers. When systemd or launchd socket activation is
   available, Agent Harbor should integrate with it; otherwise it uses the
   internal handoff protocol.
@@ -409,7 +433,12 @@ ah agent record --session-id <id> --headless \
   -- <agent command ...>
 ```
 
-The multiplexer launches this argv. `ah agent record` writes the manifest,
+The runner is started outside the pane and outside every supervised tree, in
+the parenting model of
+[Live-Upgrades.md § Who starts the runner](Live-Upgrades.md#who-starts-the-runner)
+(amended 2026-11-03: previously "the multiplexer launches this argv", which
+would make the runner the pane's descendant); the pane runs
+`ah session attach` as its viewer. `ah agent record` writes the manifest,
 starts the child agent in a PTY, starts its session socket, and registers with
 the daemon. The inner agent never connects directly to the daemon unless it is
 using a protocol that already has its own durable reconnect path.

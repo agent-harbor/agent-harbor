@@ -1,0 +1,1716 @@
+---
+title: Live Upgrades — Upgrading Agent Harbor and Third-Party Agents Without Interrupting Sessions
+status: Approved by the operator (2026-11-03)
+last_updated: 2026-11-03
+---
+
+<!-- cspell:words AUTOSPAWN ptmx setsid subreaper respawn reattach checkpointed ahlite agnostically TEMPFAIL -->
+
+# Live Upgrades
+
+> **Status:** Approved by the operator on 2026-11-03, together with the
+> decisions of the same day: LU-AREQ1 to LU-AREQ10, and OD-1 to OD-20 in
+> [§ Decisions](#decisions). The milestones are in
+> `milestones/Live-Upgrades.milestones.org`.
+>
+> | Component                                                       | Status                                                                                                                                                                                       |
+> | --------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+> | Daemon hot hand-over (`ah server activate-installed-version`)   | ✓ signal-based hand-over ([Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md#current-implementation-signal-based-hand-over)); ⚠ the next launch replaced the successor until LU-M1 (§ Defects) |
+> | Sessions surviving a daemon restart                             | ⚠ the agents survive and reconnect, but a non-hand-over restart marks them `stopped` (§ Defects)                                                                                            |
+> | Viewer restart without ending the session                       | ⚠ only for `ah <agent> --detach` + `ah session attach`; the default `ah <agent>` launch hosts the agent PTY in the viewer process                                                           |
+> | Viewer upgrade in the same pane with an "upgrading" placeholder | ☐ LU-M4                                                                                                                                                                                      |
+> | Windows (runner, viewer host, agent upgrades)                   | ☐ LU-W1 to LU-W3                                                                                                                                                                             |
+> | Agent upgrade policies and safe-checkpoint restart              | ☐ LU-M5, LU-M6                                                                                                                                                                               |
+> | `ah upgrade` (status, apply, per agent) and the fleet procedure | ☐ LU-M7                                                                                                                                                                                      |
+
+## Summary
+
+An Agent Harbor installation must be upgradable while agents work. Upgrades
+reach a running installation in four layers, and each layer has its own path:
+
+| Layer                                                     | Long-lived?                 | How it is upgraded                                                                                 |
+| --------------------------------------------------------- | --------------------------- | -------------------------------------------------------------------------------------------------- |
+| Per-user daemon (REST, WebUI, control, hub connection)    | no                          | hot hand-over to a successor ([Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md)); runners reconnect |
+| Viewer TUI (`ah session attach`, the pane you look at)    | no                          | re-executed in place, in the same pane, behind an "upgrading" placeholder                          |
+| Session runner (the recorder that owns the agent PTY)     | **yes — the only survivor** | replaced together with the agent at a safe checkpoint                                              |
+| Third-party agent (claude, codex, agy, grok, opencode, …) | yes, inside the runner      | stopped at a safe checkpoint and resumed with the new executable, by policy                        |
+
+The design rule is the operator's: the process that must stay alive has as
+few duties as possible, and talks to everything else through stable,
+versioned protocols with hand-off. Everything above the runner can be
+restarted at any time; the runner and the agent are replaced only at a point
+where the agent's conversation can be resumed without loss.
+
+## Related Specs
+
+- [Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md): the daemon hand-over, the
+  runner manifest, runner registration and frame sequencing. This spec does
+  not repeat them; it adds the viewer and agent layers and the process model
+  that makes them possible.
+- [Daemon-Hot-Upgrade-Integration-Test-Design.md](Daemon-Hot-Upgrade-Integration-Test-Design.md):
+  production-like upgrade tests. § Tests below extends it.
+- [Packaging.md](Packaging.md#packaged-component-upgrade-stance): payload
+  layout, activation store, live references.
+- [Auto-Daemonization.md](Auto-Daemonization.md): daemon discovery, spawn and
+  version policy.
+- [CLI/session.md](CLI/session.md#ah-session-attach): `ah session attach`, the
+  viewer every interactive launch uses.
+- [3rd-Party-Agents/](3rd-Party-Agents/README.md): per-agent resume and
+  idle signals (§ Safe Checkpoints).
+- [Agent-Anti-Halting.md](Agent-Anti-Halting.md): the takeover socket, which
+  moves _tool commands_ (not the agent PTY) between processes.
+
+## Authoritative Requirements
+
+Decided by the operator on 2026-11-03 (direction relayed by the fleet manager
+`agent-upgrades`).
+
+### LU-AREQ1: Minimal survivors
+
+The only per-session process that must stay alive across an upgrade is the
+session runner. It has as few duties as possible. The viewer TUI, the daemon,
+the hub connection and, where possible, the proxy relay can be restarted or
+upgraded while the session runs, and the runner reaches them through stable,
+versioned protocols that include the hand-off.
+_Rationale:_ the fewer duties the survivor has, the less of the system is
+frozen at the version a session started with.
+_Observed by:_ every component but the runner restarts, with the session
+listed `running` throughout and no lost or duplicated events (§ Tests).
+
+### LU-AREQ2: Viewer restarts never disrupt a session
+
+A viewer exit, crash, multiplexer pane loss or upgrade never ends the
+session. Under a multiplexer (tmux, zellij, screen, … and Agent Harbor's
+native multiplexer), the upgraded viewer restarts **in the same pane or
+window it ran in**, and an "upgrading" placeholder screen holds the pane
+during the restart, so the layout never rearranges. The restarted viewer
+shows the full screen state, cursor included, and takes input.
+_Rationale:_ operator decision (3), 2026-11-03.
+_Observed by:_ the pane id, its geometry and the window layout are unchanged
+across a viewer upgrade; the first frame after the placeholder equals the
+runner's screen; the agent's PID is unchanged.
+
+### LU-AREQ3: Agent upgrades are governed by configuration
+
+Which sessions move to a newly installed third-party agent executable is set
+by configuration, with at least two policies:
+
+- **`new-sessions`** — only sessions started after the install use the new
+  executable; running sessions keep theirs until they end.
+- **`eager`** — each running session is upgraded at its next safe
+  checkpoint: the agent is stopped there and its conversation is resumed with
+  the new executable.
+
+_Rationale:_ operator decision (1), 2026-11-03.
+_Observed by:_ with `new-sessions`, a running session's agent PID and
+executable survive the install; with `eager`, the agent is restarted only at
+a safe checkpoint and resumes the same conversation (§ Tests).
+
+### LU-AREQ4: A manual "upgrade now"
+
+An operator (or a manager agent on the operator's behalf) can upgrade a
+session, or every session, now, whatever the policy says.
+_Rationale:_ operator decision (2), 2026-11-03.
+_Observed by:_ `ah upgrade <agent>…` (§ CLI) upgrades the sessions of the
+named agents whatever their policy: with `--asap` (the default) at each
+session's next safe checkpoint, with `--now` at once ([OD-13](#od-13-what-upgrade-now-waits-for)).
+
+### LU-AREQ5: `ai --ah-lite` sessions upgrade smoothly
+
+Sessions launched by `ai --ah-lite <agent>` (`ah <agent>` in a tmux pane)
+upgrade through every layer of the table above. The fleet runs no other
+launch shape, so this is the shape every test in § Tests uses first.
+_Rationale:_ operator direction, 2026-11-03: "architecturally nothing
+prevents `ai --ah-lite` and the `ah <agent>` under it from upgrading
+smoothly".
+_Observed by:_ the fleet test plan (§ Fleet Test Plan) on a real pin rollout.
+
+### LU-AREQ6: One documented fleet procedure per pin rollout
+
+After `home-switch` installs a new pin, one documented command (or the
+switch itself) brings every running session on the host to the state the
+policy asks for, and reports what it did to each.
+_Rationale:_ operator direction (d), 2026-11-03.
+_Observed by:_ § Fleet Procedure, run on every pin rollout.
+
+### LU-AREQ7: The daemon upgrade loses nothing
+
+A daemon upgrade with sessions running keeps every session running and
+controllable (input, resize, stop, attach) and loses or duplicates no event.
+This is [Daemon-Hot-Upgrades.md § Goals](Daemon-Hot-Upgrades.md#goals),
+restated here because every other layer relies on it.
+
+### LU-AREQ8: A safe checkpoint is the end of a turn
+
+A safe checkpoint is the end of a turn with no sub-agents running and no
+pending tool executions. Monitors and similar long-lived watchers do not by
+themselves block a checkpoint.
+_Rationale:_ operator decision, 2026-11-03; watchers are often started with
+no clear expectation of a result, and waiting for them could postpone an
+upgrade forever.
+_Observed by:_ an upgrade waits while a tool call or sub-agent runs, and
+proceeds at the turn's end with a watcher running (§ Tests).
+
+### LU-AREQ9: Every restart captures what was running and tells the agent
+
+Before every restart (upgrade, supervisor restart, recovery), Agent Harbor
+captures what is running: background shells and their commands, monitors
+and watches, scheduled wakeups and crons, open menus, queued prompts, and
+what the agent's integration can report. After the resume, a short
+machine-generated summary of that capture goes into the first prompt, so the
+agent can re-arm or restart what it needs. This applies to the restarts of
+[Agent-Session-Supervision.md](Agent-Session-Supervision.md) as well.
+_Rationale:_ operator decision, 2026-11-03.
+_Observed by:_ the capture event and the summary in the first prompt after a
+restart (§ Tests).
+
+### LU-AREQ10: Generic detection, small declared per-agent part
+
+Checkpoint and capture are detected agent-agnostically wherever Agent Harbor
+already observes the agent (the LLM proxy's view of the API stream, the
+command-trace shim and process tree, the PTY screen). What is specific to
+an agent is declared in one place per agent (its spec and its versioned
+`RecoveryCapability`) with a version probe and tests per version. A
+disagreement between the generic signals and an agent's own report is
+logged as an event.
+_Rationale:_ operator direction, 2026-11-03.
+_Observed by:_ every agent spec has one Live-upgrade declaration; the
+discrepancy test (§ Tests).
+
+## Process Model Today (measured 2026-11-03)
+
+Measured with the fleet pin (agent-harbor `7521d7f30`, ah 0.6.16) and the
+`agents` tip (`2abe08905`) on nixos-ci-bare-003, with sessions started in an
+isolated `AH_HOME`, and matched against the fleet session
+`ai:ahlite-default@agent-upgrades` on nixos-ci-bare-001 (pid 980269).
+
+### `ah <agent>` in the foreground (what `ai --ah-lite` runs)
+
+```text
+tmux pane (pts/A)
+└─ ah claude …                      ← ONE process: viewer + recorder
+   │   draws the viewer on pts/A
+   │   holds the agent PTY masters (3 × ptmx, pts/B)
+   │   listens: rec-*/s (recorder IPC), takeover-*/takeover.sock,
+   │            trace-*/cmdtrace.sock, ahrc-*.sock (notifications)
+   │   serves NO session (follower) socket
+   ├─ ah server start …             ← daemon, setsid (own session), no tty, no ptmx;
+   │                                   a child only because this launch spawned it
+   └─ __ah-supervise-command-tree    ← subreaper for the agent's tree (pts/B)
+      └─ ah claude --no-record …     ← inner launcher
+         └─ llm-api-proxy raw-tls-mitm-launch …
+            └─ claude …              ← the agent, on pts/B
+```
+
+Consequences, each observed:
+
+- The pane process is **not** only a viewer. The recorder lives in it, and
+  nothing can hand its PTY over: the takeover socket moves hung _tool
+  commands_ the agent spawned to the recorder
+  ([Agent-Anti-Halting.md](Agent-Anti-Halting.md) § Interactive Process
+  Background Management), never the agent's own PTY. Killing the pane ended
+  the agent at once and recorded the session `failed`
+  (issue `2026-11-03-closing-the-viewer-of-an-ah-agent-launch-ends-its-agent`).
+- `ah session attach` to such a session works while the pane process lives
+  (through the daemon's terminal WebSocket), but cannot outlive it.
+- The daemon survives the launcher's exit (it is reparented to the nearest
+  subreaper). A daemon spawned by an `ah` command **inside** the agent's
+  supervised tree is retired with that tree when the session ends (issue
+  `2026-11-03-a-daemon-auto-spawned-inside-an-agent-session-dies-when-that-session-ends`).
+
+### `ah <agent> --detach`
+
+```text
+ah claude --detach …   (setsid, no tty)   ← the recorder, headless: owns the PTY,
+│                                            rec-*/s, takeover socket
+└─ __ah-supervise-command-tree → … → claude
+ah session attach <id>  (in any pane)     ← a follower; closing it leaves the agent running
+```
+
+Killing the viewer left the agent running. A newer build's
+`ah session attach` reattached with the full screen (draft input and cursor
+included), and input and resize went through. **This is already the target
+shape**; the work is to make it the default and to add the in-place viewer
+upgrade.
+
+### Daemon hand-over
+
+`ah server activate-installed-version` from the fleet pin to the `agents`
+tip, with two `ah claude` sessions running: the successor served after
+1.5 s; both agents kept running; their next turns reached the successor; their
+timelines grew with no duplicate or missing index. Then the first strict `ah`
+launch replaced the successor, and the replacement marked both sessions
+`stopped` (§ Defects).
+
+## Target Process Model
+
+Serves: LU-AREQ1, LU-AREQ2, LU-AREQ5.
+
+```text
+per-user service manager (systemd --user / launchd / the daemon's own setsid)
+├─ ah server start                 ← daemon: REST, WebUI, control, hub link, aggregation
+├─ session runner  <id-1>          ← `ah agent record --headless` (setsid, own session)
+│  └─ agent tree (supervised)      ← llm-api-proxy relay → claude
+└─ session runner  <id-2> …
+
+tmux pane / native pane
+└─ ah session attach <id-1>        ← the viewer: a follower, restartable at will
+```
+
+### The runner's duties, and nothing more
+
+The runner owns only what cannot be rebuilt by another process:
+
+1. the agent's process tree and its termination policy;
+2. the agent PTY (or stdio) and the input writer;
+3. the follower (session) socket and its screen backlog, including the
+   cursor and terminal modes, so a new viewer repaints exactly;
+4. the recorder IPC socket, the takeover socket and the command-trace socket
+   the agent's children were told about at spawn, which cannot be renamed
+   later;
+5. the local `.ahr` writer and the sequenced daemon uplink
+   ([Daemon-Hot-Upgrades.md § Frame Sequencing](Daemon-Hot-Upgrades.md#frame-sequencing));
+6. the safe-checkpoint detector and the stop-for-upgrade action (§ Agent
+   Upgrades), because only the runner sees the agent's state first-hand.
+
+Everything else moves out: drawing (viewer), session rows, listing, REST,
+WebUI, hub upload (daemon), credential refresh (daemon), upgrade decisions
+(daemon, by policy). A runner reaches the daemon only through its uplink and
+control socket, and keeps working when no daemon is reachable.
+
+### Who starts the runner
+
+Serves: LU-AREQ1.
+
+A runner is never a descendant of the viewer, of a multiplexer pane, or of
+another session's supervised tree. One parenting model serves the runner,
+the daemon and a runner's successor (§ Stop and resume step 4), and is
+chosen per platform:
+
+| Platform                          | How a runner (or the daemon) is started                                                                                                                                                                                      | Why                                                                                                                                                                                                                                    |
+| --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Linux with a systemd user manager | a transient **service** per runner, started by the user manager (`systemd-run --user --unit=ah-runner-<id> --collect`, not `--scope`, which would leave the runner the caller's child), and the daemon as its user service   | the user manager is the parent, so no viewer, pane or command-tree subreaper is an ancestor; a daemon restart with `KillMode=control-group` cannot reach runners in their own units                                                    |
+| Linux without one, macOS          | the **daemon** forks runners on request (`SpawnRunner` on its control socket), with a double fork + `setsid`; the daemon itself is started by `ah server autostart`'s registration (a LaunchAgent on macOS) where one exists | the daemon is the one process that is outside every session by construction; a double fork from inside a supervised tree would reparent to that tree's subreaper and be retired with it; on macOS a double fork reparents to `launchd` |
+| Windows                           | a separate track, LU-W1 onward (§ Windows); see [OD-16](#od-16-windows)                                                                                                                                                      |                                                                                                                                                                                                                                        |
+
+`ah <agent>` in the foreground asks for a runner this way and then becomes
+the viewer: it execs `ah session attach --launched <id>` in the same
+terminal. An `ah <agent>` started by an agent (a sub-session) and a daemon
+spawned from inside an agent's tree (issue
+`2026-11-03-a-daemon-auto-spawned-inside-an-agent-session-dies-when-that-session-ends`)
+go through the same path, so no session's command-tree supervisor adopts
+them.
+
+The bootstrap is the one case the daemon cannot cover: the first `ah` on a
+host with no daemon running, no systemd user manager and no autostart
+registration. If that first `ah` is outside every supervised tree, it
+starts the daemon with a double fork, as today. If it is inside one (an
+agent's command), a daemon it started would be retired with that tree, so
+it does not start one. It asks its own session's runner to start the
+daemon instead ([OD-6](#od-6-daemon-spawn-from-inside-an-agent-tree)),
+implemented in LU-M2 (`crates/ah-server/src/daemon_spawn_route.rs`):
+
+- **The route.** The first recorder of a chain of nested sessions
+  advertises, in the environment its agent inherits, its IPC socket
+  (`AH_DAEMON_SPAWN_SOCKET`), its pid (`AH_DAEMON_SPAWN_OWNER_PID`) and the
+  PID file of the daemon it starts (`AH_DAEMON_SPAWN_PID_FILE`). Nested
+  recorders keep the outer route. A daemon spawn in any other process of
+  the tree, for that same PID file, sends `EnsureDaemon` on the socket.
+  The recorder is the supervisor's parent, outside the tree, so the daemon
+  it double-forks is adopted by the recorder's ancestors and not by the
+  subreaper.
+- **What runs.** The recorder starts the daemon it would start for itself,
+  from the current build (§ Daemon replacement); the request names nothing
+  to run, so a process in a sandboxed session chooses when a daemon starts
+  but not what runs outside the sandbox.
+- **Locking.** The asking client holds the per-PID-file spawn lock and
+  polls the PID file for readiness; the recorder spawns without the lock.
+- **Legacy sessions.** The foreground `ah <agent>` launch of today hosts its
+  recorder in the pane process (§ Process Model Today), which is also
+  outside the supervised tree, so legacy sessions get the route too. A
+  spawn whose route is advertised but unreachable fails with an error
+  naming `ah server autostart` as the fix, instead of starting a daemon
+  that would end with the session.
+- **Scope.** A spawn of any other daemon (a test's, an isolated
+  `AH_HOME`'s) is not routed, and the daemon's own environment drops the
+  three variables, so sessions it launches advertise their own route. A
+  nested session of another daemon advertises its own route for its
+  subtree.
+- **Limits.** The recorder starts nothing while a daemon holds the instance
+  lock, and runs one spawn at a time. `AH_DAEMON_CLIENT_NO_AUTOSPAWN` is
+  honoured by the asking client, which then never asks. A daemon that dies during start-up is seen by the asking client
+  only when its discovery budget runs out (the routed spawn has no
+  readiness channel); recorded as a known limitation.
+
+### What the foreground viewer still owes the person who launched it
+
+Serves: LU-AREQ2, LU-AREQ5.
+
+`ai --ah-lite` and its callers read `ah <agent>`'s exit status, and a
+person expects the pane to behave as if the agent ran in it:
+
+- **Exit status.** The viewer of a launch (`--launched`) exits when the
+  session ends, with the agent's exit status, which the runner reports on
+  the session socket before it closes. An agent exit announced by
+  `RunnerReplacing` (§ Stop and resume) is not the session's end.
+- **Signals.** Ctrl-C and other keys are bytes the viewer forwards; `SIGWINCH`
+  becomes a resize frame. `SIGHUP` (pane closed) ends only the viewer: the
+  session keeps running detached, and `ah session attach --running` reopens
+  a window for it ([OD-1](#od-1-what-closing-the-pane-of-a-foreground-launch-means); today it ends the session).
+- **Closing the session.** The live viewer's close command (the `Ctrl+^`
+  leader, then `F10`) stops the session: the agent is asked to exit, then
+  signalled.
+- **The same commands.** The attach viewer offers everything the in-process
+  viewer of today offers (the overlay, the Agent Activity view, the leader
+  commands), so the change of process is invisible.
+- **Pane marker.** The launch tags its pane the way placements already do
+  (`@ah_attach_session=<id>` on tmux, the pane name on zellij,
+  [CLI/session.md § PLACEMENT](CLI/session.md#ah-session-attach)) and adds
+  `@ah_agent_pid`, so crash respawn (§ Viewer Upgrades) and
+  `ai-restore-sessions`, which today walks `pane_pid`'s process tree to find
+  the agent, can find the session without the agent being the pane's
+  descendant.
+- **Environment.** The agent's environment is the launcher's, captured
+  before the runner forks, so a launch behaves exactly as today.
+
+## Viewer Upgrades
+
+Serves: LU-AREQ2.
+
+### Trigger
+
+A viewer upgrades when its build is no longer the **current build**, as
+§ Daemon replacement (LU-M2) defines it: the activation store's `current.json`
+([Packaging.md](Packaging.md#upgrade-compatible-runtime-layout)) where there
+is one, else the build the user's stable launcher resolves (on the fleet,
+`~/.nix-profile/bin/ah`, which `home-switch` moves). The build it `execve`s is
+that same resolution. It also upgrades when the daemon tells it to (`ViewerUpgradeRequested` on its control
+connection, sent by `ah upgrade apply`). It upgrades only
+when it is not in the middle of an interaction of its own (a dialog, a
+selection, a pending chord); otherwise it waits for that to end. It needs no
+agent checkpoint: the runner keeps the agent running throughout.
+
+### Restart in place
+
+The viewer never asks the multiplexer to move it. It restarts **in its own
+process slot**:
+
+1. It draws the placeholder over its whole area: the session title, a line
+   `Upgrading the viewer to <version> — the agent keeps running`, and the
+   previous frame dimmed beneath, so the pane never flashes empty.
+2. It writes its restart state to a private file (session id, follower
+   cursor, scroll position, viewer mode, `--launched` and the exit-status
+   duty) and `execve`s the new build's `ah` with
+   `session attach --resume-viewer <state file>`.
+   The PID, the controlling terminal and the pane are unchanged, so tmux,
+   zellij, screen, WezTerm, kitty and the native multiplexer see nothing, and
+   the layout cannot rearrange.
+3. The new viewer reconnects to the session socket, takes the screen
+   snapshot (cursor and modes included) and replaces the placeholder with
+   it in one frame.
+
+A viewer that is gone (crashed, or the pane's process was killed) is not an
+upgrade: the session runs on. Reopening it in the same pane needs an
+in-place respawn, which the `Multiplexer` trait (`crates/ah-mux-core`) does
+not have today: `run_command` types into the pane's shell on tmux, zellij
+and screen, and is `NotAvailable` on the native multiplexer. LU-M4 adds a
+respawn operation to the trait ([OD-3](#od-3-in-place-respawn-on-multiplexers-without-one)) and implements it on every backend
+that can replace a pane's process in place: `tmux respawn-pane -k`, and
+kill-then-spawn in the same `AhPane` on the native multiplexer. Zellij,
+screen, WezTerm and kitty implement it where their control interface
+allows, and each backend's spec records the primitive it uses or why it has
+none. A backend without one reopens a crashed viewer in a new window with
+`ah session attach --running`. Upgrades use `execve` in place on every
+backend, and the respawn is the crash path, because `execve` keeps the
+process, the terminal and the pane, and is the faster and smoother of the
+two. The pane is found by the marker the launch sets (§ What the foreground
+viewer still owes).
+
+### Several viewers
+
+Every follower of a session receives `RunnerReplacing` and draws its own
+placeholder; every viewer upgrades on its own trigger. The runner keeps the
+PTY at the smallest attached size
+([CLI/session.md § ah session attach](CLI/session.md#ah-session-attach)), and
+a new runner starts at the size the old one last had.
+
+### Failure
+
+The old viewer does not `execve` blind. It first runs the new build as
+`ah session attach --check-viewer <state file>`, which loads the state,
+connects to the session socket, answers ready and exits. Only then does the
+viewer `execve` the new build; if the check fails or takes more than 10 s,
+the viewer stays on its build and reports the failed upgrade in its status
+line. A new build that passes the check and still fails after the `execve`
+is caught by the multiplexer's view of the pane (the process exits), which
+is the crash case above. The 10 s budget is suspended while the session
+reports `RunnerReplacing`, so a viewer upgrade during an agent upgrade
+waits for `RunnerReplaced`. The agent is never touched.
+
+### Legacy panes
+
+A pane whose process is a pre-runner `ah <agent>` (§ Process Model Today)
+hosts its agent. Its build has none of this machinery, so it can be neither
+upgraded nor migrated in place: such a session keeps its build until it
+ends. § Fleet Procedure says how to end one without losing its
+conversation.
+
+## Session Activity, Checkpoints and Restart Capture
+
+Serves: LU-AREQ3, LU-AREQ4, LU-AREQ8, LU-AREQ9. Applies to every restart
+that resumes an agent's conversation: an upgrade (§ Agent Upgrades), and
+every "restore and resume" row of Agent-Session-Supervision.md §5 (crash,
+OOM, vanished process, host reboot, maintenance).
+
+This section is the **generic contract**. What differs per agent is
+declared, not scattered: each agent's spec in `specs/3rd-Party-Agents/`
+carries one **Live-upgrade declaration** (§ Per-agent declarations), and
+Agent-Session-Supervision.md §6's versioned `RecoveryCapability` carries the
+same fields for each tested version range.
+
+### The activity model
+
+The runner keeps, for its session, one **activity record**: what the agent is
+doing now, built from the generic signals below and, where the agent's
+declaration provides one, from the agent's own report.
+
+| Field             | Meaning                                                                                              |
+| ----------------- | ---------------------------------------------------------------------------------------------------- |
+| `turn`            | `running` or `ended` (the agent's last response asked for nothing more and it is back at its prompt) |
+| `tool_executions` | tool calls the agent started and is waiting on (foreground commands, pending approvals)              |
+| `sub_agents`      | sub-agents or parallel model streams the agent is running                                            |
+| `watchers`        | long-lived observers the agent started: monitors, `watch`/`tail -f` loops, file watchers             |
+| `background`      | background shells and their commands, taken-over commands, detached processes, servers               |
+| `schedules`       | scheduled wakeups and crons the agent registered                                                     |
+| `ui`              | what the screen shows: the idle prompt, a menu, a question, a permission prompt, a dialog            |
+| `queued_input`    | prompts queued but not yet taken by the agent                                                        |
+| `draft`           | the half-typed input line; kept outside the capture (§ Safe checkpoint)                              |
+
+### Safe checkpoint (LU-AREQ8)
+
+A **safe checkpoint** is the end of a turn with no sub-agents running and no
+pending tool executions:
+
+```text
+checkpoint  ⇔  turn = ended  ∧  sub_agents = ∅  ∧  tool_executions = ∅
+```
+
+`watchers`, `background` and `schedules` **do not** block a checkpoint:
+they are captured (below) and re-armed after the resume. An upgrade (never a
+recovery, whose agent is already gone) may wait a bounded time for them
+first: with `upgrades.wait-for-background` (default `"0"`, for example
+`"10m"`), an upgrade at a checkpoint where background work or watchers run
+waits up to the bound for them to end, then proceeds and captures what is
+left ([OD-15](#od-15-whether-a-policy-may-wait-for-watchers-and-background-work)). The bound applies to `eager` and `--asap` upgrades, not to `--now`. The checkpoint must still hold when the wait ends.
+
+Three readings of the operator's definition, confirmed by the operator
+([OD-19](#od-19-readings-of-the-checkpoint-definition)):
+
+- a question or permission prompt the agent is waiting on counts as a
+  pending tool execution, and a menu over the idle prompt (a rate-limit or
+  model menu) as a turn that has not ended;
+- the condition must hold for a quiet period of 5 s before an upgrade acts
+  on it (a keystroke arriving later is still handled by the fence rule of
+  § Stop and resume, which aborts the transition and records
+  `session.upgrade.aborted { reason: "input" }`);
+- a field that no signal can observe for this agent's version (for example
+  `sub_agents` where the declaration has no `sub_agent_report` and the LLM
+  stream is not decoded) counts as **not empty**: such a session reaches no
+  `eager` checkpoint and shows `pending (checkpoint unobservable)`; it moves
+  only with `ah upgrade <agent> --now` or at a recovery.
+
+A half-typed input line (a **draft**) does not block a checkpoint. It is
+carried across the restart ([OD-4](#od-4-a-half-typed-prompt-at-the-checkpoint)):
+
+- **Capture.** The runner reads the draft from the input region of the
+  screen, located by the declaration's `idle_prompt` pattern, or from the
+  agent's own draft store where the declaration's `draft` field names one.
+  A draft the screen shows only in part (taller than the input region, or
+  collapsed into a paste placeholder) is read from that store or counts as
+  not readable; the declaration says which, per version.
+- **Restore.** After the resume is confirmed and before the runner sends
+  `RunnerReplaced` (so before viewers flush the keystrokes they buffered,
+  step 6 of § Stop and resume), the runner types the draft back into the
+  input line **without submitting it**, as one bracketed paste where the
+  agent supports it so that a newline in it cannot submit, then compares
+  the input region with the captured text. A resume summary sent at once (a
+  recovery, or an upgrade with `--now`; § The resume summary) is sent
+  first, and the draft is typed after that turn ends.
+- **Failure.** A draft that could not be read whole, or whose comparison
+  fails, is not lost: every viewer shows `Unsent input could not be
+restored: ah session restart-capture <id> --draft`, the command that prints
+  it.
+- **Privacy.** The draft is the person's own text, so it is not redacted
+  (that would corrupt it) and not part of the uploaded capture or the
+  summary: it is kept in a separate 0600 file in the session's state
+  directory and deleted after a successful restore.
+
+### Generic signals
+
+AH derives the activity record agent-agnostically wherever it can, from what
+it already observes. "Verified" means observed on real traffic on
+2026-11-03 (the session running this work: Claude Code 2.1.312 on ah 0.6.16,
+and the lab sessions of § Process Model Today); "assumption" means designed
+from the code or the specs but not yet observed.
+
+| Signal                                                        | Feeds                   | Source                                                                                                                                                                | Status                                                                                                                                                                                                                                                                                                                                                                                                     |
+| ------------------------------------------------------------- | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Command relay: the agent's direct `ah-command-relay` children | `tool_executions`       | the command-trace shim rewrites every command the agent spawns into a relay (`ah-command-relay`); a relay that is the agent's child is a tool call the agent waits on | **verified for Claude Code 2.1.312 only**: a foreground Bash tool call is an `ah-command-relay` child of `claude`; other agents are assumptions in their declarations                                                                                                                                                                                                                                      |
+| Relay keepers outside the agent's children                    | `background`            | a relay whose keeper outlived its relay (reparented to the session's command-tree supervisor), and the takeover server's registry                                     | **verified**: an auto-backgrounded Bash call's keeper was a child of the supervisor, and outlived Claude Code's own report that the task ended (130) by 8 min                                                                                                                                                                                                                                              |
+| Agent children that are not relays                            | `watchers` (candidate)  | the process tree under the agent                                                                                                                                      | **verified** for Claude Code: a Monitor watcher is a direct `zsh` child of `claude`, not relayed; classification per agent (declaration)                                                                                                                                                                                                                                                                   |
+| Supervisor children that are not relays                       | `background` (detached) | processes the agent's tree `setsid`-detached, which the subreaper adopted                                                                                             | **verified**: a `setsid nohup` job was a child of the supervisor                                                                                                                                                                                                                                                                                                                                           |
+| Listening sockets in the agent's tree                         | `background` (servers)  | `/proc/<pid>/net` and the fd table (Linux), `lsof` (macOS)                                                                                                            | assumption                                                                                                                                                                                                                                                                                                                                                                                                 |
+| The agent's hook events                                       | `turn`                  | `Stop`/turn-boundary hooks → `Session awaiting input` (recorder)                                                                                                      | **verified** (lab, Claude Code: `Session awaiting input: claude-stop-hook` after each turn)                                                                                                                                                                                                                                                                                                                |
+| The LLM API stream, at the proxy                              | `turn`, `sub_agents`    | a turn has ended when the last response carries no unanswered tool call and no other request of the session is in flight; concurrent requests are sub-agents          | **not available on the fleet's local host**: in remote-proxy mode the local relay sees only `CONNECT` records (657 to `api.anthropic.com` in this session, no bodies, keep-alive connections carry many requests). Available where the stream is decoded: local-proxy mode, or the hub's `serve-remote`, which would publish per-session turn state to the session's daemon (LU-M5). Assumption until then |
+| The PTY screen                                                | `ui`, `queued_input`    | the recorder's terminal model: the agent's idle-prompt pattern, menus and dialogs, the input line's contents                                                          | **verified** (lab): the trust dialog, the bypass-permissions dialog and the rate-limit menu were on screen and distinguishable; the native question pipe parked the rate-limit menu as `native-question:1`                                                                                                                                                                                                 |
+| AH's own background registry                                  | `background`            | `ah agent list-background` (anti-halting)                                                                                                                             | **verified**: it listed a command AH moved to the background in this session                                                                                                                                                                                                                                                                                                                               |
+
+### The agent's own report, and discrepancies
+
+Where an agent's declaration names a report (its task list, its hook events,
+a status command), the runner reads it too. When the generic signals and the
+agent's report disagree, the runner records a
+`session.activity.discrepancy { field, generic, agent_report, detail }`
+event and uses the **more conservative** value for the checkpoint (a running
+tool in either source is running). A verified example: Claude Code reported
+an auto-backgrounded task as ended (exit 130) while AH's relay keeper kept
+its process running for 8 minutes.
+
+### The restart capture (LU-AREQ9)
+
+Before **every** restart (an upgrade, a supervisor restart, a recovery), the
+runner writes a `session.restart.capture` event with the activity record at
+the stop:
+
+```json
+{
+  "kind": "session.restart.capture",
+  "cause": "upgrade",
+  "captured_at": "2026-11-03T10:15:02Z",
+  "runner_generation": 3,
+  "agent": { "software": "claude-code", "version": "2.1.312" },
+  "background": [
+    {
+      "source": "relay-keeper",
+      "pid": 3349414,
+      "started": "…",
+      "command": "just test-rust-package-focused ah-cli …",
+      "cwd": "~/work"
+    }
+  ],
+  "watchers": [
+    {
+      "source": "agent-child",
+      "agent_kind": "Monitor",
+      "command": "until grep -q …; do sleep 5; done",
+      "started": "…"
+    }
+  ],
+  "schedules": [{ "source": "agent-report", "kind": "wakeup", "at": "…", "prompt": "…" }],
+  "ui": { "screen": "idle-prompt", "menu": null },
+  "queued_input": ["…"],
+  "agent_report": { "available": true, "detail": "…" },
+  "discrepancies": 1
+}
+```
+
+- **Sources**: the generic signals above, then the fields the agent's
+  declaration adds. A field no source can observe for this agent is recorded
+  as `"unobservable"`, never as empty.
+- **Redaction**: commands, prompts and queued input pass through the
+  session's secret shielding (Outbound Secret Shielding) before they are
+  written; `ahp*_`-style tokens, environment values and arguments matching
+  the shield's patterns are replaced by `[redacted]`. Environments are never
+  captured.
+- **When a restart is unplanned** (a crash or a reboot), there is no stop to
+  capture at. The runner keeps the activity record in its manifest, updated
+  on every change, and the recovery uses the last one written, marked
+  `"stale": true` with its age.
+
+### The resume summary
+
+The first prompt the agent receives after the resume carries a short,
+machine-generated summary of the capture, so it can re-arm or restart what
+it needs:
+
+```text
+[Agent Harbor] This session was restarted (upgrade: claude 2.1.312 → 2.1.320) at 10:15:02.
+Running when it stopped, now gone:
+- background shell: just test-rust-package-focused ah-cli … (started 10:01, cwd ~/work)
+- watcher (Monitor): until grep -q "^RC=" …; do sleep 5; done (started 10:03)
+- scheduled wakeup at 10:40: "check the CI run"
+Re-start or re-arm what you still need; do not repeat work already done.
+```
+
+- **Format**: plain text, one line per item, grouped as above. It is a
+  system-authored instruction attributed to Agent Harbor
+  (Agent-Session-Supervision.md §5), never text inside a person's prompt.
+- **Size cap**: 2 KiB and 20 items; past the cap the summary says
+  `… and N more (ah session restart-capture <id>)`, the command that prints
+  the whole capture.
+- **Delivery** depends on what the agent does by itself after a resume,
+  which differs between agents and between releases of one agent ([OD-17](#od-17-when-the-resume-summary-is-delivered)):
+  a release may re-arm its own watchers or schedules, and an agent stopped
+  before the end of a turn (a crash, `--now`) may continue that turn
+  without a prompt. Agent Harbor therefore measures this per agent and
+  version and declares it (`resume_behavior` and `rearm`, § Per-agent
+  declarations), and the summary is the generation's one §5 instruction,
+  delivered by these rules:
+  - It is sent only once the resumed agent is at its idle prompt with the
+    turn ended. An agent that continues an interrupted turn by itself does
+    so first; the summary never races it. Telling a brief idle prompt
+    from a real turn end needs the declaration's `resume_behavior`, or,
+    where that is unmeasured, the 5 s quiet period of § Safe checkpoint.
+  - It omits the items the declaration says the agent re-arms by itself.
+    The capture still lists them, marked `rearmed_by_agent`, and the runner
+    checks after the resume that they came back. One that did not is a
+    `session.activity.discrepancy` and is named in the summary after all.
+  - For a recovery, it is merged with the §5 recovery instruction and sent
+    as soon as the first rule allows, because the agent was working. The
+    recovery instruction is then always sent when the capture is not empty.
+  - For an upgrade at a checkpoint (`eager`, `--asap`), it is sent as its
+    own attributed message immediately before the next prompt a person or
+    manager sends, so an upgrade at an idle prompt never starts a turn by
+    itself. If the input line holds a restored draft (§ Safe checkpoint),
+    it is sent when the person submits that line, before it.
+  - For an upgrade with `--now`, which stops the agent mid-turn, it is
+    delivered as a recovery's is.
+  - A field the declaration has not measured for this version is read
+    conservatively: the agent re-arms nothing by itself, and the summary
+    asks it to re-arm each such item only if it is not already running, so
+    an agent that did re-arm one does not start it twice. When the agent
+    starts a turn the declaration did not predict (or none where it
+    predicted one), the runner records a `session.activity.discrepancy`.
+  - The person's prompt is never edited. An empty capture sends no
+    instruction.
+- **Redaction**: the summary is built from the redacted capture only.
+
+### Per-agent declarations
+
+Each agent's spec carries one block, `## Live-upgrade declaration`, with these
+fields and nothing else; `RecoveryCapability` (Agent-Session-Supervision.md
+§6) carries the same fields for each tested version range, with a version
+probe:
+
+| Field              | What it declares                                                                                   |
+| ------------------ | -------------------------------------------------------------------------------------------------- |
+| `resume`           | the resume argv and where the native session id comes from                                         |
+| `quit`             | how to ask the agent to exit at a checkpoint                                                       |
+| `idle_prompt`      | the screen pattern of its idle input prompt                                                        |
+| `turn_end_report`  | its own turn-finished signal (hook, notify, status event), if any                                  |
+| `sub_agent_report` | how it reports sub-agents (hook, task list), if at all                                             |
+| `background_store` | where it keeps background tasks, monitors, schedules and crons, and how AH reads them              |
+| `watcher_classes`  | how its watchers appear in the process tree (for example "a non-relayed child shell is a Monitor") |
+| `rearm`            | which classes the agent re-arms by itself after a resume, and how it re-arms the others when told  |
+| `resume_behavior`  | whether a resumed agent starts a turn by itself, after a checkpoint stop and after a mid-turn stop |
+| `draft`            | where its unsent input can be read whole (screen region or a draft store), and how to type it back |
+| `quirks`           | anything else, with the versions it was seen on                                                    |
+| `tested_versions`  | the version range the declaration was verified on, by which test                                   |
+
+The current declarations are summarized here; the agent specs are
+authoritative:
+
+| Agent       | `turn_end_report`                                                               | `resume`                           | `background_store` (watchers, schedules)                                                                                                                                                                                                                                        | Resume in code today                                                                  |
+| ----------- | ------------------------------------------------------------------------------- | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| Claude Code | `Stop` hook; `SubagentStop` for sub-agents                                      | `claude --resume <id>`             | background shells are relay keepers (reparented to the supervisor) and Monitors are non-relayed shell children of `claude` (verified); neither survives a restart; scheduled wakeups and crons are agent state AH cannot see (assumption: readable only through the transcript) | ✓ `ah-core/src/session_forker.rs`, `ah-cli/src/session_resume_archived.rs`            |
+| Codex       | `notify` `agent-turn-complete`, rollout `task_complete` (pending tools tracked) | `codex resume <id>`                | assumption: background terminals in the rollout                                                                                                                                                                                                                                 | ✓ same places                                                                         |
+| Grok        | `Stop` / `StopFailure` / `StopCancelled` hooks                                  | `grok --resume <id>`               | assumption: none beyond the process tree                                                                                                                                                                                                                                        | ✓ `session_forker.rs`                                                                 |
+| OpenCode    | root `session.status` idle (AH plugin)                                          | `opencode --session <id>`          | assumption: none beyond the process tree                                                                                                                                                                                                                                        | ✓ `session_forker.rs`                                                                 |
+| AntiGravity | `Stop` hook                                                                     | `agy --conversation=<id>`          | assumption: none beyond the process tree                                                                                                                                                                                                                                        | ☐ restored by prompt replay today; LU-M6 adds the argv                                |
+| Amp         | none (no hooks; `agent.end` not seen in the TUI)                                | `amp threads continue <thread-id>` | unknown                                                                                                                                                                                                                                                                         | ☐ no integration; Amp sessions use `new-sessions` until it has a turn-finished signal |
+
+Two current behaviors this relies on and must change (LU-M5):
+
+- Every hooked agent's idle event is labelled `claude-stop-hook`, and a native
+  question parked by `native_tui_question_pipe` also emits `Session awaiting
+input` (`<sid>:native-question:<n>`). The detector reads the event's _kind_
+  (turn ended vs question pending), which LU-M5 adds as a field, never the
+  label.
+- Running tools are tracked only for Codex (`NativeTurnSettle`). LU-M5 makes
+  `tool_executions` a runner-wide fact from the command relay for every agent.
+
+A resumed newer agent may fall outside the version range its notification
+tier is pinned to ([Agent-Notification-Channel.md § TUI injection](Agent-Notification-Channel.md)),
+and so lose its turn-finished signal, after which the session can never
+reach another checkpoint.
+
+### Versions no declaration covers
+
+Every agent release is outside its declaration's `tested_versions` until
+the declaration is extended, so an upgrade to such a version is **probed**
+first ([OD-20](#od-20-upgrading-to-an-agent-version-no-declaration-covers)).
+
+- **What ships.** Agent Harbor ships, with its runtime payload, the scenario
+  files of the scenario mock (`llm-api-proxy test-server`) that its own
+  per-agent tests use, one set per declared agent.
+- **What the probe does.** It runs the new executable in a scratch home and
+  workspace against the mock, through those scenarios, and checks every
+  declared field it can exercise:
+  - `--version` answers;
+  - the `turn_end_report` fires at a turn's end;
+  - a tool call is a relay child;
+  - a sub-agent is reported, where `sub_agent_report` says so;
+  - a background command and a watcher appear as `watcher_classes` says;
+  - `quit` exits;
+  - `resume` resumes the conversation (the mock receives the earlier
+    turns), with the `resume_behavior` and `draft` restore declared.
+- **Pass.** The upgrade proceeds, and the version is recorded as `probed`
+  (not `tested`) in the session's events and in `ah upgrade status`. The
+  probe also records the `resume_behavior`, `rearm` and `draft` behavior it
+  measured for the new version, which then drive the resume summary and the
+  draft restore for that version in place of the declaration's values.
+- **Fail.** The session stays on its version and shows `pending agent …
+(probe failed: <check>)`, and the failed check is recorded.
+- **Recoveries**, which must start some executable, use the current one only
+  if it passed the probe, else the recorded one. If the current one failed
+  and the recorded one was removed (§ When an old version may be
+  collected), the recovery stops at
+  `recovery_blocked(no_admissible_executable)` and shows why;
+  `ah upgrade <agent> --now --no-probe` moves it to the current one.
+- **Cost.** A result is cached per executable identity, so one probe serves
+  every session on the host.
+- **Overrides.** `ah upgrade <agent> --now` does not skip the probe; `--no-probe`
+  does, for an operator who accepts the risk.
+
+## Agent Upgrades
+
+Serves: LU-AREQ3, LU-AREQ4.
+
+### Detecting a pending upgrade
+
+At launch the runner records, in its manifest
+([Daemon-Hot-Upgrades.md § Session Runner Manifest](Daemon-Hot-Upgrades.md#session-runner-manifest)),
+the agent executable it resolved (canonical path) and the agent version it
+reported (the `agent_version` the recorder already stores), and its own
+build identity.
+
+The daemon recomputes, whenever the activation store's current version
+changes and every 10 minutes, what a **new** launch of each running session's
+agent would resolve now. It uses the launcher's own resolution
+(`crates/ah-core/src/agent_binary.rs`): the `AH_<AGENT>_BINARY` override for
+the agents that have one (not Grok, OpenCode or Amp), then `~/.local/bin`,
+`~/.cargo/bin`, `~/.npm-global/bin`, pnpm's directory and `~/bin`, then
+`PATH` as the session's launch environment had it. A `home-switch` changes
+the profile directories those name. A session has an **upgrade pending**
+when the agent executable would change (`claude 2.1.312 → 2.1.320`).
+
+An Agent Harbor update alone never restarts a running agent ([OD-14](#od-14-whether-an-agent-harbor-only-update-restarts-agents)): agents
+are restarted only when their own version is upgraded. Because the runner
+owns the agent's PTY, replacing it costs an agent restart, so a runner that
+is not on the current installed version is replaced only when its agent
+restarts anyway: an agent upgrade (by policy or by `ah upgrade <agent>`), or
+a crash or reboot recovery. Each of those starts the new runner from the current
+build (§ Stop and resume). The daemon and the viewers move to a new Agent
+Harbor build at once (§ Daemon replacement, § Viewer Upgrades). `ah upgrade
+status` shows such a runner as `runner behind`, which is information, not a
+pending upgrade.
+
+### Policy
+
+```toml
+[upgrades]
+# What happens to running sessions when a new third-party agent executable
+# is installed. Serves LU-AREQ3.
+agent-policy = "new-sessions"   # "new-sessions" (default) | "eager"; the fleet sets "eager"
+# How long an upgrade at a checkpoint may wait for background work and
+# watchers to end before it proceeds and captures them (OD-15).
+wait-for-background = "0"
+# Per agent, overriding agent-policy.
+[upgrades.agents.codex]
+policy = "eager"
+```
+
+`new-sessions` leaves running sessions alone; they show the pending upgrade
+(§ Display) and keep their executable until they end or someone runs
+`ah upgrade <agent>`. `eager` upgrades each at its next safe checkpoint, and
+waits for one indefinitely, showing `waiting for checkpoint`;
+`ah upgrade <agent> --now` is the way out ([OD-7](#od-7-how-long-an-eager-upgrade-waits-for-a-checkpoint)). The default is
+`new-sessions`, because restarting a person's agent unasked is surprising
+outside a managed fleet; the fleet's configuration sets `eager` ([OD-2](#od-2-the-default-agent-policy)).
+
+### Safe checkpoints
+
+Serves: LU-AREQ3. Defined once for every restart in
+[§ Session Activity, Checkpoints and Restart Capture](#session-activity-checkpoints-and-restart-capture):
+an upgrade waits for a `checkpoint` there, and the capture and resume summary
+of that section are part of every stop and resume below.
+
+### Stop and resume
+
+Serves: LU-AREQ3, LU-AREQ4, LU-AREQ7.
+
+The **old runner** drives the replacement, because it is the only process
+that holds everything the new one must inherit: the full launch environment
+(including secrets and `SSH_AUTH_SOCK`, which the launch capsule keeps only
+as an allowlist and secret references, Agent-Session-Supervision.md §3), the
+workspace, sandbox and mounts it provisioned, the account and credential
+selection of its `llm-api-proxy` relay, and the follower connections.
+
+1. **Prepare.** The daemon asks the runner `PrepareUpgrade { target_agent,
+target_runner }`. The runner waits for a safe checkpoint (§ Safe
+   checkpoints; with `ah upgrade <agent> --now`, the current tool call is
+   interrupted first), captures the native session id, and writes the restart
+   capture (§ The restart capture). It **copies the
+   agent's native session files** (transcript, rollout, database) into the
+   session's state directory, so a rollback can restore what the new
+   executable may migrate.
+2. **Fence.** The runner writes `session.upgrade.started { from, to }` and
+   sends every follower `RunnerReplacing { generation, reason: "upgrade",
+from, to }`. From this frame on, viewers draw the placeholder
+   (`Upgrading <agent> <from> → <to> — the conversation resumes`) and buffer
+   keystrokes instead of sending them. Input that reaches the runner after
+   the checkpoint and **before** the fence aborts the transition: the input
+   is delivered to the agent, and the runner waits for the next checkpoint.
+   The fence is the epoch advance of Agent-Session-Supervision.md §7.5.
+3. **Stop the agent.** The runner asks the agent to exit by its own quit
+   command (the declaration's `quit`, § Per-agent declarations), waits up to
+   30 s, then lets the command-tree supervisor retire the tree. Everything in
+   the agent's tree ends with it: background shells and their relay keepers,
+   watchers, detached processes the subreaper adopted, and the commands the
+   old runner's takeover server holds (moving these to the new runner instead
+   is a later step, [OD-15](#od-15-whether-a-policy-may-wait-for-watchers-and-background-work) (c)). That is why the capture lists them as "now gone". The agent's exit
+   after `RunnerReplacing` is **not** the session's exit: a `--launched`
+   viewer reports an exit status only on an exit with no `RunnerReplacing`
+   since the last `RunnerReplaced`, so the pane and `ai --ah-lite` stay up.
+   When a rollback fails and the session ends `interrupted`, the viewer exits
+   with status 75 (`EX_TEMPFAIL`) and prints the native resume command.
+4. **Start the new runner.** The old runner spawns the new runner from the
+   current build with `ah agent record --adopt <handoff file>`, outside its
+   own process group, in the parenting model of § Who starts the runner. The
+   0600 hand-off file carries the environment, the session id, the next
+   `runner_generation`, the workspace, sandbox and mount identities to
+   **adopt** (not provision again), the PTY size, the account selection, and
+   the resume argv. The resume argv is the agent's resume command plus the
+   launch's agent flags with **initial-prompt arguments removed** (a
+   positional prompt or `-p`), so nothing is submitted twice, and with the
+   identity flags Agent Harbor injected at launch removed (Claude Code's
+   `--session-id`), which would conflict with the resume command.
+5. **Hand over the files.** The old runner flushes and closes the `.ahr`,
+   writes its manifest's final state, and releases the session socket by
+   closing its listener without unlinking the path (the
+   `ScopedSocketPath` guard is disarmed for this exit). The new runner then
+   binds the session socket (`claim_session_socket` sees no live server),
+   opens the `.ahr` for append as `runner_generation + 1`, and writes
+   `runners/{session_id}.{generation}.json`. Only one generation writes at a
+   time: the new runner refuses to start while the old one's PID is alive and
+   its manifest is not final. The old runner does **not** exit yet: holding
+   nothing but its final manifest and the copied native session files, it
+   waits for `RunnerReplaced` (then exits) or the resume deadline (then rolls
+   back, § Failure and rollback).
+6. **Resume.** Followers reconnect with backoff, with their reconnect window
+   covering the stop and resume budgets (30 s + 120 s). When the resume is
+   **confirmed** (the agent runs the resumed native session and is back at
+   its idle prompt, or, where its `resume_behavior` says it continues an
+   interrupted turn by itself, has started that turn), the runner restores
+   the draft, if any (§ Safe checkpoint), and only then writes
+   `session.upgrade.completed { from, to }` and sends `RunnerReplaced`.
+   The resume summary is delivered as § The resume summary says.
+   Viewers drop the placeholder, take the screen snapshot and flush the
+   keystrokes they buffered.
+
+The session keeps its id, row, recording (one `.ahr` continues across
+runner generations, with the upgrade events between them), hub identity and
+priority. Event sequence numbers continue across generations: the new runner
+starts at the old runner's last emitted frame sequence plus one, read from
+the final manifest.
+
+### Failure and rollback
+
+Both upgrade policies authorize an automatic rollback ([OD-11](#od-11-automatic-rollback-of-a-version-transition)):
+
+- **The new executable or runner fails to start, or the resume is not
+  confirmed (step 6) within 120 s:** the old runner, still waiting from step 5,
+  first takes the session back: it asks the new runner to stop its agent
+  and release the session socket and the `.ahr` (or, if it does not answer
+  within 10 s, kills its tree), then restores the native session files it
+  copied at step 1 and starts a runner from the **previous** build, as
+  generation `+2`, with the
+  **previous** agent executable and the same resume argv. Both stay
+  installed because the session's live references pin them (§ When an old
+  version may be collected). The session records
+  `session.upgrade.rolled_back { reason }`, shows `upgrade failed` (§ Display)
+  and is not retried automatically until the pending upgrade changes or
+  someone runs `ah upgrade <agent>` again.
+- **The rollback fails too:** the session ends `interrupted` (not `failed`),
+  with the native resume command in its report, so a person can resume it by
+  hand. The hub and the WebUI show it as needing attention.
+- **The runner dies mid-upgrade:** the daemon finds the final or last
+  manifest and the hand-off file, and performs step 4 itself with the
+  capsule's environment (allowlist plus secret references), recording that
+  the environment was reconstructed.
+
+## Which Binaries a Restart Uses
+
+Serves: LU-AREQ3, LU-AREQ4, LU-AREQ7. Amends
+[Agent-Session-Supervision.md](Agent-Session-Supervision.md) §3, §5, §7.5 and
+§9.2, which record the agent's version and executable identity in the launch
+capsule but did not say which binary a restart runs.
+
+### Terms
+
+- **Recorded agent executable**: the canonical agent executable and version
+  in the current epoch's launch capsule (Agent-Session-Supervision.md §3),
+  the one the session's agent last ran.
+- **Current agent executable**: what a new launch of the same agent with
+  the same launch environment resolves now (§ Detecting a pending upgrade).
+- **Recorded runner payload** and **current runner payload**: the same pair
+  for Agent Harbor's own installed version (the activation store's version
+  the runner ran, and its `current.json`).
+
+### The rule
+
+A restart that keeps the agent's conversation picks binaries by **cause**
+and **policy**. The `new-sessions` recovery rows and the resume row follow
+[OD-10](#od-10-the-runner-a-new-sessions-recovery-uses) and [OD-9](#od-9-resuming-an-ended-session):
+
+| Cause                                                                                     | `new-sessions`                                 | `eager`                                                                     | Recorded as                                                                                                          |
+| ----------------------------------------------------------------------------------------- | ---------------------------------------------- | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| Planned daemon upgrade, execution survives (§5 "adopt")                                   | nothing restarts                               | nothing restarts; an old runner shows `runner behind`                       | —                                                                                                                    |
+| Viewer upgrade                                                                            | nothing restarts in the runner                 | same                                                                        | —                                                                                                                    |
+| Safe checkpoint reached with an upgrade pending (`eager`)                                 | —                                              | **current** agent, **current** runner                                       | version transition (below)                                                                                           |
+| `ah upgrade <agent>`, the agent's version changed (either policy)                         | **current** agent, **current** runner          | **current** agent, **current** runner                                       | version transition                                                                                                   |
+| Crash, confirmed OOM, process vanished (§5 crash rows)                                    | **recorded** agent, current runner¹            | **current** agent, current runner                                           | recovery epoch; with `eager` and a changed agent, also a version transition                                          |
+| Host reboot (§5 boot-identity row)                                                        | same as crash                                  | same as crash                                                               | same                                                                                                                 |
+| Unplanned daemon restart (crash, `systemctl --user restart`), runners survive             | nothing restarts; runners re-register          | nothing restarts; an old runner shows `runner behind`                       | —                                                                                                                    |
+| Runner died, the execution survived (ACP, remote thread)²                                 | a **current** runner adopts the recorded agent | a **current** runner adopts, then upgrades the agent at its next checkpoint | adoption, no new agent epoch                                                                                         |
+| Resuming a dormant or paused session (`ah session resume`, no `--agent`), execution alive | nothing restarts                               | nothing restarts; `pending` if an upgrade is                                | —                                                                                                                    |
+| Resuming a dormant or paused session whose execution is gone                              | as crash                                       | as crash                                                                    | as crash                                                                                                             |
+| Planned maintenance checkpoint (§5 maintenance row)                                       | **recorded** agent, current runner¹            | **current** agent, current runner                                           | as crash                                                                                                             |
+| `ah session resume` of a terminal or archived session                                     | **current** agent, current runner              | **current** agent, current runner                                           | a new execution of an ended session, which is a new session for the policy ([OD-9](#od-9-resuming-an-ended-session)) |
+| Rollback of a failed version transition                                                   | the transition's **source** agent and runner   | same                                                                        | rollback epoch from the same checkpoint                                                                              |
+
+¹ Agent Harbor's own runner is upgraded at any restart that happens anyway:
+`new-sessions` governs the third-party agent's executable (LU-AREQ3), and
+the current runner runs every agent version the previous one did. When the
+current runner's recovery-capability revision
+(Agent-Session-Supervision.md §6) does not admit the recorded agent version
+(for example, it is outside a notification tier's version range), the
+restart uses the recorded runner payload instead and records why
+([OD-10](#od-10-the-runner-a-new-sessions-recovery-uses)).
+
+² Under the target process model the agent's PTY master is the runner's, so
+the agent cannot outlive its runner. The row exists for the legacy shape and
+for agents reached over a protocol (ACP, remote threads), where the
+execution can survive its runner and is adopted, not restarted.
+
+Under `eager`, a crash recovery moves to the current executable because the
+agent is already stopped. A newer executable may migrate the native session
+files, so before any recovery that changes the version the recovering
+process copies them (the manifest records their paths, so this does not
+need the dead runner), and a failed resume rolls back to the recorded
+executable from that copy, exactly as a version transition does. The crash
+replaces the safe checkpoint: whatever ran is in the last activity record
+(§ The restart capture). Under `new-sessions` the recorded version is kept, so a session
+never changes agent version without a decision (its own policy or
+`ah upgrade <agent>`).
+
+### Version transitions are a light profile transition
+
+A move to a new agent executable of the **same agent software, model and
+provider** is a `version_transition`: the restart-backed path of
+Agent-Session-Supervision.md §7.5 with three differences.
+
+1. Its checkpoint is the safe checkpoint (§ Safe checkpoints), or for a
+   recovery the crash itself, which is also
+   the AHR continuation checkpoint at the current durable head; no context
+   is materialized, because the target resumes the **same native session**
+   (`claude --resume <id>`), not a new one.
+2. Preflight checks only that the current executable runs (`--version`), that
+   its version is admitted by the current recovery-capability revision, and
+   that the agent's native session store is readable by it.
+3. `SessionExecutionProfileChanged` is appended with
+   `kind: "version"`, `from` and `to` (executable identity and version for
+   the agent, installed version for the runner).
+
+Everything else is §7.5: the epoch advances at the fence, the source's
+runtime references are retired only after their cleanup predicates are
+proven, and a failure after the fence leaves the obligation open.
+
+§7.5 forbids a silent revert after the fence. Under [OD-11](#od-11-automatic-rollback-of-a-version-transition), a version
+transition's rollback
+(§ Failure and rollback) is therefore not a revert: it is the
+"explicit rollback operation that creates yet another epoch from the same
+checkpoint" §7.5 allows, authorized in advance by the session's upgrade
+policy, and it appends `SessionExecutionProfileChanged { kind: "version",
+rollback: true }`. Both policies authorize it.
+
+### When an old version may be collected
+
+An agent executable or an Agent Harbor installed version may be removed
+(activation cleanup, a Nix GC, a package manager's removal) only when **all**
+of these hold:
+
+1. no open obligation's current-epoch launch capsule names it (this is the
+   live reference of Agent-Session-Supervision.md §3, which already covers the
+   Agent Harbor payload, extended to the agent executable);
+2. no version transition in progress names it as its source (its rollback
+   target);
+3. no live process maps it (runner manifests and the process inventory,
+   [Packaging.md](Packaging.md#packaged-component-upgrade-stance)).
+
+So under `new-sessions` a version stays installed while any session that
+recorded it is open, dormant and `awaiting input` sessions included; under
+`eager` it stays only until each such session has passed a checkpoint or
+ended. A terminal session does not hold a version, because resuming it uses
+the current one (table above).
+
+A runner on an older Agent Harbor build holds that installed version until
+its agent restarts (§ Detecting a pending upgrade). On a fleet that pins
+daily, old versions therefore accumulate while long sessions run;
+`ah upgrade status` lists the versions held and the sessions holding them.
+The daemon and the viewers must accept runners from every installed version
+still held.
+
+Agent executables are often not Agent Harbor's to keep. Agent Harbor holds
+them as follows:
+
+- **In the Nix store** (the fleet: agents from the home profile): an indirect
+  GC root per recorded store path in `AH_NIX_GC_ROOTS_DIR`, created at launch
+  and removed once all of conditions 1–3 hold, as the daemon's own root is.
+- **Agent Harbor's bundled tools**: the activation store's live references
+  (Packaging.md), as today.
+- **Self-updating or package-manager installs Agent Harbor cannot pin**
+  (`npm -g`, an agent's own updater in `~/.local`): nothing holds them. If
+  the recorded executable is gone when a `new-sessions` restart needs it,
+  the restart uses the current executable,
+  records `version_transition`
+  with `reason: "recorded executable no longer installed"`, and shows it
+  ([OD-12](#od-12-a-recorded-executable-that-was-removed)).
+
+## Windows
+
+Windows is in scope, in milestones of its own (LU-W1 onward) that are kept
+separate from LU-M1 to LU-M7, so that they can be developed and tested on a
+Windows host ([OD-16](#od-16-windows)). It has no `execve` (a viewer restart is a new
+process, and a console pane closes when its process exits), no `setsid`, and
+ConPTY instead of a PTY. The starting design, which each LU-W milestone
+specifies in full before it is implemented:
+
+- **Runner.** The agent's ConPTY is owned by a headless runner started by the
+  daemon, outside the console's process tree, and the console runs a
+  follower (the counterpart of LU-M3).
+- **Viewer.** A small, stable viewer host process owns the console and runs
+  viewer builds as its children, so a viewer upgrade replaces the child
+  behind the placeholder while the console stays open (the counterpart of
+  LU-M4).
+- **Containment.** A Job object takes the place of the command-tree
+  subreaper. The checkpoint, capture and agent upgrade rules of this spec
+  apply unchanged (the counterpart of LU-M5 and LU-M6).
+
+## Display
+
+Serves: LU-AREQ3, LU-AREQ6.
+
+- `ah session list` gains an `UPGRADE` column: empty, `pending agent
+2.1.312→2.1.320`, `pending agent … (untested, probing)`, `pending agent …
+  (probe failed: <check>)`, `waiting for checkpoint`, `upgrading`,
+  `failed (<reason>)`, `pending (checkpoint unobservable)`, and `runner
+  behind` (information only, not pending). `--upgrade-pending` and
+  `--runner-behind` filter.
+- `ah upgrade status` prints the installed version, the daemon's version,
+  and one line per running session with its runner build, agent version,
+  policy and upgrade state.
+- The WebUI's session list and session page show the same state as a badge;
+  during `upgrading` the terminal panel shows the placeholder the viewers
+  show.
+- The daemon uploads the upgrade state with the session row, so the hub lists
+  it, and a manager can find every session with an agent upgrade pending
+  with `ah session list --server <hub> --upgrade-pending`, and every session
+  whose runner is on an old build with `--runner-behind`.
+- During a viewer or agent upgrade the session stays `running`. It is never
+  shown `stopped`, `failed` or `paused` because of an upgrade.
+
+## CLI
+
+Serves: LU-AREQ4, LU-AREQ6.
+
+```text
+ah upgrade status [--json]
+ah upgrade apply  [--policy <new-sessions|eager>] [--json]
+ah upgrade (<AGENT>… | --all | --session <SESSION_ID>…) [--asap | --now]
+           [--no-probe] [--json]
+```
+
+- `status`: § Display.
+- `apply`: what a host runs after a new pin is installed. It (1) hands the
+  per-user daemon over to the installed version with
+  `activate-installed-version` when the running daemon is older, (2) asks
+  every viewer to upgrade in place, and (3) applies the agent policy (the
+  configured one, or `--policy` for this run) to every running session. It
+  reports one line per session and exits non-zero if any step failed.
+- `ah upgrade <AGENT>…` (for example `ah upgrade claude codex`): LU-AREQ4
+  ([OD-13](#od-13-what-upgrade-now-waits-for)). It upgrades every running session of the named agents (`--all`:
+  of every agent), or the sessions given with `--session`, to the
+  current executable, whatever the policy.
+  - `--asap`, the default, upgrades a session at once if it is already at a
+    safe checkpoint, else at its next one. The wait may be long; the session
+    shows `waiting for checkpoint` meanwhile.
+  - `--now` does not wait for a checkpoint: the agent's current tool call is
+    interrupted, what was running is captured and summarized (§ The restart
+    capture), and the conversation is resumed. It still waits for the probe
+    of an untested version; if the probe fails, the session is not touched
+    and the command exits non-zero, naming the failed check.
+  - `--no-probe` skips the probe of an untested version (§ Versions no
+    declaration covers).
+  - A session already on the current executable is reported and left
+    alone.
+  - The arguments name agents (`claude`, `codex`, `agy`, `grok`,
+    `opencode`, …). `status` and `apply` are subcommands, and `daemon`,
+    `viewer` and `runner` are reserved, so that a later revision can accept
+    other components in the same position.
+
+## Fleet Procedure
+
+Serves: LU-AREQ6. Until LU-M7 lands, the procedure is the interim one below.
+
+**Target (after LU-M7).** `home-switch` runs `ah upgrade apply` as the user
+([OD-8](#od-8-who-runs-ah-upgrade-apply-on-the-fleet))
+(the agent-harbor Home Manager module's activation, which the dotfiles must
+use instead of installing the bare package; dotfiles issue
+`2026-11-03-home-switch-never-hands-the-per-user-daemon-over`). The manager
+then runs, on each host:
+
+```sh
+ah upgrade status            # every session: runner, agent, state
+ah upgrade --all --now       # only if the operator wants "upgrade now"; without --now it waits for checkpoints
+```
+
+What it does to running sessions: nothing visible but the "upgrading"
+placeholder for a second in each pane whose viewer was upgraded; agents are
+restarted only at safe checkpoints, under `eager`, and keep their
+conversations.
+
+**Interim (fleet pin 7521d7f30 and anything before LU-M1).** Do not run a new
+build's `ah <agent>` or `ah session attach` on a host whose daemon is older
+than the new build: the strict version check replaces the daemon, and the
+replacement marks every running session `stopped` (they keep working, but
+the listing and the hub lie about them). Running sessions cannot be
+upgraded in place at all; they upgrade when they end.
+
+To move a legacy session to the new build without losing its conversation,
+by hand: when its agent is idle (turn finished, no tool running, no menu
+open), quit the agent from its own prompt (`/exit` in Claude Code), note the
+resume id it prints (`claude --resume <id>`), and in the same pane run
+`ai --ah-lite claude --resume <id>` (or the agent's `resume` from § Per-agent
+declarations). This is the manual form of § Stop and resume, and it starts a
+new Agent Harbor session id.
+
+## Defects Found (2026-11-03)
+
+| Issue                                                                                  | Effect on upgrades                                                                                                             | Fixed by         |
+| -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ | ---------------- |
+| `2026-11-03-first-launch-after-a-hot-upgrade-replaces-the-upgraded-daemon`             | the successor (and any recorder-respawned daemon) publishes a payload identity no client computes; the next launch replaces it | LU-M1            |
+| `2026-10-31-a-daemon-restart-marks-a-running-interactive-session-stopped`              | every non-hand-over restart marks live sessions `stopped` for good                                                             | LU-M2            |
+| `2026-11-02-an-agent-session-keeps-calling-the-ah-it-was-launched-with-…`              | an old `ah` replaces a newer daemon with its own build (downgrade)                                                             | LU-M2            |
+| `2026-11-03-a-daemon-auto-spawned-inside-an-agent-session-dies-when-that-session-ends` | the shared daemon dies with one session                                                                                        | LU-M2            |
+| `2026-11-03-closing-the-viewer-of-an-ah-agent-launch-ends-its-agent`                   | viewer and recorder are one process                                                                                            | LU-M3            |
+| dotfiles `issues/2026-11-03-home-switch-never-hands-the-per-user-daemon-over.md`       | the fleet's per-user daemons are never handed over                                                                             | LU-M7 (dotfiles) |
+
+### Daemon identity (LU-M1)
+
+Serves: LU-AREQ7.
+
+A daemon's PID-file `version` is the payload identity
+(`payload_version_for_executable`) of its **identity executable**, chosen by the
+rule every strict client applies to itself: `AH_BIN` when set, else the
+running executable (`identity_executable`, shared by both sides). The two
+differ under the Nix packages, whose wrapper exports `AH_BIN=<pkg>/bin/ah`, a
+script that execs `.ah-wrapped`. A spawner may pass the identity in
+`AH_DAEMON_PAYLOAD_VERSION` (the CLI does); a daemon given none computes its
+own. The hand-over successor (and the rollback daemon, which is spawned the
+same way) is given `AH_BIN=<its daemon binary>` instead of inheriting the
+coordinator's, and no longer the installed-version directory's name; the
+activation store's version id stays in `AH_RUNTIME_VERSION` and
+`AH_RUNNER_VERSION`, where live references read it.
+
+The identity also fingerprints the host tools on `PATH` (QEMU, Docker,
+Podman, SSH, …). A successor started by an activation hook with a different
+`PATH` from the person's shells (the Home Manager activation environment, a
+systemd unit's minimal `PATH`) is still replaced by the first strict launch.
+LU-M2 closes that gap in two ways ([OD-18](#od-18-the-path-part-of-the-daemon-identity)):
+
+- on Linux the successor inherits the predecessor daemon's `PATH` (read
+  from `/proc/<pid>/environ`), so a hand-over never changes the fingerprint
+  by itself. Elsewhere it does not; the next rule covers those hosts;
+- a strict client never replaces a daemon of the current build (§ Daemon
+  replacement), whatever its host tools, and logs the difference instead.
+
+### Daemon replacement (LU-M2)
+
+Serves: LU-AREQ1, LU-AREQ7.
+
+The payload identity of LU-M1 says only whether two builds are the same; it
+cannot be ordered. "Current" is a separate fact, implemented in LU-M2
+(`crates/ah-server/src/current_build.rs`):
+
+- **What is current.** The runtime root named by the current pointer
+  (`current.json`) of the activation store in `AH_ACTIVATION_STORE`, which
+  the Home Manager module exports and moves on every switch. A build is
+  current when its executable's canonical path lies under that root; for
+  a daemon, the executable its payload identity names. A host whose
+  environment names no activation store has no current build, and the
+  identity policy of LU-M1 applies unchanged. The fleet gets a store from
+  the Home Manager module (LU-M2's dotfiles deliverable). _Amended in
+  LU-M2: the draft read "current" from a new `activation_version` PID-file
+  field, and without a store from the canonical target of `command -v ah`
+  in a login environment. The identity executable already names the build,
+  so no field is needed. A `PATH` lookup is unreliable here: sessions
+  prepend their own store path, dev shells and tests have their own `ah`,
+  and the lookup would make an isolated test daemon depend on the host's
+  install._
+- **Which daemon it governs.** The activation records the PID file of the
+  daemon it handed over in the pointer's metadata (`daemon_pid_file`), and
+  the rules below apply only to that daemon. A process that inherited the
+  user's `AH_ACTIVATION_STORE` but runs a daemon of its own (a test, an
+  isolated `AH_HOME`) is not governed by it. A pointer without the record
+  (an older activation) governs only the user's default daemon. Clients read
+  the pointer without the store's lock (a sandbox may see it read-only); a
+  store that exists but cannot be read keeps whatever daemon runs.
+- **A client never replaces the current daemon.** A strict client whose own
+  build is not current uses the current daemon and logs why. So does a
+  client of the current build whose host tools differ (OD-18). A client
+  replaces a daemon of another build only when what it would start is
+  current (its own executable is, or the current build has a launcher, to
+  which every spawn is rewritten), or when the daemon is unreachable. When neither the daemon nor
+  the client is current, the daemon is kept: replacing it would not move
+  the host forward.
+- **Daemons are started from the current build.** Every spawn of a governed
+  daemon runs the current root's `bin/ah`, whatever the spawning process
+  runs, with nothing of the spawning build's runtime environment: `AH_BIN`
+  and `AH_RUNTIME_ROOT` name the current build, the installed-version names
+  follow its root, the variables a launcher derives from its own install
+  (`AH_LIB_DIR`, `AH_RUNTIME_GC_ROOT`, `AH_SANDBOX_TOOLS_DIR`, the payload
+  stamp, …) are dropped so the current launcher derives them, and `PATH`
+  loses the fixed (store) directories whose `ah` is another build's. The
+  hand-over successor's inherited `PATH` is cleaned the same way. The spawning process may be a recorder of an old session, or a
+  client of an old build that finds no daemon. Under `new-sessions`,
+  runners on old builds live for days, and spawning from their own build
+  was the main source of downgrades.
+- **Restarts keep live sessions running.** A daemon starting outside a
+  hand-over does not mark a `running` session stopped while its runner is
+  alive. Only a session whose runner has not re-registered within the grace
+  window **and** whose runner process is gone becomes `stopped`. The status
+  the reconciler writes is preceded by its own mark
+  (`daemon_restart_stopped`), so a runner that re-registers later restores
+  `running` without undoing an operator's stop.
+  - _Implemented:_ the grace, the mark and the revival landed with issue
+    `2026-10-31-a-daemon-restart-marks-a-running-interactive-session-stopped`
+    (`crates/ah-server/src/session_adoption.rs`). LU-M2 adds the runner
+    process: a daemon records the pid (and on Linux the start time) of each
+    session's attested recorder when its control link registers
+    (`recordings/<id>/recorder-process.json`). The next daemon's start
+    leaves a session whose recorded process still runs `running` past the
+    grace, and stops it only when that process exits before reconnecting.
+    Foreground launches write no runner manifest, so the manifest the draft
+    named could not serve here.
+  - _Display:_ the visible `reconnecting` state of
+    [OD-5](#od-5-the-status-of-a-session-during-the-reconnect-window)
+    (shown as such, never as `stopped`) is part of LU-M7 (§ Display),
+    together with the `UPGRADE` column. Until then, such a session reads
+    `running` during the window, which its live runner makes true. It
+    cannot be a new `SessionStatus`: older clients, and the hub, reject an
+    unknown status, so it is an additive field of the session view.
+
+## Tests
+
+Serves: every LU-AREQ. Each test writes its own evidence directory and prints
+only its path on failure; the LLM is the scenario mock (`llm-api-proxy
+test-server`), and every agent, runner, viewer and daemon is the real binary.
+
+| Test                                                                                               | Proves                                                                                                                                                                                                                                                                                                                                                                                                                          | Milestone |
+| -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- |
+| `unstamped_daemon_publishes_its_executable_identity`                                               | a recorder-respawned daemon is accepted by its build's clients                                                                                                                                                                                                                                                                                                                                                                  | LU-M1     |
+| hand-over tests assert `assert_publishes_this_builds_identity`                                     | a successor is accepted by its build's clients                                                                                                                                                                                                                                                                                                                                                                                  | LU-M1     |
+| `successor_behind_a_wrapper_publishes_the_identity_its_clients_compute` (LU-M1)                    | `ah <agent>` after a hand-over keeps the successor: it publishes the identity its build's clients compute                                                                                                                                                                                                                                                                                                                       | LU-M1     |
+| `daemon_restart_keeps_live_sessions_running`                                                       | a restart leaves a session whose recorder process lives `running`, and stops it once that process exits                                                                                                                                                                                                                                                                                                                         | LU-M2     |
+| `older_client_does_not_downgrade_the_current_daemon`                                               | an old build's launch uses the current daemon                                                                                                                                                                                                                                                                                                                                                                                   | LU-M2     |
+| `current_client_replaces_an_older_daemon`                                                          | a client of the current build still replaces a daemon of an older one, and starts the current build                                                                                                                                                                                                                                                                                                                             | LU-M2     |
+| `daemon_spawned_in_an_agent_tree_outlives_the_session`                                             | the shared daemon, started through the session's runner, survives the end of the session whose agent asked for it (OD-6)                                                                                                                                                                                                                                                                                                        | LU-M2     |
+| `foreground_launch_survives_pane_kill`                                                             | `ah claude` in tmux; `kill-pane`; the agent keeps running and `ah session attach` repaints it (OD-1)                                                                                                                                                                                                                                                                                                                            | LU-M3     |
+| `foreground_launch_exit_status_is_the_agents`                                                      | the viewer of a launch exits with the agent's status                                                                                                                                                                                                                                                                                                                                                                            | LU-M3     |
+| `viewer_upgrade_in_place_tmux` / `_native`                                                         | the pane id, geometry and layout are unchanged; the placeholder shows; the repaint matches the runner's screen                                                                                                                                                                                                                                                                                                                  | LU-M4     |
+| `viewer_upgrade_falls_back_to_previous_build`                                                      | a broken new build leaves the previous viewer running                                                                                                                                                                                                                                                                                                                                                                           | LU-M4     |
+| `checkpoint_waits_for_running_tool` / `_open_menu`                                                 | no checkpoint while a tool runs or awaits approval, or a menu is open                                                                                                                                                                                                                                                                                                                                                           | LU-M5     |
+| `checkpoint_waits_for_sub_agent`                                                                   | a running sub-agent (Claude Code `Task`) postpones the checkpoint until `SubagentStop` and the end of the turn                                                                                                                                                                                                                                                                                                                  | LU-M5     |
+| `checkpoint_not_blocked_by_watcher`                                                                | a Monitor watcher and a background shell do not postpone the checkpoint; both appear in the capture (LU-AREQ8)                                                                                                                                                                                                                                                                                                                  | LU-M5     |
+| `capture_lists_background_watchers_schedules_menus_queue_<agent>`                                  | per agent and tested version: each item class the declaration says is observable is in `session.restart.capture`; the others are `"unobservable"`                                                                                                                                                                                                                                                                               | LU-M5     |
+| `capture_is_redacted`                                                                              | a background command with a token-shaped argument and a queued prompt with a secret are `[redacted]` in the capture and the summary                                                                                                                                                                                                                                                                                             | LU-M5     |
+| `resume_summary_in_first_prompt`                                                                   | after an upgrade and after a crash recovery, the mock LLM receives the summary in the first request after the resume, under the 2 KiB / 20-item cap, with the overflow line when past it, delivered by the rules of § The resume summary (OD-17)                                                                                                                                                                                | LU-M6     |
+| `unplanned_restart_uses_the_last_activity_record`                                                  | after `kill -9` of the runner, the recovery's summary is built from the manifest's last activity record, marked stale                                                                                                                                                                                                                                                                                                           | LU-M6     |
+| `discrepancy_is_logged`                                                                            | a background task the agent reports ended while its keeper still runs produces `session.activity.discrepancy` and is treated as running                                                                                                                                                                                                                                                                                         | LU-M5     |
+| `declaration_version_probe_<agent>`                                                                | the shipped probe passes for every version in `tested_versions`, and fails, naming the check, for a build of the agent that breaks a declared signal (its turn-end hook disabled); a passing untested version is recorded `probed` (OD-20)                                                                                                                                                                                      | LU-M5     |
+| `eager_upgrade_resumes_conversation_<agent>`                                                       | per agent, between two genuinely different installed versions: the mock LLM receives the earlier turns in the request body of the first turn after the upgrade                                                                                                                                                                                                                                                                  | LU-M6     |
+| `restart_binary_matrix`                                                                            | for each cause × policy row of § Which Binaries a Restart Uses: the agent executable and runner payload the restarted execution runs, from the runner manifest and the canonicalized `argv[0]` (a host reboot is simulated by killing the runner tree and changing the recorded host boot identity through the supervision test hook) (not `/proc/<pid>/exe`, which names `node` for npm agents and is Linux-only; OD-9, OD-10) | LU-M6     |
+| `crash_recovery_new_sessions_keeps_recorded_agent`                                                 | `kill -9` of the agent under `new-sessions` after an install: the recovery runs the recorded executable and resumes the conversation                                                                                                                                                                                                                                                                                            | LU-M6     |
+| `crash_recovery_eager_moves_to_current_agent`                                                      | the same under `eager`: the current executable, with `SessionExecutionProfileChanged { kind: "version" }`                                                                                                                                                                                                                                                                                                                       | LU-M6     |
+| `version_transition_appends_profile_change_and_new_epoch`                                          | an eager checkpoint upgrade advances the epoch once, keeps the native session id, and appends the event                                                                                                                                                                                                                                                                                                                         | LU-M6     |
+| `old_version_is_kept_while_an_open_session_records_it`                                             | activation cleanup and the Nix GC root keep a version while an open (or dormant) session records it, and release it after the session ends or transitions                                                                                                                                                                                                                                                                       | LU-M6     |
+| `removed_recorded_executable_falls_forward`                                                        | a `new-sessions` restart whose recorded executable was deleted moves to the current one and records why (OD-12)                                                                                                                                                                                                                                                                                                                 | LU-M6     |
+| `new_sessions_policy_leaves_running_sessions`                                                      | an install, then a safe checkpoint with the upgrade pending: no restart (agent PID and executable unchanged) and `ah session list` shows `pending agent`                                                                                                                                                                                                                                                                        | LU-M6     |
+| `upgrade_rollback_to_previous_executable`                                                          | a failing new executable leaves the session on the old one, `running`, with its native session files restored (OD-11)                                                                                                                                                                                                                                                                                                           | LU-M6     |
+| `agent_upgrade_keeps_the_pane_and_exit_status`                                                     | an eager upgrade of an `ai --ah-lite`-shaped session: the pane, `ai` and the viewer process survive; a later final exit reports the agent's status                                                                                                                                                                                                                                                                              | LU-M6     |
+| `events_continue_across_runner_generations`                                                        | sequence numbers continue across a runner replacement with no gap or duplicate (LU-AREQ7)                                                                                                                                                                                                                                                                                                                                       | LU-M6     |
+| `input_before_the_fence_aborts_the_transition`                                                     | a keystroke between the checkpoint and the fence reaches the agent and postpones the upgrade                                                                                                                                                                                                                                                                                                                                    | LU-M6     |
+| `upgrade_with_two_viewers`                                                                         | two attached viewers both show the placeholder and both repaint after the resume                                                                                                                                                                                                                                                                                                                                                | LU-M6     |
+| `viewer_and_agent_upgrade_at_once`                                                                 | a viewer upgrade requested during `RunnerReplacing` waits for `RunnerReplaced` and succeeds                                                                                                                                                                                                                                                                                                                                     | LU-M6     |
+| `successor_inherits_the_predecessors_path`                                                         | a hand-over started with a different `PATH` publishes the predecessor's fingerprint (OD-18)                                                                                                                                                                                                                                                                                                                                     | LU-M2     |
+| `an_older_client_never_replaces_the_current_daemon` (unit, `ah-server` `current_build`)            | the replacement decision keeps the current daemon for an older client and for host-tool drift (OD-18)                                                                                                                                                                                                                                                                                                                           | LU-M2     |
+| `crashed_viewer_is_respawned_in_place_<backend>`                                                   | a killed viewer is respawned in the same pane on every backend with a respawn primitive, and reopened in a new window on the others (OD-3)                                                                                                                                                                                                                                                                                      | LU-M4     |
+| `resume_behavior_<agent>`                                                                          | per agent and version, measured: after a checkpoint stop and after a mid-turn stop, whether the resumed agent starts a turn by itself and which watcher classes it re-arms; the result must match the declaration's `resume_behavior` and `rearm` (OD-17)                                                                                                                                                                       | LU-M5     |
+| `draft_survives_the_restart_<agent>`                                                               | a half-typed prompt at the checkpoint is typed back after the resume, not submitted; one that cannot be read whole is reported with the command that prints it (OD-4)                                                                                                                                                                                                                                                           | LU-M6     |
+| `upgrade_waits_for_background_up_to_the_bound`                                                     | with `wait-for-background = "10s"`, an upgrade waits for a background shell that ends in 5 s and not for one that runs on, which is captured (OD-15)                                                                                                                                                                                                                                                                            | LU-M6     |
+| `upgrade_asap_waits_and_now_interrupts`                                                            | `ah upgrade claude` waits for the checkpoint while a tool runs; `--now` interrupts it, and the summary names the interrupted command (OD-13)                                                                                                                                                                                                                                                                                    | LU-M7     |
+| `foreground_launch_survives_console_close_windows`                                                 | Windows: closing the console leaves the session running; the launch's viewer exits with the agent's status (with `foreground_launch_exit_status_is_the_agents_windows`)                                                                                                                                                                                                                                                         | LU-W1     |
+| `viewer_upgrade_in_place_windows` / `viewer_upgrade_falls_back_to_previous_build_windows`          | Windows: the viewer host replaces its child behind the placeholder; a broken build leaves the previous viewer                                                                                                                                                                                                                                                                                                                   | LU-W2     |
+| `eager_upgrade_resumes_conversation_<agent>_windows` / `checkpoint_not_blocked_by_watcher_windows` | Windows: the agent upgrade and checkpoint rules hold under a Job object                                                                                                                                                                                                                                                                                                                                                         | LU-W3     |
+| `upgrade_apply_end_to_end`                                                                         | fleet pin N → N+1 with three `ai --ah-lite`-shaped sessions, `ah upgrade apply`: the daemon and every viewer upgraded, an agent restarted only where its own version changed, the other runners `runner behind`                                                                                                                                                                                                                 | LU-M7     |
+
+## Fleet Test Plan
+
+Serves: LU-AREQ5, LU-AREQ6.
+
+1. **Canary host, test sessions only.** On one host, in an isolated
+   `AH_HOME` with its own daemon, start three `ai --ah-lite`-shaped sessions
+   (claude, codex, opencode) against the scenario mock, on build N. Install
+   N+1 the way `home-switch` does (a new store path; the profile link moves),
+   together with a newer version of one agent (claude). Run the procedure.
+   Check: every session `running` throughout; the codex and opencode agents'
+   PIDs unchanged and their runners shown `runner behind` (an Agent Harbor
+   update alone restarts no agent, OD-14); the claude agent's PID unchanged
+   under `new-sessions`, and replaced exactly once at a checkpoint under
+   `eager`; every pane's id and geometry unchanged; timelines with no gap or
+   duplicate; the WebUI and `ah session list` showing the upgrade states.
+2. **Canary host, the real daemon.** The same with the host's real daemon
+   and one real low-stakes session, after telling its owner. Passes when the
+   stage-1 checks hold and the session's owner reports no interruption.
+3. **One pin rollout fleet-wide**, with `ah upgrade status` captured on every
+   host before and after, attached to the rollout's record. Passes when every
+   session listed before is listed after, `running` or ended by its own
+   agent, with no `stopped`, `failed` or `interrupted` caused by the rollout,
+   and every upgrade-pending session either moved or shows why not.
+
+## Decisions
+
+The operator decided each of these on 2026-11-03. Each keeps the options it
+was decided from, so the record shows what was set aside; the body of this
+spec follows the decision. Where the body elaborates a decision beyond the
+operator's answer (flag names, file locations, the probe's checks, where the
+draft is kept), the elaboration is design within the decision, open to
+review like the rest of this spec. For OD-13 the operator offered two names
+for the default flag, `--soon` and `--asap`; this spec uses `--asap`.
+
+### OD-1: What closing the pane of a foreground launch means
+
+- (a) The session keeps running detached; `ah session attach --running`
+  reopens a window for it. _(recommended: it is what LU-AREQ2 asks of pane
+  loss, and a closed pane is indistinguishable from a lost one.)_
+- (b) Closing the pane stops the session, as it does today.
+- (c) (a), plus a notification after 10 minutes with no viewer.
+
+**Decided (2026-11-03):** (a). Closing the pane leaves the session running detached.
+
+### OD-2: The default agent policy
+
+- (a) `eager` everywhere. _(recommended for the fleet, where pins move daily
+  and sessions run for days.)_
+- (b) `new-sessions` by default, `eager` set in the fleet's config.
+  _(recommended for the product default, because restarting a person's agent
+  unasked is surprising outside a managed fleet.)_
+
+**Decided (2026-11-03):** (b). The product default is `new-sessions`; the fleet's configuration sets `eager`.
+
+### OD-3: In-place respawn on multiplexers without one
+
+- (a) Viewers restart by `execve` only (no multiplexer operation), and a
+  crashed viewer on zellij, screen, WezTerm or kitty is reopened by
+  `ah session attach --running` (a new window). _(recommended: exec in place
+  covers every upgrade; respawn is only for crashes.)_
+- (b) Implement a respawn primitive per backend.
+
+**Decided (2026-11-03):** (b), keeping (a)'s upgrade path. Every backend that can replace a pane's process in place gets a respawn primitive, used for crashed viewers. Upgrades still restart viewers by `execve`, which is faster and smoother. A backend with no such primitive reopens a crashed viewer in a new window (§ Restart in place).
+
+### OD-4: A half-typed prompt at the checkpoint
+
+- (a) Not a checkpoint until the input line is empty. _(recommended:
+  simple, never loses text; the upgrade waits.)_
+- (b) Capture the line from the screen and type it back after the resume.
+- (c) Ignore it.
+
+**Decided (2026-11-03):** (b). The draft is read at the capture and typed back after the resume without being submitted (§ Safe checkpoint).
+
+### OD-5: The status of a session during the reconnect window
+
+- (a) A new `reconnecting` state, shown as such, never `stopped`.
+  _(recommended.)_
+- (b) Keep `running` and only correct afterwards.
+
+**Decided (2026-11-03):** (a).
+
+### OD-6: Daemon spawn from inside an agent tree
+
+The bootstrap case of § Who starts the runner: no daemon, no service manager,
+no autostart registration, and the first `ah` runs inside an agent's tree.
+
+- (a) It asks its own session's runner (reachable through the recorder IPC
+  socket the agent inherited) to start the daemon; the runner is outside the
+  agent's tree (it is the tree's parent), so the daemon it double-forks is
+  adopted by the runner's ancestor, not by the subreaper. A legacy session
+  (whose recorder is the pane process) has no such runner: then (b).
+  _(recommended.)_
+- (b) It fails with an error naming `ah server autostart` as the fix.
+- (c) The command-tree supervisor exempts a process that publishes a daemon
+  PID file from retirement.
+
+**Decided (2026-11-03):** (a).
+
+### OD-7: How long an `eager` upgrade waits for a checkpoint
+
+- (a) Indefinitely, showing `waiting for checkpoint`; `ah upgrade now
+--force` is the escape. _(recommended: an agent that never idles is busy,
+  and interrupting it is the operator's call.)_
+- (b) A deadline after which it is forced.
+
+**Decided (2026-11-03):** (a), with `--now` as the way out (OD-13).
+
+### OD-8: Who runs `ah upgrade apply` on the fleet
+
+- (a) `home-switch`, through the Home Manager module. _(recommended.)_
+- (b) The manager, after each `home-switch`.
+
+**Decided (2026-11-03):** (a).
+
+### OD-9: Resuming an ended session
+
+- (a) `ah session resume` of a terminal or archived session uses the current
+  executables, as a new session would. _(recommended: an ended session holds
+  no version (§ When an old version may be collected), so the recorded one
+  may be gone.)_
+- (b) It uses the recorded executables when they are still installed.
+
+**Decided (2026-11-03):** (a).
+
+### OD-10: The runner a `new-sessions` recovery uses
+
+- (a) The current runner, falling back to the recorded one when the current
+  recovery-capability revision does not admit the recorded agent version.
+  _(recommended: the policy is about the third-party agent; Agent Harbor's
+  own fixes reach recovering sessions.)_
+- (b) The recorded runner always, so `new-sessions` freezes the whole
+  session.
+
+**Decided (2026-11-03):** (a).
+
+### OD-11: Automatic rollback of a version transition
+
+- (a) The upgrade policy authorizes an automatic rollback to the source
+  executable from the same checkpoint. _(recommended: an upgrade that fails
+  should cost the session nothing.)_
+- (b) No automatic rollback: the session stays
+  `recovery_blocked(version_transition_<reason>)` until someone acts.
+
+**Decided (2026-11-03):** (a).
+
+### OD-12: A recorded executable that was removed
+
+- (a) A `new-sessions` restart moves to the current executable and records
+  why. _(recommended: the alternative leaves a session unrecoverable over a
+  file Agent Harbor could not have kept.)_
+- (b) The restart stops at `recovery_blocked(recorded_executable_missing)`.
+
+**Decided (2026-11-03):** (a).
+
+### OD-13: What "upgrade now" waits for
+
+Operator decision (2) asks for an action with the effect "upgrade now".
+
+- (a) `ah upgrade now` upgrades at once a session that is already at a safe
+  checkpoint, and otherwise at its next one; `--force` interrupts the
+  current tool call and upgrades at once. _(recommended: "now" without
+  `--force` never costs work in flight.)_
+- (b) `ah upgrade now` always upgrades at once (it implies `--force`), and
+  `ah upgrade next` waits for the checkpoint.
+
+**Decided (2026-11-03):** neither option as written. The command is `ah upgrade <agent>… [--asap | --now]`. `--asap`, the default, upgrades at the session's next safe checkpoint (at once if it is at one), a wait that may be long. `--now` upgrades at once, interrupting a tool call in flight. The arguments name agents today and may name other components later (§ CLI).
+
+### OD-14: Whether an Agent-Harbor-only update restarts agents
+
+- (a) `runner-policy = "with-agent"`: a new Agent Harbor build reaches a
+  running session's runner only when its agent restarts anyway (an agent
+  upgrade, a crash recovery, `ah upgrade now`). The daemon and viewers still
+  upgrade at once. _(recommended: the fleet pins Agent Harbor daily, and an
+  agent restart per pin is a cost the runner's few duties rarely justify.)_
+- (b) `runner-policy = "eager"`: every new build restarts every agent at its
+  next checkpoint.
+
+**Decided (2026-11-03):** (a), in the operator's words: running agents are not restarted when Agent Harbor is updated; they are restarted only when their own version is upgraded. There is no `runner-policy`; the runner moves to the current build whenever its agent restarts anyway (§ Detecting a pending upgrade).
+
+### OD-15: Whether a policy may wait for watchers and background work
+
+LU-AREQ8 settles that watchers and background processes do not block a
+checkpoint. Open is only whether a policy may choose to wait for them:
+
+- (a) An optional bound, `upgrades.wait-for-background = "10m"` (default
+  `0`): at a checkpoint with background work or watchers, an upgrade waits
+  up to the bound for them to end, then proceeds and captures what is left.
+  Recoveries never wait (the agent is already gone). _(recommended.)_
+- (b) Never wait: proceed at the checkpoint and rely on the capture and
+  resume summary.
+
+Independently of (a) or (b):
+
+- (c) The old runner hands the commands its takeover server holds (and
+  their pseudo-terminals) to the new runner's takeover server instead of
+  letting them end, so taken-over background work survives an upgrade.
+  Other background processes still end with the agent's tree. _(recommended
+  as a later step: it needs descriptor passing between runner generations.)_
+
+**Decided (2026-11-03):** (a) now, and (c) as a later step.
+
+### OD-16: Windows
+
+There is no `execve` (a viewer restart is a new process, and a console pane
+closes when its process exits), no `setsid`, and ConPTY instead of a PTY.
+
+- (a) LU-M1 to LU-M7 target Linux and macOS; Windows keeps today's
+  behavior, and a later milestone adds a small, stable viewer host process
+  that owns the console and runs viewer builds as its children.
+  _(recommended.)_
+- (b) Windows in scope from LU-M3.
+
+**Decided (2026-11-03):** Windows is in scope, in milestones of its own, separate from LU-M1 to LU-M7 so that they can be developed on a Windows host (§ Windows). Option (a)'s viewer host process is their starting design.
+
+### OD-17: When the resume summary is delivered
+
+- (a) For a recovery, merged into the one §5 recovery instruction and sent
+  at once (the agent was working). For an upgrade, sent as its own
+  AH-attributed message immediately before the next prompt a person or
+  manager sends, so an upgrade at an idle prompt never starts a turn by
+  itself; the person's prompt is never edited. _(recommended.)_
+- (b) Always sent at once as a system-attributed instruction, so watchers
+  and schedules are re-armed without waiting for the next prompt (it costs
+  one model turn per restart).
+- (c) (a), but sent at once when the capture names watchers or schedules.
+
+**Decided (2026-11-03):** neither option as written. What an agent does by itself after a resume must be measured per agent and version and taken into the algorithm: a release may re-arm its own watchers, and an agent stopped before the end of a turn may continue it without a prompt. § The resume summary gives the delivery rules, built on the declaration fields `resume_behavior` and `rearm` and the `resume_behavior_<agent>` measurements.
+
+### OD-18: The PATH part of the daemon identity
+
+The payload identity includes the resolved host tools so that a daemon whose
+`PATH` cannot boot a VM is replaced. That also replaces a correct successor
+whose activation hook ran with a different `PATH`.
+
+- (a) The successor inherits the predecessor daemon's `PATH` (read from
+  `/proc/<pid>/environ` on Linux, recorded in the PID file elsewhere), so a
+  hand-over never changes the fingerprint by itself. _(recommended.)_
+- (b) Strict clients accept runtime-tool drift
+  (`PayloadVersionMatch::AllowRuntimeToolDrift`) for a daemon that is the
+  current activation, and only log the drift.
+- (c) Both.
+
+**Decided (2026-11-03):** (c), both.
+
+### OD-19: Readings of the checkpoint definition
+
+§ Safe checkpoint lists three readings of the operator's definition (open
+menus and pending questions, the 5 s quiet period, unobservable fields
+counting as not empty).
+
+- (a) All three as written. _(recommended: each errs toward waiting rather
+  than stopping an agent mid-interaction.)_
+- (b) Unobservable fields count as empty, so agents without a sub-agent
+  report still upgrade eagerly.
+- (c) No quiet period; the fence rule alone handles a late keystroke.
+
+**Decided (2026-11-03):** (a).
+
+### OD-20: Upgrading to an agent version no declaration covers
+
+Every new release of an agent is outside its declaration's
+`tested_versions` until someone extends it.
+
+- (a) Before the transition, run the declaration's version probe against the
+  new executable (it answers `--version`, its hooks fire in a scratch turn
+  against the scenario mock); upgrade if the probe passes, and record the
+  version as `probed` (not `tested`). Recoveries, which must start some
+  executable, use the current one only if it passes the probe, else the
+  recorded one. `ah upgrade now --force` skips the probe. _(recommended.)_
+- (b) Refuse until the declaration is extended (`pending agent …
+(untested version)`); `eager` then does nothing for daily agent releases.
+- (c) Upgrade without a probe and warn.
+
+**Decided (2026-11-03):** (a), with a fuller probe: Agent Harbor ships the scenario mock's scenario files with its payload, and the probe runs the new executable through them (§ Versions no declaration covers). The probe skip that (a) gave the forced upgrade is a separate `--no-probe` flag; `--now` does not skip it.
+
+## Remote LLM Proxy Upgrades (proposed, awaiting operator approval)
+
+Recorded on 2026-11-03 at the fleet manager's request. This section widens
+the approved spec, so nothing in it is decided until the operator approves
+it. The milestone is LU-M8.
+
+**Observed.** On 2026-11-03 at 21:25:02 a `home-switch` on the hub host
+restarted the Home Manager user unit `agent-harbor-llm-proxy`
+(`llm-api-proxy serve-remote`). The unit has `Restart=always` and no
+`X-RestartIfChanged=false`, so Home Manager restarts it on every switch that
+changes it. Every fleet session's in-flight LLM requests failed, and the
+agents retried them. A pin rollout is therefore a fleet-wide interruption of
+model traffic, whatever the daemon and runners do.
+
+**Proposed requirement (LU-AREQ11).** Upgrading the remote LLM proxy loses
+no in-flight request and refuses no new one. A stream in progress completes
+on the build that started it. New connections reach the new build. The
+relays in the sessions reconnect without the agent seeing an error.
+
+**Design, with the choices to decide.**
+
+- **Listener hand-over.** Options:
+  - (a) A successor started with `--upgrade-from <pid>` receives the
+    listening sockets over a Unix socket (`SCM_RIGHTS`), as the daemon's
+    hand-over does (Daemon-Hot-Upgrades.md).
+  - (b) systemd socket activation: the unit's sockets stay open across a
+    restart. This alone does not keep in-flight streams, so it would still
+    need (c).
+  - (c) The predecessor stops accepting once the successor serves, and
+    drains its in-flight streams before it exits.
+
+  _Recommended:_ (a) with (c), so the same command works without systemd.
+
+- **Drain bound.** Streams can run for many minutes. _Recommended:_ a
+  configurable bound (default 15 min), after which the predecessor closes
+  what is left and logs each request it cut.
+- **Relays.** The session-side relay (`llm-api-proxy` in the agent's tree)
+  retries a request that failed before its first response byte on a new
+  connection. A response cut mid-stream cannot be resumed (the provider APIs
+  have no resume), which is why the drain must cover it.
+- **State.** Account selection, admission and credential custody live in
+  the proxy's store (Remote-LLM-Proxy.md), which the successor reads. No
+  in-memory decision may be lost by the hand-over, so any in-memory
+  admission state is either persisted at prepare or rebuilt from the store.
+- **Deployment.** The dotfiles unit gets `X-RestartIfChanged=false`, and an
+  activation step runs the upgrade command explicitly. This lands only once
+  the hand-over exists, because without it the unit would stay on the old
+  build until a manual restart.
+
+**Tests (proposed).**
+
+| Test                                                | Proves                                                                                        |
+| --------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `proxy_upgrade_keeps_an_inflight_stream`            | a slow streaming response from a mock upstream completes across a hand-over, on the old build |
+| `proxy_upgrade_refuses_no_connection`               | connections opened throughout the hand-over all reach a build that serves them                |
+| `relay_retries_a_request_cut_before_its_first_byte` | the session relay retries on a new connection, and the agent sees one success                 |
+| `proxy_drain_bound_cuts_and_logs`                   | a stream outliving the bound is closed and logged                                             |
+
+## Not Yet Covered
+
+Recorded so that no milestone claims them silently:
+
+- **Remote, VM and devcontainer sessions.** The executor's own daemon applies
+  the policy to the runners on its machine, and the hub shows the states it
+  uploads. How a manager's `ah upgrade … --server <hub>` reaches another
+  executor (over the enrollment channel) is not specified yet.
+- **The in-tree `llm-api-proxy` relay** is restarted with the agent. The new
+  runner reuses the session's recorded account selection (the hand-off
+  file), so a restart does not switch accounts; whether it should re-run
+  account selection when the recorded account is exhausted is not specified.
+- **Sandboxed sessions.** The new runner adopts the existing sandbox (step 4
+  of § Stop and resume). Whether every sandbox backend can be adopted by a
+  second process, and what happens when one cannot, needs a per-backend
+  answer before LU-M6 enables `eager` for sandboxed sessions.

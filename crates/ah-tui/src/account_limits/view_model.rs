@@ -80,6 +80,9 @@ pub enum BarView {
     Absent,
     /// No reading yet: `—`.
     NoData,
+    /// No 5-hour limit (milestone AL48; a verified Ultra account): the words
+    /// `no 5h cap` in place of the bar, with no fill, marker or ETA.
+    NoFiveHourCap,
     /// A window.
     Bar {
         /// The used share as a fraction of the bar, 0-1; `None` when the
@@ -194,6 +197,8 @@ fn hub_failure_phrase(hub: &str, reason: Option<&str>) -> String {
         Some("refused") => format!("{hub} refused this device's credential"),
         Some("unavailable") => format!("{hub} unavailable (server error)"),
         Some("unsupported") => format!("{hub} does not serve account limits"),
+        Some("all_addresses_unreachable") => format!("{hub} unreachable at every address"),
+        Some("all_addresses_timeout") => format!("{hub} not answering at any address"),
         _ => format!("{hub} could not be read"),
     }
 }
@@ -325,6 +330,7 @@ fn bar_view(account: &AccountLimits, kind: WindowKind, now_ms: i64) -> BarView {
     let bar = match dense::bar_of(account, kind, now_ms) {
         BarCell::Absent => return BarView::Absent,
         BarCell::NoData => return BarView::NoData,
+        BarCell::NoFiveHourCap => return BarView::NoFiveHourCap,
         BarCell::Bar(bar) => bar,
     };
     let fill = if bar.depleted {
@@ -389,7 +395,8 @@ fn row_of(account: &AccountLimits, now_ms: i64, zone: ClockZone) -> RowView {
         )
     };
     let reading = account.refreshing.is_none() && !account.no_limit_source;
-    let newest = account.windows.iter().max_by_key(|window| window.observed_at_ms);
+    // A superseded 5-hour window (AL48) is not the newest reading shown.
+    let newest = dense::shown_windows(account).max_by_key(|window| window.observed_at_ms);
     let data_source = newest
         .filter(|_| reading)
         .map(|window| dense::source_name(&window.source).to_string());
@@ -576,7 +583,8 @@ fn detail_of(account: &AccountLimits, now_ms: i64, zone: ClockZone) -> Vec<Detai
         tone: Tone::Normal,
     };
     let mut lines = Vec::new();
-    let mut windows: Vec<&AccountLimitWindow> = account.windows.iter().collect();
+    // A superseded 5-hour window (AL48) is not listed.
+    let mut windows: Vec<&AccountLimitWindow> = dense::shown_windows(account).collect();
     // The account-wide 5-hour and weekly windows first, then the rest.
     let rank = |window: &AccountLimitWindow| match (
         window.window_kind.as_str(),
@@ -602,8 +610,17 @@ fn detail_of(account: &AccountLimits, now_ms: i64, zone: ClockZone) -> Vec<Detai
     for window in windows {
         lines.push(window_line(window, now_ms, zone));
     }
+    // Milestone AL48: an absent 5-hour limit with its evidence, or signals
+    // that disagree; nothing for an account read as before.
+    if let Some((key, value)) = dense::five_hour_limit_detail(account, now_ms) {
+        lines.push(line(format!("{key}: {value}")));
+    }
     if let Some(pace) = dense::pace_phrase(account, now_ms) {
-        lines.push(line(format!("5h pace: {pace}")));
+        // An account with no 5-hour limit is paced on its weekly window.
+        lines.push(line(format!(
+            "{}: {pace}",
+            dense::pace_key(account, now_ms)
+        )));
     }
     if let Some(banked) = dense::banked_resets(account) {
         let clock = |at: i64, now: i64| zone.clock(at, now);

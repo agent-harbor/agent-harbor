@@ -1241,6 +1241,15 @@ fn run_agent_activity_loop_sync(
                 terminal.clear()?;
             }
             session.render(&mut *terminal)?;
+            // The cursor ratatui does not draw: a hidden one's cell and the
+            // shape (`specs/ah-agent-record.md` §6.0.6 CUR-AREQ5).
+            let suffix = session.cursor_frame_suffix();
+            if !suffix.is_empty() {
+                use std::io::Write as _;
+                let backend = terminal.backend_mut();
+                backend.write_all(&suffix)?;
+                backend.flush()?;
+            }
         }
 
         chan::select_biased! {

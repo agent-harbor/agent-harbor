@@ -225,6 +225,16 @@ in DBISO-M2 (`ah-test-paths` is the candidate). If a launcher strips both
 variables anyway, the process is an ordinary build of its channel, and a dev
 build still never reaches release state, because the channel is compiled in.
 
+The REST port is a test-runner default, not a resolver rule. The
+`isolate-rest-port` setup script in `.config/nextest.toml` exports
+`AH_REST_PORT=0` to every test process, so a daemon that a test starts,
+directly or through a command that auto-starts one, binds a port assigned
+by the operating system. It does not probe the
+[REST port range](#state-roots) that every daemon on the host shares. A test
+about that probe removes the variable from the daemon it starts. A test
+that names a port with `--rest-port` removes it too, because `AH_REST_PORT`
+outranks the flag.
+
 ## State roots
 
 Serves: DBISO-AREQ2, DBISO-AREQ4, DBISO-AREQ5.

@@ -19,7 +19,10 @@ The first rule whose `match` occurs (case-insensitively) in the last quoted
 words of the prompt's last "User" line wins: for a correction that is the
 final transcript, not the partial it corrects. A rule with a `gate` waits,
 after announcing its tool call, until the file FAKE_ACP_GATES/<gate> exists
-(the test releases it) or the prompt is cancelled. The voice warm-up prompt
+(the test releases it) or the prompt is cancelled. A rule with a
+`cancel_gate` also holds a cancelled prompt's result until
+FAKE_ACP_GATES/<cancel_gate> exists, as a real agent takes a while to wind
+a turn down after session/cancel. The voice warm-up prompt
 ("Reply to this message with just: Ready.") is answered "Ready." at once.
 
 Every prompt, cancel and result is appended to FAKE_ACP_LOG (JSON lines),
@@ -97,6 +100,10 @@ def prompt(request_id, params):
         if not cancelled(request_id):
             update(session, {"sessionUpdate": "tool_call_update", "toolCallId": tool, "status": "completed"})
     stop = "cancelled" if cancelled(request_id) else "end_turn"
+    hold = rule.get("cancel_gate") if rule is not None and stop == "cancelled" else None
+    deadline = time.time() + 60
+    while hold and not os.path.exists(os.path.join(GATES, hold)) and time.time() < deadline:
+        time.sleep(0.01)
     if stop == "end_turn":
         update(session, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}})
     with state_lock:

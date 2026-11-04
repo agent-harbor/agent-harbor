@@ -159,6 +159,26 @@ pub struct TermFeatures {
     pub focus_1004: bool,
     pub bracketed_paste_2004: bool,
     pub app_cursor_1: bool, // DECCKM
+    /// The cursor shape the program last selected with DECSCUSR
+    /// (`CSI Ps SP q`): its parameter `Ps`, 0 (the terminal's default shape)
+    /// until it selects one and again after a soft reset (DECSTR, `CSI ! p`).
+    /// The vt100 parser does not model the shape; it is tracked from the
+    /// `unhandled_csi` callback
+    /// (<https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h3-Functions-using-CSI-_-ordered-by-the-final-character_s_>).
+    pub cursor_shape: u16,
+}
+
+/// A program's terminal cursor ([`TerminalState::program_cursor`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ProgramCursor {
+    /// The cursor's row on the program's screen (0-based).
+    pub row: u16,
+    /// The cursor's column (0-based).
+    pub col: u16,
+    /// Whether the program shows the cursor (DECTCEM, `CSI ? 25 h/l`).
+    pub visible: bool,
+    /// The DECSCUSR parameter of the shape it selected (0: the default).
+    pub shape: u16,
 }
 
 /// No-op callbacks implementation for vt100 parser when no PTY interaction is needed
@@ -220,6 +240,27 @@ impl vt100::Callbacks for TermCallbacks {
                         }
                     }
                 }
+            }
+            return;
+        }
+
+        // DECSCUSR, `CSI Ps SP q`: the cursor shape. A parameter xterm does
+        // not define (above 6) is ignored, as a terminal ignores it.
+        if i1 == Some(b' ') && i2.is_none() && action == 'q' {
+            let ps = params.first().and_then(|p| p.first().copied()).unwrap_or(0);
+            if ps <= 6 {
+                if let Ok(mut feats) = self.feats.lock() {
+                    feats.cursor_shape = ps;
+                }
+            }
+            return;
+        }
+
+        // DECSTR, `CSI ! p` (soft terminal reset): the cursor shape returns to
+        // the terminal's default.
+        if i1 == Some(b'!') && i2.is_none() && action == 'p' {
+            if let Ok(mut feats) = self.feats.lock() {
+                feats.cursor_shape = 0;
             }
             return;
         }
@@ -599,6 +640,22 @@ impl TerminalState {
         feats.utf8_mouse_1005 = self.mouse_encodings.utf8_1005;
         feats.sgr_mouse_1006 = self.mouse_encodings.sgr_1006;
         feats
+    }
+
+    /// The program's cursor, as it last set it: its position on the screen
+    /// (row, column, 0-based, in the program's grid), whether it is shown
+    /// (DECTCEM) and the DECSCUSR shape parameter (see
+    /// [`TermFeatures::cursor_shape`]). A viewer that draws this grid puts
+    /// its own terminal's cursor there (`specs/ah-agent-record.md` §6.0.6).
+    pub fn program_cursor(&self) -> ProgramCursor {
+        let screen = self.parser.screen();
+        let (row, col) = screen.cursor_position();
+        ProgramCursor {
+            row,
+            col,
+            visible: !screen.hide_cursor(),
+            shape: self.term_features.lock().map(|feats| feats.cursor_shape).unwrap_or(0),
+        }
     }
 
     /// Record a snapshot associated with the current cursor position
@@ -2506,6 +2563,17 @@ impl TerminalState {
         let total_in_memory = self.total_output_lines_in_memory();
         let dropped_off_scrollback_lines = self.parser.screen().dropped_off_scrollback_lines();
         total_in_memory + dropped_off_scrollback_lines
+    }
+
+    /// The absolute [`LineIndex`] of the oldest line still held in memory,
+    /// i.e. the absolute index of `InMemoryLineIndex(0)`.
+    ///
+    /// It is the number of lines that have dropped off the top of the
+    /// scrollback: 0 until the scrollback reaches its cap, then advancing by
+    /// one with every new line. The held lines are the absolute range
+    /// `first_line_index_in_memory() .. total_output_lines()`.
+    pub fn first_line_index_in_memory(&self) -> LineIndex {
+        LineIndex(self.parser.screen().dropped_off_scrollback_lines())
     }
 
     /// Get the current scrollback position (offset for display)
@@ -5327,6 +5395,71 @@ mod tests {
         );
     }
 
+    /// Once the scrollback passes its cap, the in-memory line count stops
+    /// growing while the absolute numbering keeps counting: an absolute
+    /// `LineIndex` is the in-memory index plus the lines that dropped off the
+    /// top. The session viewer works in the absolute numbering
+    /// (issues/2026-11-03-the-session-viewer-freezes-for-good-once-its-scrollback-passes-its-cap.org).
+    #[test]
+    fn test_absolute_line_index_is_in_memory_index_plus_dropped_lines_past_the_cap() {
+        let _log = TestLog::new("absolute_line_index_past_the_cap");
+        let mut state = TerminalState::new_with_scrollback(5, 40, 10);
+        for n in 1..=30 {
+            state.process_data(format!("line {n}\r\n").as_bytes());
+        }
+        state.process_data(b"MARKER\r\n$ ");
+
+        // 32 lines output (30 numbered, the marker, the prompt); 10 of
+        // scrollback plus 5 screen rows held; the other 17 dropped.
+        let in_memory = state.total_output_lines_in_memory();
+        let dropped = state.parser.screen().dropped_off_scrollback_lines();
+        assert_eq!(in_memory, 15, "scrollback cap plus screen rows");
+        assert_eq!(dropped, 17, "lines that fell off the top");
+        assert_eq!(state.total_output_lines(), in_memory + dropped);
+        assert_eq!(state.first_line_index_in_memory(), LineIndex(dropped));
+
+        // The oldest held line is absolute `dropped`, the newest is
+        // absolute `in_memory + dropped - 1`; anything older is gone.
+        assert_eq!(
+            state.line_index_to_in_memory(LineIndex(dropped)),
+            Some(InMemoryLineIndex(0))
+        );
+        assert_eq!(
+            state.line_content_by_line_index(LineIndex(dropped)).as_deref(),
+            Some("line 18")
+        );
+        assert_eq!(
+            state.line_content_by_line_index(LineIndex(in_memory + dropped - 2)).as_deref(),
+            Some("MARKER")
+        );
+        assert_eq!(
+            state.line_content_by_line_index(LineIndex(dropped - 1)),
+            None
+        );
+        assert_eq!(
+            state.line_index_to_in_memory(LineIndex(in_memory + dropped)),
+            None
+        );
+
+        // The visible screen and recorded moments use the same numbering.
+        assert_eq!(
+            state.get_visible_line_absolute_index(ScreenLineIndex(0)),
+            LineIndex(in_memory + dropped - 5)
+        );
+        let moment = state.record_snapshot(crate::AhrSnapshot::new(1));
+        assert_eq!(moment.line, LineIndex(in_memory + dropped - 1));
+
+        // One more line: the count held stays put, the absolute numbering
+        // advances.
+        state.process_data(b"\r\nNEXT\r\n$ ");
+        assert_eq!(state.total_output_lines_in_memory(), in_memory);
+        assert_eq!(state.total_output_lines(), in_memory + dropped + 2);
+        assert_eq!(
+            state.line_content_by_line_index(LineIndex(in_memory + dropped)).as_deref(),
+            Some("NEXT")
+        );
+    }
+
     /// Verifies word-wrapping handles extremely long lines and mixed content.
     #[test]
     fn test_word_wrapping_edge_cases() {
@@ -6086,6 +6219,44 @@ mod tests {
         );
     }
 
+    /// The formatted line the session viewer renders from carries the agent's
+    /// dim (SGR 2) and its end, both for a line on the screen and for one kept
+    /// in frame scrollback
+    /// (issues/2026-11-03-the-session-viewer-drops-the-dim-attribute-so-claude-codes-suggestions-look-typed.org).
+    #[test]
+    fn test_formatted_line_keeps_dim() {
+        let _log = TestLog::new("formatted_line_keeps_dim");
+
+        let mut state = TerminalState::new_with_scrollback(3, 40, 100);
+        state.process_data(b"\x1b[H> \x1b[2mTry \"refactor\"\x1b[0m typed\r\n");
+
+        let has_dim_then_reset = |formatted: &[u8]| {
+            let s = String::from_utf8_lossy(formatted);
+            let dim = s.find("\x1b[2mTry");
+            // vt100 ends attributes with a bare `ESC[m` (SGR 0) or SGR 22.
+            let reset = s.find("typed").map(|typed| &s[..typed]).and_then(|head| {
+                ["\x1b[m", "\x1b[0m", "\x1b[22m"].iter().filter_map(|sgr| head.rfind(sgr)).max()
+            });
+            matches!((dim, reset), (Some(d), Some(r)) if r > d)
+        };
+
+        let on_screen = state.line_content_by_line_index_formatted(LineIndex(0)).unwrap();
+        assert!(
+            has_dim_then_reset(&on_screen),
+            "screen line: {:?}",
+            String::from_utf8_lossy(&on_screen).replace('\x1b', "^[")
+        );
+
+        // A new frame moves the line into frame scrollback.
+        state.process_data(b"\x1b[HNew frame\r\n");
+        let scrolled = state.line_content_formatted(InMemoryLineIndex(0));
+        assert!(
+            has_dim_then_reset(&scrolled),
+            "frame scrollback line: {:?}",
+            String::from_utf8_lossy(&scrolled).replace('\x1b', "^[")
+        );
+    }
+
     /// `contains_tui_frame_boundary` should detect ESC[H, ESC[1;1H, and ESC[?2026h.
     #[test]
     fn test_contains_tui_frame_boundary() {
@@ -6371,6 +6542,55 @@ mod tests {
             !state.term_features().app_cursor_1,
             "DECCKM should be off after ESC[?1l"
         );
+    }
+
+    /// The program's cursor (`specs/ah-agent-record.md` §6.0.6): its position,
+    /// DECTCEM visibility and DECSCUSR shape, which the vt100 parser does not
+    /// model and the callbacks track. An undefined shape is ignored and a soft
+    /// reset (DECSTR) restores the default.
+    #[test]
+    fn program_cursor_tracks_position_visibility_and_shape() {
+        let _log = TestLog::new("program_cursor");
+        let mut state = TerminalState::new(24, 80);
+        assert_eq!(
+            state.program_cursor(),
+            ProgramCursor {
+                row: 0,
+                col: 0,
+                visible: true,
+                shape: 0
+            }
+        );
+
+        state.process_data(b"\x1b[11;5H\x1b[4 q");
+        assert_eq!(
+            state.program_cursor(),
+            ProgramCursor {
+                row: 10,
+                col: 4,
+                visible: true,
+                shape: 4
+            }
+        );
+
+        state.process_data(b"ab\x1b[?25l\x1b[9 q");
+        let cursor = state.program_cursor();
+        assert_eq!((cursor.row, cursor.col, cursor.visible), (10, 6, false));
+        assert_eq!(
+            cursor.shape, 4,
+            "an undefined DECSCUSR parameter is ignored"
+        );
+
+        state.process_data(b"\x1b[?25h\x1b[ q");
+        let cursor = state.program_cursor();
+        assert!(cursor.visible);
+        assert_eq!(
+            cursor.shape, 0,
+            "DECSCUSR without a parameter is the default"
+        );
+
+        state.process_data(b"\x1b[2 q\x1b[!p");
+        assert_eq!(state.program_cursor().shape, 0, "DECSTR resets the shape");
     }
 
     // -----------------------------------------------------------------------
