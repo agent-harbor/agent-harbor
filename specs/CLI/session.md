@@ -2071,46 +2071,48 @@ OPTIONS
   --json                 Machine-readable output.
 ```
 
-### Planned Changes: Fleet Monitoring Selectors, Attention and Keys
+### Planned Changes: Fleet Monitoring Selectors, Attention, Completion and Keys
 
 ☐ Draft, awaiting operator approval ([Fleet-Monitoring.md](../Fleet-Monitoring.md)).
 
 Launch (`ah session new` and every launcher sharing its options):
 
 ```text
-  --owner <NAME>         Record NAME as the session's owner (else AH_OWNER, else the launcher's owner, else the launcher itself)
-  --label <KEY[=VALUE]>  Record a label (repeatable; also AH_LABELS=k=v,k2)
+  --incognito            Proposal: hide this session from everyone but its launcher and those who may drive it
+                         (only a session with no resources is otherwise visible to all; see Fleet-Monitoring.md
+                         § Session visibility). Distinct from `ah ask --incognito`.
 ```
+
+No owner or label is recorded: selection uses the mechanically tracked launcher and
+executor only.
 
 Selection, on `ah session list` (and `ah inbox list|watch`, `ah agent monitor`) with the
 same meaning in each:
 
 ```text
-  --owner <NAME>            Sessions owned by NAME, or launched by NAME's session, transitively
-  --launched-by <ALIAS|ID>  Only structural descendants (as above)
+  --launched-by <ALIAS|ID>  Sessions that session launched, directly or transitively (existing)
+  --executor <NAME|ID>      Sessions running on the executor (globs on names; repeatable); same flag as `attach --executor`
   --status <STATUS>         Lifecycle status, evaluated at the time of an event on a stream
-  --host <NAME>             Sessions on a host (globs; repeatable)
-  --label <KEY[=VALUE]>     Sessions with the label (repeatable, AND)
   --actionable              Only sessions whose attention is actionable
 ```
 
-`--json` and `show` carry `owner`, `labels` and `activity.attention`
-(`{state, reason, since, actionable}`); `list` prints the state and reason after
-the status when the session is actionable. `awaiting_input` stays and equals
-`attention.state == input`.
+`--json` and `show` carry `activity.attention` (`{state, reason, since, actionable}`);
+`list` prints the state and reason after the status when the session is actionable.
+`awaiting_input` stays and equals `attention.state == input`.
 
 ```text
-ah session label <SESSION_ID> [--owner <NAME>] [--label <KEY[=VALUE]>]... [--unlabel <KEY>]...
-ah session ack <SESSION_ID>...
-ah session prompt <SESSION_ID> --keys <KEY>... --expect <PROMPT_ID> [--force]
+ah session complete <SESSION_ID>...
+ah session prompt <SESSION_ID> --keys <KEY>... [--prompt <PROMPT_ID>]
 ```
 
-`label` changes the record after launch (recorded with the caller and time).
-`ack` marks the session's current attention handled (driver or owner permission; a session-level record, cleared when the state or prompt changes).
-`prompt --keys` sends named keys (`Enter Up Down Left Right Escape Tab Space`,
-or one printable character) to the session's terminal, so a modal menu a text prompt cannot dismiss
-can be answered; it is sent only if the attention is still `input` (or a `provider` menu) with the `prompt_id` given by `--expect` (`--force`
-skips both checks), needs driver permission, and is recorded with the caller.
+`complete` marks an `ended` session complete (drive privilege): its attention ends,
+it leaves snapshots, and its resources are released to the reaper.
+`prompt --keys` sends named keys (`Enter Up Down Left Right Escape Tab Space`, or one
+printable character) to the session's terminal, so a modal menu a text prompt cannot
+dismiss can be answered. The daemon on the session's executor sends them only if the
+prompt on screen is the one the caller was last shown (or `--prompt`), checks before
+every key, and otherwise sends nothing, prints the current prompt and exits with
+status 3. It needs driver permission and is recorded with the caller.
 
 ---
 

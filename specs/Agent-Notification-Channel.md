@@ -851,8 +851,9 @@ individually defensible ones.
 ☐ Kinds requested by [Fleet-Monitoring.md](Fleet-Monitoring.md) (draft, awaiting
 operator approval; each needs the detector that spec names before it is
 registered): `session.provider_blocked`, `session.idle`, `session.lost`,
-`session.children_lost`, `host.problem` and `host.unreachable` (class 1 and 2),
-and `session.finished` gaining `outcome` and `abnormal`.
+`session.children_lost`, `session.completed`, `session.hidden`, `executor.problem`,
+`executor.unreachable` and `executor.recovered` (class 1 and 2), and
+`session.finished` gaining `outcome` and `abnormal`.
 
 ## The command
 
@@ -922,11 +923,12 @@ ah agent monitor [--session <id>] [--database <path>] [--since <event-id>] [--fo
 
 ☐ **Many sessions (draft, awaiting operator approval).**
 [Fleet-Monitoring.md](Fleet-Monitoring.md) extends this command from one
-session's queue to a selected set of sessions across hosts (`--owner`, `--host`,
-`--label`, `--status`, `--launched-by`), with a reader cursor stored by the local
-daemon, an `attention` state per session and a one-line `--format line`. With no
-flag inside a session the command streams this session's own queue, unchanged,
-merged with the sessions it owns. Event ids stay per session; the global key of an
+session's queue to a selected set of sessions across executors (`--launched-by`,
+`--executor`, `--status`), with a reader cursor stored by the local daemon, an
+`attention` state per session and a one-line `--format line` that becomes the
+default format (`--format json` stays available). With no flag inside a session the
+command streams this session's own queue, merged with the sessions it launched,
+transitively. Event ids stay per session; the global key of an
 event is its queue, epoch and id.
 
 ### Event shape
@@ -1357,12 +1359,12 @@ round would redirect every detached child's `session.finished` away from the
 supervisor that launched it, because a detached child holds a registration of
 its own.
 
-☐ **An owner is reached by the feed, not by its queue (draft).** A queue lives in
-one host's database, so a producer on another host cannot write into the queue of
-an owner that does not run there. The recipient rules above decide whose queue an
-event is published to on the producer's host; delivery to an owner elsewhere is by
+☐ **A launcher on another executor is reached by the feed, not by its queue (draft).**
+A queue lives in one executor's database, so a producer on another executor cannot
+write into the queue of a launcher that does not run there. The recipient rules above decide whose queue an
+event is published to on the producer's executor; delivery to a launcher elsewhere is by
 the feed of [Fleet-Monitoring.md](Fleet-Monitoring.md) § Architecture and data
-flow, which relays the same event, with the same ids, to the owner's reader.
+flow, which relays the same event, with the same ids, to the launcher's reader.
 
 A blank value in any source counts as unset, in every direction. An id that
 names no session row is still used — the producer does not resolve it the way

@@ -31,9 +31,7 @@ DESCRIPTION
   (alias, else id), priority, boost and its one-line explanation.
 
 OPTIONS
-  --owner <NAME>             Only items of sessions NAME owns (Fleet-Monitoring.md)
-  --host <NAME>              Only items of sessions on that host (globs; repeatable)
-  --label <KEY[=VALUE]>      Only items of sessions with the label (repeatable)
+  --executor <NAME|ID>       Only items of sessions running on that executor (globs on names; repeatable)
   --status <STATUS>          Only items of sessions in that lifecycle status
   --launched-by <ALIAS|ID>   Only items of sessions that session launched,
                              directly or transitively (a manager's campaign)
@@ -60,9 +58,7 @@ OPTIONS
   --until-event              Exit after printing the next change (or batch):
                              the blocking-wait form, for a background command
                              whose exit wakes its caller
-  --owner <NAME>             Only items of sessions NAME owns (Fleet-Monitoring.md)
-  --host <NAME>              Only items of sessions on that host (globs; repeatable)
-  --label <KEY[=VALUE]>      Only items of sessions with the label (repeatable)
+  --executor <NAME|ID>       Only items of sessions running on that executor (globs on names; repeatable)
   --status <STATUS>          Only items of sessions in that lifecycle status
   --launched-by <ALIAS|ID>   Only items of sessions that session launched
   --server <NAME|URL>        Target server

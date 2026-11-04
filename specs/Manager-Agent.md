@@ -145,7 +145,7 @@ Other tools can build on the inbox instead of re-implementing it: they can follo
 inbox items as a stream (added, updated, resolved, with their priority) and ask which
 session to show next and previous by the inbox priority order. Managers receive
 streaming notifications when the sessions they manage need input. The stream is
-`ah agent monitor` over the sessions the manager owns, on every host
+`ah agent monitor` over the sessions the manager launched, on every executor
 ([Fleet-Monitoring.md](Fleet-Monitoring.md), draft, awaiting operator approval).
 
 ### FM-AREQ17: The session window is the task-details page of the terminal
@@ -975,7 +975,7 @@ this campaign do next.
 | Operator message        | The operator types to the manager, or appends to its instructions inbox                                                                                                     | That manager                                                        | Immediate                     |
 | Fallback timer          | No other wake for the interval                                                                                                                                              | Both roles                                                          | Every 4 hours                 |
 
-Owned sessions' needs arrive on the [fleet stream](Fleet-Monitoring.md) (draft, awaiting operator approval); the fallback timer is only a fallback to it, not the way to find out.
+The needs of launched sessions arrive on the [fleet stream](Fleet-Monitoring.md) (draft, awaiting operator approval); the fallback timer is only a fallback to it, not the way to find out.
 
 Wakes are batched the way the [workspace feed](Workspace-Feed.md#delivery-to-a-long-lived-manager)
 batches them: unread routine events are delivered together, once per cache lifetime,
