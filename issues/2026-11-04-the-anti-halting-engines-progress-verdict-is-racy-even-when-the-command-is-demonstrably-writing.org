@@ -50,19 +50,35 @@
   narrowed the window without closing it, which is worth stating plainly: it
   is a partial fix, not a fix.
 
-* What a reader should not conclude
+* Corrected: production is not protected either
 
-  Not that the monitor is broken in production. =check_until_decided= stops at
-  the *first* action that is not =TriggerDiagnosis=, so this test asserts on a
-  single progress sample: one sample that misses makes the first decisive
-  action =Kill=. In production a command gets the whole extension ladder
-  (=max_timeout_extensions=, three by default) before anything concludes, so
-  one unlucky sample is survivable there in a way it is not here.
+  The first version of this file said a reader should not conclude the monitor
+  is broken in production, because =check_until_decided= stops at the first
+  decisive action while production gives a command the whole extension ladder.
+  *That is wrong*, and reading =finish_diagnosis= settles it:
 
-  That is also why the test is a fair reporter of a real race rather than
-  merely strict: a progress-aware diagnosis that can answer "stalled" about a
-  process writing 4 KiB every 50 ms is answering from too little evidence,
-  whichever layer that happens in.
+  #+begin_src rust
+  match result {
+      Ok(DiagnosisOutcome { verdict: Verdict::Progressing { reason }, .. })
+          if progress_aware => { /* extend the deadline */ }
+      Ok(outcome) => { /* -> bundle -> conclusion -> Kill */ }
+  }
+  #+end_src
+
+  One progress-aware diagnosis that does not come back =Progressing= concludes
+  the command. There is no second sample and no retry.
+  =max_timeout_extensions= bounds how many times progress may be *rewarded*
+  (and is what makes "a command that keeps progressing forever is still
+  concluded" true); it does not buy a command another chance at being seen.
+
+  So the test is not stricter than production. It reports exactly what
+  production does: *a command writing 4 KiB every 50 ms can be killed because
+  one diagnosis did not see it.* The CI failure is the behaviour, not an
+  artifact of the harness.
+
+  That raises what this is. Not "a flaky test in the anti-halting suite" but
+  "the anti-halting monitor can kill a progressing command on a single
+  unlucky sample", which is the opposite of what the feature exists for.
 
 * For whoever owns the engine
 
