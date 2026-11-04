@@ -279,7 +279,7 @@
     - spec: specs/CLI/login.md
       sections: Planned Changes
       summary: Every ah enroll capability moves to ah login, with a mapping from each old form to its new one.
-      commits: pending
+      commits: ef995810a6
       approval: approved 2026-11-04 by operator (decision given in session; the new names are a proposal)
 
 *** Verification

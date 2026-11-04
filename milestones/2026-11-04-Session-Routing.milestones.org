@@ -37,12 +37,12 @@
     - spec: specs/Session-Routing.md
       sections: Authoritative requirements; Design; Open questions
       summary: A session goes to the one server of its workspace, chosen by rules and, when they do not decide, by a small routing agent reading the opening prompt.
-      commits: pending
+      commits: ef995810a6
       approval: requirements approved 2026-11-04 by operator (decision given in session); the Design section is proposed and the open questions are pending
     - spec: specs/Auto-Daemonization.md
       sections: AD-AREQ1; AD-AREQ5; AHR streaming upstream
       summary: A session is made known to the server it is routed to, not to every connected server.
-      commits: pending
+      commits: ef995810a6
       approval: approved 2026-11-04 by operator (decision given in session)
 
 *** Verification

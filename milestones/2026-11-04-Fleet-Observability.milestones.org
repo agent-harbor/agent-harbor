@@ -44,27 +44,27 @@
     - spec: specs/CLI/session.md
       sections: Planned Changes
       summary: The group is renamed ah sessions, lists local and upstream sessions with filters, and shows each session's upload state and route.
-      commits: pending
+      commits: ef995810a6
       approval: approved 2026-11-04 by operator (decisions given in session)
     - spec: specs/CLI/server.md
       sections: Planned Changes
       summary: ah daemon names this machine's daemon and ah server only runs a hub; the subcommand mapping and ah proxy status.
-      commits: pending
+      commits: ef995810a6
       approval: approved 2026-11-04 by operator (decisions given in session)
     - spec: specs/Versioning-Strategy.md
       sections: Fleet Builds
       summary: A fleet build bumps the build number, so the version tells two pins apart; the format is an open question.
-      commits: pending
+      commits: ef995810a6
       approval: approved 2026-11-04 by operator (decision given in session; the consequence and the format options are proposals)
     - spec: specs/Live-Upgrades.md
       sections: Fleet Procedure
       summary: A pin rollout cuts the pin at a commit whose version no earlier pin had.
-      commits: pending
+      commits: ef995810a6
       approval: approved 2026-11-04 by operator (decision given in session)
     - spec: specs/Remote-LLM-Proxy.md
       sections: Authentication, separate from session credentials
       summary: A refusal is logged with the device id, or an 8-character digest prefix for an unknown credential; the status documents and metrics still carry neither.
-      commits: pending
+      commits: ef995810a6
       approval: approved 2026-11-04 by operator (D13)
 
 *** Verification
