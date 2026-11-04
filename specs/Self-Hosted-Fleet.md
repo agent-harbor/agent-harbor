@@ -1025,10 +1025,10 @@ proxy and the home hub, because it travels off the home network. Its entry lists
 
 **Open questions.**
 
-- <a id="oq-sf1"></a>**OQ-SF1 (operator), DECIDED:** the re-probe interval is 60 s. The
-  operator confirmed the recommended value.
-- <a id="oq-sf2"></a>**OQ-SF2 (operator), DECIDED:** the per-address cap is 1000 ms and bounds
-  connection establishment only. The operator confirmed the recommended value. It is
+- <a id="oq-sf1"></a>**OQ-SF1, DECIDED (operator, 2026-11-04):** the re-probe interval is 60 s.
+  The operator confirmed the recommended value.
+- <a id="oq-sf2"></a>**OQ-SF2, DECIDED (operator, 2026-11-04):** the per-address cap is 1000 ms
+  and bounds connection establishment only. The operator confirmed the recommended value. It is
   measured against the 3 s budget of the account-limits reader.
   Input from account-limits AL49 (2026-11-03): its readers apply the cap to
   connection establishment only (name resolution, TCP, TLS), which is what

@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: AL39-AL49 are partially completed: each is implemented and its automated verification passes, and each waits on its just-recipe legs (the snapshot daemon needs the operator's sudo) and its NEEDS-LIVE step.
+  :next_steps: AL39-AL49 are partially completed: each is implemented and its automated verification passes, and each waits on its just-recipe legs (the snapshot daemon needs the operator's sudo) and its NEEDS-LIVE step. The operator's decisions of 2026-11-04 (spec Open Questions) answer AL44's held element (Open Question 23, Option B, implemented by AL51), confirm AL45's reading (Open Question 24, Option A), keep AL47 in this campaign, approve AL48's live shape-only capture (Open Question 25 stays open until it runs), decide OQ-SF1 (60 s) and OQ-SF2 (1000 ms, connection establishment only) for AL49, and bring the AL48 selection note into this campaign as AL52.
   :last_updated: 2026-11-04
   :current_milestone: AL49
-  :executive_summary: AL39-AL49 implemented, live steps and just legs pending.
+  :executive_summary: AL39-AL49 implemented, live steps and just legs pending; the operator decisions of 2026-11-04 recorded.
   :END:
 
   This file continues
@@ -1195,6 +1195,10 @@
       keeping the collapse order and keyboard access;
     - (h) the element the operator questioned ("what is this presumed
       thing?") is held, not removed: it waits for the operator to name it.
+      *Answered (operator, 2026-11-04):* Open Question 23, Option B. A
+      rolled-over window shows "reset at HH:MM" with no share and no bar,
+      and the presumed 0 stays only for the availability and the pacing
+      order. AL51 implements it; AL44 removes nothing.
 
 *** Status
     Partially completed (2026-10-31). Every deliverable but the held one,
@@ -1313,7 +1317,7 @@
     - [X] WebUI view model: =limitEtaOf=, =toLimitEtaModel=, =LimitBarModel.eta=; =providerMark=; =formatClockTime= (weekday and year), =formatFriendlyDate=, =ExpiryRowModel.at=, =ProvenanceModel.observedAt=, no ISO date in the render model; =toRowRefreshNote= and =AccountCardModel.rowRefreshNote=; the running state's =started= and the queued timeout (=withQueuedProgress=); "each row says why".
     - [X] WebUI component: =ProviderIcon= in the Account cell (the agent and plan line under the name), the "Resets" header and titles, no printed percentage, the ETA under each bar, the Data cell's colored freshness word, hover time and per-row refresh word, the restyle (header, padding, bar tracks, hover, focus ring, detail spacing).
     - [X] Tests updated, none weakened: the row percentage assertions read the meter's accessible value (and assert that no percentage is printed), the provider-label assertions read the icon's accessible name, the summary line reads "each row says why", the clock assertions follow the new forms.
-    - [ ] Remove or justify the element the operator questioned (awaiting identification; likely the presumed 0 % of a rolled-over window: =percentLabel= "0% (presumed)" in =account-limits-vm.ts=, the dashed empty bar and "reset … not observed since"; spec Open Question 23). Nothing removed until the operator names it.
+    - [X] Remove or justify the element the operator questioned: answered by AL51. The operator decided Open Question 23 on 2026-11-04 (Option B: a rolled-over window shows "reset at HH:MM" with no share and no bar; the presumed 0 stays for the availability and the pacing order only). The element was the presumed 0 % of a rolled-over window (=percentLabel= "0% (presumed)" in =account-limits-vm.ts=, the dashed empty bar and "reset … not observed since"); AL51 changes it on the WebUI, the TUI and =ah credentials status=, and AL44 removes nothing.
     - [ ] Run =just test-rust-package ah-account-limits= and =just test-rust-package ah-rest-server account_limits= once this worktree's ah-fs-snapshots daemon runs (pending (not run: snapshot daemon restart pending operator sudo)).
     - [ ] The NEEDS-LIVE step below.
 
@@ -1400,7 +1404,7 @@
     5. Times: "Resets in" shows =5h 2h14m= / =wk 3d6h= with a local time on hover; the detail's resets, expiries and refresh lines read local times ("14:05", "Thu 15:00", "Oct 31, 09:30"), and no raw timestamp (=2026-…T…Z=) appears anywhere.
     6. Press "Refresh all". Success: every row the daemon can refresh turns fresh within a couple of minutes (accounts beyond six on one host read "queued" first); a row it cannot refresh says why in its Data cell ("no refresh path", "backing off until 14:32"), with the full reason on hover; no row is left stale without a word.
     7. Narrow the window: the Data column goes first, then the agent and plan line; the icon, the bars, the reset times and the Resets count remain.
-    8. Name the element that should not exist (Open Question 23), so the held deliverable can be closed.
+    8. (Answered 2026-11-04: the operator chose Open Question 23's Option B, implemented by AL51; nothing to check here.)
 
 *** Modules to Study & Entry Points
     - =crates/ah-account-limits/src/pacing.rs= (=limit_eta=), =merge.rs= (=instance=, =is_idle=); =tests/fixtures/pacing/eta_vectors.json=.
@@ -1417,7 +1421,9 @@
     the AL44 landing + the spec (one adaptive layout)." The "old layout"
     the operator saw came from a stale app deploy. Spec § WebUI dashboard,
     "One adaptive layout (operator principle, 2026-11-02)", holds the
-    state matrix; Open Questions 22, 23 and 24 are not decided by it.
+    state matrix; Open Questions 22, 23 and 24 are not decided by it (the
+    operator decided all three on 2026-11-04: 22 as built, 23 Option B by
+    AL51, 24 Option A as built).
 
     *Findings.* The WebUI had one layout component
     (=AccountLimitsDashboard.tsx=, the AL44 dense table); no card list, no
@@ -1632,7 +1638,9 @@
     automated verification passes, clippy, the Playwright leg and mutation
     R6 included (the review, below); the just-recipe legs and the
     NEEDS-LIVE step have not run, and the manager's reading of the request
-    awaits the operator (spec Open Question 24).
+    awaits the operator (spec Open Question 24). *Decided (operator,
+    2026-11-04):* Option A, as built; the 5h-depleted accounts stay ordered
+    by the 5-hour reset, soonest first.
 
     *Review (2026-11-02, on =agents= after AL46, over 2800 GB free on =/home=)*:
     - Rust, =AH_TEST_RESOURCE_GUARD=1 cargo nextest run= inside
@@ -1769,7 +1777,7 @@
     - [X] Terminal surfaces and REST: =dense::sort_accounts= (underutilization and provider) and =dense::depletion_key_at=; =ah_cli::credentials::dense_table::sort_accounts= evaluates =provider= locally; the REST list's =sort=provider= sorts through =dense::sort_accounts=; the =AccountLimitsSort::Provider=, =StatusSort::Provider= and =LimitsSort::Provider= docs (=--help=).
     - [X] WebUI view model: =depletionKeyOf=, =compareDepleted=, =compareProviderMembers=; =compareAccounts= (underutilization and provider), =toDashboardModel='s provider groups in the =provider= order.
     - [X] Run clippy =-D warnings= on the touched crates and the Playwright spec once =/home= has more than 60 GB free (the review, 2026-11-02).
-    - [ ] The operator confirms the reading of the request (spec Open Question 24); not a blocker.
+    - [X] The operator confirms the reading of the request (spec Open Question 24): decided 2026-11-04, Option A as built, with the 5h-depleted sub-order by the 5-hour reset, soonest first.
     - [ ] Run =just test-rust-package ah-account-limits=, =just test-rust-package ah-account-limits-hub= and =just test-rust-package ah-tui account_limits= once this worktree's ah-fs-snapshots daemon runs (pending (not run: snapshot daemon restart pending operator sudo)).
     - [ ] The NEEDS-LIVE step below.
 
@@ -2044,7 +2052,9 @@
     - (d) keyboard, screen-reader and narrow-screen behaviour as specified.
     *Remit:* portal-wide app navigation, done in this campaign at the
     operator's request; the manager flagged the remit question to the
-    operator. It may be reassigned to the WebUI shell's owner.
+    operator. *Decided (operator, 2026-11-04):* it stays in the
+    account-limits campaign, which owns AL47 to its NEEDS-LIVE step; it is
+    not reassigned to the WebUI shell's owner.
 
 *** Status
     Partially completed (2026-11-02). Every deliverable is implemented and its
@@ -2397,7 +2407,7 @@
     - [X] Spec:
       - =specs/Account-Limits-Dashboard.md=: § "Accounts with no 5-hour limit (AL48, operator 2026-11-03)" (new); the AL48 notes in § Window kinds and scopes, § =account_credential_facts= (=plan_tier=), § Rank 4 (the 5-hour-limit signal), § Merge rule ("A reading without a 5-hour window"), § REST API, § =ah account-limits=, § One adaptive layout (state row), § TUI limits page; Open Question 25; Implementation Status; Planned Changes 10.
       - =specs/REST-Service/API.md= and =specs/CLI/account-limits.md=.
-    - [X] Selection note: =specs/Credentials-Management.md= § "Proposed by account-limits AL48: accounts with no 5-hour limit (for the account-selection campaign to adopt)" (append-only), and the routing issue =issues/2026-11-03-account-selection-reads-a-verified-ultra-accounts-superseded-five-hour-window.org=. No selection code was changed.
+    - [X] Selection note: =specs/Credentials-Management.md= § "Proposed by account-limits AL48: accounts with no 5-hour limit (for the account-selection campaign to adopt)" (append-only), and the routing issue =issues/2026-11-03-account-selection-reads-a-verified-ultra-accounts-superseded-five-hour-window.org=. No selection code was changed. The operator decided on 2026-11-04 that this campaign implements the note, as AL52 (rule AL48-SEL).
     - [X] Data layer: =crates/ah-account-limits/src/five_hour_limit.rs= (markers, =five_hour_limit_state=, =ClaudePlanTier=, =verified=); =pacing_with=, =limit_etas_with=, =depletion_key_with=, =binding_windows=, =PacingBasis= in =pacing.rs=; the dedup rule compares a marker's =label= (=ah-local-db=, no migration).
     - [X] Collectors: signal (a) in =bodies.rs= (=anthropic_five_hour_verdict=, recorded by the proxy, the provider-API collector and the browser JSON route alike); signal (b) in =browser_pages.rs= (=claude_page_five_hour_verdict=); =claude_json_v1= reads a body without =five_hour=; the fixture site's =PageMode::Verified= / =VerifiedNoJson= (invented). Facts: =plan_tier_of= refines =max= by =rateLimitTier=.
     - [X] Contract and server: =AccountFiveHourLimit=, =AccountFiveHourEvidence=, =AccountPlan=, =AccountPacing.basis=, =five_hour_limit= on =window_updated=, =plan= on =credentials_updated=; =public-repo/api/openapi.json= regenerated; the TS mirror =js-libs/rest-client/src/types.ts=. The server routes marker rows out of =windows=, supersedes the 5-hour row, and paces on the weekly window.
@@ -2409,7 +2419,7 @@
       - WebUI: =windowsInForce=, =shownWindows=, =fiveHourAbsent=, =limitEtasOf=, =planLabel=; a "No 5h cap" cell (=role="img"=, named "No 5-hour limit: verified account; the weekly limit is the only one"); "Verified: no 5-hour limit (usage API, 12m ago)"; "5-hour limit: signals disagree"; the SSE merges.
       - Playwright: a verified account in =e2e_webui_account_limits_dashboard.spec.ts=.
     - [ ] The NEEDS-LIVE step below (deferred, per the operator).
-    - [ ] Open Question 25 answered from the live capture.
+    - [ ] Open Question 25 answered from the live capture. The operator approved the capture on 2026-11-04 (a verified Ultra, a still temporarily capped Ultra and a Max account, shape only); the header rule stays as decided.
     - [ ] =just test-rust-package ah-account-limits=, =ah-account-limits-hub=, =ah-rest-server=, =ah-tui account_limits=, =ah-cli account_limits=: pending (not run: snapshot daemon restart pending operator sudo).
 
 *** Verification
@@ -2505,7 +2515,7 @@
       status: pending (not run: snapshot daemon restart pending operator sudo)
 
 *** Manual steps required
-    NEEDS-LIVE (deferred by the operator; on the operator workstation, after a re-pin that carries AL48). Report account kind and plan only, never an account name, id, email, org id or token. Capture shapes only, with values replaced.
+    NEEDS-LIVE (deferred by the operator; the shape-only capture of steps 1, 2 and 5 was approved by the operator on 2026-11-04 and is the manager's to run; on the operator workstation, after a re-pin that carries AL48). Report account kind and plan only, never an account name, id, email, org id or token. Capture shapes only, with values replaced.
 
     1. On a **verified Ultra** account (formerly Max 20x):
        - Open claude.ai Settings > Usage. Success: no "Current session" bar; the weekly bars are shown.
@@ -2537,7 +2547,7 @@
    :PROPERTIES:
    :status: partially_completed
    :depends_on: AL40 AL41 AL42 AL43 AL16
-   :external_prereqs: commit 75e690511c6 (multi-address [servers.<name>] entries, Self-Hosted-Fleet §3.10); OQ-SF1 and OQ-SF2 (operator)
+   :external_prereqs: commit 75e690511c6 (multi-address [servers.<name>] entries, Self-Hosted-Fleet §3.10); OQ-SF1 and OQ-SF2 (decided by the operator, 2026-11-04)
    :complexity: medium
    :END:
 
@@ -2562,6 +2572,12 @@
     - the =just= recipe legs (pending (not run: snapshot daemon restart pending operator sudo));
     - OQ-SF1 and OQ-SF2, which are the operator's to answer. The code takes both values from
       the resolver's defaults, so either answer changes =ah-config-types= alone.
+      *Decided (operator, 2026-11-04):* OQ-SF1 60 s and OQ-SF2 1000 ms, applied to connection
+      establishment only: the resolver's defaults and AL49's connect-only reading, so nothing
+      changes. One scope difference stays open: Self-Hosted-Fleet §3.10 now reads the cap as
+      bounding a single-address entry's one connection too, while AL49 keeps that entry's 5 s
+      connect bound (AL40's); reconciling the two is recorded in spec § "As implemented (AL49)",
+      "Known limits", and is not decided here.
 
     The integration design, as specified:
     - *Deadline.* Each read's =hub-timeout= is the deadline the resolver walks under. The
