@@ -6329,14 +6329,19 @@ taken; these are the parts it left open.
     AL34 built the verb as `ah credentials status` under another name, one
     implementation with byte-identical output, and left open whether
     `ah credentials status` keeps its limits table. AL42 gives the verb the
-    WebUI's dense table and its underutilization order. - Option A (proposed): the verb prints the dense table; `ah credentials
-status` keeps its table and badges as the credential-centric view;
-    both stay one reader and one `--json` shape. - Option B: the two stay byte-identical, and the dense table replaces
-    the table of both. - Option C: `ah credentials status` drops its limits table and keeps
-    the badges, `--refresh` and `--history`. **Decided (operator, 2026-11-04): Option A, as
-    built.** The verb prints the dense table, and the credentials status
-    command keeps its table and badges as the credential-centric view; both
-    run through `run_status` with one `--json` shape.
+    WebUI's dense table and its underutilization order.
+    - Option A (proposed): the verb prints the dense table;
+      `ah credentials status` keeps its table and badges as the
+      credential-centric view; both stay one reader and one `--json` shape.
+    - Option B: the two stay byte-identical, and the dense table replaces
+      the table of both.
+    - Option C: `ah credentials status` drops its limits table and keeps
+      the badges, `--refresh` and `--history`.
+
+    **Decided (operator, 2026-11-04): Option A, as built.** The verb prints
+    the dense table, and `ah credentials status` keeps its table and badges
+    as the credential-centric view; both run through `run_status` with one
+    `--json` shape.
 
 23. **Open (AL44, the operator, 2026-10-30): an element of the dashboard the operator questioned.**
     The operator named one element of the dense table as one they do not think should exist ("what
