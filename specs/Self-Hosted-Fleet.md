@@ -95,6 +95,9 @@ Authorization: ApiKey <key>
 - Refresh uses `POST /api/v1/auth/token` with `grant_type=refresh_token`, which
   the OSS server implements for these sessions only.
 - The API key is never written to the session store.
+- A failed exchange prints a fixed message, not the server's prose. For
+  `session_signing_unavailable` it names the server URL, the missing session
+  signing key and the hub-side remedy (`--server-token-key`, `AH_JWT_SECRET`).
 - Without a catalog entry, `ah login --server <URL> --api-key-file <PATH>` works
   and offers to add one.
 

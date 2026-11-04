@@ -41,6 +41,7 @@ fn input(sources: CaptureSources) -> CaptureInput {
             detail: "task list".into(),
         },
         discrepancies: 0,
+        stale_age_ms: None,
     }
 }
 

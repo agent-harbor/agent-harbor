@@ -19,9 +19,18 @@
 //!   the per-user daemon self-enrolls: `enrollments.toml` gains a
 //!   `source = "auto"` row and the server lists the executor as connected.
 //!
-//! Neither test uses a stand-in for the session endpoint: the real server
+//! * `test_login_names_remedy_when_hub_cannot_sign_sessions` — against a
+//!   single-user server with an API key and no session signing key, the
+//!   exchange answers `session_signing_unavailable`; `ah login` prints the
+//!   fixed message naming the hub-side remedy (`--server-token-key`,
+//!   `AH_JWT_SECRET`), not only the error code.
+//!
+//! None of the tests uses a stand-in for the session endpoint: the real server
 //! serves `POST /api/v1/auth/api-key/session`, and the real `ah` binary (through
-//! the harness's invocation-recording shim) does the login.
+//! the harness's invocation-recording shim) does the login. The no-key test
+//! runs the server in-process, because `ah server start` now provisions a
+//! default token-signing key for every API-key hub, so it cannot be started
+//! without one (Self-Hosted-Fleet.md §3.3).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -224,6 +233,68 @@ async fn test_login_catalog_name_against_single_user_server() -> Result<()> {
     assert_eq!(
         after, session_raw,
         "a rejected login must not touch the stored session"
+    );
+
+    harness.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn test_login_names_remedy_when_hub_cannot_sign_sessions() -> Result<()> {
+    let mut log = TestLog::create(
+        SUITE,
+        "test_login_names_remedy_when_hub_cannot_sign_sessions",
+    )?;
+    let tmp = tempfile::tempdir().context("create tempdir")?;
+    let root = canonical_root(&tmp)?;
+
+    // A single-user server with an API key and NO session signing secret. Its
+    // exchange answers `session_signing_unavailable` (503) from the real
+    // handler. The default token-signing key of `ah server start` is not in
+    // play here: this server is in-process.
+    let api_key = format!("test-api-key-{}", uuid::Uuid::new_v4());
+    let harness = RestHarness::start_with_config(
+        Arc::new(TestTaskController::new()),
+        ah_rest_server::ServerConfig {
+            bind_addr: "127.0.0.1:0".parse().context("REST bind addr")?,
+            api_key: Some(api_key.clone()),
+            jwt_secret: None,
+            deployment_mode: DeploymentMode::SingleUser,
+            acp: AcpConfig {
+                enabled: false,
+                bind_addr: "127.0.0.1:0".parse().context("ACP bind addr")?,
+                ..AcpConfig::default()
+            },
+            ..ah_rest_server::ServerConfig::default()
+        },
+    )
+    .await;
+    let server_url = harness.rest_url.clone();
+
+    let user = UserHost::new(&root)?;
+    let _daemon_stop = DaemonStop(&user);
+    add_catalog_entry(&user, SERVER_NAME, &server_url, &api_key, &mut log)?;
+
+    let login = user.run_ah(&["login", "--server", SERVER_NAME, "--json"], &mut log)?;
+    assert!(
+        !login.status.success(),
+        "a login against a hub that cannot sign sessions must fail; {}",
+        log.context()
+    );
+    let stderr = String::from_utf8_lossy(&login.stderr);
+    assert!(
+        stderr.contains(&format!("the server at {server_url} cannot issue sessions")),
+        "the failure must name the server and what it cannot do: {stderr}"
+    );
+    assert!(
+        stderr.contains("--server-token-key") && stderr.contains("AH_JWT_SECRET"),
+        "the failure must name the hub-side remedy: {stderr}"
+    );
+    assert!(
+        !user.pid_file.exists(),
+        "a failed login must not spawn the per-user daemon; {}",
+        log.context()
     );
 
     harness.shutdown();

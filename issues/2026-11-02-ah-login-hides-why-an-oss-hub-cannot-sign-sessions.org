@@ -2,10 +2,11 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-02
   :observed_in: agent-harbor @ fd8227b9eaf (agents); released ah 0.6.16 on nixos-ci-bare-003 against the macbook-2012 fleet hub (0.6.16)
   :area: crates/ah-cli/src/login/api_key.rs, crates/ah-cli/src/login/mod.rs (oauth_error_summary)
+  :evidence: crates/ah-cli/tests/login_api_key_e2e.rs (=test_login_names_remedy_when_hub_cannot_sign_sessions=); unit tests in crates/ah-cli/src/login/api_key.rs (=session_signing_unavailable_names_the_hub_side_remedy=, =unknown_codes_and_bodies_are_not_echoed=)
   :END:
 
 * Observed
@@ -41,17 +42,20 @@
   issue sessions: it has no session signing key. Start it with
   =--server-token-key <path>= (or set =AH_JWT_SECRET=)".
 
-* Remaining (open)
+* Resolved: CLI side
 
-  The CLI does not show the server's explanation. =oauth_error_summary= in
-  =crates/ah-cli/src/login/mod.rs= still keeps only the =error= code, and
-  =api_key.rs= uses it unchanged. Open item: map the exchange's known,
-  server-authored error codes (=session_signing_unavailable=, and any others
-  =api_key_session.rs= returns) to fixed CLI messages in =api_key.rs=. That
-  keeps the general redaction of response bodies and avoids echoing arbitrary
-  server text. A test drives =ah login= against a hub that answers the
-  exchange with this error and asserts that the remedy is named. Not
-  implemented in the change that resolved the server side.
+  The exchange's known error codes now map to fixed CLI messages in
+  =api_key.rs= (=known_exchange_failure=): =session_signing_unavailable= names
+  the server URL, the missing session signing key and the remedy
+  (=--server-token-key <path>=, =AH_JWT_SECRET=); =session_mint_failed= gets
+  its own fixed line. Any other body keeps the redacted
+  =oauth_error_summary=, so no server prose is echoed. Spec:
+  Self-Hosted-Fleet.md §3.1.
+
+  Evidence: =test_login_names_remedy_when_hub_cannot_sign_sessions= drives
+  =ah login= against a single-user server with no signing key and asserts the
+  remedy in its output. It runs the server in-process, because =ah server
+  start= no longer starts without a key. The unit tests cover the mapping.
 
 * Resolved: server side
 

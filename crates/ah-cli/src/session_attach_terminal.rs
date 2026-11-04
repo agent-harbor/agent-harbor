@@ -134,8 +134,10 @@ pub fn current_viewport() -> (u16, u16) {
 pub enum AttachExit {
     /// The user pressed the detach key. The session keeps running.
     Detached,
-    /// The session itself ended.
-    SessionEnded,
+    /// The session itself ended. `status` is the recorded command's exit
+    /// status when the recorder reported one (`None` when it reported the
+    /// unknown-status sentinel, or ended without reporting).
+    SessionEnded { status: Option<u32> },
 }
 
 /// Run an attached terminal over `stream` until the user detaches or the
@@ -198,6 +200,7 @@ where
         }))
     };
 
+    let (exit_tx, exit_rx) = crossbeam_channel::bounded::<u32>(1);
     let follower = tokio::spawn(run_follower_with_options(
         stream,
         FollowerStdio {
@@ -209,6 +212,7 @@ where
             prediction_transport,
             prediction_threshold,
             control_rx: Some(control_rx),
+            exit_status_tx: Some(exit_tx),
             ..FollowerOptions::default()
         },
     ));
@@ -217,7 +221,14 @@ where
         // Detaching wins the race deliberately: if both happen at once, the
         // user pressed a key and deserves to be told what THEY did.
         _ = detach_rx => AttachExit::Detached,
-        _ = follower => AttachExit::SessionEnded,
+        _ = follower => AttachExit::SessionEnded {
+            // The recorder sends its status before it closes the stream, so it
+            // is already in the channel when the follower has finished.
+            status: exit_rx
+                .try_recv()
+                .ok()
+                .filter(|code| *code != ah_passthrough_protocol::UNKNOWN_EXIT_CODE),
+        },
     };
 
     if let Some(task) = input_task {

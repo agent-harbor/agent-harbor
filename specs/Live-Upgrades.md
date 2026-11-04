@@ -301,6 +301,44 @@ spawned from inside an agent's tree (issue
 go through the same path, so no session's command-tree supervisor adopts
 them.
 
+The runner's start, agreed with LU-M3 on 2026-11-04:
+
+1. **One unit per runner generation.** On Linux with a reachable systemd
+   user manager, each runner is a transient service of its own:
+   `systemd-run --user --unit=ah-runner-<session-id>-<runner_generation> --collect`.
+   The generation is part of the name because the old and the new runner of
+   one session run side by side during an agent upgrade (§ Stop and resume
+   step 4).
+2. **The environment goes through a file, not the command line.** The
+   launcher writes the runner's environment to a file in the session's run
+   directory, created `0600` and exclusively (`O_EXCL`). The runner reads it
+   and deletes it before it starts the agent. It is never passed with
+   `systemd-run --setenv`: a unit's properties are readable by every process
+   of the user through `systemctl --user show`, so values such as tokens
+   would leak. The file holds NUL-separated `NAME=value` entries, the format
+   of `/proc/<pid>/environ`, so any value fits, a line break included. A
+   name that cannot be an environment variable name is left out and logged
+   by name, never with its value.
+3. **The fallback is never a bare child of a supervised tree.** Without a
+   reachable user manager the launcher starts the runner with a double fork
+   and `setsid`, but only outside every supervised agent tree. Inside one (a
+   sub-session started by an agent), it asks its session's runner to start
+   it, over the route of OD-6 (`crates/ah-server/src/daemon_spawn_route.rs`).
+   It fails with an error naming the cause if that route is unreachable;
+   until the daemon's `SpawnRunner` exists, that is the only alternative. A
+   double fork there would be adopted by the tree's subreaper and retired
+   with it.
+4. **No spawn variables reach the runner.** The runner's environment drops
+   `AH_DAEMON_SPAWN_SOCKET`, `AH_DAEMON_SPAWN_OWNER_PID` and
+   `AH_DAEMON_SPAWN_PID_FILE`, the recorder-scoped variables
+   (`AH_RECORDER_IPC_SOCKET`, `AH_CMDTRACE_*`) and the preload variables,
+   as a daemon's environment does. The runner then advertises its own route
+   to its agent (`advertise_recorder`).
+5. **The unit is recorded.** The runner's unit name (or, for the fallback,
+   its pid and start time) is written into the session's runner manifest, so
+   the daemon, `ah session stop` and `ai-restore-sessions` can find and stop
+   it without walking a pane's process tree.
+
 The bootstrap is the one case the daemon cannot cover: the first `ah` on a
 host with no daemon running, no systemd user manager and no autostart
 registration. If that first `ah` is outside every supervised tree, it
@@ -369,7 +407,10 @@ person expects the pane to behave as if the agent ran in it:
   `@ah_agent_pid`, so crash respawn (§ Viewer Upgrades) and
   `ai-restore-sessions`, which today walks `pane_pid`'s process tree to find
   the agent, can find the session without the agent being the pane's
-  descendant.
+  descendant. _Amended in LU-M3:_ `@ah_agent_pid` holds the pid of the
+  runner's main process, whose descendant the agent is, not the agent's
+  own pid: the runner is what a restore or a respawn has to find, and the
+  agent's pid changes at every agent restart (§ Stop and resume).
 - **Environment.** The agent's environment is the launcher's, captured
   before the runner forks, so a launch behaves exactly as today.
 

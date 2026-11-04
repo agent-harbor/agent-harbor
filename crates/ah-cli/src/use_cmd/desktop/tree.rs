@@ -5,6 +5,7 @@
 
 #![allow(clippy::disallowed_methods)] // CLI command intentionally prints to stdout/stderr
 
+use ah_core::desktop_input::TreeVerb;
 use ah_domain_types::desktop_protocol::AccessibilityNode;
 use anyhow::Result;
 use clap::Args;
@@ -46,7 +47,8 @@ pub struct TreeArgs {
 
 impl TreeArgs {
     pub async fn run(self) -> Result<()> {
-        let tree = super::provider::fetch_tree(
+        let tree = super::daemon_input::fetch_tree(
+            TreeVerb::Tree,
             self.session.as_deref(),
             self.new_session,
             &self.endpoint,
