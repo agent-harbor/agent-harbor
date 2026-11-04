@@ -50,13 +50,18 @@ pub enum RequestCategory {
     /// `spend.approve` — approve agent-initiated spending, within the person's
     /// envelope.
     SpendApprove,
+    /// `legal.approve` — approve legal sign-off actions: contracts, MSAs/DPAs
+    /// and compliance filings. Never auto-answerable by the Manager (it has no
+    /// consent-boundary flag) and, unlike `spend.approve`, carries no spend
+    /// envelope gate.
+    LegalApprove,
     /// `org.change` — modify `.ah/org/` itself.
     OrgChange,
 }
 
 impl RequestCategory {
     /// Every request category, in spec-table order.
-    pub const ALL: [RequestCategory; 8] = [
+    pub const ALL: [RequestCategory; 9] = [
         RequestCategory::TaskCreate,
         RequestCategory::TaskSteer,
         RequestCategory::FeedbackAnswer,
@@ -64,6 +69,7 @@ impl RequestCategory {
         RequestCategory::RequirementsChange,
         RequestCategory::PublicationApprove,
         RequestCategory::SpendApprove,
+        RequestCategory::LegalApprove,
         RequestCategory::OrgChange,
     ];
 
@@ -77,6 +83,7 @@ impl RequestCategory {
             RequestCategory::RequirementsChange => "requirements.change",
             RequestCategory::PublicationApprove => "publication.approve",
             RequestCategory::SpendApprove => "spend.approve",
+            RequestCategory::LegalApprove => "legal.approve",
             RequestCategory::OrgChange => "org.change",
         }
     }
@@ -92,6 +99,7 @@ impl RequestCategory {
             "requirements.change" => Some(RequestCategory::RequirementsChange),
             "publication.approve" => Some(RequestCategory::PublicationApprove),
             "spend.approve" => Some(RequestCategory::SpendApprove),
+            "legal.approve" => Some(RequestCategory::LegalApprove),
             "org.change" => Some(RequestCategory::OrgChange),
             _ => None,
         }
@@ -105,7 +113,7 @@ mod tests {
     #[test]
     fn every_category_string_round_trips() {
         // The dotted names are the authoritative wire spelling; a round-trip of
-        // all eight guards against a rename drifting from the spec table.
+        // all nine guards against a rename drifting from the spec table.
         let expected = [
             (RequestCategory::TaskCreate, "task.create"),
             (RequestCategory::TaskSteer, "task.steer"),
@@ -114,6 +122,7 @@ mod tests {
             (RequestCategory::RequirementsChange, "requirements.change"),
             (RequestCategory::PublicationApprove, "publication.approve"),
             (RequestCategory::SpendApprove, "spend.approve"),
+            (RequestCategory::LegalApprove, "legal.approve"),
             (RequestCategory::OrgChange, "org.change"),
         ];
         assert_eq!(RequestCategory::ALL.len(), expected.len());
@@ -128,5 +137,44 @@ mod tests {
         assert_eq!(RequestCategory::parse("*"), None);
         assert_eq!(RequestCategory::parse("task.destroy"), None);
         assert_eq!(RequestCategory::parse(""), None);
+    }
+
+    #[test]
+    fn legal_approve_is_a_category_and_serializes_kebab_case() {
+        assert_eq!(
+            RequestCategory::parse("legal.approve"),
+            Some(RequestCategory::LegalApprove)
+        );
+        assert_eq!(RequestCategory::LegalApprove.as_str(), "legal.approve");
+        assert!(RequestCategory::ALL.contains(&RequestCategory::LegalApprove));
+        let json = serde_json::to_string(&RequestCategory::LegalApprove).unwrap();
+        assert_eq!(json, "\"legal-approve\"");
+        let back: RequestCategory = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, RequestCategory::LegalApprove);
+    }
+
+    #[test]
+    fn retired_draft_categories_are_not_in_the_vocabulary() {
+        // Early Workspace-Templates drafts spelled these; the human-approved
+        // resolution rewrote them onto `requirements.change` /
+        // `publication.approve` rather than widening the vocabulary.
+        for s in [
+            "requirements.approve",
+            "release.approve",
+            "legal.change",
+            "legal",
+        ] {
+            assert_eq!(RequestCategory::parse(s), None, "{s} must stay unknown");
+        }
+    }
+
+    #[test]
+    fn all_lists_each_category_once_and_matches_parse() {
+        let mut seen = std::collections::BTreeSet::new();
+        for cat in RequestCategory::ALL {
+            assert!(seen.insert(cat), "duplicate {cat:?} in ALL");
+            assert_eq!(RequestCategory::parse(cat.as_str()), Some(cat));
+        }
+        assert_eq!(seen.len(), 9);
     }
 }

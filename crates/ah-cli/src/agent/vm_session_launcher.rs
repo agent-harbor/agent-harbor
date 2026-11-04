@@ -627,7 +627,15 @@ impl VmSessionCleanupWatchdog {
 
     /// The production spawn, with `executable` standing in for the current
     /// `ah` binary (which, in a unit test, is the test binary itself).
-    #[cfg(test)]
+    ///
+    /// Gated like its one caller,
+    /// `the_cleanup_watchdog_outlives_the_launch_and_is_reaped_after_teardown`,
+    /// which is `#[cfg(target_os = "linux")]`. Under plain `#[cfg(test)]` this
+    /// compiles on macOS with nothing calling it, and the `-D warnings` the
+    /// clippy hook passes turns that dead_code warning into an error -- so no
+    /// commit could be made from a macOS worktree at all. CI never saw it
+    /// because `lint` runs on Linux, where the caller exists.
+    #[cfg(all(test, target_os = "linux"))]
     fn spawning_for_tests(root: PathBuf, parent_pid: u32, executable: PathBuf) -> Self {
         Self {
             root,

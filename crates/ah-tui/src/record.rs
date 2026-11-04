@@ -7247,14 +7247,27 @@ async fn setup_recorder_ipc_socket(
         .context("Failed to allocate recorder IPC endpoint")?;
     let socket_path = scoped_socket_path.path().to_path_buf();
 
+    // A daemon an `ah` command in the agent's tree would start must not join
+    // the tree, whose supervisor retires it with the session: this recorder,
+    // outside the tree, starts its own daemon on such a command's behalf
+    // (`ah_server::daemon_spawn_route`, specs/Live-Upgrades.md OD-6).
+    let daemon_spawner = ah_recorder::ipc::DaemonSpawner(std::sync::Arc::new(|| {
+        ah_server::client::spawn_daemon_for_session_tree(&recording_daemon_ensure_options())
+            .map_err(|error| format!("{error:#}"))
+    }));
     let ipc_config = IpcServerConfig {
         socket_path: socket_path.clone(),
+        daemon_spawner: Some(daemon_spawner),
     };
 
     // Set environment variable so external commands know how to connect
     env::set_var(
         "AH_RECORDER_IPC_SOCKET",
         socket_path.to_string_lossy().to_string(),
+    );
+    ah_server::daemon_spawn_route::advertise_recorder(
+        &socket_path,
+        &daemon_pid_file_path_for_recording(),
     );
 
     // Start IPC server
@@ -14591,6 +14604,14 @@ mod recorder_ipc_socket_tests {
 
         let _socket_dir = EnvGuard::set_path("AH_SOCKET_DIR", socket_base);
         let _recorder_socket_env = EnvGuard::preserve("AH_RECORDER_IPC_SOCKET");
+        // The setup also advertises the daemon spawn route
+        // (`ah_server::daemon_spawn_route`); keep it out of the test process.
+        let _spawn_route_env = [
+            ah_server::daemon_spawn_route::SPAWN_SOCKET_ENV,
+            ah_server::daemon_spawn_route::SPAWN_OWNER_PID_ENV,
+            ah_server::daemon_spawn_route::SPAWN_PID_FILE_ENV,
+        ]
+        .map(EnvGuard::preserve);
         let current_byte_offset = Arc::new(AtomicU64::new(0));
         let setup_result = setup_recorder_ipc_socket(current_byte_offset).await;
         if let Err(error) = setup_result.as_ref() {

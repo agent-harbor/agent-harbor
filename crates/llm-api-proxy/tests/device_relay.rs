@@ -657,9 +657,8 @@ impl LateForwarder {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             tokio::time::sleep(delay).await;
-            let listener = TcpListener::bind(("127.0.0.1", port))
-                .await
-                .expect("bind the forwarder's port");
+            let listener =
+                TcpListener::bind(("127.0.0.1", port)).await.expect("bind the forwarder's port");
             while let Ok((mut device, _)) = listener.accept().await {
                 counter.fetch_add(1, Ordering::SeqCst);
                 tokio::spawn(async move {
@@ -686,8 +685,7 @@ impl LateForwarder {
 /// which Claude Code reports as `ERR_PROXY_TUNNEL`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn device_relay_rides_out_a_proxy_listener_that_is_down_for_a_moment() {
-    let mut log =
-        TestLog::new("device_relay_rides_out_a_proxy_listener_that_is_down_for_a_moment");
+    let mut log = TestLog::new("device_relay_rides_out_a_proxy_listener_that_is_down_for_a_moment");
     let work = tempfile::tempdir().expect("tempdir");
     let mut provider = ProviderSim::start(work.path()).await;
     let (setup, proxy, ca_path, session) =

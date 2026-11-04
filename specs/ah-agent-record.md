@@ -1218,6 +1218,16 @@ that moment has dropped off too. Reaching the cap therefore only discards the ol
 viewer keeps following the agent's screen, scrolling and `End` keep working,
 and input that reaches the agent shows on screen for the life of the session.
 
+Replay for `branch-points` (3) follows the same rule: it replays the
+recording through a `TerminalState` with the live recorder's cap, walks the
+held lines in the absolute numbering, and prints each moment immediately
+before the line it was recorded at, so a moment recorded after the cap is
+printed next to its own line's text. A moment whose line has dropped off the
+top is not lost: it is printed before the oldest held line, ahead of every
+line, in recording order, and its `line` field in the JSON, Markdown and CSV
+output still reports the absolute line it was recorded at (1-based in
+Markdown and CSV).
+
 ---
 
 ## 8. Snapshot IPC

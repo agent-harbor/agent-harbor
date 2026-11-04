@@ -1737,7 +1737,7 @@ jobs:
       # Same step and same measured 21.3 min of uncached preparation as
       # `test-rust-windows`; 50 stays inside this job's 120 min budget.
       - name: Set up the Reprobuild dev environment
-        timeout-minutes: 50
+        timeout-minutes: 75
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: reprobuild
@@ -2024,15 +2024,26 @@ jobs:
       # the issue file). That leaves ~9 min, in which the witness `repro exec`
       # writes 0 bytes to stdout and does not return.
       #
-      # 60 min keeps the cap well inside the 240 min job budget while giving
-      # the witness a real window, so the step reports the witness's verdict
-      # rather than the clock. See
+      # Run 41657925477 measured the rest of it. Shard 3/3 *passed this step*
+      # in 51.4 min -- the first time it has ever passed -- and went five
+      # steps further than any Windows shard had before (the pinned-CLI check,
+      # sibling junctions and JS dependencies all succeeded) until the matrix
+      # cancelled it because its siblings had failed. So the step divides into
+      # ~22 min of uncached preparation (`ready in 1344.4s` there) plus ~29
+      # min of witness, and 30 never had room for either half.
+      #
+      # Shards 1/3 and 2/3 stopped at 60.1 min in that same run: two shards
+      # racing each other need more than the ~51 min the one that ran with
+      # less contention took. 90 min covers that and still leaves 150 of the
+      # 240 min job budget for the tests themselves. The point is unchanged --
+      # the step should report the witness's verdict rather than the clock --
+      # and 3/3 shows that it can. See
       # issues/2026-10-10-windows-ci-test-shards-never-reach-their-test-step.org,
       # which also records the second, independent blocker this run surfaced:
       # Strawberry Perl is absent, so the build fails in openssl-sys once it
       # reaches ah-local-db.
       - name: Set up the Reprobuild dev environment
-        timeout-minutes: 60
+        timeout-minutes: 90
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: reprobuild

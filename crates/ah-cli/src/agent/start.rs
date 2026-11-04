@@ -8606,11 +8606,24 @@ impl AgentStartArgs {
             }
         }
 
-        // Prepend the directory containing the current `ah` binary to PATH so
-        // agent child processes and their scripts can invoke `ah` subcommands.
+        // Agent child processes and their scripts must be able to invoke
+        // `ah` subcommands. When PATH already reaches this build through a
+        // link (the Home Manager profile), the agent keeps that route and
+        // loses the store directories that pin this build (the Nix wrapper
+        // prepends its own): after the host upgrades, the link reaches the
+        // host's current `ah` (issue
+        // 2026-11-02-an-agent-session-keeps-calling-the-ah-it-was-launched-with-after-the-host-upgrades).
+        // Otherwise the directory of the running `ah` is prepended, as before.
         if let Ok(exe) = std::env::current_exe() {
-            if let Some(exe_dir) = exe.parent() {
-                std::env::set_var("PATH", prepend_path_var("PATH", exe_dir));
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let identity = crate::daemon::identity_executable().ok();
+            match path_reaching_ah_through_a_link(&path, &exe, identity.as_deref()) {
+                Some(unpinned) => std::env::set_var("PATH", unpinned),
+                None => {
+                    if let Some(exe_dir) = exe.parent() {
+                        std::env::set_var("PATH", prepend_path_var("PATH", exe_dir));
+                    }
+                }
             }
         }
 
@@ -19041,6 +19054,38 @@ fn propagate_raw_connect_redirect_env(mut config: AgentLaunchConfig) -> AgentLau
     }
 
     config
+}
+
+/// `path` (a `PATH` value) without the entries that pin this build, if
+/// another entry reaches it through a link; `None` when none does.
+///
+/// This build is `exe` (the running binary) or `identity` (`AH_BIN`, the Nix
+/// wrapper that execs it). An entry pins it when its `ah` is this build and
+/// the entry itself is a fixed directory (its canonical path is itself, as a
+/// store path is). An entry reaches it through a link when its `ah` is this
+/// build but the entry is not fixed (`~/.nix-profile/bin`), so it follows the
+/// link when the host moves it.
+fn path_reaching_ah_through_a_link(
+    path: &std::ffi::OsStr,
+    exe: &Path,
+    identity: Option<&Path>,
+) -> Option<std::ffi::OsString> {
+    let this_build: Vec<PathBuf> = [Some(exe), identity]
+        .into_iter()
+        .flatten()
+        .filter_map(|candidate| candidate.canonicalize().ok())
+        .collect();
+    let is_this_build =
+        |dir: &Path| dir.join("ah").canonicalize().is_ok_and(|ah| this_build.contains(&ah));
+    let is_fixed =
+        |dir: &Path| dir.is_absolute() && dir.canonicalize().is_ok_and(|real| real == dir);
+    let entries: Vec<PathBuf> = std::env::split_paths(path).collect();
+    let reaches_through_a_link = entries.iter().any(|dir| is_this_build(dir) && !is_fixed(dir));
+    if !reaches_through_a_link {
+        return None;
+    }
+    let unpinned = entries.into_iter().filter(|dir| !(is_this_build(dir) && is_fixed(dir)));
+    std::env::join_paths(unpinned).ok()
 }
 
 /// Merge a shim path into an existing preload variable, avoiding duplicates.

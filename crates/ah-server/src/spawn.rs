@@ -112,11 +112,41 @@ pub fn spawn_detached(
 /// waits for it on the caller's thread, and on Unix it hands the child to a
 /// reaper thread so that it does not stay a zombie once it exits (see
 /// [`DetachedChild`]).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn spawn_detached_with_output(
     args: Vec<OsString>,
     env: Vec<(OsString, OsString)>,
     output: DetachedOutput,
+) -> Result<DetachedChild> {
+    spawn_detached_inner(args, env, output, InheritEnv::Yes)
+}
+
+/// [`spawn_detached`] with exactly `env` as the child's environment (still
+/// without the recorder-scoped variables), inheriting nothing from this
+/// process. For a spawn whose inherited environment belongs to another build
+/// (`crate::current_build::CurrentBuild::daemon_spawn`).
+#[cfg(any(unix, windows))]
+pub fn spawn_detached_exact_env(
+    args: Vec<OsString>,
+    env: Vec<(OsString, OsString)>,
+) -> Result<DetachedChild> {
+    spawn_detached_inner(args, env, DetachedOutput::DaemonLogFile, InheritEnv::No)
+}
+
+/// Whether a detached child starts from this process's environment.
+#[cfg(any(unix, windows))]
+#[derive(Clone, Copy)]
+enum InheritEnv {
+    Yes,
+    No,
+}
+
+#[cfg(unix)]
+fn spawn_detached_inner(
+    args: Vec<OsString>,
+    env: Vec<(OsString, OsString)>,
+    output: DetachedOutput,
+    inherit: InheritEnv,
 ) -> Result<DetachedChild> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
@@ -130,7 +160,7 @@ pub fn spawn_detached_with_output(
     for arg in iter {
         cmd.arg(arg);
     }
-    configure_detached_daemon_env(&mut cmd, env);
+    configure_detached_daemon_env(&mut cmd, env, inherit);
     cmd.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
 
     unsafe {
@@ -146,10 +176,11 @@ pub fn spawn_detached_with_output(
 /// See the Unix variant for why the [`DetachedChild`] is returned. Windows has
 /// no zombie state, so dropping it only closes the process handle.
 #[cfg(windows)]
-pub fn spawn_detached_with_output(
+fn spawn_detached_inner(
     args: Vec<OsString>,
     env: Vec<(OsString, OsString)>,
     output: DetachedOutput,
+    inherit: InheritEnv,
 ) -> Result<DetachedChild> {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
@@ -173,7 +204,7 @@ pub fn spawn_detached_with_output(
     for arg in iter {
         cmd.arg(arg);
     }
-    configure_detached_daemon_env(&mut cmd, env);
+    configure_detached_daemon_env(&mut cmd, env, inherit);
     cmd.stdin(Stdio::null())
         .stdout(stdout)
         .stderr(stderr)
@@ -276,6 +307,14 @@ pub fn spawn_detached_with_output(
     anyhow::bail!("ah-daemon spawn_detached is not supported on this platform")
 }
 
+#[cfg(not(any(unix, windows)))]
+pub fn spawn_detached_exact_env(
+    _args: Vec<OsString>,
+    _env: Vec<(OsString, OsString)>,
+) -> Result<DetachedChild> {
+    anyhow::bail!("ah-daemon spawn_detached is not supported on this platform")
+}
+
 /// The file a detached daemon spawned from `args` will have its stderr
 /// redirected into, if any.
 ///
@@ -308,9 +347,17 @@ fn stderr_for_log_file(args: &[OsString]) -> Result<std::process::Stdio> {
 }
 
 #[cfg(any(unix, windows))]
-fn configure_detached_daemon_env(cmd: &mut std::process::Command, env: Vec<(OsString, OsString)>) {
+fn configure_detached_daemon_env(
+    cmd: &mut std::process::Command,
+    env: Vec<(OsString, OsString)>,
+    inherit: InheritEnv,
+) {
     cmd.env_clear();
-    cmd.envs(sanitized_detached_daemon_env(std::env::vars_os(), env));
+    let inherited: Vec<(OsString, OsString)> = match inherit {
+        InheritEnv::Yes => std::env::vars_os().collect(),
+        InheritEnv::No => Vec::new(),
+    };
+    cmd.envs(sanitized_detached_daemon_env(inherited, env));
 }
 
 #[cfg(any(unix, windows))]
@@ -333,6 +380,11 @@ fn is_recorder_scoped_env_key(key: &OsStr) -> bool {
         || matches!(
             key.as_ref(),
             "AH_RECORDER_IPC_SOCKET"
+                // The daemon is outside every session: the sessions it
+                // launches advertise their own spawn route.
+                | "AH_DAEMON_SPAWN_SOCKET"
+                | "AH_DAEMON_SPAWN_OWNER_PID"
+                | "AH_DAEMON_SPAWN_PID_FILE"
                 | "LD_PRELOAD"
                 | "DYLD_INSERT_LIBRARIES"
                 | "STACKABLE_HOOKS_LOG"

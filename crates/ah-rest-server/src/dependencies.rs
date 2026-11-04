@@ -4792,6 +4792,11 @@ impl DefaultServerDependencies {
                 }
                 _ => Arc::new(crate::data_access::LogAlerts),
             };
+        // The UI credential store carries the WebUI password sign-in (§3.9), whose
+        // hash lives beside the daemon database.
+        let ui_auth = Arc::new(crate::data_auth::UiAuth::with_password_file(
+            config.webui_password_path.clone(),
+        ));
         let step_up_factors = match &config.step_up_factors_path {
             Some(path) => crate::data_access::step_up::StepUpFactorStore::open(path.clone()),
             None => crate::data_access::step_up::StepUpFactorStore::in_memory(),
@@ -4924,7 +4929,7 @@ impl DefaultServerDependencies {
             daemon_channels: Default::default(),
             session_presence: Default::default(),
             sdk_tokens,
-            ui_auth: Default::default(),
+            ui_auth,
             data_access,
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
             workspace_events: Default::default(),

@@ -560,6 +560,11 @@ pub struct ServerConfig {
     /// memory only (`crate::data_access::step_up::StepUpFactorStore`).
     pub step_up_factors_path: Option<PathBuf>,
 
+    /// The owner-only file that holds the hash of the WebUI sign-in password
+    /// (Self-Hosted-Fleet §3.9, step 2a; `crate::webui_password`). `None`: no
+    /// password can be set, so password sign-in is refused.
+    pub webui_password_path: Option<PathBuf>,
+
     /// SDS10: where the endpoint brokers resolve an endpoint's credential
     /// reference (`vault:<name>`). `None` uses the vault beside
     /// [`ServerConfig::credential_registry`], unlocked with
@@ -1267,6 +1272,7 @@ impl Default for ServerConfig {
             history_store_reader: None,
             endpoint_approval_timeout: crate::endpoint_brokers::DEFAULT_APPROVAL_TIMEOUT,
             step_up_factors_path: None,
+            webui_password_path: None,
             event_storage_policy: EventStoragePolicy::default(),
             recordings_dir: None,
             index_recordings_on_upload: false,
