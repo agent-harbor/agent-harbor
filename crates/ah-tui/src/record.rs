@@ -9128,8 +9128,12 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     let hook_feed = feed_tx.clone();
     let hook_events = event_forwarder.as_ref().map(|sink| sink.sender());
     let hook_stop = session_watcher_stop.clone();
+    let hook_observability = activity_observability(args.agent_software.as_deref());
     let hook_task = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(100));
+        // The session's activity record, fed by the hook events (LU-M5): the turn
+        // boundaries and the parks the hooks report.
+        let mut activity = ah_agent_activity::ActivityTracker::new(hook_observability);
         loop {
             tokio::select! {
                 _ = tick.tick() => if hook_stop.load(std::sync::atomic::Ordering::SeqCst) { break; },
@@ -9150,6 +9154,33 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                             result = forward_passthrough_activity(&hook_feed, hook_events.as_ref(), event).await;
                             if result.is_err() {
                                 break;
+                            }
+                        }
+                        activity.apply(if awaiting_input {
+                            ah_agent_activity::Signal::Parked(ah_agent_activity::ParkKind::TurnEnded)
+                        } else {
+                            ah_agent_activity::Signal::TurnStarted
+                        });
+                        if awaiting_input {
+                            let snapshot = ah_agent_activity::snapshot_json(activity.record());
+                            let event = SessionEvent::session_activity_observation(
+                                ah_agent_activity::SNAPSHOT_EVENT,
+                                snapshot,
+                                now,
+                            );
+                            if let Err(error) = forward_passthrough_activity(&hook_feed, hook_events.as_ref(), event).await {
+                                warn!(%error, "Failed to forward the activity snapshot");
+                            }
+                        }
+                        for discrepancy in activity.take_discrepancies() {
+                            let payload = serde_json::to_string(&discrepancy).unwrap_or_default();
+                            let event = SessionEvent::session_activity_observation(
+                                ah_agent_activity::DISCREPANCY_EVENT,
+                                payload,
+                                now,
+                            );
+                            if let Err(error) = forward_passthrough_activity(&hook_feed, hook_events.as_ref(), event).await {
+                                warn!(%error, "Failed to forward an activity discrepancy");
                             }
                         }
                         let response = match result {
@@ -18194,4 +18225,15 @@ mod native_session_lease_tests {
             plans.push(plan);
         }
     }
+}
+
+/// The observability of the agent a recording names, from its live-upgrade
+/// declaration. An agent the spec does not name observes nothing, so its
+/// checkpoint is never reached on a guess (LU-M5).
+fn activity_observability(agent_software: Option<&str>) -> ah_agent_activity::Observability {
+    agent_software
+        .and_then(ah_agent_activity::declaration_for_software)
+        .map_or_else(ah_agent_activity::Observability::none, |declaration| {
+            declaration.observability
+        })
 }

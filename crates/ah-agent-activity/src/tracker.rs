@@ -89,6 +89,18 @@ pub struct Observability {
 }
 
 impl Observability {
+    /// No class is observed: the shape of an agent nothing is known about.
+    pub fn none() -> Self {
+        Self {
+            tool_executions: false,
+            sub_agents: false,
+            watchers: false,
+            background: false,
+            schedules: false,
+            queued_input: false,
+        }
+    }
+
     /// Every class is observed. The shape a fully instrumented agent has.
     pub fn all() -> Self {
         Self {
@@ -147,6 +159,12 @@ impl ActivityTracker {
     /// The discrepancies logged so far, in the order they were seen.
     pub fn discrepancies(&self) -> &[ActivityDiscrepancy] {
         &self.discrepancies
+    }
+
+    /// Returns the discrepancies logged since the last call, and forgets them, so
+    /// each is written once.
+    pub fn take_discrepancies(&mut self) -> Vec<ActivityDiscrepancy> {
+        std::mem::take(&mut self.discrepancies)
     }
 
     /// Applies one observation.
