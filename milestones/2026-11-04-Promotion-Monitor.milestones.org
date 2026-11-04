@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: PMON-M1 on high-mem-server (phase model over recorded forge fixtures). In parallel, the operator reviews PMON-M0's spec entries.
+  :next_steps: PMON-M1 then PMON-P1 on high-mem-server: StoryBook prototypes for the operator's review before PMON-M2 builds the live panel. PMON-M0's spec entries go to the operator with the first prototypes.
   :last_updated: 2026-11-04
   :current_milestone: PMON-M1
   :executive_summary: Planned. A Plugin-Framework UI plugin that shows, per repository, where its agents -> dev promotion stands and which session owns it; later contributed by the agents-branch-workflow practice.
@@ -70,12 +70,15 @@
   =fleet-campaign capacity <host>= and free disk first):
   | Host            | Milestones, in order                     | Why                                                        |
   |-----------------+------------------------------------------+------------------------------------------------------------|
-  | high-mem-server | PMON-M1, PMON-M2, PMON-M3, PMON-M4       | Linux, disk for the Rust TUI tests; reaches the fleet hub  |
+  | high-mem-server | PMON-M1, PMON-P1, PMON-M2, PMON-M3, PMON-M4 | Linux, disk for the Rust TUI tests; reaches the fleet hub  |
 
   Cross-host ordering: before starting a milestone, pull this file and check
   that its =:depends_on:= milestones are =completed=.
 
   External steps, named in advance:
+  - The operator approved the development on 2026-11-04 and gives detailed
+    feedback on the first prototypes (PMON-P1). PMON-M2 does not start until
+    that feedback is recorded in PMON-P1.
   - The operator approves PMON-M0's Spec Changes entries. PMON-M1 to PMON-M4
     build the ad-hoc plugin and do not wait for that approval (operator
     direction above). PMON-M5 does.
@@ -140,10 +143,48 @@
     - dotfiles =bin/promotion-status= (=classify=, =REPO_FIELDS=): the reference.
     - =metacraft-dev-guidelines/policies/how-to-promote-agents-to-dev.md=: the procedure the phases follow.
 
-** PMON-M2: Panel on the WebUI and the TUI
+** PMON-P1: StoryBook prototypes for the operator's review
    :PROPERTIES:
    :status: planned
    :depends_on: PMON-M1
+   :complexity: medium
+   :END:
+
+   Operator direction (2026-11-04): schedule the first prototypes early, as
+   StoryBook stories the operator can comment on, and refine from that
+   feedback before the live panel is built.
+
+*** Deliverables
+    - [ ] Stories under =webui/app/src/stories/promotion-monitor/= that mount the plugin's real web rendering (the HTML its =renderWeb= produces, inside the same box =LivePluginPanels= gives a panel) over fixture state, never a re-implementation of the panel in the story.
+    - [ ] Stories of the TUI rendering: the plugin's ANSI frames for the Analytics band, shown through =@xterm/xterm= at the band's sizes (narrow, wide).
+    - [ ] Fixture state from the real campaign: the =promotion-status --json= snapshot of 2026-11-04 (83 repositories, every phase present), plus hand-made states only where no capture shows one: empty, loading, forge error, a hub that is unreachable, and an 80+ repository overflow.
+    - [ ] Inbox item cards (PMON-M3's conditions) as stories, with their texts.
+    - [ ] Both colour themes the WebUI has, and the existing design tokens and panel styles; no hard-coded colours or sizes.
+    - [ ] StoryBook served from high-mem-server on a fixed LAN port in its own tmux window (=promotion-monitor-storybook=), and a capture matrix from =just webui-screenshot-stories= for the stories, for the operator's comments.
+    - [ ] The operator's feedback recorded in this milestone's Implementation Details, each item applied or answered, and the review repeated until the operator approves. The milestone stays =partially_completed= until then.
+
+*** Verification
+    - test_name: just webui-storybook-build
+      file: Justfile
+      description: The static StoryBook build succeeds with the new stories.
+      status: pending
+    - test_name: promotion-monitor stories render the plugin's own output
+      file: webui/app/src/stories/promotion-monitor/
+      description: Each story's DOM comes from the plugin's renderWeb output for its fixture (a test renders a story and compares it with renderWeb's HTML for the same state).
+      status: pending
+      falsifying_mutation: A story that hard-codes its table instead of calling renderWeb fails the comparison.
+
+*** Manual steps required
+    - The operator reviews the stories and the capture matrix and comments; the manager relays the comments into the session.
+
+*** Modules to Study & Entry Points
+    - =webui/app/.storybook/=, =webui/app/src/stories/= (existing stories), =scripts/webui-storybook-dev.sh=, =webui/app/scripts/capture-storybook-screenshots.ts=.
+    - =webui/app/src/components/plugins/LivePluginPanels.tsx=: the panel box the stories reuse.
+
+** PMON-M2: Panel on the WebUI and the TUI
+   :PROPERTIES:
+   :status: planned
+   :depends_on: PMON-M1 PMON-P1
    :complexity: medium
    :END:
 
