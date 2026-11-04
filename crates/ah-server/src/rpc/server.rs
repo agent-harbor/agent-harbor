@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ah_core::control_plane_wire::{
     CleanupArenaWorkspaceResponse, CleanupWorkspaceResponse, ClearTaskResponse, ControlRequest,
-    ControlResponse, DesktopGrantsRequest, DesktopGrantsResponse, DesktopRequest, DesktopResponse,
+    ControlResponse, DesktopGrantsRequest, DesktopGrantsResponse, DesktopRequest,
+    DesktopRequestGrantRequest, DesktopRequestGrantResponse, DesktopResponse,
     GetFleetTargetsResponse, GetInitialTasksResponse, GetRemoteSessionsResponse,
     GetServerConnectionsResponse, LaunchCommandsResponse, LaunchTaskResponse,
     MintDesktopCapabilityRequest, MintDesktopCapabilityResponse, MintSessionCapabilityRequest,
@@ -833,6 +834,50 @@ fn answer_desktop_grants(
     }
 }
 
+/// GA8 / DMI-AREQ1: raise the OS prompt for one grant, for the user's own
+/// client only. The daemon makes the request, so the OS attributes the grant to
+/// the daemon's identity whatever process asked.
+fn answer_desktop_request_grant(
+    request: &DesktopRequestGrantRequest,
+    control_peer: &ControlPeer,
+) -> DesktopRequestGrantResponse {
+    let refuse = |error: String| DesktopRequestGrantResponse {
+        request_id: request.request_id,
+        ok: false,
+        outcome: Vec::new(),
+        error: error.into_bytes(),
+    };
+    let facts = crate::desktop_input::PeerFacts::of_peer(&control_peer.peer, control_peer.attested);
+    match crate::desktop_input::classify(&facts) {
+        Ok(crate::desktop_input::Caller::User) => {}
+        Ok(crate::desktop_input::Caller::Agent) => {
+            return refuse("the grant prompt is for the user's own client".to_string());
+        }
+        Err(refusal) => return refuse(refusal.message),
+    }
+    let Some(grant) = std::str::from_utf8(&request.grant)
+        .ok()
+        .and_then(ah_core::desktop_input::Grant::parse)
+    else {
+        return refuse("the grant is not one of accessibility or screen-recording".to_string());
+    };
+    let Some(service) = control_peer.desktop.as_ref() else {
+        return refuse(crate::desktop_input::backend_unavailable().message);
+    };
+    let outcome = service.request_grant(grant);
+    tracing::info!(
+        grant = grant.as_str(),
+        outcome = outcome.as_str(),
+        "desktop grant prompt requested by the user's client"
+    );
+    DesktopRequestGrantResponse {
+        request_id: request.request_id,
+        ok: true,
+        outcome: outcome.as_str().as_bytes().to_vec(),
+        error: Vec::new(),
+    }
+}
+
 /// GA7 / DMI-AREQ1: mint a desktop capability for a sandboxed caller, for the
 /// user's own client only (the `MintSessionCapability` pattern).
 fn mint_desktop_capability(
@@ -1144,6 +1189,11 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
         if let ControlRequest::DesktopGrants(r) = &req {
             let response = answer_desktop_grants(r, &control_peer);
             send(&writer, ControlResponse::DesktopGrants(response)).await;
+            continue;
+        }
+        if let ControlRequest::DesktopRequestGrant(r) = &req {
+            let response = answer_desktop_request_grant(r, &control_peer);
+            send(&writer, ControlResponse::DesktopRequestGrant(response)).await;
             continue;
         }
         if let ControlRequest::MintDesktopCapability(r) = &req {
@@ -1584,6 +1634,7 @@ fn steering_request(req: &ControlRequest) -> Option<(u64, SteeringKind)> {
         // session-steering rule; the three are answered before the dispatcher.
         ControlRequest::Desktop(_)
         | ControlRequest::DesktopGrants(_)
+        | ControlRequest::DesktopRequestGrant(_)
         | ControlRequest::MintDesktopCapability(_) => None,
         // Per-connection state: the subscription ids live in this
         // connection's own `SessionSubscriptions`, so a peer can only cancel
@@ -2360,6 +2411,18 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
                     ok: false,
                     grants_json: Vec::new(),
                     error: b"the grant status is answered by the connection loop".to_vec(),
+                }),
+            )
+            .await;
+        }
+        ControlRequest::DesktopRequestGrant(r) => {
+            send(
+                &writer,
+                ControlResponse::DesktopRequestGrant(DesktopRequestGrantResponse {
+                    request_id: r.request_id,
+                    ok: false,
+                    outcome: Vec::new(),
+                    error: b"grant prompts are raised by the connection loop".to_vec(),
                 }),
             )
             .await;
