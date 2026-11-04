@@ -4594,6 +4594,27 @@ test-server-socket-cleanup-musl:
 test-background-linux-dbus binary:
     python3 "{{root-dir}}/tests/background_linux_dbus_runtime.py" "{{binary}}"
 
+# Exercise Linux runtime closure assembly/staging with real GTK/fontconfig ELF.
+test-linux-background-package:
+    @python3 "{{root-dir}}/tests/linux_background_package_test.py"
+
+# Focused GUI resolver/lifecycle checks for the packaged Background Process.
+test-background-process-gui:
+    cd electron-app && yarn exec playwright test --project=unit src/main/__tests__/background-process.test.ts
+
+# Actual AppImage, isolated headless desktop/session bus and real Waybar tray host.
+test-linux-appimage-background image:
+    @python3 "{{root-dir}}/tests/linux_appimage_background_smoke.py" "{{image}}"
+
+# The actual portable helper registers its tray with no Nix store or host libs.
+test-linux-background-runtime package:
+    @python3 "{{root-dir}}/tests/linux_appimage_background_smoke.py" --helper-package "{{package}}"
+
+# Inspect and execute the real helper payload from each built Linux installer.
+[positional-arguments]
+test-linux-background-artifacts package appimage deb rpm:
+    @python3 "{{root-dir}}/tests/linux_background_artifacts.py" "$@"
+
 # Validate that CI collects Nix store garbage only when the runner is short of space.
 test-ci-reclaim-nix-store:
     @"{{root-dir}}/tests/ci-reclaim-nix-store-test"
@@ -7927,7 +7948,9 @@ build-electron-linux-x64: electron-build-webui build-cli-linux-x64
     # (and its @agent-harbor/rest-client import), which resolve through their
     # package `exports` to dist/ — absent on a fresh checkout.
     cd electron-app && yarn generate-build-info && yarn build:libs && yarn vite build
-    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true USE_SYSTEM_MKSQUASHFS=true yarn electron-builder --publish never --linux --x64
+    # Explicit formats keep CLI architecture selection authoritative; a bare
+    # --linux lets the YAML target list re-add every configured architecture.
+    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true USE_SYSTEM_MKSQUASHFS=true yarn electron-builder --publish never --linux AppImage deb rpm --x64
     @echo "Linux x64 packages built in electron-app/release/"
 
 # Inspect or stage the exact portable outputs consumed by the x64 installer.
@@ -7948,7 +7971,7 @@ build-electron-linux-arm64: electron-build-webui build-cli-linux-arm64
     # (and its @agent-harbor/rest-client import), which resolve through their
     # package `exports` to dist/ — absent on a fresh checkout.
     cd electron-app && yarn generate-build-info && yarn build:libs && yarn vite build
-    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true USE_SYSTEM_MKSQUASHFS=true yarn electron-builder --publish never --linux --arm64
+    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true USE_SYSTEM_MKSQUASHFS=true yarn electron-builder --publish never --linux AppImage deb rpm --arm64
     @echo "Linux arm64 packages built in electron-app/release/"
 
 # Build Electron for Linux without building CLI binaries
@@ -8127,26 +8150,17 @@ build-ai-agents-darwin:
 # Build CLI binaries for Linux (both architectures)
 # Note: Cross-compilation from macOS requires appropriate toolchains
 # Output: target/{x86_64,aarch64}-unknown-linux-gnu/release/{ah,ah-fs-snapshots-daemon,llm-api-proxy}
-build-cli-linux:
-    @echo "Building CLI binaries for Linux x64..."
-    cargo build --release --target x86_64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
-    @echo "Building CLI binaries for Linux arm64..."
-    cargo build --release --target aarch64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
-    @echo "CLI binaries built:"
-    @echo "  target/x86_64-unknown-linux-gnu/release/ah"
-    @echo "  target/x86_64-unknown-linux-gnu/release/ah-fs-snapshots-daemon"
-    @echo "  target/x86_64-unknown-linux-gnu/release/llm-api-proxy"
-    @echo "  target/aarch64-unknown-linux-gnu/release/ah"
-    @echo "  target/aarch64-unknown-linux-gnu/release/ah-fs-snapshots-daemon"
-    @echo "  target/aarch64-unknown-linux-gnu/release/llm-api-proxy"
+build-cli-linux: build-cli-linux-x64 build-cli-linux-arm64
 
 # Build CLI binaries for Linux x64 only
 build-cli-linux-x64:
     cargo build --release --target x86_64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
+    bash "{{root-dir}}/scripts/stage-linux-cli-binaries.sh" x64
 
 # Build CLI binaries for Linux arm64 only
 build-cli-linux-arm64:
     cargo build --release --target aarch64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
+    bash "{{root-dir}}/scripts/stage-linux-cli-binaries.sh" arm64
 
 # Build CLI binaries for Windows x64
 # Output: target/x86_64-pc-windows-msvc/release/
