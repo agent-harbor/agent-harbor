@@ -2111,8 +2111,8 @@ same meaning in each. `--launched-by` and `--executor` are defined once, in the
 
 ```text
 ah session complete <SESSION_ID>...
-ah session prompt <SESSION_ID> --prompt-id <PROMPT_ID> --select <N|LABEL>
-ah session prompt <SESSION_ID> --prompt-id <PROMPT_ID> --keys <KEY>...
+ah session prompt <SESSION_ID> --answer <OPTION_ID> [--text <TEXT>]
+ah session prompt <SESSION_ID> --keys <KEY>... --question <QUESTION_ID>
 ```
 
 `complete` marks an `ended` session complete (the `session.complete` grant for a human; for
@@ -2121,18 +2121,21 @@ its attention ends, it leaves the standard views at once, and the reaper is told
 has finished. It destroys nothing and `ah session resume` reverses it; an ended session
 otherwise leaves the standard views after `view_clear_after`
 ([Fleet-Monitoring.md](../Fleet-Monitoring.md) § After a session ends). A refused call changes nothing and exits 3; the exit-status tables are in Fleet-Monitoring.md § The command.
-`prompt --select|--keys` answers a modal menu a text prompt cannot dismiss.
-`--prompt-id` is required and is the `p=` token the monitor line (or `ah session show`)
-printed; this is not the `--prompt <TEXT>` of the resume and summarize forms.
-`--select` picks an option by number or label and the daemon works out the key sequence
-from the live highlight; `--keys` takes only cursor-independent keys (`Escape` or one
-printable character). The daemon on the session's executor sends keys only if the prompt
-on screen now has the named id, checks before every key under the session's input lock
-(which an attached person's input also takes), and otherwise sends nothing, prints the
-current prompt with its new id and exits with status 3. Like the failed-prompt case
-above it prints the reason on stderr. It needs driver permission and is recorded with
-the caller. `--since` on `ah agent monitor` takes a cursor a monitor line carried, beside
-the event id `ah inbox watch --since` takes.
+`prompt --answer` answers a question or modal menu a text prompt cannot dismiss. The
+monitor line (or `ah session show`) lists the options as software-issued ids
+(`opt=a1:Yes a2:No`); the agent gives one id, and no question id, position or keys.
+The daemon on the session's executor remembers the question it detected, translates the
+option into keystrokes through the agent's TUI adapter (navigating from the live
+highlight), and takes the session's input lock (which an attached person's input also
+takes). It re-verifies the remembered question against the live screen before and
+during sending, and otherwise sends nothing, prints the current question with its new
+option ids and exits with status 3, with the reason on stderr like the failed-prompt
+case above. A repeated option id is idempotent. `--text` fills a free-text option;
+`--keys ... --question` is the escape hatch for a TUI with no recognized option list.
+This is not the `--prompt <TEXT>` of the resume and summarize forms. Driving needs
+`task.steer` for the session's project (Session-Sharing.md), and the call is recorded
+with the caller. `--since` on `ah agent monitor` takes a cursor a monitor line carried,
+beside the event id `ah inbox watch --since` takes.
 
 ---
 

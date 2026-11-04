@@ -309,7 +309,15 @@ Serves: FMON-AREQ2, FMON-AREQ5, FMON-AREQ9.
 {
   "state": "input",
   "reason": "menu",
-  "prompt_id": "p7",
+  "question": {
+    "id": "q7",
+    "kind": "choice",
+    "options": [
+      { "id": "a1", "label": "Yes" },
+      { "id": "a2", "label": "No" },
+      { "id": "a3", "label": "Skip" }
+    ]
+  },
   "since": "2026-11-04T11:03:22Z",
   "actionable": true,
   "also": [{ "state": "executor", "reason": "disk_low" }]
@@ -347,9 +355,10 @@ A transition into or out of a condition in `also` emits that condition's own
 event when its kind needs a reply or is an alarm (`idle`, `input`,
 `executor.problem`); other changes only update the stored level. Whenever the
 state is `input`, or `provider` with `menu: true`,
-attention carries a `prompt_id`: an opaque identity of the prompt, stable while the
-same prompt is on screen (cursor movement inside a menu does not change it) and
-different for every new prompt, even when state and reason are equal.
+attention carries a `question` record: its `id`, its `kind` and the offered `options`
+(software-issued option ids with labels, § Acting on events). The question id is
+opaque and different for every new question, even when state and reason are equal;
+cursor movement inside a menu does not make a new question.
 
 **An ended turn is an inbox item.** The session's turn ending with nothing pending
 enters the [inbox](Inbox-Prioritization.md) like any other waiting item, and from
@@ -445,7 +454,15 @@ ignores them; hook and drain-endpoint shapes are unchanged.
   "attention": {
     "state": "input",
     "reason": "menu",
-    "prompt_id": "p7",
+    "question": {
+      "id": "q7",
+      "kind": "choice",
+      "options": [
+        { "id": "a1", "label": "Yes" },
+        { "id": "a2", "label": "No" },
+        { "id": "a3", "label": "Skip" }
+      ]
+    },
     "since": "2026-11-04T11:03:22Z",
     "actionable": true
   },
@@ -589,7 +606,7 @@ that need a reply are never held.
    session's state and reason and so includes the ones the line did not name. The
    folded keys count as delivered and their state stays in the snapshot.
 3. **Never folded.** Events of different kinds; and every session that needs a
-   reply: `input` states, any state carrying a `prompt_id`, and `idle` items keep
+   reply: `input` states, any state carrying a `question`, and `idle` items keep
    their own line, so a question is never hidden inside a count.
 4. **Executors and sources.** A casualty of an open `executor.problem` or
    `executor.unreachable` folds into that executor's line (with `affects`). A
@@ -618,7 +635,7 @@ collapsed to one `AH-CTL … snapshot` line giving the count per state, the curs
 stream would continue from, and the `follow_up`
 `ah session list --actionable <selector>`, so a restart does not wake the reader once
 per session; the same folding rule (§ Cost control) applies to sessions that share a
-state and cause. Sessions that need a reply (those with a `prompt_id`) are listed
+state and cause. Sessions that need a reply (those with a `question`) are listed
 individually in it, with their ids and prompt ids, so they can be answered without a
 second command.
 
@@ -722,7 +739,7 @@ which the operator confirmed for the first:
   streams events after that cursor. A restart therefore loses nothing that still
   needs action, and an event that has already stopped needing action is not
   replayed. `--since now` skips the set; `--since start` replays what the retained
-  stores hold. Printing the set on attach is an author proposal (D4).
+  stores hold. Printing the set at every attach is the operator's decision (2026-11-04), as are stateless coexisting monitors.
 
 `--until-event` is the same rule in blocking form: without `--since` it prints the
 actionable set at once if there is one, else blocks for the next event; with
@@ -969,13 +986,13 @@ sound choice is fine"). The shape follows the CLI specs that define a table, suc
 usage, then specific codes from 3), over the general `0` success / non-zero otherwise
 of [CLI/README.md](CLI/README.md) § General Exit Codes.
 
-| Status | `ah agent monitor`                                                                                                                                                    | `ah session prompt --select\|--keys`                                                                                                          | `ah session complete`                                                                                            |
-| ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| 0      | `--snapshot` or `--until-event` printed; a single `--session` ended                                                                                                   | the keys were sent and the prompt changed as expected                                                                                         | the session was marked complete                                                                                  |
-| 1      | An error: an unreadable database, a daemon refusal not listed below (today's behaviour on a failed read)                                                              | An error: no such session, the daemon could not be reached                                                                                    | An error: no such session, the daemon could not be reached                                                       |
-| 2      | Usage: no scope outside a session, `--database` with a fleet scope, a bare integer `--since` with a selector, an explicit selector where the sandbox route is missing | Usage: `--prompt-id` missing or both `--select` and `--keys` given                                                                            | Usage: no `SESSION_ID`                                                                                           |
-| 3      | (not used)                                                                                                                                                            | Refused, nothing further sent: the prompt changed (`stale_prompt`, `no_prompt`, `unsettled`, `no_such_option`); the current prompt is printed | Refused: the session has not ended, or the caller lacks `session.complete` or the boundary flag; nothing changed |
-| 75     | The stream cannot be maintained (the local daemon cannot be reached or started, the feed cannot be resumed): restart it                                               | (not used)                                                                                                                                    | (not used)                                                                                                       |
+| Status | `ah agent monitor`                                                                                                                                                    | `ah session prompt --answer`                                                                                                                                    | `ah session complete`                                                                                            |
+| ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| 0      | `--snapshot` or `--until-event` printed; a single `--session` ended                                                                                                   | the keys were sent and the prompt changed as expected                                                                                                           | the session was marked complete                                                                                  |
+| 1      | An error: an unreadable database, a daemon refusal not listed below (today's behaviour on a failed read)                                                              | An error: no such session, the daemon could not be reached                                                                                                      | An error: no such session, the daemon could not be reached                                                       |
+| 2      | Usage: no scope outside a session, `--database` with a fleet scope, a bare integer `--since` with a selector, an explicit selector where the sandbox route is missing | Usage: no `--answer`, or `--text` given for an option that takes none                                                                                           | Usage: no `SESSION_ID`                                                                                           |
+| 3      | (not used)                                                                                                                                                            | Refused, nothing further sent: the prompt changed (`stale_question`, `no_question`, `unsettled`, `no_such_option`, `not_landed`); the current prompt is printed | Refused: the session has not ended, or the caller lacks `session.complete` or the boundary flag; nothing changed |
+| 75     | The stream cannot be maintained (the local daemon cannot be reached or started, the feed cannot be resumed): restart it                                               | (not used)                                                                                                                                                      | (not used)                                                                                                       |
 
 `75` is `EX_TEMPFAIL` of BSD `sysexits.h`
 (<https://man.freebsd.org/cgi/man.cgi?query=sysexits>): a temporary failure the
@@ -1042,7 +1059,7 @@ For harnesses that wake on each stdout line (Claude Code's Monitor tool) and age
 that read text. Stable, prefix-greppable, one event per line:
 
 ```text
-AH <ts> <severity> <state>/<reason> <session-id> <alias|-> <executor> c=<cursor> [p=<prompt_id>]: <summary> -> <follow_up>
+AH <ts> <severity> <state>/<reason> <session-id> <alias|-> <executor> c=<cursor> [q=<question_id> opt=<option_id>:<label>...]: <summary> -> <follow_up>
 AH <ts> <severity> <kind> <session-id> <alias|-> <executor> c=<cursor>: <summary> -> <follow_up>
 AH fold <ts> <severity> <kind>/<cause> n=<N> sessions=<ids> [+K] c=<cursor> -> <follow_up>
 AH-CTL <ts> <kind> <detail>
@@ -1051,11 +1068,12 @@ AH-CTL <ts> <kind> <detail>
 The first form is for an event with an attention state; the second for one
 without (own-queue events such as `session.slow`). Every event line carries `c=`,
 its cursor, so a caller can resume from it (`--since <cursor>`) and recognise a
-repeat; a line with a prompt carries `p=`, its `prompt_id`, which is what
-`ah session prompt --prompt-id` takes.
+repeat; a line with a question carries `q=`, its question id, and `opt=`, the
+offered options as `id:label` pairs (labels cut to fit the line cap, ids never), so
+the agent answers with `ah session prompt <id> --answer <option id>`.
 
 ```text
-AH 2026-11-04T11:03:22Z warning input/menu ses_01JD8Z4CQ7M2X9V5N3T6H8KBWE @worker-1 exec-a c=c1.8f3a2 p=p7: waiting on a menu with 3 options -> ah session show ses_01JD8Z4CQ7M2X9V5N3T6H8KBWE
+AH 2026-11-04T11:03:22Z warning input/menu ses_01JD8Z4CQ7M2X9V5N3T6H8KBWE @worker-1 exec-a c=c1.8f3a2 q=q7 opt=a1:Yes a2:No a3:Skip: waiting on a menu with 3 options -> ah session show ses_01JD8Z4CQ7M2X9V5N3T6H8KBWE
 AH~ 2026-11-04T11:04:10Z info input/menu ses_01JD8Z4CQ7M2X9V5N3T6H8KBWE @worker-1 exec-a c=c1.8f3c0 of=c1.8f3a2: the menu was answered -> ah session show ses_01JD8Z4CQ7M2X9V5N3T6H8KBWE
 AH-CTL 2026-11-04T11:09:00Z source.degraded hub unreachable since 11:08:30Z; local sessions only
 ```
@@ -1136,7 +1154,7 @@ proposal (D3):
   publishes cleanup candidates as level-triggered inbox notifications) decides when
   and how, and this spec does not redefine its mechanism.
 
-Answering a modal menu (`prompt --select|--keys`) keeps **Drive**, which is
+Answering a question or menu (`prompt --answer`) keeps **Drive**, which is
 `task.steer` for the session's project per
 [Session-Sharing.md](Session-Sharing.md) (an under-granted caller is capped at
 Suggest), and is unchanged here.
@@ -1175,72 +1193,111 @@ Every line carries the session's full server id and executor; session commands o
 that id route through the local daemon to the right executor
 ([CLI/session.md](CLI/session.md#ah-session-list)).
 
-| Attention                       | `follow_up`                       | Then                                                                                                             |
-| ------------------------------- | --------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `input`, `provider` with a menu | `ah session show <id>`            | text: `ah session prompt <id> "<text>"`; menu or approval: `ah session prompt <id> --prompt-id <p> --select <n>` |
-| `provider`                      | `ah session show <id>`            | prompt to resume after the cause clears                                                                          |
-| `stalled`                       | `ah agent evidence show <bundle>` | `ah session logs <id> --tail`, `ah agent kill`                                                                   |
-| `idle`                          | `ah session report <id>`          | wait for the draft/answer timeline, or `ah session prompt` first                                                 |
-| `ended` (abnormal)              | `ah session report <id>`          | new work via `ah session prompt`, or `ah session complete <id>`                                                  |
-| `degraded`                      | `ah session tree <id> --observed` |                                                                                                                  |
-| `executor`, `unknown`           | `ah executor show <executor>`     |                                                                                                                  |
+| Attention                       | `follow_up`                       | Then                                                                                                     |
+| ------------------------------- | --------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `input`, `provider` with a menu | `ah session show <id>`            | text: `ah session prompt <id> "<text>"`; menu or approval: `ah session prompt <id> --answer <option id>` |
+| `provider`                      | `ah session show <id>`            | prompt to resume after the cause clears                                                                  |
+| `stalled`                       | `ah agent evidence show <bundle>` | `ah session logs <id> --tail`, `ah agent kill`                                                           |
+| `idle`                          | `ah session report <id>`          | wait for the draft/answer timeline, or `ah session prompt` first                                         |
+| `ended` (abnormal)              | `ah session report <id>`          | new work via `ah session prompt`, or `ah session complete <id>`                                          |
+| `degraded`                      | `ah session tree <id> --observed` |                                                                                                          |
+| `executor`, `unknown`           | `ah executor show <executor>`     |                                                                                                          |
 
 `ah session attach <id>` works for a person at any time.
 
-**Answering a modal menu.** A text prompt cannot dismiss a modal menu, so:
+**Answering a question or modal menu.** A text prompt cannot dismiss a modal menu.
+The operator's design (2026-11-04): the machinery that notices the question
+remembers the possible answers; the agent is asked to answer in terms of the ids
+Agent Harbor issued; once the answer is given, the remembered question is verified
+to still match the state of the third-party agent TUI. The answering agent therefore
+does not enforce safety rules; they come from the protocol.
 
 ```text
-ah session prompt <SESSION_ID> --prompt-id <PROMPT_ID> --select <N|LABEL>
-ah session prompt <SESSION_ID> --prompt-id <PROMPT_ID> --keys <KEY>...
+ah session prompt <SESSION_ID> --answer <OPTION_ID> [--text <TEXT>]
 ```
 
-Both forms need `--prompt-id`, the `p=` token the line (or `ah session show`)
-printed for the menu the agent is looking at. `--select` picks an option of the
-menu by its number or label as `ah session show` lists them. `--keys` takes
-`Escape` or a single printable character, which act the same wherever the cursor
-is; navigation and confirmation keys (`Up`, `Down`, `Left`, `Right`, `Tab`, `Space`,
-`Enter`) are not accepted, because their effect depends on the highlighted option,
-which a person attached to the session may have moved after the agent looked. To
-move and confirm, the agent uses `--select`, and the **daemon** works out the key
-sequence from the highlight it sees at send time. The safety is the daemon's, not
-the agent's. The daemon on the session's executor, which owns the PTY and the
-recognizer (the prompt id is minted there and is not a secret; the hub relays it
-opaquely, so a forged or stale id can only cause a refusal):
+**The question record.** When a detector notices a question or menu (state `input`,
+or `provider` with `menu: true`), the daemon on the session's executor stores a
+_question record_: a question id, the option ids it offers with their labels, the
+fingerprint of the screen-model region it was derived from (the prompt text and the
+option list, not the highlighted row), the agent TUI kind and version, and a kind
+(`choice`, `confirm`, `text`, or `unrecognized` when the TUI shows no option list
+the recognizer understands). The monitor line shows the options as software-issued
+ids (§ Line format), for example `q=q7 opt=a1:Yes a2:No a3:Skip`. Option ids are
+opaque to the agent and come from a per-session counter that never repeats within
+a session epoch, so `a1` names that option of that question and no other: **an id is
+itself the staleness check**, and a stale one cannot name a live option. A free-text
+field is offered as an option too (`a4:<text>`), answered with `--answer a4 --text
+"..."`. The public part of the record (ids and labels) travels with the attention
+state like any other field; the fingerprint stays on the executor, which does the
+verifying against its own screen model and never trusts the hub's relayed copy.
 
-1. **Compares to the id the caller names.** There is no implicit "last shown" mark
-   (delivery to a pipe is not reading, and several readers of one principal would
-   overwrite one another's mark). The keys are applied only if the prompt on screen
-   now has the named `prompt_id`. The `--select` form also checks that the option
-   exists with that number and label in the live menu.
-2. **Decides under the terminal-input lock.** Every writer of the session's PTY takes
-   the same per-session input lock: `prompt --keys|--select`, a person's `attach`
-   input (which the daemon relays), and the other prompt paths. A person's keystroke
-   that arrives while a sequence holds the lock waits behind it (bounded by the
-   sequence's length), and one that arrived before it changed the screen, which the
-   check below sees. Under the lock the daemon first processes the PTY output it has
-   already received, then reads the current prompt from its own screen model (never
-   from the hub's relayed copy), and checks that a modal prompt (state `input`, or
-   `provider` with `menu: true`) exists and matches.
-3. **Checks before every key.** The check and the write of each key happen under
-   that lock, and the next key is sent only after the screen **settles** (no PTY output
-   for 100 ms, at most 2 s, else `unsettled`) and the same `prompt_id` is still on
-   screen (cursor movement inside the menu keeps it, and `--select` recomputes the
-   remaining moves from the highlight it reads then).
-4. **Fails closed and tells the agent.** On any mismatch (`stale_prompt`: a different
-   prompt; `no_prompt`: none; `unsettled`; `no_such_option`) it sends nothing
-   further, and answers with the keys already sent (if any) and the **current** prompt
-   in the monitor's line format, with its new `p=`. The agent reads it and adapts; the
-   command exits non-zero (status 3, D7). There is no retry and no `--force`.
-5. **Records.** Driver permission is required; the keys, the `prompt_id`, the caller
-   and the result are recorded in the session history.
+**Answering.** The agent gives one option id (`--answer`), plus `--text` for a
+free-text option. It does not give a question id, a screen position, or keys. The
+daemon on the executor (the id may be answered from any executor through the hub, as
+for every action in § Acting on events):
+
+1. **Resolves the id** to the stored record. An unknown, expired or superseded id is
+   refused as `stale_question`; the reply carries the current record.
+2. **Takes the session's terminal-input lock.** Every writer of the PTY takes the
+   same per-session lock: this command, a person's `attach` input (relayed by the
+   daemon) and the other prompt paths. A person's keystroke that arrives while a
+   sequence holds the lock waits behind it, and one that arrived earlier changed the
+   screen, which the next step sees. Under the lock the daemon first processes the PTY
+   output it already received.
+3. **Re-verifies the remembered question** against the live screen model: the
+   recognizer, run on the settled screen (no PTY output for `menu_settle`, 100 ms, at
+   most 2 s, else `unsettled`), must still find a question with the same fingerprint,
+   the same TUI kind and version, and the named option.
+4. **Translates the option id into keystrokes through the adapter.** The mapping from
+   option to keys is owned by the agent's TUI adapter, not by this spec: it is the
+   _Driving_ step of the
+   [Third-Party-Agent TUI Question Model](Agent-Question-Automation.md#third-party-agent-tui-question-model)
+   (arrows and Enter for choice lists, text and Enter for free form, `y`/`n` for
+   confirmations) over the TUI-driven answer transport
+   ([Answer transports](Agent-Question-Automation.md#answer-transports)). The adapter
+   **navigates from the live highlight** it reads at send time, so an attached person
+   who moved the cursor after the agent looked does not make the agent select a
+   different option.
+5. **Verifies during sending.** Before every key it repeats steps 2 and 3, sends the
+   next key only after the screen settles, and after the last key confirms from the
+   updated screen model that the selection took effect (`confirm_landed` of the
+   recognizer, same section).
+6. **Fails closed and tells the agent.** On any mismatch (`stale_question`,
+   `no_question`, `unsettled`, `no_such_option`, `not_landed`) it sends nothing
+   further and replies with the keys already sent (if any) and the **current**
+   question record in the monitor's line format, with its new ids, so the agent can
+   adapt. The command exits 3 (§ The command, exit status). There is no retry and no
+   `--force`.
+7. **Is idempotent for a repeated id.** Answering an id whose question was already
+   answered with that option sends nothing and succeeds (`already_answered`); with a
+   different option it is refused and names the recorded answer. A retry after a lost
+   reply therefore cannot press a key twice.
+8. **Records** the caller, the question id, the option id and the result in the
+   session history. Driving needs Drive, `task.steer` for the session's project per
+   [Session-Sharing.md](Session-Sharing.md).
+
+**Raw keys.** A question of kind `unrecognized` (a TUI with no recognized option
+list) shows `q=<id> opt=-`. Only for that case the spec keeps an escape hatch,
+`ah session prompt <SESSION_ID> --keys <KEY>... --question <QUESTION_ID>`, where the
+question id binds the keys to the remembered question, with the same lock and
+verification (steps 2, 3 and 5) but no adapter mapping; it accepts `Escape` or a
+single printable character and refuses navigation keys. Whether to keep it at all is
+open (D7). `--select`, `--prompt-id` and positions are not part of the surface.
 
 A residual window remains by nature (the agent's UI is a separate process): output
 arriving between the final screen read and the write of one key. Per-key
 verification and the lock bound it to that single key; the spec does not claim zero.
 `ah agent send-keys <COMMAND_ID>` ([CLI/server.md](CLI/server.md#ah-agent-send-keys))
 is a different, existing command that types into a background command; this one
-addresses a session's own terminal and is verified against its prompt. The request
+addresses a session's own terminal and is verified against its question. The request
 travels to the executor on the daemon channel (§ Architecture, step 2).
+
+**Dependency.** The recognizer and driver exist today only as golden-tested pure
+functions with no production caller (`crates/ah-scenario-format/src/agent_question/tui.rs`;
+[Agent-Question-Automation.md](Agent-Question-Automation.md) § Status & Known Gaps,
+wiring is its M12 deliverable, per-agent coverage M13, real-agent E2E M14). This
+answering path is built on that wiring and covers the agents it supports.
 
 Serves: FMON-AREQ6.
 
@@ -1310,7 +1367,7 @@ repeatable, beside `attach --executor <ID>`), noted in `CLI/inbox.md` and
 Amendments made with this draft, all marked draft: the channel spec (many-session
 form; new kinds; delivery to a launcher on another executor is by the feed, since a
 queue lives in one executor's database), `CLI/session.md` (selectors, `attention`,
-`complete`, `prompt --keys`), `CLI/inbox.md` (selectors), `Manager-Agent.md`
+`complete`, `prompt --answer`), `CLI/inbox.md` (selectors), `Manager-Agent.md`
 (FM-AREQ16 and the Triggers table).
 
 ## Open Decisions
@@ -1340,7 +1397,7 @@ custom roles; how a repository maps to a project when it belongs to several (thi
 draft requires the grant for every project it maps to); whether `session.observe`
 is implied by `task.steer` (this draft says no, for the reason in § Session
 visibility, so a role that may steer must also be granted `session.observe`); and
-whether a team workspace needs privileges beyond Drive for `prompt --select|--keys`
+whether a team workspace needs privileges beyond Drive for `prompt --answer`
 (this draft keeps Drive = `task.steer` per Session-Sharing.md).
 
 **D3. Semantics of `ah session complete`, the ending lifecycle and its delays.**
@@ -1367,10 +1424,7 @@ cleaned-up session may rebuild from the recording alone.
 `--launched-by` or `--session` (as drafted). Alternative: also accept a lone
 `--executor` or `--status` as a fleet-wide scope, relying on the visibility decision
 to bound it. Reader slots, `--name` and `--takeover` were removed in answer to the operator's
-question; `--since <cursor>` is kept (operator-confirmed). Open for confirmation: (a) a
-monitor prints the actionable set on attach by default _(recommended: a restart
-needs no stored state)_, the alternative being to stream only new events unless
-asked; (b) presence means "at least one live monitor", with per-instance heartbeat
+question; `--since <cursor>` is kept (operator-confirmed). Settled by the operator: stateless coexisting monitors, and the actionable set printed at every attach. Open for confirmation: (b) presence means "at least one live monitor", with per-instance heartbeat
 rows, a pending amendment of the channel spec; (c) `--snapshot` is kept because it
 is that same output without streaming, the form for a scheduled wake that cannot
 hold a process, and could be dropped in favour of `--until-event` alone.
@@ -1384,13 +1438,7 @@ a second shape for events without attention and an `[external]` marker for
 agent-produced text. Parsers need `--format json`; release notes announce it.
 Alternative: keep `json` the default where the output is not a tool result.
 
-**D7. Menu answering details.** The agent names the prompt (`--prompt-id`, copied
-from the line's `p=`), there is no implicit "last shown" mark, `--select <n|label>`
-makes the daemon compute navigation from the live highlight, `--keys` is limited to
-cursor-independent keys (`Escape`, printable characters), per-key verification under
-the input lock that also covers attached people, settle of 100 ms (at most 2 s),
-exit status 3 on a refusal, no retry and no `--force`. Alternatives: one retry
-against the new prompt, or allowing navigation keys with a highlighted-index check.
+**D7. Menu answering details.** The design is the operator's (2026-11-04) and is not open: a question record stored by the detector, option ids issued by the software, one `--answer <OPTION_ID>`, adapter-owned key mapping navigating from the live highlight, verification before and during sending, fail closed with the new record, idempotent for a repeated id. What remains: whether to keep the raw `--keys ... --question <ID>` escape hatch for TUIs with no recognized option list (recommended: keep, for that case only), the option-id form (a per-session counter, `a1`), the `menu_settle` of 100 ms (at most 2 s), exit 3 on a refusal, and no retry (alternative: one retry against the new record).
 
 **D8. Workspace feed as a focus.** (a) Keep session attention a separate feed with
 the workspace feed (commits, plans, issues) unchanged, and add it later as a
@@ -1398,7 +1446,7 @@ the workspace feed (commits, plans, issues) unchanged, and add it later as a
 the workspace feed's one ordered log.
 
 **D9. Fold rules.** `burst_fold` 5, fold window 2 s, the cause definition, and the
-never-fold list (`input`, anything with a `prompt_id`, `idle`). The operator's goal
+never-fold list (`input`, anything with a `question`, `idle`). The operator's goal
 is the fewest tokens; a lower threshold folds more.
 
 **D10. Proposed numbers and vocabularies.** `source_timeout` 90 s, `disk_low`
@@ -1412,8 +1460,7 @@ inbox item's stage (`waiting|drafted`), with an informational line when it is
 answered. Alternative: report it only as the inbox item, with no `idle` state.
 
 **D12. Command surface choices.** `--json` is an alias of `--format json` (to match
-`ah session` and `ah inbox`); `--prompt-id` replaces `--prompt` because `--prompt
-<TEXT>` already means a text prompt in `CLI/session.md`; `--snapshot` stays because
+`ah session` and `ah inbox`); the answer flag is `--answer`, since `--prompt <TEXT>` already means a text prompt in `CLI/session.md`; `--snapshot` stays because
 it is the only way to get a cursor consistent with the stream (stateless,
 idempotent), otherwise `ah session list --actionable` would replace it; `--until-event` stores nothing and continues from `--since <cursor>`. The extended meaning of `--since` (cursor)
 and `--executor` (globs, repeatable) is noted in the other CLI specs.
@@ -1494,8 +1541,8 @@ says so.
     capability-token route; where the route is absent the default scope prints
     exactly one `scope.narrowed` line and streams the own queue, and an explicit
     selector exits 2 naming the route; no case narrows silently.
-14. **Line format:** golden lines for all shapes, each carrying `c=` (and `p=` where
-    a prompt is open; `AH~` and `AH=` carry `of=` naming the line they retract or
+14. **Line format:** golden lines for all shapes, each carrying `c=` (and `q=` and `opt=` where
+    a question is open; `AH~` and `AH=` carry `of=` naming the line they retract or
     replace); an alias with newlines, ANSI escapes or an instruction-like sentence
     prints `?`; an `[external]` summary is marked; a 10 KB summary keeps ids and
     `follow_up`; a cursor or prompt id outside `[A-Za-z0-9._:-]` drops the line; the
@@ -1530,20 +1577,29 @@ says so.
     apply the cached rules so a revoked reader does not see the session through them.
 17. **Cross-executor action:** event on executor A, `show|logs|prompt|attach` from
     executor B by the id in the line.
-18. **Modal menu:** in the scripted TUI, `prompt --prompt-id <p> --select <n>`
-    dismisses the menu the line named; when the screen changed before the call it
-    sends nothing, exits 3 and prints the new prompt with its new `p=`, after which a
-    second call with that id succeeds; a change between two keys of a sequence stops
-    the sequence and reports the keys already sent; **a menu delivered but not yet
-    read:** p8 is delivered to the pipe, the agent answers with p7, and nothing is
-    sent; **a person moves the cursor:** an attached person moves the highlight
-    between the agent's read and its call, and `--select 2` still selects option 2
-    because the daemon navigates from the live highlight (and `--keys Up|Down|Enter` is
-    refused as cursor-dependent); two readers of one principal do not affect each
-    other; a person's attach keystroke during a sequence waits behind the input lock;
-    a missing `--prompt-id` is refused; a hub-relayed stale or forged `prompt_id`
-    cannot cause a send (the daemon uses its own screen); `unsettled` and
-    `no_such_option` fail closed.
+18. **Question answering:** in the scripted TUI, the detector stores a question
+    record and the line shows `q=` and `opt=` with option ids; `prompt --answer
+<id>` dismisses the menu with the keys the adapter maps, and the screen model
+    confirms the selection; **no other input:** no question id, position or keys are
+    needed. When the screen changed before the call (a different question) it sends
+    nothing, exits 3 and prints the new record with its new option ids, after which
+    answering with a new id succeeds and the old id is refused as `stale_question`;
+    a change between two keys of a sequence stops the sequence and reports the keys
+    already sent; **a question delivered but not yet read:** the next question's
+    options are delivered to the pipe, the agent answers with the old option id, and
+    nothing is sent (the id names only its own question); **a person moves the
+    cursor:** an attached person moves the highlight between the agent's read and its
+    call, and the answer still selects the named option because the adapter navigates
+    from the live highlight; **idempotence:** the same option id twice sends the keys
+    once and the second call succeeds as `already_answered`, a different option for
+    an answered question is refused naming the recorded answer; a person's attach
+    keystroke during a sequence waits behind the input lock; a hub-relayed stale or
+    forged record cannot cause a send (the daemon verifies the fingerprint against its
+    own screen model); `unsettled`, `no_such_option` and `not_landed` fail closed;
+    free-text: `--answer <text option> --text "..."` types the text and confirms; for
+    an `unrecognized` question `--keys ... --question <id>` is accepted only with that
+    id and refuses navigation keys; a TUI kind or version different from the record's
+    is refused.
 19. **Complete:** `ah session complete` on an `ended` session removes it from the
     snapshot, emits `session.completed`, tells the reaper the owner has finished and
     requires the `session.complete` grant; on a running session it is refused.
@@ -1601,8 +1657,8 @@ dependency), `--format line` as the default with cursors in the lines, and the
 the item that decides whether that slice works for sandboxed managers at all; it is
 either part of the first slice or the slice documents that sandboxed managers get
 `scope.narrowed` until it ships. The hub relay and the visibility decision, provider
-and idle detectors, executor events, `complete` and daemon-verified `--select`
-and `--keys` follow.
+and idle detectors, executor events, `complete` and daemon-verified `--answer`
+(the question record) follow, on the recognizer wiring of the question-automation spec.
 
 ## Cross-links
 
