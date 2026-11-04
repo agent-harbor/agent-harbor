@@ -13,21 +13,25 @@ person signs in or an operator enrolls a host unattended. Plan:
 
 Nothing `ah enroll` does is lost:
 
-| `ah enroll` today ([server.md § ah enroll](server.md#ah-enroll))                        | Planned                                                             |
-| --------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
-| `ah enroll install --bootstrap-token[-file]` (unattended, `ah executors mint-token`)    | `ah login --bootstrap-token[-file] <TOKEN>`                         |
-| `--identity-provider spiffe\|files\|vault\|exec` and its socket and certificate options | the same options on `ah login`                                      |
-| `--fleet-url`                                                                           | `ah login --fleet-url`                                              |
-| `--unless-enrolled` (idempotent re-runs; the NixOS `enrollments` option)                | `ah login --unless-enrolled`                                        |
-| promoting an automatic enrollment to an operator one                                    | `ah login --persistent` (outlives the sign-in)                      |
-| `ah enroll list`, `status` (with why a row is disconnected)                             | `ah login list`, `ah login status`                                  |
-| `ah enroll pause`, `resume`, `set-default`, `reload`, `share --team`                    | `ah login pause`, `resume`, `set-default`, `reload`, `share --team` |
-| `ah enroll uninstall` (wipes the identity)                                              | `ah logout` for the enrollment (`ah logout --server <NAME>`)        |
-| `ah enroll daemon enable\|disable\|status\|restart\|set`                                | `ah login service enable\|disable\|status\|restart\|set`            |
-| the `ah-enroll-admin` Unix group                                                        | unchanged: it gates the operator forms of `ah login`                |
+| `ah enroll` today ([server.md § ah enroll](server.md#ah-enroll))                        | Planned                                                                                                                                            |
+| --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ah enroll install --bootstrap-token[-file]` (unattended, `ah executors mint-token`)    | `ah login --bootstrap-token[-file] <TOKEN>`                                                                                                        |
+| `--identity-provider spiffe\|files\|vault\|exec` and its socket and certificate options | the same options on `ah login`                                                                                                                     |
+| `--fleet-url`                                                                           | `ah login --fleet-url`                                                                                                                             |
+| `--unless-enrolled` (idempotent re-runs; the NixOS `enrollments` option)                | `ah login --unless-enrolled`                                                                                                                       |
+| promoting an automatic enrollment to an operator one                                    | `ah login --bootstrap-token[-file]` against a hub that has the automatic one promotes it, as `install` does                                        |
+| `ah enroll list`, `status` (with why a row is disconnected)                             | `ah login list`, `ah login status`                                                                                                                 |
+| `ah enroll pause`, `resume`, `set-default`, `reload`, `share --team`                    | `ah login pause`, `resume`, `set-default`, `reload`, `share --team`                                                                                |
+| `ah enroll uninstall` (wipes the identity)                                              | `ah logout --enrollment <NAME>` (removes that operator enrollment and wipes its identity; plain `ah logout` keeps removing only the automatic one) |
+| `ah enroll daemon enable\|disable\|status\|restart\|set`                                | `ah login service enable\|disable\|status\|restart\|set`                                                                                           |
+| the `ah-enroll-admin` Unix group                                                        | unchanged: it gates the operator forms of `ah login`                                                                                               |
 
 The names in the right-hand column are this spec's proposal; the decision is
 that every capability moves to `ah login`.
+
+`ah login --server <NAME|URL>` and `ah logout --server` become `--hub`, as on
+every command ([Fleet-Observability.md](../Fleet-Observability.md)
+FOBS-AREQ16).
 
 The semantics stay [Executor-Enrollment.md](../Executor-Enrollment.md)'s
 (§ 2.3, § 2.4). `ah login status` also reports each enrollment's dialed

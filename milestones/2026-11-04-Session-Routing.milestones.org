@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: SR-M1 waits for the operator's answers to the open questions in Session-Routing.md; SR-M2 (the deterministic rules) starts once they are answered.
+  :next_steps: SR-M2: route by the deterministic rules (--hub, the only hub, the workspace enrollment) and owe each session to its one hub; SR-M3 adds the routing agent for composers and manager-role launches.
   :last_updated: 2026-11-04
-  :current_milestone: SR-M1
-  :executive_summary: Planned: each session goes to the one server of its workspace, chosen by explicit choice, the only server, the workspace's enrollment or a small routing agent, instead of every connected server.
+  :current_milestone: SR-M2
+  :executive_summary: Planned: each session goes to the one hub of its workspace (explicit --hub, the only hub, the workspace enrollment, or a routing agent for composers), is shown with its route and can be moved.
   :END:
 
 * Introduction
@@ -37,7 +37,7 @@
     - spec: specs/Session-Routing.md
       sections: Authoritative requirements; Design; Open questions
       summary: A session goes to the one server of its workspace, chosen by rules and, when they do not decide, by a small routing agent reading the opening prompt.
-      commits: ef995810a6
+      commits: ef995810a6 NEXT
       approval: requirements approved 2026-11-04 by operator (decision given in session); the Design section is proposed and the open questions are pending
     - spec: specs/Auto-Daemonization.md
       sections: AD-AREQ1; AD-AREQ5; AHR streaming upstream
@@ -52,22 +52,22 @@
 
 ** SR-M1: The open questions answered
    :PROPERTIES:
-   :status: blocked
+   :status: completed
    :depends_on: SR-M0
    :END:
 
-   Blocked on the operator: how a server describes what it contributes, a
-   launch with no opening prompt, showing and redirecting the choice, and
-   whether the router may add to the prompt (Session-Routing.md § Open
-   questions).
+   Answered by the operator on 2026-11-04: hubs report what they contribute;
+   direct launchers do no routing-agent work unless launched with a manager
+   role; routes are shown and sessions can move at any time; the context a
+   router gets is each composer's; the explicit option is --hub.
 
 *** Deliverables
-    - [ ] Record each answer in Session-Routing.md as a requirement or design, and remove the question.
+    - [X] Record each answer in Session-Routing.md as a requirement or design, and remove the question.
 
 *** Verification
     - test_name: verify_sr_m1_no_open_question_remains
       description: Session-Routing.md has no Decision Needed block left.
-      status: pending
+      status: passing
 
 ** SR-M2: The deterministic rules and one owed server
    :PROPERTIES:
@@ -79,7 +79,7 @@
    Serves SR-AREQ1.
 
 *** Deliverables
-    - [ ] The daemon routes a session by rules 1 to 3 of Session-Routing.md (explicit --server, the only server, the workspace's enrollment) and owes it to that server only.
+    - [ ] The daemon routes a session by rules 1 to 3 of Session-Routing.md (explicit --hub, the only hub, the workspace's enrollment) and owes it to that hub only; a direct launcher without a manager role routes by these rules alone.
     - [ ] A session no rule routes stays local and is reported not routed; a server added later is not owed sessions routed elsewhere.
     - [ ] Log session_routed and session_route_failed; show Routed: in ah sessions show.
     - [ ] Update the upstream events of Fleet-Observability.md § 3.2 and the tests of the late-server claim.
@@ -108,7 +108,8 @@
    Serves SR-AREQ2.
 
 *** Deliverables
-    - [ ] A one-shot routing agent on the cheapest configured tier, given the opening prompt and the candidate servers with what each contributes, answering one server or undecided.
+    - [ ] Each hub reports the teams and workspaces the connecting user can reach on it when a daemon connects; the daemon keeps the latest answer.
+    - [ ] A one-shot routing agent on the cheapest configured tier, for composers and manager-role launches, given the opening prompt, the composer's context and the candidate hubs with what each contributes, answering one hub or undecided.
     - [ ] The prompt reaches the session's agent and the chosen server as typed; the router's input and answer are never logged.
     - [ ] An interactive launch the router cannot decide asks the user.
 
@@ -137,4 +138,22 @@
 *** Verification
     - test_name: test_sr_m4_a_session_routed_to_one_server_is_listed_on_the_machine
       description: A machine connected to A and B lists a session routed to A, naming A.
+      status: pending
+
+** SR-M5: Moving a session to another hub
+   :PROPERTIES:
+   :status: planned
+   :depends_on: SR-M2
+   :complexity: medium
+   :END:
+
+   Serves SR-AREQ4.
+
+*** Deliverables
+    - [ ] ah sessions move <ID> --hub <NAME>: the new hub receives the whole recording, the old hub keeps its copy marked moved and accepts no more uploads for it; session_moved is logged.
+    - [ ] A composer shows its routing choice when it sends the prompt.
+
+*** Verification
+    - test_name: test_sr_m5_a_moved_session_is_whole_on_the_new_hub
+      description: After a move, the new hub holds every record and the old one lists the session as moved and refuses further appends.
       status: pending
