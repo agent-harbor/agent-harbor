@@ -116,7 +116,9 @@
 //!
 //! Each endpoint declares the shapes it knows as variants
 //! ([`crate::variants`]; spec § Collector health, "Variant recognition";
-//! milestone AL24), today one each, `v1`, the layout above
+//! milestone AL24), `v1`, the layout above, for each, and for the Anthropic
+//! body also `v2` (milestone AL50, **U**), a body with neither `five_hour`
+//! nor `seven_day` whose windows are its `limits[]` entries only
 //! ([`UsageEndpoint::variants`]). A variant's recogniser looks only at which
 //! members are present and their types, never at a value; exactly one must
 //! match, and its strict parse yields every window or none. A body no
@@ -152,7 +154,7 @@ use crate::ObservedAccount;
 use crate::five_hour_limit::{FiveHourSignal, FiveHourVerdict};
 use crate::headers::{
     CODEX_DEFAULT_LIMIT_ID, codex_credits_balance, codex_window_kind_and_scope,
-    parse_reset_time_ms, status_from_used_percent,
+    parse_reset_time_ms, parse_rfc3339_ms, status_from_used_percent,
 };
 use crate::model::{
     FIVE_HOURS_SECONDS, LimitProvider, LimitSource, ObservationId, RESET_CREDITS_SCOPE,
@@ -551,6 +553,10 @@ pub type BodyRecogniser = (&'static str, fn(&UsageBody) -> bool);
 
 /// The id of each endpoint's first known body layout.
 pub const BODY_VARIANT_V1: &str = "v1";
+
+/// The id of an endpoint's second known body layout (today only the
+/// Anthropic body's limits-only layout, milestone AL50).
+pub const BODY_VARIANT_V2: &str = "v2";
 
 /// Parse the body of one `endpoint` response, observed at `now_ms` (the
 /// clock relative resets are anchored to). The windows are returned in a
@@ -982,6 +988,9 @@ pub(crate) fn scope_from_display_name(name: &str) -> String {
 /// "Accounts with no 5-hour limit", signal (a)).
 const ANTHROPIC_SESSION_LIMIT_KIND: &str = "session";
 
+/// The member of the `v1` body that is the account-wide weekly window.
+const ANTHROPIC_SEVEN_DAY: &str = "seven_day";
+
 /// What an Anthropic usage body says about the account's 5-hour limit
 /// (milestone AL48; spec § "Accounts with no 5-hour limit", signal (a)),
 /// from the variant's `windows` and the body's anchors:
@@ -994,6 +1003,12 @@ const ANTHROPIC_SESSION_LIMIT_KIND: &str = "session";
 ///   weekly window (the body reads the account's limits, so it is not an
 ///   empty or partial answer);
 /// * `None` (no evidence) otherwise, such as a body with no `limits[]`.
+///
+/// The absent case needs the weekly window **`seven_day`** yielded, not any
+/// account-wide weekly window: a `v2` body (milestone AL50) has its weekly
+/// window from a `limits[]` entry of `kind` `weekly` and no `seven_day`, so
+/// without a `session` entry it yields no verdict, never `absent` (spec §
+/// "Accounts with no 5-hour limit", "A body with only `limits[]`").
 ///
 /// How a verified account's body really represents the missing limit is
 /// unconfirmed (spec Open Question 25): nothing beyond the fixtures' members
@@ -1008,6 +1023,13 @@ fn anthropic_five_hour_verdict(
             .iter()
             .any(|window| window.window_kind == kind && window.scope.is_empty())
     };
+    // The account-wide weekly window `v1` read from `seven_day` carries that
+    // member's name as its label (`anthropic_v1_parse`).
+    let seven_day_weekly = windows.iter().any(|window| {
+        window.window_kind == WindowKind::Weekly
+            && window.scope.is_empty()
+            && window.label.as_deref() == Some(ANTHROPIC_SEVEN_DAY)
+    });
     let session_entry = members.get("limits").and_then(Value::as_array).map(|limits| {
         limits.iter().any(|entry| {
             entry.get("kind").and_then(Value::as_str) == Some(ANTHROPIC_SESSION_LIMIT_KIND)
@@ -1017,7 +1039,7 @@ fn anthropic_five_hour_verdict(
         return Some(FiveHourVerdict::Present);
     }
     let five_hour_missing = matches!(members.get("five_hour"), None | Some(Value::Null));
-    (five_hour_missing && session_entry == Some(false) && account_wide(WindowKind::Weekly))
+    (five_hour_missing && session_entry == Some(false) && seven_day_weekly)
         .then_some(FiveHourVerdict::Absent)
 }
 
@@ -1043,12 +1065,20 @@ fn five_hour_marker_window(endpoint: UsageEndpoint, verdict: FiveHourVerdict) ->
     }
 }
 
-/// The Anthropic body's variants.
-const ANTHROPIC_VARIANTS: &[BodyVariant] = &[Variant {
-    id: BODY_VARIANT_V1,
-    recognise: anthropic_v1_recognise,
-    parse: anthropic_v1_parse,
-}];
+/// The Anthropic body's variants: `v1`, the windows as members, and `v2`
+/// (milestone AL50), the windows as `limits[]` entries only.
+const ANTHROPIC_VARIANTS: &[BodyVariant] = &[
+    Variant {
+        id: BODY_VARIANT_V1,
+        recognise: anthropic_v1_recognise,
+        parse: anthropic_v1_parse,
+    },
+    Variant {
+        id: BODY_VARIANT_V2,
+        recognise: anthropic_v2_recognise,
+        parse: anthropic_v2_parse,
+    },
+];
 
 /// `v1`: an object with a `five_hour` or a `seven_day` member (either may be
 /// `null`).
@@ -1247,7 +1277,8 @@ fn anthropic_limit_resets(body: &UsageBody) -> Field<Option<ClaudeLimitResets>> 
 }
 
 /// Parse a `GET /api/oauth/usage` body. The body must be an object with a
-/// `five_hour` or a `seven_day` member (either may be `null`).
+/// `five_hour` or a `seven_day` member (either may be `null`; `v1`), or with
+/// neither and a `limits` array (`v2`, milestone AL50).
 pub fn parse_anthropic_oauth_usage(body: &[u8]) -> Result<Vec<BodyWindow>, UsageBodyError> {
     // The body states absolute resets only, so no clock is needed.
     parse_usage_body(UsageEndpoint::AnthropicOauthUsage, body, 0)
@@ -1411,6 +1442,128 @@ fn anthropic_v1_parse(body: &UsageBody) -> Field<Vec<BodyWindow>> {
                 window_seconds: None,
             });
         }
+    }
+    Ok(windows)
+}
+
+/// The `kind` of a `limits[]` entry that is the account-wide weekly window
+/// in a `v2` body.
+const ANTHROPIC_WEEKLY_LIMIT_KIND: &str = "weekly";
+
+/// The `kind` of a `limits[]` entry that is a per-model weekly window
+/// (`scope.model.display_name` names the model).
+const ANTHROPIC_WEEKLY_SCOPED_LIMIT_KIND: &str = "weekly_scoped";
+
+/// `v2` (milestone AL50; spec § Provider sources, "The usage JSON with only
+/// `limits[]`", **U**): an object with neither a `five_hour` nor a
+/// `seven_day` member and a `limits` array. The exclusion keeps every body
+/// recognised by exactly one of `v1` and `v2`.
+fn anthropic_v2_recognise(body: &UsageBody) -> bool {
+    body.members().is_some_and(|members| {
+        !members.contains_key("five_hour")
+            && !members.contains_key(ANTHROPIC_SEVEN_DAY)
+            && members.get("limits").is_some_and(Value::is_array)
+    })
+}
+
+/// The model display name of a `weekly_scoped` entry
+/// (`scope.model.display_name`), as `v1` reads it.
+fn limits_entry_model_name<'a>(entry: &Object<'a>) -> Field<Option<&'a str>> {
+    Ok(match entry.object("scope")? {
+        Some(scope) => match scope.object("model")? {
+            Some(model) => model.string("display_name")?,
+            None => None,
+        },
+        None => None,
+    })
+}
+
+/// Read a `v2` body through its `limits[]` (milestone AL50):
+///
+/// * `kind` `session` is the account-wide `rolling_5h` window, `weekly` the
+///   account-wide `weekly` window, and `weekly_scoped` the window
+///   `weekly/<model display name>` ([`scope_from_display_name`]; an entry
+///   without a model name is skipped, and a model already read is not
+///   repeated, as in `v1`);
+/// * `percent` is the used share on the 0-100 scale and is required;
+///   `resets_at` is an ISO 8601 string or `null` (no reset);
+/// * an entry of any other `kind`, or with no `kind`, is skipped;
+/// * a second account-wide `session` or `weekly` entry is drift at
+///   `limits[].kind`: two values for one window would be a guessed reading
+///   (AL-AREQ9).
+///
+/// `group`, `severity`, `is_active` and every other member are not read. No
+/// window at all ("no subscription windows") is a successful read.
+fn anthropic_v2_parse(body: &UsageBody) -> Field<Vec<BodyWindow>> {
+    const ENDPOINT: UsageEndpoint = UsageEndpoint::AnthropicOauthUsage;
+    let root = root(body)?;
+    let limits = root.required("limits", Expected::Array, root.array("limits")?)?;
+    let mut windows: Vec<BodyWindow> = Vec::new();
+    for entry in limits.iter() {
+        let entry = limits.object(entry)?;
+        let (kind, scope, label, window_seconds) = match entry.string("kind")? {
+            Some(ANTHROPIC_SESSION_LIMIT_KIND) => (
+                WindowKind::Rolling5h,
+                String::new(),
+                ANTHROPIC_SESSION_LIMIT_KIND.to_string(),
+                FIVE_HOURS_SECONDS,
+            ),
+            Some(ANTHROPIC_WEEKLY_LIMIT_KIND) => (
+                WindowKind::Weekly,
+                String::new(),
+                ANTHROPIC_WEEKLY_LIMIT_KIND.to_string(),
+                SEVEN_DAYS_SECONDS,
+            ),
+            Some(ANTHROPIC_WEEKLY_SCOPED_LIMIT_KIND) => {
+                let Some(scope) = limits_entry_model_name(&entry)?
+                    .map(scope_from_display_name)
+                    .filter(|scope| !scope.is_empty())
+                else {
+                    continue;
+                };
+                let label = format!("seven_day_{scope}");
+                (WindowKind::Weekly, scope, label, SEVEN_DAYS_SECONDS)
+            }
+            // An unknown kind is skipped, not drift (spec, AL50 (c)).
+            _ => continue,
+        };
+        if windows.iter().any(|window| window.window_kind == kind && window.scope == scope) {
+            if scope.is_empty() {
+                return Err(failure(
+                    FieldClass::OutOfRange,
+                    entry.at("kind"),
+                    Expected::Enum,
+                    Observed::OutOfRange,
+                ));
+            }
+            continue;
+        }
+        let used_percent = entry.number("percent")?;
+        let used_percent = entry.required("percent", Expected::Number, used_percent)?;
+        if !(0.0..=100.0).contains(&used_percent) {
+            return Err(entry.out_of_range("percent"));
+        }
+        let reset_at_ms = entry
+            .string("resets_at")?
+            .map(|text| {
+                parse_rfc3339_ms(text)
+                    .ok_or_else(|| entry.unparseable("resets_at", Expected::String))
+            })
+            .transpose()?;
+        windows.push(BodyWindow {
+            endpoint: ENDPOINT,
+            window_kind: kind,
+            scope,
+            label: Some(label),
+            used_percent: Some(used_percent),
+            used: None,
+            limit_value: None,
+            unit: None,
+            status: status_from_used_percent(Some(used_percent)),
+            reset_at_ms,
+            reset_basis: ResetBasis::Absolute,
+            window_seconds: Some(window_seconds),
+        });
     }
     Ok(windows)
 }
@@ -4004,5 +4157,245 @@ mod tests {
         assert_eq!(scope_from_display_name("Opus"), "opus");
         assert_eq!(scope_from_display_name(" Sonnet 4.5 "), "sonnet_4_5");
         assert_eq!(scope_from_display_name("--"), "");
+    }
+
+    // -----------------------------------------------------------------------
+    // Milestone AL50: the limits-only body (`v2`).
+    // -----------------------------------------------------------------------
+
+    /// The invented `v2` fixture (`tests/fixtures/usage_bodies/
+    /// anthropic.oauth_usage/v2.json`): `session`, `weekly`, two
+    /// `weekly_scoped` entries (`Opus`, and `Fable` with `resets_at: null`)
+    /// and one entry of an unknown kind.
+    const V2_FIXTURE: &str =
+        include_str!("../tests/fixtures/usage_bodies/anthropic.oauth_usage/v2.json");
+
+    /// The invented empty `v2` fixture: `limits: []` and no window member.
+    const V2_EMPTY_FIXTURE: &str =
+        include_str!("../tests/fixtures/usage_bodies/anthropic.oauth_usage/v2_empty.json");
+
+    /// The full reading of an Anthropic body: its variant and windows, or the
+    /// drift.
+    fn read_anthropic(body: &[u8]) -> Result<UsageReading, UsageBodyError> {
+        read_usage_reading(UsageEndpoint::AnthropicOauthUsage, body, NOW_MS)
+    }
+
+    /// The windows of a reading, the 5-hour-limit marker left out.
+    fn limit_windows(reading: &UsageReading) -> Vec<&BodyWindow> {
+        reading
+            .windows
+            .iter()
+            .filter(|window| window.scope != FiveHourSignal::UsageApi.scope())
+            .collect()
+    }
+
+    /// The field class and field path of a drift.
+    fn drift_of(error: &UsageBodyError) -> (&'static str, &'static str, String) {
+        let VariantError::Parse {
+            variant,
+            class,
+            field,
+        } = error.variant_error()
+        else {
+            panic!("a recognised body's drift, not {error:?}");
+        };
+        let path = field.as_ref().map(|field| field.path().as_string()).unwrap_or_default();
+        (variant, class.as_str(), path)
+    }
+
+    #[test]
+    fn test_al50_a_limits_only_body_reads_through_limits() {
+        let reading = read_anthropic(V2_FIXTURE.as_bytes()).expect("the v2 fixture reads");
+        assert_eq!(reading.variant, BODY_VARIANT_V2);
+        assert!(reading.field_drifts.is_empty());
+        let windows = limit_windows(&reading);
+        // Four windows: the unknown kind adds nothing.
+        assert_eq!(windows.len(), 4, "{windows:#?}");
+
+        let windows: Vec<BodyWindow> = windows.into_iter().cloned().collect();
+        let session = window(&windows, WindowKind::Rolling5h, "");
+        assert_close(session.used_percent, 42.0);
+        assert_eq!(
+            session.reset_at_ms,
+            rfc3339("2026-10-24T15:00:00.000000+00:00")
+        );
+        assert_eq!(session.window_seconds, Some(FIVE_HOURS_SECONDS));
+        assert_eq!(session.status, status_from_used_percent(Some(42.0)));
+
+        let weekly = window(&windows, WindowKind::Weekly, "");
+        // The 0-100 scale is kept: 81.5 is 81.5 %, not 0.815.
+        assert_close(weekly.used_percent, 81.5);
+        assert_eq!(weekly.reset_at_ms, rfc3339("2026-10-30T09:00:00Z"));
+        assert_eq!(weekly.window_seconds, Some(SEVEN_DAYS_SECONDS));
+
+        let opus = window(&windows, WindowKind::Weekly, "opus");
+        assert_close(opus.used_percent, 12.0);
+        assert_eq!(opus.reset_at_ms, rfc3339("2026-10-30T09:00:00Z"));
+
+        // `resets_at: null` is no reset, not drift.
+        let fable = window(&windows, WindowKind::Weekly, "fable");
+        assert_close(fable.used_percent, 7.0);
+        assert_eq!(fable.reset_at_ms, None);
+
+        // The same through the public parser.
+        let parsed = parse_anthropic_oauth_usage(V2_FIXTURE.as_bytes()).expect("parses");
+        assert_eq!(parsed.len(), reading.windows.len());
+    }
+
+    #[test]
+    fn test_al50_an_empty_limits_array_is_no_subscription_windows() {
+        let only_unknown = bytes(json!({
+            "limits": [
+                {"kind": "fixture_unknown_kind", "percent": 99.0, "resets_at": null},
+                {"kind": "monthly_beta", "group": "monthly", "percent": 5.0,
+                 "resets_at": "2026-10-30T09:00:00Z"},
+                // A scoped entry without a model name is skipped too.
+                {"kind": "weekly_scoped", "percent": 5.0, "resets_at": null, "scope": null}
+            ]
+        }));
+        for (name, body) in [
+            ("v2_empty.json", V2_EMPTY_FIXTURE.as_bytes().to_vec()),
+            ("only unknown kinds", only_unknown),
+        ] {
+            let reading = read_anthropic(&body).unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(reading.variant, BODY_VARIANT_V2, "{name}");
+            // Zero windows and no 5-hour-limit marker: nothing is recorded.
+            assert!(reading.windows.is_empty(), "{name}: {:#?}", reading.windows);
+            assert!(reading.field_drifts.is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn test_al50_unknown_limit_kinds_are_skipped_not_drift() {
+        let body = bytes(json!({
+            "limits": [
+                {"kind": "monthly_beta", "group": "monthly", "percent": "lots",
+                 "resets_at": 17, "scope": {"model": 3}},
+                {"kind": "session", "group": "session", "percent": 30.0,
+                 "resets_at": "2026-10-24T15:00:00Z", "severity": "normal", "is_active": true}
+            ]
+        }));
+        let reading = read_anthropic(&body).expect("an unknown kind is not drift");
+        assert_eq!(reading.variant, BODY_VARIANT_V2);
+        let windows: Vec<BodyWindow> = limit_windows(&reading).into_iter().cloned().collect();
+        assert_eq!(windows.len(), 1, "{windows:#?}");
+        let session = window(&windows, WindowKind::Rolling5h, "");
+        assert_close(session.used_percent, 30.0);
+        assert_eq!(session.reset_at_ms, rfc3339("2026-10-24T15:00:00Z"));
+    }
+
+    #[test]
+    fn test_al50_a_known_limits_entry_of_the_wrong_shape_is_drift() {
+        let session = |percent: Option<Value>, resets_at: Value| {
+            let mut entry = json!({"kind": "session", "resets_at": resets_at});
+            if let Some(percent) = percent {
+                entry["percent"] = percent;
+            }
+            entry
+        };
+        let weekly = json!({"kind": "weekly", "percent": 10.0, "resets_at": null});
+        let reset = json!("2026-10-24T15:00:00Z");
+        // `(case, limits[], field class, field path)`.
+        let cases = [
+            (
+                "percent missing",
+                json!([session(None, reset.clone()), weekly.clone()]),
+                "missing_field",
+                "limits[].percent",
+            ),
+            (
+                "percent a string",
+                json!([session(Some(json!("40")), reset.clone())]),
+                "type_mismatch",
+                "limits[].percent",
+            ),
+            (
+                "percent 140",
+                json!([weekly.clone(), session(Some(json!(140.0)), reset.clone())]),
+                "out_of_range",
+                "limits[].percent",
+            ),
+            (
+                "resets_at a number",
+                json!([session(Some(json!(40.0)), json!(1_792_854_000))]),
+                "type_mismatch",
+                "limits[].resets_at",
+            ),
+            (
+                "resets_at not ISO 8601",
+                json!([session(Some(json!(40.0)), json!("soon"))]),
+                "type_mismatch",
+                "limits[].resets_at",
+            ),
+            (
+                "two session entries",
+                json!([
+                    session(Some(json!(40.0)), reset.clone()),
+                    session(Some(json!(41.0)), reset.clone())
+                ]),
+                "out_of_range",
+                "limits[].kind",
+            ),
+            (
+                "two weekly entries",
+                json!([weekly.clone(), weekly.clone()]),
+                "out_of_range",
+                "limits[].kind",
+            ),
+        ];
+        for (name, limits, class, path) in cases {
+            let body = bytes(json!({"limits": limits}));
+            let error = read_anthropic(&body).expect_err(name);
+            assert_eq!(
+                drift_of(&error),
+                (BODY_VARIANT_V2, class, path.to_string()),
+                "{name}"
+            );
+            // Nothing is recorded: the strict parse yields every window or
+            // none, the marker included.
+            assert!(parse_anthropic_oauth_usage(&body).is_err(), "{name}");
+        }
+        // Two scoped entries of one model are not two values of an
+        // account-wide window: the first is kept, as in `v1`.
+        let body = bytes(json!({"limits": [
+            {"kind": "weekly_scoped", "percent": 3.0, "resets_at": null,
+             "scope": {"model": {"display_name": "Opus"}}},
+            {"kind": "weekly_scoped", "percent": 4.0, "resets_at": null,
+             "scope": {"model": {"display_name": "Opus"}}}
+        ]}));
+        let windows = parse_anthropic_oauth_usage(&body).expect("reads");
+        assert_eq!(windows.len(), 1);
+        assert_close(windows[0].used_percent, 3.0);
+    }
+
+    /// The `v1` and `v2` recognisers never both match: a body with
+    /// `five_hour` or `seven_day` and a `limits[]` stays `v1` (the mixed
+    /// case), and its `limits[]` is read as `v1` reads it.
+    #[test]
+    fn test_al50_a_body_with_five_hour_and_limits_keeps_the_v1_path() {
+        let mut mixed = json!({
+            "five_hour": {"utilization": 10.0, "resets_at": "2026-10-24T15:00:00Z"},
+            "limits": [
+                {"kind": "session", "percent": 99.0, "resets_at": null},
+                {"kind": "weekly", "percent": 99.0, "resets_at": null}
+            ]
+        });
+        let reading = read_anthropic(&bytes(mixed.clone())).expect("reads");
+        assert_eq!(reading.variant, BODY_VARIANT_V1);
+        let windows: Vec<BodyWindow> = limit_windows(&reading).into_iter().cloned().collect();
+        // `v1` reads `five_hour`, and from `limits[]` only `weekly_scoped`.
+        assert_eq!(windows.len(), 1, "{windows:#?}");
+        assert_close(
+            window(&windows, WindowKind::Rolling5h, "").used_percent,
+            10.0,
+        );
+        // `seven_day: null` alone is a `v1` anchor too.
+        let members = mixed.as_object_mut().expect("an object");
+        members.remove("five_hour");
+        members.insert("seven_day".into(), Value::Null);
+        assert_eq!(
+            read_anthropic(&bytes(mixed)).expect("reads").variant,
+            BODY_VARIANT_V1
+        );
     }
 }

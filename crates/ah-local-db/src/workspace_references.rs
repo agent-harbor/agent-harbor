@@ -454,6 +454,22 @@ impl WorkspaceReferences {
         Ok(())
     }
 
+    /// The catalog workspace task `task_id` runs for (WA1), or `None` when the
+    /// task records none or does not exist. A session created for the task
+    /// that records no workspace of its own resolves this one
+    /// ([`Self::session_scope`]).
+    pub async fn task_workspace_uid(
+        conn: &mut sqlx::AnyConnection,
+        task_id: &str,
+    ) -> crate::Result<Option<String>> {
+        let sql = portable_conn(conn, "SELECT workspace_uid FROM tasks WHERE id = ?");
+        let row = sqlx::query(&sql).bind(task_id).fetch_optional(&mut *conn).await?;
+        Ok(match row {
+            Some(row) => row.try_get("workspace_uid")?,
+            None => None,
+        })
+    }
+
     /// The configuration scopes session `session_id` resolves, or `None` when
     /// there is no such session. A session that records no workspace of its own
     /// — one its task's manager or the SDK created later — runs for its task's

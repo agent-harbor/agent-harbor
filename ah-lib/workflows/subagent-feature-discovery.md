@@ -124,7 +124,7 @@ COMPLETENESS. Everything transfers — you just express it through `ah research`
   same prompt, told to use web research) instead of browser-automated services.
 - `--deep-research` / `--deep-think` / `--instant`  ≈  the query modality for
   this round. Default to deep-research for substantive facet angles; use instant
-  only for cheap re-sweeps. Each angle runs ISOLATED (`--incognito` browser chat
+  only for cheap re-sweeps. Each angle runs ISOLATED (`--private` browser chat
   or a fresh agent session) so angles do not contaminate one another.
 - `ah research status --project-name ${project_name}`  ≈  reading the campaign
   state. Consult it after every round to see per-area features-added,

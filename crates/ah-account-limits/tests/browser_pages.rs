@@ -3,7 +3,8 @@
 
 //! The browser collector's page parsers (`ah_account_limits::browser_pages`;
 //! `specs/Account-Limits-Dashboard.md` § Collectors, "Rank 4: browser pages"
-//! and § Collector health, "Variant recognition"; milestone AL13).
+//! and § Collector health, "Variant recognition"; milestone AL13, and AL50
+//! of `milestones/2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org`).
 //!
 //! # Mocks
 //!
@@ -22,7 +23,8 @@ use ah_account_limits::{
 };
 use ah_cred_test_server::browser_usage::{
     BROWSER_PAGE_MARKERS, CURSOR_CYCLE_END, FIVE_HOUR_RESET, WEEK_RESET, chatgpt_usage_json,
-    claude_usage_json, claude_usage_json_verified, cursor_usage_json, grok_rate_limits_json,
+    claude_usage_json, claude_usage_json_limits_empty, claude_usage_json_limits_only,
+    claude_usage_json_verified, cursor_usage_json, grok_rate_limits_json,
 };
 use serde_json::{Value, json};
 
@@ -441,4 +443,68 @@ fn test_al48_the_claude_json_route_reads_a_body_without_five_hour() {
     )
     .expect("reads");
     assert_eq!(page_marker(&windows, FIVE_HOUR_LIMIT_API_SCOPE), None);
+}
+
+/// Milestone AL50: a claude.ai capture whose JSON carries its windows only in
+/// `limits[]` (no `five_hour`, no `seven_day`) is `claude_json_v2`, read
+/// through the body variant `v2` into `browser_page` windows of the JSON
+/// route with the usage-API marker `present` (a `session` entry); the
+/// unknown kind adds nothing. An empty `limits[]` is a successful read with
+/// no window and no marker, never drift and never the DOM fallback.
+#[test]
+fn test_al50_the_claude_json_route_reads_a_limits_only_body() {
+    use ah_account_limits::browser_pages::PageRoute;
+    use ah_account_limits::headers::ObservedAccount;
+    use ah_account_limits::{LimitProvider, LimitSource};
+
+    let body = claude_usage_json_limits_only();
+    let reading = PageReading::Json {
+        body: &body,
+        now_ms: NOW_MS,
+    };
+    assert_eq!(
+        matching_page_variants(BrowserService::Claude, reading),
+        vec!["claude_json_v2"]
+    );
+    let (variant, windows) = read_page(BrowserService::Claude, reading).expect("reads");
+    assert_eq!(variant, "claude_json_v2");
+    // The same windows as the page's other routes state (the fixture's
+    // values), the scale kept.
+    let meters = dom_fixture(BrowserService::Claude);
+    let (_, dom_windows) =
+        read_page(BrowserService::Claude, PageReading::Dom(&meters)).expect("reads");
+    assert_eq!(summary(&windows), summary(&dom_windows));
+    assert_eq!(
+        page_marker(&windows, FIVE_HOUR_LIMIT_API_SCOPE).as_deref(),
+        Some("present")
+    );
+    assert!(windows.iter().all(|window| window.route == PageRoute::Json));
+    let account = ObservedAccount {
+        account_id: "claude:fixture-al50".to_string(),
+        agent: "claude".to_string(),
+        limit_provider: LimitProvider::Anthropic,
+    };
+    for window in windows {
+        let observation =
+            window.into_observation(BrowserService::Claude, &account, "device-al50", NOW_MS);
+        assert_eq!(observation.values.source, LimitSource::BrowserPage);
+        assert_eq!(
+            observation.values.source_detail.as_deref(),
+            Some(BrowserService::Claude.source_detail(PageRoute::Json))
+        );
+    }
+
+    // The empty `limits[]`: no subscription windows.
+    let empty = claude_usage_json_limits_empty();
+    let reading = PageReading::Json {
+        body: &empty,
+        now_ms: NOW_MS,
+    };
+    assert_eq!(
+        matching_page_variants(BrowserService::Claude, reading),
+        vec!["claude_json_v2"]
+    );
+    let (variant, windows) = read_page(BrowserService::Claude, reading).expect("not drift");
+    assert_eq!(variant, "claude_json_v2");
+    assert!(windows.is_empty(), "{windows:#?}");
 }

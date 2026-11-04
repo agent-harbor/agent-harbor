@@ -399,6 +399,16 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 ///   org's signed tenant transaction. Nothing deletes a row but the cascade
 ///   of its session's deletion, so the request role gets no DELETE. Its text
 ///   key has no sequence.
+/// * `session_prompt_snapshots`: each session's assembled prompt
+///   (Enabled-Practices.md "Prompt assembly"; migration
+///   `20261027000100_session_prompt_snapshots`). `PromptSnapshotStore`
+///   records a snapshot once (`INSERT … ON CONFLICT DO NOTHING`) and reads a
+///   session's, a fork's parent's or a sub-session's parent's back, each in
+///   the owning org's signed tenant transaction: on a hosted server the
+///   dispatch of a session placed on an organization's executor, which runs
+///   on the request login like the operation progress driver's writes. A
+///   snapshot is never rewritten and goes only with its organization, so the
+///   request role gets SELECT and INSERT only. Its text key has no sequence.
 /// * `chat_sessions`, `chat_blind_index`: the session index, the encrypted
 ///   entry of every recorded session and its keyed blind-index tokens
 ///   (Fleet-Session-Archive.md §4; migration
@@ -414,7 +424,7 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 /// No worker principal has a consumer, so neither receives authority.
 /// Maintenance keeps its gated SELECT. The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same privileges.
-const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 18] = [
+const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 19] = [
     ("binding_budgets", "SELECT, INSERT, UPDATE, DELETE"),
     ("chat_blind_index", "SELECT, INSERT, DELETE"),
     ("chat_sessions", "SELECT, INSERT, UPDATE, DELETE"),
@@ -436,6 +446,7 @@ const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 18] = [
     ("login_requests", "SELECT, INSERT, UPDATE"),
     ("org_executor_policies", "SELECT"),
     ("policy_decision_log", "SELECT, INSERT"),
+    ("session_prompt_snapshots", "SELECT, INSERT"),
 ];
 
 /// `task_operations`: the durable operations of a task (Graph-Workflows.md,
@@ -622,13 +633,6 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// * `cache_gap_samples`: (idle gap, hit) pairs per surface and model.
 ///
-/// Per-session prompt snapshots (Enabled-Practices.md "Prompt assembly";
-/// migration `20261027000100_session_prompt_snapshots`), written and read by
-/// the local task executor, which a hosted deployment does not run (hosted
-/// sessions are placed on organization executors):
-///
-/// * `session_prompt_snapshots`: the assembled prompt of each session.
-///
 /// Direct sessions' origins (Auto-Daemonization.md § AHR streaming upstream;
 /// migration `20261029000100_direct_sessions`), whose registration route is
 /// served by single-user servers only:
@@ -642,7 +646,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 22] = [
+const UNSERVED_TENANT_TABLES: [&str; 21] = [
     "agents",
     "runtimes",
     "operations",
@@ -663,7 +667,6 @@ const UNSERVED_TENANT_TABLES: [&str; 22] = [
     "account_limit_device_rosters",
     "account_limit_device_status",
     "cache_gap_samples",
-    "session_prompt_snapshots",
     "direct_sessions",
 ];
 

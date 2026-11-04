@@ -3426,6 +3426,22 @@ pub struct SessionView {
     /// on ambient credentials.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_affinity: Option<SessionAccountAffinity>,
+    /// For a session another machine's daemon registered
+    /// (`PUT /api/v1/sessions/{id}/direct`), what this server knows of that
+    /// origin; `None` for every other session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<DirectSessionOrigin>,
+}
+
+/// What a server knows of the machine that registered a direct session
+/// (`specs/Fleet-Observability.md` § 4.2). Today only the daemon that
+/// registers it (D6); the rest of § 4.2 waits for decision D11.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectSessionOrigin {
+    /// The daemon that last registered the session. Empty when that daemon
+    /// predates these fields.
+    #[serde(flatten)]
+    pub daemon: crate::DirectSessionDaemon,
 }
 
 /// What a session's account affinity looks like to a reader (`RAR6`):
@@ -3497,6 +3513,7 @@ impl SessionView {
             session,
             liveness,
             account_affinity: None,
+            origin: None,
         }
     }
 
@@ -3504,6 +3521,13 @@ impl SessionView {
     #[must_use]
     pub fn with_account_affinity(mut self, affinity: SessionAccountAffinity) -> Self {
         self.account_affinity = Some(affinity);
+        self
+    }
+
+    /// Record what this server knows of a direct session's origin.
+    #[must_use]
+    pub fn with_origin(mut self, origin: DirectSessionOrigin) -> Self {
+        self.origin = Some(origin);
         self
     }
 }
@@ -4814,6 +4838,19 @@ pub struct LlmTrafficHead {
     /// The body was not text and was not stored; `body` says what it was.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub body_omitted: bool,
+    /// When the proxy opened the exchange (Unix milliseconds). The chunk
+    /// timestamps have whole-second resolution, too coarse to show which
+    /// calls overlapped (`specs/LLM-Traffic-Visualizer.md` § "Timing").
+    /// Absent on recordings made before it was added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
+    /// When the response head arrived (Unix milliseconds); absent when no
+    /// response came.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responded_at_ms: Option<u64>,
+    /// When the exchange finished or broke off (Unix milliseconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at_ms: Option<u64>,
 }
 
 /// The session's LLM traffic reached `monitoring.llm-traffic-max-bytes`: the
@@ -6054,6 +6091,340 @@ pub struct SessionLoginRequiredEvent {
     pub timestamp: u64,
 }
 
+/// SSZ has no signed integer type, so a signed field is carried as the
+/// two's-complement bit pattern of a fixed 8-byte `u64` (the same width and
+/// layout as the `u64` fields beside it). JSON keeps the natural signed
+/// number. Used by [`SessionGitCommitAttributedEvent::doc_lines_delta`].
+pub mod ssz_i64 {
+    /// SSZ encoding of an `i64` as its two's-complement `u64`.
+    pub mod encode {
+        use ssz::Encode;
+
+        pub fn is_ssz_fixed_len() -> bool {
+            <u64 as Encode>::is_ssz_fixed_len()
+        }
+
+        pub fn ssz_fixed_len() -> usize {
+            <u64 as Encode>::ssz_fixed_len()
+        }
+
+        pub fn ssz_bytes_len(value: &i64) -> usize {
+            (*value as u64).ssz_bytes_len()
+        }
+
+        pub fn ssz_append(value: &i64, buf: &mut Vec<u8>) {
+            (*value as u64).ssz_append(buf);
+        }
+    }
+
+    /// SSZ decoding of an `i64` from its two's-complement `u64`.
+    pub mod decode {
+        use ssz::Decode;
+
+        pub fn is_ssz_fixed_len() -> bool {
+            <u64 as Decode>::is_ssz_fixed_len()
+        }
+
+        pub fn ssz_fixed_len() -> usize {
+            <u64 as Decode>::ssz_fixed_len()
+        }
+
+        pub fn from_ssz_bytes(bytes: &[u8]) -> Result<i64, ssz::DecodeError> {
+            u64::from_ssz_bytes(bytes).map(|value| value as i64)
+        }
+    }
+}
+
+/// The forge a session-attributed pull/merge request lives on
+/// (`specs/Public-Telemetry-Badges.md` § "Recorded `.ahr` Event Payloads").
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+#[ssz(enum_behaviour = "tag")]
+pub enum BadgeForgeKind {
+    /// GitHub or GitHub Enterprise (`gh`).
+    Github,
+    /// GitLab, hosted or self-managed (`glab`).
+    Gitlab,
+    /// Gitea / Forgejo.
+    Gitea,
+    /// Any other forge.
+    Other,
+}
+
+impl BadgeForgeKind {
+    /// The stable lowercase label (the JSON spelling), used as an analytics
+    /// dimension value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Github => "github",
+            Self::Gitlab => "gitlab",
+            Self::Gitea => "gitea",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// What a session did to a pull/merge request.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+#[ssz(enum_behaviour = "tag")]
+pub enum BadgePullRequestState {
+    /// The session opened the request (`gh pr create`, `glab mr create`).
+    Opened,
+    /// The session updated an existing request (`gh pr edit` / `ready`).
+    Updated,
+    /// The session merged the request (`gh pr merge`, `glab mr merge`).
+    Merged,
+}
+
+impl BadgePullRequestState {
+    /// The stable lowercase label (the JSON spelling).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Opened => "opened",
+            Self::Updated => "updated",
+            Self::Merged => "merged",
+        }
+    }
+}
+
+/// The deep-research provider that produced a research brief.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+#[ssz(enum_behaviour = "tag")]
+pub enum DeepResearchProvider {
+    /// ChatGPT Pro deep research.
+    ChatgptPro,
+    /// Gemini Deep Research.
+    GeminiDeepResearch,
+    /// Claude Research.
+    ClaudeResearch,
+    /// Perplexity.
+    Perplexity,
+    /// Any other provider.
+    Other,
+}
+
+impl DeepResearchProvider {
+    /// The stable lowercase label (the JSON spelling).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ChatgptPro => "chatgpt_pro",
+            Self::GeminiDeepResearch => "gemini_deep_research",
+            Self::ClaudeResearch => "claude_research",
+            Self::Perplexity => "perplexity",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Badge attribution: a Git commit created **inside** an Agent Harbor session
+/// (`specs/Public-Telemetry-Badges.md` § "Session-Level Git & PR Attribution").
+///
+/// Emitted at session finalization for the commits of the session's
+/// `start..end` range, and by the command-trace observer for commits a traced
+/// `git` process of the session created. The repository is identified only by
+/// its blinded `repo_fingerprint`: no repository name, URL, path, branch or
+/// commit message is ever carried.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionGitCommitAttributedEvent {
+    /// The Agent Harbor session that created the commit. UTF-8 encoded.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub session_id: Vec<u8>,
+    /// 64 lowercase hex chars: `SHA256("ah-badge-repo-v1:" || identity)`.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub repo_fingerprint: Vec<u8>,
+    /// 64 lowercase hex chars: `SHA256("ah-badge-project-v1:" || identity)`.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub project_fingerprint: Vec<u8>,
+    /// The created commit's object id (40 or 64 lowercase hex chars).
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub commit_sha: Vec<u8>,
+    /// The commit's parent object ids, in parent order.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8_vec",
+        deserialize_with = "session_event_json::deserialize_utf8_vec"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Vec<String>))]
+    pub parent_shas: Vec<Vec<u8>>,
+    /// The commit's author date, RFC 3339.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub authored_at: Vec<u8>,
+    /// Added lines (`git diff-tree --numstat`, binary files excluded).
+    pub lines_added: u64,
+    /// Removed lines (`git diff-tree --numstat`, binary files excluded).
+    pub lines_removed: u64,
+    /// Net line delta in documentation paths (`*.md`, `*.org`, `*.rst`,
+    /// `docs/**`, `specs/**`).
+    #[ssz(with = "ssz_i64")]
+    pub doc_lines_delta: i64,
+    /// Unix timestamp (seconds) at which the commit was observed.
+    pub timestamp: u64,
+}
+
+/// Badge attribution: a pull/merge request a session created, updated or
+/// merged through the forge CLI (`gh pr …`, `glab mr …`).
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionPullRequestAttributedEvent {
+    /// The Agent Harbor session that acted on the request. UTF-8 encoded.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub session_id: Vec<u8>,
+    /// 64 lowercase hex chars (see [`SessionGitCommitAttributedEvent`]).
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub repo_fingerprint: Vec<u8>,
+    /// The forge the request lives on.
+    pub forge_kind: BadgeForgeKind,
+    /// The request's number on its forge.
+    pub pr_number: u64,
+    /// The commit at the tip of the request's branch, when the session's
+    /// checkout shows it; empty when it is not known (a request merged by
+    /// number from another branch).
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub head_sha: Vec<u8>,
+    /// What the session did to the request.
+    pub state: BadgePullRequestState,
+    /// When the forge CLI command completed, RFC 3339.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub observed_at: Vec<u8>,
+    /// Unix timestamp (seconds).
+    pub timestamp: u64,
+}
+
+/// Badge attribution: the tracked size of one workspace repository at
+/// session end.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionRepoInventorySampleEvent {
+    /// The session whose end state was sampled. UTF-8 encoded.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub session_id: Vec<u8>,
+    /// 64 lowercase hex chars (see [`SessionGitCommitAttributedEvent`]).
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub repo_fingerprint: Vec<u8>,
+    /// Tracked non-blank, non-vendored, non-documentation lines.
+    pub tracked_code_loc: u64,
+    /// Tracked non-blank documentation lines (`docs/`, `specs/`,
+    /// `milestones/`, `*.md`, `*.org`).
+    pub tracked_doc_loc: u64,
+    /// Discovered test count.
+    pub tracked_test_count: u64,
+    /// Unix timestamp (seconds) of the sample.
+    pub timestamp: u64,
+}
+
+/// Badge attribution: a deep-research run of the session produced a brief.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionDeepResearchCompletedEvent {
+    /// The session that ran the research. UTF-8 encoded.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub session_id: Vec<u8>,
+    /// The research provider.
+    pub provider: DeepResearchProvider,
+    /// Stable hash of the produced brief artifact (never its content).
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub brief_id: Vec<u8>,
+    /// When the research completed, RFC 3339.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub completed_at: Vec<u8>,
+    /// Unix timestamp (seconds).
+    pub timestamp: u64,
+}
+
 #[derive(
     Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
 )]
@@ -6191,6 +6562,18 @@ pub enum SessionEvent {
     /// § The agent's own report). Appended last, like every LU-M5 variant, so
     /// an older peer drops it and keeps the stream.
     SessionActivityObservation(SessionActivityObservationEvent),
+    /// Badge attribution: a Git commit the session created
+    /// (`specs/Public-Telemetry-Badges.md`). This and the three variants after
+    /// it are appended after every earlier variant so their SSZ union indices
+    /// are unchanged.
+    SessionGitCommitAttributed(SessionGitCommitAttributedEvent),
+    /// Badge attribution: a pull/merge request the session opened, updated or
+    /// merged through the forge CLI.
+    SessionPullRequestAttributed(SessionPullRequestAttributedEvent),
+    /// Badge attribution: a workspace repository's tracked size at session end.
+    SessionRepoInventorySample(SessionRepoInventorySampleEvent),
+    /// Badge attribution: a deep-research brief the session produced.
+    SessionDeepResearchCompleted(SessionDeepResearchCompletedEvent),
 }
 
 /// Reconstruct a session's `associated_account`, account lineage and any
@@ -6309,6 +6692,10 @@ impl SessionEvent {
             SessionEvent::InvestigationVerdict(event) => event.timestamp,
             SessionEvent::SessionAwaitingInputKind(event) => event.timestamp,
             SessionEvent::SessionActivityObservation(event) => event.timestamp,
+            SessionEvent::SessionGitCommitAttributed(event) => event.timestamp,
+            SessionEvent::SessionPullRequestAttributed(event) => event.timestamp,
+            SessionEvent::SessionRepoInventorySample(event) => event.timestamp,
+            SessionEvent::SessionDeepResearchCompleted(event) => event.timestamp,
         }
     }
 
@@ -6948,6 +7335,31 @@ impl SessionEvent {
             request: request.into().into_bytes(),
             timestamp,
             kind,
+        })
+    }
+
+    /// Create the `SessionDeepResearchCompleted` badge attribution event
+    /// (`specs/Public-Telemetry-Badges.md` § "Deep research briefs"): a
+    /// deep-research run of `session_id` produced the brief whose blinded id
+    /// is `brief_id`, completing at `completed_at` (Unix seconds), which is
+    /// also the event's timestamp.
+    pub fn session_deep_research_completed(
+        session_id: impl Into<String>,
+        provider: DeepResearchProvider,
+        brief_id: impl Into<String>,
+        completed_at: u64,
+    ) -> Self {
+        let completed_at_rfc3339 = i64::try_from(completed_at)
+            .ok()
+            .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
+            .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+            .unwrap_or_default();
+        Self::SessionDeepResearchCompleted(SessionDeepResearchCompletedEvent {
+            session_id: session_id.into().into_bytes(),
+            provider,
+            brief_id: brief_id.into().into_bytes(),
+            completed_at: completed_at_rfc3339.into_bytes(),
+            timestamp: completed_at,
         })
     }
 

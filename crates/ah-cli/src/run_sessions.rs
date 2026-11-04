@@ -152,6 +152,23 @@ pub struct LaunchRunDescriptor<'a> {
     pub description: Option<&'a str>,
 }
 
+/// How long a launch waits for another process's migration of the daemon
+/// database before going on without what it was opening (its session row,
+/// its workspace-feed mirror). The wait is otherwise unbounded, and a holder
+/// stuck behind a busy database kept fleet launches blank for minutes
+/// (issue `2026-11-03-an-ah-agent-launch-hangs-blank-after-its-daemon-is-replaced`).
+///
+/// Five seconds per open. Before its recorder starts, a launch makes three
+/// bounded opens (the feed mirror twice, the session row once), and the
+/// recorded `ah <agent> --no-record` two more before it starts the agent
+/// (account affinity, the prompt snapshot); the limit check runs after the
+/// agent exits. These wait only when the database has work to do under a
+/// held lock: an open of a database already migrated by this build takes no
+/// lock (`docs/Database-Migrations.md` § Concurrent SQLite opens). Every
+/// `RunSessions::open` is bounded, `ah review`'s included: a first open whose
+/// genesis migration outlasts it goes on without the row and says so.
+pub(crate) const LAUNCH_DATABASE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl RunSessions {
     /// Open the caller's daemon database, creating and migrating it if needed.
     ///
@@ -183,7 +200,14 @@ impl RunSessions {
             }
         }
         let url = format!("sqlite:{}", path.display());
-        match DatabaseManager::with_path(&url).await {
+        // Bounded: the run goes on without its row rather than wait on another
+        // process's migration (`LAUNCH_DATABASE_LOCK_WAIT`).
+        match DatabaseManager::with_path_and_migration_lock_wait(
+            &url,
+            ah_local_db::MigrationLockWait::AtMost(LAUNCH_DATABASE_LOCK_WAIT),
+        )
+        .await
+        {
             Ok(db) => Some(Self {
                 db,
                 database_path: path.clone(),
@@ -1036,6 +1060,37 @@ impl RunSessions {
         }
     }
 
+    /// Append the badge attribution events a session's Git finalization
+    /// produced (`specs/Public-Telemetry-Badges.md`) to its durable event log,
+    /// in the canonical durable form every other session event uses, where
+    /// the analytics replay reads them.
+    async fn record_badge_attribution(
+        &self,
+        tenant: &TenantContext,
+        session_id: &str,
+        events: Vec<ah_rest_api_contract::SessionEvent>,
+    ) {
+        let log = ah_local_db::SessionEventStore::for_database(
+            self.db.database(),
+            tenant.org_id().as_str(),
+        );
+        for event in events {
+            let appended = match ah_rest_api_contract::durable_session_event(&event) {
+                Ok((kind, payload)) => log
+                    .append(session_id, &kind, Some(&payload))
+                    .await
+                    .map(|_| ())
+                    .map_err(anyhow::Error::from),
+                Err(error) => Err(error.into()),
+            };
+            if let Err(error) = appended {
+                Self::complain(format_args!(
+                    "could not record the session's Git attribution: {error:#}"
+                ));
+            }
+        }
+    }
+
     async fn set_status(&self, session_id: &str, status: &str, ended: bool) {
         let tenant = match self.session_tenant(session_id).await {
             Ok(tenant) => tenant,
@@ -1048,16 +1103,19 @@ impl RunSessions {
         if ended {
             if let Ok(Some(record)) = store.get(session_id).await {
                 if let Some(workspace) = record.workspace_path.as_deref() {
-                    if let Err(error) = ah_rest_server::session_git::record_end(
+                    match ah_rest_server::session_git::record_end(
                         &store,
                         Path::new(workspace),
                         session_id,
                     )
                     .await
                     {
-                        Self::complain(format_args!(
+                        Ok(events) => {
+                            self.record_badge_attribution(&tenant, session_id, events).await
+                        }
+                        Err(error) => Self::complain(format_args!(
                             "could not freeze the session's Git diff: {error:#}"
-                        ));
+                        )),
                     }
                 }
             }

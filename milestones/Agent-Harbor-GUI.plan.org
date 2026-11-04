@@ -366,7 +366,7 @@
     - test_name: health page works without a daemon
       file: electron-app/tests/health-page.spec.ts
       description: Written, not run (needs a display and built bundles). Three tests: daemon mismatch and unreachable list their issues with a fix button; a keyboard fix with a polite announcement; an axe pass. The IPC sender check is not covered by any test yet.
-      status: needs-live
+      status: pending
     - NEEDS-LIVE: the packaged app on a Mac raises the real prompt through the fix button and the entry listed is "Agent Harbor".
 
 *** Key Source Files

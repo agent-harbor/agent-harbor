@@ -325,6 +325,13 @@ import type {
   AccountLimitsRefreshRequest,
   AccountLimitsRefreshResult,
 } from './types.js';
+import { llmTrafficFilterQuery } from './llm-traffic.js';
+import type {
+  LlmTrafficExchangeDetail,
+  LlmTrafficExportFormat,
+  LlmTrafficFilter,
+  LlmTrafficList,
+} from './llm-traffic.js';
 
 /**
  * Name of the JS-readable CSRF mirror cookie set alongside the `__Host-`
@@ -1628,13 +1635,15 @@ export class ApiClient {
    * this socket to stream PTY output and forward keystrokes/resize.
    *
    * When `observer` is set the connection is read-only (output only; the server
-   * drops its input). The base URL may be relative (`/api/v1`) in the browser,
-   * so it is resolved against `window.location` and the scheme upgraded to
-   * `ws`/`wss`.
+   * drops its input). Otherwise it asks for `mode=auto`: read-write when the
+   * caller may type into the session, read-only (with the reason in the
+   * socket's first `hello` frame) when it may only watch. The base URL may be
+   * relative (`/api/v1`) in the browser, so it is resolved against
+   * `window.location` and the scheme upgraded to `ws`/`wss`.
    */
   getSessionTerminalWsUrl(id: string, opts?: { observer?: boolean }): string {
     const path = `${this.baseUrl}/sessions/${encodeURIComponent(id)}/terminal`;
-    const query = opts?.observer ? '?mode=observer' : '';
+    const query = opts?.observer ? '?mode=observer' : '?mode=auto';
     // Absolute base URL: swap http(s) -> ws(s) directly.
     if (/^https?:\/\//i.test(this.baseUrl)) {
       return this.activeTeamUrl(`${path.replace(/^http/i, 'ws')}${query}`);
@@ -4212,6 +4221,44 @@ export class ApiClient {
    */
   async getSessionTimeline(id: string): Promise<SessionTimelineResponse> {
     return this.request(`/sessions/${encodeURIComponent(id)}/timeline`);
+  }
+
+  // ===========================================================================
+  // LLM traffic visualizer (specs/LLM-Traffic-Visualizer.md § "REST API")
+  // ===========================================================================
+
+  /**
+   * A session's LLM exchanges and threads that pass `filter`
+   * (`GET /api/v1/sessions/{id}/llm-traffic`).
+   */
+  async getLlmTraffic(sessionId: string, filter: LlmTrafficFilter = {}): Promise<LlmTrafficList> {
+    const query = llmTrafficFilterQuery(filter);
+    return this.request(
+      `/sessions/${encodeURIComponent(sessionId)}/llm-traffic${query ? `?${query}` : ''}`,
+    );
+  }
+
+  /**
+   * One exchange's headers, bodies and parsed conversation
+   * (`GET /api/v1/sessions/{id}/llm-traffic/exchanges/{exchangeId}`).
+   */
+  async getLlmTrafficExchange(
+    sessionId: string,
+    exchangeId: string,
+  ): Promise<LlmTrafficExchangeDetail> {
+    return this.request(
+      `/sessions/${encodeURIComponent(sessionId)}/llm-traffic/exchanges/${encodeURIComponent(exchangeId)}`,
+    );
+  }
+
+  /** The URL of a session's traffic export, for a download link. */
+  llmTrafficExportUrl(sessionId: string, format: LlmTrafficExportFormat): string {
+    return `${this.baseUrl}/sessions/${encodeURIComponent(sessionId)}/llm-traffic/export?format=${format}`;
+  }
+
+  /** The URL of a session's live traffic stream, for an `EventSource`. */
+  llmTrafficStreamUrl(sessionId: string): string {
+    return `${this.baseUrl}/sessions/${encodeURIComponent(sessionId)}/llm-traffic/stream`;
   }
 
   // ===========================================================================

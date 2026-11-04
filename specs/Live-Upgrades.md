@@ -275,7 +275,11 @@ The runner owns only what cannot be rebuilt by another process:
 1. the agent's process tree and its termination policy;
 2. the agent PTY (or stdio) and the input writer;
 3. the follower (session) socket and its screen backlog, including the
-   cursor and terminal modes, so a new viewer repaints exactly;
+   cursor and terminal modes, so a new viewer repaints exactly (the
+   snapshot format is `ah_recorder::screen_snapshot`, which the server's
+   terminal hub already serves to browser and CLI followers:
+   REST-Service/API.md § "Attach Session Terminal", added 2026-11-04 by the
+   WebUI terminal bridge);
 4. the recorder IPC socket, the takeover socket and the command-trace socket
    the agent's children were told about at spawn, which cannot be renamed
    later;
@@ -1215,6 +1219,9 @@ ah upgrade (<AGENT>… | --all | --session <SESSION_ID>…) [--asap | --now]
 
 Serves: LU-AREQ6. Until LU-M7 lands, the procedure is the interim one below.
 
+☐ Planned: a pin is cut at a commit whose version no earlier pin had, since a
+fleet build bumps the build number ([Versioning-Strategy.md § Fleet Builds](Versioning-Strategy.md#fleet-builds)).
+
 **Target (after LU-M7).** `home-switch` runs `ah upgrade apply` as the user
 ([OD-8](#od-8-who-runs-ah-upgrade-apply-on-the-fleet))
 (the agent-harbor Home Manager module's activation, which the dotfiles must
@@ -1287,6 +1294,48 @@ LU-M2 closes that gap in two ways ([OD-18](#od-18-the-path-part-of-the-daemon-id
 - a strict client never replaces a daemon of the current build (§ Daemon
   replacement), whatever its host tools, and logs the difference instead.
 
+**One package, whichever side of the wrapper.** The identity names a path,
+so a wrapper and the binary it execs publish two identities for one package:
+a daemon started through `<pkg>/bin/ah` names the wrapper, and a client that
+identifies by its own running executable (`ah review`, which spawns from
+`current_exe`, or any client without `AH_BIN`) names `.ah-wrapped`. On Linux,
+when no build is current (§ Daemon replacement), a strict client keeps a
+daemon of the package it would start and logs why (`KeepSamePackage`). That
+is a daemon for which all of these hold:
+
+- a daemon holds the instance lock;
+- the PID file's process runs the client's own binary file:
+  `/proc/<pid>/exe` has the same device and inode as the client's;
+- it runs under the runtime root the client's spawn would pass:
+  `AH_RUNTIME_ROOT` in its `/proc/<pid>/environ` names the same directory
+  as the one in the client's spawn environment (compared by canonical
+  parent and final name);
+- the two identities agree apart from the `bin:` part. That is the release
+  version, and the host tools unless the client's policy lets them drift.
+
+The binary alone does not name the package. Two packages may wrap one
+unchanged binary with different libraries and sandbox tools, and the
+runtime root tells them apart. A client whose spawn environment names no
+runtime root never matches; one that inherited a root (a session's
+environment, Home Manager's session variables) is compared by it. A rebuilt binary is a new file, so a stale
+development daemon is still replaced. When a build is current, the
+current-build rules decide alone. Other platforms keep the identity and
+current-build rules unchanged.
+
+_Amended in LU-M2 (2026-11-04): on nixos-ci-bare-001 such a client replaced
+the activation's hand-over successor with a daemon of the very same package,
+ending its sessions. The successor was the current build, which a client
+that reads the activation store keeps, so that client cannot have read the
+store (its environment named none, or the store did not govern its PID file)
+and the identity rule applied. Two alternatives were rejected:_
+
+- _Mapping `.<name>-wrapped` to a sibling wrapper in the identity. The
+  installed package nests several wrappers in different store paths, so no
+  sibling names the package's `bin/ah`, and the mapping would fingerprint a
+  script instead of the binary._
+- _Matching the binary file alone. It would keep a daemon of an older
+  package that shares the binary._
+
 ### Daemon replacement (LU-M2)
 
 Serves: LU-AREQ1, LU-AREQ7.
@@ -1313,8 +1362,21 @@ cannot be ordered. "Current" is a separate fact, implemented in LU-M2
 - **Which daemon it governs.** The activation records the PID file of the
   daemon it handed over in the pointer's metadata (`daemon_pid_file`), and
   the rules below apply only to that daemon. A process that inherited the
-  user's `AH_ACTIVATION_STORE` but runs a daemon of its own (a test, an
-  isolated `AH_HOME`) is not governed by it. A pointer without the record
+  user's `AH_ACTIVATION_STORE` but runs a daemon of its own (a dev-build
+  test, an isolated `AH_HOME`) is not governed by it. That is a statement
+  about these replacement rules, not about which daemons the upgrade policy
+  covers. Isolated daemons are for explicit dev-build tests only, and an
+  operator's session never runs on one: `ai --ah-lite` sessions always use
+  the user's primary daemon, which rollouts upgrade, and an installed
+  (`release`-channel) `ah` ignores a dev shell's worktree suffix. An
+  isolated daemon that nonetheless holds live sessions falls under this
+  spec's upgrade policy like the primary one. How a rollout reaches it is
+  not specified yet (§ Not Yet Covered). _Amended 2026-11-04 per the
+  operator's decisions of that day (issue
+  `2026-11-04-a-session-launched-inside-an-agent-harbor-dev-shell-is-recorded-by-a-stale-worktree-daemon`,
+  § Decisions, 1 and 2; agent-harbor d9e4d8c446, dotfiles 617be7d). The
+  sentence read as if isolated daemons were outside the rollout hand-over
+  altogether._ A pointer without the record
   (an older activation) governs only the user's default daemon. Clients read
   the pointer without the store's lock (a sandbox may see it read-only); a
   store that exists but cannot be read keeps whatever daemon runs.
@@ -1754,6 +1816,13 @@ relays in the sessions reconnect without the agent seeing an error.
 ## Not Yet Covered
 
 Recorded so that no milestone claims them silently:
+
+- **Isolated daemons that hold live sessions.** They fall under the
+  upgrade policy (§ Daemon replacement, "Which daemon it governs"), but a
+  rollout's activation hands over only the daemon whose PID file it
+  records, so nothing upgrades one yet. Since the 2026-11-04 decisions no
+  operator session should start on one, so the case is left for when one
+  is found holding sessions.
 
 - **Remote, VM and devcontainer sessions.** The executor's own daemon applies
   the policy to the runners on its machine, and the hub shows the states it

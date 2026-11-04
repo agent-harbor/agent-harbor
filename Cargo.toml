@@ -70,6 +70,8 @@ members = [
   "crates/ah-background",
   # Interactive background process management for agent systems
   "crates/ah-background-proc",
+  # Agent Harbor session Git/PR attribution for public telemetry badges
+  "crates/ah-badge-attribution",
   "crates/ah-bot-manager",
   # Breakage report contract (Breakage-Ingestion-API.md, BI1): closed types,
   # registry, validator and detectors shared by the clients and the platform
@@ -182,6 +184,7 @@ members = [
   # cache directives, prefix fingerprints, cache-hit classification and the
   # versioned price table. Leaf library shared by the proxy, recorder and server.
   "crates/ah-llm-cost",
+  "crates/ah-llm-traffic",
   "crates/ah-local-db",
   "crates/ah-logging",
   # Agent loop detection for anti-halting system
@@ -508,6 +511,7 @@ ah-automation-pacing = { path = "./crates/ah-automation-pacing" }
 ah-automation-sessions = { path = "./crates/ah-automation-sessions" }
 ah-background = { path = "./crates/ah-background" }
 ah-background-proc = { path = "./crates/ah-background-proc" }
+ah-badge-attribution = { path = "./crates/ah-badge-attribution" }
 ah-bot-manager = { path = "./crates/ah-bot-manager" }
 ah-breakage-report = { path = "./crates/ah-breakage-report" }
 ah-browser-detect = { path = "./crates/ah-browser-detect" }
@@ -572,6 +576,7 @@ ah-iwa-executor = { path = "./crates/ah-iwa-executor" }
 ah-key-custody = { path = "./crates/ah-key-custody" }
 ah-lib-loader = { path = "./crates/ah-lib-loader" }
 ah-llm-cost = { path = "./crates/ah-llm-cost" }
+ah-llm-traffic = { path = "./crates/ah-llm-traffic" }
 ah-local-db = { path = "./crates/ah-local-db" }
 ah-logging = { path = "./crates/ah-logging" }
 ah-loop-detector = { path = "./crates/ah-loop-detector" }

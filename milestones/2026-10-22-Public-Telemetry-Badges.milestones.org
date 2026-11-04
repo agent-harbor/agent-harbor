@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1 Agent Harbor session Git, PR, and deep-research attribution in AHR and ah-analytics
-  :last_updated: 2026-10-22
+  :next_steps: Operator approves the M1 spec changes (Public-Telemetry-Badges.md, ah-agent-record.md); then M2 per-user badge rollup store, cross-session deduplication, and opt-in privacy configuration
+  :last_updated: 2026-11-04
   :current_milestone: M1
   :executive_summary: Serve live, server-generated SVG telemetry badges at /badges/users/<handle>/telemetry.svg backed exclusively by work executed inside Agent Harbor sessions (LLM token capture, autonomous session runs, anti-halting recoveries, deep research briefs, and session-attributed Git commits/PRs/LOC deltas), with default-off granular privacy controls and ETag/Cache-Control edge caching.
   :END:
@@ -38,36 +38,75 @@
 
 ** M1: Agent Harbor session Git, PR, and deep-research attribution in AHR and ah-analytics
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M0
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Extend =ah-rest-api-contract= and =ah-recorder= with =SessionGitCommitAttributed=, =SessionPullRequestAttributed=, =SessionRepoInventorySample=, and =SessionDeepResearchCompleted= events carrying privacy-preserving =repo_fingerprint= and =project_fingerprint= SHA-256 digests.
-    - [ ] Hook =session_git= (=crates/ah-rest-server/src/session_git.rs=) and =ah-command-trace-server= so commits, =+additions / -deletions= numstats, and =gh pr= / =glab mr= references created inside an Agent Harbor session are recorded in =events.ahr= and uploaded via =AhrUploader= (=crates/ah-server/src/uploader.rs=).
-    - [ ] Add =Metric::SessionCommits=, =Metric::SessionPullRequests=, =Metric::LinesAdded=, =Metric::LinesRemoved=, =Metric::DeepResearchBriefs=, and =Metric::WorkspaceInventory= plus =GitThroughputDerivation= and =DeepResearchDerivation= to =crates/ah-analytics=.
+    - [X] Extend =ah-rest-api-contract= and =ah-recorder= with =SessionGitCommitAttributed=, =SessionPullRequestAttributed=, =SessionRepoInventorySample=, and =SessionDeepResearchCompleted= events carrying privacy-preserving =repo_fingerprint= and =project_fingerprint= SHA-256 digests.
+    - [X] Hook =session_git= (=crates/ah-rest-server/src/session_git.rs=) and =ah-command-trace-server= so commits, =+additions / -deletions= numstats, and =gh pr= / =glab mr= references created inside an Agent Harbor session are recorded in =events.ahr= and uploaded via =AhrUploader= (=crates/ah-server/src/uploader.rs=).
+    - [X] Add =Metric::SessionCommits=, =Metric::SessionPullRequests=, =Metric::LinesAdded=, =Metric::LinesRemoved=, =Metric::DeepResearchBriefs=, and =Metric::WorkspaceInventory= plus =GitThroughputDerivation= and =DeepResearchDerivation= to =crates/ah-analytics=.
+
+*** Spec Changes
+    - spec: specs/Public-Telemetry-Badges.md
+      sections: Session-Level Git & PR Attribution in .ahr Recordings (items 3–6); Analytics Store & Rollup Extensions
+      summary: Defines the canonical remote form, which remote identifies a repository, the project fingerprint (ah-badge-project-v1:), the payloads' timestamp fields and the SSZ encoding of doc_lines_delta; specifies which commits and requests are the session's (range at finalization excluding every launch ref tip and commits older than the session, the traced git/gh/glab commands, line-count rules) and the derivations' validation and per-session dedup; adds item 6, deep-research briefs recorded by ah ask --deep-research through the recorder IPC with brief_id = SHA256("ah-badge-brief-v1:" || brief), and states that SDK asks (POST /api/v1/ask) are not attributed by this version.
+      commits: 7cc1fcec7
+      approval: pending
+    - spec: specs/ah-agent-record.md
+      sections: 8. Snapshot IPC
+      summary: Adds the DeepResearchCompleted recorder IPC request (provider, blinded brief_id, completed_at), refused unless brief_id is 64 lowercase hex, recorded as SessionDeepResearchCompleted under the recorder's own session id.
+      commits: 7cc1fcec7
+      approval: pending
 
 *** Verification
     - test_name: test_session_git_commit_and_pr_attribution_derivations
       file: crates/ah-analytics/tests/badge_attribution.rs
       description: Recorded SessionGitCommitAttributed, SessionPullRequestAttributed, and SessionDeepResearchCompleted events derive exact session-tier counters and ignore unattributed external commits
-      status: pending
+      status: passing
     - test_name: test_session_finalize_emits_attributed_git_commits_with_blinded_repo_fingerprint
       file: crates/ah-rest-server/tests/badge_session_git_attribution.rs
       description: Commits created inside an Agent Harbor session emit SessionGitCommitAttributed frames with SHA-256 repo_fingerprint and zero raw repository names or commit messages
-      status: pending
+      status: passing
+    - test_name: traced_git_commit_attributes_only_the_commits_it_created
+      file: crates/ah-command-trace-server/tests/badge_attribution.rs
+      description: The command-trace observer attributes only the commits a traced git command created (git -C honoured), once, and nothing for a command that created none; frames carry no names or messages
+      status: passing
+    - test_name: range_excludes_pre_existing_and_fetched_history_and_counts_lines
+      file: crates/ah-badge-attribution/tests/git_attribution.rs
+      description: Against real repositories, the start..end range never attributes launch-time branch history or fetched pre-session commits, counts numstat lines (binary excluded, renames detected, merges zero) and samples the inventory
+      status: passing
 
 *** Implementation Details
-    - Canonicalize repository remotes before hashing with domain prefix =ah-badge-repo-v1:= so SSH and HTTPS URLs for the same repository map to one =repo_fingerprint= without storing the URL or repository name.
-    - Only commits in the session's =start..end= range or observed via the session's command-trace process tree are attributed; pre-existing history in the repository is never counted.
+    - New crate =ah-badge-attribution= holds every producer-side rule so the producers attribute identically: =identity= canonicalizes remotes (=host/path=, scheme/user/port dropped, lowercased, =.git= stripped) and hashes =ah-badge-repo-v1:= / =ah-badge-project-v1:=; =git= reads Git through hardened plumbing (no system/global config, hooks, fsmonitor, replace objects or caller =GIT_*=) and returns only ids, dates and counts; =forge= recognizes =gh pr= / =glab mr= mutating commands and parses the request they report; =research= computes the blinded =brief_id= and maps the answering service to the provider enum.
+    - =session_git= records at launch every ref tip and the start time; at the finalization that wins the inspection's CAS it emits a commit event per =start..end= commit not reachable from any launch tip and committed at or after the start, plus one inventory sample per repository. The store's =add_session_event= puts them in =session_events= and =events.ahr= (the file =AhrUploader= streams); =ah review= runs (=RunSessions=) append them to the durable log.
+    - The command-trace bridge (=ah-agents=) feeds every trace notification to =BadgeAttributionObserver=; at a successful commit-creating =git= command's end it attributes =HEAD='s first-parent chain back to the first commit older than the command, and at a successful forge command's end the request it reports. Git reads run on the blocking pool; shutdown waits up to 10 s for them. Events go through the live anti-halting monitor's session-event sink, so they are recorded with the session.
+    - Deep research: =ah ask --deep-research= (and =ah research=, which delegates) sends the recorder one =DeepResearchCompleted= IPC request per completed brief when =AH_RECORDER_IPC_SOCKET= is set; the IPC server refuses a non-digest =brief_id=; both recorder loops (=ah-tui/src/record.rs=) record =SessionDeepResearchCompleted= under the recorder's own session id. Best effort, 3 s deadline, never fails the ask.
+    - =GitThroughputDerivation= / =DeepResearchDerivation= count only events whose =session_id= is the replayed session and whose fingerprints/ids are well-formed digests; per-session dedup on =(repo, commit)=, =(repo, forge, number, state)= and =brief_id=; =updated= requests are recorded, not counted. They are not yet registered in the server's =GET /api/v1/analytics= processor (M2's rollup consumes them).
+    - The four =SessionEvent= variants, and the =DeepResearchCompleted= IPC request, are appended after every earlier variant so existing SSZ union indices are unchanged.
 
 *** Key Source Files
-    - crates/ah-analytics/src/store.rs
-    - crates/ah-analytics/src/processor.rs
-    - crates/ah-rest-server/src/session_git.rs
-    - crates/ah-server/src/recorder.rs
-    - crates/ah-server/src/uploader.rs
+    - crates/ah-badge-attribution/src/lib.rs - Event builders and =finalize_repository= (range + inventory for one repository)
+    - crates/ah-badge-attribution/src/identity.rs - Remote canonicalization and domain-separated fingerprints
+    - crates/ah-badge-attribution/src/git.rs - Hardened Git reads: ref tips, range commits, commits created by a command, numstat, inventory
+    - crates/ah-badge-attribution/src/forge.rs - =gh pr= / =glab mr= command recognition and output reference parsing
+    - crates/ah-badge-attribution/src/paths.rs - Documentation and vendored path classification
+    - crates/ah-badge-attribution/src/research.rs - Blinded deep-research brief id and provider mapping
+    - crates/ah-rest-api-contract/src/types.rs - The four event types, enums and the =ssz_i64= codec
+    - crates/ah-rest-server/src/session_git.rs - Launch baseline and finalization attribution
+    - crates/ah-command-trace-server/src/badge_attribution.rs - The command-trace observer
+    - crates/ah-agents/src/command_trace_bridge.rs - Wiring the observer into the session's trace bridge
+    - crates/ah-recorder/src/ipc.rs - The =DeepResearchCompleted= IPC request
+    - crates/ah-tui/src/record.rs - Recording deep-research briefs under the recorder's session
+    - crates/ah-cli/src/ask.rs - =ah ask --deep-research= brief notification
+    - crates/ah-analytics/src/badge.rs - =GitThroughputDerivation= and =DeepResearchDerivation=
+    - crates/ah-analytics/src/store.rs - The six new =Metric= variants and =set_latest_sample=
+
+*** Outstanding Tasks
+    - [ ] Operator approval of the two =*** Spec Changes= entries above (both =approval: pending=); M1 becomes =completed= once they are approved.
+    - [ ] Decide whether deep-research asks made through =POST /api/v1/ask= (SDK =ask()=) are attributed to the calling session; the spec currently excludes them.
+    - [ ] Failures seen in the package suites of the changed crates on this host (2026-11-04, merged with =origin/agents=), all in code M1 does not touch or failing identically on =origin/agents=; none blocks M1: =ah-recorder= =every_enumerated_settings_source_is_still_in_the_pinned_claude_code= (issues/2026-10-22-settings-source-test-requires-the-mdm-domain-in-the-pinned-linux-claude-code.org); =ah-tui= =snapshot_indicator_*=, =test_grok_monitoring_capability_full= and model-default/question-followup tests (fail the same on =origin/agents=); =ah-agents= grok proxy env, PTY and sandbox-network tests (ambient command-trace =LD_PRELOAD=, issues/2026-11-04-the-command-trace-shim-replaces-a-childs-ld-preload-dropping-every-other-preloaded-library.org); =ah-rest-server= =acp_session_new_includes_model_catalog=, =devcontainer_oci_image_task_launch_live_*=, =rest_session_releases_its_git_workspace_*=, =a_multi_tenant_sweeps_git_processes_carry_no_ambient_credentials=; =ah-cli= about 190 e2e/integration failures of a partial full-package run (5216 of 5790 tests run; the serial e2e tail was stopped), among them =task::tests::integration_test_*=, =login_gemini_refuses_a_browser_signed_in_as_another_account= and =test_cli_renews_oss_session_with_refresh_token=. The M1 tests of every changed crate pass.
 
 ** M2: Per-user badge rollup store, cross-session deduplication, and opt-in privacy configuration
    :PROPERTIES:

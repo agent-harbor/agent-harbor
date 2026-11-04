@@ -447,7 +447,7 @@ fn query_local_ownership(dataset: &str) -> Result<LocalOwnership> {
 /// every block of it for its lease and beyond. Taken for a workspace that is
 /// only a subdirectory of a larger dataset — a repository in the user's home —
 /// it pins the user's entire home on every call
-/// (`issues/2026-10-31-a-launch-with-fs-snapshots-disable-snapshots-the-whole-home-dataset-on-every-tool-call.org`:
+/// (milestone HSL1, `milestones/2026-11-02-Host-Home-Snapshot-Leak.milestones.org`:
 /// 2.9 TB of `/home` snapshots filled a host). So it is taken only of a
 /// dataset the session owns:
 ///

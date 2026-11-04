@@ -106,6 +106,25 @@ pub enum Metric {
     HumanResponseMs,
     /// A prevented-halt episode (M1 derivation; dimension: `kind`).
     PreventedHalt,
+    /// Commits an Agent Harbor session created, deduplicated per session by
+    /// `(repo_fingerprint, commit_sha)` (counter; dimensions:
+    /// `repo_fingerprint`, `project_fingerprint`). Public-Telemetry-Badges.
+    SessionCommits,
+    /// Pull/merge requests a session opened or merged (counter; dimensions:
+    /// `repo_fingerprint`, `state` = opened|merged).
+    SessionPullRequests,
+    /// Lines added by session-attributed commits (counter; dimension:
+    /// `repo_fingerprint`).
+    LinesAdded,
+    /// Lines removed by session-attributed commits (counter; dimension:
+    /// `repo_fingerprint`).
+    LinesRemoved,
+    /// Deep-research briefs a session completed (counter; dimension:
+    /// `provider`).
+    DeepResearchBriefs,
+    /// A repository's tracked size at session end (sample, latest per repo;
+    /// dimensions: `repo_fingerprint`, `field` = code_loc|doc_loc|tests).
+    WorkspaceInventory,
 }
 
 impl Metric {
@@ -128,6 +147,12 @@ impl Metric {
             Metric::IdleMs => "idle_ms",
             Metric::HumanResponseMs => "human_response_ms",
             Metric::PreventedHalt => "prevented_halt",
+            Metric::SessionCommits => "session_commits",
+            Metric::SessionPullRequests => "session_pull_requests",
+            Metric::LinesAdded => "lines_added",
+            Metric::LinesRemoved => "lines_removed",
+            Metric::DeepResearchBriefs => "deep_research_briefs",
+            Metric::WorkspaceInventory => "workspace_inventory",
         }
     }
 }
@@ -189,6 +214,22 @@ impl AnalyticsStore {
     /// Append a time-series sample.
     pub fn add_sample(&mut self, point: SamplePoint) {
         self.samples.push(point);
+    }
+
+    /// Record a "latest value" sample: replace the sample already held for
+    /// the same `(scope, metric, bucket)` when `point` is at least as recent,
+    /// keep the held one when it is newer, and append when there is none. A
+    /// metric written only through this holds one point per bucket — the
+    /// current value of a level, such as a repository's tracked size, rather
+    /// than a series.
+    pub fn set_latest_sample(&mut self, point: SamplePoint) {
+        match self.samples.iter_mut().find(|held| {
+            held.scope == point.scope && held.metric == point.metric && held.bucket == point.bucket
+        }) {
+            Some(held) if held.timestamp <= point.timestamp => *held = point,
+            Some(_) => {}
+            None => self.samples.push(point),
+        }
     }
 
     /// Read a single counter value (0 if absent).
