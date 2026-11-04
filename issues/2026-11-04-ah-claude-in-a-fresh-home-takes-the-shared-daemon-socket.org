@@ -1,0 +1,77 @@
+#+TITLE: ah claude in a fresh HOME takes the host's daemon socket and never reaches its agent
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-04
+  :observed_in: ah 0.6.16-dev, release channel, host nixos-ci-bare-001 (lab on the LU-M5 probe)
+  :area: crates/ah-server/src/paths.rs (default_control_socket_path), crates/ah-core/src/user_home.rs (ah_base_config_dir), the ah claude launch shape
+  :END:
+
+* Observed
+
+  Launched as the fleet launches it, =ah claude --no-sandbox --working-copy
+  in-place --fs-snapshots disable --home-isolation host -- ...=, with a fresh
+  =HOME= (a new directory with onboarding pre-accepted) and
+  =ANTHROPIC_BASE_URL= pointing at a scenario mock, the agent never sends a
+  request to the mock. The pane shows only the AH status line
+  (=AH TUI  Ctrl+^ AH commands=), and the TUI accepts text without answering.
+
+  Evidence, in the order it was gathered:
+
+  - The fresh =HOME= got its own daemon. Its pid file names
+    =control_sock = /run/user/1004/agentharbor/daemon.sock=: the host's
+    shared path, not one under the fresh =HOME=. The socket appeared at
+    04:55 local, the moment of the reproduction, and no other daemon owned
+    it afterwards (=ss -xlp= lists no listener on it).
+  - Setting =XDG_RUNTIME_DIR= to a directory of the run moves the control
+    socket and the ACP socket there (=…/xdg/agentharbor/daemon.sock=,
+    =…/xdg/agentharbor/acp.sock=). So on Linux the daemon socket follows
+    =XDG_RUNTIME_DIR=, not =AH_HOME=, and an isolated =HOME= is not isolated.
+  - With =XDG_RUNTIME_DIR= isolated, the claude child was spawned under the
+    supervisor (=__ah-supervise-command-tree=, =ah-wrapped claude
+    --no-record=) and then disappeared within two minutes. Nothing in the
+    pane said why, and the mock logged no request.
+  - The shared log (=~/.local/share/agent-harbor/agent-harbor.log=, which
+    every session writes) shows the fresh session's recorder control link
+    established and then lost about every 80 seconds, and it prints
+    =ah daemon serve is deprecated= while the client auto-redispatches to
+    =server start=.
+
+  The first defect is certain: an isolated =HOME= does not isolate the
+  daemon socket on Linux. The second, the silent exit of the claude child in
+  an isolated run, is not diagnosed yet.
+
+* Expected
+
+  An =ah claude= launched with its own =HOME= and its own runtime directory
+  starts its own daemon, reaches the agent, and sends the agent's requests to
+  the endpoint it was given. It must not bind the host's control socket.
+
+* Repro
+
+  1. =mkdir -p $D/home/.claude $D/ws $D/xdg=, seed =$D/home/.claude.json=
+     with =hasCompletedOnboarding= and the workspace trust, and
+     =customApiKeyResponses= for the key used.
+  2. Start =llm-api-proxy test-server --port P --scenario-file S
+     --agent-type anthropic --request-log $D/req.log=.
+  3. In a private tmux socket, run =env HOME=$D/home ANTHROPIC_BASE_URL=http://127.0.0.1:P
+     ANTHROPIC_API_KEY=k ah claude --no-sandbox --working-copy in-place
+     --fs-snapshots disable --home-isolation host -- --permission-mode bypassPermissions=.
+  4. Send a prompt. Observed: no request in =$D/req.log=, and the pane is
+     the status line only. Setting =XDG_RUNTIME_DIR=$D/xdg= in step 3 moves
+     the sockets but does not change the outcome.
+
+* Lab state
+
+  The shared socket was briefly bound by a daemon started from the fresh
+  =HOME= (pid 1503439, then 1573221). Both were stopped by their pid, and no
+  other process was touched. =/run/user/1004/agentharbor/daemon.sock= remains
+  as a stale socket file with no listener. The owner of the shared daemon
+  should check that the default daemon is running and restart it if needed.
+
+* Why it matters
+
+  LU-M5's probe runs through =ah claude= in an isolated =HOME=, as the
+  operator requires. Until this is fixed the probe cannot measure the relay
+  child, so it cannot pass a version.
