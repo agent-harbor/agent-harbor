@@ -193,7 +193,7 @@ setup = 'build-standalone-cli-binaries'
 # work: 46 minutes at load ~120, over an hour at load ~190; warm, about two
 # minutes of fingerprint checks. nextest cancels the whole run when a setup
 # script fails or is killed, so nextest does not kill this one: the script
-# bounds itself (2h) and exits 0 on failure, leaving the four checks to build
+# bounds itself (6h) and exits 0 on failure, leaving the four checks to build
 # for themselves.
 [scripts.setup.prebuild-nested-cargo-catalog-targets]
 command = ['bash', 'scripts/prebuild-nested-cargo-catalog-targets-for-tests.sh']
@@ -1652,6 +1652,13 @@ slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 [[profile.default.overrides]]
 # Nested Cargo invocations can block on shared workspace locks during the full
 # workspace run; serialize and extend timeout to avoid false negatives.
+#
+# They also run last (`priority`, higher runs sooner). A nested cargo that has
+# to compile runs dozens of rustc processes, and the short checks running beside
+# it lost their CPU share: on hms at load ~250-350 (2026-11-02, the prebuild had
+# hit its bound, so the e2e_* checks compiled for themselves), five
+# cargo-test-catalog checks with a 60s budget timed out next to them, among
+# them three run_test_suite_* checks and both PTY source scans.
 filter = '''
 package(mock-agent) & test(run_smoke_via_just)
 | package(tui-testing) & test(test_cli_client_help)
@@ -1660,7 +1667,22 @@ package(mock-agent) & test(run_smoke_via_just)
 | package(cargo-test-catalog) & binary(cargo_lock_contract)
 '''
 test-group = 'nested-cargo'
+priority = -100
 slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# The two PTY source guards read every Rust source in the repository (~5 300
+# files, 160 MB). Alone they take 1.8-1.9s (hms, load ~80, 2026-11-04); in a
+# full run of nextest_resource_config_tests at da5e88814d, load ~80, both ran
+# out of 60s beside the e2e_* checks, whose nested cargo walks the target
+# directory at the same time. They run with the whole scheduler instead.
+filter = '''
+package(cargo-test-catalog) & binary(nextest_resource_config_tests) & (
+  test(=detected_pty_test_sources_are_accounted_for_by_resource_group)
+  | test(=terminal_command_executor_create_terminal_usage_is_detected_as_pty_backed)
+)
+'''
+threads-required = "num-test-threads"
 
 [[profile.default.overrides]]
 # The X9a PTY test drives the REAL run_dashboard loop under a pseudo-terminal
