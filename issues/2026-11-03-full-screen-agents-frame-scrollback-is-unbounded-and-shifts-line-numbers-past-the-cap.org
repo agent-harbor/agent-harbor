@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: confirmed by tests
+  :status: confirmed by tests; fix awaiting review (ux-hunt-g21)
   :recorded: 2026-11-03
   :observed_in: agent-harbor, ux-hunt-g16 review
   :area: crates/ah-recorder/src/terminal_state.rs (frame scrollback of alternate-screen agents)
@@ -57,6 +57,17 @@
   depend on how the output was split into reads
   (=redraw_after_main_scrollback_in_one_chunk_captures_no_frame=: 4 frame
   lines captured in one read, none when the same bytes arrive in two).
+
+* Resolution
+
+  Frame lines count toward the scrollback cap together with the parser's
+  scrollback; the oldest frame lines are discarded first and counted among
+  the lines dropped off the top, so the held lines stay one contiguous
+  absolute range (specs/ah-agent-record.md section 7.7). Within one PTY read
+  holding several redraws, capture stops at the first redraw that leaves
+  lines in the main scrollback, as it does for later reads, so frame lines
+  stay older than every main scrollback line. Open: whether frame lines
+  should share the main cap or have a bound of their own.
 
 * Related
 

@@ -1200,6 +1200,15 @@ producing output. Lines therefore have two numberings:
   have dropped off the top; an absolute line older than the oldest held one has
   no content.
 
+The frames a full-screen agent leaves in the frame scrollback (7.2, "Alternate
+screen") are lines above the screen too, and the same cap holds them together
+with the scrollback. Frames are captured only while the scrollback is empty, so
+every frame line is older than every scrollback line: frame lines come first in
+the absolute numbering, and when frame lines and scrollback together pass the
+cap the oldest frame lines are discarded first. They count among the lines
+that have dropped off the top, so only the oldest lines are ever discarded and
+no held line's absolute index shifts.
+
 The SessionViewer works in the absolute numbering end to end: its scroll
 position, the window it renders, the moment it lands on, the click-to-open line
 map and the scroll indicator (§6) are all absolute, and only `TerminalState`

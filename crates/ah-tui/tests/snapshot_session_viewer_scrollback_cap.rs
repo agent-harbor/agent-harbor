@@ -619,3 +619,58 @@ fn dropped_moment_notice_clears_on_the_live_recorders_keys() {
         "a key written to the agent clears it"
     );
 }
+
+/// A full-screen agent's frames (captured into the recorder's frame
+/// scrollback on the alternate screen) are the session's oldest lines: the
+/// viewer reaches them with Home until the main scrollback passes its cap,
+/// and then they are the first lines discarded, so Home lands on the oldest
+/// held main line and the counter still counts the frame lines
+/// (`specs/ah-agent-record.md` section 7.7).
+#[test]
+fn full_screen_agent_frames_are_discarded_first_past_the_cap() {
+    let mut vm = make_view_model();
+    feed(&mut vm, b"\x1b[?1049h");
+    for n in 0..3 {
+        feed(
+            &mut vm,
+            format!("\x1b[H\x1b[2Jframe {n} line A\r\nframe {n} line B").as_bytes(),
+        );
+    }
+    feed(&mut vm, b"\x1b[?1049l");
+    let frame_lines = vm.recording_terminal_state.borrow().frame_scrollback_line_count();
+    assert_eq!(frame_lines, 6, "three frames of two lines were captured");
+
+    let _ = vm.run_operation(KeyboardOperation::MoveToBeginningOfDocument);
+    let top = content_rows(&frame(&mut vm));
+    assert_eq!(
+        top.first().map(String::as_str),
+        Some("frame 0 line A"),
+        "below the cap, Home shows the agent's first frame"
+    );
+    let _ = vm.run_operation(KeyboardOperation::MoveToEndOfDocument);
+
+    feed_past_the_cap(&mut vm);
+    let live = content_rows(&frame(&mut vm));
+    assert_eq!(
+        live,
+        ["line 28", "line 29", "line 30", MARKER, PROMPT.trim_end()],
+        "the pane follows the agent's main screen past the cap"
+    );
+
+    let _ = vm.run_operation(KeyboardOperation::MoveToBeginningOfDocument);
+    assert_eq!(
+        content_rows(&frame(&mut vm)),
+        ["line 18", "line 19", "line 20", "line 21", "line 22"],
+        "past the cap the frames are gone first: Home shows the oldest held main lines"
+    );
+
+    let _ = vm.run_operation(KeyboardOperation::MoveToEndOfDocument);
+    let _ = frame(&mut vm);
+    let scroll = vm.status_bar_indicators().scroll.expect("content is scrollable");
+    assert_eq!(
+        scroll.total,
+        frame_lines + 32,
+        "the counter counts the discarded frame lines, the 30 numbered lines, the \
+         marker and the prompt"
+    );
+}
