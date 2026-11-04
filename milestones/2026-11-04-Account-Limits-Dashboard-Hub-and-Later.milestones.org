@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: AL39-AL49 are partially completed: each is implemented and its automated verification passes, and each waits on its just-recipe legs (the snapshot daemon needs the operator's sudo) and its NEEDS-LIVE step. The operator's decisions of 2026-11-04 (spec Open Questions) answer AL44's held element (Open Question 23, Option B, implemented by AL51), confirm AL45's reading (Open Question 24, Option A), keep AL47 in this campaign, approve AL48's live shape-only capture (Open Question 25 stays open until it runs), decide OQ-SF1 (60 s) and OQ-SF2 (1000 ms, connection establishment only) for AL49, and bring the AL48 selection note into this campaign as AL52.
+  :next_steps: AL39-AL49 are partially completed: each is implemented and its automated verification passes, and each waits on its just-recipe legs (the snapshot daemon needs the operator's sudo) and its NEEDS-LIVE step. The operator's decisions of 2026-11-04 (spec Open Questions) answer AL44's held element (Open Question 23, Option B, implemented by AL51), confirm AL45's reading (Open Question 24, Option A), keep AL47 in this campaign, approve AL48's live shape-only capture (Open Question 25 stays open until it runs), decide OQ-SF1 (60 s) and OQ-SF2 (1000 ms, connection establishment only) for AL49, and bring the AL48 selection note into this campaign as AL52. Next: AL50 (claude.ai usage JSON carrying only limits[]), AL51 (a rolled-over window shows its reset time only) and AL52 (account selection reads an absent 5-hour limit, AL48-SEL), all planned; AL52's decision row (unknown as before AL48, verified Ultra preferred for multi-slot launches, the concurrency cap) awaits the operator.
   :last_updated: 2026-11-04
-  :current_milestone: AL49
-  :executive_summary: AL39-AL49 implemented, live steps and just legs pending; the operator decisions of 2026-11-04 recorded.
+  :current_milestone: AL50
+  :executive_summary: AL39-AL49 implemented, live steps and just legs pending; AL50-AL52 planned after the operator decisions of 2026-11-04.
   :END:
 
   This file continues
@@ -2807,6 +2807,383 @@
     - =crates/ah-config-types/src/server.rs= (=AddressSelector=, =AddressRun=)
     - =crates/ah-rest-client/src/client.rs= (=with_alternate_bases=, =get_response_via=, =send_with_headers_via=)
     - =crates/ah-cli/src/daemon/account_limits_sync.rs= (=TargetResolver=, =RestSyncTransport=, =walk=)
+** AL50: claude.ai usage JSON that carries only limits[] is read through limits[]
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AL12 AL13 AL24 AL48
+   :external_prereqs: none
+   :complexity: small
+   :END:
+
+*** Goal
+    The operator's decision of 2026-11-04: make the Anthropic usage parser
+    tolerant of a body that carries its windows only in =limits[]=, without
+    waiting for a capture. Today =claude_json_v1= (the claude.ai page's JSON
+    route, =crates/ah-account-limits/src/browser_pages.rs=,
+    =claude_json_recognise=) and the =anthropic.oauth_usage= body variant
+    =v1= (=crates/ah-account-limits/src/bodies.rs=, =anthropic_v1_recognise=)
+    recognise a body only when it has =five_hour= or =seven_day=, so such a
+    body is drift and records nothing. The claude.ai in-page usage JSON was
+    seen live on 2026-10-27 with =limits[]= as its normalized read, so the
+    shape is plausible.
+
+    Accepted when, on the provider-API collector, the proxy's body recorder
+    and the browser collector's JSON route alike:
+    - (a) a body with no =five_hour= and no =seven_day= member and a
+      =limits= array is read through =limits[]=: =kind= =session= is the
+      account-wide =rolling_5h= window, =weekly= the account-wide =weekly=
+      window, =weekly_scoped= =weekly/<model display name>= (the existing
+      =scope_from_display_name= rule; an entry without a model name is
+      skipped, as today); =percent= is the used share on the 0-100 scale and
+      =resets_at= an ISO 8601 string or =null= (no reset);
+    - (b) an empty =limits[]= (and no window) is read as "no subscription
+      windows": a successful read that records nothing, not drift;
+    - (c) an entry of an unknown =kind= is skipped, not drift;
+    - (d) AL48's five-hour verdict for such a body follows its rule as
+      stated: =present= with a =session= entry, else no verdict. Signal (a)
+      reads =absent= only when =seven_day= yields the weekly window, and a
+      limits-only body has no =seven_day=, so it never reads =absent=;
+    - (e) the variant stays **U** until the NEEDS-LIVE capture (member names
+      and kinds only) confirms it.
+
+*** Spec Changes
+    - =specs/Account-Limits-Dashboard.md= § Provider sources ("The usage JSON
+      with only =limits[]= (AL50)", under the table), § Rank 4: browser pages
+      ("The limits-only JSON (AL50)"), § Accounts with no 5-hour limit,
+      signal (a) ("A body with only =limits[]= (AL50)"), Open Question 6's
+      list, Implementation Status (a ☐ row) and Planned Changes 11. Written
+      before the code (2026-11-04).
+    - When implemented: the text moves to present tense, and the breakage
+      registry (=crates/ah-breakage-report=, the Breakage Ingestion API's)
+      gains the two variant ids, append-only.
+
+*** Status
+    Planned (2026-11-04). The spec text is written; no code has changed.
+
+    *Design decisions* (recorded in the spec):
+    - *Variant ids.* The body variant is =v2= of =anthropic.oauth_usage=; the
+      page variant is =claude_json_v2= of =anthropic.claude_ai_usage_page=,
+      so =last_variant= tells the two shapes apart. Each recogniser excludes
+      the other's anchors, so every fixture still matches exactly one
+      variant.
+    - *Strict where the operator did not relax it.* A known entry of the
+      wrong shape is drift naming the logical field (=limits[].percent=
+      missing or not a number, =limits[].resets_at= neither a string nor
+      =null=, a =percent= outside 0-100). A second account-wide =session= or
+      =weekly= entry is drift too: two values for one window would be a
+      guessed reading (AL-AREQ9). =group=, =severity=, =is_active= and every
+      other member are not read.
+    - *"No subscription windows".* Zero windows after skipping (an empty
+      array, or only unknown kinds and nameless scoped entries) is a
+      successful read: no row and no marker are written, the collector's
+      run is =ok=, its outcome line says "no subscription windows", and the
+      account's earlier rows stay as they are (the partial-reading rule:
+      a reading without a window changes nothing). The page route's
+      =non_empty= rule is relaxed for this variant only.
+
+*** Deliverables
+    - [ ] Spec: the sections above (done with this plan, 2026-11-04; checked again when the code lands).
+    - [ ] Body parser: the =v2= variant of =anthropic.oauth_usage= in =crates/ah-account-limits/src/bodies.rs= (recogniser: an object with neither =five_hour= nor =seven_day= and a =limits= array; parser: the mapping of the Goal), shared by =parse_anthropic_oauth_usage=, the proxy's body recorder and =json_body_parse=.
+    - [ ] Page parser: =claude_json_v2= in =crates/ah-account-limits/src/browser_pages.rs=, delegating to the body variants as =claude_json_v1= does, with "no subscription windows" in place of =non_empty='s drift.
+    - [ ] Five-hour verdict: =anthropic_five_hour_verdict= reads =absent= only from a weekly window that =seven_day= yielded (today it accepts any account-wide weekly window, which a =v2= body would supply).
+    - [ ] Invented fixtures: =anthropic.oauth_usage/v2.json= (=session=, =weekly=, two =weekly_scoped= entries and one entry of an unknown kind), =v2_empty.json=, and the fixture site's =PageMode::LimitsOnly= and =LimitsEmpty= in =crates/ah-cred-test-server/src/browser_usage.rs=; the usage server's matching modes in =usage.rs=.
+    - [ ] Breakage registry: the two variant ids appended to =crates/ah-breakage-report/src/registry.rs= and its =registry-v1.snapshot= (append-only, server first, as AL29 did; the registry belongs to the Breakage Ingestion API, so the change is coordinated with that spec's owner).
+    - [ ] Tests below, each with its falsifying mutation run red and restored.
+    - [ ] The NEEDS-LIVE step below, then the **U** mark replaced in the spec.
+
+*** Verification
+    Rust runs are inside =scripts/nix-env.sh= with =AH_TEST_RESOURCE_GUARD=1 cargo nextest run=. Every fixture is invented, and no test calls a provider.
+
+    - test_name: test_al50_a_limits_only_body_reads_through_limits
+      file: crates/ah-account-limits/src/bodies.rs
+      description: The =v2= fixture gives =rolling_5h= (its share and reset), =weekly=, =weekly/opus= and =weekly/fable= with the =percent= scale kept; the unknown kind adds nothing; =resets_at: null= is no reset.
+      status: pending
+      falsifying_mutation: the =v2= variant left out of =ANTHROPIC_VARIANTS=: red (=UnknownVariant=).
+    - test_name: test_al50_an_empty_limits_array_is_no_subscription_windows
+      file: crates/ah-account-limits/src/bodies.rs
+      description: =v2_empty.json= and a body whose only entries are of unknown kinds parse to zero windows and no marker, without a =Drift=.
+      status: pending
+      falsifying_mutation: zero windows read as =MissingField=: red.
+    - test_name: test_al50_unknown_limit_kinds_are_skipped_not_drift
+      file: crates/ah-account-limits/src/bodies.rs
+      description: An entry of =kind= =monthly_beta= beside a =session= entry is skipped and the =session= window is read.
+      status: pending
+      falsifying_mutation: an unknown kind answered as a type mismatch: red.
+    - test_name: test_al50_a_known_limits_entry_of_the_wrong_shape_is_drift
+      file: crates/ah-account-limits/src/bodies.rs
+      description: =percent= missing, a string or 140; =resets_at= a number; two account-wide =session= entries: each is =Drift= naming =limits[].percent=, =limits[].resets_at= or =limits[].kind=, and nothing is recorded.
+      status: pending
+      falsifying_mutation: a missing =percent= read as 0: red.
+    - test_name: test_al50_a_limits_only_body_never_reads_absent
+      file: crates/ah-account-limits/tests/five_hour_limit.rs
+      description: A =v2= body with a =session= entry carries a =present= marker; one with =weekly= and no =session= carries no marker (no verdict); the AL48 fixtures keep their verdicts.
+      status: pending
+      falsifying_mutation: the verdict accepting any account-wide weekly window (the code as it stands): red, =absent=.
+    - test_name: test_al50_every_anthropic_fixture_matches_exactly_one_variant
+      file: crates/ah-account-limits/tests/variants.rs
+      description: The =v1= and =v2= body fixtures and the =claude_json_v1= and =claude_json_v2= page captures each match exactly one variant of their surface.
+      status: pending
+      falsifying_mutation: the =v2= recogniser accepting a body with =five_hour=: red (two variants).
+    - test_name: test_al50_the_claude_json_route_reads_a_limits_only_body
+      file: crates/ah-account-limits/tests/browser_pages.rs
+      description: A capture whose JSON is the =v2= fixture is =claude_json_v2= with =browser_page= windows; the empty one is a successful read with no window.
+      status: pending
+      falsifying_mutation: =claude_json_recognise= unchanged and no =claude_json_v2=: red.
+    - test_name: e2e_al50_the_provider_api_collector_reads_a_limits_only_usage_body
+      file: crates/ah-rest-server/tests/account_limits_scheduler.rs
+      description: A manual refresh against the invented usage server answering the =v2= body records the four windows; answering =v2_empty= it ends =ok= with "no subscription windows", the earlier rows unchanged and no breakage report.
+      status: pending
+      falsifying_mutation: covered by the parser mutations above (the collector adds no rule of its own).
+    - test_name: e2e_al50_browser_collector_records_a_limits_only_claude_page
+      file: crates/ah-cli/tests/account_limits_browser.rs
+      description: Real Electron and Chromium against the fixture site's =PageMode::LimitsOnly=: the windows are stored with =source_detail= the JSON route and a =present= page-JSON marker; =LimitsEmpty= stores nothing and drifts nothing.
+      status: pending
+      falsifying_mutation: not rerun separately (it needs the browser); the parser mutations cover what it drives.
+
+*** Manual steps required
+    NEEDS-LIVE (the manager's shape-only capture, on the operator workstation after a re-pin that carries AL50). Report member names and =kind= values only: no share, reset, account name, id, email, org id or token.
+
+    1. For each authenticated claude.ai profile: record the top-level member names of =GET /api/organizations/{org_uuid}/usage= and the set of =kind= values in its =limits[]=. Success: the shape is one AL50 reads (a =v1= body, a =v2= body, or an empty =limits[]=), or a new shape is reported for a new variant.
+    2. The same for =GET /api/oauth/usage= through one provider-API refresh (=ah credentials status --refresh --provider anthropic=).
+    3. Run =ah account-limits --json= for one such account. Success: its windows match the dashboard's Settings > Usage page by kind (not by value), and =collectors[]= names the variant read.
+
+*** Modules to Study & Entry Points
+    - =crates/ah-account-limits/src/bodies.rs= (=ANTHROPIC_VARIANTS=, =anthropic_v1_parse=, =anthropic_five_hour_verdict=, =scope_from_display_name=).
+    - =crates/ah-account-limits/src/browser_pages.rs= (=claude_json_recognise=, =json_body_parse=, =non_empty=).
+    - =crates/ah-account-limits/src/variants.rs=, =breakage.rs= (the surface registry).
+    - =crates/ah-cred-test-server/src/usage.rs=, =browser_usage.rs= (the invented servers).
+
+** AL51: A rolled-over window shows its reset time only
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AL5 AL28 AL43 AL44
+   :external_prereqs: none
+   :complexity: small
+   :END:
+
+*** Goal
+    The operator's decision of 2026-11-04 on Open Question 23 (AL44's held
+    element, "what is this presumed thing? I do not think it should
+    exist"): **Option B**. A rolled-over window (its reset passed since it
+    was last read) shows "reset at HH:MM" with no share and no bar, on the
+    WebUI, the TUI and =ah credentials status=. The presumed 0 stays only
+    where it decides something: the availability rule and the pacing and
+    AL28/AL45 orders, which are unchanged.
+
+    Accepted when:
+    - (a) *WebUI*: the 5-hour or weekly cell of a rolled-over window holds
+      the text "reset at 14:05" (the AL44 friendly clock: "Thu 15:00",
+      "Oct 31, 09:30") and no meter: no dashed empty bar, no ideal-burn
+      marker, no ETA line, and no "0% (presumed)" (=percentLabel= in
+      =webui/shared/src/viewmodel/account-limits-vm.ts=). Its accessible
+      name and hover say "5h limit reset at 14:05; not read since". The row
+      detail keeps "reset 14:05 — not observed since" and shows no share;
+    - (b) *TUI* (and =ah account-limits=, which shares =dense::bar_of=): the
+      bar cell reads =reset at 14:05= in place of =reset= beside an empty
+      bar, with no ETA word, and the detail names no presumed share;
+    - (c) *=ah credentials status=*: the 5H or WEEKLY cell reads
+      =reset at 14:05=, with no =0%= and no presumed share in the detail;
+    - (d) unchanged: =Available now= for an account whose only limit rolled
+      over, the 5h underutilization order and AL45's groups (a rolled-over
+      window still paces at the presumed 0 and is never depleted), the
+      wire (REST and =--json= still serve the rolled-over window with
+      =used_percent= 0 and =status= =unknown=, so clients of every version
+      order alike), and the AL44 idle merge instance that ends the
+      presumption on the next reading.
+
+*** Spec Changes
+    - =specs/Account-Limits-Dashboard.md= § Staleness and presumed resets
+      ("Decided (operator, 2026-11-04)" and "Planned (AL51)"), § One
+      adaptive layout (the "Fresh, stale, rolled over" row), Open Question
+      23 (decided), Implementation Status (a ☐ row), Planned Changes 12.
+      Written before the code (2026-11-04).
+    - When implemented: =specs/WebUI-PRD.md= § Account Limits Page (the
+      rolled-over sentence), =specs/CLI/credentials.md= (the 5H cell) and
+      =specs/CLI/account-limits.md= (the table's =0% (reset, not observed
+      since)=) are rewritten to the new cell.
+
+*** Status
+    Planned (2026-11-04). The spec text is written; no code has changed.
+
+*** Deliverables
+    - [ ] Spec: the sections above (done with this plan, 2026-11-04), and the three surface specs when the code lands.
+    - [ ] View model: a rolled-over =LimitBarModel= is a reset-only cell (=kind= =reset=, the reset's friendly time, no =percent=, no =percentLabel=, no =eta=); =windowUsedPercentAt= and =windowStatusAt= keep the presumed 0 for =availabilityOf=, =pacingOf= and =compareAccounts=.
+    - [ ] Component: =LimitBar= in =webui/app/src/components/portal/AccountLimitsDashboard.tsx= renders the reset-only cell (no =role="meter"=, no dashed track) with its accessible name; the detail drops the presumed share.
+    - [ ] Terminal surfaces: =dense::bar_of= (=crates/ah-account-limits-hub/src/dense.rs=) gives a reset-only =BarCell=; the TUI (=crates/ah-tui=) and =ah account-limits= draw it; =ah credentials status= (=crates/ah-cli/src/credentials/status.rs=) prints =reset at HH:MM= in the 5H and WEEKLY cells.
+    - [ ] Golden frames: =account_limits_page__al51_rolled_over_100.snap= (new); the AL43 frames change only where a vector's window has rolled over (each change named in Status).
+    - [ ] Tests below, each with its falsifying mutation run red and restored.
+    - [ ] The NEEDS-LIVE step below.
+
+*** Verification
+    Rust runs are inside =scripts/nix-env.sh= with =AH_TEST_RESOURCE_GUARD=1 cargo nextest run=; WebUI runs with the app's vitest, tsc, eslint and prettier. Invented fixtures only.
+
+    - test_name: a rolled-over window shows its reset time only (AL51)
+      file: webui/app/src/viewmodel/__tests__/account-limits-vm.test.ts
+      description: A window whose reset passed since it was read gives a reset-only bar model ("reset at 14:05", no share, no ETA) in a fixed zone and clock; the account is still "Available now"; every shared order vector keeps its order; a window that rolls over while the page is open turns into the reset-only cell.
+      status: pending
+      falsifying_mutation: =percentLabel= returning "0% (presumed)" again: red.
+    - test_name: AccountLimitsDashboard rolled-over cell (AL51)
+      file: webui/app/src/components/portal/__tests__/AccountLimitsDashboard.test.tsx
+      description: The rolled-over cell has the text and accessible name, no =role="meter"=, no dashed track and no ETA line; a fresh window beside it keeps its bar.
+      status: pending
+      falsifying_mutation: the dashed empty bar kept for a rolled-over window: red.
+    - test_name: one adaptive layout: the rolled-over state (AL51 update)
+      file: webui/app/src/__tests__/account-limits-one-layout.test.tsx
+      description: (Updated.) The rolled-over state keeps the six columns and the row structure, with the reset-only cell in place of the bar.
+      status: pending
+      falsifying_mutation: the cell dropped from the row (five cells): red.
+    - test_name: test_al51_bar_of_a_rolled_over_window_is_its_reset_time
+      file: crates/ah-account-limits-hub/src/dense.rs
+      description: =bar_of= gives the reset-only cell for a rolled-over window, the bar for a fresh, stale or held one; =sort_accounts= keeps every shared vector's order and a rolled-over account's place by its presumed 0.
+      status: pending
+      falsifying_mutation: =bar_of= drawing the empty bar again: red; the order reading a rolled-over window as unknown (Option C): red.
+    - test_name: tui_al51_a_rolled_over_window_draws_reset_at_and_no_bar
+      file: crates/ah-tui/tests/account_limits_page.rs
+      description: The golden frame =al51_rolled_over_100=: one rolled-over 5-hour window and one rolled-over weekly window, each =reset at …= with no bar or ETA word; the detail open with no presumed share.
+      status: pending
+      falsifying_mutation: the same =bar_of= mutation: red.
+    - test_name: test_al51_credentials_status_prints_a_rolled_over_window_as_its_reset_time
+      file: crates/ah-cli/src/credentials/status.rs
+      description: The 5H cell reads =reset at 14:05= with no =0%=, the availability column still reads available, and =--json= still carries =used_percent= 0 and =status= =unknown= for the window.
+      status: pending
+      falsifying_mutation: the 5H cell printing the presumed share: red.
+    - test_name: e2e_webui_account_limits_a_rolled_over_window_shows_its_reset_only
+      file: webui/e2e-tests/tests/portal/e2e_webui_account_limits_dashboard.spec.ts
+      description: A real browser against the real Rust handler, seeded with a window observed before its reset: the cell's text and accessible name, no meter, the account available.
+      status: pending
+
+*** Manual steps required
+    NEEDS-LIVE (the operator, after a re-pin that carries AL51; reported by account kind and window only, never an account name, id or token):
+
+    1. Find an account nobody used since its 5-hour reset (or wait for one): on =/portal/account-limits=, its 5h cell reads "reset at <time>" with no bar and no percentage, and its row still says it is available.
+    2. Press "Refresh all": the cell turns into a bar once the window is read again (or reads idle).
+    3. The same account in =ah tui= (=F7=) and in =ah credentials status=: =reset at <time>=, no bar, no =0%=.
+
+*** Modules to Study & Entry Points
+    - =webui/shared/src/viewmodel/account-limits-vm.ts= (=percentLabel=, =windowFreshnessAt=, =windowUsedPercentAt=, =toLimitBarModel=, =limitEtaOf=); =webui/app/src/components/portal/AccountLimitsDashboard.tsx= (=LimitBar=).
+    - =crates/ah-account-limits-hub/src/dense.rs= (=bar_of=, =BarCell=); =crates/ah-tui/src/account_limits/=; =crates/ah-cli/src/credentials/status.rs=.
+
+** AL52: Account selection reads an absent 5-hour limit (AL48-SEL)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AL48 AL9 AL38
+   :external_prereqs: the credential-acquisition campaign's agreement of 2026-11-04 (its conditions (a) to (c), below); the AL48-SEL decision table (Credentials-Management.md, proposed — pending operator) for its rows 2 and 3
+   :complexity: medium
+   :END:
+
+*** Goal
+    The operator's decision of 2026-11-04: the AL48 selection note
+    (=specs/Credentials-Management.md= § "Proposed by account-limits AL48:
+    accounts with no 5-hour limit") is implemented in this campaign. Its
+    rule is **AL48-SEL**, written in § "AL48-SEL: account selection reads
+    an absent 5-hour limit (account-limits AL52)" of that spec, under the
+    conditions agreed with the credential-acquisition campaign, which owns
+    the Multi-Account Selection Policy (MAS) section:
+    - (a) AL48-SEL is its own, separately labelled rule, independent of and
+      ahead of the pending decisions OD-5 and OD-10. The wording of
+      =MAS-INV1= / =MAS-INV2= and the OD table rows is not edited;
+    - (b) the entitlement stage (=MAS-AREQ6=, rule 0) and the banked-reset
+      supply rules run first. An =absent= state never re-admits an account
+      they exclude, and a named test shows it;
+    - (c) the open choices are a separate AL48-SEL decision table (proposed,
+      for operator approval), not rows of the MAS OD table: =unknown=
+      behaves exactly as before AL48; verified Ultra preferred for
+      multi-slot launches; the possible raise of the per-account
+      concurrency cap of 2.
+
+    Targets:
+    - =selection::score_account= and =five_hour_risk_score=
+      (=crates/ah-credentials/src/selection.rs=), and the held-limit filter
+      of =select_assignments_with_plan= (=AccountLimits::limited_until=);
+    - =AccountLimits= and =StoreLimitSnapshots= / =InMemoryLimitSnapshots=
+      (=crates/ah-credentials/src/account_limits/snapshot.rs=): the 5-hour
+      state as an input, derived with =ah_account_limits::five_hour_limit_state=;
+    - the five-hour admission stage (Credentials-Management.md § Five-hour
+      admission, =MAS-INV1= stage 2). It is specified and has no code yet
+      (=grep= finds no admission stage in =crates/ah-credentials=), so
+      AL48-SEL states its rule for it and AL52 adds no admission code;
+    - =ah accounts rotate='s =pick_claude_account= (=readings_of=,
+      =crates/ah-credentials/src/claude_rotation.rs=) and its output
+      (=crates/ah-cli/src/accounts_rotate.rs=).
+
+*** Spec Changes
+    - =specs/Credentials-Management.md=: the status box of § "Proposed by
+      account-limits AL48" (implemented by AL52, planned); the new
+      § "AL48-SEL: account selection reads an absent 5-hour limit
+      (account-limits AL52)" with its rule and its decision table,
+      append-only with respect to the MAS text. Written before the code
+      (2026-11-04).
+    - =specs/Account-Limits-Dashboard.md=: § Accounts with no 5-hour limit,
+      "Capacity and selection" (AL52 implements it; AL-AREQ8's non-goal is
+      lifted for this rule by the operator), Implementation Status (a ☐
+      row), Planned Changes 13.
+
+*** Status
+    Planned (2026-11-04). The spec text is written; no code has changed.
+    Rows 2 and 3 of the AL48-SEL decision table await the operator; AL52
+    builds them only as approved, and otherwise keeps today's behaviour
+    (no preference, the cap of 2).
+
+*** Deliverables
+    - [ ] Spec: the sections above (done with this plan, 2026-11-04).
+    - [ ] Input: =AccountLimits.five_hour_limit= (=FiveHourLimitState=, default =unknown=); =StoreLimitSnapshots= derives it from the stored markers and the account-wide =rolling_5h= row with =five_hour_limit_state=, the same derivation the REST server serves; =InMemoryLimitSnapshots= seeds it.
+    - [ ] AL48-SEL in =selection.rs=: for an =absent= account the superseded =rolling_5h= row is not read: =five_hour_risk_score= is 0, and the row is no held limit for =limited_until=; the weekly terms are unchanged. =unknown= and =present= read exactly as before AL48. Applied only to the candidates stage 1 kept (after the hard exclusions of =score_account= and, once they exist, rule 0 and the banked-reset candidate rule).
+    - [ ] =pick_claude_account=: the readings name the 5-hour state, the absent account is ranked on its weekly terms, and =ah accounts rotate= prints =no 5h cap= for it (text and =--json=).
+    - [ ] Rows 2 and 3 of the AL48-SEL decision table, only as the operator approves them (the multi-slot preference; the cap for an absent account).
+    - [ ] Tests below, each with its falsifying mutation run red and restored.
+    - [ ] The NEEDS-LIVE step below.
+
+*** Verification
+    Rust runs are inside =scripts/nix-env.sh= with =AH_TEST_RESOURCE_GUARD=1 cargo nextest run=. Every fixture is invented, and no test calls a provider.
+
+    - test_name: test_al52_an_absent_five_hour_limit_has_no_five_hour_risk
+      file: crates/ah-credentials/src/selection.rs
+      description: Two accounts with the same weekly window; the absent one carries a superseded 95 % =rolling_5h= row. Its score equals the score of the same account with no 5-hour window and no load, and it ranks above the present account at 95 %.
+      status: pending
+      falsifying_mutation: =five_hour_risk_score= reading the superseded row: red.
+    - test_name: test_al52_a_superseded_held_five_hour_row_excludes_nothing
+      file: crates/ah-credentials/src/selection.rs
+      description: An absent account whose superseded =rolling_5h= row is =limited= with a reset ahead is a candidate; the same account with a held weekly window is excluded until that reset.
+      status: pending
+      falsifying_mutation: =limited_until= keeping the superseded row: red.
+    - test_name: test_al52_an_absent_state_never_readmits_an_excluded_account
+      file: crates/ah-credentials/src/selection.rs
+      description: Absent accounts that stage 1 excludes stay excluded: registry status =error=, in back-off, an expired credential, a held weekly window, the per-account cap reached, and a reset-backed depleted account before its claim completed; once rule 0 (=MAS-AREQ6=) has code, an account it excludes (=not_entitled=) is a leg of this test, and until then the milestone records that leg as pending.
+      status: pending
+      falsifying_mutation: the AL48-SEL branch placed before the hard exclusions (an absent account scored whatever its status): red.
+    - test_name: test_al52_unknown_reads_exactly_as_before_al48
+      file: crates/ah-credentials/src/selection.rs
+      description: (proptest, 256 cases.) For =unknown= (no evidence, signals that disagree) and =present=, =score_account= and =select_assignments= give the same scores and assignments as with the 5-hour state left at its default.
+      status: pending
+      falsifying_mutation: =unknown= read as =absent=: red.
+    - test_name: test_al52_the_store_source_derives_the_five_hour_state
+      file: crates/ah-credentials/tests/account_limits_registry_compat.rs
+      description: A real SQLite store with an absent marker newer than a 5-hour row gives =absent=; a newer body reading of the 5-hour window flips it to =present=; signals that disagree give =unknown=; an account with no marker =present= or =unknown= as the derivation states.
+      status: pending
+      falsifying_mutation: =StoreLimitSnapshots= ignoring the markers: red.
+    - test_name: test_al52_rotate_ranks_a_verified_account_on_its_weekly_window
+      file: crates/ah-credentials/src/claude_rotation.rs
+      description: =pick_claude_account= over a verified account with a stale 93 % 5-hour row and a light weekly window, a Max account at 40 % 5-hour and a weekly-held account: the verified one is chosen, its readings name the absent state and no 5-hour share, and the held one is excluded.
+      status: pending
+      falsifying_mutation: =readings_of= and the score reading the superseded row: red.
+    - test_name: e2e_al52_accounts_rotate_prints_no_5h_cap
+      file: crates/ah-cli/tests/accounts_rotate.rs
+      description: =ah accounts rotate --dry-run= over an invented registry and a real daemon database with an absent marker prints =no 5h cap= for the verified account, in text and =--json= (=fiveHour= null, =fiveHourLimit= absent).
+      status: pending
+      falsifying_mutation: the output printing the superseded share: red.
+
+*** Manual steps required
+    NEEDS-LIVE (the operator, after a re-pin that carries AL52 and AL48's live capture; reported by account kind and plan only, never an account name, id, email or token):
+
+    1. With a verified Ultra account whose last 5-hour reading predates its verification, run =ah accounts rotate --dry-run=. Success: it prints =no 5h cap= for that account and ranks it by its weekly window.
+    2. Start =ah claude= with =auto= account resolution while that account's weekly window is light and the other accounts' 5-hour windows are heavy. Success: the verified account is chosen.
+    3. Report whether any launch picked an account that the entitlement or banked-reset rules would exclude. Success: none.
+
+*** Modules to Study & Entry Points
+    - =crates/ah-credentials/src/selection.rs= (=score_account=, =five_hour_risk_score=, =select_assignments_with_plan=); =crates/ah-credentials/src/account_limits/snapshot.rs= (=AccountLimits=, =LimitSnapshotSource::account_limits=, =StoreLimitSnapshots=).
+    - =crates/ah-credentials/src/claude_rotation.rs= (=pick_claude_account=, =readings_of=); =crates/ah-cli/src/accounts_rotate.rs=.
+    - =crates/ah-account-limits/src/five_hour_limit.rs= (=five_hour_limit_state=, =FiveHourLimitState=).
+    - =specs/Credentials-Management.md= § Integration into selection (=#mas-integration=), § Five-hour admission (=#mas-admission=), § Banked reset credits.
 
 
 * References
