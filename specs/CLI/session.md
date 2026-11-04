@@ -2120,7 +2120,7 @@ an agent, the consent-boundary flag `allow_session_complete`, default launcher c
 its attention ends, it leaves the standard views at once, and the reaper is told the owner
 has finished. It destroys nothing and `ah session resume` reverses it; an ended session
 otherwise leaves the standard views after `view_clear_after`
-([Fleet-Monitoring.md](../Fleet-Monitoring.md) § After a session ends).
+([Fleet-Monitoring.md](../Fleet-Monitoring.md) § After a session ends). A refused call changes nothing and exits 3; the exit-status tables are in Fleet-Monitoring.md § The command.
 `prompt --select|--keys` answers a modal menu a text prompt cannot dismiss.
 `--prompt-id` is required and is the `p=` token the monitor line (or `ah session show`)
 printed; this is not the `--prompt <TEXT>` of the resume and summarize forms.

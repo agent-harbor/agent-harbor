@@ -1005,6 +1005,8 @@
     "floatingips",
     "flox",
     "fmon",
+    "sysexits",
+    "tempfail",
     "fmorroni",
     "fmts",
     "fname",

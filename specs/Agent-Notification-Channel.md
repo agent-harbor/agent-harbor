@@ -924,14 +924,16 @@ ah agent monitor [--session <id>] [--database <path>] [--since <event-id>] [--fo
 ☐ **Many sessions (draft, awaiting operator approval).**
 [Fleet-Monitoring.md](Fleet-Monitoring.md) extends this command from one
 session's queue to a selected set of sessions across executors (`--launched-by`,
-`--executor`, `--status`), with a reader cursor stored by the local daemon, an
+`--executor`, `--status`), with no stored reader state (monitors are independent and
+resume with `--since <cursor>` or by the actionable set printed on attach), an
 `attention` state per session and a one-line `--format line` that becomes the
 default format (`--format json` stays available). With no flag inside a session the
 command streams this session's own queue, merged with the sessions it launched,
 transitively. Event ids stay per queue; the global key of an event is its queue, epoch
 and id, assigned once by the origin when the event is written. Each line carries its
-cursor, a second attach with the same reader name joins the first (the presence record
-above decides), and a missing fleet route is reported in-band (`scope.narrowed`).
+cursor, any number of monitors may run over one scope (the presence record above
+becomes per monitor instance, a pending change: presence means at least one live
+monitor), and a missing fleet route is reported in-band (`scope.narrowed`).
 
 ### Event shape
 
