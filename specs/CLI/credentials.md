@@ -804,7 +804,11 @@ OUTPUT
 
   5H and WEEKLY are the account-wide windows as "72% ↺1h12m" (used share,
   time until reset); a window whose reset passed since it was last observed
-  prints "reset 14:05 (not observed since)" and counts as 0 %. OTHER is any
+  prints its reset time only, "reset at 14:05" (the friendly local clock:
+  "Thu 15:00", "Oct 31, 09:30"), with no share (milestone AL51), and still
+  counts as 0 % for AVAILABLE and the order; the single-account view prints
+  "reset 14:05 — not observed since". `--json` serves the window unchanged
+  (`used_percent` 0, `status` `unknown`). OTHER is any
   other window ("opus 88% ↺3d4h", "2 windows ≤35%") or a credits balance
   ("credits 50.00", "credits 12.50 usd", "credits unlimited"; a balance,
   never a percentage). A window the account does not have prints "-".
