@@ -107,10 +107,14 @@ async function withPidFileEnv<T>(
   const tempDir = await mkdtemp(join(tmpdir(), 'ah-webui-pid-env-'));
   const oldXdgDataHome = process.env.XDG_DATA_HOME;
   const oldHome = process.env.HOME;
+  const oldAhHome = process.env.AH_HOME;
 
   try {
     process.env.XDG_DATA_HOME = join(tempDir, 'xdg-data');
     process.env.HOME = join(tempDir, 'home');
+    // AH_HOME relocates the shim; the default-location tests must not
+    // inherit one from the developer's environment.
+    delete process.env.AH_HOME;
     module.__testUtils.resetAllState();
 
     const pidFilePath = module.__testUtils.getPidFilePath();
@@ -127,6 +131,11 @@ async function withPidFileEnv<T>(
       delete process.env.HOME;
     } else {
       process.env.HOME = oldHome;
+    }
+    if (oldAhHome === undefined) {
+      delete process.env.AH_HOME;
+    } else {
+      process.env.AH_HOME = oldAhHome;
     }
     await rm(tempDir, { recursive: true, force: true });
   }
@@ -661,6 +670,28 @@ test.describe('WebUI Auto-Restart Logic', () => {
       expect(RestartLogicTestHarness.STABILITY_THRESHOLD_MS).toBe(10000); // 10 seconds
       expect(RestartLogicTestHarness.MAX_RESTART_ATTEMPTS).toBe(3);
       expect(RestartLogicTestHarness.INITIAL_BACKOFF_MS).toBe(1000); // 1 second
+    });
+  });
+});
+
+test.describe('WebUI PID file location', () => {
+  test('follows AH_HOME, where the daemon writes the webui.pid shim beside server.pid', async () => {
+    await withWebuiSubprocessModule(async module => {
+      await withPidFileEnv(module, async defaultPath => {
+        // Without AH_HOME: the platform default (XDG data dir on Linux).
+        if (process.platform === 'linux') {
+          expect(defaultPath).toBe(join(process.env.XDG_DATA_HOME!, 'agent-harbor', 'webui.pid'));
+        }
+        const ahHome = join(dirname(process.env.XDG_DATA_HOME!), 'ah-home');
+        process.env.AH_HOME = ahHome;
+        expect(module.__testUtils.getPidFilePath()).toBe(join(ahHome, 'webui.pid'));
+        await mkdir(ahHome, { recursive: true });
+        await writeFile(
+          join(ahHome, 'webui.pid'),
+          JSON.stringify({ pid: process.pid, port: 31337, host: '127.0.0.1', started_at: 'now' }),
+        );
+        await expect(module.__testUtils.readPidFile()).resolves.toMatchObject({ port: 31337 });
+      });
     });
   });
 });

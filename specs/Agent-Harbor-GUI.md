@@ -26,6 +26,7 @@ The `ah webui` command uses a PID file to enable process sharing and port discov
 - macOS: `~/Library/Application Support/agent-harbor/webui.pid`
 - Linux: `~/.local/share/agent-harbor/webui.pid`
 - Windows: `%APPDATA%\agent-harbor\webui.pid`
+- Any platform, when `AH_HOME` is set: `$AH_HOME/webui.pid`. The daemon writes the shim beside its `server.pid`, which `AH_HOME` relocates ([Auto-Daemonization.md](Auto-Daemonization.md) §_PID file_), and the GUI, whose `userData` also follows `AH_HOME`, reads it there.
 
 **PID File Format** (JSON):
 
