@@ -576,12 +576,12 @@ that never itself waits for the child.
 
 The per-user daemon — `ah server start --no-access-point-loop`, the argv both
 the on-demand spawn and the resident registration start — shuts itself down
-once it has been idle for `daemon.idle-timeout-secs`. A process that hosts the
-fleet listener never idles out: the full `ah server start`, the access point a
-self-hosted fleet's executors connect to, and a daemon started with
-`--no-access-point-loop --fleet-listen`. Their work arrives over the fleet
-transport, which no idle timer observes, and an `--idle-timeout` given to one
-is ignored with a warning.
+once it has been idle for `daemon.idle-timeout-secs`. That includes the
+per-user daemon the VM-session path starts with `--fleet-listen`: its fleet
+listener holds it up only while an executor is connected (below). Only the
+full `ah server start` (without `--no-access-point-loop`), the access point a
+self-hosted fleet's executors connect to, never idles out; an `--idle-timeout`
+given to it is ignored with a warning.
 
 **An enrolled daemon stays up.** While the daemon holds an **active fleet
 enrollment** — at least one `source = "auto"` row in its enrollment pool
@@ -615,8 +615,14 @@ window when the last of them ends:
   until the WebSocket closes, not only until its `101` response.
 - A session the daemon's own REST executor launched whose agent process is
   still running. A session whose process has exited, or whose owner task
-  failed, does not count while it waits to be cleaned up. Those sessions end with the daemon (_Graceful shutdown_), so
-  idling out under them would end them.
+  failed, does not count while it waits to be cleaned up. Those sessions end
+  with the daemon (_Graceful shutdown_), so idling out under them would end
+  them.
+- An executor its fleet listener tracks short of `Reaped`: connected, or
+  `Lost` and inside its reattach window (Executor-Enrollment.md §6.7.1). A VM
+  session's in-VM executor is one, so a live VM session holds the daemon up.
+  Fleet traffic never touches the IPC sockets or the REST middleware, so it
+  needs this hold of its own.
 - An active fleet enrollment (above).
 
 REST counts in its own right because REST traffic never touches the IPC
