@@ -446,6 +446,11 @@ async fn deliver(
                 code if code == ah_executor_control_proto::SESSION_IDENTITY_REFUSED_CODE => {
                     ErrorClass::Terminal
                 }
+                // A prompt snapshot the executor cannot deliver is refused the
+                // same way on a redelivery, which carries the same snapshot.
+                code if code == ah_executor_control_proto::PROMPT_SNAPSHOT_REFUSED_CODE => {
+                    ErrorClass::Terminal
+                }
                 // A hosted workspace operation's refusals are its answer: the
                 // same request is refused the same way again.
                 code if code == ah_executor_control_proto::workspace::PATH_REFUSED_CODE
@@ -591,6 +596,7 @@ fn build_request(cmd: &ClaimedCommand) -> Option<PullRpcRequest> {
                 credential_reference: s("credential_reference"),
                 credential_projection: None,
                 output_files: string_array("output_files"),
+                prompt_snapshot: None,
             })
         }
         "get_session_diff" => Some(PullRpcRequest::GetSessionDiff {

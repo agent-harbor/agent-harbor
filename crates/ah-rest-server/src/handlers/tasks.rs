@@ -409,6 +409,7 @@ async fn place_hosted_task_session(
     executor_id: &str,
     execute: PullRpcRequest,
     repo_id: Option<i64>,
+    workspace_uid: Option<&str>,
 ) -> ServerResult<crate::hosted_placement::HostedByoExecutionJob> {
     let priority = crate::models::creation_priority(state.session_store.as_ref(), request)
         .await
@@ -432,6 +433,11 @@ async fn place_hosted_task_session(
             team: team.cloned(),
             executor_id: executor_id.to_string(),
             request: execute,
+            // The task request's Extension selection shapes the session's
+            // assembled prompt, which is assembled and recorded as it is
+            // placed (Enabled-Practices EP2).
+            extras_request: request.extras.clone(),
+            workspace_uid: workspace_uid.map(str::to_string),
         },
     )
     .await
@@ -1443,11 +1449,23 @@ pub(crate) async fn create_task_from_body(
         } else {
             principal.user_id.clone()
         };
+        // A native task's sessions whose role the server assembles a prompt
+        // for are placed only where the executor delivers it
+        // (Enabled-Practices EP2): the task's `requires` plus that capability.
+        let mut placement_requires = request.requires.clone();
+        if executor_engine == TaskExecutorEngineConfig::Native {
+            if let Some(agent) = request.agents.iter().find(|agent| agent.count > 0) {
+                placement_requires.extend(crate::hosted_placement::prompt_snapshot_requirements(
+                    &request.labels,
+                    &agent.agent.software.to_string(),
+                ));
+            }
+        }
         let query = crate::hosted_placement::PlacementQuery {
             team: active_team_selection.as_deref(),
             required_executor: requested_hosted_executor_id(&request.labels),
             preferred_executor: None,
-            required_features: &request.requires,
+            required_features: &placement_requires,
             owner_user: owner_user.as_deref(),
         };
         let executor_id =
@@ -1681,6 +1699,7 @@ pub(crate) async fn create_task_from_body(
                             executor_id,
                             execute,
                             repository_id,
+                            workspace_uid.as_deref(),
                         )
                         .await;
                         match placed {
@@ -2003,6 +2022,7 @@ pub(crate) async fn create_task_from_body(
                 executor_id,
                 execute,
                 repository_id,
+                workspace_uid.as_deref(),
             )
             .await?;
             hosted_byo_jobs.push(job);
@@ -2220,9 +2240,14 @@ pub(crate) async fn create_task_from_body(
     // materialization) when it provisions the workspace. The request is not
     // persisted with the session row, so this in-process registry bridges the
     // create-task handler and the async executor pickup. A default (empty) request
-    // registers nothing.
+    // registers nothing. A session placed on an organization's executor is not
+    // registered: its selection was consumed when it was placed, where its
+    // prompt was assembled and recorded (`hosted_placement::place_session`).
     if let Some(extras) = request.extras.clone() {
         for session_id in &session_ids {
+            if hosted_byo_jobs.iter().any(|job| job.session_id() == session_id) {
+                continue;
+            }
             crate::extras_consume::register_task_extras(session_id, extras.clone());
         }
     }

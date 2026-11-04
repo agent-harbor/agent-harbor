@@ -289,9 +289,25 @@ pub async fn launch_continuation(
     // Only an executor that says it resumes this kind of source is a
     // candidate: one built before `ResumeAgent` could not decode it, so it is
     // refused here, naming it, rather than sent a request it would fail.
-    let required_features = [crate::hosted_placement::session_resume_requirement(
+    let mut required_features = vec![crate::hosted_placement::session_resume_requirement(
         source.kind(),
     )];
+    // A source that ran with an assembled prompt (Enabled-Practices EP2) is
+    // resumed with it: the continuation records the source's snapshot when it
+    // is placed and its `ResumeAgent` carries it, so only an executor that
+    // delivers one is a candidate. An executor built before the field would
+    // resume the agent without the system text its source ran with.
+    if crate::session_prompt::recorded_prompt_snapshot(
+        state.db.as_ref(),
+        &org_id,
+        &source_session_id,
+    )
+    .await
+    .map_err(|error| ServerError::Internal(format!("{error:#}")))?
+    .is_some()
+    {
+        required_features.push(crate::hosted_placement::prompt_snapshot_requirement());
+    }
     let query = crate::hosted_placement::PlacementQuery {
         team: team.as_ref().map(TeamId::as_str),
         required_executor: Some(&request.executor),
@@ -335,6 +351,9 @@ pub async fn launch_continuation(
         source,
         prompt: request.prompt.clone(),
         cwd: request.cwd.clone(),
+        // Filled in at dispatch from the source's snapshot, which
+        // `place_session` records for the continuation.
+        prompt_snapshot: None,
     });
     let job = crate::hosted_placement::place_session(
         &state,
@@ -347,6 +366,8 @@ pub async fn launch_continuation(
             team,
             executor_id: executor_id.clone(),
             request: execute,
+            extras_request: None,
+            workspace_uid: None,
         },
     )
     .await
@@ -657,6 +678,9 @@ pub async fn resume_native_session(
         // The session's own recorded working directory, which the executor
         // reads from the transcript.
         cwd: None,
+        // A native session the hub never recorded has no snapshot: the agent's
+        // own resume runs with what its store kept.
+        prompt_snapshot: None,
     });
     let job = crate::hosted_placement::place_session(
         &state,
@@ -669,6 +693,8 @@ pub async fn resume_native_session(
             team: team.clone(),
             executor_id: executor_id.clone(),
             request: execute,
+            extras_request: None,
+            workspace_uid: None,
         },
     )
     .await

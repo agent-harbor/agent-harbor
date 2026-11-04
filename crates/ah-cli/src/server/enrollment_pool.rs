@@ -2092,6 +2092,14 @@ async fn advertised_features(
     let resume_feature = crate::server::archived_resume_executor::session_resume_feature();
     probed_features.retain(|feature| feature.name != resume_feature.name);
     probed_features.push(resume_feature);
+    // It also delivers an `ExecuteAgent`'s assembled prompt
+    // (Enabled-Practices EP2, `sessions.prompt_snapshot`), so the hub places a
+    // session whose prompt it assembles here and never on an executor built
+    // before the field, which would run the agent without it. Added the same
+    // way, so a manifest override can withdraw it too.
+    let prompt_feature = crate::server::in_vm_local_services::prompt_snapshot_feature();
+    probed_features.retain(|feature| feature.name != prompt_feature.name);
+    probed_features.push(prompt_feature);
     let merged = merge_with_manifest(probed_features, &manifest);
     if !merged.unmatched_overrides.is_empty() {
         warn!(

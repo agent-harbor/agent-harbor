@@ -3618,7 +3618,7 @@ impl TaskExecutor {
             .org_id
             .clone()
             .unwrap_or_else(|| ah_local_db::DEFAULT_TENANT_ID.to_string());
-        if let Some(recorded) = ah_local_db::PromptSnapshotStore::new(self.db.pool())
+        if let Some(recorded) = ah_local_db::PromptSnapshotStore::for_database(&self.db)
             .get(&org_id, session_id)
             .await?
         {
@@ -3626,14 +3626,12 @@ impl TaskExecutor {
                 .with_context(|| {
                     format!("refusing to relaunch session {session_id}: its prompt snapshot")
                 })?;
-            if agent_type != "acp" {
-                let path = crate::session_prompt::write_snapshot_file(
-                    &rest_child_socket_dir(session_id),
-                    &snapshot,
-                )?;
-                extra_cli_args.push("--prompt-snapshot".to_string());
-                extra_cli_args.push(path.to_string_lossy().into_owned());
-            }
+            let path = crate::session_prompt::write_snapshot_file(
+                &rest_child_socket_dir(session_id),
+                &snapshot,
+            )?;
+            extra_cli_args.push("--prompt-snapshot".to_string());
+            extra_cli_args.push(path.to_string_lossy().into_owned());
         }
         extra_cli_args.extend(resumed_agent_cli_args(launch_config));
         Ok(ResumedLaunchInputs {
@@ -5357,9 +5355,11 @@ impl TaskExecutor {
         );
 
         // The assembled prompt travels to the launcher as a file, delivered
-        // verbatim (`--prompt-snapshot`). `ah acp client` launches an external
-        // ACP agent and takes no launcher flags of this kind.
-        if let Some(snapshot) = prompt_snapshot.as_ref().filter(|_| agent_type != "acp") {
+        // verbatim (`--prompt-snapshot`). Every launcher takes it, `ah acp
+        // client` included: an external ACP agent has no system-prompt
+        // channel, so the launcher puts the system text in front of the first
+        // user turn (the `assembly` delivery the snapshot records for it).
+        if let Some(snapshot) = prompt_snapshot.as_ref() {
             let path = crate::session_prompt::write_snapshot_file(&child_socket_dir, snapshot)?;
             extra_cli_args.push("--prompt-snapshot".to_string());
             extra_cli_args.push(path.to_string_lossy().into_owned());

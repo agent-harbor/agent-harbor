@@ -3527,9 +3527,16 @@ pub(crate) async fn place_hosted_session(
         }
         None => None,
     };
+    // A session whose role the server assembles a prompt for runs only where
+    // the executor delivers it (Enabled-Practices EP2).
+    let required_features = crate::hosted_placement::prompt_snapshot_requirements(
+        &spec.internal.session.task.labels,
+        &spec.internal.session.agent.agent.software.to_string(),
+    );
     let query = crate::hosted_placement::PlacementQuery {
         team: spec.team.as_ref().map(ah_local_db::TeamId::as_str),
         preferred_executor: preferred.as_deref(),
+        required_features: &required_features,
         owner_user: spec.owner_user.as_deref(),
         ..Default::default()
     };
@@ -3557,6 +3564,8 @@ pub(crate) async fn place_hosted_session(
             team: spec.team,
             executor_id,
             request: execute,
+            extras_request: None,
+            workspace_uid: None,
         },
     )
     .await
@@ -4983,6 +4992,8 @@ async fn create_hosted_session_branch(
             team: parent_team,
             executor_id: workspace.executor_id().to_string(),
             request: execute,
+            extras_request: None,
+            workspace_uid: None,
         },
     )
     .await?;

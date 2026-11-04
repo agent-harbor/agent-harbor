@@ -188,6 +188,16 @@ impl LaunchFixture {
 
     /// `ah agent start` with this home; `(succeeded, stderr)`.
     fn launch(&self, log: &mut TestLog, role: &str) -> (bool, String) {
+        self.launch_with_env(log, role, &[])
+    }
+
+    /// [`Self::launch`] with `extra` environment variables set.
+    fn launch_with_env(
+        &self,
+        log: &mut TestLog,
+        role: &str,
+        extra: &[(&str, &str)],
+    ) -> (bool, String) {
         let repo = self.repo.to_string_lossy().to_string();
         let args = [
             "agent",
@@ -222,6 +232,7 @@ impl LaunchFixture {
         for key in git {
             command.env_remove(key);
         }
+        command.envs(extra.iter().copied());
         let output = command.output().expect("run the ah binary");
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -721,7 +732,10 @@ fn e2e_practices_base_prompt_mandatory() {
 /// each fail assembly before launch, through the real `ah` binary over an
 /// Extension store and scoped TOML, each naming what failed. A control launch
 /// with the same Extensions intact passes assembly. A fragment naming an admin
-/// `ah-db://` virtual file, which a local launch cannot read, refuses too.
+/// `ah-db://` virtual file refuses when no local database holds the file and
+/// when the launch is configured to use a remote server (whose files a local
+/// launch cannot read), and passes assembly once the local deployment's
+/// database holds it.
 ///
 /// @tag ah-cli
 /// @tag enabled-practices
@@ -823,10 +837,11 @@ fn e2e_practices_prompt_assembly_refuses_missing_assets() {
         "the option resolved: {stderr}"
     );
 
-    // An admin `ah-db://` virtual-file fragment: only the server, which holds
-    // the organization's virtual files, can read it, so a local launch refuses
-    // naming the route that resolves it rather than dropping the fragment.
-    // (Its server-side resolution is a cell of
+    // An admin `ah-db://` virtual-file fragment. A local launch with no server
+    // configured reads it from this machine's database (the local deployment's,
+    // tenant zero); one configured to use a remote server cannot read that
+    // server's files and refuses naming the route that resolves them. (The
+    // server-side resolution and the delivered text are cells of
     // `tests/e2e-tests/loop-modes/tests/enabled_practices_ep2.rs`.)
     let virtual_file = LaunchFixture::new();
     let dir = virtual_file.store().join("org-guidance");
@@ -839,8 +854,55 @@ fn e2e_practices_prompt_assembly_refuses_missing_assets() {
     )
     .expect("manifest");
     virtual_file.write_user("[extensions.org-guidance]\nenabled = true\n");
+    // No local database holds the file: a missing virtual file refuses.
     let (ok, stderr) = virtual_file.launch(&mut log, "reviewer");
-    assert!(!ok, "an ah-db:// fragment refuses a local launch");
+    assert!(!ok, "a missing virtual file refuses a local launch");
+    assert!(
+        stderr.contains("ah-db://$org/prompts/guidance.md") && stderr.contains("does not exist"),
+        "names the missing virtual file: {stderr}"
+    );
+    assert!(
+        !stderr.contains(PAST_ASSEMBLY),
+        "refused before launch: {stderr}"
+    );
+    // The local deployment's database holds it: assembly reads it.
+    tokio::runtime::Runtime::new().expect("a runtime").block_on(async {
+        let db = ah_local_db::Database::open_sqlite_path(
+            &virtual_file.home.join("daemon.sqlite"),
+            &Default::default(),
+        )
+        .await
+        .expect("create the local database");
+        ah_local_db::ConfigFilesStore::new(db.pool())
+            .upsert_file(
+                ah_local_db::DEFAULT_TENANT_ID,
+                &ah_local_db::NewConfigFile {
+                    scope: ah_local_db::FileScope::Org,
+                    scope_key: String::new(),
+                    name: "prompts/guidance.md".to_string(),
+                    content: "## Org guidance\n\nCite the org policy.\n".to_string(),
+                    content_type: None,
+                    updated_by: Some("admin".to_string()),
+                },
+            )
+            .await
+            .expect("write the org virtual file");
+    });
+    let (ok, stderr) = virtual_file.launch(&mut log, "reviewer");
+    assert!(
+        !ok && stderr.contains(PAST_ASSEMBLY),
+        "the local virtual file was read and assembled: {stderr}"
+    );
+    // A launch configured to use a remote server cannot read its files.
+    let (ok, stderr) = virtual_file.launch_with_env(
+        &mut log,
+        "reviewer",
+        &[("AH_REMOTE_SERVER", "http://127.0.0.1:9")],
+    );
+    assert!(
+        !ok,
+        "a remote server's ah-db:// fragment refuses a local launch"
+    );
     assert!(
         stderr.contains("ah-db://$org/prompts/guidance.md") && stderr.contains("--server"),
         "names the virtual file and the route that resolves it: {stderr}"

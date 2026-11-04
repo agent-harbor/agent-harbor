@@ -9,11 +9,13 @@
 //! virtual files"). Its content lives in the server's database
 //! (`config_files`), at the scope of the organization, team, workspace or
 //! repository the session runs under, so only a launch path holding that
-//! database and that scope can read it: the REST server's spawn paths. They
+//! database and that scope can read it: the REST server's spawn paths, and a
+//! local CLI launch with no server configured, which reads the local
+//! deployment's database (tenant zero) that this machine's server shares. They
 //! read every such file before assembling ([`resolve_virtual_fragments`]) and
 //! hand the contents to [`crate::assemble`], which is synchronous and touches
-//! no database. A launch path without an organization context (a local
-//! `ah agent start --role`) passes none, and a fragment that names one refuses
+//! no database. A launch path that cannot read them (a local launch configured
+//! to use a remote server) passes none, and a fragment that names one refuses
 //! the launch rather than dropping its text.
 
 use std::collections::BTreeMap;
@@ -23,7 +25,7 @@ use std::collections::BTreeMap;
 pub use ah_file_ref::ScopeContext;
 use ah_file_ref::{FileRef, FileRefResolver};
 use ah_lib_loader::AhLib;
-use ah_local_db::AnyPool;
+use ah_local_db::Database;
 use anyhow::Context as _;
 
 use crate::extensions::AssemblyExtension;
@@ -54,7 +56,9 @@ pub fn virtual_fragment_references<'a>(
 }
 
 /// Read every `ah-db://` virtual file the fragments of `extensions` name,
-/// through the shared file-reference resolver at the session's `scope`.
+/// through the shared file-reference resolver at the session's `scope`, each
+/// in the scope organization's signed tenant transaction on `db` (hosted
+/// PostgreSQL holds `config_files` under forced row-level security).
 ///
 /// A file that does not exist is left out of the answer rather than failing
 /// here, so the error names the fragment that needed it: assembly refuses a
@@ -67,7 +71,7 @@ pub fn virtual_fragment_references<'a>(
 /// A database read failure, or a reference the resolver refuses.
 pub async fn resolve_virtual_fragments<'a>(
     extensions: impl IntoIterator<Item = &'a AssemblyExtension>,
-    pool: &AnyPool,
+    db: &Database,
     scope: ScopeContext,
     ah_lib: &AhLib,
 ) -> anyhow::Result<BTreeMap<String, String>> {
@@ -78,7 +82,7 @@ pub async fn resolve_virtual_fragments<'a>(
     }
     // The host base is irrelevant: only `ah-db://` references are resolved
     // here, never a plain path.
-    let resolver = FileRefResolver::new(Some(pool), scope, ah_lib, std::path::Path::new("/"));
+    let resolver = FileRefResolver::for_database(db, scope, ah_lib, std::path::Path::new("/"));
     for reference in references {
         if let Some(file) = resolver
             .resolve(&reference)

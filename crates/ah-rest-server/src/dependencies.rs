@@ -109,7 +109,11 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// sequence). Imported sessions are registered, read and given new
 /// native-file values by the import route and read by the recording routes
 /// (no DELETE: only their session's deletion cascades to them; no sequence).
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 16] = [
+/// Session prompt snapshots (Enabled-Practices EP2) are recorded once and read
+/// back by the dispatch of a session placed on an organization's executor,
+/// signed for the session's organization: SELECT and INSERT only, no
+/// sequence.
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 17] = [
     ("binding_budgets", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("cloud_image_intents", "SELECT", ""),
     ("conversation_dispatches", "INSERT,SELECT,UPDATE", ""),
@@ -130,6 +134,7 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 16] = [
     ("login_requests", "INSERT,SELECT,UPDATE", "SELECT,USAGE"),
     ("org_executor_policies", "SELECT", ""),
     ("policy_decision_log", "INSERT,SELECT", ""),
+    ("session_prompt_snapshots", "INSERT,SELECT", ""),
 ];
 
 /// Genesis tenant relations that no hosted serving path touches: the
@@ -147,14 +152,11 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 16] = [
 /// dashboard's tables (`20261021000100_account_limits`), which only the local
 /// daemon and the open server use. So are the learned prompt-cache lifetime
 /// samples (`20261024000600_cache_gap_samples`), which the cache-warmth
-/// tracker persists only off the real-hosted plane, and the per-session prompt
-/// snapshots (`20261027000100_session_prompt_snapshots`, Enabled-Practices
-/// EP2), which the local task executor writes and a hosted deployment does not
-/// run. The feed log itself has hosted
+/// tracker persists only off the real-hosted plane. The feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 19] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 18] = [
     "agents",
     "runtimes",
     "operations",
@@ -173,7 +175,6 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 19] = [
     "account_limit_sync_cursors",
     "account_limit_sync_devices",
     "cache_gap_samples",
-    "session_prompt_snapshots",
 ];
 
 /// Exact effective request privileges on `share_grants`, sorted and
@@ -5029,11 +5030,7 @@ fn build_default_task_executor(
     // with an optional `AH_PLATFORM_TOKEN` bearer. When no platform is configured
     // (OSS/local), every paid-Extra query is fail-closed `Unknown` (refused);
     // free Extras never consult it.
-    let entitlement_source: Arc<dyn ah_extras::EntitlementSource + Send + Sync> =
-        Arc::new(crate::extras_entitlement::PlatformEntitlementSource::new(
-            config.platform.billing_service_url.clone(),
-            crate::extras_entitlement::platform_token_from_env(),
-        ));
+    let entitlement_source = crate::extras_entitlement::platform_entitlement_source(config);
 
     let executor = TaskExecutor::with_agent_env_overrides(
         db,

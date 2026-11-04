@@ -76,12 +76,21 @@ impl Drop for Harness {
 }
 
 async fn spawn_server(mode: DeploymentMode) -> Harness {
+    spawn_server_with(mode, |_| {}).await
+}
+
+/// [`spawn_server`] with `configure` applied to the server's configuration
+/// (its database, the BYO executor fleet).
+async fn spawn_server_with(
+    mode: DeploymentMode,
+    configure: impl FnOnce(&mut ServerConfig),
+) -> Harness {
     let tmp = TempDir::new().expect("tempdir");
     let recordings_dir = tmp.path().join("recordings");
     std::fs::create_dir_all(&recordings_dir).expect("recordings dir");
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
-    let config = ServerConfig {
+    let mut config = ServerConfig {
         bind_addr: addr,
         recordings_dir: Some(recordings_dir.clone()),
         deployment_mode: mode,
@@ -90,6 +99,7 @@ async fn spawn_server(mode: DeploymentMode) -> Harness {
         api_keys: Some(HashMap::new()),
         ..Default::default()
     };
+    configure(&mut config);
     let deps = DefaultServerDependencies::new_read_only(config.clone()).await.expect("deps");
     let (state, mut abort_handles) = deps.into_state_with_abort_handles();
     let db = state.db.clone();
@@ -705,5 +715,295 @@ async fn launching_a_continuation_places_nothing_it_may_not() {
     assert!(
         response.to_string().contains("places no sessions on enrolled executors"),
         "{response}"
+    );
+}
+
+// =============================================================================
+// Enabled-Practices EP2: the continuation's assembled prompt (a single-user hub on SQLite)
+// =============================================================================
+
+/// A per-test log file under `target/test-logs/ah-rest-server`; assertions
+/// name it when they fail.
+fn create_test_log(test_name: &str) -> PathBuf {
+    let dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs/ah-rest-server");
+    std::fs::create_dir_all(&dir).expect("create the test log directory");
+    let path = dir.join(format!(
+        "session-continuation-{test_name}-{}-{}.log",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::write(&path, format!("test_name={test_name}\n")).expect("write the test log");
+    path
+}
+
+fn append_log(path: &std::path::Path, line: impl AsRef<str>) {
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new().append(true).open(path).expect("open the test log");
+    writeln!(file, "{}", line.as_ref()).expect("write the test log");
+}
+
+/// A prompt snapshot as the hub records one for a session that ran with an
+/// assembled prompt: the system text on Claude Code's append channel.
+fn recorded_snapshot_json(system_text: &str) -> String {
+    json!({
+        "format": ah_prompt_assembly::snapshot::PROMPT_SNAPSHOT_FORMAT,
+        "role": "implementation",
+        "tier": "lite",
+        "delivery": "append",
+        "system_text": system_text,
+        "system_sha256": ah_prompt_assembly::sha256_hex(system_text),
+        "task_text": "",
+        "base_reference": "ah-lib://AH-lite-system-prompt.md",
+        "role_reference": "ah-lib://roles/implementation/lite-prompt.md",
+    })
+    .to_string()
+}
+
+/// Enroll `executor_id` in the hub's fleet as its fleet listener would on a
+/// `Hello` (Executor-Enrollment §6.8): an issued SVID, a live gateway lease
+/// and the advertised `features` — `sessions.resume` for archived sources,
+/// and `sessions.prompt_snapshot` when `delivers_prompts`.
+async fn enroll_executor(db: &ah_local_db::Database, executor_id: &str, delivers_prompts: bool) {
+    use ah_domain_types::executor_features::{
+        FeatureDescriptor, FeatureHealth, FeatureScope, canonical,
+    };
+    let org_id = ah_local_db::DEFAULT_TENANT_ID;
+    let now = chrono::Utc::now().timestamp();
+    let gateway = format!("gateway-{executor_id}");
+    let serial = format!("serial-{executor_id}");
+    ah_local_db::ServerNodeStore::new(db.pool())
+        .register(&gateway, "test", &format!("internal-{gateway}"))
+        .await
+        .expect("register the gateway node");
+    ah_local_db::IssuedSvidStore::new(db.pool())
+        .record_issued(&ah_local_db::IssuedSvidRow {
+            serial_hex: serial.clone(),
+            tenant: org_id.to_string(),
+            team_id: None,
+            owner_user_id: None,
+            project: None,
+            vm_id: executor_id.to_string(),
+            spiffe_id: format!("spiffe://example.test/ah/executor/{executor_id}"),
+            issued_at: now - 1,
+            expires_at: now + 3_600,
+            revoked_at: None,
+        })
+        .await
+        .expect("record the executor's SVID");
+    ah_local_db::ExecutorGatewayStore::new(db.pool())
+        .claim_authorized(
+            ah_local_db::DEFAULT_CELL_ID,
+            executor_id,
+            org_id,
+            &gateway,
+            300,
+            &serial,
+        )
+        .await
+        .expect("the executor's live gateway lease");
+    let mut resume_sources = std::collections::BTreeMap::new();
+    resume_sources.insert(
+        ah_executor_control_proto::SESSION_RESUME_SOURCES_ATTRIBUTE.to_string(),
+        json!([ah_executor_control_proto::RESUME_SOURCE_ARCHIVED]),
+    );
+    let mut features = vec![FeatureDescriptor {
+        name: canonical::SESSIONS_RESUME.clone(),
+        version: ah_executor_control_proto::SESSION_RESUME_FEATURE_VERSION.to_string(),
+        attributes: resume_sources,
+        scope: FeatureScope::SystemWide,
+        health: FeatureHealth::Available,
+    }];
+    if delivers_prompts {
+        features.push(FeatureDescriptor {
+            name: canonical::SESSIONS_PROMPT_SNAPSHOT.clone(),
+            version: ah_executor_control_proto::PROMPT_SNAPSHOT_FEATURE_VERSION.to_string(),
+            attributes: std::collections::BTreeMap::new(),
+            scope: FeatureScope::SystemWide,
+            health: FeatureHealth::Available,
+        });
+    }
+    ah_local_db::ExecutorFeaturesStore::new(db.pool())
+        .replace_features_for_org(executor_id, org_id, &features)
+        .await
+        .expect("the executor's advertised features");
+}
+
+/// Enabled-Practices EP2 (`specs/Enabled-Practices.md` § "Prompt assembly":
+/// a resumed session reuses its snapshot; `specs/Fleet-Session-Archive.md`
+/// §5): `POST …/continuations/launch` of an archived session that ran with an
+/// assembled prompt resumes it with that prompt.
+///
+/// * An executor that resumes archived sessions but does not advertise
+///   `sessions.prompt_snapshot` (one built before `ResumeAgent` carried the
+///   prompt) is refused (`409`, naming the capability) and nothing is placed.
+/// * On an executor that advertises it, the continuation records exactly the
+///   source's `session_prompt_snapshots` row, and the `ResumeAgent` command
+///   the hub enqueues for the executor carries that same document in its
+///   `prompt_snapshot`; the placement's stored request carries none (one
+///   record of the prompt).
+///
+/// A single-user hub with BYO executors enabled, on its SQLite database: the
+/// continuation route places only on a single-user hub (a hosted deployment
+/// answers `503`, `require_executor_placement`), and a single-user server on
+/// PostgreSQL refuses every tenant transaction (it has no org-context
+/// provider), so this is the one deployment the route runs in; the same
+/// `place_session` recording on hosted PostgreSQL under forced row-level
+/// security is `hosted_executor_workspace`'s
+/// `hosted_task_prompt_is_recorded_when_placed_and_survives_a_restart`. Real
+/// server, real route, real placement and real durable command queue; the
+/// executor is enrolled by writing what its `Hello` writes (SVID, lease,
+/// features), since what is under test is what the hub places and sends —
+/// the executor's delivery is `archived_resume_executor`'s
+/// `resume_agent_delivers_the_continuations_system_text`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn continuation_launch_carries_the_sources_recorded_prompt_snapshot() {
+    let log = create_test_log("prompt-snapshot");
+    let harness = spawn_server_with(DeploymentMode::SingleUser, |config| {
+        config.platform.byo_executor_enabled = true;
+    })
+    .await;
+    let owner = Auth::ApiKey(OWNER_KEY);
+    let (source, _) = import(&harness, &owner, "native-ep2-prompt", true).await;
+    let system_text = format!(
+        "# EP2 base\n\nEP2-CONTINUATION-{}",
+        uuid::Uuid::new_v4().simple()
+    );
+    let source_snapshot = recorded_snapshot_json(&system_text);
+    let org_id = ah_local_db::DEFAULT_TENANT_ID;
+    let snapshots = ah_local_db::PromptSnapshotStore::for_database(harness.db.as_ref());
+    snapshots
+        .record(&ah_local_db::StoredPromptSnapshot {
+            session_id: source.clone(),
+            org_id: org_id.to_string(),
+            role: "implementation".to_string(),
+            system_sha256: ah_prompt_assembly::sha256_hex(&system_text),
+            snapshot: source_snapshot.clone(),
+            created_at: chrono::Utc::now().timestamp_millis(),
+        })
+        .await
+        .expect("record the source's snapshot");
+    enroll_executor(&harness.db, "ep2-old-executor", false).await;
+    enroll_executor(&harness.db, "ep2-executor", true).await;
+    let route = format!("/api/v1/sessions/{source}/continuations/launch");
+
+    let refused_id = uuid::Uuid::new_v4().to_string();
+    let (status, response) = harness
+        .post(
+            &route,
+            &owner,
+            &json!({"executor": "ep2-old-executor", "agent": "claude-code",
+                    "prompt": "go on", "continuation_id": refused_id}),
+        )
+        .await;
+    append_log(
+        &log,
+        format!("launch on the old executor: {status} {response}"),
+    );
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "{response}; log: {}",
+        log.display()
+    );
+    assert!(
+        response.to_string().contains("sessions.prompt_snapshot"),
+        "the refusal names the capability: {response}; log: {}",
+        log.display()
+    );
+    assert!(
+        snapshots.get(org_id, &refused_id).await.expect("read").is_none(),
+        "nothing was recorded for the refused continuation; log: {}",
+        log.display()
+    );
+
+    let continuation = uuid::Uuid::new_v4().to_string();
+    let (status, response) = harness
+        .post(
+            &route,
+            &owner,
+            &json!({"executor": "ep2-executor", "agent": "claude-code",
+                    "prompt": "go on", "continuation_id": continuation}),
+        )
+        .await;
+    append_log(&log, format!("launch: {status} {response}"));
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "{response}; log: {}",
+        log.display()
+    );
+    let recorded = snapshots
+        .get(org_id, &continuation)
+        .await
+        .expect("read the continuation's snapshot")
+        .unwrap_or_else(|| {
+            panic!(
+                "the continuation recorded no snapshot; log: {}",
+                log.display()
+            )
+        });
+    assert_eq!(
+        recorded.snapshot,
+        source_snapshot,
+        "the continuation records its source's snapshot byte for byte; log: {}",
+        log.display()
+    );
+
+    // The placement's stored request carries no prompt; the command its
+    // dispatch enqueued for the executor carries the recorded one.
+    let (command_id, stored): (String, String) = sqlx::query_as(
+        "SELECT command_id, request_payload FROM hosted_executor_assignments \
+         WHERE session_id = ?",
+    )
+    .bind(&continuation)
+    .fetch_one(harness.db.pool())
+    .await
+    .expect("the continuation's placement");
+    append_log(&log, format!("stored request: {stored}"));
+    assert!(
+        !stored.contains("prompt_snapshot"),
+        "the stored request carries no prompt: {stored}; log: {}",
+        log.display()
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let payload = loop {
+        let row: Option<(Option<String>,)> =
+            sqlx::query_as("SELECT payload FROM commands WHERE command_id = ?")
+                .bind(&command_id)
+                .fetch_optional(harness.db.pool())
+                .await
+                .expect("read the enqueued command");
+        if let Some((Some(payload),)) = row {
+            break payload;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the continuation's ResumeAgent was never enqueued; log: {}",
+            log.display()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    append_log(&log, format!("enqueued command: {payload}"));
+    let command: Value = serde_json::from_str(&payload).expect("the command payload is JSON");
+    let request: ah_executor_control_proto::PullRpcRequest =
+        serde_json::from_value(command["request"].clone()).expect("a pull-RPC request");
+    let ah_executor_control_proto::PullRpcRequest::ResumeAgent(resume) = request else {
+        panic!(
+            "the continuation's command is a ResumeAgent: {payload}; log: {}",
+            log.display()
+        );
+    };
+    assert_eq!(
+        resume.prompt_snapshot.as_deref(),
+        Some(recorded.snapshot.as_str()),
+        "the ResumeAgent carries the recorded snapshot; log: {}",
+        log.display()
+    );
+    assert_eq!(
+        resume.source,
+        ah_executor_control_proto::ResumeSource::Archived {
+            session_id: source.clone()
+        }
     );
 }
