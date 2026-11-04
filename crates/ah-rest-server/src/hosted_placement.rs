@@ -60,7 +60,9 @@ use ah_executor_control_proto::{
     OperationExecutionRequest, PullRpcRequest, PullRpcResponse, WORKFLOW_COMMANDS_ATTRIBUTE,
     WORKFLOW_PINS_ATTRIBUTE,
 };
-use ah_local_db::placement::{PlacementError, PlacementScope, UnmetFeatureReason};
+use ah_local_db::placement::{
+    ManagedHostAdmission, ManagedHostRefusal, PlacementError, PlacementScope, UnmetFeatureReason,
+};
 use ah_local_db::{
     CommandStore, DEFAULT_CELL_ID, ExecutorGatewayStore, ExecutorPlacementMatcher,
     HostedExecutorAssignmentStore, NewHostedExecutorAssignment, SessionRecord, TaskId,
@@ -187,6 +189,12 @@ pub enum PlacementRefusal {
     NoConnectedExecutor { requested: Option<String> },
     /// Executors are connected, but none satisfies these requirements.
     Unmet(Vec<UnmetFeatureReason>),
+    /// The only executors that could take the work are managed hosts that take
+    /// no hosted work as they stand (Executor-Enrollment §3.1.1, K2, decisions
+    /// D4 and D6): an unbound Windows managed host, or a multi-principal one
+    /// whose sessions are not isolated from the host. Always a `409` with the
+    /// refusal's own code.
+    ManagedHostIsolation(ManagedHostRefusal),
 }
 
 impl PlacementRefusal {
@@ -199,6 +207,7 @@ impl PlacementRefusal {
     pub fn into_no_matching_executor(self) -> ServerError {
         match self {
             PlacementRefusal::Unmet(unmet) => ServerError::NoMatchingExecutor { unmet },
+            PlacementRefusal::ManagedHostIsolation(refusal) => refusal.into(),
             PlacementRefusal::NoConnectedExecutor { .. } => ServerError::NoMatchingExecutor {
                 unmet: vec![UnmetFeatureReason {
                     name: connected_executor_feature(),
@@ -214,6 +223,7 @@ impl PlacementRefusal {
     pub fn into_unavailable(self) -> ServerError {
         match self {
             PlacementRefusal::Unmet(unmet) => ServerError::NoMatchingExecutor { unmet },
+            PlacementRefusal::ManagedHostIsolation(refusal) => refusal.into(),
             PlacementRefusal::NoConnectedExecutor { requested } => {
                 ServerError::ServiceUnavailable(match requested {
                     Some(executor_id) => {
@@ -251,11 +261,18 @@ fn placement_unavailable(tenant: &TenantContext, detail: String) -> ServerError 
 /// machine, a candidate only for its owner or for a member of a team it was
 /// widened to — the same predicate the capability matcher applies, here for
 /// connected executors that may advertise no inventory at all.
+///
+/// Executor-Enrollment §3.1.1, K2 (D4, D6): a managed-class executor must also
+/// pass the managed-host rules
+/// ([`ah_local_db::placement::managed_host_admission_on`]). One it refuses is
+/// returned with its refusal instead, so a placement left with no candidate
+/// can say why (`409`); a managed host bound to another principal is simply
+/// not a candidate. Every other executor is placed exactly as before.
 async fn connected_admitted_executors_on(
     tx: &mut sqlx::AnyConnection,
     tenant: &TenantContext,
     query: &PlacementQuery<'_>,
-) -> ServerResult<Vec<String>> {
+) -> ServerResult<ConnectedCandidates> {
     let org_id = tenant.org_id().as_ref();
     let active = ExecutorGatewayStore::list_active_for_team_on(
         &mut *tx,
@@ -266,7 +283,7 @@ async fn connected_admitted_executors_on(
     )
     .await
     .map_err(|err| placement_unavailable(tenant, err.to_string()))?;
-    let mut admitted_ids = Vec::with_capacity(active.len());
+    let mut candidates = ConnectedCandidates::default();
     for gateway in active {
         let admitted = ah_local_db::placement::owner_admits_executor_on(
             &mut *tx,
@@ -276,11 +293,61 @@ async fn connected_admitted_executors_on(
         )
         .await
         .map_err(|err| placement_unavailable(tenant, err.to_string()))?;
-        if admitted {
-            admitted_ids.push(gateway.executor_id);
+        if !admitted {
+            continue;
+        }
+        match managed_admission_on(tx, tenant, &gateway.executor_id, query.owner_user).await? {
+            ManagedHostAdmission::NotManaged | ManagedHostAdmission::Admitted => {
+                candidates.admitted.push(gateway.executor_id);
+            }
+            ManagedHostAdmission::OtherPrincipal => {}
+            ManagedHostAdmission::Refused(refusal) => {
+                candidates.refused.push((gateway.executor_id, refusal));
+            }
         }
     }
-    Ok(admitted_ids)
+    Ok(candidates)
+}
+
+/// The connected executors a placement may consider
+/// ([`connected_admitted_executors_on`]).
+#[derive(Debug, Default)]
+struct ConnectedCandidates {
+    /// Executors the work may be placed on, in the gateway store's order.
+    admitted: Vec<String>,
+    /// Managed hosts that passed the owner predicate but take no hosted work
+    /// as they stand, with why.
+    refused: Vec<(String, ManagedHostRefusal)>,
+}
+
+impl ConnectedCandidates {
+    /// The refusal a placement left with no candidate answers with: the first
+    /// refused managed host's, preferring `required` when the work names one.
+    fn refusal_for(&self, required: Option<&str>) -> Option<ManagedHostRefusal> {
+        self.refused
+            .iter()
+            .find(|(executor_id, _)| required.is_none_or(|required| required == executor_id))
+            .map(|(_, refusal)| *refusal)
+    }
+}
+
+/// [`ah_local_db::placement::managed_host_admission_on`] in the placement's
+/// signed transaction, with a store failure reported as the placement
+/// authority being unavailable.
+async fn managed_admission_on(
+    tx: &mut sqlx::AnyConnection,
+    tenant: &TenantContext,
+    executor_id: &str,
+    owner_user: Option<&str>,
+) -> ServerResult<ManagedHostAdmission> {
+    ah_local_db::placement::managed_host_admission_on(
+        &mut *tx,
+        tenant.org_id().as_ref(),
+        executor_id,
+        owner_user,
+    )
+    .await
+    .map_err(|err| placement_unavailable(tenant, err.to_string()))
 }
 
 /// Whether a single-user deployment places this task's session on one of its
@@ -359,6 +426,10 @@ pub async fn single_user_refusal(
             "no enrolled executor is connected to take this session".to_string(),
             Vec::new(),
         ),
+        PlacementRefusal::ManagedHostIsolation(refusal) => (
+            format!("{} ({})", refusal.detail(), refusal.code()),
+            Vec::new(),
+        ),
         PlacementRefusal::Unmet(unmet) => {
             let unmet: Vec<String> = unmet
                 .iter()
@@ -399,7 +470,7 @@ async fn connected_executor_summaries(
         .begin_tenant_tx(org_id)
         .await
         .map_err(|err| placement_unavailable(tenant, err.to_string()))?;
-    let mut connected = connected_admitted_executors_on(&mut tx, tenant, query).await?;
+    let mut connected = connected_admitted_executors_on(&mut tx, tenant, query).await?.admitted;
     connected.sort();
     connected.dedup();
     let mut summaries = Vec::with_capacity(connected.len());
@@ -448,7 +519,9 @@ pub async fn choose_executor(
         .begin_tenant_tx(org_id)
         .await
         .map_err(|err| placement_unavailable(tenant, err.to_string()))?;
-    let mut active = connected_admitted_executors_on(&mut tx, tenant, query).await?;
+    let connected = connected_admitted_executors_on(&mut tx, tenant, query).await?;
+    let managed_refusal = connected.refusal_for(query.required_executor);
+    let mut active = connected.admitted;
     if let Some(required) = query.required_executor {
         active.retain(|executor_id| executor_id == required);
     }
@@ -518,8 +591,14 @@ pub async fn choose_executor(
         .filter(|preferred| candidates.iter().any(|candidate| candidate == preferred))
         .map(str::to_string)
         .or_else(|| candidates.into_iter().next());
-    Ok(chosen.ok_or_else(|| PlacementRefusal::NoConnectedExecutor {
-        requested: query.required_executor.map(str::to_string),
+    Ok(chosen.ok_or_else(|| match managed_refusal {
+        // The only executors that could have taken the work are managed hosts
+        // the managed-host rules refuse: say so, rather than that nothing is
+        // connected (Executor-Enrollment §3.1.1, K2, D4 and D6).
+        Some(refusal) => PlacementRefusal::ManagedHostIsolation(refusal),
+        None => PlacementRefusal::NoConnectedExecutor {
+            requested: query.required_executor.map(str::to_string),
+        },
     }))
 }
 
@@ -617,6 +696,14 @@ pub async fn advertised_operation_programs(
         .await
         .map_err(|err| placement_unavailable(tenant, err.to_string()))?;
         if !admitted {
+            continue;
+        }
+        // K2 (D4, D6): a managed host the managed-host rules do not admit
+        // runs no operation program for this principal either.
+        if !matches!(
+            managed_admission_on(&mut tx, tenant, &gateway.executor_id, query.owner_user).await?,
+            ManagedHostAdmission::NotManaged | ManagedHostAdmission::Admitted
+        ) {
             continue;
         }
         let inventory =

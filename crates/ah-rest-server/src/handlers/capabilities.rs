@@ -384,13 +384,13 @@ pub(crate) async fn list_executors_legacy(
             // daemon self-enrolled executor (e.g. on a single-user server, where
             // the machine the user just signed in on is both live-present and
             // gateway-leased) would list without its `auto` origin.
-            let owner_user_id = match gateway.svid_serial.as_deref() {
+            let issuance = match gateway.svid_serial.as_deref() {
                 Some(serial) => match ah_local_db::IssuedSvidStore::get_by_serial_for_tenant_on(
                     &mut tx, org_id, serial,
                 )
                 .await
                 {
-                    Ok(Some(row)) => row.owner_user_id.clone(),
+                    Ok(Some(row)) => Some(row),
                     // No row, or an unreadable one: report nothing rather than
                     // guessing. A wrong provenance is worse than none, because
                     // §2.4.4 hangs an alerting decision off it.
@@ -407,11 +407,17 @@ pub(crate) async fn list_executors_legacy(
                 },
                 None => None,
             };
-            let source = crate::executor_presence::EnrollmentProvenance::from_owner_user_id(
-                owner_user_id.as_deref(),
-            )
-            .as_wire_str()
-            .map(str::to_string);
+            // K2b: a managed host bound to one principal has an owner but is
+            // no self-enrolled device (`EnrollmentProvenance::from_issuance`).
+            let source = issuance
+                .as_ref()
+                .map_or(
+                    crate::executor_presence::EnrollmentProvenance::Operator,
+                    crate::executor_presence::EnrollmentProvenance::from_issuance,
+                )
+                .as_wire_str()
+                .map(str::to_string);
+            let owner_user_id = issuance.and_then(|row| row.owner_user_id);
 
             // The executor's own advertised capabilities (Executor-Enrollment
             // §6.8), read in the SAME signed transaction as the gateway lease

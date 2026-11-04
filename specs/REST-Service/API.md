@@ -775,6 +775,7 @@ Entries accept a short form (`{ "feature": "os.windows" }`, with an optional `at
 
 - The candidates are the organization's live executors that serve the active team, and the task's `requires` binds the task's own sessions too. `labels["agentHarbor.executorId"]` pins one executor.
 - No executor connected (or the pinned one not live) is `503`. Requirements no connected executor satisfies is `409 no_matching_executor`. Both are returned before any task row exists.
+- When the only executors that could take the work are managed executors the managed-host rule refuses ([Executor-Enrollment.md §3.1.1](../Executor-Enrollment.md#311-identity-domains), "Managed executors"), the answer is `409 {"error": "managed_windows_host_not_single_principal"}` (an unbound Windows managed host) or `409 {"error": "managed_host_sessions_not_isolated"}` (a multi-principal managed host whose sessions run on the host and can become root), with a `detail`. A customer's own executors are never refused this way.
 - `llmProvider` is refused: the agent's credentials stay on the executor host.
 - `workspace_path` is a path on the executor. The server does not validate it against its own allowed prefixes.
 - The session row, its launch parameters and its executor assignment commit in one transaction. The session's executor result ends the session, and the task is final once all of its sessions are.

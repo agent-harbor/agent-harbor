@@ -87,13 +87,30 @@ leftovers() {
     fi
     kill -0 "$owner" 2>/dev/null && continue
     printf '%s %s\n' "$pid" "$args"
-  done < <(
-    # Only tmux rows reach the Bash loop. This user's ~2 000 processes and
-    # their ~10 MB of argv cost 0.75-1.2s per call in Bash on hms at load
-    # ~120 (2026-10-31), twice per wrapper run.
-    ps -o pid=,args= -U "$(id -u)" 2>/dev/null |
-      grep -E '^ *[0-9]+ ([^ ]*/)?tmux( |$)' || true
-  )
+  done < <(tmux_rows)
+}
+
+# `<pid> <command line>` for this user's processes whose program may be tmux.
+# Only those reach the loop above. On Linux the candidates come from
+# `/proc/<pid>/comm` (`tmux`, or `tmux: server`), read by one `grep`, so only
+# their argv is read; `ps` read the argv of all ~2 000 processes (~10 MB) on
+# every call, 1.2-1.7s at load ~180 on hms (2026-11-04), twice per wrapper run.
+tmux_rows() {
+  if [[ -d /proc/self ]]; then
+    local match pid args
+    while IFS= read -r match; do
+      pid=${match#/proc/}
+      pid=${pid%%/comm:*}
+      # `-O`: owned by this user, as `ps -U` selected.
+      [[ -O "/proc/$pid" ]] || continue
+      args=$(tr '\000' ' ' <"/proc/$pid/cmdline" 2>/dev/null) || continue
+      args=${args% }
+      [[ -n "$args" ]] && printf '%s %s\n' "$pid" "$args"
+    done < <(grep -s -H -E '^tmux' /proc/[0-9]*/comm)
+    return 0
+  fi
+  ps -o pid=,args= -U "$(id -u)" 2>/dev/null |
+    grep -E '^ *[0-9]+ ([^ ]*/)?tmux( |$)' || true
 }
 
 mapfile -t found < <(leftovers)

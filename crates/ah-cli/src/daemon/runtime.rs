@@ -1966,6 +1966,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                         Duration::from_secs(interval_secs.max(1)),
                         Some(db_budget.clone()),
                         state.sandbox_jobs.clone(),
+                        Duration::from_secs(state.config.platform.max_session_lifetime_secs()),
                     )
                     .await;
                     tracing::info!(
