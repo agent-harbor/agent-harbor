@@ -8,9 +8,9 @@
 //! rolling back on failure.
 
 use std::collections::BTreeMap;
-// The only `fs::metadata` caller in this file is inside a `#[cfg(unix)]`
-// executable-bit preflight; gate the import to match so Windows clippy doesn't
-// flag it.
+// The `fs` callers in this file are inside `#[cfg(unix)]` code (the
+// executable-bit preflight, the Linux process-environment read); gate the
+// import to match so Windows clippy doesn't flag it.
 #[cfg(unix)]
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -364,6 +364,24 @@ pub fn run_activate_installed_version(args: ActivationRequest) -> Result<()> {
         return Ok(());
     }
 
+    // The daemon already runs this installed version: `home-switch` activates
+    // on every switch, also when the pin did not change, and a hand-over here
+    // would restart the daemon for nothing. Only the pointer is published.
+    if daemon_runs_installed_version(
+        &existing,
+        &installed_version_dir,
+        &daemon_bin,
+        &activation_store,
+    ) {
+        publication.publish(&store)?;
+        info!(
+            pid = existing.pid,
+            installed_version_dir = %installed_version_dir.display(),
+            "activated installed version; the running daemon already runs it, so it is kept"
+        );
+        return Ok(());
+    }
+
     // Published as soon as the successor commits (the predecessor is then
     // shutting down and the activation is the successor's), so a coordinator
     // that stops waiting cannot leave the running daemon and the pointer naming
@@ -544,6 +562,78 @@ fn storage_mode_name(mode: InstalledVersionStorageMode) -> &'static str {
     match mode {
         InstalledVersionStorageMode::Managed => "managed",
         InstalledVersionStorageMode::ExternalImmutable => "external-immutable",
+    }
+}
+
+/// Whether the daemon `existing` describes already is what this activation
+/// would start: the daemon binary it would hand over to (`daemon_bin`), from
+/// the installed version at `installed_version_dir`, under the activation
+/// store at `activation_store`.
+///
+/// The PID file's identity is a stamp the daemon was given (`AH_BIN`), not a
+/// reading of the process, so where the process's environment is readable
+/// (Linux, `/proc/<pid>/environ`) it must agree: `AH_RUNTIME_ROOT` names the
+/// installed version and `AH_ACTIVATION_STORE` the store. A daemon of the
+/// right build started without the activation's environment (a shell opened
+/// before the Home Manager module was enabled) records no live reference and
+/// no GC root, and is handed over, which repairs it. Where the environment
+/// cannot be read, the identity decides.
+fn daemon_runs_installed_version(
+    existing: &DaemonPidFile,
+    installed_version_dir: &Path,
+    daemon_bin: &Path,
+    activation_store: &Path,
+) -> bool {
+    let same_file = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    };
+    let Some(identity) = ah_server::current_build::payload_identity_executable(&existing.version)
+    else {
+        return false;
+    };
+    if !same_file(&identity, daemon_bin) {
+        return false;
+    }
+    match process_environment(existing.pid) {
+        Some(environment) => {
+            let names = |key: &str, expected: &Path| {
+                environment
+                    .iter()
+                    .find(|(name, _)| name == key)
+                    .is_some_and(|(_, value)| same_file(Path::new(value), expected))
+            };
+            names("AH_RUNTIME_ROOT", installed_version_dir)
+                && names("AH_ACTIVATION_STORE", activation_store)
+        }
+        None => true,
+    }
+}
+
+/// The environment of process `pid` (`/proc/<pid>/environ`), or `None` when it
+/// cannot be read (another user's process, or not Linux).
+fn process_environment(pid: u32) -> Option<Vec<(std::ffi::OsString, std::ffi::OsString)>> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let environ = fs::read(format!("/proc/{pid}/environ")).ok()?;
+        Some(
+            environ
+                .split(|byte| *byte == 0)
+                .filter_map(|entry| {
+                    let at = entry.iter().position(|byte| *byte == b'=')?;
+                    Some((
+                        std::ffi::OsStr::from_bytes(&entry[..at]).to_os_string(),
+                        std::ffi::OsStr::from_bytes(&entry[at + 1..]).to_os_string(),
+                    ))
+                })
+                .collect(),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
     }
 }
 

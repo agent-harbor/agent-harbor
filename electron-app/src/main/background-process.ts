@@ -21,8 +21,8 @@
 
 import { app } from 'electron';
 import { execFile, spawn, type ChildProcess, type StdioOptions } from 'child_process';
-import { closeSync, existsSync } from 'fs';
-import { join } from 'path';
+import { accessSync, closeSync, constants, existsSync } from 'fs';
+import { delimiter, dirname, isAbsolute, join } from 'path';
 import {
   createBackgroundProcessStatus,
   openBackgroundProcessLog,
@@ -58,16 +58,58 @@ export function currentBackgroundProcessLayout(): BackgroundProcessLayout {
 }
 
 /**
+ * The `ah-background` installed beside the selected `ah` CLI on Linux, which
+ * is where the Nix Linux packages put it (nix/linux-background.nix); they ship
+ * no GUI of their own, so a GUI run against them is unpackaged.
+ *
+ * `getAhBinaryPath` returns either an absolute CLI path or the bare PATH
+ * fallback `ah`. Only the fallback permits searching PATH, and then only the
+ * directory of the first executable `ah`: the helper must belong to the CLI
+ * the GUI uses, never to another installation later on PATH.
+ */
+function installedLinuxBackground(
+  platform: NodeJS.Platform,
+  ahBinary: string | undefined,
+): string | null {
+  if (platform !== 'linux' || !ahBinary) return null;
+  const directories = isAbsolute(ahBinary)
+    ? [dirname(ahBinary)]
+    : ahBinary === 'ah'
+      ? (process.env['PATH'] ?? '').split(delimiter).filter(isAbsolute)
+      : [];
+  for (const directory of directories) {
+    try {
+      accessSync(join(directory, 'ah'), constants.X_OK);
+    } catch {
+      continue;
+    }
+    const helper = join(directory, 'ah-background');
+    try {
+      accessSync(helper, constants.X_OK);
+      return helper;
+    } catch {
+      // This is the selected `ah`; do not substitute a later PATH installation.
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
  * Resolve the `ah-background` binary.
  *
  * Packaged apps ship it next to `ah` in `resources/cli/`, except on macOS,
  * where it runs from its own bundle, `Contents/Library/LoginItems/Agent Harbor
  * Background Process.app` (build-resources/afterPack.cjs and, for the
  * Nix-built app, nix/macos-app.nix). During development `AH_BACKGROUND_BIN`
- * overrides, then the cargo target directory is searched.
+ * overrides, then the cargo target directory is searched. After that, a
+ * native Linux installation resolves beside `ahBinary`, the selected CLI,
+ * including the first executable `ah` on PATH when the CLI resolver uses that
+ * fallback.
  */
 export function getBackgroundProcessBinaryPath(
   layout: BackgroundProcessLayout = currentBackgroundProcessLayout(),
+  ahBinary?: string,
 ): string | null {
   const binaryName = layout.platform === 'win32' ? 'ah-background.exe' : 'ah-background';
   if (layout.isPackaged) {
@@ -83,6 +125,8 @@ export function getBackgroundProcessBinaryPath(
         binaryName,
       );
     }
+    // On Linux this is a launcher that runs the helper with its bundled
+    // runtime from resources/lib/ah-background (scripts/bundle-linux-background.py).
     return join(layout.resourcesPath, 'cli', binaryName);
   }
   if (process.env.AH_BACKGROUND_BIN) {
@@ -96,7 +140,7 @@ export function getBackgroundProcessBinaryPath(
   ]) {
     if (existsSync(candidate)) return candidate;
   }
-  return null;
+  return installedLinuxBackground(layout.platform, ahBinary);
 }
 
 export interface EnsureBackgroundProcessOptions {
@@ -143,7 +187,7 @@ export function ensureBackgroundProcessRunning(options: EnsureBackgroundProcessO
   const status = options.status ?? null;
   const binary =
     options.binaryPath === undefined
-      ? getBackgroundProcessBinaryPath(options.layout)
+      ? getBackgroundProcessBinaryPath(options.layout, options.ahBinary)
       : options.binaryPath;
   if (!binary || !existsSync(binary)) {
     logger.warn(

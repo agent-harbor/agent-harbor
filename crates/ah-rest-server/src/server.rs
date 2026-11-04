@@ -2778,6 +2778,28 @@ impl Server {
                     "/auth/password/session",
                     post(crate::webui_password::password_session),
                 )
+                // Self-Hosted-Fleet §3.9 (step 2b): the passkey sign-in. The sign-in
+                // routes authenticate their own caller; enrolment needs a WebUI session.
+                .route(
+                    "/auth/webui/sign-in",
+                    get(crate::webui_passkey::sign_in_methods),
+                )
+                .route(
+                    "/auth/passkey/sign-in/options",
+                    post(crate::webui_passkey::sign_in_options),
+                )
+                .route(
+                    "/auth/passkey/sign-in/session",
+                    post(crate::webui_passkey::sign_in),
+                )
+                .route(
+                    "/auth/passkey/registration/options",
+                    post(crate::webui_passkey::registration_options),
+                )
+                .route(
+                    "/auth/passkey/registration",
+                    post(crate::webui_passkey::registration),
+                )
                 // SDS6: step-up and the data-source audit view. Human-UI-only
                 // (`crate::data_auth::is_human_ui_route`): the data-auth layer
                 // admits a GUI token or the WebUI cookie and nothing else.

@@ -2965,6 +2965,9 @@ impl AgentLaunch {
         // in a detached runner, and this process only draws it (Live-Upgrades
         // LU-M3). Anything else keeps the in-process recorder it always had.
         let view = cfg!(unix)
+            && crate::detach::foreground_viewer_wanted(
+                std::env::var_os(crate::detach::FOREGROUND_VIEWER_ENV).as_deref(),
+            )
             && !self.common.no_record
             && !self
                 .common

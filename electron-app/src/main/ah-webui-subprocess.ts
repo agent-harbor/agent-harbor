@@ -71,6 +71,15 @@ function webuiBaseUrl(host: string, port: number): string {
 function getPidFilePath(): string {
   const platform = process.platform;
 
+  // AH_HOME relocates the daemon's state, its server.pid among it, and the
+  // daemon writes the webui.pid shim beside server.pid
+  // (crates/ah-cli/src/daemon/runtime.rs `resolve_configured_webui_shim_path`;
+  // specs/Auto-Daemonization.md § "PID file"). The GUI's userData path
+  // follows AH_HOME too (index.ts), so the shim is looked for there as well.
+  if (process.env.AH_HOME) {
+    return join(process.env.AH_HOME, 'webui.pid');
+  }
+
   if (platform === 'darwin') {
     // macOS: ~/Library/Application Support/agent-harbor/webui.pid
     const home = process.env.HOME || '/tmp';

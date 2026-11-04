@@ -122,3 +122,20 @@ fn probe_result_is_cached_per_executable_identity() {
     cache.outcome("sha256:def", path, claude(), "2.1.401", &runner);
     assert_eq!(runner.calls.get(), 2, "a new identity is probed again");
 }
+
+/// A declared sub-agent report the probe did not measure is a failure, not a
+/// pass: `None` means the scenario could not show the signal. (Review of the lab
+/// probe: a null observation passed silently.)
+#[test]
+fn an_unmeasured_declared_sub_agent_report_fails() {
+    let mut declaration = claude().clone();
+    declaration.sub_agent_report = Some("SubagentStop hook");
+    let mut observation = healthy();
+    observation.sub_agent_reported = None;
+    assert_eq!(
+        evaluate(&declaration, "2.1.312", &observation),
+        ProbeOutcome::Failed {
+            check: ProbeCheck::SubAgentReport
+        }
+    );
+}

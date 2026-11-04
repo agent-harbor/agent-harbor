@@ -204,6 +204,12 @@ skills = true
   The flag **gates** where the Extension is
   selectable (per-task/per-role vs per-workspace — see Enablement
   Resolution).
+- **`[[input_commands]]`** contributes
+  [input commands](Input-Commands.md#contributed-commands): each entry has an
+  `id`, its `aliases`, a `title`, a `kind` (`results` or `suggestions`), the
+  `surfaces` it suits and the Extension-relative `executable` that answers a
+  query. It is code-bearing, so it derives the `privileged` warning, and it
+  never affects sessions.
 - **`[[project_materializers]]`** contributes
   [project materializers](Workspace-Repositories.md#project-materializer-protocol):
   each entry has an `id` (lowercase, unique in the Extension), an

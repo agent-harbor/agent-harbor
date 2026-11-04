@@ -1,7 +1,7 @@
 ---
 title: Auto-Daemonization — Unified Per-User Daemon for the AH CLI
 status: Implemented, Production
-last_updated: 2026-05-18
+last_updated: 2026-11-04
 ---
 
 ## Summary
@@ -1144,7 +1144,7 @@ When the user has one or more remote servers configured under `[servers]`:
 
 The reverse stream of item 6 has three rules that settle how it is held:
 
-- **Only the primary daemon holds it.** Every session of the machine registers under one device id, and a server keeps one reverse stream per device, a newer one replacing the older. So only the user's primary daemon, the one listening on the default ACP socket in an environment that gives it no state of its own (no `AH_HOME`, no `AH_SOCKET_DIR`, no dev-mode worktree), opens the stream. A secondary daemon, on a custom `--acp-uds` or an isolated state root, does not claim the machine's device id on `/api/v1/daemon-channel`: its sessions are still registered and uploaded, but the server reaches them only through the primary's stream, which does not know them, and a secondary daemon never evicts it.
+- **Only the primary daemon holds it.** Every session of the machine registers under one device id, and a server keeps one reverse stream per device, a newer one replacing the older. So only the user's primary daemon, the one listening on the default ACP socket in an environment that gives it no state of its own (no `AH_HOME`, no `AH_SOCKET_DIR`, no dev-mode worktree of a `dev` build; a `release` build never takes one, [Local-State-Channels.md § Build channels](Local-State-Channels.md#build-channels)), opens the stream. A secondary daemon, on a custom `--acp-uds` or an isolated state root, does not claim the machine's device id on `/api/v1/daemon-channel`: its sessions are still registered and uploaded, but the server reaches them only through the primary's stream, which does not know them, and a secondary daemon never evicts it.
 - **One stream per server.** Catalog entries whose URLs name the same server share its one stream, held by the first name in name order. Two URLs name the same server when their parsed forms agree: scheme and host in lower case, the default port dropped, `/` for an empty path. The server reports no identity, so two URLs that reach one server by different addresses (a LAN name and a VPN name, say) are not detected.
 - **Reopening backs off unless the stream was healthy.** A stream that ends within a third of `channel_idle_timeout` (15 s by default) of opening, or whose open fails, is retried after a delay that starts at the poll interval (at least 100 ms) and doubles up to `max_backoff`. A stream that lived longer than that is reopened at once. The first open, and the open after a healthy stream ended or an open failed, are logged at `info`; other reopenings at `debug`.
 

@@ -72,10 +72,13 @@ Usage: ah agent record [OPTIONS] -- <CMD> [ARGS...]
 #### `--fast`
 
 - Replay the complete `.ahr` file immediately, producing the file state of all lines. Print the final state to the current terminal.
+- The final state is every line the replay still holds, oldest to newest, one per output line: the scrollback above the screen and then every row of the screen, a row the agent never wrote printing as an empty line. The lines are walked in the absolute numbering of §7.7, so past the scrollback cap printing starts at the oldest held line.
+- Each line is the row as the terminal formats it: the agent's colors and attributes (bold, dim, italic, underline, inverse) as SGR escapes, starting from default attributes; a run of cells the agent skipped as a cursor-forward (`ESC[<n>C`); and cells that hold only a background color as an erase (`ESC[<n>X`, or `ESC[K` to the end of the row). Every line ends with an SGR reset (`ESC[0m`), so an attribute a line ends in reaches neither the next line nor the shell prompt after the output. Colors are printed whether or not stdout is a terminal; `--no-colors` turns them off.
+- When stdout's reader closes early (`ah agent replay --fast | head -1`), the replay ends silently by `SIGPIPE`, as other `ah` commands do.
 
 #### `--no-colors`
 
-Don't emit ANSI color codes when replaying or emitting the final state.
+Don't emit ANSI color codes when replaying or emitting the final state. With `--fast`, each line is the plain text the colored line shows on a terminal, with no escape sequence and no trailing reset; cells the agent never wrote between two written ones are spaces.
 
 #### `--print-meta`
 
@@ -1199,6 +1202,15 @@ producing output. Lines therefore have two numberings:
   held. An absolute index is the in-memory index plus the number of lines that
   have dropped off the top; an absolute line older than the oldest held one has
   no content.
+
+The frames a full-screen agent leaves in the frame scrollback (7.2, "Alternate
+screen") are lines above the screen too, and the same cap holds them together
+with the scrollback. Frames are captured only while the scrollback is empty, so
+every frame line is older than every scrollback line: frame lines come first in
+the absolute numbering, and when frame lines and scrollback together pass the
+cap the oldest frame lines are discarded first. They count among the lines
+that have dropped off the top, so only the oldest lines are ever discarded and
+no held line's absolute index shifts.
 
 The SessionViewer works in the absolute numbering end to end: its scroll
 position, the window it renders, the moment it lands on, the click-to-open line

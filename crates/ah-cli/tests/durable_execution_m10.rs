@@ -216,6 +216,8 @@ fn spec(orchestrator: &str, jti: &str, vm_name: &str) -> VmLaunchSpec {
         org_id: "ignored-by-launcher".to_string(),
         project_id: Some("proj-1".to_string()),
         runtime_env: std::collections::BTreeMap::new(),
+        session_id: None,
+        session_deadline_unix: None,
     }
 }
 

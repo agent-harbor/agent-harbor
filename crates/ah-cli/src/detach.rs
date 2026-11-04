@@ -632,6 +632,23 @@ where
     run_detachable(work, body).await
 }
 
+/// The variable that opts a foreground launch into the attach viewer.
+///
+/// Off by default until the attach viewer has every command of the in-process
+/// viewer (status row, `Ctrl+^` palette and leader, the F4 view switch):
+/// `specs/Live-Upgrades.md` § What the foreground viewer still owes. With it
+/// unset, `ah <agent>` keeps its in-process recorder and viewer, so a pin that
+/// carries this code does not take those commands away from new sessions.
+pub const FOREGROUND_VIEWER_ENV: &str = "AH_FOREGROUND_VIEWER";
+
+/// Whether `value` (the variable's value, if set) opts a foreground launch into
+/// the attach viewer. Only `1` does: any other value, or unset, keeps the
+/// in-process viewer.
+#[must_use]
+pub fn foreground_viewer_wanted(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|value| value == "1")
+}
+
 /// The transient user service a viewed run's runner is started as.
 ///
 /// Named after the session, so the operator finds it as
@@ -3405,5 +3422,17 @@ mod tests {
                 "the operator's {operators} is kept as written"
             );
         }
+    }
+
+    /// The attach viewer is opt-in: an unset variable and any value but `1`
+    /// keep the in-process viewer that has the palette and leader.
+    #[test]
+    fn foreground_viewer_is_opt_in_only() {
+        use std::ffi::OsStr;
+        assert!(!foreground_viewer_wanted(None));
+        assert!(!foreground_viewer_wanted(Some(OsStr::new(""))));
+        assert!(!foreground_viewer_wanted(Some(OsStr::new("0"))));
+        assert!(!foreground_viewer_wanted(Some(OsStr::new("true"))));
+        assert!(foreground_viewer_wanted(Some(OsStr::new("1"))));
     }
 }

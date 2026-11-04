@@ -784,7 +784,8 @@ fn holds_reverse_stream(acp_sock: Option<&Path>, default_acp_sock: &Path, isolat
 }
 
 /// Whether this daemon's environment gives it state of its own, apart from the
-/// user's primary daemon: an `AH_HOME` or `AH_SOCKET_DIR`, or a dev-mode worktree.
+/// user's primary daemon: an `AH_HOME` or `AH_SOCKET_DIR`, or a dev-mode worktree
+/// of a `dev` build (a `release` build never takes the worktree suffix).
 fn daemon_is_isolated() -> bool {
     std::env::var_os("AH_HOME").is_some()
         || std::env::var_os("AH_SOCKET_DIR").is_some()
@@ -1237,6 +1238,8 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         let step_up_factors_path = daemon_db_path.with_file_name("step-up-factors.json");
         let webui_password_path =
             ah_rest_server::webui_password::password_file_beside(&daemon_db_path);
+        let webui_passkey_path =
+            ah_rest_server::webui_passkey::passkey_file_beside(&daemon_db_path);
         let database_path = daemon_db_path.to_string_lossy().into_owned();
         // M2: keep a copy for the cloud VM lease-store launcher install
         // below — `database_path` itself is moved into the ServerConfig.
@@ -1384,6 +1387,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             // Self-Hosted-Fleet §3.9: the WebUI password hash, beside the same
             // database (`ah server set-password` writes the same file).
             webui_password_path: Some(webui_password_path),
+            webui_sign_in: crate::webui_sign_in::configured_webui_sign_in(webui_passkey_path),
             // SDS9: the Apple Messages history adapter reads its foreign store
             // through this binary's `ah history read-apple-messages`, in a
             // process that never holds the history key.
@@ -1966,6 +1970,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                         Duration::from_secs(interval_secs.max(1)),
                         Some(db_budget.clone()),
                         state.sandbox_jobs.clone(),
+                        Duration::from_secs(state.config.platform.max_session_lifetime_secs()),
                     )
                     .await;
                     tracing::info!(

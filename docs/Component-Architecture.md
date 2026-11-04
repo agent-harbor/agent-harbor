@@ -1227,6 +1227,12 @@ On macOS it ships inside the GUI as
 `crates/ah-background/macos/` by electron-builder's `afterPack.cjs` and by
 `nix/macos-app.nix`). The GUI registers it for login and starts it
 (`electron-app/src/main/background-process.ts`); one instance runs per user.
+On Linux, `nix/linux-background.nix` builds it with GTK, fontconfig and a
+pinned Skia archive. The Nix `agent-harbor` packages install it beside `ah`.
+The AppImage, `.deb` and `.rpm` carry the portable form (`ah-background-portable`,
+assembled by `scripts/bundle-linux-background.py`): a `resources/cli/ah-background`
+launcher and its private loader and libraries in `resources/lib/ah-background/`
+([Packaging.md](../specs/Packaging.md) §_Linux_ binary verification).
 Product requirements: [Slint-Tier1-Launcher-PRD.md](../specs/Slint-Tier1-Launcher-PRD.md).
 
 ## 3.16 Fleet orchestrator

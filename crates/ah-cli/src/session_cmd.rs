@@ -2274,6 +2274,7 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
             prediction_threshold,
             // The terminal crosses the network behind the daemon.
             crate::show_execution::PredictionTransport::RemoteViaDaemon,
+            Some(stop_on_close(&session_id)),
         )
         .await?;
         report_attach_exit(&session_id, exit);
@@ -2306,10 +2307,12 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
                 prediction_mode,
                 prediction_threshold,
                 crate::show_execution::PredictionTransport::Local,
+                Some(stop_on_close(&session_id)),
             )
             .await?
         }
         AttachRoute::Fleet { session_id, server } => {
+            let close_target = session_id.clone();
             let (cols, rows) = crate::session_attach_terminal::current_viewport();
             let stream = crate::session_attach::connect_within(
                 crate::session_attach::AttachRequest {
@@ -2337,6 +2340,7 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
                 } else {
                     crate::show_execution::PredictionTransport::RemoteViaDaemon
                 },
+                Some(stop_on_close(&close_target)),
             )
             .await?
         }
@@ -2376,6 +2380,32 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
         exit_as_the_agent_did(status);
     }
     Ok(())
+}
+
+/// What the viewer's close command does: stop the session through the same
+/// `ah session stop` the command line runs, in the background, so the viewer
+/// keeps showing the session until it ends (`specs/CLI/session.md`).
+///
+/// The stop runs as a child process rather than through this process's own
+/// session handler, so it takes the same route a person's `ah session stop`
+/// takes, including the daemon and any server the session lives on.
+fn stop_on_close(session_id: &str) -> crate::session_attach_terminal::OnClose {
+    let session_id = session_id.to_string();
+    std::sync::Arc::new(move || {
+        let Ok(program) = std::env::current_exe() else {
+            return;
+        };
+        let session_id = session_id.clone();
+        std::thread::spawn(move || {
+            let _ = std::process::Command::new(program)
+                .args(["session", "stop"])
+                .arg(&session_id)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        });
+    })
 }
 
 /// The exit status of a launched viewer whose session ended with no status the

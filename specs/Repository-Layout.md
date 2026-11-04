@@ -138,6 +138,7 @@ agent-harbor/
 │  ├─ darwin-module.nix
 │  ├─ devshell.nix, packages.nix, package-sets/
 │  ├─ home-manager-module.nix
+│  ├─ linux-background.nix       # Linux Background Process: native (beside `ah`) and portable (Electron) builds
 │  ├─ nixos-modules/             # Reusable NixOS modules (vm-recipes, test isolation, …)
 │  ├─ sc27-base-images.nix       # SC27 base-image flake outputs
 │  ├─ sc28-devcontainer-images.nix # SC28 devcontainer flake outputs

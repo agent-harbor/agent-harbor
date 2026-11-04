@@ -285,6 +285,12 @@ state, so editing or deleting the token changes the chip.
   effective agents are visible as mention chips and in the options panel.
 - The chip's remove button deletes the token from the prompt.
 
+Besides these sigils, the launcher offers Agent Harbor's
+[input commands](Input-Commands.md), such as `/search` (`/s`) and
+`/search-chats` (`/sc`), whose results replace the autocomplete list as the
+user types (FES-AREQ1). How they share `/` with workflows is open decision D1
+of that spec.
+
 These sigils are specific to the launcher. The TUI uses `/` for filesystem
 paths (see [Task-Entry-TUI-PRD.md](Task-Entry-TUI-PRD.md)); aligning `/` across
 surfaces is tracked separately.

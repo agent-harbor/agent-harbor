@@ -17377,10 +17377,11 @@ mod headless_pane_filter_tests {
     const PANE_RESTORE: &[u8] = b"\x1b[?1049l\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[r";
 
     /// An agent's output that draws two full-screen frames, and the recorded
-    /// terminal state it leaves, which has frame scrollback to dump.
+    /// terminal state it leaves, which has frame scrollback to dump. Frame lines
+    /// count toward the scrollback cap, so the cap must leave room for them.
     fn framed_agent() -> (&'static [u8], ah_recorder::TerminalState) {
         let output: &[u8] = b"\x1b[?1049h\x1b[HFRAME-ONE\r\n\x1b[HFRAME-TWO\x1b[?1049lANSWER\r\n";
-        let mut state = ah_recorder::TerminalState::new_with_scrollback(5, 40, 0);
+        let mut state = ah_recorder::TerminalState::new_with_scrollback(5, 40, 100);
         state.process_data(output);
         assert!(
             state.frame_scrollback_line_count() > 0,
