@@ -1149,10 +1149,10 @@ struct TimelineData {
 }
 
 #[derive(Debug, Clone, Default)]
-struct LoadedSessionEvents {
-    events: Vec<SessionEvent>,
-    ahr_event_count: usize,
-    ahr_events_path: Option<PathBuf>,
+pub(crate) struct LoadedSessionEvents {
+    pub(crate) events: Vec<SessionEvent>,
+    pub(crate) ahr_event_count: usize,
+    pub(crate) ahr_events_path: Option<PathBuf>,
 }
 
 fn parse_timeline_metadata(record: &FsSnapshotRecord) -> TimelineSnapshotMetadata {
@@ -2999,7 +2999,10 @@ fn session_ids_from_event_maps(
     left.keys().chain(right.keys()).cloned().collect()
 }
 
-async fn load_session_events_with_ahr(state: &AppState, session_id: &str) -> LoadedSessionEvents {
+pub(crate) async fn load_session_events_with_ahr(
+    state: &AppState,
+    session_id: &str,
+) -> LoadedSessionEvents {
     load_session_events_from(
         state.session_store.as_ref(),
         state.config.recordings_dir.as_deref(),
@@ -13685,7 +13688,7 @@ fn legacy_ahr_tail_stream(
 }
 
 /// Check if the history contains a terminal status event (completed, failed, cancelled, stopped).
-fn history_has_terminal_status(history: &[SessionEvent]) -> bool {
+pub(crate) fn history_has_terminal_status(history: &[SessionEvent]) -> bool {
     history.iter().any(session_event_is_terminal)
 }
 

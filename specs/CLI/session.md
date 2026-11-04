@@ -774,6 +774,45 @@ OPTIONS
   --json                  (global) Print the report as JSON
 ```
 
+### ah session traffic
+
+```text
+ah session traffic <SESSION_ID> [OPTIONS]
+
+DESCRIPTION
+  A session's LLM traffic: every request and response the agent exchanged
+  with its provider, in time order. Sub-agents and side calls branch off the
+  main conversation in lanes and rejoin it, and each exchange is open for
+  inspection: system prompt, tools, messages, tool calls and results,
+  response, headers, raw bodies, timing, account and route. Credentials are
+  never shown. See LLM-Traffic-Visualizer.md.
+
+  With no mode flag it opens a live terminal view, which follows the session
+  while it runs. Without a server named, it uses the local daemon and starts
+  it if needed. The tmux side-by-side button runs this command.
+
+ARGS
+  SESSION_ID   The session (a unique prefix is accepted); ignored with --ahr
+
+OPTIONS
+  --ahr <PATH>               Read this AHR recording instead of the server
+  --list                     Print the exchange list and exit
+  --export <har|jsonl>       Write a HAR 1.2 or claude-trace-shaped JSONL
+                             export to stdout and exit
+  --url                      Print the WebUI page's address and exit
+  --open                     Open the WebUI page in the browser and exit
+  --query <TEXT>             Search the requests and responses first
+  --all                      Include non-inference traffic (model lists,
+                             telemetry)
+  --server, --remote-server  The REST target, as for the other session
+                             commands
+  --json                     (global) With --list: print the list as JSON
+
+KEYS (terminal view)
+  j/k ↑/↓ move · Enter/Tab detail · Space fold · 1-4 tabs · / search ·
+  e errors · a all traffic · t thread · f follow · o timeline · q quit
+```
+
 ### ah session migrate
 
 Specified by [Native-Session-Migration.md](../Native-Session-Migration.md) R5.
