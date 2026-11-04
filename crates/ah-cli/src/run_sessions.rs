@@ -1601,6 +1601,100 @@ mod tests {
         assert!(state["repositories"][0]["end"].is_string());
     }
 
+    /// Issue 2026-11-04 (an in-place launch's Git baseline re-hashes every
+    /// file), at the launch boundary `ah claude --working-copy in-place`
+    /// goes through: registering the launch logs that it captures the
+    /// baseline and hashes only what differs from the index, and the end
+    /// capture still records the agent's work.
+    ///
+    /// Real SQLite, Git and logging; nothing is mocked.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn in_place_launch_baseline_hashes_only_changed_files_and_logs_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = directory.path().join("launch-baseline.log");
+        let writer = std::sync::Mutex::new(std::fs::File::create(&log).unwrap());
+        // Nextest runs each test in its own process, so this is the only
+        // subscriber; the capture logs from the blocking pool, not this thread.
+        tracing_subscriber::fmt()
+            .with_writer(writer)
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .try_init()
+            .unwrap();
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&workspace)
+                .args(["-c", "user.email=test@example.org", "-c", "user.name=Test"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}: {output:?}");
+        };
+        git(&["init", "-q"]);
+        for index in 0..100 {
+            std::fs::write(workspace.join(format!("tracked-{index}")), "tracked\n").unwrap();
+        }
+        git(&["add", "."]);
+        git(&["commit", "-qm", "tracked"]);
+        // Host fingerprints refuse files changed within the last second.
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        std::fs::write(workspace.join("tracked-0"), "dirty at launch\n").unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let runs = RunSessions::with_database_path(&directory.path().join("db.sqlite"), &id)
+            .await
+            .unwrap();
+        runs.register_launch(&LaunchRunDescriptor {
+            unit: "claude",
+            role: "agent",
+            worker_noun: "workers",
+            prompt: "in-place launch".to_string(),
+            workspace_path: &workspace,
+            workspace_provider: None,
+            agent: Some(AgentSoftware::Claude),
+            workers: &[],
+            priority: ah_domain_types::SessionPriority::default(),
+            description: None,
+        })
+        .await;
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            logged.contains("capturing the session's Git baseline"),
+            "{}",
+            log.display()
+        );
+        let captured = logged
+            .lines()
+            .find(|line| line.contains("captured the session's Git baseline"))
+            .unwrap_or_else(|| panic!("no capture summary in {}", log.display()));
+        assert!(
+            captured.contains("hashed_files=1 "),
+            "the launch hashed more than the one dirty file: {captured}"
+        );
+        std::fs::write(workspace.join("tracked-1"), "agent work\n").unwrap();
+        runs.set_status(&id, "completed", true).await;
+        use ah_local_db::session_git_state::Store;
+        let saved =
+            ah_local_db::SessionStore::new(runs.db.database().pool(), &TenantContext::default())
+                .inspection_load(&id)
+                .await
+                .unwrap()
+                .unwrap();
+        let state: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(state["finalized"], true);
+        let end = state["repositories"][0]["end"].as_str().unwrap();
+        let shown = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&workspace)
+            .args(["show", &format!("{end}:tracked-1")])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&shown.stdout), "agent work\n");
+    }
+
     /// `RunSessions` registration calls the shared parentage helper
     /// rather than writing parent ids itself.
     ///

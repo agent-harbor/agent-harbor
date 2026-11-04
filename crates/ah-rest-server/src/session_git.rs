@@ -25,6 +25,12 @@ struct Repository {
     end: Option<String>,
     #[serde(default)]
     capture_error: Option<String>,
+    /// Blob holding the host fingerprints recorded with the launch baseline
+    /// (see [`Fingerprints`]). Later captures re-read only files whose
+    /// metadata no longer matches; a missing or altered blob only costs a
+    /// full re-hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stat: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -229,7 +235,7 @@ fn live_capture(workspace: &Path, session_id: &str) -> Result<std::sync::Arc<Liv
 /// Cache only host-observed stat data, never the agent's index flags/stat cache.
 /// Unix ctime catches writes followed by restoring mtime; racy (same-second)
 /// entries are re-read. On platforms without that fingerprint we hash again.
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct CachedBlob {
     fingerprint: String,
     oid: String,
@@ -276,6 +282,200 @@ fn fingerprint(
         let _ = (metadata, lfs, indexed_mode, trust_mode);
         None
     }
+}
+
+/// The tree mode capture records for a regular file. With core.filemode=false
+/// (notably Windows) the index, not permission bits, is authoritative.
+fn file_mode<'a>(
+    metadata: &fs::Metadata,
+    trust_file_mode: bool,
+    indexed_mode: Option<&&'a str>,
+) -> &'a str {
+    #[cfg(unix)]
+    let executable = {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    };
+    #[cfg(not(unix))]
+    let executable = {
+        let _ = metadata;
+        false
+    };
+    if trust_file_mode {
+        if executable { "100755" } else { "100644" }
+    } else {
+        indexed_mode.copied().unwrap_or("100644")
+    }
+}
+
+/// One stage-0 entry of the user's index with the stat data Git recorded for
+/// it, as `git ls-files --stage --debug` prints it. The index stores every
+/// stat field truncated to 32 bits: https://git-scm.com/docs/index-format
+struct IndexEntry {
+    oid: String,
+    ctime: (u32, u32),
+    mtime: (u32, u32),
+    ino: u32,
+    uid: u32,
+    gid: u32,
+    size: u32,
+}
+
+type IndexListing<'a> = (
+    std::collections::HashMap<&'a str, &'a str>,
+    std::collections::HashMap<&'a str, IndexEntry>,
+);
+
+/// Parse `ls-files --stage --debug -z`: each NUL-terminated `mode oid
+/// stage\tpath` record is followed by five newline-terminated stat lines
+/// (Git's `print_debug` in builtin/ls-files.c). Returns every entry's mode,
+/// and the stat data of the stage-0 entries.
+fn parse_index_listing(listing: &str) -> IndexListing<'_> {
+    let mut modes = std::collections::HashMap::new();
+    let mut entries = std::collections::HashMap::new();
+    let mut rest = listing;
+    while let Some((record, after)) = rest.split_once('\0') {
+        let mut lines = after.splitn(6, '\n');
+        let debug = [(); 5].map(|()| lines.next().unwrap_or_default());
+        rest = lines.next().unwrap_or_default();
+        let Some((metadata, path)) = record.split_once('\t') else {
+            continue;
+        };
+        let mut fields = metadata.split(' ');
+        let (Some(mode), Some(oid), Some(stage)) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        modes.insert(path, mode);
+        if stage != "0" {
+            continue;
+        }
+        // `  ctime: S:N`, `  mtime: S:N`, `  dev: D\tino: I`, `  uid: U\tgid:
+        // G` and `  size: S\tflags: F`. Flags are deliberately never read, so
+        // assume-unchanged and skip-worktree cannot mark a change unchanged.
+        let values = debug
+            .iter()
+            .flat_map(|line| line.split('\t'))
+            .filter_map(|field| field.trim().split_once(": "))
+            .collect::<std::collections::HashMap<_, _>>();
+        let number = |key: &str| values.get(key)?.parse::<u32>().ok();
+        let time = |key: &str| {
+            let (seconds, nanoseconds) = values.get(key)?.split_once(':')?;
+            Some((seconds.parse().ok()?, nanoseconds.parse().ok()?))
+        };
+        let (Some(ctime), Some(mtime), Some(ino), Some(uid), Some(gid), Some(size)) = (
+            time("ctime"),
+            time("mtime"),
+            number("ino"),
+            number("uid"),
+            number("gid"),
+            number("size"),
+        ) else {
+            continue;
+        };
+        entries.insert(
+            path,
+            IndexEntry {
+                oid: oid.to_owned(),
+                ctime,
+                mtime,
+                ino,
+                uid,
+                gid,
+                size,
+            },
+        );
+    }
+    (modes, entries)
+}
+
+/// Whether the user's index recorded exactly this regular file's current stat
+/// data before the index was written. A file modified in the same tick the
+/// index was written could have changed again unseen (Git's "racy clean"
+/// case, https://git-scm.com/docs/racy-git), so such an entry is not trusted.
+fn index_matches(entry: &IndexEntry, metadata: &fs::Metadata, written: (i64, i64)) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let truncated = |value: i64| value as u32;
+        metadata.is_file()
+            && (metadata.mtime(), metadata.mtime_nsec()) < written
+            && entry.mtime
+                == (
+                    truncated(metadata.mtime()),
+                    truncated(metadata.mtime_nsec()),
+                )
+            && entry.ctime
+                == (
+                    truncated(metadata.ctime()),
+                    truncated(metadata.ctime_nsec()),
+                )
+            && entry.ino == metadata.ino() as u32
+            && entry.uid == metadata.uid()
+            && entry.gid == metadata.gid()
+            && entry.size == metadata.len() as u32
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (entry, metadata, written);
+        false
+    }
+}
+
+/// The earliest time the user's index, or any shared index a split index may
+/// point at, was written: entries are racy relative to the oldest of them.
+fn index_written(index: &Path) -> Option<(i64, i64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let stamp = |metadata: fs::Metadata| (metadata.mtime(), metadata.mtime_nsec());
+        let mut written = stamp(fs::metadata(index).ok()?);
+        for entry in fs::read_dir(index.parent()?).ok()?.flatten() {
+            if entry.file_name().to_string_lossy().starts_with("sharedindex.") {
+                written = written.min(stamp(entry.metadata().ok()?));
+            }
+        }
+        Some(written)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = index;
+        None
+    }
+}
+
+/// Host fingerprints of the launch capture, persisted beside the baseline as
+/// a blob whose id is kept in the host store. Loading re-hashes the blob, so
+/// an agent that rewrites the object cannot make a later capture reuse a stale
+/// id; it can only force a full re-hash.
+type Fingerprints = std::collections::BTreeMap<String, CachedBlob>;
+
+fn load_fingerprints(repo: &Path, oid: &str) -> Result<StatCache> {
+    use std::io::{Seek, Write};
+    let bytes = git(repo, &["cat-file", "blob", oid])?;
+    let mut stdin = tempfile::tempfile()?;
+    stdin.write_all(&bytes)?;
+    stdin.rewind()?;
+    let output = git_output(
+        command(repo)
+            .args(["hash-object", "--no-filters", "--stdin"])
+            .stdin(std::process::Stdio::from(stdin)),
+        None,
+    )?;
+    ensure!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == oid,
+        "launch fingerprints do not match their recorded id"
+    );
+    Ok(serde_json::from_slice::<Fingerprints>(&bytes)?.into_iter().collect())
+}
+
+/// What capturing one repository produced.
+struct Captured {
+    tree: String,
+    /// The fingerprint blob; written only for a launch baseline.
+    stat: Option<String>,
+    hashed: usize,
+    reused: usize,
 }
 
 // https://github.com/git-lfs/git-lfs/blob/main/docs/spec.md
@@ -546,24 +746,95 @@ fn capture_start(workspace: &Path, session_id: &str) -> Result<Inspection> {
             start: String::new(),
             end: None,
             capture_error: None,
+            stat: None,
         });
     }
-    let mut valid = Vec::new();
-    for index in 0..inspection.repositories.len() {
-        match inspection.capture(index) {
-            Ok(tree) => {
-                let mut repository = inspection.repositories[index].clone();
-                repository.start = tree;
-                valid.push(repository);
+    capture_baseline(inspection, BASELINE_PROGRESS_INTERVAL)
+}
+
+/// Capture every repository's launch baseline, dropping the ones that cannot
+/// be captured. The launch waits for this, so it says that it runs and, from
+/// a reporter thread, how far it got every `interval` until it finishes: an
+/// operator must be able to tell a long capture from a hang even while one
+/// large repository is being hashed.
+fn capture_baseline(
+    mut inspection: Inspection,
+    interval: std::time::Duration,
+) -> Result<Inspection> {
+    let total = inspection.repositories.len();
+    let started = std::time::Instant::now();
+    tracing::info!(
+        workspace = %inspection.workspace.display(),
+        session_id = %inspection.session_id,
+        repositories = total,
+        "capturing the session's Git baseline"
+    );
+    // (repository being captured, files hashed, files reused) so far.
+    let progress = std::sync::Mutex::new((0, 0, 0));
+    let lock = || progress.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let valid = std::thread::scope(|scope| {
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let span = tracing::Span::current();
+        let shared = &inspection;
+        let lock = &lock;
+        scope.spawn(move || {
+            let _entered = span.enter();
+            // Dropping `stop` (also when the capture unwinds) ends the loop.
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                stopped.recv_timeout(interval)
+            {
+                let (current, hashed, reused) = *lock();
+                let Some(repository) = shared.repositories.get(current) else {
+                    continue;
+                };
+                tracing::info!(
+                    session_id = %shared.session_id,
+                    captured = current,
+                    repositories = total,
+                    current = %repository.path.display(),
+                    hashed_files = hashed,
+                    reused_files = reused,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "still capturing the session's Git baseline"
+                );
             }
-            Err(error) => {
-                tracing::warn!(%error, "skipping unavailable session repository baseline")
+        });
+        let mut valid = Vec::new();
+        for index in 0..total {
+            lock().0 = index;
+            match shared.capture(index) {
+                Ok(captured) => {
+                    let mut repository = shared.repositories[index].clone();
+                    repository.start = captured.tree;
+                    repository.stat = captured.stat;
+                    let mut counts = lock();
+                    counts.1 += captured.hashed;
+                    counts.2 += captured.reused;
+                    valid.push(repository);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "skipping unavailable session repository baseline")
+                }
             }
         }
-    }
+        drop(stop);
+        valid
+    });
+    let (_, hashed, reused) = *lock();
+    tracing::info!(
+        session_id = %inspection.session_id,
+        repositories = valid.len(),
+        hashed_files = hashed,
+        reused_files = reused,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "captured the session's Git baseline"
+    );
     inspection.repositories = valid;
     Ok(inspection)
 }
+
+/// How often a running launch capture reports its progress.
+const BASELINE_PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Load only the authoritative host store. Workspace manifests are never read.
 pub(crate) async fn load(
@@ -580,10 +851,10 @@ pub(crate) async fn load(
                 "inspection session mismatch"
             );
             for repo in &inspection.repositories {
-                for oid in std::iter::once(&repo.start).chain(repo.end.iter()) {
+                for oid in std::iter::once(&repo.start).chain(&repo.end).chain(&repo.stat) {
                     ensure!(
                         matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()),
-                        "invalid tree id"
+                        "invalid object id"
                     );
                 }
             }
@@ -607,6 +878,7 @@ impl Inspection {
                     start: empty.trim().to_owned(),
                     end: None,
                     capture_error: None,
+                    stat: None,
                 });
             }
         }
@@ -614,10 +886,9 @@ impl Inspection {
             if self.repositories[index].end.is_some() {
                 continue;
             }
-            let tree = self.capture(index);
-            match tree {
-                Ok(tree) => {
-                    self.repositories[index].end = Some(tree);
+            match self.capture(index) {
+                Ok(captured) => {
+                    self.repositories[index].end = Some(captured.tree);
                     self.repositories[index].capture_error = None;
                 }
                 Err(error) => {
@@ -634,9 +905,12 @@ impl Inspection {
                 continue;
             }
             let repo = repo_path(&self.workspace, &repository.path)?;
+            // The fingerprint blob is pinned like the trees, so garbage
+            // collection keeps it for as long as the session's record.
             for (endpoint, oid) in [
                 ("start", Some(&repository.start)),
                 ("end", repository.end.as_ref()),
+                ("stat", repository.stat.as_ref()),
             ] {
                 if let Some(oid) = oid {
                     git(
@@ -721,16 +995,36 @@ impl Inspection {
         exclusions
     }
 
-    fn capture(&self, index: usize) -> Result<String> {
+    /// Capture one repository's working tree as a tree object. A file is
+    /// hashed only when no host-trusted record says what its current bytes
+    /// are: this process's recent captures, the fingerprints recorded with the
+    /// launch baseline, or, at launch only, the user's index stat data.
+    fn capture(&self, index: usize) -> Result<Captured> {
         use std::io::{Read, Seek, Write};
         use std::process::Stdio;
 
         let repository = &self.repositories[index];
         let repo = repo_path(&self.workspace, &repository.path)?;
-        let cached = {
+        // Only the launch capture may start from the user's index, because the
+        // agent has not run yet. Every later capture treats the index as
+        // agent-written and relies on host-owned fingerprints alone.
+        let launch = repository.start.is_empty();
+        let recent = {
             let mut caches = cache_lock(stat_caches())?;
             caches.retain(|_, (time, _)| time.elapsed() < std::time::Duration::from_secs(60));
-            caches.remove(&repo).map(|(_, entries)| entries).unwrap_or_default()
+            caches.remove(&repo).map(|(_, entries)| entries)
+        };
+        let mut cached = match (recent, &repository.stat) {
+            (Some(entries), _) => entries,
+            (None, Some(stat)) => load_fingerprints(&repo, stat).unwrap_or_else(|error| {
+                tracing::warn!(
+                    error = %format!("{error:#}"),
+                    path = ?repository.path,
+                    "launch fingerprints unavailable; re-reading every file"
+                );
+                StatCache::new()
+            }),
+            (None, None) => StatCache::new(),
         };
         let mut next_cache = StatCache::new();
         let temporary = tempfile::tempdir()?;
@@ -780,25 +1074,43 @@ impl Inspection {
             &repo,
             &["rev-parse", "--path-format=absolute", "--git-path", "index"],
         )?;
-        if !Path::new(real_index.trim()).exists() {
+        let real_index = PathBuf::from(real_index.trim());
+        let index_exists = real_index.exists();
+        if !index_exists {
             if let Ok(tracked) = text(&repo, &["ls-tree", "-r", "--name-only", "-z", "HEAD"]) {
                 paths.extend(tracked.split('\0').filter(|p| !p.is_empty()).map(str::to_owned));
             }
         }
         // core.filemode=false (notably Windows) means the index, rather than
         // filesystem permission bits, is authoritative for executable modes.
-        let index_modes = if Path::new(real_index.trim()).exists() {
-            text(&repo, &["ls-files", "--stage", "-z"])?
+        // The same listing carries the index stat data a launch may reuse.
+        // Stamp the index before listing it: entries are racy relative to the
+        // version that was listed, and a version Git writes meanwhile (a
+        // concurrent `git status` refresh) is never older than this stamp,
+        // while a later stamp could trust an entry the listed version had
+        // not yet smudged.
+        let written = if launch && index_exists {
+            index_written(&real_index)
+        } else {
+            None
+        };
+        let listing = if index_exists {
+            text(&repo, &["ls-files", "--stage", "--debug", "-z"])?
         } else {
             text(&repo, &["ls-tree", "-r", "-z", "HEAD"]).unwrap_or_default()
         };
-        let index_modes = index_modes
-            .split('\0')
-            .filter_map(|entry| {
-                let (metadata, path) = entry.split_once('\t')?;
-                Some((path, metadata.split_once(' ')?.0))
-            })
-            .collect::<std::collections::HashMap<_, _>>();
+        let (index_modes, index_entries) = if index_exists {
+            parse_index_listing(&listing)
+        } else {
+            let modes = listing
+                .split('\0')
+                .filter_map(|entry| {
+                    let (metadata, path) = entry.split_once('\t')?;
+                    Some((path, metadata.split_once(' ')?.0))
+                })
+                .collect();
+            (modes, std::collections::HashMap::new())
+        };
         let trust_file_mode = text(&repo, &["config", "--bool", "core.filemode"])
             .map_or(true, |value| value.trim() != "false");
         if !repository.start.is_empty() {
@@ -816,14 +1128,100 @@ impl Inspection {
         let attributes = if paths.is_empty() {
             String::new()
         } else {
-            run(&["check-attr", "--stdin", "-z", "filter"], &attribute_input)?
+            run(
+                &[
+                    "check-attr",
+                    "--stdin",
+                    "-z",
+                    "filter",
+                    "working-tree-encoding",
+                ],
+                &attribute_input,
+            )?
         };
         let fields = attributes.split('\0').collect::<Vec<_>>();
-        let lfs_paths = fields
-            .chunks(3)
-            .filter(|entry| entry.len() == 3 && entry[2] == "lfs")
-            .map(|entry| entry[0].to_owned())
+        let attributed = |name: &str| {
+            fields
+                .chunks(3)
+                .filter(|entry| {
+                    entry.len() == 3
+                        && entry[1] == name
+                        && !matches!(entry[2], "unspecified" | "unset")
+                })
+                .map(|entry| (entry[0].to_owned(), entry[2]))
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        let filtered = attributed("filter");
+        let encoded = attributed("working-tree-encoding");
+        let lfs_paths = filtered
+            .iter()
+            .filter(|(_, driver)| **driver == "lfs")
+            .map(|(path, _)| path.clone())
             .collect::<std::collections::HashSet<_>>();
+        if let Some(written) = written {
+            // Seed the reuse table with index entries whose stat data still
+            // describes the file. The index records the blob of the file
+            // after Git's checkin conversion, while capture records the
+            // bytes unconverted, so clean filters and working-tree encodings
+            // are never seeded. Git's remaining checkin conversions (line
+            // endings and `ident`) only ever shrink content, so an index blob
+            // exactly the file's size holds exactly its bytes.
+            let mut seeds = Vec::new();
+            for path in &paths {
+                if cached.contains_key(path)
+                    || filtered.contains_key(path)
+                    || encoded.contains_key(path)
+                {
+                    continue;
+                }
+                let Some(entry) = index_entries.get(path.as_str()) else {
+                    continue;
+                };
+                let Ok(metadata) = fs::symlink_metadata(repo.join(path)) else {
+                    continue;
+                };
+                if !index_matches(entry, &metadata, written) {
+                    continue;
+                }
+                let indexed_mode = index_modes.get(path.as_str());
+                let Some(signature) = fingerprint(&metadata, false, indexed_mode, trust_file_mode)
+                else {
+                    continue;
+                };
+                seeds.push((
+                    path.clone(),
+                    entry.oid.as_str(),
+                    metadata.len(),
+                    CachedBlob {
+                        fingerprint: signature,
+                        oid: entry.oid.clone(),
+                        mode: file_mode(&metadata, trust_file_mode, indexed_mode).to_owned(),
+                    },
+                ));
+            }
+            if !seeds.is_empty() {
+                let mut objects = String::new();
+                for (_, oid, _, _) in &seeds {
+                    objects.push_str(oid);
+                    objects.push('\n');
+                }
+                let sizes = run(
+                    &[
+                        "cat-file",
+                        "--batch-check=%(objectname) %(objecttype) %(objectsize)",
+                    ],
+                    objects.as_bytes(),
+                )?;
+                let sizes = sizes.lines().collect::<Vec<_>>();
+                ensure!(sizes.len() == seeds.len(), "incomplete Git size batch");
+                for ((path, oid, size, blob), line) in seeds.into_iter().zip(sizes) {
+                    if line == format!("{oid} blob {size}") {
+                        cached.insert(path, blob);
+                    }
+                }
+            }
+        }
+        let mut reused = 0;
         let mut entries = Vec::new();
         let mut pending = Vec::new();
         let mut hash_paths = String::new();
@@ -864,6 +1262,7 @@ impl Inspection {
                         format!("{} {}\t{path}\0", previous.mode, previous.oid).as_bytes(),
                     );
                     next_cache.insert(path, previous.clone());
+                    reused += 1;
                     continue;
                 }
             }
@@ -925,18 +1324,7 @@ impl Inspection {
                 } else {
                     std::io::copy(&mut file, &mut fs::File::create(&object_path)?)?;
                 }
-                #[cfg(unix)]
-                let executable = {
-                    use std::os::unix::fs::PermissionsExt;
-                    metadata.permissions().mode() & 0o111 != 0
-                };
-                #[cfg(not(unix))]
-                let executable = false;
-                if trust_file_mode {
-                    if executable { "100755" } else { "100644" }
-                } else {
-                    index_modes.get(path.as_str()).copied().unwrap_or("100644")
-                }
+                file_mode(&metadata, trust_file_mode, index_modes.get(path.as_str()))
             };
             // Temp paths have no user-controlled line breaks. JSON's ASCII
             // escapes are also Git's quoted --stdin-paths format here.
@@ -987,12 +1375,36 @@ impl Inspection {
         HASHED_FILES.with(|count| count.set(pending.len()));
         run(&["update-index", "-z", "--index-info"], &entries)?;
         let tree = run(&["write-tree"], &[])?.trim().to_owned();
+        // The launch fingerprints outlive this process, so a later capture,
+        // in whichever process records the end, re-reads only what changed.
+        let stat = if launch && !next_cache.is_empty() {
+            let fingerprints = next_cache
+                .iter()
+                .map(|(path, blob)| (path.clone(), blob.clone()))
+                .collect::<Fingerprints>();
+            Some(
+                run(
+                    &["hash-object", "-w", "--no-filters", "--stdin"],
+                    &serde_json::to_vec(&fingerprints)?,
+                )?
+                .trim()
+                .to_owned(),
+            )
+        } else {
+            None
+        };
+        let hashed = pending.len();
         let mut caches = cache_lock(stat_caches())?;
         if caches.len() >= 8 {
             caches.clear();
         }
         caches.insert(repo, (std::time::Instant::now(), next_cache));
-        Ok(tree)
+        Ok(Captured {
+            tree,
+            stat,
+            hashed,
+            reused,
+        })
     }
 
     /// A live session's changes, from the session's one capture: a running
@@ -1111,7 +1523,7 @@ impl Inspection {
                 };
                 let end = match &repository.end {
                     Some(end) => end.clone(),
-                    None => self.capture(index)?,
+                    None => self.capture(index)?.tree,
                 };
                 let repo = repo_path(&self.workspace, &repository.path)?;
                 let verified = verified_repository(&repo, &repository.start, &end)?;
@@ -1296,6 +1708,12 @@ pub async fn record_end(
         return Ok(());
     }
     let workspace = workspace.to_path_buf();
+    tracing::info!(
+        session_id,
+        repositories = inspection.repositories.len(),
+        "capturing the session's final Git state"
+    );
+    let started = std::time::Instant::now();
     let inspection = tokio::task::spawn_blocking(move || -> Result<Inspection> {
         ensure!(
             inspection.workspace == dunce::canonicalize(&workspace)?,
@@ -1306,6 +1724,11 @@ pub async fn record_end(
         Ok(inspection)
     })
     .await??;
+    tracing::info!(
+        session_id,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "captured the session's final Git state"
+    );
     store
         .inspection_cas(
             session_id,
@@ -1465,6 +1888,231 @@ mod tests {
             .unwrap(),
             "modified\n"
         );
+    }
+
+    /// Commit `count` files, then wait until host fingerprints accept them
+    /// (a file whose ctime is within the last second is always re-read).
+    async fn committed_files(repo: &Path, count: usize) {
+        for index in 0..count {
+            fs::write(
+                repo.join(format!("tracked-{index}")),
+                format!("tracked {index}\n"),
+            )
+            .unwrap();
+        }
+        git(repo, &["add", "--", "tracked-*"]).unwrap();
+        git(repo, &["commit", "-qm", "tracked"]).unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+
+    /// A new `ah` process starts with an empty host stat cache.
+    fn new_process() {
+        cache_lock(stat_caches()).unwrap().clear();
+    }
+
+    fn hashed_files() -> usize {
+        HASHED_FILES.with(std::cell::Cell::get)
+    }
+
+    /// Issue 2026-11-04 (an in-place launch's Git baseline re-hashes every
+    /// file): in a new process the launch capture must cost what `git status`
+    /// costs plus hashing the files that differ from the index, not a read of
+    /// every file. Index flags still cannot hide a change, the user's index is
+    /// left alone, and the launch says that it is capturing.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    #[tracing_test::traced_test]
+    async fn session_git_launch_hashes_only_files_that_differ_from_the_index() {
+        let f = Fixture::new().await;
+        let repo = f.repo("repo");
+        committed_files(&repo, 200).await;
+        fs::write(repo.join("tracked-1"), "hidden by assume-unchanged\n").unwrap();
+        git(&repo, &["update-index", "--assume-unchanged", "tracked-1"]).unwrap();
+        fs::write(repo.join("tracked-2"), "hidden by skip-worktree\n").unwrap();
+        git(&repo, &["update-index", "--skip-worktree", "tracked-2"]).unwrap();
+        fs::remove_file(repo.join("tracked-3")).unwrap();
+        fs::write(repo.join("untracked"), "new\n").unwrap();
+        let index = fs::read(repo.join(".git/index")).unwrap();
+        new_process();
+        let saved = capture_start(f.directory.path(), &f.session).unwrap();
+        assert_eq!(
+            hashed_files(),
+            3,
+            "the launch must hash only the two edits and the new file, not every file"
+        );
+        let start = &saved.repositories[0].start;
+        for (path, content) in [
+            ("tracked-1", "hidden by assume-unchanged\n"),
+            ("tracked-2", "hidden by skip-worktree\n"),
+            ("untracked", "new\n"),
+            ("tracked-0", "tracked 0\n"),
+            ("file", "baseline\n"),
+        ] {
+            assert_eq!(
+                text(&repo, &["show", &format!("{start}:{path}")]).unwrap(),
+                content,
+                "{path}"
+            );
+        }
+        assert!(git(&repo, &["show", &format!("{start}:tracked-3")]).is_err());
+        assert_eq!(fs::read(repo.join(".git/index")).unwrap(), index);
+        assert!(logs_contain("capturing the session's Git baseline"));
+        assert!(logs_contain("captured the session's Git baseline"));
+    }
+
+    /// The launch progress comes from a reporter thread, so it keeps coming
+    /// while a single large repository is still being hashed rather than only
+    /// between repositories.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    #[tracing_test::traced_test]
+    async fn session_git_launch_reports_progress_while_a_repository_is_captured() {
+        let f = Fixture::new().await;
+        let repo = f.repo("repo");
+        committed_files(&repo, 50).await;
+        new_process();
+        let inspection = Inspection {
+            workspace: dunce::canonicalize(f.directory.path()).unwrap(),
+            repositories: vec![Repository {
+                path: PathBuf::from("repo"),
+                head: None,
+                start: String::new(),
+                end: None,
+                capture_error: None,
+                stat: None,
+            }],
+            session_id: f.session.clone(),
+            finalized: false,
+            retained: false,
+        };
+        // One repository's capture runs several Git processes, which takes far
+        // longer than a millisecond, so the reporter must speak during it.
+        let saved = capture_baseline(inspection, std::time::Duration::from_millis(1)).unwrap();
+        assert_eq!(saved.repositories.len(), 1);
+        assert!(logs_contain("still capturing the session's Git baseline"));
+        assert!(logs_contain("captured=0 repositories=1"));
+    }
+
+    /// The end capture runs in another process than the launch and must not
+    /// trust the agent-writable index; the fingerprints recorded with the
+    /// launch baseline let it re-read only what changed since the launch.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn session_git_end_capture_rereads_only_files_changed_since_launch() {
+        let f = Fixture::new().await;
+        let repo = f.repo("repo");
+        for index in 0..20 {
+            fs::write(repo.join(format!("untracked-{index}")), "untracked\n").unwrap();
+        }
+        committed_files(&repo, 200).await;
+        new_process();
+        f.start().await;
+        fs::write(repo.join("tracked-7"), "agent change\n").unwrap();
+        git(&repo, &["add", "tracked-7"]).unwrap();
+        new_process();
+        let mut inspection = load(&f.store, &f.session).await.unwrap().unwrap();
+        inspection.refresh().unwrap();
+        assert_eq!(
+            hashed_files(),
+            1,
+            "the end capture must re-read only the file the agent changed"
+        );
+        let end = inspection.repositories[0].end.clone().unwrap();
+        for (path, content) in [
+            ("tracked-7", "agent change\n"),
+            ("tracked-8", "tracked 8\n"),
+            ("untracked-0", "untracked\n"),
+        ] {
+            assert_eq!(
+                text(&repo, &["show", &format!("{end}:{path}")]).unwrap(),
+                content,
+                "{path}"
+            );
+        }
+    }
+
+    /// The fingerprint blob lives in the agent-writable object database. An
+    /// agent that rewrites it to vouch for its own edit must not hide that
+    /// edit: the blob is verified against the host-stored id before use.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn session_git_forged_launch_fingerprints_cannot_hide_a_change() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new().await;
+        let repo = f.repo("repo");
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        f.start().await;
+        let saved = load(&f.store, &f.session).await.unwrap().unwrap();
+        let stat = saved.repositories[0].stat.clone().expect("launch fingerprints recorded");
+        let file = repo.join("file");
+        fs::write(&file, "agent change\n").unwrap();
+        // Let the edit age until a host fingerprint of it is accepted.
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let mut forged: Fingerprints =
+            serde_json::from_slice(&git(&repo, &["cat-file", "blob", &stat]).unwrap()).unwrap();
+        forged.get_mut("file").unwrap().fingerprint = fingerprint(
+            &fs::symlink_metadata(&file).unwrap(),
+            false,
+            Some(&"100644"),
+            true,
+        )
+        .unwrap();
+        let forged = serde_json::to_vec(&forged).unwrap();
+        let forged_path = repo.join(".git/forged");
+        fs::write(&forged_path, &forged).unwrap();
+        let forged_oid = text(
+            &repo,
+            &[
+                "hash-object",
+                "-w",
+                "--no-filters",
+                forged_path.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        let loose = |oid: &str| repo.join(".git/objects").join(&oid[..2]).join(&oid[2..]);
+        fs::set_permissions(loose(&stat), fs::Permissions::from_mode(0o644)).unwrap();
+        fs::copy(loose(forged_oid.trim()), loose(&stat)).unwrap();
+        assert_eq!(
+            git(&repo, &["cat-file", "blob", &stat]).unwrap(),
+            forged,
+            "Git serves the forged fingerprints under the recorded id"
+        );
+        new_process();
+        f.finish().await;
+        assert!(f.diff(true).await.diff.contains("+agent change"));
+    }
+
+    /// The index records a file's blob after Git's checkin conversion, but
+    /// capture records the unconverted bytes. A launch must not take an
+    /// index blob that differs from the file's bytes.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn session_git_launch_records_unconverted_bytes_of_converted_files() {
+        let f = Fixture::new().await;
+        let repo = f.repo("repo");
+        fs::write(repo.join(".gitattributes"), "* text=auto\n").unwrap();
+        fs::write(repo.join("crlf"), "one\r\ntwo\r\n").unwrap();
+        fs::write(repo.join("lf"), "one\ntwo\n").unwrap();
+        git(&repo, &["add", "."]).unwrap();
+        git(&repo, &["commit", "-qm", "converted"]).unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        new_process();
+        let saved = capture_start(f.directory.path(), &f.session).unwrap();
+        assert_eq!(
+            hashed_files(),
+            1,
+            "only the file whose index blob is not its bytes is hashed"
+        );
+        let start = &saved.repositories[0].start;
+        for path in ["crlf", "lf"] {
+            assert_eq!(
+                text(&repo, &["rev-parse", &format!("{start}:{path}")]).unwrap(),
+                text(&repo, &["hash-object", "--no-filters", path]).unwrap(),
+                "{path}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2148,8 +2796,19 @@ mod tests {
     async fn session_git_database_deletion_removes_refs_without_rest_store() {
         let f = Fixture::new().await;
         let repo = f.repo("repo");
+        // Let the files age so the launch records (and pins) its fingerprints.
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         f.start().await;
         f.finish().await;
+        let pinned = text(
+            &repo,
+            &["for-each-ref", "--format=%(refname)", "refs/ah/session-git"],
+        )
+        .unwrap();
+        assert!(
+            pinned.lines().any(|name| name.ends_with("/stat")),
+            "the launch fingerprints are pinned: {pinned}"
+        );
         let db = &f.db;
         let tenant = ah_local_db::TenantContext::default();
         sqlx::query("UPDATE sessions SET workspace_path = ? WHERE id = ?")
