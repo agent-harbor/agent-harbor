@@ -23,6 +23,7 @@ pub mod agent;
 pub mod agent_launchers;
 pub mod ask;
 pub mod ask_engine;
+pub mod attach_screen;
 pub mod auto_answer;
 pub mod autocomplete;
 pub mod branch;
