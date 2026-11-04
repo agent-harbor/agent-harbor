@@ -302,6 +302,8 @@ fn spec(orchestrator: &str, jti: &str) -> VmLaunchSpec {
         org_id: "tenant-1".to_string(),
         project_id: Some("proj-1".to_string()),
         runtime_env: std::collections::BTreeMap::new(),
+        session_id: None,
+        session_deadline_unix: None,
     }
 }
 
@@ -687,6 +689,7 @@ async fn teardown_with_no_vm_id_flips_desired_terminated() {
             shard_id: None,
             region: id.region.clone(),
             attributes: None,
+            expires_at: None,
         })
         .await
         .expect("intend lease without vm_id");
@@ -1059,5 +1062,70 @@ async fn a_create_op_never_runs_under_a_lease_torn_down_before_its_claim() {
             .map(|s| s.as_str().to_string()),
         Some("failed".to_string()),
         "the refused create is failed, not left queued"
+    );
+}
+
+/// K2b (Durable-Execution-State-and-HA §2): the session instance's lease
+/// names the session the VM runs, not the VM. The VM keeps its own name: the
+/// lease records it as `attributes.vm_name`, which the operations worker
+/// creates the resource under (`operations_worker::vm_name_for_lease`, unit
+/// tested in `agent::operations_worker::tests`).
+#[tokio::test]
+async fn the_session_instance_lease_names_its_session_and_the_vm_keeps_its_name() {
+    let db = Database::open_in_memory().await.expect("in-memory db");
+    let pool = db.pool().clone();
+    let jti = "k2b-session-jti";
+    let lease_id = format!("lease-{jti}");
+    let session_id = format!("vm-session-session-vm-{jti}");
+
+    let mock = MockCloudOrchestrator::new("aws-ec2", pool.clone(), lease_id.clone());
+    let cloud = CloudVmSessionLauncher::new(mock.clone(), pool.clone(), identity())
+        as Arc<dyn VmSessionLauncher>;
+    let mut launch = spec("aws-ec2", jti);
+    launch.session_id = Some(session_id.clone());
+    let mut unminted = launch.clone();
+    unminted.bootstrap_jwt = String::new();
+
+    cloud.reserve_instance_lease(&unminted).await.expect("reserve the lease");
+    let lease = LeaseStore::new(&pool).get(&lease_id).await.unwrap().expect("the lease");
+    assert_eq!(
+        lease.session_id.as_deref(),
+        Some(session_id.as_str()),
+        "the lease names the session the VM runs, never the VM's name"
+    );
+    let attributes: serde_json::Value =
+        serde_json::from_str(lease.attributes.as_deref().expect("attributes")).unwrap();
+    assert_eq!(attributes["vm_name"], "session-vm", "{attributes}");
+
+    // The launch reuses the reservation: the lease still names the session.
+    cloud.launch(&launch).await.expect("launch under the reserved lease");
+    let lease = LeaseStore::new(&pool).get(&lease_id).await.unwrap().expect("the lease");
+    assert_eq!(lease.session_id.as_deref(), Some(session_id.as_str()));
+}
+
+/// K2b (Executor-Enrollment §3.1.1, decision D5): the session instance's
+/// lease records the session's hard deadline the launch names, the instant
+/// its token carries, which the reaper enforces.
+#[tokio::test]
+async fn the_session_instance_lease_records_its_sessions_deadline() {
+    let db = Database::open_in_memory().await.expect("in-memory db");
+    let pool = db.pool().clone();
+    let jti = "k2b-deadline-jti";
+    let lease_id = format!("lease-{jti}");
+    let deadline = chrono::Utc::now().timestamp() + 86_400;
+
+    let mock = MockCloudOrchestrator::new("aws-ec2", pool.clone(), lease_id.clone());
+    let cloud = CloudVmSessionLauncher::new(mock.clone(), pool.clone(), identity())
+        as Arc<dyn VmSessionLauncher>;
+    let mut unminted = spec("aws-ec2", jti);
+    unminted.session_deadline_unix = Some(deadline);
+    unminted.bootstrap_jwt = String::new();
+
+    cloud.reserve_instance_lease(&unminted).await.expect("reserve the lease");
+    let lease = LeaseStore::new(&pool).get(&lease_id).await.unwrap().expect("the lease");
+    assert_eq!(
+        lease.expires_at.as_deref(),
+        Some(ah_local_db::unix_to_lease_timestamp(deadline).as_str()),
+        "the lease records the session's hard deadline"
     );
 }

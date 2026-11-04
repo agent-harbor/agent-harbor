@@ -29,6 +29,14 @@ use serde::{Deserialize, Serialize};
 /// it rather than running the task itself.
 pub const TASK_SERVER_LABEL: &str = "agentHarbor.server";
 
+/// The task label naming the enrolled executor to place a task on.
+///
+/// With [`TASK_SERVER_LABEL`] it is also how a daemon reports a fleet
+/// session's origin when it lists it (Self-Hosted-Fleet M15): a session of a
+/// connected server is listed with both labels, the server's catalog name and
+/// the executor it runs on.
+pub const TASK_EXECUTOR_LABEL: &str = "agentHarbor.executorId";
+
 /// One connected server of the daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

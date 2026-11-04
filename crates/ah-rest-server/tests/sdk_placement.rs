@@ -829,6 +829,7 @@ async fn record_enrollment(pool: &sqlx::AnyPool, executor_id: &str, owner: Optio
             expires_at: 10_000_000_000,
             revoked_at: None,
             session: None,
+            managed: None,
         })
         .await
         .expect("record the enrollment");

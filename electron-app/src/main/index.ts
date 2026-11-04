@@ -56,6 +56,7 @@ import {
 // NOTE: wizard-window is imported dynamically after userData is set (see below)
 import { createApplicationMenu } from './menu';
 import { routeWindowOpensToBrowser } from './external-links';
+import { showWhenFirstReady } from './window-show';
 import {
   guiTokenWithWebuiUrlEnabled,
   installDaemonAuthorization,
@@ -584,12 +585,9 @@ function createMainWindow(): void {
 
   loadWebUI();
 
-  // Show window when ready to prevent visual flash
-  mainWindow.once('ready-to-show', () => {
-    if (mainWindow) {
-      mainWindow.show();
-    }
-  });
+  // Show the window when it is ready (no visual flash) or, where the hidden
+  // window never paints (Wayland), when its first load ends.
+  showWhenFirstReady(mainWindow);
 
   // Handle window state changes
   mainWindow.on('resize', () => {

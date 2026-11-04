@@ -369,9 +369,23 @@ impl SessionEventSeqPayload {
     }
 
     /// Decode the inner `SessionEvent`. Returns an SSZ decode error on
-    /// failure.
+    /// failure. A frame from a build that carried the awaiting-input kind in the
+    /// park is not read here: use [`Self::decode_events`].
     pub fn decode_event(&self) -> Result<SessionEvent, ssz::DecodeError> {
         <SessionEvent as Decode>::from_ssz_bytes(&self.event_bytes)
+    }
+
+    /// Decode the events the frame carries, in order. A frame from a build that
+    /// encoded the awaiting-input kind as a third field of the park (commit
+    /// d1cc792b and the builds of its window) decodes into the park and its
+    /// kind, so a mixed fleet keeps the park it would otherwise drop
+    /// (`specs/Live-Upgrades.md` LU-AREQ7; `specs/Session-Events.md` § Wire
+    /// compatibility).
+    pub fn decode_events(&self) -> Result<Vec<SessionEvent>, ssz::DecodeError> {
+        match <SessionEvent as Decode>::from_ssz_bytes(&self.event_bytes) {
+            Ok(event) => Ok(vec![event]),
+            Err(error) => legacy_awaiting_input(&self.event_bytes).ok_or(error),
+        }
     }
 }
 
@@ -3324,4 +3338,40 @@ mod tests {
         std::env::remove_var("AH_TASK_MANAGER_PIPE");
         assert_eq!(path.to_string_lossy(), r"\\.\pipe\ah-custom-pipe");
     }
+}
+
+/// The awaiting-input event as the builds of commit d1cc792b encoded it: the
+/// request, the timestamp and the kind, three fields. The current event has
+/// two; its kind travels in its own union variant.
+#[derive(SszDecode)]
+struct LegacyAwaitingInputEvent {
+    request: Vec<u8>,
+    timestamp: u64,
+    kind: ah_rest_api_contract::AwaitingInputKind,
+}
+
+/// The events of a legacy awaiting-input frame: the park, then its kind. `None`
+/// when the bytes are not that frame, so the caller reports the original error.
+fn legacy_awaiting_input(bytes: &[u8]) -> Option<Vec<SessionEvent>> {
+    let awaiting_selector = SessionEvent::session_awaiting_input("", 0).as_ssz_bytes()[0];
+    if bytes.first().copied() != Some(awaiting_selector) {
+        return None;
+    }
+    let legacy = LegacyAwaitingInputEvent::from_ssz_bytes(&bytes[1..]).ok()?;
+    let timestamp = legacy.timestamp;
+    let kind = legacy.kind;
+    let request = legacy.request;
+    Some(vec![
+        SessionEvent::SessionAwaitingInput(ah_rest_api_contract::SessionAwaitingInputEvent {
+            request: request.clone(),
+            timestamp,
+        }),
+        SessionEvent::SessionAwaitingInputKind(
+            ah_rest_api_contract::SessionAwaitingInputKindEvent {
+                request,
+                timestamp,
+                kind,
+            },
+        ),
+    ])
 }

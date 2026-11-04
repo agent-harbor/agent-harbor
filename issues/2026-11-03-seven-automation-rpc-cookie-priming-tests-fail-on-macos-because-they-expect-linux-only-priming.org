@@ -68,6 +68,26 @@
   The full =just electron-test-unit= on bg-packaging (BPP-M3 review): the
   same seven are its only failures.
 
+  On Linux two of the seven fail too, in the Linux branch of
+  =expectLinuxCookiePriming=, which expects exactly one =flushStore=:
+
+  #+begin_example
+  ✘ automation-rpc.test.ts:1443 startSession keeps the Chromium root and primes cookies when the real-browser cookie store lives in root Network/Cookies
+  ✘ automation-rpc.test.ts:1701 startSession skips oversized Chromium cookie databases instead of loading them into memory
+  Expected: 1
+  Received: 2
+  > 646 |     expect(state.sessions[0].cookieFlushCount).toBe(1);
+  #+end_example
+
+  Measured 2026-11-04 on home-pc (x86_64 Linux, dev shell Node 24.14.1) by
+  the BPP-M2 review, in a clean =git worktree= of agents @ d546d15070:
+  =yarn run test --project=unit src/main/__tests__/automation-rpc.test.ts=
+  gave =2 failed, 161 passed=, these two, each failing all three retries.
+  The full =just electron-test-unit= on bg-packaging (1103 passed) fails
+  only these two. The cause of the second flush was not investigated; the
+  decision this issue asks for should settle how many flushes a carry makes
+  on Linux as well.
+
 * Related
 
   specs/Interactive-Login-Requests.md; specs/Agent-Browsers/Agent-Browser-Profiles.md.

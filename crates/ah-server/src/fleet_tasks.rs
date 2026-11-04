@@ -13,13 +13,18 @@
 //! to the control socket (`LaunchTask` with a fleet target,
 //! `GetFleetTargets`).
 
+use ah_rest_api_contract::Session;
 use ah_rest_api_contract::{
     CreateTaskRequest, CreateTaskResponse, ExecutorInventory, FleetServer, ProblemDetails,
     SessionOrigin,
 };
 use ah_rest_client::{RestClient, RestClientError};
-use ah_rest_server::fleet_upstream::{FleetUpstream, FleetUpstreamError};
+use ah_rest_server::fleet_upstream::{
+    FleetPtyFrame, FleetSession, FleetSessionChange, FleetTerminal, FleetTerminalOptions,
+    FleetUpstream, FleetUpstreamError,
+};
 use async_trait::async_trait;
+use futures_util::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 
 use crate::server_pool::ConnectionState;
@@ -49,7 +54,7 @@ fn state_name(state: ConnectionState) -> &'static str {
 }
 
 /// A credential-free account of a failed request to `server`.
-fn upstream_error(server: &str, error: RestClientError) -> FleetUpstreamError {
+pub(crate) fn upstream_error(server: &str, error: RestClientError) -> FleetUpstreamError {
     match error {
         RestClientError::ServerError { status, details } => FleetUpstreamError::Refused {
             server: server.to_string(),
@@ -92,7 +97,7 @@ impl UpstreamBroker {
     }
 
     /// The pooled client of `server`, or why there is none.
-    fn fleet_client(&self, server: &str) -> Result<RestClient, FleetUpstreamError> {
+    pub(crate) fn fleet_client(&self, server: &str) -> Result<RestClient, FleetUpstreamError> {
         let Some(status) = self.pool().status_of(server) else {
             return Err(FleetUpstreamError::UnknownServer(server.to_string()));
         };
@@ -200,5 +205,34 @@ impl FleetUpstream for UpstreamBroker {
         request: &CreateTaskRequest,
     ) -> Result<CreateTaskResponse, FleetUpstreamError> {
         self.create_fleet_task(server, request).await
+    }
+
+    fn sessions(&self) -> Vec<FleetSession> {
+        self.fleet_sessions()
+    }
+
+    fn session_changes(&self) -> BoxStream<'static, FleetSessionChange> {
+        self.fleet_session_changes()
+    }
+
+    async fn session(&self, server: &str, session_id: &str) -> Result<Session, FleetUpstreamError> {
+        self.fleet_session(server, session_id).await
+    }
+
+    fn session_pty(
+        &self,
+        server: &str,
+        session_id: &str,
+    ) -> Result<BoxStream<'static, FleetPtyFrame>, FleetUpstreamError> {
+        self.fleet_session_pty(server, session_id)
+    }
+
+    async fn open_terminal(
+        &self,
+        server: &str,
+        session_id: &str,
+        options: FleetTerminalOptions,
+    ) -> Result<FleetTerminal, FleetUpstreamError> {
+        self.open_fleet_terminal(server, session_id, options).await
     }
 }

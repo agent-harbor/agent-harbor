@@ -72,6 +72,38 @@
      them open, so it is probably not that either. The hung processes were
      gone before they could be inspected.
 
+* A third hang, 2026-11-04 04:03Z, and the version probe ruled out
+
+  Reported by the fleet's main manager. On high-mem-server, `ah claude
+  --resume` for the dev-infra window logged "Using Claude Code binary ...
+  source=EnvOverride" at 04:03:07Z, then "the agent's --version probe did
+  not answer in time; treating the version as unknown timeout_secs=5.0" at
+  04:03:15Z (target =ah_cli::agent::start=, the recorded launch's 5 s probe
+  in =agent_launchers::recorded_agent_version=), then nothing for 3+ minutes
+  and no agent child. A hand-run =claude --version= right after took 40.7 s
+  once with almost no CPU (a cold start on a loaded host), then 0.02 s; a
+  relaunch then started. The reproos window's log ended at the same line.
+  No daemon replacement was involved this time.
+
+  The probe is not what blocks. In that launch path it runs as a background
+  task (=tokio::spawn(recorded_agent_version(agent))=, pin 7611e7b6 and
+  =agents= alike) beside the rest of the setup, and a timeout only records
+  the version as unknown; abandoning the probe kills its process group
+  without waiting (=ah_proc_contain::bounded_output=). Reproduced with the
+  fleet pin's =ah= in an isolated lab, with a stand-in =claude= whose first
+  =--version= sleeps 40 s (and, in a second run, also leaves a =setsid= child
+  holding its output open): the probe was abandoned at 5 s and the agent
+  started 9 s after the launch both times. Regression test:
+  =launch_starts_the_agent_when_its_first_version_probe_is_slow=
+  (=crates/ah-cli/tests/launch_with_slow_agent_version_probe.rs=). The
+  healthy launches of that hour logged the anti-halting setup line ("stalls
+  in the session's commands are delivered per ...") about 0.5 s after
+  "Using Claude Code binary"; this one never did, so it stopped in the main
+  setup path between those two lines, which the probe timeout merely
+  coincided with. A slow cold start of the agent binary on a loaded host
+  remains the common factor of the two high-mem-server launches; the wait it
+  feeds is still unnamed.
+
 * To capture on the next occurrence
 
   On the host, for the hung =ah= (read-only, before killing it):

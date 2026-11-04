@@ -4794,8 +4794,9 @@ impl DefaultServerDependencies {
             };
         // The UI credential store carries the WebUI password sign-in (§3.9), whose
         // hash lives beside the daemon database.
-        let ui_auth = Arc::new(crate::data_auth::UiAuth::with_password_file(
+        let ui_auth = Arc::new(crate::data_auth::UiAuth::with_sign_in(
             config.webui_password_path.clone(),
+            config.webui_sign_in.clone(),
         ));
         let step_up_factors = match &config.step_up_factors_path {
             Some(path) => crate::data_access::step_up::StepUpFactorStore::open(path.clone()),
