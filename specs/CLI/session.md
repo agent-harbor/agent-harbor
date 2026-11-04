@@ -17,21 +17,21 @@ The rest of this page describes the commands as they are today.
   becomes `ah sessions file` is decided with the rename.)
 - **`ah sessions` with no subcommand is `ah sessions list`**, and it lists
   every session this machine can see: the sessions its daemon records and the
-  sessions of every connected server, one row per session, naming where it
-  is (`local`, the server's catalog name, or both). Filters:
+  sessions of every connected hub, one row per session, naming where it is
+  (`local`, the hub's catalog name, or both). Filters:
 
   ```text
   ah sessions [list] [OPTIONS]
 
   OPTIONS:
-    --server <NAME>        Only sessions on this connected server
+    --hub <NAME>           Only sessions on this connected hub
     --executor <ID>        Only sessions that run on this executor
     --repo <URL|NAME>      Only sessions of this repository
-    --upload <STATE>       Only local sessions in this upload state on their server:
+    --upload <STATE>       Only local sessions in this upload state on their hub:
                            owed, registered, failing, finalized, abandoned, not-owed,
                            unrouted
-    --local | --remote     Only this machine's sessions, or only the servers'
-    --all-origins          With --server <hub>: every connected machine's sessions,
+    --local | --remote     Only this machine's sessions, or only the hubs'
+    --all-origins          With --hub <NAME>: every connected machine's sessions,
                            including those the hub never received (admin credential)
   ```
 
@@ -39,9 +39,9 @@ The rest of this page describes the commands as they are today.
 
 - **`ah sessions show <id>`** adds, for a session this machine records, a
   `Routed:` line ([Session-Routing.md](../Session-Routing.md)) and one
-  `Upstream:` line per server the session is owed to: upload state, records
+  `Upstream:` line for the hub the session is owed to: upload state, records
   acknowledged of recorded, last attempt, failing since, last error. With
-  `--server <hub>`, for a session another machine registered, it prints
+  `--hub <NAME>`, for a session another machine registered, it prints
   `Origin:` (the device id, connected or not), `Last heard:` and `Daemon:`
   (✓ `Daemon:` today, as `ah session show`). `--json` carries `upstream`,
   `route`, `origin` and the live recorder's `relay` state.
@@ -51,8 +51,14 @@ listing of local and upstream sessions and filtering by such criteria as
 servers, executors and repositories. The option names above, and the
 `Routed:` and `Upstream:` lines, are this spec's proposal.
 
-> **Decision Needed:** Does the separate top-level `ah session-file` become
-> `ah sessions file`, or keep its own name?
+- **`ah session-file` becomes `ah sessions file`** (operator decision,
+  2026-11-04); the top-level command is removed.
+- **`ah sessions move <ID> --hub <NAME>`** moves a session to another
+  connected hub ([Session-Routing.md](../Session-Routing.md) SR-AREQ4; the
+  name is this spec's proposal).
+- **`--hub <NAME>`** replaces `--server` on every command of the group, and
+  `ah sessions new` takes it to route the session explicitly
+  ([Fleet-Observability.md](../Fleet-Observability.md) FOBS-AREQ16).
 
 ## 3) Sessions
 

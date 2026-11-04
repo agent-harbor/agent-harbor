@@ -123,14 +123,14 @@ the hub. The wire rules are in [REST-Service/API.md](REST-Service/API.md)
 - _Rationale:_ the no-host sessions of 2026-11-03 were recorded by worktree
   daemons on old builds, found only through `/proc` (issue
   `2026-11-04-a-session-launched-inside-an-agent-harbor-dev-shell-is-recorded-by-a-stale-worktree-daemon`).
-- _Observed:_ `ah sessions show <id> --server <hub>` prints a `Daemon:` line.
+- _Observed:_ `ah sessions show <id> --hub <NAME>` prints a `Daemon:` line.
 
 Fleet builds are told apart by their version: the operator decided that
 every fleet build bumps the build number (issue
 `2026-11-04-a-release-build-embeds-no-commit-so-a-hub-cannot-tell-fleet-pins-apart`,
 [Versioning-Strategy.md](Versioning-Strategy.md)).
 
-### FOBS-AREQ6: Sessions are listed by `ah sessions`, connections by `ah servers`
+### FOBS-AREQ6: Sessions are listed by `ah sessions`, connections by `ah hubs`
 
 ☐ Planned. Operator decision, 2026-11-04 (D1): "`ah servers` … should not be
 concerned with sessions in particular. The sessions related surfaces go under
@@ -143,7 +143,7 @@ The command group `ah session` is renamed `ah sessions`, and the singular
 form is removed. `ah sessions` with no subcommand lists every session this
 machine can see: those its daemon records and those on the servers it is
 connected to. Where each local session was sent, and why it was not, is part
-of the session's own view. `ah servers` shows connections to servers, never
+of the session's own view. `ah hubs` shows connections to hubs, never
 per-session state. The command syntax is
 [CLI/session.md](CLI/session.md)'s.
 
@@ -152,14 +152,14 @@ per-session state. The command syntax is
   connected hub's, and `ah sessions show <id>` names the session's upload
   state per server.
 
-### FOBS-AREQ7: `ah daemon` is this machine's daemon, `ah server` runs a hub
+### FOBS-AREQ7: `ah daemon` is this machine's daemon, `ah hub` runs a hub
 
 ☐ Planned. Operator decision, 2026-11-04 (D4 follow-up): `ah daemon` for the
 local daemon, `ah server` only for running a hub.
 
 Everything about this machine's own per-user daemon (starting it, its
 status, its log, its resident modes, its installed-version hooks) is under
-`ah daemon`. `ah server` starts and manages a hub. No subcommand exists
+`ah daemon`. `ah hub` starts and manages a hub. No subcommand exists
 under both. This resolves issue
 `2026-11-02-resident-mode-commands-exist-as-ah-daemon-and-ah-server-but-specs-name-only-ah-server`.
 The command syntax is [CLI/server.md](CLI/server.md)'s.
@@ -281,6 +281,27 @@ events; its log is the record, read with `ah daemon logs`.
   with it; [FOBS-AREQ8](#fobs-areq8-a-daemons-log-reaches-the-service-manager-and-one-command)
   makes the log readable with one command.
 - _Observed:_ the daemon's control socket answers no event-history request.
+
+### FOBS-AREQ16: The central side is a hub, everywhere
+
+☐ Planned. Operator decision, 2026-11-04, on the author's recommendation:
+"hub" everywhere.
+
+The central Agent Harbor server that machines connect to is called a **hub**
+in every command, option and setting: `ah hub` runs one (the hub role
+FOBS-AREQ7 gave `ah server`), `ah hubs` manages the hubs this machine connects
+to (what `ah servers` does), the catalog is `[hubs.<name>]` (what
+`[servers.<name>]` is), and `--hub <NAME>` names a target hub on every
+command. A configuration that still has `[servers.<name>]` entries is migrated
+to `[hubs.<name>]` when it is loaded, never dropped. This machine's own
+process is its daemon (FOBS-AREQ7).
+
+- _Rationale:_ "server" also names MCP servers, the LLM proxy and the
+  daemon's own REST listener; "hub" names one thing, the role machines
+  connect to, and pairs with "daemon".
+- _Observed:_ `ah --help` names no `server` group or option, and an old
+  configuration's catalog entries reappear under `ah hubs list` after an
+  upgrade.
 
 ## 3. Key events each process logs
 
@@ -417,7 +438,7 @@ specs' ([CLI/session.md](CLI/session.md), [CLI/server.md](CLI/server.md),
 ### 4.1 Sessions (`ah sessions`)
 
 Serves [FOBS-AREQ2](#fobs-areq2-a-running-processs-state-can-be-asked) and
-[FOBS-AREQ6](#fobs-areq6-sessions-are-listed-by-ah-sessions-connections-by-ah-servers).
+[FOBS-AREQ6](#fobs-areq6-sessions-are-listed-by-ah-sessions-connections-by-ah-hubs).
 
 - **`ah sessions`** lists every session this machine can see: the sessions
   its daemon records, and the sessions of every server it is connected to
@@ -428,7 +449,7 @@ Serves [FOBS-AREQ2](#fobs-areq2-a-running-processs-state-can-be-asked) and
   `Upstream:` line per server it is routed to: its upload state, records
   acknowledged of records recorded, the last attempt, how long it has been
   failing, and the last error. A session routed nowhere says why
-  ([Session-Routing.md](Session-Routing.md)). With `--server <hub>`, it shows
+  ([Session-Routing.md](Session-Routing.md)). With `--hub <NAME>`, it shows
   the hub's view, including the `Origin:`, `Last heard:` and `Daemon:` lines
   of [§4.3](#43-hub).
 - **`GetUpstreamSessions`** is the daemon RPC behind both. One row per
@@ -444,10 +465,10 @@ Serves [FOBS-AREQ2](#fobs-areq2-a-running-processs-state-can-be-asked) and
 - The live recorder's watchdog state (stalled, input held, input refused) is
   part of the session's state in `ah sessions show --json`, as `relay`.
 
-### 4.2 This machine's daemon (`ah daemon`) and its connections (`ah servers`)
+### 4.2 This machine's daemon (`ah daemon`) and its connections (`ah hubs`)
 
-Serves [FOBS-AREQ6](#fobs-areq6-sessions-are-listed-by-ah-sessions-connections-by-ah-servers),
-[FOBS-AREQ7](#fobs-areq7-ah-daemon-is-this-machines-daemon-ah-server-runs-a-hub) and
+Serves [FOBS-AREQ6](#fobs-areq6-sessions-are-listed-by-ah-sessions-connections-by-ah-hubs),
+[FOBS-AREQ7](#fobs-areq7-ah-daemon-is-this-machines-daemon-ah-hub-runs-a-hub) and
 [FOBS-AREQ8](#fobs-areq8-a-daemons-log-reaches-the-service-manager-and-one-command).
 
 - **`ah daemon status`** prints the daemon's `version`, `commit` and
@@ -455,7 +476,7 @@ Serves [FOBS-AREQ6](#fobs-areq6-sessions-are-listed-by-ah-sessions-connections-b
 - **`ah daemon logs [--follow] [--since <duration>]`** reads the daemon's
   log: its log file for the on-demand daemon, its stderr through the service
   manager (the journal, or launchd's log) for a service-managed one.
-- **`ah servers status`** stays connection-level. `GetServerConnections`
+- **`ah hubs status`** stays connection-level. `GetServerConnections`
   gains, per server, the reverse stream (`open`, `opened_at`,
   `last_close_reason`), the number of sessions owed to it and failing on
   it, and the lifecycle sync status `GetRemoteSessions` already computes
@@ -480,7 +501,7 @@ Serves [FOBS-AREQ9](#fobs-areq9-privileged-views-are-admin-surfaces) to
   identifier that groups a machine's sessions without naming the machine.
   `lastHeardAt` is the latest of the three signals of
   [FOBS-AREQ10](#fobs-areq10-last-heard-reflects-any-sign-of-life).
-- **`GET /api/v1/direct-origins`**, read by `ah servers origins <NAME>`:
+- **`GET /api/v1/direct-origins`**, read by `ah hubs origins <NAME>`:
   each machine that registered a session, with `deviceId`,
   `channelConnected`, `channelOpenedAt`, `requestsServed`, `lastRequestAt`,
   `lastHeardAt`, and how many direct sessions it registered and how many are
@@ -494,9 +515,8 @@ Serves [FOBS-AREQ9](#fobs-areq9-privileged-views-are-admin-surfaces) to
   answer, over the reverse stream the hub already holds, and merges them,
   marking each origin that did not answer in time. Each daemon answers only
   with the sessions owed to the asking hub and those routed nowhere, never
-  one routed to another server. It answers an admin credential only; what
-  the hub's admin credential is, is an open question
-  ([§4.5](#45-open-questions)). `ah sessions --server <hub> --all-origins` reads it, so
+  one routed to another server. It answers an admin credential only; the
+  credential is [§4.5](#45-the-admin-credential-and-the-handshake-setting)'s. `ah sessions --hub <NAME> --all-origins` reads it, so
   one command lists every session of every connected machine, the ones the
   hub holds and the ones it does not, with the reason.
 
@@ -504,9 +524,9 @@ Serves [FOBS-AREQ9](#fobs-areq9-privileged-views-are-admin-surfaces) to
 
 Serves [FOBS-AREQ13](#fobs-areq13-the-llm-proxy-is-diagnosable-without-flooding-its-log).
 
-- **`ah proxy status [--server <name>]`** reads the proxy's `/status`
-  document. Without `--server` it reads the proxy `ah login` resolves, as
-  `ah servers proxy` does for the CA report.
+- **`ah proxy status [--hub <NAME>]`** reads the proxy's `/status`
+  document. Without `--hub` it reads the proxy `ah login` resolves, as
+  `ah hubs proxy` does for the CA report.
 - `/status` gains `recent_refusals` (code, count and last time; the refused
   client is named in the log only, as Remote-LLM-Proxy.md keeps device ids
   and digests out of its documents) and `open_tunnels` (a count, never
@@ -514,28 +534,28 @@ Serves [FOBS-AREQ13](#fobs-areq13-the-llm-proxy-is-diagnosable-without-flooding-
 - `requests_total` gains the labels `provider` and `client_status_class`,
   amending [Remote-LLM-Proxy.md](Remote-LLM-Proxy.md) § Metrics.
 
-### 4.5 Open questions
+### 4.5 The admin credential and the handshake setting
 
-**Decision Needed:** What is the hub's admin credential for the admin
-surfaces of [FOBS-AREQ9](#fobs-areq9-privileged-views-are-admin-surfaces)?
-A single-user hub's credential already carries the user's whole authority.
-Options: (a) a separate admin API key the hub's owner creates
-(`ah server` on the hub); (b) the owner's ordinary credential with an
-`admin` scope it must request; (c) on a multi-tenant hub, the organization
-administrator role of [Organizations-and-Teams.md](Organizations-and-Teams.md).
+Operator decisions, 2026-11-04.
 
-**Decision Needed:** The name of the handshake bound of
-[FOBS-AREQ12](#fobs-areq12-a-connection-attempt-that-gets-no-answer-ends).
-Options: (a) one machine-wide setting, `network.quic-handshake-timeout`;
-(b) per catalog entry, `[servers.<name>] handshake-timeout`, with the
-machine-wide one as its default.
+- **Admin credential.** An admin surface of
+  [FOBS-AREQ9](#fobs-areq9-privileged-views-are-admin-surfaces) answers the
+  hub owner's credential carrying an `admin` scope, which the credential must
+  have been issued with explicitly; the owner's ordinary credential is
+  refused. On a multi-tenant hub it answers the organization administrator
+  role of [Organizations-and-Teams.md](Organizations-and-Teams.md).
+- **Handshake bound.** The bound of
+  [FOBS-AREQ12](#fobs-areq12-a-connection-attempt-that-gets-no-answer-ends)
+  is set machine-wide as `network.quic-handshake-timeout` (default 15 s) and
+  can be overridden per hub in its catalog entry,
+  `[hubs.<name>] quic-handshake-timeout`.
 
 The command names, flags, settings, defaults and routes in §§ 4 and 5 that
 the decisions of [§7](#7-decision-record) do not name are this spec's
-proposal. The decisions name the groups (`ah sessions`, `ah servers`,
-`ah daemon`, `ah server`, `ah proxy status`), the configurable choice of
-metrics surfaces, the 15-second handshake default and the admin-only fleet
-view.
+proposal. The decisions name the groups (`ah sessions`, `ah hubs`,
+`ah daemon`, `ah hub`, `ah proxy status`), the `--hub` option, the
+configurable choice of metrics surfaces, the 15-second handshake default, the
+admin credential and the admin-only fleet view.
 
 ## 5. Metrics
 
@@ -584,11 +604,11 @@ Each process exposes its metrics through the surfaces its configuration
 enables, in the `[observability.metrics]` table
 ([Configuration.md](Configuration.md) conventions, settable per process):
 
-| Surface       | Setting                                  | Default | What it is                                                                                                                                                                                                                                                                 |
-| ------------- | ---------------------------------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ah`          | always on                                | on      | `ah daemon metrics` prints the daemon's exposition over its control socket. `ah servers metrics <name>` prints a connected hub's from `GET /api/v1/observability/metrics`, under the hub's authentication (not `/api/v1/metrics`, whose `/tokens` child is the tray feed). |
-| Prometheus    | `prometheus.listen = "<address>:<port>"` | off     | An HTTP `/metrics` endpoint in Prometheus text exposition, for a Prometheus or any compatible scraper. A loopback address unless the operator names another; a non-loopback address also requires `prometheus.auth`, a bearer token file.                                  |
-| OpenTelemetry | `otlp = true`                            | off     | The same metrics pushed over OTLP through the exporter of [OpenTelemetry-Observability-Export.md](OpenTelemetry-Observability-Export.md), to whichever collector `[telemetry.otel]` names (Grafana, Datadog, Honeycomb and others).                                        |
+| Surface       | Setting                                  | Default | What it is                                                                                                                                                                                                                                                              |
+| ------------- | ---------------------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ah`          | always on                                | on      | `ah daemon metrics` prints the daemon's exposition over its control socket. `ah hubs metrics <NAME>` prints a connected hub's from `GET /api/v1/observability/metrics`, under the hub's authentication (not `/api/v1/metrics`, whose `/tokens` child is the tray feed). |
+| Prometheus    | `prometheus.listen = "<address>:<port>"` | off     | An HTTP `/metrics` endpoint in Prometheus text exposition, for a Prometheus or any compatible scraper. A loopback address unless the operator names another; a non-loopback address also requires `prometheus.auth`, a bearer token file.                               |
+| OpenTelemetry | `otlp = true`                            | off     | The same metrics pushed over OTLP through the exporter of [OpenTelemetry-Observability-Export.md](OpenTelemetry-Observability-Export.md), to whichever collector `[telemetry.otel]` names (Grafana, Datadog, Honeycomb and others).                                     |
 
 A disabled surface opens no listener and starts no exporter.
 
@@ -647,6 +667,7 @@ decided on 2026-11-04. The requirement it became is in
 | D14      | Reading the LLM proxy's state              | A new `ah proxy status`.                                                                                                                                                           | FOBS-AREQ13                                                       |
 | D15      | Smaller choices                            | The 10-minute offline repeat; version, commit and log file in `ah daemon status`; the recorder's relay state in `ah sessions show --json`. `ah enroll` is retired into `ah login`. | FOBS-AREQ14, FOBS-AREQ8, FOBS-AREQ6, [CLI/login.md](CLI/login.md) |
 | D16      | Sessions that ended before a server joined | Superseded: a session goes to the server of the workspace it belongs to, chosen by a routing agent when there are several, not to every connected server.                          | [Session-Routing.md](Session-Routing.md)                          |
+| D17      | The name of the central side               | "Hub" everywhere: `ah hub`, `ah hubs`, `[hubs.<name>]`, `--hub`; old `[servers.*]` entries migrated on load.                                                                       | FOBS-AREQ16                                                       |
 
 Two decisions about the stale worktree daemon were taken in its issue: the
 installed `ah` uses the primary daemon even from a shell that loaded an
