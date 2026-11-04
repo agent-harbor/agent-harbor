@@ -1,0 +1,57 @@
+#+TITLE: Fleet and Campaign Manager plan links to a missing milestone-execution specification
+
+* Issue
+  :PROPERTIES:
+  :status: open -- nonblocking outside finding
+  :recorded: 2026-11-04
+  :observed_in: agent-harbor @ 3b2543e60daf43193726f7baf4c7a02cebfd34bb (origin/agents)
+  :area: milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org
+  :END:
+
+* Observed
+
+  The campaign plan's Introduction/:related_specs: at line 16 links to
+  =../specs/Milestones-Execution.md=. Resolving that file link from the plan's
+  directory names =specs/Milestones-Execution.md=, which does not exist in the
+  synced origin tree or working tree. The same missing name occurs in Spec
+  Changes pointers at lines 81, 424, and 482.
+
+  This is unchanged origin-plan debt found while checking the FM1P status
+  update. The status update did not introduce or repair the reference.
+
+* Expected
+
+  =ah-lib/guides/Spec-Driven-Development.md=, sections Specifications as Wikis
+  and Authoritative Requirements vs. Design, requires explicit cross-links to
+  the canonical governing documents. =ah-lib/specs/Milestones-Files.md=,
+  Introduction Section Properties, defines :related_specs: as links to related
+  specification files. A listed file must resolve so an agent can read the
+  contract before acting. This record does not guess which current document
+  should replace the absent one.
+
+* Evidence
+
+  Measured against origin/agents =3b2543e60daf43193726f7baf4c7a02cebfd34bb=:
+
+  #+begin_example
+  git show origin/agents:milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org
+  git ls-tree origin/agents -- specs/Milestones-Execution.md
+  #+end_example
+
+  The plan contains the link; the tree lookup has no entry. The earlier
+  before/after status check also found exactly this same missing link on both
+  origin and the updated plan. Open issues and available issue history were
+  searched for =Milestones-Execution.md= after syncing; neither search found
+  an existing issue. Search and exact line receipts are retained in the
+  workspace's =.repro/fm1-outside-issues-20261104T061347Z/=.
+
+* Suggested direction
+
+  Identify the canonical execution contract, then reconcile all four affected
+  references without changing the campaign's product requirements. No plan or
+  specification reference was changed in this reporting task.
+
+* Related
+
+  - [[file:../milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org][Fleet and Campaign Manager plan]]
+  - [[file:../ah-lib/guides/Spec-Driven-Development.md][Spec-driven development]]

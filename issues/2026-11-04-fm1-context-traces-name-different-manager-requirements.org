@@ -1,0 +1,65 @@
+#+TITLE: FM1 context traces name different Manager requirements
+
+* Issue
+  :PROPERTIES:
+  :status: open -- nonblocking outside finding
+  :recorded: 2026-11-04
+  :observed_in: agent-harbor @ 3b2543e60daf43193726f7baf4c7a02cebfd34bb (origin/agents)
+  :area: milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org, specs/Manager-Agent.md
+  :END:
+
+* Observed
+
+  The campaign Introduction maps FM1's Workspace Index, Manager Journal lint,
+  and configuration work to FM-AREQ12 and FM-AREQ15 at line 24. FM1's own
+  description repeats those IDs for bootstrap-index at line 167.
+
+  The current authoritative requirement headings in =specs/Manager-Agent.md=
+  identify different outcomes:
+
+  - Line 119: =FM-AREQ12: The inbox is navigation, not a screen=.
+  - Line 137: =FM-AREQ15: Specs describe the product, not one operator's fleet=.
+  - Line 186: =FM-AREQ22: Unified three-part Manager context (Workspace Index, Manager Behavior Files, Manager Journal)=.
+
+  The context outcome has an explicit current requirement, while the plan's
+  trace labels present 12/15 as that context work's requirement pointers. This
+  record does not decide the complete set of requirements that FM1 should
+  serve or assert that cross-cutting requirements can never apply.
+
+* Expected
+
+  =ah-lib/guides/Spec-Driven-Development.md=, Authoritative Requirements vs.
+  Design, requires significant design to name the requirements it serves and
+  gives each requirement a stable, greppable identity. The current
+  =specs/Manager-Agent.md= headings determine what each cited ID means.
+  Trace references must be reconciled against those outcomes; renumbering the
+  authoritative requirements or changing product intent is not a trace fix.
+
+* Evidence
+
+  Both files were inspected from the same synced origin/agents revision
+  =3b2543e60daf43193726f7baf4c7a02cebfd34bb=. Reproduce the relevant spans with:
+
+  #+begin_example
+  git show origin/agents:milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org
+  git show origin/agents:specs/Manager-Agent.md
+  #+end_example
+
+  Open records and available issue history were searched for stale FM1 traces,
+  FM1/AREQ12 combinations, and the paired FM-AREQ12/FM-AREQ15 references. No
+  existing record was found. Exact source spans and search outputs are retained
+  in =.repro/fm1-outside-issues-20261104T061347Z/dedup-and-origin-evidence.json=
+  at the workspace root.
+
+* Suggested direction
+
+  Audit the affected FM1 trace spans against the current authoritative
+  outcomes, then correct references with the campaign owner. Do not perform a
+  guessed global renumbering. This reporting task changes neither the plan
+  references nor the requirements.
+
+* Related
+
+  - [[file:../milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org][Fleet and Campaign Manager plan]]
+  - [[file:../specs/Manager-Agent.md][Manager Agent requirements]]
+  - [[file:../ah-lib/guides/Spec-Driven-Development.md][Spec-driven development]]
