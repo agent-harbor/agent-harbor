@@ -33,8 +33,9 @@ use anyhow::{Context, Result};
 #[path = "common/fleet_connect_harness.rs"]
 mod fleet_connect_harness;
 use fleet_connect_harness::{
-    ENROLL_TIMEOUT, READY_TIMEOUT, TestLog, UserHost, canonical_root, server_db, spawn_user_daemon,
-    start_auth_proxy, start_platform, wait_for_claimed_gateway, wait_for_pid_file, wait_until,
+    ENROLL_TIMEOUT, READY_TIMEOUT, TestLog, UserHost, canonical_root, server_db,
+    spawn_user_daemon_with, start_auth_proxy, start_platform, wait_for_claimed_gateway,
+    wait_for_pid_file, wait_until,
 };
 
 /// The subdirectory under `target/test-logs/ah-cli/` this suite's logs land in.
@@ -83,16 +84,36 @@ impl Drop for DaemonPidGuard {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn idle_daemon_without_enrollment_exits_after_configured_timeout() -> Result<()> {
-    let mut log = TestLog::create(
-        SUITE,
+    idle_daemon_exits(
         "idle_daemon_without_enrollment_exits_after_configured_timeout",
-    )?;
+        &[],
+    )
+    .await
+}
+
+/// The VM-session path (`ah agent start` launching a VM session with no
+/// daemon up) starts the same per-user daemon with a fleet listener. With no
+/// VM and no executor connected to it, it idles out like any other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn idle_daemon_with_a_fleet_listener_and_no_executor_exits() -> Result<()> {
+    idle_daemon_exits(
+        "idle_daemon_with_a_fleet_listener_and_no_executor_exits",
+        &["--fleet-listen", "127.0.0.1:0", "--rest-port", "0"],
+    )
+    .await
+}
+
+/// Start the per-user daemon with `extra` flags and no enrollment, and check
+/// that it exits once its window has passed.
+async fn idle_daemon_exits(test_name: &str, extra: &[&str]) -> Result<()> {
+    let mut log = TestLog::create(SUITE, test_name)?;
     let tmp = tempfile::tempdir().context("create tempdir")?;
     let root = canonical_root(&tmp)?;
     let user = UserHost::new(&root)?;
     configure_idle_timeout(&user, IDLE_TIMEOUT_SECS, &mut log)?;
 
-    let mut daemon = spawn_user_daemon(&user, &mut log).await?;
+    let mut daemon = spawn_user_daemon_with(&user, &mut log, extra).await?;
     let ready_at = Instant::now();
     let pid = wait_for_pid_file(&user.pid_file, READY_TIMEOUT, false)
         .await

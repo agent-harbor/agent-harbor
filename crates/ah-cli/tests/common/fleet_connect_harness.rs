@@ -1104,6 +1104,17 @@ pub fn signal_daemon_stop(user: &UserHost) -> Result<u32> {
 ///   fleet-reconciliation step, so a PID-file wait returns while the fleet work
 ///   is still unstarted and any assertion made against it races.
 pub async fn spawn_user_daemon(user: &UserHost, log: &mut TestLog) -> Result<ChildGuard> {
+    spawn_user_daemon_with(user, log, &[]).await
+}
+
+/// [`spawn_user_daemon`] with `extra` appended to the production argv, for a
+/// daemon some other path starts with more flags (the VM-session path adds
+/// `--fleet-listen`).
+pub async fn spawn_user_daemon_with(
+    user: &UserHost,
+    log: &mut TestLog,
+    extra: &[&str],
+) -> Result<ChildGuard> {
     let readiness = ah_ipc::ReadinessChannel::new().context("create the readiness channel")?;
     let daemon = ChildGuard(Some(
         user.command()
@@ -1113,6 +1124,7 @@ pub async fn spawn_user_daemon(user: &UserHost, log: &mut TestLog) -> Result<Chi
             .arg("--acp-uds")
             .arg(user.home.join("daemon-acp.sock"))
             .arg("--no-access-point-loop")
+            .args(extra)
             .stdout(log.stdio()?)
             .stderr(log.stdio()?)
             .spawn()

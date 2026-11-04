@@ -3297,13 +3297,13 @@ impl AccessPointArgs {
     /// idle shutdown_).
     ///
     /// The per-user daemon (`--no-access-point-loop`) does, after
-    /// `--idle-timeout` or `daemon.idle-timeout-secs`. A process that hosts the
-    /// fleet listener (the full server, or a daemon started with
-    /// `--fleet-listen`) does not: its work arrives over the fleet transport,
-    /// which no idle timer observes. An `--idle-timeout` given to one is
+    /// `--idle-timeout` or `daemon.idle-timeout-secs`, with or without
+    /// `--fleet-listen` (the VM-session path adds it); a tracked executor on
+    /// its fleet listener holds it up instead. Only the full server, the fleet
+    /// access point, never idles out, and an `--idle-timeout` given to it is
     /// reported as ignored rather than silently dropped.
     fn idle_shutdown_policy(&self) -> crate::daemon::idle::IdleShutdownPolicy {
-        if self.no_access_point_loop && self.fleet_listen.is_none() {
+        if self.no_access_point_loop {
             return crate::daemon::idle::IdleShutdownPolicy::PerUserDaemon {
                 timeout_override_secs: self.idle_timeout,
             };
@@ -3311,8 +3311,8 @@ impl AccessPointArgs {
         if let Some(secs) = self.idle_timeout {
             warn!(
                 idle_timeout_secs = secs,
-                "--idle-timeout is ignored: a server hosting the fleet listener never \
-                 idles out"
+                "--idle-timeout is ignored without --no-access-point-loop: the full server \
+                 never idles out"
             );
         }
         crate::daemon::idle::IdleShutdownPolicy::Never
@@ -7645,9 +7645,9 @@ mod tests {
         }
     }
 
-    /// A process hosting the fleet listener never idles out, whatever
-    /// `--idle-timeout` says; the per-user daemon (`--no-access-point-loop`)
-    /// takes the flag as its override, and without it reads
+    /// The full server never idles out, whatever `--idle-timeout` says; the
+    /// per-user daemon (`--no-access-point-loop`, with or without a fleet
+    /// listener) takes the flag as its override, and without it reads
     /// `daemon.idle-timeout-secs`.
     #[test]
     #[serial_test::parallel(env)]
@@ -7672,8 +7672,9 @@ mod tests {
                 timeout_override_secs: Some(5)
             }
         );
-        // A daemon that hosts the fleet listener serves executors over QUIC,
-        // which no idle timer sees, so it is a server here.
+        // The VM-session path starts the per-user daemon with a fleet
+        // listener; it is still the per-user daemon and still idles out (its
+        // tracked executors hold it instead).
         assert_eq!(
             policy(&[
                 "--no-access-point-loop",
@@ -7682,7 +7683,9 @@ mod tests {
                 "--idle-timeout",
                 "5"
             ]),
-            IdleShutdownPolicy::Never
+            IdleShutdownPolicy::PerUserDaemon {
+                timeout_override_secs: Some(5)
+            }
         );
     }
 

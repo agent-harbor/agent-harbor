@@ -27,11 +27,15 @@ use async_trait::async_trait;
 /// pool without a revocation recovery treats as terminal.
 struct FailingConnector {
     revoked: bool,
+    /// How long each dial takes before it fails, so a test can observe the
+    /// enrollment while its first attempt is still in flight.
+    dial_time: Duration,
 }
 
 #[async_trait]
 impl Connector for FailingConnector {
     async fn connect(&self, _entry: &EnrollmentEntry) -> anyhow::Result<quinn::Connection> {
+        tokio::time::sleep(self.dial_time).await;
         anyhow::bail!("stub connector: the server is not there")
     }
 
@@ -62,8 +66,8 @@ fn auto_entry(name: &str) -> EnrollmentEntry {
     }
 }
 
-async fn pool_with(revoked: bool, name: &str) -> EnrollmentPool {
-    let config = PoolConfig::new(Arc::new(FailingConnector { revoked }))
+async fn pool_with(revoked: bool, dial_time: Duration, name: &str) -> EnrollmentPool {
+    let config = PoolConfig::new(Arc::new(FailingConnector { revoked, dial_time }))
         .with_backoff(BackoffPolicy::tight_for_tests())
         .with_heartbeat(HeartbeatPolicy::tight_for_tests());
     let pool = EnrollmentPool::new(config);
@@ -92,6 +96,7 @@ async fn becomes(pool: &EnrollmentPool, expected: bool, within: Duration) -> boo
 async fn an_empty_pool_holds_nothing() {
     let pool = EnrollmentPool::new(PoolConfig::new(Arc::new(FailingConnector {
         revoked: false,
+        dial_time: Duration::ZERO,
     })));
     assert!(!pool.has_active_enrollment().await);
 }
@@ -101,7 +106,7 @@ async fn an_empty_pool_holds_nothing() {
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::parallel(env)]
 async fn a_retrying_enrollment_holds_until_it_is_paused() {
-    let pool = pool_with(false, "retrying").await;
+    let pool = pool_with(false, Duration::ZERO, "retrying").await;
     // Several tight-backoff rounds: still retrying, still holding.
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(
@@ -123,7 +128,14 @@ async fn a_retrying_enrollment_holds_until_it_is_paused() {
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::parallel(env)]
 async fn a_terminal_enrollment_does_not_hold() {
-    let pool = pool_with(true, "terminal").await;
+    // The first dial takes a second, so the enrollment is observed while its
+    // loop still runs: it holds then, which is what makes the release below
+    // the loop ending and not an enrollment that never held.
+    let pool = pool_with(true, Duration::from_secs(1), "terminal").await;
+    assert!(
+        pool.has_active_enrollment().await,
+        "an enrollment whose first dial is still in flight holds the daemon up"
+    );
     assert!(
         becomes(&pool, false, Duration::from_secs(10)).await,
         "an enrollment whose loop has ended must not hold the daemon up forever"

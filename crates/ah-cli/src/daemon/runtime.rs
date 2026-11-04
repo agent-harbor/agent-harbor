@@ -1225,6 +1225,12 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // idle timer: they end with the daemon. `None` without a REST server.
     let mut idle_session_controller: Option<Arc<dyn ah_rest_server::dependencies::TaskController>> =
         None;
+    // The executors this daemon's fleet listener and REST stack track (the
+    // VM-session path starts it with `--fleet-listen`). Fleet traffic never
+    // touches the IPC sockets or the REST middleware, so a tracked executor
+    // holds the idle timer itself. The REST stack's registry is the shared one
+    // when the caller passed one in, and its own otherwise.
+    let mut idle_executor_presence = executor_presence.clone();
     // Every IPC connection and REST request is recorded here; the idle
     // watcher (Phase 5) reads it (Auto-Daemonization.md §_Activity and idle
     // shutdown_).
@@ -2456,6 +2462,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         direct_upstream_state = Some(state.clone());
         local_session_store = Some(Arc::clone(&state.session_store));
         idle_session_controller = state.task_controller.clone();
+        idle_executor_presence = Some(state.executor_presence.clone());
         startup.step("constructing the REST server");
         let server = ah_rest_server::Server::with_state(server_config, state)
             .await
@@ -3200,11 +3207,23 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     };
     // The idle watcher (Auto-Daemonization.md §_Activity and idle shutdown_).
     // Open connections and requests are read from `activity`; the holds are
-    // the rest of "not idle": a running session this daemon's REST executor
-    // launched, and an active fleet enrollment ("Enrolled stays up", product
+    // the rest of "not idle": an executor its fleet listener tracks, a running
+    // session this daemon's REST executor launched, and an active fleet
+    // enrollment ("Enrolled stays up", product
     // owner decision of 2026-11-04). A paused enrollment, or one whose loop has
     // ended for good, does not hold.
-    let mut idle_holds: Vec<crate::daemon::idle::IdleHold> = Vec::with_capacity(2);
+    let mut idle_holds: Vec<crate::daemon::idle::IdleHold> = Vec::with_capacity(3);
+    if let Some(presence) = idle_executor_presence.take() {
+        idle_holds.push(crate::daemon::idle::idle_hold(move || {
+            let presence = presence.clone();
+            async move {
+                presence
+                    .has_unreaped_executor()
+                    .await
+                    .then_some("an executor connected to the fleet listener")
+            }
+        }));
+    }
     if let Some(controller) = idle_session_controller.take() {
         idle_holds.push(crate::daemon::idle::idle_hold(move || {
             let controller = controller.clone();
