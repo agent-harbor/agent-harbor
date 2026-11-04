@@ -150,9 +150,11 @@ The design that serves these requirements is
 
 Every session that runs on this machine — including one launched directly
 from a terminal (`ah claude`, …) — reports only to this machine's
-automatically launched daemon. The daemon makes the session known to each
-upstream server this machine is connected to and streams its events there,
-over the daemon's one connection per server. No session process opens a
+automatically launched daemon. The daemon makes the session known to the
+upstream server the session is routed to and streams its events there, over
+the daemon's one connection per server. Which server that is, is
+[Session-Routing.md](Session-Routing.md)'s (☐ planned; today the daemon
+registers each session with every connected server). No session process opens a
 connection of its own to an upstream server, and none needs the user to have
 run an interactive `ah login`.
 
@@ -210,16 +212,20 @@ that is down, slow or refusing; the daemon reconnects in the background.
 
 ### AD-AREQ5: Several upstream servers are served alike
 
-✗ Not met.
+✗ Not met. ☐ The routing sentence below is a planned change
+([Session-Routing.md](Session-Routing.md)).
 
 When this machine is connected to more than one upstream server, AD-AREQ1 to
 AD-AREQ4 hold for each of them independently: one server being down, slow or
-refusing delays nothing that goes to another.
+refusing delays nothing that goes to another. Each session goes to the one
+server it is routed to ([Session-Routing.md](Session-Routing.md)), and the
+daemon shows the sessions of every server (SR-AREQ3).
 
 - _Rationale:_ the operator expects one upstream typically, but more are
   allowed ("there could be more").
-- _Observed:_ with two servers configured and one of them stopped, a direct
-  launch reaches the live one at once and the stopped one after it is back.
+- _Observed:_ with two servers configured and one of them stopped, a session
+  routed to the live one reaches it at once, and one routed to the stopped
+  one reaches it after it is back.
 
 ### AD-AREQ6: The server's record of a session identifies it without its working directory
 
@@ -1199,6 +1205,9 @@ AD-AREQ5):
    item 1) when the connection is live — at once, or when it comes back.
    A server added to the catalog while the session runs is owed it from
    then on, as if it had been connected when the session registered.
+   ☐ Planned change ([Session-Routing.md](Session-Routing.md)): the session
+   is owed to the one server it is routed to, from the moment it is routed;
+   a server added later is not owed sessions routed elsewhere.
    The registration precedes the session's first upload to that server.
    A server that answers an upload for the session as unknown gets the
    registration again rather than ending the session's upload. The

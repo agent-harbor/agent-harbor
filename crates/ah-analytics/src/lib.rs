@@ -24,6 +24,8 @@
 //!   CPU-vs-wait-seconds where `delayacct` is available.
 //! - [`wait_time`] — agent wait time decomposed into model-wait vs proxy-wait
 //!   from captured request start/latency + structured proxy wait durations.
+//! - [`badge`] — public-telemetry-badge derivations: session-attributed Git
+//!   throughput (commits, PRs, LOC, workspace inventory) and deep research.
 //! - [`feedback`] — human response time to feedback requests (per-request
 //!   latency + response rate, excluding Manager-resolved and non-responses).
 //!
@@ -43,6 +45,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
 pub mod activity;
+pub mod badge;
 pub mod cost;
 pub mod cpu_io;
 pub mod feedback;
@@ -64,6 +67,7 @@ pub enum AnalyticsError {
 }
 
 pub use activity::{Interval, SessionActivity, reconstruct};
+pub use badge::{DeepResearchDerivation, GitThroughputDerivation};
 pub use cost::{
     AccountCostReport, AvoidableMiss, RequestCostReport, SessionCostReport, session_cost_report,
 };

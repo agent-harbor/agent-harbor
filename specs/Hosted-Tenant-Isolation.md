@@ -772,6 +772,65 @@ command id, and terminal updates converge. A session whose task was cancelled,
 or which itself ended `cancelled` or `stopped`, has its command cancelled
 instead.
 
+### Assembled prompts
+
+A placed agent session gets the prompt Agent Harbor assembles for its role
+([Enabled-Practices.md → Prompt assembly](Enabled-Practices.md#prompt-assembly))
+exactly as a session the server's own executor runs: the server assembles it
+through the same function (`crate::session_prompt`), records it in
+`session_prompt_snapshots`, and the executor delivers it to the agent
+unchanged. Assembly happens once, when the session is placed
+(`hosted_placement::place_session`), before its row exists: from the request
+that creates it — a task request's Extension selection, its per-role
+selections (`extras.roles.<role>`) included, is consumed there and kept
+nowhere in memory — at the configuration scope the session will have (its
+organization, team, workspace and repository), or from its parent's recorded
+snapshot for a sub-session and its parent's snapshot for a fork. The snapshot
+is recorded in the same signed transaction that writes the session's row, its
+launch parameters and its placement, so no placement exists without its
+prompt. Every dispatch — the first, or one a replica recovers after a restart
+— reads that row and sends it in the command as `ExecuteAgent`'s
+`prompt_snapshot` (the JSON document, instruction text and never a
+credential), not in the request the assignment stores, and assembles nothing.
+An assembly failure refuses the creating request (`422`, naming the reason)
+and nothing is placed.
+
+An executor built before the field would ignore it and run the agent without
+its instructions. So a session whose role is a built-in one is placed only on
+an executor that advertises `sessions.prompt_snapshot`
+([Executor-Enrollment.md §6.8](Executor-Enrollment.md#68-capability-advertisement)),
+on every path above that places agent work (`POST /api/v1/tasks` with engine
+`native`, `POST /api/v1/sessions`, `POST .../sub-sessions` and task-graph
+nodes); nothing qualifying is the path's usual refusal, naming the capability.
+A role the deployment configured itself is known only once the prompt is
+assembled, so placement then checks that the chosen executor advertises the
+capability and refuses (`409`, naming it) otherwise; every dispatch checks it
+again before it sends the snapshot, and fails the session if the executor no
+longer advertises it. The executor refuses a snapshot it cannot verify
+(`prompt_snapshot_refused`) before anything runs. The `manager-harness` agent
+receives none.
+
+Resumes reuse the snapshot. The continuation of an archived session that a
+single-user hub places on an enrolled executor
+(`POST /api/v1/sessions/{id}/continuations/launch`,
+[Fleet-Session-Archive.md §5](Fleet-Session-Archive.md)) records its source's
+snapshot byte for byte when it is placed, and its `ResumeAgent` carries it in
+`prompt_snapshot`; when the source has one, the continuation is placed only on
+an executor that advertises `sessions.prompt_snapshot`. The executor applies
+the system text again on the agent's own system-prompt channel (Claude Code's
+`--append-system-prompt` or `--system-prompt`), which is not part of the
+transcript it resumes; what rode the source's first user turn (the task
+fragments, and the system text of an agent with no such channel) is in that
+transcript already, and is not repeated. A native session resumed in place
+(`POST /api/v1/native-sessions/resume`, FSA7b) was never recorded by the hub,
+so it has no snapshot and its `ResumeAgent` carries none (an executor refuses
+one that does): Agent Harbor adds no prompt to it, and the resumed run has only
+what the agent's own resume restores from its store.
+
+`session_prompt_snapshots` is a request-signed tenant relation on hosted
+PostgreSQL: forced row-level security keyed by `org_id`, SELECT and INSERT for
+the request login, nothing for either worker.
+
 ### Engines
 
 `manager-harness` is placed like `native`. The executor runs the harness as

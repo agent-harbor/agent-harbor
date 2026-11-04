@@ -1413,6 +1413,13 @@ async fn admit_sub_session(
             hosted_workflow_pin(stored).as_deref(),
             hosted_script_interpreter(stored),
         ));
+    } else if hosted {
+        // An agent session whose role the server assembles a prompt for runs
+        // only on an executor that delivers it (Enabled-Practices EP2).
+        required_features.extend(crate::hosted_placement::prompt_snapshot_requirements(
+            &labels,
+            &agent.agent.software.to_string(),
+        ));
     }
     // Fleet Connect M1 §2.4.5: WHOSE work this is. A self-enrolled machine is
     // owner-scoped — "placement only considers it for sessions whose requesting
@@ -1739,6 +1746,8 @@ async fn admit_sub_session(
                         team: owning_team.clone(),
                         executor_id: executor_id.clone(),
                         request: execute,
+                        extras_request: None,
+                        workspace_uid: None,
                     },
                 ))
                 .await?,

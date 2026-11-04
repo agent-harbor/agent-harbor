@@ -381,9 +381,19 @@ async fn run() -> Result<()> {
 
     // The configured `fs-snapshots` value (files, `AH_FS_SNAPSHOTS`, the global
     // flag) is one of the two opt-ins to continuous snapshots; launches and
-    // `ah agent fs snapshot` read it from here.
+    // `ah agent fs snapshot` read it from here. Not the merged value: the flags
+    // layer carries every launcher's propagated `--fs-snapshots auto` default,
+    // which would mask the configuration
+    // (`continuous_snapshots::opt_in_selector_from_layers`).
     ah_cli::continuous_snapshots::set_configured_fs_snapshots(
-        config_result.config.fs_snapshots().provider.clone(),
+        ah_cli::continuous_snapshots::opt_in_selector_from_layers(
+            config_result
+                .provenance
+                .changes
+                .get("fs-snapshots")
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+        ),
     );
 
     // Resolve the effective static-syscall-interception method (CLI > env >

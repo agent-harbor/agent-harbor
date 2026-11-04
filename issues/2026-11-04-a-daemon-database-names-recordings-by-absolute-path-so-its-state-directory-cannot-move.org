@@ -1,0 +1,53 @@
+#+TITLE: A daemon's database names its recordings by absolute path, so its state directory cannot be moved
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-04
+  :observed_in: the fleet hub on macbook-2012 (ah 03fbvq7y, AH_HOME under /home/zahary/.local/share/agent-harbor-oss-demo/home), read-only scan of its daemon.sqlite; code at agents @ 0f0854de6
+  :area: =crates/ah-local-db= (=recordings_index.events_ahr_path=, =chat_sessions.ahr_path=); =crates/ah-rest-server/src/handlers/sessions.rs= =recordings_index_material_exists=
+  :END:
+
+* Observed
+
+  Moving the hub's state from a home directory to =/var/lib/agent-harbor-hub=
+  (the fleet-hub NixOS module's =stateDir=) requires rewriting rows of its
+  database. Every recording row stores the absolute path of its =events.ahr=
+  under the AH_HOME the daemon had when it wrote it: on the hub, 541 rows of
+  =recordings_index.events_ahr_path= and 392 of =chat_sessions.ahr_path=
+  start with the old AH_HOME.
+
+  =recordings_index_material_exists= (=handlers/sessions.rs:2030=) compares
+  the stored path with =events_ahr_path(recordings_dir, session_id)= for the
+  current recordings directory. After a move every old row compares unequal,
+  so their sessions read as having no recording material, although the files
+  are present under the new directory.
+
+* Expected
+
+  A daemon's state directory is one relocatable unit: the fleet-hub module
+  documents =stateDir= as "Back this directory up", which implies it can be
+  restored elsewhere. Paths inside it should be stored relative to it, or
+  resolved from the session id and the current recordings directory, as the
+  event reader already does (=ahr_events.rs= uses =events_ahr_path(&self.recordings_dir, …)=).
+
+* Evidence
+
+  - Read-only scan of the hub's database (=sqlite3 -readonly=, counting text
+    cells that name the old home): the two columns above, plus executor-side
+    workspace paths in =sessions=, =tasks=, =commands= and similar, which
+    rightly name the executor's own paths.
+  - =recordings_index_material_exists=: =row.events_ahr_path == expected_events_path.to_string_lossy()=.
+
+* Suggested direction
+
+  Compare by session id under the current recordings directory, and store
+  the recording path relative to the recordings directory (with a migration
+  that rewrites existing rows that sit under the daemon's own recordings
+  directory). Until then, metacraft-labs/infra's one-time hub import
+  rewrites the two columns when it moves the hub's state.
+
+* Related
+
+  - metacraft-labs/infra =machines/server/macbook-2012/fleet-hub.nix=
+    (=ah-fleet-hub-import=), which moves the hub to the fleet-hub module.

@@ -29,6 +29,11 @@ const BOLD_UNSELECTED_BUTTONS: bool = false;
 const CARD_HORIZONTAL_PADDING: u16 = 0;
 /// Minimum segment width for floating control boxes.
 const MIN_SEGMENT_WIDTH: usize = 3;
+/// The fewest rows a draft card draws in: its top border, its shortest text
+/// area and its action bar. An area with fewer rows draws nothing.
+pub const DRAFT_CARD_MIN_HEIGHT: u16 = TASK_ENTRY_TOP_BORDER_HEIGHT
+    + TASK_ENTRY_BOTTOM_STACK_HEIGHT
+    + MIN_TEXTAREA_VISIBLE_LINES as u16;
 
 // ============================================================================
 // HELPER FUNCTIONS
@@ -39,10 +44,10 @@ const MIN_SEGMENT_WIDTH: usize = 3;
 /// Advances the column cursor by the **display width** of each character
 /// (via `UnicodeWidthChar`), not by 1 per `char`. This correctly positions
 /// cells after wide characters (CJK, emoji, box-drawing with ambiguous width).
-fn draw_string_at(frame: &mut Frame, x: u16, y: u16, s: &str, color: ratatui::style::Color) {
+fn draw_string_at(buf: &mut Buffer, x: u16, y: u16, s: &str, color: ratatui::style::Color) {
     let mut col = x;
     for ch in s.chars() {
-        if let Some(cell) = frame.buffer_mut().cell_mut((col, y)) {
+        if let Some(cell) = buf.cell_mut((col, y)) {
             cell.set_char(ch);
             cell.set_fg(color);
         }
@@ -487,6 +492,17 @@ pub fn render_draft_card(
     render_draft_card_with_visibility(frame, area, card, theme, is_selected, true, true)
 }
 
+/// [`render_draft_card`], drawn into a buffer instead of a frame.
+pub fn render_draft_card_in(
+    buf: &mut Buffer,
+    area: Rect,
+    card: &TaskEntryViewModel,
+    theme: &Theme,
+    is_selected: bool,
+) -> DraftCardLayout {
+    render_draft_card_with_visibility_in(buf, area, card, theme, is_selected, true, true)
+}
+
 /// Render a draft card with optional visibility for branch/options controls.
 pub fn render_draft_card_with_visibility(
     frame: &mut Frame<'_>,
@@ -497,10 +513,29 @@ pub fn render_draft_card_with_visibility(
     show_branch_selector: bool,
     show_advanced_options_button: bool,
 ) -> DraftCardLayout {
-    let min_height = TASK_ENTRY_TOP_BORDER_HEIGHT
-        + TASK_ENTRY_BOTTOM_STACK_HEIGHT
-        + MIN_TEXTAREA_VISIBLE_LINES as u16;
-    if area.height < min_height {
+    render_draft_card_with_visibility_in(
+        frame.buffer_mut(),
+        area,
+        card,
+        theme,
+        is_selected,
+        show_branch_selector,
+        show_advanced_options_button,
+    )
+}
+
+/// [`render_draft_card_with_visibility`], drawn into a buffer instead of a
+/// frame.
+fn render_draft_card_with_visibility_in(
+    buf: &mut Buffer,
+    area: Rect,
+    card: &TaskEntryViewModel,
+    theme: &Theme,
+    is_selected: bool,
+    show_branch_selector: bool,
+    show_advanced_options_button: bool,
+) -> DraftCardLayout {
+    if area.height < DRAFT_CARD_MIN_HEIGHT {
         return DraftCardLayout {
             textarea: area,
             arena_mode_button: Rect::default(),
@@ -513,8 +548,8 @@ pub fn render_draft_card_with_visibility(
         };
     }
 
-    frame.render_widget(Clear, area);
-    frame.render_widget(Block::default().style(Style::default().bg(theme.bg)), area);
+    Clear.render(area, buf);
+    Block::default().style(Style::default().bg(theme.bg)).render(area, buf);
 
     let border_color = if is_selected {
         theme.border_focused
@@ -541,15 +576,15 @@ pub fn render_draft_card_with_visibility(
     // Top: "  "
     // Mid: "╭─"
     // Bot: "│ "
-    draw_string_at(frame, x, top_y, "  ", border_fg);
-    draw_string_at(frame, x, main_y, "╭─", border_fg);
-    draw_string_at(frame, x, bottom_y, "│ ", border_fg);
+    draw_string_at(buf, x, top_y, "  ", border_fg);
+    draw_string_at(buf, x, main_y, "╭─", border_fg);
+    draw_string_at(buf, x, bottom_y, "│ ", border_fg);
     x += 2;
 
     // 2) Title box ("New Task")
     let title_label = "New Task";
-    let title_width = super::title_box::render_title_box_three_lines(
-        frame,
+    let title_width = super::title_box::render_title_box_three_lines_in(
+        buf,
         x,
         top_y,
         title_label,
@@ -560,18 +595,18 @@ pub fn render_draft_card_with_visibility(
 
     // 3) Rest of top border to the right edge
     let remaining = w.saturating_sub((x - area.x) as usize).saturating_sub(pad_right + 1);
-    draw_string_at(frame, x, top_y, &" ".repeat(remaining), border_fg);
-    draw_string_at(frame, x, main_y, &"─".repeat(remaining), border_fg);
-    draw_string_at(frame, x, bottom_y, &" ".repeat(remaining), border_fg);
+    draw_string_at(buf, x, top_y, &" ".repeat(remaining), border_fg);
+    draw_string_at(buf, x, main_y, &"─".repeat(remaining), border_fg);
+    draw_string_at(buf, x, bottom_y, &" ".repeat(remaining), border_fg);
     x += remaining as u16;
 
     // 4) Closing corner
     // Top: " "
     // Mid: "╮"
     // Bot: "│"
-    draw_string_at(frame, x, top_y, " ", border_fg);
-    draw_string_at(frame, x, main_y, "╮", border_fg);
-    draw_string_at(frame, x, bottom_y, "│", border_fg);
+    draw_string_at(buf, x, top_y, " ", border_fg);
+    draw_string_at(buf, x, main_y, "╮", border_fg);
+    draw_string_at(buf, x, bottom_y, "│", border_fg);
 
     // Body area (textarea)
     let body_height = area
@@ -584,13 +619,11 @@ pub fn render_draft_card_with_visibility(
         height: body_height,
     };
 
-    frame.render_widget(
-        Block::default()
-            .borders(Borders::LEFT | Borders::RIGHT)
-            .border_style(border_style)
-            .style(Style::default().bg(theme.bg)),
-        body_area,
-    );
+    Block::default()
+        .borders(Borders::LEFT | Borders::RIGHT)
+        .border_style(border_style)
+        .style(Style::default().bg(theme.bg))
+        .render(body_area, buf);
 
     let content_area = Rect {
         x: body_area.x + 2, // border + inner padding
@@ -598,7 +631,7 @@ pub fn render_draft_card_with_visibility(
         width: body_area.width.saturating_sub(4),
         height: body_area.height,
     };
-    frame.render_widget(&card.description, content_area);
+    Widget::render(&card.description, content_area, buf);
 
     // Floating control boxes
     let (left_segments, arena_idx, repo_idx, branch_idx, model_idx, opponent_model_idx) =
@@ -651,15 +684,13 @@ pub fn render_draft_card_with_visibility(
         width: area.width,
         height: TASK_ENTRY_BOTTOM_STACK_HEIGHT,
     };
-    frame.render_widget(
-        Paragraph::new(Text::from(vec![
-            Line::from(line0),
-            Line::from(line1),
-            Line::from(line2),
-        ]))
-        .style(Style::default().bg(theme.bg)),
-        bottom_area,
-    );
+    Paragraph::new(Text::from(vec![
+        Line::from(line0),
+        Line::from(line1),
+        Line::from(line2),
+    ]))
+    .style(Style::default().bg(theme.bg))
+    .render(bottom_area, buf);
 
     // Hit-test rectangles (middle line of the stack)
     let buttons_y = bottom_area.y + 1;

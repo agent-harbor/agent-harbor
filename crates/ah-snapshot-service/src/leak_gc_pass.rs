@@ -17,7 +17,7 @@
 //!   snapshots are taken by short-lived hook processes of launches that never
 //!   start the `ah` daemon (an in-place, unsandboxed `ah claude`), so a GC that
 //!   ran only in the daemon collected nothing on such hosts
-//!   (`issues/2026-10-31-a-launch-with-fs-snapshots-disable-snapshots-the-whole-home-dataset-on-every-tool-call.org`).
+//!   (milestone HSL1, `milestones/2026-11-02-Host-Home-Snapshot-Leak.milestones.org`).
 //!
 //! Spec: `specs/Task-Resource-Management.md` § "Owner death and the leak GC".
 

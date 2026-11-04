@@ -341,6 +341,16 @@
       description: Added in M3. Verifies that a template directory that is a symlink leaving the workspace is refused and nothing is written through it
       status: passed
 
+    - test_name: test_workspace_init_refuses_managed_paths_symlinked_out_of_the_workspace
+      file: crates/ah-cli/src/workspace_cmd.rs
+      description: Added in M3 follow-up. Verifies that .agents, .agents/workspace.toml and .ah-workspace (a symlink leaving the workspace, and a dangling .ah-workspace) are refused by the dry run and the real run before any write, leaving the workspace and the link target untouched
+      status: passed
+
+    - test_name: test_workspace_init_accepts_a_managed_path_symlinked_inside_the_workspace
+      file: crates/ah-cli/src/workspace_cmd.rs
+      description: Added in M3 follow-up. Verifies that a .agents symlink that stays inside the workspace is accepted, matching the template-directory rule
+      status: passed
+
     - test_name: test_workspace_init_without_template_creates_only_the_marker
       file: crates/ah-cli/src/workspace_cmd.rs
       description: Added in M3. Verifies that ah workspace init without --template creates only .ah-workspace, once, and keeps an existing one
@@ -450,7 +460,7 @@
 *** Spec Changes
     - spec: specs/Workspace-Templates.md
       sections: CLI Surface and Materialization Semantics (=ah repo init --template= bullet; new "Materialization Details")
-      summary: Records what the materializer writes and decides where the spec was silent - the configuration keys and their sources, merge-by-id semantics and pin refusal, that an unresolved practice or connector is recorded and reported as a setup hint but not enabled, =--set= and =--with= resolution rules, =.ah-workspace= created without an identity or kept untouched, README =create_new= semantics, and symlink refusal.
+      summary: Records what the materializer writes and decides where the spec was silent - the configuration keys and their sources, merge-by-id semantics and pin refusal, that an unresolved practice or connector is recorded and reported as a setup hint but not enabled, =--set= and =--with= resolution rules, =.ah-workspace= created without an identity or kept untouched, README =create_new= semantics, and symlink refusal (template directories, =.agents=, =.agents/workspace.toml= and =.ah-workspace=).
       approval: pending human review (agent-proposed amendment; report lists it)
 
     - spec: specs/CLI/workspace.md

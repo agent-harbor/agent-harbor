@@ -96,8 +96,10 @@
 
 * Resolution
 
-  Resolved by 2307a385f0, together with
-  [[file:2026-10-31-a-launch-with-fs-snapshots-disable-snapshots-the-whole-home-dataset-on-every-tool-call.org][2026-10-31-a-launch-with-fs-snapshots-disable-snapshots-the-whole-home-dataset-on-every-tool-call]].
+  Resolved by 2307a385f0, together with the whole-home snapshot leak
+  (=2026-10-31-a-launch-with-fs-snapshots-disable-snapshots-the-whole-home-dataset-on-every-tool-call.org=,
+  closed; see milestone HSL1 in
+  [[file:../milestones/2026-11-02-Host-Home-Snapshot-Leak.milestones.org][2026-11-02-Host-Home-Snapshot-Leak.milestones.org]]).
 
   - The leak GC's retained-snapshot pass also runs after each
     retained-snapshot allocation, at most once per =AH_LEAK_GC_INTERVAL_SECS=

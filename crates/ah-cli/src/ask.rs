@@ -494,6 +494,15 @@ impl AskArgs {
             self.output_multi(&results)?;
         }
 
+        // A deep-research run inside a recorded Agent Harbor session records
+        // its briefs with that session (Public-Telemetry-Badges). Outside a
+        // session there is no recorder, and nothing is recorded.
+        if deep_research {
+            let socket =
+                crate::agent::turn_boundary::recorder_socket(|name| std::env::var(name).ok());
+            record_deep_research_briefs(&results, socket.as_deref(), now_unix_secs()).await;
+        }
+
         // Check if any provider had errors
         let errors: Vec<_> = results.iter().filter(|r| r.error.is_some()).collect();
         if errors.len() == results.len() {
@@ -740,6 +749,66 @@ fn capitalize(s: &str) -> String {
     }
 }
 
+/// How long `ah ask` waits for the recorder to acknowledge one brief.
+const RECORDER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The current Unix time in seconds (0 before the epoch).
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// Record the briefs of a deep-research run with the enclosing session's
+/// recorder (`specs/Public-Telemetry-Badges.md` § "Deep research briefs"):
+/// one `DeepResearchCompleted` notification per provider whose brief
+/// completed — no error, non-empty content — carrying the provider and the
+/// blinded brief id, never the brief. `socket` is the recorder IPC endpoint
+/// the session exports (`None` outside a recorded session, when nothing is
+/// sent). Returns how many briefs the recorder accepted.
+///
+/// Best effort: a recorder that is gone, refuses or does not answer within
+/// [`RECORDER_DEADLINE`] is logged at debug level and never fails the ask,
+/// whose answer the user already has.
+pub(crate) async fn record_deep_research_briefs(
+    results: &[ProviderResult],
+    socket: Option<&std::path::Path>,
+    completed_at: u64,
+) -> usize {
+    let Some(socket) = socket else {
+        debug!("no recorder socket in the environment; deep-research briefs are not recorded");
+        return 0;
+    };
+    let client = ah_recorder::ipc::IpcClient::new(socket.to_path_buf());
+    let mut recorded = 0;
+    for result in results.iter().filter(|r| r.error.is_none() && !r.content.trim().is_empty()) {
+        let provider = ah_badge_attribution::research::provider_for(&result.provider);
+        let brief_id = ah_badge_attribution::research::brief_id(&result.content);
+        match tokio::time::timeout(
+            RECORDER_DEADLINE,
+            client.notify_deep_research_completed(provider, &brief_id, completed_at),
+        )
+        .await
+        {
+            Ok(Ok(response)) if response.is_success() => recorded += 1,
+            Ok(Ok(response)) => debug!(
+                provider = %result.provider,
+                "the recorder refused the deep-research brief: {}",
+                response.error_message().unwrap_or_default()
+            ),
+            Ok(Err(error)) => debug!(
+                provider = %result.provider,
+                "could not record the deep-research brief: {error}"
+            ),
+            Err(_) => debug!(
+                provider = %result.provider,
+                "the recorder did not acknowledge the deep-research brief in time"
+            ),
+        }
+    }
+    recorded
+}
+
 fn parse_boolish_flag(raw: &str) -> std::result::Result<bool, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "true" | "yes" | "y" | "1" | "on" => Ok(true),
@@ -943,5 +1012,103 @@ mod tests {
         )
         .expect("write");
         assert!(dir.path().join("claude--bc.md").exists());
+    }
+
+    /// A deep-research run records each completed brief with its session's
+    /// recorder, over the real recorder IPC socket: the recorder receives the
+    /// provider and the blinded brief id of every provider that answered, and
+    /// nothing for one that failed or returned nothing. The brief text never
+    /// crosses the socket. No mock: a real `IpcServer` stands in for the
+    /// recorder's socket, and the test answers its commands as the recorder
+    /// does.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn deep_research_briefs_are_recorded_with_the_session_recorder() {
+        use ah_rest_api_contract::DeepResearchProvider;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicU64;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("recorder.sock");
+        let (server, mut commands) = ah_recorder::ipc::IpcServer::start(
+            ah_recorder::ipc::IpcServerConfig {
+                socket_path: socket.clone(),
+                daemon_spawner: None,
+            },
+            Arc::new(AtomicU64::new(0)),
+        )
+        .await
+        .expect("start the recorder IPC server");
+        let recorder = tokio::spawn(async move {
+            let mut received = Vec::new();
+            while let Some(command) = commands.recv().await {
+                match command {
+                    ah_recorder::ipc::IpcCommand::DeepResearchCompleted {
+                        provider,
+                        brief_id,
+                        completed_at,
+                        response_tx,
+                    } => {
+                        received.push((provider, brief_id, completed_at));
+                        let _ = response_tx.send(ah_recorder::ipc::Response::success(0, 0, 0));
+                        if received.len() == 2 {
+                            return received;
+                        }
+                    }
+                    other => panic!("only deep-research notifications are sent: {other:?}"),
+                }
+            }
+            received
+        });
+
+        let brief = "Findings: the private roadmap says X.";
+        let results = [
+            ProviderResult {
+                provider: "chatgpt".to_string(),
+                content: brief.to_string(),
+                ..Default::default()
+            },
+            ProviderResult {
+                provider: "grok".to_string(),
+                error: Some("timed out".to_string()),
+                ..Default::default()
+            },
+            ProviderResult {
+                provider: "claude".to_string(),
+                content: "   \n".to_string(),
+                ..Default::default()
+            },
+            ProviderResult {
+                provider: "gemini".to_string(),
+                content: "Second brief".to_string(),
+                ..Default::default()
+            },
+        ];
+        let recorded = record_deep_research_briefs(&results, Some(&socket), 1_700_000_000).await;
+        assert_eq!(recorded, 2, "the two completed briefs, and only those");
+        let received = recorder.await.expect("recorder task");
+        server.shutdown().await;
+        assert_eq!(
+            received,
+            vec![
+                (
+                    DeepResearchProvider::ChatgptPro,
+                    ah_badge_attribution::research::brief_id(brief),
+                    1_700_000_000
+                ),
+                (
+                    DeepResearchProvider::GeminiDeepResearch,
+                    ah_badge_attribution::research::brief_id("Second brief"),
+                    1_700_000_000
+                ),
+            ]
+        );
+        assert!(
+            received.iter().all(|(_, id, _)| !id.contains("roadmap")),
+            "only the blinded id crosses the socket"
+        );
+
+        // Outside a recorded session nothing is sent and nothing fails.
+        assert_eq!(record_deep_research_briefs(&results, None, 1).await, 0);
     }
 }

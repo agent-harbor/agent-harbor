@@ -1987,7 +1987,8 @@ mod tests {
                     out.insert(format!("{rel}/"), Vec::new());
                     walk(&path, root, out);
                 } else {
-                    out.insert(rel, std::fs::read(&path).expect("read"));
+                    // A dangling symlink has no content to compare.
+                    out.insert(rel, std::fs::read(&path).unwrap_or_default());
                 }
             }
         }
@@ -2666,6 +2667,84 @@ mod tests {
             "nothing written through the link"
         );
         assert!(!dir.path().join(".agents").exists());
+    }
+
+    /// The paths the template writes outside its own directories (`.agents`,
+    /// `.agents/workspace.toml`, `.ah-workspace`) get the same symlink
+    /// refusal as a template directory: one leaving the workspace is refused by
+    /// the dry run and the real run alike, before anything is written, and the
+    /// target outside is left untouched.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_workspace_init_refuses_managed_paths_symlinked_out_of_the_workspace() {
+        use std::os::unix::fs::symlink;
+        // Each case links one managed path to something outside, and says what
+        // the outside holds beforehand.
+        for case in ["agents-dir", "workspace-file", "marker", "dangling-marker"] {
+            for dry_run in [true, false] {
+                let outside = tempfile::tempdir().unwrap();
+                let dir = tempfile::tempdir().unwrap();
+                match case {
+                    "agents-dir" => {
+                        symlink(outside.path(), dir.path().join(".agents")).unwrap();
+                    }
+                    "workspace-file" => {
+                        std::fs::create_dir(dir.path().join(".agents")).unwrap();
+                        let target = outside.path().join("workspace.toml");
+                        std::fs::write(&target, "[org]\n").unwrap();
+                        symlink(&target, dir.path().join(".agents/workspace.toml")).unwrap();
+                    }
+                    "marker" => {
+                        let target = outside.path().join("marker");
+                        std::fs::write(&target, "name = \"x\"\n").unwrap();
+                        symlink(&target, dir.path().join(".ah-workspace")).unwrap();
+                    }
+                    _ => {
+                        symlink(
+                            outside.path().join("missing"),
+                            dir.path().join(".ah-workspace"),
+                        )
+                        .unwrap();
+                    }
+                }
+                let before_outside = snapshot_tree(outside.path());
+                let before_inside = snapshot_tree(dir.path());
+                let error = init(
+                    &init_args("solo-full-company", |a| a.dry_run = dry_run),
+                    dir.path(),
+                )
+                .expect_err("symlink escape");
+                let text = format!("{error:#}");
+                assert!(
+                    text.contains("leaves the workspace") || text.contains("broken symlink"),
+                    "{case} (dry run {dry_run}): {text}"
+                );
+                assert_eq!(
+                    snapshot_tree(outside.path()),
+                    before_outside,
+                    "{case} (dry run {dry_run}): wrote outside the workspace"
+                );
+                assert_eq!(
+                    snapshot_tree(dir.path()),
+                    before_inside,
+                    "{case} (dry run {dry_run}): wrote inside the workspace"
+                );
+            }
+        }
+    }
+
+    /// A managed path that is a symlink staying inside the workspace is
+    /// accepted, as a template directory is.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_workspace_init_accepts_a_managed_path_symlinked_inside_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("real-agents")).unwrap();
+        std::os::unix::fs::symlink("real-agents", dir.path().join(".agents")).unwrap();
+        init(&init_args("solo-full-company", |_| {}), dir.path()).expect("inside link");
+        assert!(dir.path().join("real-agents/workspace.toml").is_file());
     }
 
     /// `ah workspace init` with no template creates only the marker, once.
