@@ -1,0 +1,34 @@
+#+TITLE: The build-VM cleanup watchdog is left a zombie of the process that starts it
+* Issue
+  :PROPERTIES:
+  :status: filed (UX hunt, 2026-11-03)
+  :recorded: 2026-11-03
+  :observed_in: agent-harbor @ 538294fac8 (code reading)
+  :area: crates/ah-vm-recipe/src/driver.rs (spawn of the build VM cleanup watchdog)
+  :END:
+
+* Observed
+
+  Found while reviewing the fix for
+  issues/2026-11-03-long-lived-ah-processes-leave-a-zombie-for-every-helper-they-start-and-drop.org.
+  =crates/ah-vm-recipe/src/driver.rs= (about line 164) spawns the build-VM
+  cleanup watchdog with =command.spawn().map(|child| child.id())=: it keeps
+  only the pid and drops the =Child=. The watchdog exits once the build
+  writes its completion file, so every build VM leaves one zombie of the
+  starting process for as long as that process lives.
+
+* Expected
+
+  specs/Auto-Daemonization.md, "Reaping what a long-lived process spawns"
+  (added with the fix above): a process reaps every child it spawns, and a
+  child it lets go is spawned into =ReapOnDrop=; a spawn never keeps only the
+  pid.
+
+* Suggested direction
+
+  Spawn into =ah_proc_contain::ReapOnDrop= and keep it in
+  =SpawnedBuildVmCleanupWatchdog= (or let it go after recording the pid).
+  Test like the other sites: run the spawn through the driver with a stand-in
+  watchdog, write the completion file, and assert with
+  =ah_test_process_tree::children= that the pid is no longer a child, without
+  waiting on it.
