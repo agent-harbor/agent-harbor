@@ -226,7 +226,7 @@ through inheritance. "gated" means maintenance reads only through
 | `executor_features`                   | `org_id`                                    | G     | yes        | S                     | —             | —                             | S/I/D + U(3 columns)  | S (gated)        | gateway `ah_gateway_inventory` (`true`); key `(executor_id, feature_name, org_id)`; gateway UPDATE of `health`, `health_detail`, `updated_at` only                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `executor_credential_grants`          | `org_id`                                    | G     | yes        | —                     | —             | S/I/U/D                       | S + U(2 columns)      | S (gated)        | sealed single-use credential grants of credentialed commands (Batch S2); key `command_id`, deleted with the command; background login `ah_session_delivery_worker` (`true`) installs and deletes them; gateway `ah_executor_gateway_credential_redeem` (`true`), UPDATE of `sealed_bundle` and `redeemed_at` only                                                                                                                                                                                                                                                                                            |
 | `executor_gateways`                   | `org_id`                                    | G     | yes        | —                     | —             | —                             | S/I/U                 | S (gated)        | gateway `ah_executor_gateway` (`true`); key `(cell_id, executor_id, org_id)`; `ah_schema_owner` SELECT policy and grant for `executor_gateway_presence`                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| `issued_svids`                        | `tenant`                                    | G     | yes        | S/I + U(`revoked_at`) | —             | —                             | S                     | S (gated)        | gateway `ah_executor_gateway_svid_lookup` (SELECT, `true`); `ah_schema_owner` SELECT grant for `executor_gateway_presence`; `scope` (`executor` or `session`), `session_id` and `lease_id` bind a per-session VM's identity to its session (Batch K1, migration `20261028000200`), which no placement reads as a candidate; `lease_id` is set when the VM's launcher keeps an instance lease, whose intent it commits before the token is minted (Batch K2a); a managed-class column is pending (K2b, owner decision D4)                                                                                     |
+| `issued_svids`                        | `tenant`                                    | G     | yes        | S/I + U(`revoked_at`) | —             | —                             | S                     | S (gated)        | gateway `ah_executor_gateway_svid_lookup` (SELECT, `true`); `ah_schema_owner` SELECT grant for `executor_gateway_presence`; `scope` (`executor` or `session`), `session_id` and `lease_id` bind a per-session VM's identity to its session (Batch K1, migration `20261028000200`), which no placement reads as a candidate; `lease_id` is set when the VM's launcher keeps an instance lease, whose intent it commits before the token is minted (Batch K2a); the managed class and session deadline columns (Batch K2b)                                                                                     |
 | `agents`                              | `org_id`                                    | U     | yes        | —                     | —             | —                             | —                     | S (gated)        | local SQLite stores only; no grant on its sequence                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `operations`                          | `org_id`                                    | U     | yes        | —                     | —             | —                             | —                     | S (gated)        | local daemon and HA harness stores only                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `org_cell_route_cache`                | `org_id`                                    | U     | yes        | —                     | —             | —                             | —                     | S (gated)        | org→cell directory; see [below](#the-orgcell-directory-tables)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
@@ -708,15 +708,23 @@ and the candidate set admits only a lease bound to an `executor`-scoped
 issuance (`ExecutorGatewayStore::list_active_for_team_on`; the local matcher
 applies the same scope). The gateway delivers such an identity nothing but
 its own session's work.
-**Pending (K2b; owner decisions of 2026-10-28,
-[Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains)):**
-hosted work is placed only on managed-class executors. The class is a claim
-the platform mints into a managed host's enrollment token and the issuance
-records (`issued_svids`, D4); a `Hello` cannot claim it. A Windows managed
-host bound to more than one principal is refused hosted work with `409` (D6).
-Until K2b lands, the candidate set is the one described above. The
-session-root label an executor reports (`session.root_access`, Batch K2a) is
-informational and is not part of the candidate set's predicate.
+A managed executor passes one more rule (Batch K2b; owner decisions of
+2026-10-28,
+[Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains),
+"Managed executors"). "Managed" is a class the platform mints into a managed
+host's enrollment token and the issuance records (`issued_svids`, D4); a
+`Hello` cannot claim it. For a managed-class candidate, and only for one,
+placement reads the issuance in the organization's signed transaction and
+the host's own report: a host bound to a single principal takes that
+principal's work only; an unbound Windows host takes nobody's (D6); an
+unbound host otherwise takes work only when it runs each session in a guest
+of its own (`session.shape`) or its session account cannot become root
+(`session.root_access`). When the only candidates are managed hosts the rule
+refuses, the placement answers `409` with the refusal's code
+(`managed_windows_host_not_single_principal`,
+`managed_host_sessions_not_isolated`). Every other executor (BYO, operator,
+personal) is a candidate exactly as described above, and its labels are
+informational.
 When nothing is connected, a sub-session's `409` names the pseudo-feature
 `executor.connected`. `unmet` names what is missing, never which executors were
 considered
@@ -1378,6 +1386,12 @@ future hosted reaper gets its own named worker policy when it is designed
 The request role holds SELECT, INSERT and UPDATE only. No accessor deletes a
 lease, and a deleted lease would hide a live billable host from reconciliation
 and from organization deletion.
+
+The session-instance deadline column `expires_at` (Batch K2b, product
+migration `20261102000100`; the platform schema adds it with
+`ADD COLUMN IF NOT EXISTS`) is covered by the same table-level grants and
+policy. A `managed_executor_host` lease leaves it NULL; the hosted relation
+holds no `session_instance` lease today.
 
 ### `org_deletion_jobs`
 

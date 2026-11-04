@@ -1,0 +1,59 @@
+#+TITLE: The Linux Electron packages map both architectures' CLI binaries to the same =resources/cli/= files, so a tree with both builds ships the wrong architecture
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-03
+  :observed_in: agent-harbor @ 06ee342f68 (origin/agents), electron-app/electron-builder.yml =linux.extraResources=, read in the source on home-pc while doing BPP-M2
+  :area: electron-app/electron-builder.yml (=linux.extraResources=); Justfile (=build-electron-linux=, =build-electron-linux-{deb,rpm,appimage}=, =build-cli-linux-*=)
+  :END:
+
+  =linux.extraResources= has two entries for each of =cli/ah=,
+  =cli/ah-fs-snapshots-daemon=, =cli/llm-api-proxy= and
+  =cli/agentharborfs-fuse=: one from =../target/x86_64-unknown-linux-gnu/release/=
+  and one from =../target/aarch64-unknown-linux-gnu/release/=. The entries do
+  not depend on the architecture being packaged, and electron-builder skips a
+  source that does not exist, so:
+
+  - a build in a tree where only one architecture was built packages that
+    architecture's binaries into every package, whatever =--x64= or
+    =--arm64= says;
+  - a build in a tree where both exist (=build-electron-linux= and the
+    =-deb=/=-rpm=/=-appimage= recipes depend on =build-cli-linux=, which builds
+    both) has two sources for one destination, and at least one of the two
+    packages gets the other architecture's binaries (which one depends on
+    electron-builder's copy order, not verified here).
+
+  CI is not affected today because each release job builds one architecture
+  on its own runner.
+
+* Expected
+
+  [[file:../specs/Packaging.md][Packaging.md]] § "Linux Packaging" lists x86_64
+  and aarch64 packages, each carrying its own CLI. Each package must contain
+  only binaries of its own architecture.
+
+* Evidence
+
+  - =electron-app/electron-builder.yml=, =linux.extraResources=: the paired
+    =from:= entries listed above, each with the same =to:=.
+  - BPP-M2 avoided the same problem for the Background Process by staging it
+    under =target/electron-linux/<arch>/ah-background/= and mapping it with
+    =${arch}=; =tests/linux_background_package_test.py=
+    (=test_both_release_recipes_stage_the_architecture_specific_runtime=)
+    checks that mapping. The CLI entries were left as they were, because the
+    BPP-M2 milestone is about the Background Process only.
+
+* Suggested direction
+
+  Stage every Linux CLI output under =target/electron-linux/<arch>/cli/= (the
+  BPP-M2 stager =scripts/stage-linux-cli-binaries.sh= already copies them
+  from =CARGO_TARGET_DIR=; =scripts/stage-electron-linux-portable-cli.sh=
+  would write the portable x64 replacements there too) and map them with
+  =${arch}=, with an extension of the BPP-M2 mapping test and of
+  =tests/electron_linux_release_channels.py= for the new destination.
+
+* Related
+
+  - milestones/2026-11-02-Background-Process-Packaging.milestones.org, BPP-M2
+    and BPP-M2c.

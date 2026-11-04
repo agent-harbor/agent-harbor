@@ -706,7 +706,8 @@ fn test_drift_in_a_known_variant_records_no_partial_window() {
         (
             AnthropicOauthUsage,
             parse(body!("anthropic.oauth_usage", "v1.json")),
-            6,
+            // Six windows and the 5-hour-limit marker (AL48).
+            7,
             vec!["limits", "0", "percent"],
             None,
             FieldClass::MissingField,

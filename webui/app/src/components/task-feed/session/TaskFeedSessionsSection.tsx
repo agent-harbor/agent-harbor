@@ -4,7 +4,7 @@
  */
 
 import { For, Show, createMemo } from 'solid-js';
-import type { Session } from '../../../lib/api.js';
+import { sessionOrigin, type Session } from '../../../lib/api.js';
 import type { SessionsResponse } from '../../../lib/server-data.js';
 
 import { SessionCard } from './SessionCard';
@@ -14,6 +14,12 @@ import { useSession } from '../../../contexts/SessionContext';
 interface TaskFeedSessionsSectionProps {
   /** Initial sessions for SSR rendering - bypasses context for immediate availability */
   initialSessions?: SessionsResponse | undefined;
+  /**
+   * Show only the fleet sessions the local daemon lists (Self-Hosted-Fleet
+   * M15), with no empty state: the dashboard's task view lists this
+   * machine's work as tasks, and the fleet's sessions below it.
+   */
+  fleetOnly?: boolean;
 }
 
 export const TaskFeedSessionsSection = (props: TaskFeedSessionsSectionProps) => {
@@ -29,7 +35,7 @@ export const TaskFeedSessionsSection = (props: TaskFeedSessionsSectionProps) => 
   // During SSR, use initialSessions prop directly if available.
   // This avoids the reactive signal update timing issue where the context
   // memos are evaluated before setInitialSessions() is called.
-  const filteredSessions = createMemo<Session[]>(() => {
+  const visibleSessions = createMemo<Session[]>(() => {
     // Prefer prop sessions for SSR (they're available synchronously)
     const propSessions = props.initialSessions?.items ?? [];
     const contextSessions = contextFilteredSessions();
@@ -47,6 +53,11 @@ export const TaskFeedSessionsSection = (props: TaskFeedSessionsSectionProps) => 
     // Otherwise use context (client-side with reactive updates)
     return contextSessions;
   });
+  const filteredSessions = createMemo<Session[]>(() =>
+    props.fleetOnly
+      ? visibleSessions().filter(session => sessionOrigin(session) !== undefined)
+      : visibleSessions(),
+  );
 
   const sessionsInfo = createMemo<SessionsResponse>(() => {
     const propData = props.initialSessions;
@@ -73,7 +84,7 @@ export const TaskFeedSessionsSection = (props: TaskFeedSessionsSectionProps) => 
             </For>
           </ul>
 
-          <Show when={(sessionsInfo().total ?? 0) > filteredSessions().length}>
+          <Show when={!props.fleetOnly && (sessionsInfo().total ?? 0) > filteredSessions().length}>
             <div class="mt-4 text-center text-sm text-muted" role="status">
               Showing {filteredSessions().length} of {sessionsInfo().total ?? 0} sessions
             </div>
@@ -81,13 +92,17 @@ export const TaskFeedSessionsSection = (props: TaskFeedSessionsSectionProps) => 
         </div>
       </Show>
 
-      <Show when={sessionsInfo().items.length > 0 && filteredSessions().length === 0}>
+      <Show
+        when={
+          !props.fleetOnly && sessionsInfo().items.length > 0 && filteredSessions().length === 0
+        }
+      >
         <div class="py-8 text-center text-sm text-muted" role="status">
           No sessions match the selected filter.
         </div>
       </Show>
 
-      <Show when={sessionsInfo().items.length === 0 && draftsCount() === 0}>
+      <Show when={!props.fleetOnly && sessionsInfo().items.length === 0 && draftsCount() === 0}>
         <div class="py-8 text-center" role="status">
           <svg
             class="mx-auto h-12 w-12 text-secondary"

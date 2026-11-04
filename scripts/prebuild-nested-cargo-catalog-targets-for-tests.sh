@@ -54,8 +54,13 @@ fi
 # hour on 2026-10-29) must not take the other 65 checks with it. On failure the
 # four checks build what they need themselves, as they did before this script.
 # The bound stops a wedged build; `timeout` signals its whole process group, so
-# the nested cargo goes with the test binary.
-bound="${AH_PREBUILD_NESTED_CARGO_BOUND:-2h}"
+# the nested cargo goes with the test binary. It is 6h, not the 2h it was,
+# because a cold build is that long: after a platform submodule bump the
+# prebuild took 5 936s at load ~50-100 and passed 7 213s at load 250-350 (hms,
+# 2026-11-02). A bound below the work only hands it to the four checks, whose
+# 600s budgets cannot finish it either, and they compile beside every other
+# check instead of before them.
+bound="${AH_PREBUILD_NESTED_CARGO_BOUND:-6h}"
 timeout "$bound" "$binary" --ignored --exact --nocapture prebuild_nested_cargo_catalog_targets >>"$log" 2>&1 ||
   status=$?
 if [[ $status -ne 0 ]]; then

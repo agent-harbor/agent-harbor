@@ -1,6 +1,6 @@
 # Latency bench for the talker + brain conductor
 
-<!-- cspell:ignore afconvert bargein deepdml nosmart utilisation memorystatus -->
+<!-- cspell:ignore afconvert bargein deepdml nosmart utilisation memorystatus noloop -->
 
 `bench.py` runs the conductor (`../conductor`) in file mode over a matrix of
 named presets, `--repeat N` times each, keeps every run's JSON latency report
@@ -573,6 +573,185 @@ on the talker deploy started 2026-11-03T04:44:32Z (the VMP-M6a fix,
   absent one 8000-token session answered. That deploy's run is superseded
   and not kept.
 
+## Turn end (VMP-M4)
+
+<!-- cspell:ignore slnc -->
+
+When does the user's turn end, and how often does it end too early?
+`turn_bench.py` drives the conductor's own detector (`../conductor/turns.py`:
+Silero VAD, Smart Turn v3 on its worker thread, the gate / veto / off logic)
+in file mode, in real time, over 50 `say` utterances: 36 with one
+mid-sentence pause (`[[slnc N]]`, 300 / 500 / 800 / 1200 ms, nine of each;
+24 after a word that leaves the sentence unfinished, 12 after a clause that
+could be complete), 4 with two pauses and 10 without. Each WAV is labelled
+from its audio (true end of speech, each pause), which must match the
+inserted silences. Configurations: VAD stop 0.2 / 0.4 / 0.6 s × Smart Turn
+off / gate / veto, each run twice. No talker, STT or brain (a turn decision
+depends on none of them). Results:
+[results/2026-11-03-m4-turn-end.md](results/2026-11-03-m4-turn-end.md)
+(`check_turn_results.py` recomputes every number).
+
+```bash
+./run.sh turn-end --repeat 2 --stamp 20261103-m4-turn --any-load --export results/2026-11-03-m4-turn-end   # decisions, any load
+./run.sh turn-end --repeat 1 --stamp 20261103-m4-turn --idle-wait 600 --export results/2026-11-03-m4-turn-end  # latency, idle m4
+python3 check_turn_results.py results/2026-11-03-m4-turn-end.json   # 0 pass, 3 latency still blocked, 1 problems
+```
+
+Metrics. A **false cut-off** is a turn end at a mid-sentence pause that
+stands (off: every VAD pause; gate: a "complete" verdict; veto: a
+provisional end Smart Turn did not retract), over all 44 mid-sentence
+pauses. **Decision latency** runs from the true end of speech to the turn end
+whose reply the user hears (off: the VAD pause; gate: the verdict; veto: the
+VAD pause when confirmed, else the fallback). A **fallback end** is a turn
+that only the 3 s silence fallback ended (Smart Turn said "not done" at the
+true end). A **retraction** (veto) is cancelled before the user could hear
+anything when it lands sooner than the talker's first audible audio (0.61 s
+after `response.create`, VMP-M3).
+
+Validity. Decisions are a function of the audio and the models' outputs:
+every configuration ran twice, and the export records whether the
+decisions were the same in both. Where they were, they count at any m4
+load (the load is recorded per run). Latency depends on m4's CPU (Smart Turn
+runs on it), so it counts only from runs within `guard.IdleThreshold` (m4
+1-min load ≤ 4.0 before and after, memory pressure normal, feed lag ≤ 0.1 s).
+The bench takes the bench lock; without `--any-load` it waits for an idle
+m4 before each run (`--idle-wait`, then exit 3), reruns a run outside the
+threshold up to `--attempts` times (then exit 4; the rejected attempt still
+counts for decisions), and a `--stamp` resume skips accepted runs and
+re-checks them.
+
+Measured on m4, 2026-11-03, 18 runs (one per configuration and repeat;
+m4 1-min load 3.7-9.1, none of the runs within the idle threshold before
+and after, so **every latency below is diagnostic**; the decisions are
+identical in both runs of every configuration, Smart Turn's probabilities
+to the last digit, so they count):
+
+| Configuration | false cut-offs (of 44) | 300 / 500 / 800 / 1200 ms | hesitation / clause | fallback ends (of 50) | latency median / p90 (diagnostic) | retractions mid / end |
+| ------------- | ---------------------- | ------------------------- | ------------------- | --------------------- | --------------------------------- | --------------------- |
+| vad0.2-off    | 44 (100 %)             | 11 / 11 / 11 / 11         | 32/32 / 12/12       | 0                     | 0.20 / 0.24                       | –                     |
+| vad0.2-gate   | 25 (57 %)              | 7 / 7 / 5 / 6             | 14/32 / 11/12       | 6                     | 0.24 / 3.16                       | –                     |
+| vad0.2-veto   | 25 (57 %)              | 7 / 7 / 5 / 6             | 14/32 / 11/12       | 6                     | 0.21 / 3.16                       | 19 / 6                |
+| vad0.4-off    | 36 (82 %)              | 3 / 11 / 11 / 11          | 27/32 / 9/12        | 0                     | 0.40 / 0.44                       | –                     |
+| vad0.4-gate   | 20 (45 %)              | 2 / 6 / 7 / 5             | 11/32 / 9/12        | 2                     | 0.43 / 0.49                       | –                     |
+| vad0.4-veto   | 20 (45 %)              | 2 / 6 / 7 / 5             | 11/32 / 9/12        | 2                     | 0.40 / 0.46                       | 16 / 2                |
+| vad0.6-off    | 26 (59 %)              | 0 / 4 / 11 / 11           | 20/32 / 6/12        | 0                     | 0.62 / 0.66                       | –                     |
+| vad0.6-gate   | 13 (30 %)              | 0 / 0 / 7 / 6             | 7/32 / 6/12         | 3                     | 0.65 / 0.72                       | –                     |
+| vad0.6-veto   | 13 (30 %)              | 0 / 0 / 7 / 6             | 7/32 / 6/12         | 3                     | 0.62 / 0.68                       | 13 / 3                |
+
+- Gate and veto make the same decisions (the same verdicts on the same
+  audio); veto ends the turn at the VAD pause, so its latency is the VAD's
+  plus nothing, gate's the VAD's plus Smart Turn's step: median 33 ms (p90
+  35-36 ms, max 53 ms at load 4-7; inference 32.5 ms of it).
+- Smart Turn v3 calls many of `say`'s mid-sentence pauses complete: at VAD
+  0.2 s, where every pause reaches it, 11 of 12 after a clause, and even 14
+  of 32 after "the", "to" or "on". With 0.6 s
+  of VAD stop the 300 and 500 ms pauses never reach it, so the remaining
+  cut-offs are all at 800 and 1200 ms pauses. Its "not done" at the true end
+  (fallback ends: 2-6 of 50) costs the 3 s fallback. Of the 11 in the gate
+  runs, 7 are utterances whose mid-sentence pause it had rightly held, 2
+  followed a cut-off (the rest of the sentence judged on its own) and 2 had
+  a pause shorter than the VAD's window.
+- Veto retractions all landed 32-37 ms after the provisional end, never
+  later than the talker's first audible audio (0.61 s): no cancelled reply
+  would have been heard. Each costs one started and cancelled talker
+  response: 16 for the 50 utterances at vad0.6, 25 at vad0.2.
+- The event loop's lag while Smart Turn ran: at most 45 ms in one run (load
+  3.7 before, 7.3 after), 2.9-21 ms in the others; the feed lag at most
+  55 ms.
+- Determinism needed a fix. In the first session the gate's probabilities
+  differed between runs by up to 0.003 (no decision changed): the verdict
+  ended the turn when it arrived, and the next turn's pre-speech audio
+  started there, so a slower inference changed Smart Turn's next input. Now
+  the turn ends at the pause it judged (`turns.TurnDetector._end`): the
+  next turn's audio starts at the frame after that pause, whatever the
+  inference took. (The inline gate's started at the pause frame itself; the
+  judged segments of the two are not the same, `../conductor/README.md`
+  "Turn end: gate or veto".) The gate and veto runs were taken again (the
+  first session's are kept apart, not in the export), and one vad0.4
+  decision changed (19 → 20 cut-offs).
+- The gate measured here is not the inline gate VMP-M2 measured. Offline,
+  on the same Silero VAD states and the real model (`gate_compare.py`),
+  dropping only the pause frame from the judged audio flips 7 of 94
+  verdicts at VAD 0.2 s, 7 of 86 at 0.4 s and 4 of 76 at 0.6 s, and the
+  inline gate makes different decisions in 7, 7 and 5 of the 50 utterances.
+  The offline run of the current gate reproduces this export's verdicts
+  (every probability within 5e-7).
+
+No configuration meets the pre-registered bounds (false cut-offs ≤ 10 %,
+fallback ends ≤ 10 %). By the criterion's rule for that case (lowest false
+cut-off rate plus fallback rate, then the lower median latency, compared
+exactly) the choice is **vad0.6-veto**,
+provisional until its latency is measured on an idle m4
+(`../conductor/README.md` "Turn end: gate or veto"). vad0.6-gate has the
+same rate (0.355): veto wins on its 33 ms lower diagnostic latency alone. `say` speech is not
+real speech, and Smart Turn was trained on real speech: these rates hold
+for this synthetic set; how it does on recorded speech is not measured.
+
+## Browser voice (VMP-M7)
+
+`browser_bench.py` (`./run.sh browser`) speaks the bench's single-turn
+utterances (smalltalk, question, long; the same `say -o` WAVs) into a web
+voice mode through the browser voice-dialogue backend
+(`electron-app/src/main/browser-automation/voice/`), one Chromium launch per
+run (`electron-app/scripts/browser-voice-turn.ts`). The page's microphone is
+Chromium's fake capture device playing the WAV
+(`--use-file-for-fake-audio-capture=<wav>%noloop`, after 1.5 s of silence);
+the reply is recorded inside the page by an audio tap (Web Audio, media
+elements, WebRTC remote streams), and the browser runs with `--mute-audio
+--disable-audio-output`, so nothing reaches the speakers. Every run checks
+that the microphone was the fake device and that no process of the browser
+ran CoreAudio input or output (per process, CoreAudio process objects), and
+rejects it otherwise.
+
+Stages, from the true end of speech (the onset of the speech the page
+received plus its length in the file), with the conductor's "audible" rule
+(20 ms windows above RMS 300): first audible reply, last audible reply, last
+audible microphone window (a cross-check), and the transcripts the page
+shows.
+
+```bash
+./run.sh browser --service local-test --repeat 3 --stamp S --export results/<date>-m4-browser-local
+./run.sh browser --service grok --browser-profile default --repeat 3 --stamp S \
+    --export results/<date>-m4-browser-grok        # a provider: a measurement (idle m4)
+./run.sh browser --service grok --browser-profile default --any-load --repeat 3 --stamp S \
+    --export results/<date>-m4-browser-grok        # diagnostic: any load, not a latency result
+python3 check_browser_results.py results/<stem>.json
+```
+
+`--service local-test` is a **functional** run against the local voice test
+page (it replies 0.6 s after the user stops plus a 0.3 s delay), not a
+measurement, so it neither waits for an idle host nor takes the bench lock;
+the load is recorded anyway. A provider run is a measurement: bench lock,
+guard.IdleThreshold on m4 before and after each run; with `--any-load` it is
+**diagnostic** (bench lock, load recorded, never a reason to reject; the
+export says it is not a latency measurement). A provider run uses the managed
+Agent Browser Profile `ah ask --browser-profile NAME` uses
+(`--browser-profile NAME`; always on a temporary copy) or `--profile-dir DIR`;
+the driver checks the page's login first and never starts voice mode on a
+signed-out page (a run without `login: authenticated` does not count).
+
+Functional run on m4, 2026-11-03 (load 116–180, other sessions' builds):
+[results/2026-11-03-m4-browser-local.md](results/2026-11-03-m4-browser-local.md)
+and its `.json`. All 9 runs accepted; end of speech → first audible reply
+0.88–0.96 s: the page's own 0.6 s silence and 0.3 s delay, counted from
+where its VAD (a higher threshold than the bench's) last heard speech, plus
+its reply's leading silence, as designed; the captured reply matches the page's reply file
+(spectrogram correlation 0.95–0.98).
+
+Grok, diagnostic, on m4, 2026-11-03 (load 8.3–33.5, other sessions' builds;
+headless; managed profile `default`, a copy of the session store `ah ask`'s
+engine uses):
+[results/2026-11-03-m4-browser-grok.md](results/2026-11-03-m4-browser-grok.md)
+and its `.json`. All 9 runs accepted (signed in, fake microphone, no browser
+CoreAudio IO). End of speech → first audible reply, **diagnostic only** (m4
+was above the 4.0 idle threshold): smalltalk 1.28–1.44 s (median 1.34),
+question 1.38–1.66 s (1.46), long 1.28–1.62 s (1.54). Grok plays a short
+chime when voice mode opens (before the speech; not counted). The latency
+result waits for an idle m4. ChatGPT and Gemini were not run: ChatGPT shows
+the voice browser a bot-challenge page headless and its sign-in page headed,
+and Gemini shows Google's consent gate, which the voice path does not answer
+(VMP-M7).
+
 ## Next
 
 1. Done on m4 (above): on an idle conductor host the talker is the wait.
@@ -581,9 +760,10 @@ on the talker deploy started 2026-11-03T04:44:32Z (the VMP-M6a fix,
    (VMP-M6a, "Context limit" above).
 2. Done in VMP-M3 (below): the talker trims its replies' leading silence and
    starts speaking sooner (shorter first audio chunks).
-3. Move Smart Turn off the conductor's event loop (thread/process) or run it
-   at the VAD pause on a faster host; consider ending the turn on the VAD
-   alone and letting Smart Turn only veto.
+3. Done in VMP-M4 (above, "Turn end"): Smart Turn runs on a worker thread
+   off the event loop, as a gate or a veto. Still open: its latency on an
+   idle m4, and a turn-end model that does better than Smart Turn v3 on
+   mid-sentence pauses.
 4. Done in VMP-M5 (above): the brain gets the stable partial at once, and
    `/v1/brain/events` amends or cancels the request in flight when the final
    transcript differs. Still open: the measurement on an idle m4, and a fast

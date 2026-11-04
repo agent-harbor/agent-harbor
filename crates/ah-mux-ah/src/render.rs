@@ -153,6 +153,9 @@ pub fn render_terminal_state(terminal_state: &TerminalState, area: Rect, buf: &m
                     if cell.bold() {
                         style = style.add_modifier(Modifier::BOLD);
                     }
+                    if cell.dim() {
+                        style = style.add_modifier(Modifier::DIM);
+                    }
                     if cell.italic() {
                         style = style.add_modifier(Modifier::ITALIC);
                     }
@@ -397,6 +400,35 @@ mod tests {
         // Check that "Hello, World!" appears in the buffer
         let content: String = (0..13).map(|i| buf.cell((i, 0)).unwrap().symbol()).collect();
         assert_eq!(content, "Hello, World!");
+    }
+
+    /// The agent's bold, dim, italic and underline reach the pane's cells, on
+    /// their own words only
+    /// (issues/2026-11-03-the-session-viewer-drops-the-dim-attribute-so-claude-codes-suggestions-look-typed.org).
+    /// Reverse is drawn by swapping the colours, so it is not a modifier here.
+    #[test]
+    fn test_render_terminal_state_keeps_text_attributes() {
+        let mut terminal_state = TerminalState::new(1, 20);
+        terminal_state
+            .process_data(b"\x1b[1mB\x1b[0m\x1b[2mD\x1b[0m\x1b[3mI\x1b[0m\x1b[4mU\x1b[0mP");
+
+        let area = Rect::new(0, 0, 20, 1);
+        let mut buf = Buffer::empty(area);
+        render_terminal_state(&terminal_state, area, &mut buf);
+
+        let all = Modifier::BOLD | Modifier::DIM | Modifier::ITALIC | Modifier::UNDERLINED;
+        let expected = [
+            ("B", Modifier::BOLD),
+            ("D", Modifier::DIM),
+            ("I", Modifier::ITALIC),
+            ("U", Modifier::UNDERLINED),
+            ("P", Modifier::empty()),
+        ];
+        for (col, (symbol, modifier)) in expected.into_iter().enumerate() {
+            let cell = buf.cell((col as u16, 0)).unwrap();
+            assert_eq!(cell.symbol(), symbol, "col {col}");
+            assert_eq!(cell.modifier & all, modifier, "attributes of {symbol:?}");
+        }
     }
 
     /// Verifies vt100 color conversion

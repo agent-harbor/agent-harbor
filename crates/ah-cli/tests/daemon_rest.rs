@@ -1672,12 +1672,14 @@ async fn session_list_reconciles_running_recordings_after_daemon_restart() -> Re
     let restarted_rest = restarted_pid.rest.clone().context("restarted REST endpoint")?;
     wait_for_rest_health(&restarted_rest, DAEMON_READY_TIMEOUT).await?;
 
+    // The start stops it once its 12 s grace has passed with no recorder
+    // (Auto-Daemonization.md § Foreground reconnection, "Adoption").
     wait_for_session_status(
         &ah_home,
         &pid_file,
         session_id,
         "stopped",
-        Duration::from_secs(8),
+        Duration::from_secs(25),
     )
     .await?;
 
@@ -1708,6 +1710,34 @@ async fn session_list_reconciles_running_recordings_after_daemon_restart() -> Re
             .any(|item| item["id"] == session_id),
         "session left running by previous daemon must not remain in running list after restart: {running_json}"
     );
+
+    // Only the start stopped it: when its recorder does come back, the
+    // restarted daemon adopts it and lists it running again
+    // (Auto-Daemonization.md § Foreground reconnection, "Adoption").
+    let restarted_tm_sock = restarted_pid
+        .task_manager_sock
+        .clone()
+        .context("restarted daemon should advertise task manager socket")?;
+    let mut returning = ah_ipc::connect(&restarted_tm_sock)
+        .await
+        .with_context(|| format!("connect {}", restarted_tm_sock.display()))?;
+    TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+        session_id: session_id.as_bytes().to_vec(),
+        last_event_seq: 0,
+    })
+    .write_to(&mut returning)
+    .await
+    .context("send RegisterSession after the restart")?;
+    wait_for_session_status(
+        &ah_home,
+        &pid_file,
+        session_id,
+        "running",
+        Duration::from_secs(10),
+    )
+    .await
+    .context("the returning recorder's session is listed running again")?;
+    drop(returning);
 
     terminate_daemon_from_pid_file(&pid_file).await;
     restarted.abort();

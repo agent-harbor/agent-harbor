@@ -11,7 +11,11 @@
 
 pub mod adaptive_stream;
 pub mod client;
+pub mod current_build;
+pub mod daemon_spawn_route;
+pub mod desktop_input;
 pub mod direct_upstream;
+pub mod fleet_sessions;
 pub mod fleet_tasks;
 pub mod lifecycle;
 pub mod lifecycle_sync;
@@ -21,6 +25,7 @@ pub mod port;
 pub mod recorder;
 pub mod rpc;
 pub mod server_pool;
+pub mod session_adoption;
 pub mod session_index;
 pub mod session_router;
 pub mod spawn;

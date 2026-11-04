@@ -77,6 +77,8 @@ pub fn bar_cell(account: &AccountLimits, kind: WindowKind, now_ms: i64) -> Strin
     let bar = match dense::bar_of(account, kind, now_ms) {
         BarCell::Absent => return "-".to_string(),
         BarCell::NoData => return NO_DATA_CELL.to_string(),
+        // Milestone AL48: a verified account with no 5-hour limit.
+        BarCell::NoFiveHourCap => return dense::NO_FIVE_HOUR_CAP.to_string(),
         BarCell::Bar(bar) => bar,
     };
     if bar.rolled_over {
@@ -296,6 +298,8 @@ mod tests {
             reset_credits: None,
             pacing: None,
             limit_eta: None,
+            five_hour_limit: None,
+            plan: None,
             created_at_ms: None,
             vault_credentials: Vec::new(),
             view: None,

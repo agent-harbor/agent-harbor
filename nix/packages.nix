@@ -141,11 +141,12 @@
         inherit (pkgs.pkgsStatic.buildPackages) perl;
       };
 
-      # nixpkgs renamed this package from `claude-code-acp` to
-      # `claude-agent-acp`. Keep accepting the old name so older nixpkgs
-      # revisions remain evaluable while newer revisions pick up the renamed
-      # package.
-      claude-code-acp-package = pkgs.claude-code-acp or pkgs.claude-agent-acp;
+      # The upstream claude-agent-acp npm package, as nix/package-sets/tools.nix
+      # selects it (the overlay's newer nixpkgs, either name). Only the
+      # portable build reads it directly: it repackages the npm content for a
+      # system Node.js. Everything that runs the adapter from the Nix store
+      # uses `claude-code-acp-bin` below, which wraps the pinned Claude Code.
+      claude-code-acp-upstream = config.legacyPackages.claude-code-acp-upstream;
 
       # Rust workspace source files
       # NOTE: Must include ALL workspace.members from Cargo.toml
@@ -680,6 +681,12 @@
         };
       };
 
+      linuxBackground = import ./linux-background.nix {
+        inherit pkgs lib;
+        binaryBase = ah-binary-unwrapped;
+      };
+      linuxBackgroundRelease = withReleaseChannel (releaseOutputName "ah-background-release") linuxBackground.binary;
+
       # The postInstall of an `ah` package (see `ah-binary`), bundling the
       # static-musl remote-session daemon `daemon`, and the passthru naming
       # that daemon. Linux packages ship the daemon built for their own host
@@ -1036,12 +1043,14 @@
           nameSuffix ? "",
           ah,
           fsSnapshotsDaemon,
+          background,
         }:
         pkgs.symlinkJoin {
           name = "agent-harbor-cli-internal${nameSuffix}";
           paths = [
             ah
             fsSnapshotsDaemon
+            background
             agentharborfs-interpose-shim-binary
             sandbox-tools
             # M20: AI tools moved to agent-harbor-ai-tools package
@@ -1050,6 +1059,7 @@
       agent-harbor-cli-internal = mkAgentHarborCliInternal {
         ah = ah-binary;
         fsSnapshotsDaemon = ah-fs-snapshot-daemon-binary;
+        background = linuxBackground.native;
       };
 
       # M2: agent-harbor-cli is retained as an internal build artifact for backward
@@ -1074,6 +1084,7 @@
               # Export the important binaries for bundler detection
               binaries = [
                 "ah"
+                "ah-background"
                 "ah-fs-snapshots-daemon"
                 "llm-api-proxy"
               ];
@@ -1096,6 +1107,7 @@
 
             # ah-fs-snapshots-daemon - snapshot management daemon
             ln -s ${agent-harbor-cli-internal}/bin/ah-fs-snapshots-daemon $out/bin/ah-fs-snapshots-daemon
+            ln -s ${agent-harbor-cli-internal}/bin/ah-background $out/bin/ah-background
 
             # Transparent request capture helpers (on by default): the
             # capture proxy and the command-trace shim it injects. `ah` finds
@@ -1324,6 +1336,7 @@
             nameSuffix = "-release";
             ah = ah-release;
             fsSnapshotsDaemon = withReleaseChannel "${what} (its ah-fs-snapshots-daemon)" ah-fs-snapshot-daemon-binary;
+            background = linuxBackground.mkNative linuxBackgroundRelease;
           };
         in
         mkAgentHarbor {
@@ -1510,51 +1523,16 @@
       # the official binary cache instead of compiling pinned upstream agent
       # flakes locally.
       # ==========================================================================
-      # nixpkgs's claude-agent-acp wrapper has a bug — it tries to inject
-      # CLAUDE_CODE_EXECUTABLE via `wrapProgram --prefix`, but `--prefix`
-      # expects a 3-arg form (VAR SEP VALUE); the 2-arg form silently drops
-      # the value, leaving the wrapper without any env override. As a result
-      # the Node SDK falls back to the package's bundled native `claude`
-      # binary, which is linked against `/lib64/ld-linux-x86-64.so.2`. On
-      # NixOS that path is the stub-ld that refuses to run dynamically linked
-      # executables, so claude exits 127 the moment claude-agent-acp tries to
-      # spawn it — observed as the matrix-test EPIPE crash inside
-      # @anthropic-ai/claude-agent-sdk/sdk.mjs ProcessTransport.write.
-      #
-      # Re-wrap explicitly with `--set` so the SDK always finds the
-      # properly-patched `claude` from `pkgs.claude-code`.
-      # Keep the upstream version in the package name so callers that parse
-      # the binary path for a version string (e.g. the matrix harness's
-      # `detect_agent_version`, which expects `<name>-<version>` in the Nix
-      # store path) still see the real version.
-      claude-code-acp-bin = pkgs.symlinkJoin {
-        name = "${claude-code-acp-package.pname or "claude-agent-acp"}-${
-          claude-code-acp-package.version or "0"
-        }";
-        paths = [ claude-code-acp-package ];
-        nativeBuildInputs = [ pkgs.makeWrapper ];
-        postBuild = ''
-          for prog in claude-agent-acp claude-code-acp; do
-            if [ -L "$out/bin/$prog" ]; then
-              real=$(readlink -f "$out/bin/$prog")
-              rm "$out/bin/$prog"
-              makeWrapper "$real" "$out/bin/$prog" \
-                --set CLAUDE_CODE_EXECUTABLE ${pkgs.claude-code}/bin/claude
-            fi
-          done
-        '';
-      };
-      claude-code-acp-alias = pkgs.runCommand "claude-code-acp-bin-alias" { } ''
-        mkdir -p "$out/bin"
-        if [ -x "${claude-code-acp-bin}/bin/claude-code-acp" ]; then
-          ln -s "${claude-code-acp-bin}/bin/claude-code-acp" "$out/bin/claude-code-acp"
-        elif [ -x "${claude-code-acp-bin}/bin/claude-agent-acp" ]; then
-          ln -s "${claude-code-acp-bin}/bin/claude-agent-acp" "$out/bin/claude-code-acp"
-        else
-          echo "missing claude-code-acp or claude-agent-acp in ${claude-code-acp-bin}/bin" >&2
-          exit 1
-        fi
-      '';
+      # The adapter and its `claude-code-acp` alias are the ones
+      # nix/package-sets/tools.nix defines for the dev shell (`aiCodingAgents`):
+      # one definition, wrapped with `--set CLAUDE_CODE_EXECUTABLE` pointing at
+      # the pinned `claude-code-default` (nix/agent-versions.nix). A second
+      # wrapper here used to point at nixpkgs' own `claude-code`, so the
+      # installed packages ran a different, older Claude Code than the dev
+      # shell. The `claude-agent-acp-pinned-claude-code` check holds every
+      # packaged adapter to the pin.
+      claude-code-acp-bin = config.legacyPackages.claude-code-acp-package;
+      claude-code-acp-alias = config.legacyPackages.claude-code-acp-alias;
 
       ai-coding-agents = pkgs.symlinkJoin {
         name = "ai-coding-agents";
@@ -1622,7 +1600,7 @@
       # Total size: ~65MB (mostly npm dependencies)
       claude-code-acp-portable =
         let
-          claude-code-acp = claude-code-acp-package;
+          claude-code-acp = claude-code-acp-upstream;
         in
         pkgs.runCommand "claude-code-acp-portable"
           {
@@ -2512,6 +2490,136 @@
           touch "$out"
         '';
 
+        # Every packaged `claude-agent-acp` adapter runs the repository's
+        # pinned Claude Code (`claude-code-default` in nix/agent-versions.nix),
+        # not whichever `claude-code` nixpkgs happens to ship. An adapter that
+        # wraps another Claude Code runs a version nobody measured, and one
+        # below the current models' floor fails every session on them
+        # (issues/2026-11-02-the-pinned-claude-code-is-below-current-models-floor-and-the-release-acp-adapters-wrap-older-ones.org).
+        #
+        # The adapters checked are the ones each consumer installs:
+        #   - the `aiCodingAgents` entries that carry an adapter (the dev
+        #     shell, `ah-agents` and the SC28 devcontainer images take that
+        #     list as is);
+        #   - `ai-coding-agents`, and the `ai-tools` component of
+        #     `agent-harbor` and `agent-harbor-release` (read from passthru, so
+        #     the check builds the AI tools only, not the Rust workspace).
+        # `claude-code-acp-portable` is out of scope: it runs on a
+        # distribution's own Node.js outside the Nix store and wraps no
+        # `claude` at all.
+        #
+        # The adapter is a chain of makeWrapper scripts ending in the Node
+        # entry point; the check follows it the way the shell would: an
+        # unconditional `export VAR='x'` (`--set`) replaces the value, a
+        # `${VAR-'x'}` default (`--set-default`, what nixpkgs' own wrapper
+        # writes) applies only while it is unset. Any other mention of the
+        # variable in a wrapper layer fails the check rather than being
+        # guessed at.
+        claude-agent-acp-pinned-claude-code =
+          let
+            expected = "${config.legacyPackages.claude-code-default-package}/bin/claude";
+            # Only entries that can carry an adapter, so the check does not
+            # realise every agent in the list (windsurf, crush, ...). The
+            # adapter's derivations are named after it (`claude-agent-acp-*`,
+            # `claude-code-acp-bin-alias`).
+            devShellAdapters = lib.filter (
+              p: lib.hasInfix "acp" (p.name or "")
+            ) config.legacyPackages.aiCodingAgents;
+            adapterRoots = [
+              {
+                label = "ai-coding-agents";
+                path = ai-coding-agents;
+                required = true;
+              }
+              {
+                label = "agent-harbor ai-tools";
+                path = agent-harbor.passthru.components.ai-tools;
+                required = true;
+              }
+              {
+                label = "agent-harbor-release ai-tools";
+                path = agent-harbor-release.passthru.components.ai-tools;
+                required = true;
+              }
+            ]
+            # codex-acp matches the filter too and carries no Claude adapter.
+            ++ map (p: {
+              label = "aiCodingAgents ${p.name}";
+              path = p;
+              required = false;
+            }) devShellAdapters;
+          in
+          pkgs.runCommand "claude-agent-acp-pinned-claude-code-check" { } ''
+            set -euo pipefail
+            expected='${expected}'
+            failures=0
+            checked=0
+
+            # Prints the CLAUDE_CODE_EXECUTABLE the adapter at $1 ends up
+            # with, or `<unset>`; returns 1 on a wrapper layer it cannot read.
+            effective_claude_code_executable() {
+              local layer value="" set=0 next line
+              local q="'"
+              local re_set="^export CLAUDE_CODE_EXECUTABLE=$q([^$q]*)$q\$"
+              local re_default="^export CLAUDE_CODE_EXECUTABLE=[$][{]CLAUDE_CODE_EXECUTABLE-$q([^$q]*)$q[}]\$"
+              layer="$(readlink -f "$1")"
+              while [ -f "$layer" ] && head -n1 "$layer" | grep -q '^#!.*/bash'; do
+                while IFS= read -r line; do
+                  if [[ $line =~ $re_set ]]; then
+                    value="''${BASH_REMATCH[1]}"
+                    set=1
+                  elif [[ $line =~ $re_default ]]; then
+                    if [ "$set" = 0 ]; then
+                      value="''${BASH_REMATCH[1]}"
+                      set=1
+                    fi
+                  elif [[ $line == *CLAUDE_CODE_EXECUTABLE* ]]; then
+                    echo "unrecognised CLAUDE_CODE_EXECUTABLE line in $layer: $line" >&2
+                    return 1
+                  fi
+                done < "$layer"
+                next="$(sed -n 's|^exec .*"\(/nix/store/[^"]*\)".*|\1|p' "$layer" | tail -n1)"
+                [ -n "$next" ] || break
+                layer="$(readlink -f "$next")"
+              done
+              if [ "$set" = 1 ]; then printf '%s\n' "$value"; else echo '<unset>'; fi
+            }
+
+            # $3 = 1 when the root must carry an adapter.
+            check_root() {
+              local label="$1" root="$2" required="$3" prog actual found=0
+              for prog in claude-agent-acp claude-code-acp; do
+                [ -e "$root/bin/$prog" ] || continue
+                found=1
+                checked=$((checked + 1))
+                if ! actual="$(effective_claude_code_executable "$root/bin/$prog")"; then
+                  failures=$((failures + 1))
+                  continue
+                fi
+                if [ "$actual" != "$expected" ]; then
+                  echo "FAIL $label: bin/$prog runs CLAUDE_CODE_EXECUTABLE=$actual" >&2
+                  failures=$((failures + 1))
+                else
+                  echo "ok   $label: bin/$prog"
+                fi
+              done
+              if [ "$found" = 0 ] && [ "$required" = 1 ]; then
+                echo "FAIL $label: $root carries neither claude-agent-acp nor claude-code-acp" >&2
+                failures=$((failures + 1))
+              fi
+            }
+
+            ${lib.concatMapStringsSep "\n" (
+              r: "check_root ${lib.escapeShellArg r.label} ${r.path} ${if r.required then "1" else "0"}"
+            ) adapterRoots}
+
+            if [ "$failures" != 0 ]; then
+              echo "$failures of $checked packaged claude-agent-acp adapters do not run the pinned claude-code-default ($expected)" >&2
+              exit 1
+            fi
+            echo "$checked adapters run $expected" > "$out"
+          '';
+
         # Keep the hermetic production WebUI path in the check matrix. This
         # catches stale fixed-output Yarn caches whenever workspace
         # dependencies change, before a downstream NixOS closure build does.
@@ -2537,6 +2645,41 @@
             "--test"
             "ancillary_messages"
           ];
+          doCheck = true;
+        };
+
+        # Use the production daemon crate, not a copy of its socket-opening
+        # code: Rust's musl OpenOptions masks O_PATH differently from glibc.
+        # Only the lifecycle tests run, covering cleanup and the actual daemon
+        # bind_paths entry point in this focused cross-libc gate.
+        server-socket-cleanup-musl = workspaceStaticRustPlatform.buildRustPackage {
+          pname = "ah-server-socket-cleanup-musl-check";
+          version = agentHarborVersion;
+          src = rustWorkspaceSource;
+          cargoLock = workspaceCargoLock;
+          cargoBuildFlags = [
+            "--package"
+            "ah-server"
+          ];
+          cargoTestFlags = [
+            "--package"
+            "ah-server"
+            "--lib"
+            "lifecycle::tests::"
+          ];
+          nativeBuildInputs = [ pkgs.pkgsStatic.pkg-config ];
+          buildInputs = with pkgs.pkgsStatic; [
+            libseccomp.dev
+            libseccomp.lib
+            openssl.dev
+            openssl.out
+            alsa-lib.dev
+            alsa-lib.out
+          ];
+          PKG_CONFIG_ALL_STATIC = "1";
+          OPENSSL_STATIC = "1";
+          LIBSECCOMP_STATIC = "1";
+          OPENSSL_NO_VENDOR = "1";
           doCheck = true;
         };
 
@@ -2882,6 +3025,10 @@
       # M20: agent-harbor-ai-tools is a separate package for AI coding agents
       # On macOS, Agent Harbor uses FSKit in the app bundle instead of FUSE packages.
       // lib.optionalAttrs isLinux {
+        ah-background = linuxBackground.native;
+        ah-background-portable = linuxBackground.portable;
+        ah-background-release = linuxBackground.mkNative linuxBackgroundRelease;
+        ah-background-portable-release = linuxBackground.mkPortable linuxBackgroundRelease;
         agentharborfs-fuse = agentharborfs-fuse-binary;
         agentharborfs-fuse-portable = agentharborfs-fuse-portable;
         agentharborfs-daemon-portable = agentharborfs-daemon-portable;

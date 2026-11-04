@@ -29,15 +29,29 @@ pub const DETACH_PREFIX: u8 = 0x02;
 /// The key that, after the prefix, detaches.
 pub const DETACH_KEY: u8 = b'd';
 
-/// Splits a keystroke stream into "send this on" and "the user detached".
+/// The leader of the viewer's close command: `Ctrl+^` (0x1e), then `F10`.
 ///
-/// A two-key sequence rather than a single key because a single one could
+/// The same key the in-process viewer uses for `keys:close-session` (its
+/// keymap binds it to `Ctrl+^ F10`, `crates/ah-tui/src/record.rs`).
+pub const CLOSE_LEADER: u8 = 0x1e;
+
+/// `F10` as the xterm encoding every terminal this viewer runs in sends it:
+/// `ESC [ 2 1 ~`.
+pub const CLOSE_KEY_SEQUENCE: &[u8] = b"\x1b[21~";
+
+/// Splits a keystroke stream into "send this on", "the user detached" and "the
+/// user asked to close the session".
+///
+/// Two-key sequences rather than a single key because a single one could
 /// never be typed INTO the session — and an attach that cannot transmit some
-/// byte is a subtly broken terminal. Pressing the prefix twice sends one
-/// literal prefix through, which is how a user types a real Ctrl-b.
+/// byte is a subtly broken terminal. Pressing a leader twice sends one
+/// literal leader through, which is how a user types a real Ctrl-b or Ctrl+^.
 #[derive(Debug, Default)]
 pub struct DetachScanner {
     prefix_seen: bool,
+    /// `Some(n)` after a close leader, when the next `n` bytes matched
+    /// [`CLOSE_KEY_SEQUENCE`]. `None` otherwise.
+    close_matched: Option<usize>,
 }
 
 /// What a chunk of local input amounted to.
@@ -48,12 +62,40 @@ pub struct ScanOutcome {
     /// Whether the user asked to detach. Bytes after the detach key in the
     /// same chunk are discarded: the attachment is over.
     pub detach: bool,
+    /// Whether the user asked to close the session. Bytes after the close key
+    /// in the same chunk are discarded, as for a detach.
+    pub close: bool,
 }
 
 impl DetachScanner {
     pub fn scan(&mut self, input: &[u8]) -> ScanOutcome {
         let mut forward = Vec::with_capacity(input.len());
-        for (index, byte) in input.iter().copied().enumerate() {
+        for byte in input.iter().copied() {
+            if let Some(matched) = self.close_matched {
+                if byte == CLOSE_KEY_SEQUENCE[matched] {
+                    if matched + 1 == CLOSE_KEY_SEQUENCE.len() {
+                        self.close_matched = None;
+                        return ScanOutcome {
+                            forward,
+                            detach: false,
+                            close: true,
+                        };
+                    }
+                    self.close_matched = Some(matched + 1);
+                    continue;
+                }
+                // The leader was not a close command after all, so its bytes
+                // belong to the session. A second leader is a literal leader.
+                self.close_matched = None;
+                if byte == CLOSE_LEADER && matched == 0 {
+                    // Two leaders: the pair is one literal leader, and only it is sent.
+                    forward.push(CLOSE_LEADER);
+                    continue;
+                }
+                forward.push(CLOSE_LEADER);
+                forward.extend_from_slice(&CLOSE_KEY_SEQUENCE[..matched]);
+                // Fall through: the mismatching byte is an ordinary key.
+            }
             if self.prefix_seen {
                 self.prefix_seen = false;
                 match byte {
@@ -61,6 +103,7 @@ impl DetachScanner {
                         return ScanOutcome {
                             forward,
                             detach: true,
+                            close: false,
                         };
                     }
                     // Prefix twice: the user meant a literal prefix byte.
@@ -74,11 +117,14 @@ impl DetachScanner {
                         forward.push(other);
                     }
                 }
-                let _ = index;
                 continue;
             }
             if byte == DETACH_PREFIX {
                 self.prefix_seen = true;
+                continue;
+            }
+            if byte == CLOSE_LEADER {
+                self.close_matched = Some(0);
                 continue;
             }
             forward.push(byte);
@@ -86,6 +132,7 @@ impl DetachScanner {
         ScanOutcome {
             forward,
             detach: false,
+            close: false,
         }
     }
 }
@@ -134,12 +181,19 @@ pub fn current_viewport() -> (u16, u16) {
 pub enum AttachExit {
     /// The user pressed the detach key. The session keeps running.
     Detached,
-    /// The session itself ended.
-    SessionEnded,
+    /// The session itself ended. `status` is the recorded command's exit
+    /// status when the recorder reported one (`None` when it reported the
+    /// unknown-status sentinel, or ended without reporting).
+    SessionEnded { status: Option<u32> },
 }
 
 /// Run an attached terminal over `stream` until the user detaches or the
 /// session ends.
+///
+/// `on_close` runs when the user asks to close the session (`Ctrl+^ F10`); the
+/// attach goes on until the session ends, so the viewer shows the stop.
+pub type OnClose = std::sync::Arc<dyn Fn() + Send + Sync>;
+
 ///
 /// `read_only` suppresses the input path entirely rather than filtering it:
 /// a viewer has nothing to send, and not opening the path at all is one fewer
@@ -150,6 +204,7 @@ pub async fn run_attached_terminal<S>(
     prediction_mode: PredictionMode,
     prediction_threshold: Duration,
     prediction_transport: PredictionTransport,
+    on_close: Option<OnClose>,
 ) -> Result<AttachExit>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -188,6 +243,13 @@ where
                 {
                     return;
                 }
+                if outcome.close {
+                    // The session keeps running until the stop takes effect, and the
+                    // viewer keeps following it, so it ends with the session.
+                    if let Some(on_close) = &on_close {
+                        on_close();
+                    }
+                }
                 if outcome.detach {
                     if let Some(tx) = detach_tx.take() {
                         let _ = tx.send(());
@@ -198,6 +260,7 @@ where
         }))
     };
 
+    let (exit_tx, exit_rx) = crossbeam_channel::bounded::<u32>(1);
     let follower = tokio::spawn(run_follower_with_options(
         stream,
         FollowerStdio {
@@ -209,6 +272,7 @@ where
             prediction_transport,
             prediction_threshold,
             control_rx: Some(control_rx),
+            exit_status_tx: Some(exit_tx),
             ..FollowerOptions::default()
         },
     ));
@@ -217,7 +281,14 @@ where
         // Detaching wins the race deliberately: if both happen at once, the
         // user pressed a key and deserves to be told what THEY did.
         _ = detach_rx => AttachExit::Detached,
-        _ = follower => AttachExit::SessionEnded,
+        _ = follower => AttachExit::SessionEnded {
+            // The recorder sends its status before it closes the stream, so it
+            // is already in the channel when the follower has finished.
+            status: exit_rx
+                .try_recv()
+                .ok()
+                .filter(|code| *code != ah_passthrough_protocol::UNKNOWN_EXIT_CODE),
+        },
     };
 
     if let Some(task) = input_task {
@@ -331,5 +402,51 @@ mod tests {
         // `a` was typed before the detach and belongs to the session; `z` was
         // typed after and belongs to whatever the user does next.
         assert_eq!(outcome.forward, vec![b'a']);
+    }
+
+    /// `Ctrl+^ F10` closes the session, and the keys before it are forwarded.
+    #[test]
+    fn close_sequence_closes_and_forwards_what_came_before() {
+        let mut scanner = DetachScanner::default();
+        let outcome = scanner.scan(b"abc\x1e\x1b[21~xyz");
+        assert!(outcome.close);
+        assert!(!outcome.detach);
+        assert_eq!(outcome.forward, b"abc".to_vec());
+    }
+
+    /// The close sequence may arrive split across reads.
+    #[test]
+    fn close_sequence_split_across_reads_still_closes() {
+        let mut scanner = DetachScanner::default();
+        assert!(!scanner.scan(b"\x1e\x1b[2").close);
+        assert!(scanner.scan(b"1~").close);
+    }
+
+    /// Two leaders send one literal leader through, as with Ctrl-b.
+    #[test]
+    fn leader_pressed_twice_sends_a_literal_leader() {
+        let mut scanner = DetachScanner::default();
+        let outcome = scanner.scan(b"\x1e\x1e");
+        assert!(!outcome.close);
+        assert_eq!(outcome.forward, vec![0x1e]);
+        // A leader after part of the close sequence restarts a leader, and the
+        // bytes already matched are sent.
+        let mut scanner = DetachScanner::default();
+        let outcome = scanner.scan(b"\x1e\x1b\x1e");
+        assert!(!outcome.close);
+        assert_eq!(outcome.forward, vec![0x1e, 0x1b]);
+    }
+
+    /// A leader followed by ordinary keys is not a command: every byte goes to
+    /// the session, the leader included.
+    #[test]
+    fn leader_then_other_keys_forwards_them_all() {
+        let mut scanner = DetachScanner::default();
+        let outcome = scanner.scan(b"\x1e x");
+        assert!(!outcome.close);
+        assert_eq!(outcome.forward, vec![0x1e, b' ', b'x']);
+        let partial = scanner.scan(b"\x1e\x1b[2x");
+        assert!(!partial.close);
+        assert_eq!(partial.forward, vec![0x1e, 0x1b, b'[', b'2', b'x']);
     }
 }

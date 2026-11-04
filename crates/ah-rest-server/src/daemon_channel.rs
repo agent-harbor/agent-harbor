@@ -215,6 +215,15 @@ pub struct ChannelGuard {
     generation: u64,
 }
 
+impl ChannelGuard {
+    /// Which of its origin's streams this is: a newer stream of the same
+    /// origin has a larger one, so a log can tell a replaced stream from a
+    /// daemon that went away.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
 impl Drop for ChannelGuard {
     fn drop(&mut self) {
         if let Some(channels) = self.channels.upgrade() {

@@ -130,6 +130,32 @@ refer to the canonical term and include the legacy name in parentheses.
   (three rows in the active task card).
 - **Notes**: This is **not** a full card; it is a summary line only.
 
+**Input Command**
+
+- **Definition**: A named command typed into an Agent Harbor input box (the
+  launcher, the WebUI composer, the TUI task entry, or another front-end) that
+  returns results or suggestions while the user is still typing, such as
+  `/search` (`/s`) and `/search-chats` (`/sc`). Built in or contributed by an
+  extension. See [Input-Commands.md](Input-Commands.md).
+- **Notes**: Not a workflow token (a `/` token expanded by the workflow system)
+  and not a prompt sigil's launch option; how the launcher separates them is an
+  open decision in Input-Commands.md.
+
+**Initiative**
+
+- **Definition**: A body of work that has a goal and version-control
+  coordinates where the work happens: a workspace branch, where a workspace may
+  span several repositories (typically managed with `repro workspace`, but not
+  necessarily). Most initiatives land their work in the workspace's agent
+  landing branch. An initiative may have one or more dedicated manager agents,
+  as the main manager agent decides ([Manager-Agent.md](Manager-Agent.md)), and
+  typically one or more milestones files whose milestones are completed through
+  Agent Harbor's implement and review loops ([Milestones-Files.md](Milestones-Files.md)).
+- **Notes**: Defined by the developer on 2026-11-04. A front-end shows the
+  active initiatives, each with its state and its progress (milestones completed
+  of milestones planned) and the sessions working on it. Not a single session,
+  and not a task: an initiative outlives its sessions.
+
 **Hero Card**
 
 - **Definition**: The active, currently-running Activity Card that can dock when scrolling.

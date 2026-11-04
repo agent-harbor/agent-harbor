@@ -54,7 +54,10 @@ that can decrypt a secret.
   JWT) — that already exists in the `platform/` submodule
   ([Platform-Commercial.md](Platform-Commercial.md),
   [Platform-Hosted-Front-Door-and-Identity.md](../platform/specs/Platform-Hosted-Front-Door-and-Identity.md)).
-  `ah login` _consumes_ it.
+- The OSS single-user hub's WebUI password and passkey sign-in
+  ([Self-Hosted-Fleet.md §3.9](Self-Hosted-Fleet.md#39-browser-access-to-the-hubs-webui-optional)) is
+  not a vault unlock method, and not platform identity. `ah login` does not
+  use it: it signs in with the hub's API key (Self-Hosted-Fleet §3.1).
 - Replacing executor enrollment / mTLS identity (`ah enroll`,
   `ah-identity-provider`) — that is machine-to-control-plane PKI, a separate
   concern from user credentials.

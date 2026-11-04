@@ -1,0 +1,136 @@
+#+TITLE: Voice-Channel.md "Configuration" names =[voice.desktop] always_on_enabled= while the code, Configuration.md and the Tier-1 PRD use =background.always-on-voice=, and the Background Process reads the leader only from =--voice-leader= / =AH_BACKGROUND_VOICE_LEADER=, never from saved configuration
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-03
+  :observed_in: agent-harbor @ b76423da0 (origin/agents f54d688f2 changes nothing under crates/ah-background or crates/ah-core/src/resident), read in the source on m4 while reviewing VMP-M9 of milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org
+  :area: specs/Voice-Channel.md § "Configuration"; crates/ah-background (always_on.rs, audio.rs =VoiceDesktopConfig=, lib.rs =Tier1Config::from_args_and_env=); crates/ah-core/src/resident
+  :END:
+
+  Two mismatches between the voice specs and the Background Process
+  (=ah-background=), found while drafting the VMP-M9 Manager-naming proposal,
+  which has to say where the Manager's name and the always-on choice are
+  saved.
+
+  1. *The always-on key.* The specs disagree with each other: Voice-Channel.md
+     names one key, the Tier-1 PRD and Configuration.md name another, and the
+     code follows the second.
+  2. *The leader token.* Every spec that mentions it says it is configurable,
+     and Voice-Channel.md names the key =[voice.desktop] leader=, but the code
+     never reads it from configuration.
+
+* Observed
+
+  - specs/Voice-Channel.md § "Configuration" (status Draft) lists:
+
+    #+begin_example
+    [voice.desktop]
+    hold_to_talk_shortcut = "Super+Alt+Space"
+    always_on_enabled = false
+    leader = "Harbor"
+    leader_suffix = "please"
+    max_capture_secs = 120
+    save_audio = true
+    #+end_example
+
+  - The code saves and reads the always-on choice as
+    =background.always-on-voice=: =always_on::ALWAYS_ON_VOICE_KEY= in
+    crates/ah-background/src/always_on.rs (read by =always_on::read_saved()=
+    from the merged configuration, combined with a flag or the environment by
+    =always_on::initially_enabled()=), and =ResidentMode::config_key()= in
+    crates/ah-core/src/resident maps =AlwaysOnVoice= to the same key. No Rust
+    code reads =voice.desktop.always_on_enabled=, and none reads a
+    =[voice.desktop]= table at all (=git grep -n 'voice\.desktop' -- 'crates/*.rs'=
+    finds nothing).
+  - The leader comes only from the environment and flags.
+    =VoiceDesktopConfig::from_env_values()= (crates/ah-background/src/audio.rs)
+    starts from =VoiceDesktopConfig::default()= (=leader: "Harbor"=,
+    =leader_suffix: "please"=) and overrides it from
+    =AH_BACKGROUND_VOICE_LEADER= / =AH_BACKGROUND_VOICE_LEADER_SUFFIX=;
+    =Tier1Config::from_args_and_env()= (crates/ah-background/src/lib.rs) then
+    applies =--voice-leader= / =--voice-leader-suffix=. Nothing loads a saved
+    leader, so a user who sets one in configuration still gets =Harbor, please=.
+    The other =VoiceDesktopConfig= fields (hold-to-talk shortcut, silence
+    timeout, max capture, microphone, save-audio) are read the same way.
+
+* Expected
+
+  The two halves differ.
+
+  *Always-on key: the specs conflict, so this needs a decision.*
+
+  - specs/Slint-Tier1-Launcher-PRD.md § "Always-On Leader Keyword": "The choice
+    is the resident-mode key =background.always-on-voice= in the user's
+    configuration, so it survives restarts".
+  - specs/Configuration.md (the bullet on the background process's always-on
+    listening switch under admin-enforced writes) names
+    =background.always-on-voice= or =[background]= as the pinned key.
+  - specs/Auto-Daemonization.md § "Resident modes — what the user actually
+    chooses" lists always-on voice as a data-only mode (a config key).
+  - specs/User-Onboarding.md's =ResidentMode::AlwaysOnVoice= is the same mode.
+  - specs/Voice-Channel.md § "Configuration" names
+    =[voice.desktop] always_on_enabled=. Its block predates the change: it was
+    written on 2026-09-18 (=401c94800=), and =background.always-on-voice= came
+    in with the tray switch on 2026-10-12 (=57c0b2efd=), which updated the PRD
+    but not Voice-Channel.md.
+
+  The code matches the PRD, Configuration.md and Auto-Daemonization.md, so on
+  the evidence Voice-Channel.md's =always_on_enabled= is the stale text. It is
+  still a spec conflict, and only the operator can decide which spec yields.
+  The VMP-M9 proposal (Voice-Channel.md § "Manager Name, Wake Detection and
+  Voice Enrollment" → "Configuration", awaiting approval) assumes
+  =background.always-on-voice=.
+
+  *Leader: the code is behind every spec.*
+
+  - specs/Slint-Tier1-Launcher-PRD.md § "Always-On Leader Keyword": "Users can
+    configure the leader token to match the name they use for their Manager
+    Agent". § "Configuration and Defaults": the leader token and leader suffix
+    "are configurable", and "Defaults can come from repo context, Agent Harbor
+    config, browser-profile config, or daemon state".
+  - specs/Voice-Channel.md § "Desktop Global Audio Entry": "The leader token is
+    user-configurable so a user can rename the Manager Agent in speech", and
+    § "Configuration" gives it the key =[voice.desktop] leader=.
+
+  An environment variable or flag alone does not meet "configurable" for a
+  resident process that autostart launches with no arguments. The key, though,
+  is named only in Voice-Channel.md's Draft block, which is the one in doubt
+  for the always-on half. So the key the code should read is part of the same
+  decision. The VMP-M9 proposal also requires the Background Process to read
+  the saved leader, and needs it for onboarding to set the Manager's name.
+
+* Evidence
+
+  From the agent-harbor root at the commit above:
+
+  #+begin_example
+  git grep -n -E 'always-on-voice|always_on_enabled|voice-leader|VOICE_LEADER|voice\.desktop' -- 'crates/*.rs'
+  git grep -n -E 'always-on-voice|always_on_enabled|\[voice\.desktop\]' -- specs
+  git log --format='%h %as %s' -S'background.always-on-voice'
+  #+end_example
+
+  These are claims about the source, read there. No binary was run.
+
+* Suggested direction
+
+  Decide the key for always-on listening first. Option (a) keeps
+  =background.always-on-voice= (what ships, and what the resident-mode model
+  of Auto-Daemonization.md uses for every mode), and deletes =always_on_enabled=
+  from Voice-Channel.md § "Configuration". Option (b) moves the code to
+  =voice.desktop.always_on_enabled= and amends the PRD, Configuration.md and
+  =ResidentMode::config_key()=, which costs a migration for users who already
+  toggled the tray switch. Then load the remaining =[voice.desktop]= keys
+  (or their equivalents under the chosen table) from the merged configuration
+  in =ah-background=, with flags and the environment still overriding them for
+  one run, as =always_on::initially_enabled()= already does for always-on.
+
+* Related
+
+  - milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org: VMP-M9 (the
+    proposal that depends on both keys).
+  - specs/Voice-Channel.md § "Configuration", § "Desktop Global Audio Entry".
+  - specs/Slint-Tier1-Launcher-PRD.md § "Always-On Leader Keyword",
+    § "Configuration and Defaults".
+  - specs/Configuration.md, specs/Auto-Daemonization.md § "Resident modes — what
+    the user actually chooses".

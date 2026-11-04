@@ -1251,6 +1251,16 @@ async fn e2e_credentials_status_table_shows_al4b_badges_and_no_data_yet() {
             "subscription in {account}"
         );
         extra.retain(|key| key.as_str() != "subscription");
+        // AL48 adds the 5-hour limit and the renamed plan tier, served for
+        // `anthropic` accounts and no other.
+        for field in ["five_hour_limit", "plan"] {
+            assert_eq!(
+                object.contains_key(field),
+                account["limit_provider"] == "anthropic",
+                "{field} in {account}"
+            );
+        }
+        extra.retain(|key| !matches!(key.as_str(), "five_hour_limit" | "plan"));
         // AL28 adds the pacing (the dashboard's default order) and the
         // registry account's creation time; AL44 the ETA to each limit.
         assert_eq!(

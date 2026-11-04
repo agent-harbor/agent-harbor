@@ -1,0 +1,176 @@
+#+TITLE: Nothing lints the =platform= workspace with Clippy: its =prek= hooks are not installed, and a parent-side =prek run= reports =clippy Passed= from a hook that cannot see that workspace
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-04
+  :observed_in: agent-harbor =agents= @ =15e69c837bc27333b942dedd0c498618b09608af=; platform =agents= @ =f6a0e77ad8c2a267d842fd73dee83ca491eb4ab9=
+  :area: =.pre-commit-config.yaml= (the parent's =clippy= hook, and the =clippy= id it shares with =platform/.pre-commit-config.yaml=); hook installation in =platform/.git/hooks=
+  :found_by: TPWI M29 unit D4's review, establishing which instrument missed the =clippy= failure D3 landed
+  :END:
+
+* Expected
+
+  A =-D warnings= Clippy failure in =platform='s Rust is caught before the
+  commit carrying it reaches =agents=. =platform/.pre-commit-config.yaml= says
+  that is its job: its header states that it exists because *"no parent hook
+  has ever seen this repo's contents"*, and it carries a =clippy= hook whose
+  entry is workspace-wide and already correct:
+
+  #+begin_example
+  cargo clippy --workspace --tests --all-targets --all-features --no-deps -- -D warnings
+  #+end_example
+
+  =pass_filenames: false=, so the lint is never narrowed to the changed files.
+  The hook body is not the defect.
+
+* Observed
+
+  Three independent facts, each measured at the revisions above, and together
+  they leave =platform='s Rust linted by nothing automatic:
+
+  1. **=platform='s =prek= hooks are not installed.** =platform/.git/hooks/=
+     contains reprobuild's dispatcher =pre-commit= plus
+     =pre-commit.repro-managed=, and **no =pre-commit.repro-local=** — which is
+     the only path by which that dispatcher runs a =prek=-generated hook
+     (=LOCAL_HOOK="$HOOK_DIR/pre-commit.repro-local"=, dispatched at line 39).
+     So =platform='s own =clippy= hook does not run on =git commit= in
+     =platform=, ever.
+
+  2. **The parent's =clippy= hook cannot see the =platform= workspace.** Its
+     entry ends =exec cargo clippy --locked --workspace $EXCLUDES --tests
+     --all-targets $FEATURES --no-deps -- -D warnings=, with no
+     =--manifest-path platform/Cargo.toml=. =platform= is a separate Cargo
+     workspace reached through a submodule, so none of its crates are in the
+     graph that command reads. No line in the parent config mentions
+     =platform= in a Clippy context.
+
+  3. **Both hooks are named =clippy=.** A reviewer who runs
+     =prek run --files <parent files>= from the parent sees =clippy= in the
+     Passed list. Nothing in that output says which workspace was linted, and
+     the =platform= config is hook-for-hook equivalent to the parent's by
+     design, so the name reads as total coverage.
+
+  Those three produced a concrete escape. TPWI M29 unit **D3** introduced nine
+  =clippy::doc_lazy_continuation= errors in
+  =platform/crates/ah-platform-api/src/third_party/real_plane/claims.rs=
+  (commit =373f91e9=: it removed a bullet list's sixth item and left the item's
+  text behind as an unindented paragraph), and they reached =agents= and were
+  still there at =b5690151=. D3's own review record, in
+  =platform/specs/Third-Party-Web-Integration.part7-M29.milestones.org=, both
+  reports =clippy= among its Passed hooks and discloses, under *"What the
+  review did NOT measure"*:
+
+  #+begin_quote
+  /Clippy as its own command./ The platform =prek= configuration carries a
+  =clippy= hook and it ran over the changed files; =cargo clippy --workspace=
+  was not run separately.
+  #+end_quote
+
+  That sentence is itself wrong in the direction this issue is about: the
+  platform =clippy= hook did **not** run. The only platform-side =prek run=
+  that review records was
+  =prek run --files specs/…part7-M29.milestones.org= → "4 Passed, 12 Skipped",
+  and with only a =.org= file in =--files= the platform =clippy= hook's
+  =files: \.rs$= selector matches nothing, so it is one of the twelve Skipped.
+  The =clippy Passed= line came from the parent's hook over the parent's
+  workspace.
+
+  **A FOURTH READING THAT TURNED OUT TO BE AN ARTEFACT, kept because it is the
+  trap a reader of this issue would otherwise fall into.** The first run of the
+  hook's own command, with =platform= at =b5690151= and this repository **34
+  commits behind** =origin/agents=, exited **101** on
+  =error[E0560]: struct ah_local_db::IntendParams has no field named expires_at=
+  at =platform/crates/ah-migrate-hosted/tests/migration_pg.rs:11702=. That is
+  **not** a =platform= defect: it is the K2b publication window
+  =issues/2026-11-04-ah-platform-api-does-not-compile-at-agents-because-c6c7522e-assigns-a-field-intendparams-does-not-have.md=
+  records, seen from a checkout whose parent half was absent. Both halves are
+  published now — this repository's =IntendParams= carries =expires_at=, and
+  platform =f6a0e77a= restores the five assignments =b5690151= had removed — and
+  **the hook's own command now exits 0**: measured at platform =f6a0e77ad8c2a267d842fd73dee83ca491eb4ab9= plus D4's tree against this repository at =15e69c837bc27333b942dedd0c498618b09608af=,
+  =cargo clippy --manifest-path platform/Cargo.toml --workspace --tests
+  --all-targets --all-features --no-deps -- -D warnings= exits **0**. There is
+  no build break to clear, and this issue is only about the hook that would
+  run that command never running it.
+
+  The lesson for anyone re-measuring this issue: **a workspace-wide Clippy run
+  over =platform= is a cross-repository measurement.** It reads this
+  repository's crates through the submodule's path dependencies, so it is only
+  meaningful when both checkouts are at the revisions that are published
+  together. Name both, every time.
+
+* Reproduced while recording this issue
+
+  The commit that added this file is itself an instance. Staging one =.org= file
+  and committing it in this repository ran **8 Passed, 39 Skipped, 0 Failed**,
+  and the one hook named =clippy= reported:
+
+  #+begin_example
+  clippy..................................................................(no files to check)Skipped
+  #+end_example
+
+  One hook called =clippy=, skipped for want of a =.rs= file, in a hook list
+  that also printed =the platform pin agrees with itself= and =TPWI ledger
+  citations resolve to their parts= — which is how a reviewer can tell it is
+  this repository's list and not =platform='s. Commit
+  =41fff0b075ed8fa22f1562a7591d16996e255493=.
+
+* What DID catch it: CI, an hour later
+
+  Recorded after this issue was filed, because it completes the account and
+  because it is the cost. The nine errors were caught by the **parent
+  repository's =lint= job**, not by any local hook: =a56321c4e1d= ("fix(lint):
+  bump the platform pin past a doc lint, and one status back to pending") says
+
+  #+begin_quote
+  =lint= failed two hooks on run 41772877444 … clippy, on nine lines of one doc
+  comment in the submodule:
+  error: doc list item without indentation
+     --> platform/crates/ah-platform-api/src/third_party/real_plane/claims.rs:279:9
+  #+end_quote
+
+  So the parent's CI *does* lint the submodule's Rust — the gap is local only.
+  That is the worse shape rather than the better one: it is the
+  "turns =lint= red an hour later, in a job that names neither the bump nor its
+  author" failure that =scripts/hooks/check-platform-pin-agreement.py='s own
+  header already describes for the pin, happening again for Clippy. The fix
+  that ends it is the same: say it at =git commit=, where the fix is one edit
+  away.
+
+  The episode cost three commits in one morning — the platform-side fix
+  (=9a904f4e=), the parent-side pin bump past it (=a56321c4e1d=), and a second,
+  independent platform-side fix written by TPWI M29 unit D4 that had to be
+  dropped as a duplicate — for a defect one blank documentation line long.
+
+* Direction
+
+  Three separate changes. The third is the one that closes the hole; the first
+  is the one that would have made the hole visible a milestone earlier, and
+  costs a line:
+
+  1. **Make the output say which workspace was linted.** Rename the platform
+     config's hook id and name (=clippy-platform=, say), or give the parent's a
+     name that scopes itself. Two hooks over two workspaces must not report
+     under one word, whatever else is done here: a reviewer reading
+     =clippy Passed= is the mechanism by which this escaped, and it costs one
+     line to close.
+  2. **Say in the hook what it needs.** The hook's command is a
+     cross-repository build (see the fourth reading above), so it fails for a
+     stale sibling checkout as readily as for a real lint. A one-line
+     precondition — or a message naming both revisions — is what keeps a
+     reviewer from reading a staleness failure as a code defect, which is
+     exactly the confusion this issue's own first measurement fell into.
+  3. **Install the hooks, or lint =platform= from the parent.** Either
+     =prek install --install-hooks= inside =platform= as its config's header
+     instructs (and then verify =pre-commit.repro-local= exists and that
+     reprobuild's dispatcher reaches it), or add a parent hook that runs the
+     platform workspace's Clippy when =platform/**/*.rs= changes. The second is
+     the stronger option: the parent's hook set is the one a landing agent
+     actually runs, and the platform install can be absent again after any
+     fresh clone or =repro branch=.
+
+  A reviewer-side mitigation that needs no change anywhere: run
+  =cargo clippy --manifest-path platform/Cargo.toml --workspace --tests
+  --all-targets --all-features --no-deps -- -D warnings= as its own command and
+  report its exit code, rather than reading a =clippy= line out of a
+  =prek run=.

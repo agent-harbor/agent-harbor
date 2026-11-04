@@ -3,8 +3,8 @@
 > **Status:** ☐ Planned. The authoritative requirements below were stated by
 > the operator on 2026-11-01. The design is a proposal: nothing here is
 > implemented yet, and the sections it supersedes describe what runs today
-> (§ What this replaces). The launch-time credential question (UCP-Q1) is
-> open for the operator.
+> (§ What this replaces). The operator answered UCP-Q1 to UCP-Q6 on
+> 2026-11-03 (§ Decisions).
 >
 > Namespace `UCP` (unified capture path): requirements `UCP-AREQn`,
 > milestones `UCP-Mn`, questions `UCP-Qn`.
@@ -94,15 +94,16 @@ conditions as a local one.
 ### No impersonation of the agent's own login
 
 This is not a new requirement here. It is
-[ACS-AREQ1](3rd-Party-Agents/Credential-Switching.md#acs-areq1-rotation-does-not-depend-on-impersonating-a-closed-source-agent-where-its-measured-behaviour-allows):
+[ACS-AREQ1](3rd-Party-Agents/Credential-Switching.md#acs-areq1-the-proxy-touches-an-agents-auth-headers-only-where-that-agents-version-allows-it):
 where an agent's measured behaviour lets the agent present a credential
 itself, Agent Harbor uses that way, and the proxy rewrites no field of the
 agent's own. Proxy-side substitution (M6) is the allowed alternative only
 where measurements rule out every other way. ACS-AREQ1 is stated for
-switching accounts. Whether it also governs the credential a remote-mode
-session **starts** with is UCP-Q1 below, and is the operator's to decide.
-Nothing in this design depends on the answer, except the part of the remote
-proxy that UCP-Q1 names.
+switching accounts. The operator's answer to UCP-Q1 (§ Decisions) refines
+when the proxy may touch an agent's auth headers, per agent and version. How
+that applies to the credential a remote-mode session **starts** with is
+UCP-Q4, also decided. Nothing in this design depends on the answers, except the remote
+proxy's header handling.
 
 ## Design
 
@@ -174,7 +175,7 @@ per-session metadata log. It loses nothing it needs: it no longer has to
 intercept the agent's TLS, because the device has already decrypted it.
 
 How the proxy treats the agent's own credential headers on the requests it
-forwards is UCP-Q1.
+forwards follows UCP-Q1 and UCP-Q4.
 
 ### The sandbox, the notification sink and guests
 
@@ -201,74 +202,174 @@ never a proxy error, because the agent was not given a proxy. The capture
 log records every refusal with the leg that refused it, superseding the
 relay's `relay-tunnels.jsonl` (Q104) with one log for both modes.
 
-## Open Questions
+## Decisions
 
-### UCP-Q1: What credential does a remote-mode session start with?
+Answered by the operator on 2026-11-03. The quotations are the operator's
+words, with typing slips corrected and names in brackets; the lists under
+them are this document's reading of them.
 
-> **Decision Needed (operator).** Not decided by this document.
+### UCP-Q1: When may the proxy touch an agent's auth headers? (decided)
 
-Today a remote-mode launch gives the agent a placeholder
-(`ah-proxy-managed`, or a held login's placeholder written in the agent's own
-format), and the proxy drops every credential header the agent sends and
-adds the selected account's
-([Credentials-Management.md § Remote proxy accounts](Credentials-Management.md#remote-proxy-accounts)).
-For the request headers it rewrites, that is proxy-side substitution (M6 of
-[Credential-Switching.md](3rd-Party-Agents/Credential-Switching.md#methods)),
-applied at launch for every agent, including the ones (Claude Code, grok)
-whose switching ACS-AREQ1 already keeps with the agent.
+The question asked what credential a remote-mode session starts with. The
+operator answered with the rule for every credential change, mid-session
+switches included:
 
-Options, none preferred here:
+> "Whenever we have proven that we can rotate the credentials of an agent
+> mid-session while preserving its auth headers intact, we use this path as
+> we consider it less risky. For open-source agents, we can afford to study
+> the source code of each version to decide which path we consider easier to
+> implement (mid-session rotation through the agent is generally more
+> complex). For closed source agents for which we cannot demonstrate a
+> reliable way to switch credentials mid-session without interventions on
+> auth headers in the proxy mid session, we study how API proxy CLI [CLIProxyAPI] does it
+> and we adopt their conservative stance that third-party agents versions
+> must be explicitly blessed for auth header interventions in the proxy.
+> Unblessed versions fall back to stopping and resuming the session through
+> restarting the third-party agent with new start-up credentials."
 
-- **(a) The agent presents the account's credential itself, in every remote
-  session.** The launch projects the selected account's login into the
-  session's configuration in the agent's own format, as the credential shim
-  writes it for a switch (M1/M1′). The proxy forwards the agent's
-  credential headers untouched. This extends ACS-AREQ1 to launch. It needs
-  the proxy host's credential to reach the device's session (the shim's link
-  already carries it for switches). It also needs a decision about rotating
-  logins, which the proxy host holds today so that only one machine
-  refreshes them
-  ([Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md)).
-- **(b) Per agent and version, by measurement, as ACS-AREQ1's decision rules
-  do for switching.** The agent presents the credential itself where its
-  measured behaviour allows (it reads a projected login and works with it),
-  and the proxy substitutes only where the measurements rule that out, named
-  in the agent's spec.
-- **(c) Keep substitution at launch** (today's behaviour) and limit
-  ACS-AREQ1 to switching, stating why in the requirement.
+Read as four rules, applied per agent and version:
 
-What the choice changes: the proxy's header handling, whether held logins
-and the auth-host interception remain
-([Remote-LLM-Proxy-Placeholder-Logins.md](Remote-LLM-Proxy-Placeholder-Logins.md)),
-and what a device holds. It does not change the capture path above.
+1. **Proven agent-side rotation comes first.** Where the measurements show
+   that the agent itself can take a new account's credential mid-session
+   with its auth headers untouched (M1 to M4 of
+   [Credential-Switching.md](3rd-Party-Agents/Credential-Switching.md#methods)),
+   that is the path, as ACS-AREQ1 already says.
+2. **Open-source agents: chosen from the source.** For each version, the
+   source decides which path is easier to build, agent-side rotation or the
+   proxy's header intervention. Proxy-side intervention does not have to wait
+   for measurements to rule the agent-side methods out.
+3. **Closed-source agents with no proven agent-side way: blessed versions
+   only.** The proxy intervenes on a version's auth headers only if that
+   version is explicitly blessed for it, following CLIProxyAPI's
+   conservative stance. How CLIProxyAPI gates versions is to be studied and
+   recorded in
+   [CLIProxyAPI-Comparison.md](3rd-Party-Agents/CLIProxyAPI-Comparison.md),
+   which does not describe it yet.
+4. **Every other version: stop and resume.** A switch stops the agent and
+   resumes the session by restarting the agent with the new account's
+   start-up credentials.
 
-### UCP-Q2: Whose provider traffic belongs to the session?
+What this changes elsewhere: ACS-AREQ1 allows M6 (substitution) only where
+measurements rule out M1 to M4. Rule 2 relaxes that for open-source agents,
+and rules 3 and 4 add the blessing and the stop-and-resume fallback. Both are
+changes to an authoritative requirement. The amended ACS-AREQ1 wording is
+drafted in [Credential-Switching.md](3rd-Party-Agents/Credential-Switching.md)
+only after the operator approves it.
 
-> **Decision Needed (operator).**
+### UCP-Q2: Whose provider traffic belongs to the session? (decided)
 
-The interpose shim is loaded by the agent's descendants as well: its shell
-tool, test suites, nested agent CLIs. Today's remote mode has the same reach
-through the inherited `HTTPS_PROXY`, and the fleet shows the cost: a Claude
-session's child processes sent requests for `api.openai.com`, `api.x.ai`,
-`api2.cursor.sh` and others under its capture session, and the proxy refused
-1121 of them in one day. Tests that run their own MITM failed until they
-unset the variables
+> "Only agents need to be wired through the proxy. I think the account
+> selection login must be carried out separately for each agent launch. I
+> guess we can reuse the session account when agents of the same type are
+> launched on a single machine (claude launching another claude instance -
+> this may happen naturally by virtue of overriding CLAUDE_HOME, right?)."
+
+- **Only agent processes are captured and sent to the remote proxy.** The
+  shim leaves every other descendant's connections alone: shell tools, test
+  suites, `cargo`, `curl`. They reach their destinations as they would
+  without Agent Harbor, with their own credentials.
+- **Each agent launch selects its own account.**
+- **A nested agent of the same type on the same machine may reuse the
+  session's account** (Claude Code launching Claude Code).
+
+On the operator's question about `CLAUDE_HOME`: Claude Code has no
+`CLAUDE_HOME`. It reads `CLAUDE_CONFIG_DIR`, and without it `~/.claude` under
+`HOME`. An isolated-home launch sets `HOME`, `USERPROFILE` and
+`XDG_CONFIG_HOME` to the session's home and removes `CLAUDE_CONFIG_DIR`
+(`ClaudeAgent::prepare_launch` in `crates/ah-agents/src/claude.rs`). A nested
+`claude` inherits `HOME`, so it does read the session's login without any
+extra step. Reusing the login therefore comes naturally. Reaching the proxy
+does not: in remote mode that login is a placeholder, which works only
+because the proxy substitutes it. A nested `claude` that the shim does not
+treat as an agent sends the placeholder straight to the provider, and fails.
+UCP-Q5 asks how the shim treats it.
+
+### UCP-Q3: Does the device token stay in the capture listener's process? (decided: yes)
+
+The operator approved the proposed answer. The relay's job moves into the
+capture listener, which is the same `raw-tls-mitm-launch` process, so Q6
+holds unchanged. A design that moves the listener into a process the agent
+can attach to must reopen Q6.
+
+### Interim: proxy variables reaching descendants (decided: no interim fix)
+
+Asked what to do until UCP-M1 and UCP-M2 land: nothing. Remote mode keeps
+handing `HTTPS_PROXY` to descendants until this design replaces the relay
 ([issue 2026-11-02, remote mode hands its proxy environment to every descendant](../issues/2026-11-02-remote-mode-hands-its-proxy-environment-to-every-descendant-of-the-agent.org)).
 
-Options: capture only the agent's own process (and its helper processes the
-agent's spec names), passing every other descendant through untouched; or
-capture the whole tree but send a descendant's request to its own provider
-(as local mode does) rather than to the remote proxy under the session's
-account. The choice also affects what the egress capture guard may claim for
-the session.
+### UCP-Q4: What does a remote-mode session start with? (decided)
 
-### UCP-Q3: Does the device token stay in the capture listener's process?
+> "This can still be decided on a per-agent/version basis following the
+> rules in my previous messages. For Claude Code, we prepare proper
+> credentials on the device before launching the session for example. If
+> from study of the Codex sources, we've concluded that using placeholders
+> is safe and simplifies the implementation, we can bless it for the
+> versions where we've confirmed that, etc."
 
-Q6 keeps the token in the relay, a process the agent does not control. In
-this design the relay's job moves into the capture listener, which is the
-same `raw-tls-mitm-launch` process, so Q6 holds unchanged. This question is
-listed only so that a design that splits the listener into a process the
-agent can attach to must reopen Q6. _Proposed answer:_ yes, with no change.
+- The start-up credential follows UCP-Q1's rules per agent and version, as
+  a switch does.
+- **Claude Code** starts with the selected account's real login, written
+  into the session's home on the device before the launch. The proxy
+  forwards its auth headers untouched.
+- **Codex** (open source) may keep the placeholder, with the proxy
+  supplying the credential, for each version whose source study shows that
+  to be safe and simpler. Such a version is blessed for it.
+- Every agent's spec records its start-up credential per version range,
+  next to its switching strategy.
+
+### UCP-Q5: Is a nested agent its own launch, or part of its parent's session? (decided)
+
+Same type joins, another type launches on its own. The shim recognizes an
+agent process by its executable (the known agent CLIs).
+
+- **A nested agent of the parent's type** (Claude Code running `claude`)
+  joins the parent's session. Its requests go under the parent's capture
+  session and account, and its exchanges are recorded in the parent's AHR
+  file. It reads the parent's login through the inherited `HOME`.
+- **A nested agent of another type** (Claude Code running `codex`) is
+  started through `ah` as a launch of its own, with its own capture
+  session, account selection and AHR file.
+
+### UCP-Q6: Who refreshes a rotating login that the device holds? (decided)
+
+The question: UCP-Q4 puts Claude Code's real login on the device. Its
+claude.ai login rotates its refresh token on every refresh, a reused refresh
+token revokes the whole token family, and today only the proxy host
+refreshes such logins
+([Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md)).
+
+> "I think the proxy can observe the refresh if that's valuable somehow
+> (e.g. it can potentially block other agent sessions from continuing to
+> use the now stale credentials). I also think this is mostly a problem of
+> regular rotatable credentials (which of course should be handled
+> properly, but please be mindful that Claude Code also supports setup
+> tokens which are simpler to handle)."
+
+- **The agent refreshes its own login, and the proxy observes it.** The
+  refresh crosses the capture listener and the proxy like any other
+  request. The proxy records the rotation, and may refuse other sessions
+  that still present the login it replaced, rather than let them spend a
+  rotated refresh token.
+- **Setup tokens are the simpler case.** A Claude Code setup token
+  (`claude setup-token`, presented as `CLAUDE_CODE_OAUTH_TOKEN`) lasts about
+  a year and is never refreshed, so a device can hold one with no rotation
+  to coordinate
+  ([Claude-Code.md](3rd-Party-Agents/Claude-Code.md), and
+  [Credentials-Management.md](Credentials-Management.md#claude-code-an-independent-setup-token-never-the-interactive-oauth-credential)).
+  Its limits are recorded there: `user:inference` scope only, so no plan in
+  the banner and no claude.ai MCP servers.
+- **Rotating logins still need a design** that keeps one refresh in flight
+  per login across the fleet. It belongs to UCP-M4.
+
+## Open Questions
+
+None. The questions the operator's answers raised for switching were decided
+on 2026-11-03 and are recorded in
+[Credential-Switching.md § Decisions](3rd-Party-Agents/Credential-Switching.md#decisions):
+Q3 (cloaking is an opt-in with a disclaimer), Q4 (today's substitution is
+reviewed against the amended ACS-AREQ1 and put behind configuration flags,
+ACS-M1 to ACS-M4) and Q5 (an agent blesses a closed-source version after an
+independent review).
 
 ## What this replaces
 
@@ -285,7 +386,7 @@ When UCP-M1 and UCP-M2 land, these describe the past and are rewritten:
 Kept: Q6 (token custody), Q7 (the base-URL form, now the device's upstream
 form), Q15 (the capture session in `Proxy-Authorization`), Q93 (the
 sandbox's address for the proxy), Q103 and Q112 (transient failures), and
-everything on the proxy host except what UCP-Q1 decides.
+everything on the proxy host except its header handling (UCP-Q1, UCP-Q4).
 
 ## Milestones
 
@@ -299,4 +400,6 @@ everything on the proxy host except what UCP-Q1 decides.
   the notification sink), macOS, and the removal of the device relay's
   `CONNECT` path.
 - **UCP-M3.** Devcontainer and VM guests (RLP-AREQ5).
-- **UCP-M4.** UCP-Q1, as the operator decides it.
+- **UCP-M4.** UCP-Q1's and UCP-Q4's rules for the start-up credential and
+  the remote proxy's header handling, UCP-Q5's nested agents, and UCP-Q6's
+  refresh handling for rotating logins on the device.

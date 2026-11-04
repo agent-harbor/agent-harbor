@@ -608,6 +608,413 @@ where
     }
 }
 
+/// Run `body` in this process, or, when `view` is set and nothing asked for a
+/// detached run, start the run detached and become its viewer.
+///
+/// `view` is for a recorded foreground launch in a terminal: the run keeps the
+/// agent, and this process only shows it (`specs/Live-Upgrades.md` § Target
+/// Process Model). A detached child never views, so its own sub-launches keep
+/// the one-level detach chain [`this_process_is_a_detached_child`] describes.
+pub async fn run_detachable_or_view<Body>(
+    work: DetachableWork,
+    view: bool,
+    body: Body,
+) -> Result<()>
+where
+    Body: Future<Output = Result<()>>,
+{
+    if view
+        && !this_process_is_a_detached_child()
+        && !detach_requested(&work.command, work.flags, work.repo_root.as_deref())
+    {
+        return hand_off_with(work, FOREGROUND_LAUNCH_ROLE, AfterHandoff::BecomeViewer).await;
+    }
+    run_detachable(work, body).await
+}
+
+/// The variable that opts a foreground launch into the attach viewer.
+///
+/// Off by default until the attach viewer has every command of the in-process
+/// viewer (status row, `Ctrl+^` palette and leader, the F4 view switch):
+/// `specs/Live-Upgrades.md` § What the foreground viewer still owes. With it
+/// unset, `ah <agent>` keeps its in-process recorder and viewer, so a pin that
+/// carries this code does not take those commands away from new sessions.
+pub const FOREGROUND_VIEWER_ENV: &str = "AH_FOREGROUND_VIEWER";
+
+/// Whether `value` (the variable's value, if set) opts a foreground launch into
+/// the attach viewer. Only `1` does: any other value, or unset, keeps the
+/// in-process viewer.
+#[must_use]
+pub fn foreground_viewer_wanted(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|value| value == "1")
+}
+
+/// The transient user service a viewed run's runner is started as.
+///
+/// Named after the session, so the operator finds it as
+/// `systemctl --user status ah-runner-<id>.service`.
+#[must_use]
+pub fn runner_unit_name(session_id: &str) -> String {
+    format!("ah-runner-{session_id}")
+}
+
+/// Whether a systemd user manager answers on this host, so a transient service
+/// can be started through it. Always false off Linux.
+///
+/// `specs/Live-Upgrades.md` § Who starts the runner: with a user manager the
+/// runner's parent is the manager, not the viewer or the pane.
+#[must_use]
+pub fn user_service_manager_available() -> bool {
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
+    std::process::Command::new("systemctl")
+        .args(["--user", "show-environment"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// [`hand_off_to_a_detached_child`] for a run parented by the user's service
+/// manager: same settlement on every failure, same outcome on success.
+async fn hand_off_to_a_user_unit<Settle, Settled>(
+    handoff: DetachHandoff<'_>,
+    unit: &str,
+    settle: Settle,
+) -> Result<DetachedRunOutcome>
+where
+    Settle: FnOnce(TerminalOutcome) -> Settled,
+    Settled: Future<Output = ()>,
+{
+    let program = match std::env::current_exe()
+        .context("could not resolve this executable to relaunch the work detached")
+    {
+        Ok(program) => program,
+        Err(error) => {
+            settle(TerminalOutcome::Failed).await;
+            return Err(error);
+        }
+    };
+    let argv: Vec<OsString> = std::env::args_os().skip(1).collect();
+    match launch_detached_run_in_user_unit(
+        DetachedRunRequest {
+            program,
+            argv,
+            run_dir: handoff.run_dir,
+            child_env: handoff.child_env,
+            grace: handoff.grace,
+        },
+        unit,
+    )
+    .await
+    {
+        Ok(outcome) => Ok(outcome),
+        Err(error) => {
+            settle(TerminalOutcome::Failed).await;
+            Err(error)
+        }
+    }
+}
+
+/// Start the run as a transient user service, `unit`, and claim its run
+/// directory for its main process.
+///
+/// `systemd-run` returns once the unit is started, so the runner's parent is
+/// the user manager and not this process. The runner gets this launcher's
+/// environment, which is what the agent inherits (§ What the foreground viewer
+/// still owes), plus the detached-child markers.
+pub async fn launch_detached_run_in_user_unit(
+    request: DetachedRunRequest<'_>,
+    unit: &str,
+) -> Result<DetachedRunOutcome> {
+    let DetachedRunRequest {
+        program,
+        argv,
+        run_dir,
+        child_env,
+        grace,
+    } = request;
+
+    std::fs::create_dir_all(run_dir)
+        .with_context(|| format!("failed to create run dir {}", run_dir.display()))?;
+    let log_path = run_dir.join(DETACHED_LOG_NAME);
+    let working_dir = std::env::current_dir()
+        .context("could not read the working directory the runner starts in")?;
+
+    // The environment goes to the unit through a file only this user can read,
+    // not onto the `systemd-run` command line: a command line is visible in
+    // `/proc/<pid>/cmdline` to every local user, and the unit's `Environment`
+    // property would then hold the values in plain view.
+    let mut env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    env.push((OsString::from(DETACHED_CHILD_ENV), OsString::from("1")));
+    env.extend(child_env);
+    let env_file = run_dir.join(RUNNER_ENV_FILE_NAME);
+    write_runner_env_file(&env_file, &env)?;
+
+    let mut command = tokio::process::Command::new("systemd-run");
+    command
+        .args(["--user", "--quiet", "--collect"])
+        .arg(format!("--unit={unit}"))
+        .arg(format!("--working-directory={}", working_dir.display()))
+        .arg(format!(
+            "--property=StandardOutput=append:{}",
+            log_path.display()
+        ))
+        .arg(format!(
+            "--property=StandardError=append:{}",
+            log_path.display()
+        ))
+        .arg(format!("--property=EnvironmentFile={}", env_file.display()))
+        .arg("--")
+        .arg(&program)
+        .args(&argv);
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let output = command.output().await.context("failed to run systemd-run for the detached run");
+    let output = match output {
+        Ok(output) => output,
+        Err(error) => {
+            let _ = std::fs::remove_file(&env_file);
+            return Err(error);
+        }
+    };
+    if !output.status.success() {
+        let _ = std::fs::remove_file(&env_file);
+        anyhow::bail!(
+            "systemd-run could not start the runner unit `{unit}`: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+
+    // From here the unit is running. Any failure before the launch returns must
+    // stop it, or the agent would run on with no viewer and a row that reads as
+    // failed.
+    let started = confirm_user_unit_running(unit, run_dir, grace, &log_path).await;
+    let _ = std::fs::remove_file(&env_file);
+    match started {
+        Ok(main_pid) => Ok(DetachedRunOutcome::Running(DetachedRunLaunch {
+            child_pid: main_pid,
+            log_path,
+        })),
+        Err(error) => {
+            stop_user_unit(unit).await;
+            Err(error)
+        }
+    }
+}
+
+/// The runner's environment file name inside the run directory.
+const RUNNER_ENV_FILE_NAME: &str = "runner.env";
+
+/// Write `env` as a systemd `EnvironmentFile`, readable only by this user.
+///
+/// Values are double-quoted with `\` and `"` escaped, which systemd's
+/// environment-file parser reads back exactly. A non-UTF-8 name or value, and a
+/// value with a line break, cannot be written this way and are left out, with a
+/// debug line each.
+fn write_runner_env_file(path: &Path, env: &[(OsString, OsString)]) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut body = String::new();
+    for (name, value) in env {
+        if !is_valid_systemd_env_name(name) {
+            tracing::debug!(
+                component = "ah-cli",
+                operation = "detach",
+                variable = %name.to_string_lossy(),
+                "not passing an environment variable systemd cannot set on the runner unit"
+            );
+            continue;
+        }
+        let (Some(name), Some(value)) = (name.to_str(), value.to_str()) else {
+            tracing::debug!(
+                component = "ah-cli",
+                operation = "detach",
+                variable = %name.to_string_lossy(),
+                "not passing a non-UTF-8 environment variable to the runner unit"
+            );
+            continue;
+        };
+        // systemd keeps a `\n` in a quoted value as two characters, so a value
+        // with a line break cannot be written here and is left out.
+        if value.contains(['\n', '\r']) {
+            tracing::debug!(
+                component = "ah-cli",
+                operation = "detach",
+                variable = %name,
+                "not passing an environment variable with a line break to the runner unit"
+            );
+            continue;
+        }
+        let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+        body.push_str(&format!("{name}=\"{escaped}\"\n"));
+    }
+    // Remove any file a previous launch left under the same name, so the mode
+    // below applies to the new one.
+    let _ = std::fs::remove_file(path);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| {
+            format!(
+                "failed to create the runner's environment file {}",
+                path.display()
+            )
+        })?;
+    file.write_all(body.as_bytes()).with_context(|| {
+        format!(
+            "failed to write the runner's environment file {}",
+            path.display()
+        )
+    })
+}
+
+/// Read the unit's main process and wait out the liveness grace. Returns the
+/// main pid once the unit is still active, and claims the run directory for it.
+async fn confirm_user_unit_running(
+    unit: &str,
+    run_dir: &Path,
+    grace: Duration,
+    log_path: &Path,
+) -> Result<u32> {
+    let main_pid = unit_main_pid(unit).await?;
+    write_owner_marker_for_process(run_dir, main_pid)?;
+    tokio::time::sleep(grace).await;
+    if !unit_is_active(unit).await {
+        remove_owner_marker(run_dir);
+        anyhow::bail!(
+            "the runner unit `{unit}` ended before it could start; its output is in {}{}",
+            log_path.display(),
+            match log_tail(log_path) {
+                tail if tail.is_empty() => String::new(),
+                tail => format!(":\n{tail}"),
+            }
+        );
+    }
+    Ok(main_pid)
+}
+
+/// Stop a runner unit this launch started and then failed to hand over. Best
+/// effort: a unit that already ended needs no stopping.
+async fn stop_user_unit(unit: &str) {
+    let _ = tokio::process::Command::new("systemctl")
+        .args(["--user", "stop", "--quiet"])
+        .arg(format!("{unit}.service"))
+        .status()
+        .await;
+}
+
+/// Whether `name` is an environment name `systemd-run --setenv` accepts: ASCII
+/// letters, digits and underscores, not starting with a digit
+/// (<https://www.freedesktop.org/software/systemd/man/latest/environment.d.html>).
+#[must_use]
+pub fn is_valid_systemd_env_name(name: &OsString) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The main process of a user unit, read from the user manager.
+async fn unit_main_pid(unit: &str) -> Result<u32> {
+    let output = tokio::process::Command::new("systemctl")
+        .args(["--user", "show", "--property=MainPID", "--value"])
+        .arg(format!("{unit}.service"))
+        .output()
+        .await
+        .context("failed to ask the user manager for the runner's process")?;
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|pid| *pid > 0)
+        .with_context(|| format!("the runner unit `{unit}` has no main process"))
+}
+
+/// Whether the user manager still reports `unit` as active.
+async fn unit_is_active(unit: &str) -> bool {
+    tokio::process::Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet"])
+        .arg(format!("{unit}.service"))
+        .status()
+        .await
+        .is_ok_and(|status| status.success())
+}
+
+/// Mark this process's tmux pane as the viewer of `session_id`, for
+/// `ai-restore-sessions` (`specs/Live-Upgrades.md` § What the foreground viewer
+/// still owes).
+///
+/// Three pane options: `@ah_attach_session` (the session), `@ah_agent_pid` (the
+/// runner's main process, the root the agent runs under, which is not this
+/// pane's descendant), and `@ai_tool` (the agent's CLI name, so the restore
+/// lists the row as that agent). Outside tmux, or when tmux refuses, the launch
+/// goes on: the marker is what restore reads, not what the run needs.
+fn tag_viewer_pane(session_id: &str, runner_pid: u32, agent: Option<AgentSoftware>) {
+    // Both variables: `TMUX_PANE` names a pane on the server `TMUX` points at,
+    // and without `TMUX` tmux would look on its default server instead.
+    if std::env::var_os("TMUX").is_none_or(|value| value.is_empty()) {
+        return;
+    }
+    let Some(pane) = std::env::var_os("TMUX_PANE").filter(|pane| !pane.is_empty()) else {
+        return;
+    };
+    let mut options = vec![
+        ("@ah_attach_session", session_id.to_string()),
+        ("@ah_agent_pid", runner_pid.to_string()),
+    ];
+    if let Some(agent) = agent {
+        options.push(("@ai_tool", agent.cli_arg().to_string()));
+    }
+    for (name, value) in options {
+        let status = std::process::Command::new("tmux")
+            .args(["set-option", "-p", "-t"])
+            .arg(&pane)
+            .arg(name)
+            .arg(&value)
+            .status();
+        if !status.is_ok_and(|status| status.success()) {
+            tracing::debug!(
+                component = "ah-cli",
+                operation = "detach",
+                option = name,
+                "could not mark the viewer's pane; ai-restore-sessions will not find this launch"
+            );
+        }
+    }
+}
+
+/// Replace this process with `ah session attach --launched <id>`, so the
+/// terminal the launch ran in shows the run from now on.
+///
+/// Returns only when the replacement could not start.
+#[cfg(unix)]
+fn become_viewer(session_id: &str) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let program = std::env::current_exe()
+        .context("could not resolve this executable to become the run's viewer")?;
+    let error = std::process::Command::new(program)
+        .args(["session", "attach", "--launched", session_id])
+        .exec();
+    Err(anyhow::Error::new(error).context("could not start the run's viewer"))
+}
+
+#[cfg(not(unix))]
+fn become_viewer(_session_id: &str) -> Result<()> {
+    anyhow::bail!("a foreground launch becomes its viewer only on unix; pass --detach instead")
+}
+
 /// What a launching command tells the shared mechanism about itself.
 pub struct DetachableWork {
     /// The command, and therefore its `auto` policy.
@@ -992,6 +1399,30 @@ async fn operator_stopped(sessions: Option<&crate::run_sessions::RunSessions>) -
 
 /// The detached half of [`run_detachable`].
 async fn hand_off(work: DetachableWork) -> Result<()> {
+    hand_off_with(work, DETACHED_LAUNCH_ROLE, AfterHandoff::PrintCoordinates).await
+}
+
+/// What a launch does once its detached run is running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterHandoff {
+    /// Print the coordinates and return: `--detach`.
+    PrintCoordinates,
+    /// Become the run's viewer: replace this process with
+    /// `ah session attach --launched <id>` in the same terminal. A foreground
+    /// launch does this, so closing its pane ends the viewer and leaves the
+    /// run (Live-Upgrades § What the foreground viewer still owes).
+    BecomeViewer,
+}
+
+/// Start the run as a detached child, then do `after` with it.
+///
+/// `role` is the session row's role: [`DETACHED_LAUNCH_ROLE`] for `--detach`,
+/// [`FOREGROUND_LAUNCH_ROLE`] for a foreground launch that becomes its viewer.
+async fn hand_off_with(
+    work: DetachableWork,
+    role: &'static str,
+    after: AfterHandoff,
+) -> Result<()> {
     let session_id = uuid::Uuid::new_v4().to_string();
     let report_store = crate::session_report::launch_reports_dir();
     let report_path = ah_core::session_report_file::session_report_file(&session_id);
@@ -1001,13 +1432,8 @@ async fn hand_off(work: DetachableWork) -> Result<()> {
     // Registered BEFORE the child is spawned, so the id the coordinates name
     // resolves from the moment they are printed rather than whenever the child
     // gets round to it.
-    let registration = register_launch_session(
-        &work.launch_session(),
-        &session_id,
-        DETACHED_LAUNCH_ROLE,
-        true,
-    )
-    .await;
+    let registration =
+        register_launch_session(&work.launch_session(), &session_id, role, true).await;
     let workspace = registration.workspace().to_path_buf();
     let sessions = registration.registered();
     start_launch_report(
@@ -1042,23 +1468,32 @@ async fn hand_off(work: DetachableWork) -> Result<()> {
         }
     };
 
-    let outcome = hand_off_to_a_detached_child(
-        DetachHandoff {
-            run_dir: &run_dir,
-            child_env: vec![(
-                OsString::from(DETACHED_SESSION_ID_ENV),
-                OsString::from(&session_id),
-            )],
-            grace: DETACHED_CHILD_GRACE,
-        },
-        settle,
-    )
-    .await?;
+    let handoff = DetachHandoff {
+        run_dir: &run_dir,
+        child_env: vec![(
+            OsString::from(DETACHED_SESSION_ID_ENV),
+            OsString::from(&session_id),
+        )],
+        grace: DETACHED_CHILD_GRACE,
+    };
+    // A viewed run is parented by the user's service manager when there is one
+    // (Live-Upgrades § Who starts the runner): then no pane or viewer is an
+    // ancestor of the runner. Otherwise the run is a `setsid` child, as `--detach`
+    // makes it.
+    let outcome = if after == AfterHandoff::BecomeViewer && user_service_manager_available() {
+        hand_off_to_a_user_unit(handoff, &runner_unit_name(&session_id), settle).await?
+    } else {
+        hand_off_to_a_detached_child(handoff, settle).await?
+    };
 
     match outcome {
         DetachedRunOutcome::Running(launch) => {
             if let Some(sessions) = sessions.as_ref() {
                 sessions.record_owner_pid(launch.child_pid).await;
+            }
+            if after == AfterHandoff::BecomeViewer {
+                tag_viewer_pane(&session_id, launch.child_pid, work.agent);
+                return become_viewer(&session_id);
             }
             if work.json {
                 // One line, parseable, carrying the same advertised facts. See
@@ -2987,5 +3422,17 @@ mod tests {
                 "the operator's {operators} is kept as written"
             );
         }
+    }
+
+    /// The attach viewer is opt-in: an unset variable and any value but `1`
+    /// keep the in-process viewer that has the palette and leader.
+    #[test]
+    fn foreground_viewer_is_opt_in_only() {
+        use std::ffi::OsStr;
+        assert!(!foreground_viewer_wanted(None));
+        assert!(!foreground_viewer_wanted(Some(OsStr::new(""))));
+        assert!(!foreground_viewer_wanted(Some(OsStr::new("0"))));
+        assert!(!foreground_viewer_wanted(Some(OsStr::new("true"))));
+        assert!(foreground_viewer_wanted(Some(OsStr::new("1"))));
     }
 }

@@ -1,0 +1,199 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# extension.toml - the built-in `zero-human-company` Workspace Template.
+#
+# An unattended autonomous company or business unit (specs/Workspace-Templates.md,
+# "The Six Built-In Workspace Templates" and "How `zero-human` Mode Adapts the
+# Workspace Lifecycle"). Routine work is decided by `autonomous_governor` on
+# multi-vendor oracle consensus; everything that binds the organization beyond
+# its bounded envelope, and every circuit-breaker trip, goes to `human_trustee`.
+#
+# The closed `[workspace_template]` schema has no field for the zero-human
+# mechanisms, so they are declared `[[options]]` that the materializer maps
+# (specs/Workspace-Templates.md, "Zero-human option contract"):
+#   question_automation_mode -> question_automation.mode
+#   min_review_vendors       -> the 3-family approval gate for promotions and
+#                               outward artifacts
+#   daily_spend_cap_usd / monthly_spend_cap_usd
+#                            -> the circuit-breaker ceilings of the governor
+name = "zero-human-company"
+version = "1.0.0"
+title = "Zero-Human Autonomous Company"
+description = "An unattended company or business unit run by oracle consensus, multi-vendor review gates, and hard spend circuit-breakers, paging a human trustee only on a trip."
+readme = "README.md"
+categories = ["workspace-template"]
+
+[[options]]
+key = "promote_target"
+type = "string"
+label = "Target branch for automatic promotion"
+default = "dev"
+
+[[options]]
+key = "min_review_vendors"
+type = "int"
+label = "Minimum independent model families that must approve promotions and outward artifacts"
+default = 3
+
+[[options]]
+key = "question_automation_mode"
+type = "enum"
+label = "How agent questions are answered without a human"
+description = "oracle-consensus forks @spec-index and @coordinator to answer from existing textual artifacts instead of blocking in the human Inbox. It is the only mode a zero-human template supports."
+enum = ["oracle-consensus"]
+default = "oracle-consensus"
+
+[[options]]
+key = "daily_spend_cap_usd"
+type = "int"
+label = "Daily autonomous spend ceiling in USD; reaching it trips the circuit-breaker"
+default = 100
+
+[[options]]
+key = "monthly_spend_cap_usd"
+type = "int"
+label = "Monthly autonomous spend ceiling in USD; reaching it trips the circuit-breaker"
+default = 2500
+
+[workspace_template]
+autonomy_mode = "zero-human"
+enabled_practices = [
+  "spec-driven-development",
+  "agents-branch-workflow",
+  "workspace-coordinator",
+  "spec-index-agent",
+  "cross-vendor-review",
+  "marketing-operations",
+  "accounting-operations",
+]
+recommended_connectors = [
+  "stripe-finance",
+  "mercury-brex-treasury",
+  "google-analytics-search-console",
+  "cms-social-publisher",
+  "docusign-pandadoc-legal",
+]
+
+[workspace_template.practice_options]
+"agents-branch-workflow.promote_target" = "${options.promote_target}"
+"cross-vendor-review.min_vendors" = "${options.min_review_vendors}"
+
+[[workspace_template.directories]]
+path = "specs"
+readme = """
+# specs
+
+Canonical technical, product, and departmental specifications.
+"""
+
+[[workspace_template.directories]]
+path = "milestones"
+readme = """
+# milestones
+
+Org-mode milestone plans and verification evidence.
+"""
+
+[[workspace_template.directories]]
+path = "issues"
+readme = """
+# issues
+
+Active issue files (deleting an issue file records its resolution).
+"""
+
+[[workspace_template.directories]]
+path = "departments/marketing"
+readme = """
+# departments/marketing
+
+Positioning battlecards, campaign briefs, and publication schedules.
+"""
+
+[[workspace_template.directories]]
+path = "departments/finance"
+readme = """
+# departments/finance
+
+Cloud compute ledgers, token unit economics, and budget forecasts.
+"""
+
+[[workspace_template.directories]]
+path = "departments/legal"
+readme = """
+# departments/legal
+
+MSA/DPA playbooks, redline reviews, and compliance evidence packs.
+"""
+
+[[workspace_template.directories]]
+path = "departments/governance/circuit-breakers"
+readme = """
+# departments/governance/circuit-breakers
+
+Circuit-breaker trip records: what tripped, the spend or policy evidence, the frozen branch or dispatch, and the trustee's resolution.
+"""
+
+# The governor decides routine work. It holds no requirements.change,
+# legal.approve or org.change grant: changing developer-origin requirements,
+# binding the organization legally, and editing the org itself stay with the
+# trustee.
+[[workspace_template.roles]]
+id = "autonomous_governor"
+title = "Autonomous Governor (3-vendor oracle consensus)"
+department = "governance"
+grants = [
+  "task.create",
+  "task.steer",
+  "feedback.answer",
+  "product.decision",
+  "publication.approve",
+  "spend.approve",
+]
+monthly_spend_usd = "${options.monthly_spend_cap_usd}"
+
+[[workspace_template.roles]]
+id = "human_trustee"
+title = "Human Trustee (paged only on a circuit-breaker trip)"
+department = "governance"
+grants = ["*"]
+monthly_spend_usd = "unlimited"
+
+[workspace_template.escalation]
+default = ["autonomous_governor", "human_trustee"]
+"task.create" = ["autonomous_governor", "human_trustee"]
+"task.steer" = ["autonomous_governor", "human_trustee"]
+"feedback.answer" = ["autonomous_governor", "human_trustee"]
+"product.decision" = ["autonomous_governor", "human_trustee"]
+"publication.approve" = ["autonomous_governor", "human_trustee"]
+"spend.approve" = ["autonomous_governor", "human_trustee"]
+"requirements.change" = ["human_trustee"]
+"legal.approve" = ["human_trustee"]
+"org.change" = ["human_trustee"]
+
+[[workspace_template.schedules]]
+id = "autonomous-goal-dispatch"
+title = "Autonomous Goal Dispatch"
+department = "governance"
+cron = "*/30 * * * *"
+target = "@fleet-manager"
+owner_role = "autonomous_governor"
+prompt = "Pull the highest-priority unblocked item from milestones/*.org and issues/, dispatch it as a sandboxed task, and answer any clarifying question from existing artifacts by oracle consensus. Dispatch nothing while a circuit-breaker is tripped."
+
+[[workspace_template.schedules]]
+id = "hourly-spend-and-policy-watchdog"
+title = "Hourly Spend and Policy Watchdog"
+department = "governance"
+cron = "0 * * * *"
+target = "@coordinator"
+owner_role = "autonomous_governor"
+prompt = "Compare accumulated spend against the daily and monthly ceilings and check recent sessions for policy violations. On exhaustion or a violation, freeze the offending branch, record the trip under departments/governance/circuit-breakers/, and page human_trustee."
+
+[[workspace_template.schedules]]
+id = "daily-trustee-audit-digest"
+title = "Daily Trustee Audit Digest"
+department = "governance"
+cron = "0 8 * * *"
+target = "@coordinator"
+owner_role = "human_trustee"
+prompt = "Write the trustee's audit digest of the last 24 hours: decisions taken by consensus with their reviewer verdicts, outward artifacts published, spend against the ceilings, circuit-breaker state, and anything escalated."

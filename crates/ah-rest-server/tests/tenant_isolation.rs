@@ -5427,6 +5427,7 @@ async fn test_executor_inventory_includes_org_scoped_live_byo_gateway() {
                 expires_at: now + 3_600,
                 revoked_at: None,
                 session: None,
+                managed: None,
             })
             .await
             .expect("record active executor SVID");
@@ -5542,6 +5543,7 @@ async fn test_executor_inventory_reports_the_session_root_label() {
                 expires_at: now + 3_600,
                 revoked_at: None,
                 session: None,
+                managed: None,
             })
             .await
             .expect("record active executor SVID");
@@ -5658,6 +5660,7 @@ async fn test_executor_summary_counts_gateway_leased_executor_in_single_user_mod
             expires_at: now + 3_600,
             revoked_at: None,
             session: None,
+            managed: None,
         })
         .await
         .expect("record active executor SVID");

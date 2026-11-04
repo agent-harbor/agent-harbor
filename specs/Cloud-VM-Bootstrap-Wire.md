@@ -130,7 +130,11 @@ Field rules:
 project_id, jti)` with `token_expires_at` ≤ 15 min from issuance. A
   per-session VM's token is also scoped to its session (`scope = "session"`,
   `session_id`) and, when its launcher keeps one, to its `session_instance`
-  lease (`lease_id`), whose intent is committed before the token is minted
+  lease (`lease_id`), whose intent is committed before the token is minted,
+  and carries the session's hard deadline (`session_deadline`, Unix seconds),
+  past which no SVID is issued or renewed for it. A managed host's token,
+  which only the platform's orchestrator mints, also carries its managed
+  class (`executor_class = "managed"`, `managed_os`, `single_principal`)
   ([Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains)).
 - `enrollment.server_tls_pin_sha256` pins the server's TLS leaf-cert
   SHA-256; the in-guest enroller validates the server cert against

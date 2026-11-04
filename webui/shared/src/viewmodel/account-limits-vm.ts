@@ -51,6 +51,7 @@ import type {
   AccountCredentialFacts,
   AccountCredentialSummary,
   AccountCredentialsUpdated,
+  AccountFiveHourLimit,
   AccountLimitCollector,
   AccountLimitWindow,
   AccountLimitWindowUpdated,
@@ -66,6 +67,7 @@ import type {
   AccountLimitsDeviceStatusUpdated,
   AccountLimitsSyncStatus,
   AccountLimitsView,
+  AccountPlan,
   AccountSubscriptionView,
   CredentialLimitsSummary,
 } from '@agent-harbor/rest-client';
@@ -255,6 +257,11 @@ function hubFailurePhrase(hub: string, reason: string | undefined): string {
       return `${hub} unavailable (server error)`;
     case 'unsupported':
       return `${hub} does not serve account limits`;
+    // Milestone AL49: a hub named by several addresses (`fallback_urls`).
+    case 'all_addresses_unreachable':
+      return `${hub} unreachable at every address`;
+    case 'all_addresses_timeout':
+      return `${hub} not answering at any address`;
     default:
       return `${hub} could not be read`;
   }
@@ -440,6 +447,11 @@ function sameWindow(a: AccountLimitWindow, b: AccountLimitWindow): boolean {
 /**
  * Apply an SSE `window_updated` in place: the account's availability and the
  * one window (added when new), and the clock re-based on the event's `now_ms`.
+ * AL48: the event's `five_hour_limit`, when it carries one, replaces the
+ * account's, so a flip (a 5-hour reading after an `absent` verdict, or a new
+ * verdict) shows at once. An event without one (another provider, or a
+ * server that predates AL48) keeps the state the list served: such a server
+ * never served one, and a current one sends it on every `anthropic` event.
  * Returns a new state; the input is not modified.
  */
 export function applyWindowUpdated(
@@ -455,7 +467,12 @@ export function applyWindowUpdated(
     ? account.windows.map(window => (sameWindow(window, update.window) ? update.window : window))
     : [...account.windows, update.window];
   const accounts = state.accounts.slice();
-  accounts[index] = { ...account, availability: update.availability, windows };
+  accounts[index] = {
+    ...account,
+    availability: update.availability,
+    windows,
+    ...(update.five_hour_limit ? { five_hour_limit: update.five_hour_limit } : {}),
+  };
   return {
     state: { ...state, accounts, clockOffsetMs: update.now_ms - receivedAtMs },
     applied: true,
@@ -470,12 +487,13 @@ export function applyCredentialsUpdated(
 ): UpdateResult {
   const index = state.accounts.findIndex(account => account.account_id === update.account_id);
   if (index < 0) return { state, applied: false };
-  // The summary and the subscription view are replaced with the event's; an
-  // event without one (a server that predates AL4b or AL31) drops it rather
-  // than keeping a stale one.
+  // The summary, the subscription view and the plan (AL48) are replaced with
+  // the event's; an event without one (a server that predates AL4b, AL31 or
+  // AL48) drops it rather than keeping a stale one.
   const {
     credential_summary: _stale,
     subscription: _staleSubscription,
+    plan: _stalePlan,
     ...account
   } = state.accounts[index]!;
   const accounts = state.accounts.slice();
@@ -487,6 +505,7 @@ export function applyCredentialsUpdated(
     credentials: update.credentials,
     ...(update.credential_summary ? { credential_summary: update.credential_summary } : {}),
     ...(update.subscription ? { subscription: update.subscription } : {}),
+    ...(update.plan ? { plan: update.plan } : {}),
   };
   return {
     state: { ...state, accounts, clockOffsetMs: update.now_ms - receivedAtMs },
@@ -828,7 +847,9 @@ function servedAvailabilityAt(served: AccountAvailability, nowMs: number): Accou
  */
 export function peakUsedPercentAt(account: AccountLimits, nowMs: number): number | null {
   let peak: number | null = null;
-  for (const window of account.windows) {
+  // AL48: a superseded 5-hour row is no reading (spec § "Accounts with no
+  // 5-hour limit", "Soonest available").
+  for (const window of shownWindows(account)) {
     if (isBalanceWindow(window)) continue;
     const used = windowUsedPercentAt(window, nowMs);
     if (used !== null && (peak === null || used > peak)) peak = used;
@@ -860,6 +881,12 @@ export const MIN_PACING_ELAPSED_MS = MINUTE_MS;
 /** How an account's 5-hour pace reads: a finite score, unknown, or depleted (+infinity). */
 export type PacingState = 'paced' | 'unknown' | 'depleted';
 
+/**
+ * The window the score is computed on (AL48): `weekly` for an account whose
+ * 5-hour limit is absent, `rolling_5h` for every other account.
+ */
+export type PacingBasis = 'rolling_5h' | 'weekly';
+
 /** An account's pacing at one moment (the served `AccountPacing`, evaluated here). */
 export interface PacingModel {
   state: PacingState;
@@ -873,6 +900,11 @@ export interface PacingModel {
   depletedWindow: 'rolling_5h' | 'weekly' | null;
   /** The earliest reset still ahead (banked-reset row excluded), Unix ms. */
   nearestResetAtMs: number | null;
+  /**
+   * The window `score`, `usedFraction` and `expectedFraction` are read from
+   * (AL48): `weekly` for an account with no 5-hour limit.
+   */
+  basis: PacingBasis;
 }
 
 const FIVE_HOURS_SECONDS = 18_000;
@@ -939,6 +971,66 @@ export function nearestResetAtMs(windows: AccountLimitWindow[], nowMs: number): 
   return nearest;
 }
 
+// =============================================================================
+// Accounts with no 5-hour limit (AL48; spec § "Accounts with no 5-hour
+// limit")
+// =============================================================================
+//
+// The server derives the state from its marker rows and serves it as
+// `five_hour_limit`; the page reads it and never derives it. When it is
+// `absent` (a verified Ultra account), the account-wide `rolling_5h` row is
+// superseded: a current server leaves it out of `windows`, but a hub that
+// predates AL48 relaying to this page, or a list read before a flip, may
+// still carry it. Every rule below reads the windows through
+// {@link windowsInForce}, so the superseded row is left out in one place and
+// is never read as a share, a 0 % or a 100 %. `unknown` (`signals_disagree`
+// included) and a missing `five_hour_limit` read as before AL48.
+
+/** Whether `limit` says the provider enforces no 5-hour limit on the account. */
+export function isFiveHourLimitAbsent(limit: AccountFiveHourLimit | null | undefined): boolean {
+  return limit?.state === 'absent';
+}
+
+/** Whether `account`'s 5-hour limit is absent (a verified account; the weekly limit binds alone). */
+export function fiveHourAbsent(account: AccountLimits): boolean {
+  return isFiveHourLimitAbsent(account.five_hour_limit);
+}
+
+/** Whether `window` is the account-wide 5-hour row. */
+function isAccountWideFiveHour(window: AccountLimitWindow): boolean {
+  return window.window_kind === 'rolling_5h' && window.scope === '';
+}
+
+/**
+ * Whether `window` is a 5-hour-limit marker row (kind `other`, scope
+ * `five_hour_limit/…`; `ah_account_limits::is_five_hour_limit_marker`). A
+ * current server never serves one; a hub that predates AL48 serves it as an
+ * ordinary `other` window, and the page still shows none.
+ */
+export function isFiveHourLimitMarker(window: AccountLimitWindow): boolean {
+  return window.window_kind === 'other' && window.scope.startsWith('five_hour_limit/');
+}
+
+/**
+ * `windows` without any 5-hour-limit marker row and, when `limit` is
+ * absent, without the superseded account-wide 5-hour row. Scoped 5-hour
+ * windows are kept.
+ */
+export function windowsInForce(
+  windows: AccountLimitWindow[],
+  limit: AccountFiveHourLimit | null | undefined,
+): AccountLimitWindow[] {
+  const absent = isFiveHourLimitAbsent(limit);
+  return windows.filter(
+    window => !isFiveHourLimitMarker(window) && !(absent && isAccountWideFiveHour(window)),
+  );
+}
+
+/** The windows of `account` every rule reads ({@link windowsInForce}). */
+export function shownWindows(account: AccountLimits): AccountLimitWindow[] {
+  return windowsInForce(account.windows, account.five_hour_limit);
+}
+
 /** The account-wide window of `kind` (scope `""`), if the account has one. */
 function accountWideWindow(
   windows: AccountLimitWindow[],
@@ -953,12 +1045,27 @@ function accountWideWindow(
  * share floored at one minute and clamped to 1; 0 when nothing is used;
  * `depleted` when the 5-hour or weekly account-wide window is; `unknown`
  * without a 5-hour reading. The arithmetic of `ah_account_limits::pacing`.
+ *
+ * AL48: when `fiveHourLimit` is absent the weekly window is the sole
+ * binding: the same arithmetic over the account-wide weekly window
+ * (`basis: 'weekly'`), depleted only when the weekly window is, and the
+ * superseded 5-hour row left out of every figure, the nearest reset
+ * included (`ah_account_limits::pacing_with`).
  */
-export function pacingOf(windows: AccountLimitWindow[], nowMs: number): PacingModel {
-  const nearestResetAt = nearestResetAtMs(windows, nowMs);
-  const fiveHour = accountWideWindow(windows, 'rolling_5h');
-  const weekly = accountWideWindow(windows, 'weekly');
-  const used = fiveHour ? windowUsedPercentAt(fiveHour, nowMs) : null;
+export function pacingOf(
+  windows: AccountLimitWindow[],
+  nowMs: number,
+  fiveHourLimit?: AccountFiveHourLimit | null,
+): PacingModel {
+  const inForce = windowsInForce(windows, fiveHourLimit);
+  const basis: PacingBasis = isFiveHourLimitAbsent(fiveHourLimit) ? 'weekly' : 'rolling_5h';
+  const nearestResetAt = nearestResetAtMs(inForce, nowMs);
+  const fiveHour = accountWideWindow(inForce, 'rolling_5h');
+  const weekly = accountWideWindow(inForce, 'weekly');
+  // The window the score is read from: the 5-hour one, or the weekly one
+  // when it binds alone.
+  const binding = basis === 'weekly' ? weekly : fiveHour;
+  const used = binding ? windowUsedPercentAt(binding, nowMs) : null;
   const usedFraction = used !== null && Number.isFinite(used) ? Math.max(0, used) / 100 : null;
 
   let depletedWindow: PacingModel['depletedWindow'] = null;
@@ -966,11 +1073,11 @@ export function pacingOf(windows: AccountLimitWindow[], nowMs: number): PacingMo
   else if (weekly && isWindowDepletedAt(weekly, nowMs)) depletedWindow = 'weekly';
 
   let expectedFraction: number | null = null;
-  if (fiveHour && fiveHour.reset_at_ms !== null) {
-    const lengthMs = windowLengthMs(fiveHour.window_kind, fiveHour.window_seconds);
+  if (binding && binding.reset_at_ms !== null) {
+    const lengthMs = windowLengthMs(binding.window_kind, binding.window_seconds);
     if (lengthMs !== null) {
       const elapsed = Math.max(
-        elapsedInWindowMs(fiveHour.reset_at_ms, lengthMs, nowMs),
+        elapsedInWindowMs(binding.reset_at_ms, lengthMs, nowMs),
         MIN_PACING_ELAPSED_MS,
       );
       expectedFraction = Math.min(elapsed / lengthMs, 1);
@@ -997,6 +1104,7 @@ export function pacingOf(windows: AccountLimitWindow[], nowMs: number): PacingMo
     expectedFraction,
     depletedWindow,
     nearestResetAtMs: nearestResetAt,
+    basis,
   };
 }
 
@@ -1040,10 +1148,20 @@ export interface DepletionKey {
   weeklyRemainingPercent: number | null;
 }
 
-/** The {@link DepletionKey} of `windows` at `nowMs` (a rolled-over window is not depleted). */
-export function depletionKeyOf(windows: AccountLimitWindow[], nowMs: number): DepletionKey {
-  const fiveHour = accountWideWindow(windows, 'rolling_5h');
-  const weekly = accountWideWindow(windows, 'weekly');
+/**
+ * The {@link DepletionKey} of `windows` at `nowMs` (a rolled-over window is
+ * not depleted). AL48: with `fiveHourLimit` absent the superseded 5-hour row
+ * is left out, so the account is weekly-depleted or not depleted, never
+ * 5h-depleted (`ah_account_limits::depletion_key_with`).
+ */
+export function depletionKeyOf(
+  windows: AccountLimitWindow[],
+  nowMs: number,
+  fiveHourLimit?: AccountFiveHourLimit | null,
+): DepletionKey {
+  const inForce = windowsInForce(windows, fiveHourLimit);
+  const fiveHour = accountWideWindow(inForce, 'rolling_5h');
+  const weekly = accountWideWindow(inForce, 'weekly');
   let group: DepletionKey['group'] = null;
   let resetAtMs: number | null = null;
   if (weekly && isWindowDepletedAt(weekly, nowMs)) {
@@ -1135,6 +1253,32 @@ export function limitEtaOf(window: AccountLimitWindow, nowMs: number): LimitEta 
     : { state: 'exhausts_at', atMs: exhaustedAtMs };
 }
 
+/** The ETAs of an account's two account-wide windows (the served `AccountLimitEtas`). */
+export interface LimitEtas {
+  /** `null` without the window, and for an account whose 5-hour limit is absent (AL48). */
+  rolling_5h: LimitEta | null;
+  weekly: LimitEta | null;
+}
+
+/**
+ * {@link limitEtaOf} of the account-wide 5-hour and weekly windows of
+ * `windows` at `nowMs` (`ah_account_limits::limit_etas_with`). AL48: with
+ * `fiveHourLimit` absent there is no 5-hour ETA, only the weekly one.
+ */
+export function limitEtasOf(
+  windows: AccountLimitWindow[],
+  nowMs: number,
+  fiveHourLimit?: AccountFiveHourLimit | null,
+): LimitEtas {
+  const inForce = windowsInForce(windows, fiveHourLimit);
+  const fiveHour = accountWideWindow(inForce, 'rolling_5h');
+  const weekly = accountWideWindow(inForce, 'weekly');
+  return {
+    rolling_5h: fiveHour ? limitEtaOf(fiveHour, nowMs) : null,
+    weekly: weekly ? limitEtaOf(weekly, nowMs) : null,
+  };
+}
+
 // =============================================================================
 // Sorting, filtering and grouping
 // =============================================================================
@@ -1222,14 +1366,16 @@ export function compareAccounts(
   let order = 0;
   switch (sort) {
     case 'underutilization':
+      // AL48: a weekly-scored account (no 5-hour limit) is ranked on the
+      // same scale as the 5-hour-scored ones, interleaved by score.
       order =
-        comparePacing(pacingOf(a.windows, nowMs), pacingOf(b.windows, nowMs)) ||
-        compareDepleted(depletionKeyOf(a.windows, nowMs), depletionKeyOf(b.windows, nowMs));
+        comparePacing(accountPacingOf(a, nowMs), accountPacingOf(b, nowMs)) ||
+        compareDepleted(accountDepletionKeyOf(a, nowMs), accountDepletionKeyOf(b, nowMs));
       break;
     case 'nearest_reset':
       order = compareOptional(
-        nearestResetAtMs(a.windows, nowMs),
-        nearestResetAtMs(b.windows, nowMs),
+        nearestResetAtMs(shownWindows(a), nowMs),
+        nearestResetAtMs(shownWindows(b), nowMs),
       );
       break;
     case 'account_age':
@@ -1242,12 +1388,22 @@ export function compareAccounts(
       // the page lays the groups out by label (`toDashboardModel`).
       order =
         compareText(a.limit_provider, b.limit_provider) ||
-        compareProviderMembers(depletionKeyOf(a.windows, nowMs), depletionKeyOf(b.windows, nowMs));
+        compareProviderMembers(accountDepletionKeyOf(a, nowMs), accountDepletionKeyOf(b, nowMs));
       break;
     case 'alphabetical':
       break;
   }
   return order !== 0 ? order : compareIds(a, b);
+}
+
+/** {@link pacingOf} of `account`, its served 5-hour limit applied (AL48). */
+export function accountPacingOf(account: AccountLimits, nowMs: number): PacingModel {
+  return pacingOf(account.windows, nowMs, account.five_hour_limit);
+}
+
+/** {@link depletionKeyOf} of `account`, its served 5-hour limit applied (AL48). */
+export function accountDepletionKeyOf(account: AccountLimits, nowMs: number): DepletionKey {
+  return depletionKeyOf(account.windows, nowMs, account.five_hour_limit);
 }
 
 /** `accounts` in `sort` at `nowMs`, as a new array. */
@@ -1337,7 +1493,7 @@ export function matchesStateFilter(
     case 'stale':
       return (
         availability.stale ||
-        account.windows.some(window => windowFreshnessAt(window, nowMs) === 'stale')
+        shownWindows(account).some(window => windowFreshnessAt(window, nowMs) === 'stale')
       );
   }
 }
@@ -1715,6 +1871,8 @@ export interface AccountCardModel {
   /** The dense table's provider icon (AL44), named by `providerLabel`. */
   providerMark: ProviderMarkModel;
   planTier: string | null;
+  /** The Claude plan line, `Claude · Ultra` (AL48; {@link planLabel}), or `null`. */
+  planLabel: string | null;
   /** The plan as the subscription model reads it (AL31), or `null`. */
   subscription: SubscriptionModel | null;
   availability: AvailabilityModel;
@@ -1746,8 +1904,18 @@ export interface AccountCardModel {
    * `false` "this provider reports no bankable resets".
    */
   bankableSupported: boolean;
-  /** The dense row's 5-hour bar (AL28), from the account-wide window; `null` without one. */
+  /**
+   * The dense row's 5-hour bar (AL28), from the account-wide window; `null`
+   * without one, and always for an account with no 5-hour limit (AL48).
+   */
   fiveHour: LimitBarModel | null;
+  /**
+   * AL48: the 5h cell's "No 5h cap" for an account whose 5-hour limit is
+   * absent, drawn in place of the bar; `null` for every other account.
+   */
+  noFiveHourCap: NoFiveHourCapModel | null;
+  /** The row detail's line on the 5-hour limit ({@link fiveHourLimitNote}), or `null`. */
+  fiveHourLimitNote: string | null;
   /** The dense row's weekly bar (AL28), from the account-wide window; `null` without one. */
   weekly: LimitBarModel | null;
   /** The 5-hour underutilization score and its inputs (AL28), at the render time. */
@@ -2150,16 +2318,85 @@ export function toLimitBarModel(
   };
 }
 
-/** The pacing in words for the row's detail: `0.40× ideal pace`, `depleted (weekly)`. */
+/**
+ * The pacing in words for the row's detail: `0.40× ideal pace`,
+ * `depleted (weekly)`; AL48: `0.40× ideal pace (weekly)` when the weekly
+ * window binds alone.
+ */
 export function pacingLabel(pacing: PacingModel): string {
+  const weeklyBasis = pacing.basis === 'weekly';
   switch (pacing.state) {
     case 'paced':
-      return `${(pacing.score ?? 0).toFixed(2)}× ideal pace`;
+      return `${(pacing.score ?? 0).toFixed(2)}× ideal pace${weeklyBasis ? ' (weekly)' : ''}`;
     case 'depleted':
       return `depleted (${pacing.depletedWindow === 'weekly' ? 'weekly' : '5h'})`;
     default:
-      return 'unknown (no 5h reading)';
+      return weeklyBasis ? 'unknown (no weekly reading)' : 'unknown (no 5h reading)';
   }
+}
+
+/** The 5h cell's text for an account with no 5-hour limit (AL48). */
+export const NO_FIVE_HOUR_CAP_LABEL = 'No 5h cap';
+
+/** Its accessible name and hover sentence (AL48). */
+export const NO_FIVE_HOUR_CAP_TITLE =
+  'No 5-hour limit: verified account; the weekly limit is the only one';
+
+/** The 5h cell of an account with no 5-hour limit, in place of the bar (AL48). */
+export interface NoFiveHourCapModel {
+  /** {@link NO_FIVE_HOUR_CAP_LABEL}. */
+  label: string;
+  /** {@link NO_FIVE_HOUR_CAP_TITLE}. */
+  title: string;
+}
+
+/** The words of an {@link AccountFiveHourLimit} evidence signal. */
+const FIVE_HOUR_SIGNAL_LABELS: Record<string, string> = {
+  usage_api: 'usage API',
+  usage_page: 'usage page',
+  window: '5-hour reading',
+};
+
+/**
+ * The row detail's line on the 5-hour limit (AL48), worded as the terminal
+ * surfaces word it (`ah_account_limits_hub::dense::five_hour_limit_detail`):
+ * `Verified: no 5-hour limit (usage API, 12m ago)` when it is absent and
+ * served verified, `5-hour limit: none (…)` when absent but not served
+ * verified, `5-hour limit: signals disagree` when the two signals disagree
+ * (the 5-hour bar is shown as before); `null` otherwise, where the bar says
+ * all there is. A signal this version does not know reads `other signal`,
+ * so a served free-text value is never shown.
+ */
+export function fiveHourLimitNote(
+  limit: AccountFiveHourLimit | null | undefined,
+  nowMs: number,
+): string | null {
+  if (!limit) return null;
+  if (isFiveHourLimitAbsent(limit)) {
+    const evidence = limit.evidence;
+    const detail = evidence
+      ? ` (${FIVE_HOUR_SIGNAL_LABELS[evidence.signal] ?? 'other signal'}, ${formatAge(
+          Math.max(0, nowMs - evidence.observed_at_ms),
+        )})`
+      : '';
+    return limit.verified === true
+      ? `Verified: no 5-hour limit${detail}`
+      : `5-hour limit: none${detail}`;
+  }
+  if (limit.state === 'unknown' && limit.reason === 'signals_disagree') {
+    return '5-hour limit: signals disagree';
+  }
+  return null;
+}
+
+/**
+ * The Account cell's plan line from the served Claude `plan` (AL48):
+ * `Claude · Ultra`, `Claude · Max or Ultra` for a bare `max`; `null` when no
+ * plan is served (another provider, or a server that predates AL48) or it
+ * names none, where the row falls back to the raw `plan_tier`.
+ */
+export function planLabel(plan: AccountPlan | null | undefined): string | null {
+  return plan?.label ? `Claude · ${plan.label}` : null;
 }
 
 const FRESHNESS_LABELS: Record<WindowFreshness, string> = {
@@ -2697,11 +2934,13 @@ export function toAccountCardModel(
   nowMs: number,
   options: RenderOptions = {},
 ): AccountCardModel {
+  // AL48: a superseded 5-hour row (no 5-hour limit) is shown nowhere.
+  const inForce = shownWindows(account);
   // The banked-reset row is shown as a count of its own (AL27).
-  const windows = orderWindows(account.windows.filter(window => !isResetCreditsWindow(window)));
+  const windows = orderWindows(inForce.filter(window => !isResetCreditsWindow(window)));
   const bankableResets = bankedResetsOf(account, nowMs, options.clock);
-  const pacing = pacingOf(account.windows, nowMs);
-  const newest = account.windows.reduce<AccountLimitWindow | null>(
+  const pacing = accountPacingOf(account, nowMs);
+  const newest = inForce.reduce<AccountLimitWindow | null>(
     (best, window) =>
       best === null || window.observed_at_ms > best.observed_at_ms ? window : best,
     null,
@@ -2732,6 +2971,7 @@ export function toAccountCardModel(
     providerLabel: providerLabel(account.limit_provider),
     providerMark: providerMark(account.limit_provider),
     planTier: account.plan_tier,
+    planLabel: planLabel(account.plan),
     subscription: toSubscriptionModel(account.subscription),
     availability: toAvailabilityModel(account, nowMs),
     noLimitSource: account.no_limit_source,
@@ -2740,8 +2980,12 @@ export function toAccountCardModel(
     meters: windows.map(window => toWindowMeterModel(window, nowMs, options)),
     bankableResets,
     bankableSupported: bankableResets !== null || providerHasBankableResets(account.limit_provider),
-    fiveHour: toLimitBarModel(account.windows, 'rolling_5h', nowMs, options),
-    weekly: toLimitBarModel(account.windows, 'weekly', nowMs, options),
+    fiveHour: toLimitBarModel(inForce, 'rolling_5h', nowMs, options),
+    noFiveHourCap: fiveHourAbsent(account)
+      ? { label: NO_FIVE_HOUR_CAP_LABEL, title: NO_FIVE_HOUR_CAP_TITLE }
+      : null,
+    fiveHourLimitNote: fiveHourLimitNote(account.five_hour_limit, nowMs),
+    weekly: toLimitBarModel(inForce, 'weekly', nowMs, options),
     pacing,
     pacingLabel: pacingLabel(pacing),
     provenance:

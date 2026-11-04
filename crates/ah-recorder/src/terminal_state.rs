@@ -159,6 +159,26 @@ pub struct TermFeatures {
     pub focus_1004: bool,
     pub bracketed_paste_2004: bool,
     pub app_cursor_1: bool, // DECCKM
+    /// The cursor shape the program last selected with DECSCUSR
+    /// (`CSI Ps SP q`): its parameter `Ps`, 0 (the terminal's default shape)
+    /// until it selects one and again after a soft reset (DECSTR, `CSI ! p`).
+    /// The vt100 parser does not model the shape; it is tracked from the
+    /// `unhandled_csi` callback
+    /// (<https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h3-Functions-using-CSI-_-ordered-by-the-final-character_s_>).
+    pub cursor_shape: u16,
+}
+
+/// A program's terminal cursor ([`TerminalState::program_cursor`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ProgramCursor {
+    /// The cursor's row on the program's screen (0-based).
+    pub row: u16,
+    /// The cursor's column (0-based).
+    pub col: u16,
+    /// Whether the program shows the cursor (DECTCEM, `CSI ? 25 h/l`).
+    pub visible: bool,
+    /// The DECSCUSR parameter of the shape it selected (0: the default).
+    pub shape: u16,
 }
 
 /// No-op callbacks implementation for vt100 parser when no PTY interaction is needed
@@ -224,6 +244,27 @@ impl vt100::Callbacks for TermCallbacks {
             return;
         }
 
+        // DECSCUSR, `CSI Ps SP q`: the cursor shape. A parameter xterm does
+        // not define (above 6) is ignored, as a terminal ignores it.
+        if i1 == Some(b' ') && i2.is_none() && action == 'q' {
+            let ps = params.first().and_then(|p| p.first().copied()).unwrap_or(0);
+            if ps <= 6 {
+                if let Ok(mut feats) = self.feats.lock() {
+                    feats.cursor_shape = ps;
+                }
+            }
+            return;
+        }
+
+        // DECSTR, `CSI ! p` (soft terminal reset): the cursor shape returns to
+        // the terminal's default.
+        if i1 == Some(b'!') && i2.is_none() && action == 'p' {
+            if let Ok(mut feats) = self.feats.lock() {
+                feats.cursor_shape = 0;
+            }
+            return;
+        }
+
         // Device Status Report request we must answer: CSI 6 n -> reply CSI row;col R
         if i1.is_none() && i2.is_none() && action == 'n' {
             if let Some(p) = params.first() {
@@ -278,7 +319,10 @@ pub struct TerminalState {
     /// in this buffer, preserving ANSI formatting.
     ///
     /// The buffer grows as the TUI app redraws. Consecutive duplicate frames are suppressed
-    /// to avoid wasting memory on cursor-blink or status-bar-only refreshes.
+    /// to avoid wasting memory on cursor-blink or status-bar-only refreshes. Its lines
+    /// precede the parser's scrollback, in the absolute numbering as in time, and count
+    /// toward the same cap ([`Self::scrollback_cap`]): the oldest frame lines are
+    /// discarded first (`specs/ah-agent-record.md` section 7.7).
     frame_scrollback_formatted: Vec<Vec<u8>>,
     /// Plain-text version of frame_scrollback for text-mode callers.
     frame_scrollback_plain: Vec<String>,
@@ -308,6 +352,13 @@ pub struct TerminalState {
     /// The mouse encodings `?1005` and `?1006` the program has enabled, each
     /// on its own (the parser keeps only the last one set).
     mouse_encodings: MouseEncodingModes,
+    /// How many lines may be held above the screen: the parser's scrollback
+    /// and the frame scrollback together (`specs/ah-agent-record.md` section 7.7).
+    scrollback_cap: usize,
+    /// Frame scrollback lines discarded to keep within [`Self::scrollback_cap`].
+    /// They are the oldest lines of the session, so they count among the lines
+    /// that dropped off the top (see [`Self::lines_dropped`]).
+    frame_lines_dropped: usize,
 }
 
 /// The mouse report encodings `?1005` (UTF-8) and `?1006` (SGR) a program has
@@ -449,6 +500,8 @@ impl TerminalState {
             last_captured_frame_formatted: None,
             main_screen_before_alternate: None,
             mouse_encodings: MouseEncodingModes::default(),
+            scrollback_cap: scrollback,
+            frame_lines_dropped: 0,
         }
     }
 
@@ -482,6 +535,35 @@ impl TerminalState {
                 AlternateScreenSegment::Leave => self.leave_alternate_screen(),
             }
         }
+        self.enforce_scrollback_cap();
+    }
+
+    /// Discard the oldest frame scrollback lines while the lines held above the
+    /// screen (frame scrollback plus the parser's scrollback) exceed the cap.
+    ///
+    /// Frames are captured only while the parser has no scrollback of its own,
+    /// so every frame line is older than every parser scrollback line. Dropping
+    /// frame lines first therefore discards only the oldest lines, and by the
+    /// time the parser drops lines itself (its scrollback is full) no frame line
+    /// is left: the held lines stay one contiguous absolute range starting at
+    /// [`Self::first_line_index_in_memory`].
+    fn enforce_scrollback_cap(&mut self) {
+        let room = self.scrollback_cap.saturating_sub(self.parser.screen().used_scrollback_lines());
+        let excess = self.frame_scrollback_plain.len().saturating_sub(room);
+        if excess == 0 {
+            return;
+        }
+        self.frame_scrollback_plain.drain(..excess);
+        self.frame_scrollback_formatted.drain(..excess);
+        self.frame_lines_dropped += excess;
+    }
+
+    /// Lines that have dropped off the top: frame scrollback lines discarded
+    /// by [`Self::enforce_scrollback_cap`] and lines the parser dropped from its
+    /// own scrollback. An absolute [`LineIndex`] is an [`InMemoryLineIndex`]
+    /// plus this.
+    fn lines_dropped(&self) -> usize {
+        self.frame_lines_dropped + self.parser.screen().dropped_off_scrollback_lines()
     }
 
     /// The program switched to the alternate screen: remember the main screen
@@ -550,7 +632,11 @@ impl TerminalState {
                 for (i, &pos) in positions.iter().enumerate() {
                     // Before processing this frame's data, capture the current screen
                     // into scrollback (the screen still shows the *previous* frame).
-                    if !self.is_screen_blank() {
+                    // A segment that scrolled the screen into the parser's scrollback
+                    // ends capture for the rest of the chunk, as it would for a later
+                    // chunk: frame lines must stay older than every scrollback line.
+                    if self.parser.screen().used_scrollback_lines() == 0 && !self.is_screen_blank()
+                    {
                         self.capture_frame_to_scrollback();
                     }
 
@@ -601,6 +687,22 @@ impl TerminalState {
         feats
     }
 
+    /// The program's cursor, as it last set it: its position on the screen
+    /// (row, column, 0-based, in the program's grid), whether it is shown
+    /// (DECTCEM) and the DECSCUSR shape parameter (see
+    /// [`TermFeatures::cursor_shape`]). A viewer that draws this grid puts
+    /// its own terminal's cursor there (`specs/ah-agent-record.md` §6.0.6).
+    pub fn program_cursor(&self) -> ProgramCursor {
+        let screen = self.parser.screen();
+        let (row, col) = screen.cursor_position();
+        ProgramCursor {
+            row,
+            col,
+            visible: !screen.hide_cursor(),
+            shape: self.term_features.lock().map(|feats| feats.cursor_shape).unwrap_or(0),
+        }
+    }
+
     /// Record a snapshot associated with the current cursor position
     ///
     /// This captures both the line and column that were active when the snapshot was taken,
@@ -624,7 +726,7 @@ impl TerminalState {
         let screen_rows = screen.size().0 as usize;
 
         let lines_in_memory = self.total_output_lines_in_memory();
-        let lines_fallen_out = screen.dropped_off_scrollback_lines();
+        let lines_fallen_out = self.lines_dropped();
 
         // Equivalent to get_visible_line_absolute_index(ScreenLineIndex(cursor_row)):
         // starting_position_in_memory = frame_scrollback.len() + used_scrollback_lines
@@ -900,6 +1002,7 @@ impl TerminalState {
     /// Resize the terminal
     pub fn resize(&mut self, cols: u16, rows: u16) {
         self.parser.screen_mut().set_size(rows, cols);
+        self.enforce_scrollback_cap();
     }
 
     /// Get the current number of lines in the terminal (screen height)
@@ -942,7 +1045,7 @@ impl TerminalState {
     /// Returns None if the line has scrolled out of the scrollback buffer
     pub fn line_index_to_in_memory(&self, line_idx: LineIndex) -> Option<InMemoryLineIndex> {
         let lines_in_memory = self.total_output_lines_in_memory();
-        let lines_fallen_out = self.parser.screen().dropped_off_scrollback_lines();
+        let lines_fallen_out = self.lines_dropped();
 
         if line_idx.as_usize() >= lines_fallen_out {
             let in_memory_idx = line_idx.as_usize() - lines_fallen_out;
@@ -2074,7 +2177,7 @@ impl TerminalState {
         self.indicator_lines_computed = true;
 
         let total = self.total_output_lines_in_memory();
-        let fallen = self.parser.screen().dropped_off_scrollback_lines();
+        let fallen = self.lines_dropped();
 
         for snap_idx in 0..self.snapshots.len() {
             if self.snapshots[snap_idx].indicator_line.is_some() {
@@ -2504,8 +2607,19 @@ impl TerminalState {
     /// regardless of what is currently retained in memory due to scrollback limits.
     pub fn total_output_lines(&self) -> usize {
         let total_in_memory = self.total_output_lines_in_memory();
-        let dropped_off_scrollback_lines = self.parser.screen().dropped_off_scrollback_lines();
-        total_in_memory + dropped_off_scrollback_lines
+        total_in_memory + self.lines_dropped()
+    }
+
+    /// The absolute [`LineIndex`] of the oldest line still held in memory,
+    /// i.e. the absolute index of `InMemoryLineIndex(0)`.
+    ///
+    /// It is the number of lines that have dropped off the top of the
+    /// scrollback (frame scrollback lines included): 0 until the scrollback
+    /// reaches its cap, then advancing by one with every new line. The held
+    /// lines are the absolute range
+    /// `first_line_index_in_memory() .. total_output_lines()`.
+    pub fn first_line_index_in_memory(&self) -> LineIndex {
+        LineIndex(self.lines_dropped())
     }
 
     /// Get the current scrollback position (offset for display)
@@ -2526,7 +2640,7 @@ impl TerminalState {
         let screen = self.parser.screen();
 
         let frame_scrollback_lines = self.frame_scrollback_plain.len();
-        let lines_fallen_out = screen.dropped_off_scrollback_lines();
+        let lines_fallen_out = self.lines_dropped();
         let used_scrollback_lines = screen.used_scrollback_lines();
 
         LineIndex(
@@ -2551,7 +2665,7 @@ impl TerminalState {
 
         // Calculate the last visible line, but don't exceed the available lines
         let total_in_memory = self.total_output_lines_in_memory();
-        let lines_fallen_out = screen.dropped_off_scrollback_lines();
+        let lines_fallen_out = self.lines_dropped();
         let last_available = lines_fallen_out + total_in_memory - 1;
         let last_visible =
             LineIndex(first_visible.as_usize() + screen_rows - 1).min(LineIndex(last_available));
@@ -2795,6 +2909,11 @@ mod tests {
         path::PathBuf,
         time::{SystemTime, UNIX_EPOCH},
     };
+
+    /// Scrollback cap for the frame-capture tests: large enough that no captured
+    /// frame line is discarded. Frame lines count toward the cap (section 7.7 of
+    /// `specs/ah-agent-record.md`), so a cap of 0 would hold none of them.
+    const FRAME_TEST_SCROLLBACK: usize = 10_000;
 
     struct TestLog {
         path: PathBuf,
@@ -5327,6 +5446,71 @@ mod tests {
         );
     }
 
+    /// Once the scrollback passes its cap, the in-memory line count stops
+    /// growing while the absolute numbering keeps counting: an absolute
+    /// `LineIndex` is the in-memory index plus the lines that dropped off the
+    /// top. The session viewer works in the absolute numbering
+    /// (issues/2026-11-03-the-session-viewer-freezes-for-good-once-its-scrollback-passes-its-cap.org).
+    #[test]
+    fn test_absolute_line_index_is_in_memory_index_plus_dropped_lines_past_the_cap() {
+        let _log = TestLog::new("absolute_line_index_past_the_cap");
+        let mut state = TerminalState::new_with_scrollback(5, 40, 10);
+        for n in 1..=30 {
+            state.process_data(format!("line {n}\r\n").as_bytes());
+        }
+        state.process_data(b"MARKER\r\n$ ");
+
+        // 32 lines output (30 numbered, the marker, the prompt); 10 of
+        // scrollback plus 5 screen rows held; the other 17 dropped.
+        let in_memory = state.total_output_lines_in_memory();
+        let dropped = state.parser.screen().dropped_off_scrollback_lines();
+        assert_eq!(in_memory, 15, "scrollback cap plus screen rows");
+        assert_eq!(dropped, 17, "lines that fell off the top");
+        assert_eq!(state.total_output_lines(), in_memory + dropped);
+        assert_eq!(state.first_line_index_in_memory(), LineIndex(dropped));
+
+        // The oldest held line is absolute `dropped`, the newest is
+        // absolute `in_memory + dropped - 1`; anything older is gone.
+        assert_eq!(
+            state.line_index_to_in_memory(LineIndex(dropped)),
+            Some(InMemoryLineIndex(0))
+        );
+        assert_eq!(
+            state.line_content_by_line_index(LineIndex(dropped)).as_deref(),
+            Some("line 18")
+        );
+        assert_eq!(
+            state.line_content_by_line_index(LineIndex(in_memory + dropped - 2)).as_deref(),
+            Some("MARKER")
+        );
+        assert_eq!(
+            state.line_content_by_line_index(LineIndex(dropped - 1)),
+            None
+        );
+        assert_eq!(
+            state.line_index_to_in_memory(LineIndex(in_memory + dropped)),
+            None
+        );
+
+        // The visible screen and recorded moments use the same numbering.
+        assert_eq!(
+            state.get_visible_line_absolute_index(ScreenLineIndex(0)),
+            LineIndex(in_memory + dropped - 5)
+        );
+        let moment = state.record_snapshot(crate::AhrSnapshot::new(1));
+        assert_eq!(moment.line, LineIndex(in_memory + dropped - 1));
+
+        // One more line: the count held stays put, the absolute numbering
+        // advances.
+        state.process_data(b"\r\nNEXT\r\n$ ");
+        assert_eq!(state.total_output_lines_in_memory(), in_memory);
+        assert_eq!(state.total_output_lines(), in_memory + dropped + 2);
+        assert_eq!(
+            state.line_content_by_line_index(LineIndex(in_memory + dropped)).as_deref(),
+            Some("NEXT")
+        );
+    }
+
     /// Verifies word-wrapping handles extremely long lines and mixed content.
     #[test]
     fn test_word_wrapping_edge_cases() {
@@ -5383,8 +5567,8 @@ mod tests {
 
         let mut log = TestLog::new("visible_line_absolute_index_includes_frame_scrollback");
 
-        // Create a small terminal (5 rows, 40 cols, no scrollback)
-        let mut state = TerminalState::new_with_scrollback(5, 40, 0);
+        // Create a small terminal (5 rows, 40 cols)
+        let mut state = TerminalState::new_with_scrollback(5, 40, FRAME_TEST_SCROLLBACK);
 
         // --- Phase 1: no frame scrollback yet ---
         // Write some content to the first 3 rows using cursor-addressed positioning
@@ -5477,7 +5661,7 @@ mod tests {
 
         let mut log = TestLog::new("record_snapshot_consistent_with_visible_line_index");
 
-        let mut state = TerminalState::new_with_scrollback(5, 40, 0);
+        let mut state = TerminalState::new_with_scrollback(5, 40, FRAME_TEST_SCROLLBACK);
 
         // Draw initial frame
         state.process_data(b"\x1b[1;1HFrame 1 content");
@@ -5835,7 +6019,7 @@ mod tests {
         // Use a small screen with all rows populated (no trailing blank trimming).
         let rows = 4;
         let cols = 40;
-        let mut state = TerminalState::new_with_scrollback(rows, cols, 0);
+        let mut state = TerminalState::new_with_scrollback(rows, cols, FRAME_TEST_SCROLLBACK);
 
         // Frame i shows four consecutive "chat lines". Each subsequent frame shifts up by 1
         // and introduces one new line at the bottom (suffix(prev) == prefix(curr)).
@@ -5921,7 +6105,7 @@ mod tests {
 
         let rows = 10;
         let cols = 40;
-        let mut state = TerminalState::new_with_scrollback(rows, cols, 0);
+        let mut state = TerminalState::new_with_scrollback(rows, cols, FRAME_TEST_SCROLLBACK);
 
         let frame = |last_line: &str| -> Vec<u8> {
             let mut out = Vec::new();
@@ -5973,7 +6157,7 @@ mod tests {
 
         let rows = 6;
         let cols = 80;
-        let mut state = TerminalState::new_with_scrollback(rows, cols, 0);
+        let mut state = TerminalState::new_with_scrollback(rows, cols, FRAME_TEST_SCROLLBACK);
 
         let frame = |tool_line: &str| -> Vec<u8> {
             let mut out = Vec::new();
@@ -6083,6 +6267,44 @@ mod tests {
             plain.contains("Red text"),
             "Plain scrollback should contain the text, got: '{}'",
             plain
+        );
+    }
+
+    /// The formatted line the session viewer renders from carries the agent's
+    /// dim (SGR 2) and its end, both for a line on the screen and for one kept
+    /// in frame scrollback
+    /// (issues/2026-11-03-the-session-viewer-drops-the-dim-attribute-so-claude-codes-suggestions-look-typed.org).
+    #[test]
+    fn test_formatted_line_keeps_dim() {
+        let _log = TestLog::new("formatted_line_keeps_dim");
+
+        let mut state = TerminalState::new_with_scrollback(3, 40, 100);
+        state.process_data(b"\x1b[H> \x1b[2mTry \"refactor\"\x1b[0m typed\r\n");
+
+        let has_dim_then_reset = |formatted: &[u8]| {
+            let s = String::from_utf8_lossy(formatted);
+            let dim = s.find("\x1b[2mTry");
+            // vt100 ends attributes with a bare `ESC[m` (SGR 0) or SGR 22.
+            let reset = s.find("typed").map(|typed| &s[..typed]).and_then(|head| {
+                ["\x1b[m", "\x1b[0m", "\x1b[22m"].iter().filter_map(|sgr| head.rfind(sgr)).max()
+            });
+            matches!((dim, reset), (Some(d), Some(r)) if r > d)
+        };
+
+        let on_screen = state.line_content_by_line_index_formatted(LineIndex(0)).unwrap();
+        assert!(
+            has_dim_then_reset(&on_screen),
+            "screen line: {:?}",
+            String::from_utf8_lossy(&on_screen).replace('\x1b', "^[")
+        );
+
+        // A new frame moves the line into frame scrollback.
+        state.process_data(b"\x1b[HNew frame\r\n");
+        let scrolled = state.line_content_formatted(InMemoryLineIndex(0));
+        assert!(
+            has_dim_then_reset(&scrolled),
+            "frame scrollback line: {:?}",
+            String::from_utf8_lossy(&scrolled).replace('\x1b', "^[")
         );
     }
 
@@ -6373,6 +6595,55 @@ mod tests {
         );
     }
 
+    /// The program's cursor (`specs/ah-agent-record.md` §6.0.6): its position,
+    /// DECTCEM visibility and DECSCUSR shape, which the vt100 parser does not
+    /// model and the callbacks track. An undefined shape is ignored and a soft
+    /// reset (DECSTR) restores the default.
+    #[test]
+    fn program_cursor_tracks_position_visibility_and_shape() {
+        let _log = TestLog::new("program_cursor");
+        let mut state = TerminalState::new(24, 80);
+        assert_eq!(
+            state.program_cursor(),
+            ProgramCursor {
+                row: 0,
+                col: 0,
+                visible: true,
+                shape: 0
+            }
+        );
+
+        state.process_data(b"\x1b[11;5H\x1b[4 q");
+        assert_eq!(
+            state.program_cursor(),
+            ProgramCursor {
+                row: 10,
+                col: 4,
+                visible: true,
+                shape: 4
+            }
+        );
+
+        state.process_data(b"ab\x1b[?25l\x1b[9 q");
+        let cursor = state.program_cursor();
+        assert_eq!((cursor.row, cursor.col, cursor.visible), (10, 6, false));
+        assert_eq!(
+            cursor.shape, 4,
+            "an undefined DECSCUSR parameter is ignored"
+        );
+
+        state.process_data(b"\x1b[?25h\x1b[ q");
+        let cursor = state.program_cursor();
+        assert!(cursor.visible);
+        assert_eq!(
+            cursor.shape, 0,
+            "DECSCUSR without a parameter is the default"
+        );
+
+        state.process_data(b"\x1b[2 q\x1b[!p");
+        assert_eq!(state.program_cursor().shape, 0, "DECSTR resets the shape");
+    }
+
     // -----------------------------------------------------------------------
     // C1-C6: Frame scrollback compaction edge case regression tests
     // -----------------------------------------------------------------------
@@ -6384,7 +6655,7 @@ mod tests {
         let mut log = TestLog::new("frame_scrollback_single_line_frames");
 
         // 3-row screen, but each frame only writes 1 row of content (rows 1-2 blank).
-        let mut state = TerminalState::new_with_scrollback(3, 40, 0);
+        let mut state = TerminalState::new_with_scrollback(3, 40, FRAME_TEST_SCROLLBACK);
 
         // Frame 1: single content line on row 1.
         state.process_data(b"\x1b[HSingle line A");
@@ -6429,7 +6700,7 @@ mod tests {
     fn frame_scrollback_empty_first_frame_then_content() {
         let _log = TestLog::new("frame_scrollback_empty_first_frame_then_content");
 
-        let mut state = TerminalState::new_with_scrollback(5, 40, 0);
+        let mut state = TerminalState::new_with_scrollback(5, 40, FRAME_TEST_SCROLLBACK);
 
         // First "frame": cursor-home on blank screen → should not capture (blank).
         state.process_data(b"\x1b[H");
@@ -6475,7 +6746,7 @@ mod tests {
 
         let rows: u16 = 4;
         let cols: u16 = 30;
-        let mut state = TerminalState::new_with_scrollback(rows, cols, 0);
+        let mut state = TerminalState::new_with_scrollback(rows, cols, FRAME_TEST_SCROLLBACK);
 
         // Each frame shows 4 consecutive lines shifting up by 1.
         // Frame i shows lines [i, i+1, i+2, i+3].
@@ -6528,7 +6799,7 @@ mod tests {
 
         let rows: u16 = 10;
         let cols: u16 = 60;
-        let mut state = TerminalState::new_with_scrollback(rows, cols, 0);
+        let mut state = TerminalState::new_with_scrollback(rows, cols, FRAME_TEST_SCROLLBACK);
 
         // Build a frame with 9 fixed header rows and one streaming row at the bottom.
         // same_pos_ratio = 9/10 = 0.90 >= 0.85 threshold.
@@ -6613,7 +6884,7 @@ mod tests {
     fn frame_scrollback_line_count_nonzero_after_capture() {
         let _log = TestLog::new("frame_scrollback_line_count_nonzero_after_capture");
 
-        let mut state = TerminalState::new_with_scrollback(5, 40, 0);
+        let mut state = TerminalState::new_with_scrollback(5, 40, FRAME_TEST_SCROLLBACK);
 
         // First frame: write content.
         state.process_data(b"\x1b[HTUI content row 1\r\nTUI content row 2");
@@ -6644,7 +6915,7 @@ mod tests {
 
         let rows: u16 = 4;
         let cols: u16 = 40;
-        let mut state = TerminalState::new_with_scrollback(rows, cols, 0);
+        let mut state = TerminalState::new_with_scrollback(rows, cols, FRAME_TEST_SCROLLBACK);
 
         // Build 10 sync-output frames in a single byte buffer.
         // Each frame writes 4 rows using ESC[?2026h / ESC[?2026l.
@@ -6706,7 +6977,7 @@ mod tests {
 
         let rows: u16 = 3;
         let cols: u16 = 30;
-        let mut state = TerminalState::new_with_scrollback(rows, cols, 0);
+        let mut state = TerminalState::new_with_scrollback(rows, cols, FRAME_TEST_SCROLLBACK);
 
         // Build 5 ESC[H frames in one chunk.
         let mut big_chunk = Vec::new();
@@ -6747,7 +7018,7 @@ mod tests {
         // 8-row screen: 5 content rows + 3 chrome rows (separator, prompt, shortcuts)
         let rows: u16 = 8;
         let cols: u16 = 40;
-        let mut state = TerminalState::new_with_scrollback(rows, cols, 0);
+        let mut state = TerminalState::new_with_scrollback(rows, cols, FRAME_TEST_SCROLLBACK);
 
         // Chrome lines that appear at the bottom of every Codex frame.
         let chrome = [
@@ -6930,7 +7201,7 @@ mod tests {
         // Simulate a 10-row terminal: 5 content rows + 5 chrome rows
         let rows: u16 = 10;
         let cols: u16 = 50;
-        let mut state = TerminalState::new_with_scrollback(rows, cols, 0);
+        let mut state = TerminalState::new_with_scrollback(rows, cols, FRAME_TEST_SCROLLBACK);
 
         let chrome_lines = [
             "──────────────────────────────────────────────────",
@@ -7072,5 +7343,227 @@ mod tests {
         assert_eq!(all[0].line, LineIndex(1));
         assert_eq!(all[1].line, LineIndex(3));
         assert_eq!(all[2].line, LineIndex(6));
+    }
+
+    // ── Frame scrollback past the scrollback cap (§7.7) ─────────────────
+
+    /// Every held line's content, keyed by its absolute `LineIndex`.
+    fn held_lines_by_absolute_index(state: &TerminalState) -> Vec<(usize, String)> {
+        let first = state.first_line_index_in_memory().as_usize();
+        (first..state.total_output_lines())
+            .map(|abs| {
+                let content = state
+                    .line_content_by_line_index(LineIndex(abs))
+                    .expect("a line between the oldest held and the newest is held");
+                (abs, content)
+            })
+            .collect()
+    }
+
+    /// Fails if `state` now shows content at an absolute index that held other
+    /// content before, i.e. if some line's absolute number shifted. Only lines
+    /// above the screen are compared: screen rows are still being drawn.
+    fn assert_absolute_numbering_stable(
+        log: &mut TestLog,
+        seen: &mut std::collections::BTreeMap<usize, String>,
+        state: &TerminalState,
+        step: &str,
+    ) {
+        let first_screen_row = state.get_visible_line_absolute_index(ScreenLineIndex(0));
+        for (abs, content) in held_lines_by_absolute_index(state) {
+            if abs >= first_screen_row.as_usize() {
+                break;
+            }
+            let trimmed = content.trim_end().to_string();
+            if let Some(earlier) = seen.get(&abs) {
+                if earlier != &trimmed {
+                    log.record(&format!(
+                        "{step}: LineIndex({abs}) {earlier:?} -> {trimmed:?}"
+                    ));
+                }
+                assert_eq!(
+                    earlier, &trimmed,
+                    "{step}: LineIndex({abs}) held {earlier:?} earlier and {trimmed:?} now; \
+                     the absolute numbering of section 7.7 must never shift"
+                );
+            } else {
+                seen.insert(abs, trimmed);
+            }
+        }
+    }
+
+    /// A full-screen agent's frames, captured into the frame scrollback on the
+    /// alternate screen, keep their absolute line numbers once the main
+    /// scrollback passes its cap and starts dropping lines (§7.7: the absolute
+    /// numbering never shifts). Fails if the frame lines are numbered after
+    /// the lines dropped from the main scrollback.
+    #[test]
+    fn frame_scrollback_lines_keep_their_absolute_index_past_the_cap() {
+        let mut log = TestLog::new("frame_scrollback_absolute_index_past_cap");
+        const CAP: usize = 10;
+        let mut state = TerminalState::new_with_scrollback(4, 40, CAP);
+        let mut seen = std::collections::BTreeMap::new();
+
+        // A full-screen agent draws three distinct frames on the alternate
+        // screen, then leaves it.
+        state.process_data(b"\x1b[?1049h");
+        for frame in 0..3 {
+            state.process_data(
+                format!("\x1b[H\x1b[2Jframe {frame} line A\r\nframe {frame} line B").as_bytes(),
+            );
+            assert_absolute_numbering_stable(&mut log, &mut seen, &state, "frames");
+        }
+        state.process_data(b"\x1b[?1049l");
+        assert_absolute_numbering_stable(&mut log, &mut seen, &state, "leave");
+        log.record(&format!(
+            "frame scrollback lines: {}",
+            state.frame_scrollback_line_count()
+        ));
+        assert_eq!(
+            state.line_content_by_line_index(LineIndex(0)).as_deref(),
+            Some("frame 0 line A"),
+            "the first captured frame line is the session's first line"
+        );
+
+        // The agent then prints on the main screen until the main scrollback
+        // has passed its cap, one line at a time ...
+        for n in 0..(CAP * 2) {
+            state.process_data(format!("main {n}\r\n").as_bytes());
+            let step = format!(
+                "main line {n} (oldest held {}, frame scrollback {})",
+                state.first_line_index_in_memory(),
+                state.frame_scrollback_line_count()
+            );
+            assert_absolute_numbering_stable(&mut log, &mut seen, &state, &step);
+        }
+        // ... and then many times over in one chunk.
+        let chunk: String = ((CAP * 2)..(CAP * 4)).map(|n| format!("main {n}\r\n")).collect();
+        state.process_data(chunk.as_bytes());
+        assert_absolute_numbering_stable(&mut log, &mut seen, &state, "one chunk past the cap");
+        assert_eq!(
+            state.line_content_by_line_index(LineIndex(6 + CAP * 4 - 1)).as_deref(),
+            Some(format!("main {}", CAP * 4 - 1).as_str()),
+            "the last main line follows the six frame lines in the absolute numbering"
+        );
+        assert!(
+            state.first_line_index_in_memory().as_usize() > 0,
+            "the main scrollback passed its cap and dropped lines"
+        );
+    }
+
+    /// The frame scrollback of a full-screen agent that keeps redrawing is
+    /// bounded like the main scrollback: frame lines count toward the same cap
+    /// and only the oldest lines are discarded (§7.7). Fails if the frame
+    /// scrollback grows without limit.
+    #[test]
+    fn frame_scrollback_is_bounded_by_the_scrollback_cap() {
+        let mut log = TestLog::new("frame_scrollback_bounded_by_cap");
+        const CAP: usize = 10;
+        const ROWS: usize = 4;
+        const FRAMES: usize = 100;
+        let mut state = TerminalState::new_with_scrollback(ROWS as u16, 40, CAP);
+        let mut seen = std::collections::BTreeMap::new();
+
+        state.process_data(b"\x1b[?1049h");
+        for frame in 0..FRAMES {
+            state.process_data(
+                format!("\x1b[H\x1b[2Jframe {frame} line A\r\nframe {frame} line B").as_bytes(),
+            );
+            let held = state.total_output_lines_in_memory();
+            log.record(&format!(
+                "frame {frame}: frame scrollback {} held {held} oldest held {}",
+                state.frame_scrollback_line_count(),
+                state.first_line_index_in_memory()
+            ));
+            assert!(
+                held <= CAP + ROWS,
+                "frame {frame}: {held} lines held, more than the cap {CAP} plus the \
+                 {ROWS}-row screen (frame scrollback {})",
+                state.frame_scrollback_line_count()
+            );
+            assert_absolute_numbering_stable(&mut log, &mut seen, &state, "frames");
+        }
+
+        // Frames 0..FRAMES-1 were captured (two lines each, in order); the
+        // last one is still on the screen. Only the oldest lines were dropped.
+        let newest_captured = FRAMES - 2;
+        assert_eq!(
+            state.line_content_by_line_index(LineIndex(2 * newest_captured)).as_deref(),
+            Some(format!("frame {newest_captured} line A").as_str()),
+            "the newest captured frame keeps its absolute index"
+        );
+        assert_eq!(
+            state.total_output_lines(),
+            2 * (FRAMES - 1) + ROWS,
+            "every captured frame line counts in the absolute numbering"
+        );
+        let oldest_held = state.first_line_index_in_memory().as_usize();
+        assert_eq!(
+            state.total_output_lines() - oldest_held,
+            state.total_output_lines_in_memory(),
+            "the held lines are the absolute range from the oldest held line"
+        );
+        assert_eq!(
+            state.line_content_by_line_index(LineIndex(oldest_held - 1)),
+            None,
+            "a line older than the oldest held one has no content"
+        );
+    }
+
+    /// A redraw whose segment scrolls the main screen ends frame capture for the
+    /// rest of its chunk, as it does for later chunks: frames are captured only
+    /// while the main scrollback is empty, so every frame line is older than
+    /// every main scrollback line (7.7). Fails if the next redraw in the same
+    /// chunk captures the screen into the frame scrollback, which numbers that
+    /// copy ahead of the older main lines and makes the held lines depend on how
+    /// the PTY reads were split.
+    #[test]
+    fn redraw_after_main_scrollback_in_one_chunk_captures_no_frame() {
+        let mut log = TestLog::new("redraw_after_main_scrollback_in_one_chunk");
+        const CAP: usize = 10;
+        const ROWS: u16 = 4;
+
+        // A redraw that prints eight lines down a four-row screen, so five of
+        // them scroll into the main scrollback, then a second redraw.
+        let mut scrolling_redraw = b"\x1b[H".to_vec();
+        for n in 0..8 {
+            scrolling_redraw.extend_from_slice(format!("main {n}\r\n").as_bytes());
+        }
+        let next_redraw: &[u8] = b"\x1b[Hredraw";
+
+        let mut one_chunk = TerminalState::new_with_scrollback(ROWS, 40, CAP);
+        one_chunk.process_data(&[scrolling_redraw.as_slice(), next_redraw].concat());
+
+        let mut two_chunks = TerminalState::new_with_scrollback(ROWS, 40, CAP);
+        two_chunks.process_data(&scrolling_redraw);
+        two_chunks.process_data(next_redraw);
+
+        let trimmed = |state: &TerminalState| -> Vec<(usize, String)> {
+            held_lines_by_absolute_index(state)
+                .into_iter()
+                .map(|(abs, content)| (abs, content.trim_end().to_string()))
+                .collect()
+        };
+        let held = trimmed(&one_chunk);
+        log.record(&format!(
+            "one chunk: frame scrollback {} held {held:?}",
+            one_chunk.frame_scrollback_line_count()
+        ));
+        assert_eq!(
+            one_chunk.frame_scrollback_line_count(),
+            0,
+            "no frame is captured once the main scrollback holds lines"
+        );
+        let printed: Vec<(usize, String)> = (0..5).map(|n| (n, format!("main {n}"))).collect();
+        assert_eq!(
+            held[..5],
+            printed[..],
+            "the main lines keep the absolute indices they were printed at"
+        );
+        assert_eq!(
+            held,
+            trimmed(&two_chunks),
+            "the held lines do not depend on how the output was split into reads"
+        );
     }
 }

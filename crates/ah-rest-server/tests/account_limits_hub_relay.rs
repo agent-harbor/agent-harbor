@@ -452,6 +452,7 @@ async fn e2e_al40_the_relay_forwards_no_caller_credential_and_no_target() {
         &transport,
         "api/v1/account-limits/events",
         ACCOUNT_LIMITS_HUB_ANSWER_MAX_BYTES,
+        std::time::Instant::now() + std::time::Duration::from_secs(30),
     )
     .await
     .expect("the big hub's stream opens");

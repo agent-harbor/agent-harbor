@@ -591,3 +591,27 @@ amp
 **Priority**: High - official Cody successor with team features and no token limits
 
 **Documentation status**: CLI, authentication, session management, hooks, and MCP support are documented above. Hands-on verification recommended for your Amp version.
+
+## Live-upgrade declaration
+
+The per-agent part of [Live-Upgrades.md § Session Activity, Checkpoints and Restart Capture](../Live-Upgrades.md#session-activity-checkpoints-and-restart-capture)
+(fields defined in its § Per-agent declarations). "Verified" means observed on
+real traffic; "assumption" means not yet observed, to be verified by LU-M5
+with the version probe and tests that `RecoveryCapability`
+([Agent-Session-Supervision.md §6](../Agent-Session-Supervision.md#6-versioned-recovery-capability-contract))
+records for each version range.
+
+| Field              | Declaration                                                                                                                                                                                                    |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `resume`           | `amp threads continue <thread-id>`; the id is the stream-JSON `session_id`. AH has an `AmpAgent` (`crates/ah-agents/src/amp.rs`) and `AgentSoftware::Amp`, but no `AgentType` arm, so no resume argv is built. |
+| `quit`             | unknown.                                                                                                                                                                                                       |
+| `idle_prompt`      | unknown.                                                                                                                                                                                                       |
+| `turn_end_report`  | none: Amp has no hooks, and `agent.end` was not seen to fire in the TUI.                                                                                                                                       |
+| `sub_agent_report` | unknown.                                                                                                                                                                                                       |
+| `background_store` | unknown; threads are stored on Amp's servers.                                                                                                                                                                  |
+| `watcher_classes`  | unknown.                                                                                                                                                                                                       |
+| `rearm`            | unmeasured: the lab mock does not serve amp thread wire, so no turn ran.                                                                                                                                       |
+| `resume_behavior`  | unmeasured: blocked in the lab (see rearm); not recorded as false.                                                                                                                                             |
+| `draft`            | —                                                                                                                                                                                                              |
+| `quirks`           | no `AH_AMP_BINARY` override.                                                                                                                                                                                   |
+| `tested_versions`  | none.                                                                                                                                                                                                          |

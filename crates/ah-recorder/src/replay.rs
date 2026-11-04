@@ -7,7 +7,7 @@
 // using vt100 terminal emulation.
 
 use crate::reader::AhrReader;
-use crate::terminal_state::{InMemoryLineIndex, LineIndex};
+use crate::terminal_state::LineIndex;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
@@ -265,6 +265,25 @@ pub fn create_branch_points<P: AsRef<Path>>(
     // Replay the AHR file through TerminalState to get accurate line-to-snapshot associations
     let replay_result = replay_ahr_file(&ahr_path)?;
 
+    Ok(branch_points_from_replay(
+        &replay_result,
+        BRANCH_POINTS_SCROLLBACK,
+    ))
+}
+
+/// Scrollback held while replaying a recording for branch points: the cap the
+/// live recorder uses (specs/ah-agent-record.md section 7.7).
+const BRANCH_POINTS_SCROLLBACK: usize = 1_000_000;
+
+/// Replay `replay_result` through a `TerminalState` that holds `scrollback`
+/// lines above the screen, and interleave its lines with the recorded moments.
+///
+/// The cap is a parameter so tests can pass it with a short recording;
+/// production always uses [`BRANCH_POINTS_SCROLLBACK`].
+fn branch_points_from_replay(
+    replay_result: &ReplayResult,
+    scrollback: usize,
+) -> BranchPointsResult {
     // Create a TerminalState with the same dimensions as the PTY that was recorded
     // During recording, snapshots are taken at cursor positions in the PTY output,
     // so we need to replay with the exact same PTY dimensions to get identical scrolling behavior
@@ -273,7 +292,7 @@ pub fn create_branch_points<P: AsRef<Path>>(
     let mut terminal_state = crate::TerminalState::new_with_scrollback(
         recording_terminal_rows,
         recording_terminal_cols, // Use the same height as recording to get identical scrolling
-        1_000_000,               // Large scrollback to capture all content
+        scrollback,
     );
 
     for event in &replay_result.events {
@@ -294,9 +313,7 @@ pub fn create_branch_points<P: AsRef<Path>>(
     }
 
     // Interleave lines and snapshots using TerminalState-based positioning
-    let result = interleave_with_terminal_state(&terminal_state, replay_result.total_bytes);
-
-    Ok(result)
+    interleave_with_terminal_state(&terminal_state, replay_result.total_bytes)
 }
 
 /// Interleave terminal lines and snapshots using TerminalState-based positioning
@@ -311,22 +328,29 @@ pub fn interleave_with_terminal_state(
 ) -> BranchPointsResult {
     let mut items = Vec::new();
 
-    // Get the total number of lines including scrollback
-    // Use total_output_lines_in_memory() which properly includes scrollback buffer
-    let total_lines = terminal_state.total_output_lines_in_memory();
+    // Moments are anchored to absolute line numbers, so walk the held lines in
+    // that numbering and let TerminalState convert to its in-memory index
+    // (specs/ah-agent-record.md section 7.7). Below the scrollback cap the two
+    // coincide; past it the oldest held line is no longer line 0.
+    let first_held = terminal_state.first_line_index_in_memory();
+    let end_held = terminal_state.total_output_lines();
 
-    // Iterate through all lines in the terminal (including scrollback)
-    for line_idx in 0..total_lines {
-        // Get snapshots for this line, grouped by column position
-        let snapshots_at_start = terminal_state.get_snapshots_for_line(LineIndex(line_idx));
+    // A moment whose line has dropped off the top keeps its place in the
+    // output, ahead of the oldest held line, rather than vanishing.
+    for snapshot in terminal_state.all_snapshots() {
+        if snapshot.effective_indicator_line() < first_held {
+            items.push(InterleavedItem::Snapshot(snapshot.clone()));
+        }
+    }
 
-        // Add snapshots that are at column 0 (before the line)
-        for snapshot in snapshots_at_start {
+    for line_idx in (first_held.as_usize()..end_held).map(LineIndex) {
+        for snapshot in terminal_state.get_snapshots_for_line(line_idx) {
             items.push(InterleavedItem::Snapshot(snapshot.clone()));
         }
 
-        // Add the line content
-        let line_content = terminal_state.line_content(InMemoryLineIndex(line_idx));
+        // Every index in the held range has content; the fallback only guards
+        // against the range and the accessor ever disagreeing.
+        let line_content = terminal_state.line_content_by_line_index(line_idx).unwrap_or_default();
         items.push(InterleavedItem::Line(line_content));
     }
 
@@ -529,6 +553,90 @@ mod tests {
 
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("has no PTY byte anchor"));
+    }
+
+    /// Past the scrollback cap, a moment is printed against the line it was
+    /// recorded at, and moments whose lines have dropped off are still
+    /// printed, in recording order, before the oldest held line. Every moment
+    /// keeps the absolute `line` that `ah agent branch-points` prints in its
+    /// JSON, Markdown and CSV output (specs/ah-agent-record.md section 7.7).
+    #[test]
+    fn branch_points_stay_on_their_recorded_lines_past_the_scrollback_cap() {
+        const SCROLLBACK: usize = 5;
+        const ROWS: u16 = 4;
+        const LINES: usize = 30;
+
+        let mut stream = Vec::new();
+        let mut line_start = Vec::new();
+        for line in 0..LINES {
+            line_start.push(stream.len() as u64);
+            stream.extend_from_slice(format!("line {line}\r\n").as_bytes());
+        }
+        let moments = [
+            ("dropped-first", 1),
+            ("dropped-second", 3),
+            ("after-cap", LINES - 3),
+        ];
+        let mut events = vec![
+            AhrEvent::Resize {
+                ts_ns: 1,
+                cols: 20,
+                rows: ROWS,
+            },
+            data_event(0, &stream),
+        ];
+        for (label, line) in moments {
+            events.push(snapshot_event(line_start[line], label));
+        }
+        let replay = replay_ahr_events(events).expect("valid replay timeline");
+
+        let result = branch_points_from_replay(&replay, SCROLLBACK);
+
+        let rendered: Vec<String> = result
+            .items
+            .iter()
+            .map(|item| match item {
+                InterleavedItem::Line(text) => text.trim_end().to_string(),
+                InterleavedItem::Snapshot(snapshot) => {
+                    format!("@{}", snapshot.label.as_deref().unwrap_or(""))
+                }
+            })
+            .collect();
+
+        // The stream ends with a newline, so the cursor sits on an empty line
+        // 30. Of lines 0..=30 the replay holds only the last SCROLLBACK + ROWS
+        // (22..=30): the cap was passed and 22 lines dropped off the top.
+        let total_lines = LINES + 1;
+        let first_held = total_lines - (SCROLLBACK + usize::from(ROWS));
+        let mut expected = vec!["@dropped-first".to_string(), "@dropped-second".to_string()];
+        for line in first_held..total_lines {
+            if line == LINES - 3 {
+                expected.push("@after-cap".to_string());
+            }
+            expected.push(if line < LINES {
+                format!("line {line}")
+            } else {
+                String::new()
+            });
+        }
+        assert_eq!(rendered, expected);
+
+        let recorded_lines: Vec<(Option<&str>, usize)> = result
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                InterleavedItem::Snapshot(snapshot) => {
+                    Some((snapshot.label.as_deref(), snapshot.line.as_usize()))
+                }
+                InterleavedItem::Line(_) => None,
+            })
+            .collect();
+        let expected_lines: Vec<(Option<&str>, usize)> =
+            moments.iter().map(|(label, line)| (Some(*label), *line)).collect();
+        assert_eq!(
+            recorded_lines, expected_lines,
+            "every moment keeps the absolute line it was recorded at"
+        );
     }
 
     /// Verifies replay_ahr_file handles empty files without errors.

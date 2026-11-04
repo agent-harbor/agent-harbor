@@ -75,6 +75,7 @@ import type {
   CredentialDeviceModel,
   DashboardModel,
   LimitBarModel,
+  NoFiveHourCapModel,
   LimitEtaState,
   LimitTone,
   PaceTone,
@@ -286,19 +287,46 @@ function ProviderIcon(props: { mark: ProviderMarkModel; testId: string }) {
  * reset or length (an older server's account included: the ETA is
  * evaluated from `windows`, never read from `limit_eta` alone).
  */
-function LimitBar(props: { bar: LimitBarModel | null; label: string; testId: string }) {
+function LimitBar(props: {
+  bar: LimitBarModel | null;
+  label: string;
+  testId: string;
+  /**
+   * AL48: the account has no 5-hour limit. The cell holds "No 5h cap" in
+   * place of the bar: no meter, no ideal-burn marker, no share and no ETA
+   * (spec § "Accounts with no 5-hour limit", "The cell, on every surface").
+   */
+  noCap?: NoFiveHourCapModel | null;
+}) {
   return (
     <Show
       when={props.bar}
       fallback={
-        <span
-          class="text-muted"
-          title={`No ${props.label} window reported`}
-          data-testid={`${props.testId}-none`}
+        <Show
+          when={props.noCap}
+          fallback={
+            <span
+              class="text-muted"
+              title={`No ${props.label} window reported`}
+              data-testid={`${props.testId}-none`}
+            >
+              <span aria-hidden="true">—</span>
+              <span class="sr-only">No {props.label} window reported</span>
+            </span>
+          }
         >
-          <span aria-hidden="true">—</span>
-          <span class="sr-only">No {props.label} window reported</span>
-        </span>
+          {noCap => (
+            <span
+              class="whitespace-nowrap text-[11px] text-secondary"
+              role="img"
+              aria-label={noCap().title}
+              title={noCap().title}
+              data-testid={`${props.testId}-no-cap`}
+            >
+              <span aria-hidden="true">{noCap().label}</span>
+            </span>
+          )}
+        </Show>
       }
     >
       {bar => (
@@ -373,17 +401,41 @@ function ResetEntry(props: { bar: () => LimitBarModel | null; short: string; tes
   );
 }
 
-/** The compact times to the 5-hour and weekly resets, the clock time on hover. */
+/**
+ * The compact times to the 5-hour and weekly resets, the clock time on hover.
+ * AL48: an account with no 5-hour limit has a dash on the 5-hour side, named
+ * as its 5h cell is: an absent limit has no reset.
+ */
 function ResetTimes(props: { card: AccountCardModel; testId: string }) {
   return (
     <div class="flex flex-col font-mono text-[11px] text-primary tabular-nums">
-      <ResetEntry
-        bar={() => props.card.fiveHour}
-        short="5h"
-        testId={`${props.testId}-rolling_5h`}
-      />
+      <Show
+        when={props.card.noFiveHourCap}
+        fallback={
+          <ResetEntry
+            bar={() => props.card.fiveHour}
+            short="5h"
+            testId={`${props.testId}-rolling_5h`}
+          />
+        }
+      >
+        {noCap => (
+          <span
+            class="whitespace-nowrap"
+            title={noCap().title}
+            data-testid={`${props.testId}-rolling_5h-no-cap`}
+          >
+            <span class="text-muted">5h</span> <span aria-hidden="true">—</span>
+            <span class="sr-only">{noCap().title}</span>
+          </span>
+        )}
+      </Show>
       <ResetEntry bar={() => props.card.weekly} short="wk" testId={`${props.testId}-weekly`} />
-      <Show when={!props.card.fiveHour?.resetIn && !props.card.weekly?.resetIn}>
+      <Show
+        when={
+          !props.card.noFiveHourCap && !props.card.fiveHour?.resetIn && !props.card.weekly?.resetIn
+        }
+      >
         <span
           class="text-muted"
           title="No reset time reported"
@@ -747,9 +799,20 @@ function AccountDetail(props: {
             data-testid={`account-limits-pacing-${testId()}`}
             data-state={props.card.pacing.state}
           >
-            5h pace: {props.card.pacingLabel}
+            {props.card.pacing.basis === 'weekly' ? 'Pace' : '5h pace'}: {props.card.pacingLabel}
           </span>
         </p>
+        {/* AL48: the 5-hour limit's verdict and its evidence. */}
+        <Show when={props.card.fiveHourLimitNote}>
+          {note => (
+            <p
+              class="text-xs text-secondary"
+              data-testid={`account-limits-five-hour-limit-${testId()}`}
+            >
+              {note()}
+            </p>
+          )}
+        </Show>
 
         <Show when={props.card.noLimitSource}>
           <p
@@ -1143,10 +1206,20 @@ function AccountRow(props: {
                   {props.card.agent}
                 </span>
                 {/* AL31: the plan as the subscription model reads it (an
-                    unknown tier verbatim and marked), else the raw plan. */}
+                    unknown tier verbatim and marked); AL48: a Claude plan
+                    by its renamed tier; else the raw plan. */}
                 <Show
                   when={props.card.subscription}
-                  fallback={<Show when={props.card.planTier}>{props.card.planTier}</Show>}
+                  fallback={
+                    <Show
+                      when={props.card.planLabel}
+                      fallback={<Show when={props.card.planTier}>{props.card.planTier}</Show>}
+                    >
+                      {label => (
+                        <span data-testid={`account-limits-plan-${testId()}`}>{label()}</span>
+                      )}
+                    </Show>
+                  }
                 >
                   {subscription => (
                     <span
@@ -1174,6 +1247,7 @@ function AccountRow(props: {
             bar={props.card.fiveHour}
             label="5h limit"
             testId={`account-limits-5h-${testId()}`}
+            noCap={props.card.noFiveHourCap}
           />
         </td>
         <td class="px-3 py-2">

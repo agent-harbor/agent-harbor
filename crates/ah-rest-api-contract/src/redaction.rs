@@ -137,6 +137,14 @@ pub fn external_share_policy(
 /// Patterns are intentionally conservative: they may over-match (false
 /// positives are acceptable for a shared view) but should not miss real secrets.
 const SECRET_PATTERNS: &[(&str, &str)] = &[
+    // Agent Harbor's own credentials: LLM proxy device (`ahpx_`) and service
+    // (`ahps_`) tokens and capability tokens (`ahct_`). A service token may
+    // hold any ASCII graphic character (`ServiceToken::new`), so the token
+    // runs to the next delimiter, and it is matched wherever it starts (it
+    // may follow `=`, `%3D` or another word) — over-matching is accepted
+    // here. First, so the key/value pattern below does not leave the token's
+    // prefix behind.
+    (r#"ah(?:px|ps|ct)_[^\s"'<>,;)\]}]+"#, "[AH_TOKEN_REDACTED]"),
     // General api_key=/token:/password= style key/value pairs.
     (
         r"(?i)(api[_-]?key|token|secret|password|passwd|pwd|auth|credential)\s*[=:]\s*\S+",
@@ -720,5 +728,44 @@ mod tests {
         );
         // Owner is still None even with categories opted in.
         assert_eq!(external_share_policy(&cfg, false), RedactionPolicy::None);
+    }
+
+    /// Agent Harbor's own credentials — proxy device tokens (`ahpx_`), proxy
+    /// service tokens (`ahps_`) and capability tokens (`ahct_`) — are scrubbed
+    /// wherever they appear in free text, including inside an error a server
+    /// echoed (`specs/Fleet-Observability.md` § 3.1).
+    #[test]
+    fn agent_harbor_tokens_are_redacted() {
+        for token in [
+            "ahpx_0123456789abcdefABCDEF",
+            "ahps_canary-0123_456",
+            "ahct_9f8e7d6c5b4a",
+            // Any ASCII graphic character a service token may hold.
+            "ahps_with.dots+plus/slash=eq~tilde",
+        ] {
+            let text = format!(r#"{{"message":"try again; your key {token} is fine"}}"#);
+            assert!(contains_known_secret(&text), "{token} is detected");
+            let redacted = redact_secrets(&text);
+            assert!(!redacted.contains(token), "{token} survived: {redacted}");
+            assert!(
+                !redacted.contains("ahpx_") && !redacted.contains("ahps_"),
+                "{redacted}"
+            );
+            assert!(redacted.contains("[AH_TOKEN_REDACTED]"), "{redacted}");
+            assert!(
+                redacted.contains("try again"),
+                "the rest of the text stays: {redacted}"
+            );
+        }
+        // Glued to what precedes it (a URL-encoded `=`, another word).
+        for glued in ["key%3Dahpx_secret0123", "x_ahps_secret0123"] {
+            let redacted = redact_secrets(glued);
+            assert!(
+                !redacted.contains("secret0123"),
+                "{glued} survived: {redacted}"
+            );
+        }
+        // A word that merely starts like one is left alone.
+        assert_eq!(redact_secrets("the ahpx prefix"), "the ahpx prefix");
     }
 }

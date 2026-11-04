@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed
   :recorded: 2026-11-02
   :observed_in: released ah 0.6.16 on nixos-ci-bare-003: a session launched under store path sqy7kb6w… (dotfiles pin 4ee2688b) and still running after home-manager generations 39 (9n2pyy40…, pin fd8227b9), 40 and 41 (03fbvq7y…, pin 7521d7f3)
   :area: crates/ah-cli/src/agent/start.rs (PATH prepend before the agent launch), ah_server::client (daemon version policy)
@@ -111,3 +111,40 @@
   =~/.local/share/agent-harbor/daemon.sqlite.bad-migrations-20261024-0812=,
   a database set aside by hand. Its newest migration is 20261015000002,
   applied 2026-10-15. Nothing on disk records which build applied it.
+
+* Reproduced in an isolated lab, 2026-11-03
+
+  After a successful hand-over from the fleet pin (7521d7f30) to agents
+  2abe08905, one =ah claude= launch with the fleet-pin binary terminated
+  the upgraded daemon and started a fleet-pin daemon in its place (a silent
+  downgrade), whose startup marked both live sessions stopped:
+
+  #+begin_example
+  WARN ah_server::client: live daemon PID file belongs to a different payload version;
+  terminating and respawning daemon pid=2486898 pid_version=iv-new expected_version=0.6.16-dev|bin:/nix/store/03fb...
+  #+end_example
+
+  =ah session list= from the old build did not replace it (it uses the
+  observer policy). The strict policy is symmetric: it cannot tell an older
+  client from a newer one.
+
+* Resolution
+
+  Fixed by a96e98985 (Live-Upgrades LU-M2), for hosts whose environment names an
+  activation store (the Home Manager module exports =AH_ACTIVATION_STORE=;
+  the fleet gets it with dotfiles branch =lu-m2-per-user-daemon-activation=,
+  to merge with a pin that carries LU-M1 and LU-M2):
+
+  - A client never replaces the current daemon (the activation store's
+    current root, for the daemon the activation recorded), and every spawn
+    of that daemon runs the current build with none of the spawning build's
+    runtime environment (=crates/ah-server/src/current_build.rs=). Tests:
+    =older_client_does_not_downgrade_the_current_daemon=,
+    =current_client_replaces_an_older_daemon=.
+  - A launch keeps the profile route to =ah= in its agent's =PATH= and drops
+    the store directory that pins its own build, when the profile reaches
+    the same build (=agent_path_reaches_ah_through_the_profile_not_a_pinned_store_path=).
+
+  Not changed: an old =ah= that a session still runs through =AH_BIN= (the
+  wrapper keeps an inherited value) still fails on a database a newer build
+  migrated, as before; it no longer replaces the daemon.

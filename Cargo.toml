@@ -49,6 +49,9 @@ members = [
   # Production logical-item and plugin protocol types are intentionally deferred
   # to the Active Proxy M2/M4 milestones.
   "crates/ah-active-proxy-bench",
+  # Screen Activity Archive layer 1: change detection and pixel-only window
+  # detection through GuiAssert's vision verbs (specs/Screen-Activity-Archive.md).
+  "crates/ah-agent-activity",
   # Agent abstraction layer (monolith + facades)
   "crates/ah-agents",
   # AMPA Adapter Manifest parser (Phase E.1 of AMPA v1.1)
@@ -298,8 +301,6 @@ members = [
   "crates/ah-scheduled-tasks-runtime",
   # Manager-agent tool surface (Phase S.7 of Scheduled Tasks)
   "crates/ah-scheduled-tasks-tools",
-  # Screen Activity Archive layer 1: change detection and pixel-only window
-  # detection through GuiAssert's vision verbs (specs/Screen-Activity-Archive.md).
   "crates/ah-screen-activity",
   # Screen Activity Archive layer 3: the screen-activity data-source kind, the
   # per-trust-mode sealed-chunk archive store, and ingest into a page-encrypted
@@ -330,6 +331,12 @@ members = [
   # termination signals
   "crates/ah-test-process-tree",
   "crates/ah-test-scenarios",
+  # TPWI M29 unit D2: the two parent-side sinks a third-party grant session must
+  # not reach in plaintext — the AHR event stream and the LLM request capture.
+  # A PARENT crate for the same reason `ah-transparency-log` below is one: the
+  # dependency direction is platform -> parent, and `ah-platform-api`'s release
+  # harness drives these writers through their real production surfaces.
+  "crates/ah-third-party-sinks",
   # RFC 6962 transparency log, shared by the native root of trust (TPWI M23)
   # and the platform's SDK release verifier (TPWI M13). It is a PARENT crate
   # because the dependency direction is platform -> parent; `ah-platform-api`
@@ -490,6 +497,7 @@ ah-acp-bridge = { path = "./crates/ah-acp-bridge" }
 ah-activation-store = { path = "./crates/ah-activation-store" }
 ah-active-proxy = { path = "./crates/ah-active-proxy" }
 ah-active-proxy-bench = { path = "./crates/ah-active-proxy-bench" }
+ah-agent-activity = { path = "./crates/ah-agent-activity" }
 ah-agents = { path = "./crates/ah-agents" }
 ah-ampa-manifest = { path = "./crates/ah-ampa-manifest" }
 ah-ampa-placement = { path = "./crates/ah-ampa-placement" }
@@ -631,6 +639,7 @@ ah-sudo-broker = { path = "./crates/ah-sudo-broker" }
 ah-test-paths = { path = "./crates/ah-test-paths" }
 ah-test-process-tree = { path = "./crates/ah-test-process-tree" }
 ah-test-scenarios = { path = "./crates/ah-test-scenarios" }
+ah-third-party-sinks = { path = "./crates/ah-third-party-sinks" }
 ah-transparency-log = { path = "./crates/ah-transparency-log" }
 # ah-tui-test = { path = "./crates/ah-tui-test" } # Temporarily disabled - needs updates for new TUI architecture
 ah-tui = { path = "./crates/ah-tui" }

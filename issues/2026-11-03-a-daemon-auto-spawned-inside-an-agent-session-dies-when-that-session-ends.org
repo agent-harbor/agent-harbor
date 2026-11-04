@@ -1,0 +1,64 @@
+#+TITLE: A daemon auto-spawned by an ah command inside an agent session is killed when that session ends
+
+* Issue
+  :PROPERTIES:
+  :status: fixed
+  :recorded: 2026-11-03
+  :observed_in: fleet pin 7521d7f30 (ah 0.6.16) and agents 2abe08905, nixos-ci-bare-003
+  :area: crates/ah-proc-contain/src/command_supervisor.rs (subreaper retirement), crates/ah-server/src/client.rs (daemon spawn), crates/ah-cli/src/agent_launchers.rs (the supervised agent tree)
+  :related: [[file:2026-10-31-a-daemon-restart-marks-a-running-interactive-session-stopped.org][2026-10-31-a-daemon-restart-marks-a-running-interactive-session-stopped]]
+  :END:
+
+* Observed
+
+  =ah <agent>= runs the agent under =__ah-supervise-command-tree=, a Linux
+  child subreaper that retires every remembered descendant (graceful signal,
+  then =SIGKILL= after 2 s) when the command ends. A daemon that an =ah=
+  command spawns from inside that tree double-forks and calls =setsid=, but
+  the subreaper still adopts it, so the daemon is part of the session's tree.
+
+  Reproduction in an empty, isolated namespace (no daemon running):
+
+  #+begin_example
+  ah __ah-supervise-command-tree bash -c 'ah session list; jq -r .pid daemon.pid'
+  2523166
+  supervisor-exit=0
+  pidfile now: none
+  daemon.log: daemon shutdown started reason="SIGTERM"
+  #+end_example
+
+  Same result with the fleet pin and with agents 2abe08905. On the fleet this
+  is any agent running an =ah= command (=ah session list=, =ah session
+  prompt=, a manager's =ah= calls) while the per-user daemon is down: the
+  shared daemon then lives and dies with that one agent session. Its
+  shutdown takes every other session's control path and listing with it,
+  and the restart that follows marks them stopped (related 2026-10-31
+  issue, whose evidence already notes "the daemon had been auto-spawned from
+  a process tree that was later torn down").
+
+  The lab also showed the inverse: a daemon spawned by the =ah claude=
+  launcher itself (outside the supervised tree) survives the session's end
+  and is reparented to the nearest subreaper.
+
+* Expected
+
+  crates/ah-proc-contain/src/command_supervisor.rs states the rule itself:
+  "This process owns only this command: never turn a multi-session daemon
+  into its subreaper." specs/Auto-Daemonization.md: the daemon is a per-user
+  singleton that outlives the clients that started it. A daemon spawn must
+  escape any session's containment (spawn through the per-user service
+  manager or a launcher outside the agent tree), or the supervisor must not
+  retire it.
+
+* Resolution
+
+  Fixed by a96e98985 (Live-Upgrades LU-M2, OD-6). The first recorder of a session
+  tree advertises its IPC socket, pid and daemon PID file
+  (=AH_DAEMON_SPAWN_SOCKET=, =_OWNER_PID=, =_PID_FILE=); a daemon spawn
+  anywhere below it, for that daemon, asks the recorder (=EnsureDaemon=),
+  which is outside the supervised tree, to start it
+  (=crates/ah-server/src/daemon_spawn_route.rs=). Today's foreground
+  launches host their recorder in the pane process, so they are covered
+  too. Test: =daemon_spawned_in_an_agent_tree_outlives_the_session=
+  (=crates/ah-cli/tests/daemon_live_upgrade_m2.rs=), which fails with the
+  route disabled.

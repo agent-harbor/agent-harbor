@@ -828,11 +828,16 @@ as live.
 
 ### Remote proxy accounts
 
-> 🚧 **Open for the operator (UCP-Q1).** Whether a remote-mode session starts
-> with a credential the agent presents itself, as
-> [ACS-AREQ1](3rd-Party-Agents/Credential-Switching.md#acs-areq1-rotation-does-not-depend-on-impersonating-a-closed-source-agent-where-its-measured-behaviour-allows)
-> requires for switching, or with the proxy's substitution described below:
-> [Unified-Capture-Path.md § UCP-Q1](Unified-Capture-Path.md#ucp-q1-what-credential-does-a-remote-mode-session-start-with).
+> 🚧 **Changing (UCP-Q1, UCP-Q4, decided 2026-11-03).** The start-up
+> credential of a remote-mode session is chosen per agent and version by
+> the rules of
+> [ACS-AREQ1](3rd-Party-Agents/Credential-Switching.md#acs-areq1-the-proxy-touches-an-agents-auth-headers-only-where-that-agents-version-allows-it):
+> Claude Code is to start with a real login prepared on the device, and the
+> proxy's substitution described below remains only where a source study or
+> a blessing allows it
+> ([Unified-Capture-Path.md § Decisions](Unified-Capture-Path.md#decisions),
+> [Credential-Substitution-Review.md](3rd-Party-Agents/Credential-Substitution-Review.md)).
+> Until ACS-M2 the substitution runs as described.
 
 A remote LLM proxy ([Remote-LLM-Proxy.md](Remote-LLM-Proxy.md)) presents
 credentials from **the proxy host's own registry**, not from the device. The
@@ -5062,6 +5067,67 @@ Local files are paths in this repository at `57e007a8561` unless marked; web pag
   defaults to `Auto` when no explicit `--account` or `--accounts-strategy` is supplied. Other
   commands still require `--accounts-strategy auto` or `accounts.toml` opt-in; `RoundRobin` and
   `HighestLimit` remain selectable indefinitely.
+
+### Proposed by account-limits AL48: accounts with no 5-hour limit (for the account-selection campaign to adopt)
+
+> **Status:** proposed by the account-limits campaign (milestone AL48, 2026-11-03), for the
+> credential-acquisition and account-selection campaign to adopt, amend or reject. Nothing in this
+> subsection is implemented in selection, and account-limits changes no selection code
+> ([Account-Limits-Dashboard.md § AL-AREQ8](Account-Limits-Dashboard.md#al-areq8-non-goal-changing-the-selection-policy-or-spending-resets)).
+> Routing issue:
+> `issues/2026-11-03-account-selection-reads-a-verified-ultra-accounts-superseded-five-hour-window.org`.
+
+**The fact.** Source: the Anthropic @claudeai announcement of 2026-10-30 and secondary reports,
+relayed by the operator on 2026-11-03. It has not been verified live.
+
+- Max 20x is renamed Ultra ($200). It has **no 5-hour limit** once the account is verified, which
+  Anthropic decides automatically from account and payment history.
+- A new or unverified Ultra account keeps a temporary 5-hour cap.
+- Max 5x is renamed Max ($100) and keeps its 5-hour cap.
+- The weekly caps are unchanged.
+
+The row "Claude Pro, Max 5x and 20x" of
+[Provider structure](#mas-research) therefore no longer holds for a verified Ultra account.
+
+**What account-limits now serves.** The store keeps 5-hour-limit marker rows (`window_kind` `other`,
+scope `five_hour_limit/api` or `five_hour_limit/page`). An `anthropic` account in the
+account-limits list carries `five_hour_limit {state: present | absent | unknown, verified,
+evidence}` and `plan {tier: pro | max | ultra | unknown}`. When the state is `absent`, the
+account-wide `rolling_5h` row in `account_limit_windows` is **superseded**: it stays in the store,
+but it describes a limit that no longer applies. The derivation is
+`ah_account_limits::five_hour_limit_state`. A `LimitSnapshotSource` reader can apply it to the
+stored rows, or read the served object
+([Account-Limits-Dashboard.md § Accounts with no 5-hour limit](Account-Limits-Dashboard.md#accounts-with-no-5-hour-limit-al48-operator-2026-11-03)).
+
+**Proposed for selection.**
+
+1. **Read absent as absent.** For an account whose 5-hour state is `absent`, do not read the
+   superseded `rolling_5h` row. Today `five_hour_risk` reads it, and so does the
+   [Five-hour admission](#five-hour-admission) stage (`MAS-INV1` / `MAS-INV2`). The 5-hour
+   admission constraint does not apply: there is no 5-hour capacity to exhaust. `five_hour_risk`
+   is 0 for such an account. An absent limit is not a 0 % window (a fresh window with all its
+   capacity) and not a 100 % window (exhausted). It has no 5-hour term at all.
+2. **The weekly terms bind alone.** `weekly_pressure`, `new_window_bonus` and the reserve
+   planner's weekly inputs are unchanged. They are now the account's only limit.
+3. **Prefer it for heavy and parallel work.** A verified Ultra account binds only on its weekly
+   limit, so it has more burst capacity than an account capped every five hours. For a heavy or
+   multi-slot launch (`select_assignments` with several slots, `ah review codebase`) it is the
+   better candidate, as long as its weekly share allows. The concurrency cap that stands in for
+   the 5-hour gate (2 per account) may be raised for it.
+4. **The two pickers the operator named.**
+   - The `ai --ah-lite` free-capacity pick: `ah <agent>` with `auto` account resolution, through
+     this policy.
+   - `ah accounts rotate`'s low-5h and round-robin pick (`pick_claude_account`).
+
+   Both should apply 1 to 3. As it stands, a verified Ultra account's last 5-hour reading, taken
+   before verification, would keep ranking it, whatever that reading was.
+
+5. **Unknown stays as today.** `unknown`, including signals that disagree, is read exactly as
+   before AL48. Only `absent` changes anything.
+6. **Pacing.** For an absent account the account-limits pacing score is computed on the weekly
+   window (`pacing.basis: "weekly"`). If selection adopts `ah_account_limits::pacing`, as
+   [Account-Limits-Dashboard.md § Pacing](Account-Limits-Dashboard.md#pacing-and-the-underutilization-score)
+   proposes, it should call `pacing_with` with the 5-hour state.
 
 ## Repository-Scoped Provider and Account Routing & Restrictions ✓
 

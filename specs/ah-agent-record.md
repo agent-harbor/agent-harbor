@@ -72,10 +72,13 @@ Usage: ah agent record [OPTIONS] -- <CMD> [ARGS...]
 #### `--fast`
 
 - Replay the complete `.ahr` file immediately, producing the file state of all lines. Print the final state to the current terminal.
+- The final state is every line the replay still holds, oldest to newest, one per output line: the scrollback above the screen and then every row of the screen, a row the agent never wrote printing as an empty line. The lines are walked in the absolute numbering of §7.7, so past the scrollback cap printing starts at the oldest held line.
+- Each line is the row as the terminal formats it: the agent's colors and attributes (bold, dim, italic, underline, inverse) as SGR escapes, starting from default attributes; a run of cells the agent skipped as a cursor-forward (`ESC[<n>C`); and cells that hold only a background color as an erase (`ESC[<n>X`, or `ESC[K` to the end of the row). Every line ends with an SGR reset (`ESC[0m`), so an attribute a line ends in reaches neither the next line nor the shell prompt after the output. Colors are printed whether or not stdout is a terminal; `--no-colors` turns them off.
+- When stdout's reader closes early (`ah agent replay --fast | head -1`), the replay ends silently by `SIGPIPE`, as other `ah` commands do.
 
 #### `--no-colors`
 
-Don't emit ANSI color codes when replaying or emitting the final state.
+Don't emit ANSI color codes when replaying or emitting the final state. With `--fast`, each line is the plain text the colored line shows on a terminal, with no escape sequence and no trailing reset; cells the agent never wrote between two written ones are spaces.
 
 #### `--print-meta`
 
@@ -126,6 +129,8 @@ Replay Pipeline:
 
 4. **The viewer uses the information in TerminalState to render the final screen output with the correct colors, each moment at its correct line, etc.** The viewer queries the TerminalState for current terminal content and snapshot positions.
 
+   The native view keeps the text attributes the agent draws with as well as its colors: bold (SGR 1), dim (SGR 2), italic (SGR 3), underline (SGR 4) and reverse (SGR 7) reach the viewer's terminal on the cells the agent set them on, and nowhere else. Dim matters in particular: Claude Code draws its empty-prompt placeholder (`Try "..."`) and its post-turn suggestion dim, and without the attribute they cannot be told from text the user typed. The recorder's vt100 parser does not track blink (SGR 5), hidden (SGR 8) or strikethrough (SGR 9), so those are not reproduced. The viewer's own dimming of the lines after a selected moment's branch point (§6.0.1) is applied on top of the agent's attributes.
+
 - **Single vt100 parser instance:** There is only one vt100 parser, stored in TerminalState, ensuring consistency between recording and display.
 - **Unified state:** TerminalState maintains both the terminal display state and snapshot positioning information.
 - **Live updates:** The viewer renders directly from TerminalState; storage is not consulted during live recording.
@@ -133,6 +138,50 @@ Replay Pipeline:
 - **Session/follower sockets:** `ah agent record --passthrough` keeps two sockets alive: `--parent-recorder-socket` (used by the session recorder to persist `.ahr`) and `--session-socket` (allows multiple followers to attach, receive backlog output, stream live bytes, and inject input back into the PTY).
 - **Write to local database & encrypted archive:** Storage consists of the Brotli-compressed `.ahr` recording blob (sealed at rest in an `AHRE` v1 AEAD envelope under `K_ahr_dek`) plus an encrypted full-text summary/turn entry in `chat_sessions` + `chat_blind_index` (`session_kind = 'coding'`).
 - On shutdown (child exit, SIGINT), we flush/finish the last Brotli block, seal/persist the `.ahr` archive and unified encrypted search index entry, and then fsync.
+
+### 4.1 Relay guarantees
+
+The live recorder relays between two parties that can each stop reading: the
+agent (it is busy, or waits on something else, and leaves its terminal input
+unread) and the outer terminal (a stalled terminal client, or a multiplexer
+on a loaded host, stops draining the recorder's output). Neither may stop the
+relay in the other direction, and nothing either side was given is dropped:
+
+- **Input is never dropped.** Every byte written to the agent's PTY (typed
+  keys, pastes, forwarded signals such as Ctrl-C, injected input, terminal
+  query replies) is accepted into one ordered queue and delivered as soon as
+  the PTY has room; the recorder never discards a write the PTY refused. The
+  queue holds up to 1 MiB. A write that would exceed that is refused whole
+  (never split) and counted, and the footer says so (below); this takes
+  minutes of typing, or a paste of that size, into an agent that reads
+  nothing.
+- **Output and recording never wait for the terminal.** The agent's output is
+  read, written to the AHR and fed to the TerminalState whether or not the
+  outer terminal drains what the viewer draws, and keys keep being forwarded
+  meanwhile. The viewer's frames are handed to a writer of their own; while a
+  frame is still being written, newer frames are skipped and the next one is
+  drawn once the terminal has drained, so the screen catches up with
+  everything that happened. The runtime UI switch's terminal mode changes go
+  through the same writer, in order with the frames. When the recorder
+  exits, it gives the terminal up to 2 s to take what is still queued and
+  then drops the rest, so nothing is painted after the terminal is restored.
+- **The PTY reader waits for readiness.** It waits on the PTY for output
+  (polling with a short timeout so it also notices the agent exiting), and
+  never sleeps while output is waiting to be read.
+
+While the relay is degraded the live viewer's footer says so, at its left
+edge in the warning color, in both the native view and the Agent Activity
+view. Each indication appears once its condition has lasted 1 s and clears
+as soon as it ends:
+
+| Footer text                                   | Shown while                                                                                                                                                                                                                                                                               |
+| --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `agent not reading input (N held)`            | input has waited for the agent's PTY for 1 s without the PTY accepting any of it; `N` is how much (`512 B`, `12.5 KiB`)                                                                                                                                                                   |
+| `agent not reading input (N held, M refused)` | as above, after the queue was full and refused `M`; shown from the first refusal until the queue drains                                                                                                                                                                                   |
+| `terminal not draining`                       | a frame has waited for the outer terminal for 1 s without the terminal accepting any of it. It is drawn behind the frame the terminal is stuck on, so the terminal shows it as soon as it drains anything                                                                                 |
+| `relay stalled Ns`                            | the recorder's event loop has missed its heartbeat (it beats at least every 250 ms) for 2 s or more. The loop cannot draw while it is stalled, so a watchdog paints this over the start of the footer row once a second; the next frame after the loop recovers repaints the whole screen |
+
+When both queues are held up the two notices are joined with `·`.
 
 ---
 
@@ -527,7 +576,11 @@ count), a live context-usage figure, plus a conditional scroll indicator:
 - **Scroll position** (e.g. `42/61 ↕`) — shown **only when the content is actually
   scrollable / has been scrolled**. It is docked to the **right** (just left of
   `Context: N%`), so appearing or disappearing **never shifts** the halts-prevented /
-  changes-recorded indicators.
+  changes-recorded indicators. Both numbers count **every line the session has
+  output** (the absolute numbering of §7.7), not the lines the viewer still holds:
+  the first is the 1-based number of the last visible line, the second the number
+  of the newest line. While the viewer follows the agent the two are equal, and
+  they keep advancing after the scrollback cap is reached.
 
 - **Task Entry UI:** The instruction entry UI (task_entry) is a fixed-position box at
   the bottom of the screen, following the **Task Entry TUI** specification (see
@@ -741,6 +794,80 @@ terminal**:
 
 A runtime switch (§6.0.2) changes no terminal mode, because the mirrored modes
 follow the agent, not the view.
+
+### 6.0.6 The Cursor
+
+The session viewer draws the agent's terminal itself, from its
+`TerminalState`, so the agent's cursor movements never reach the outer
+terminal as such: the viewer has to put the outer terminal's one hardware
+cursor where the agent's cursor is, the way tmux does for each of its panes.
+An `ai --ah-lite claude` session in tmux (2026-11-03) showed the cursor away
+from Claude Code's input line; the reproduction and the cause are in
+`issues/2026-11-03-the-live-viewer-shows-the-cursor-away-from-the-agents-input-line.org`.
+The requirements below (CUR = cursor) hold for the live recorder and
+`ah session view`. The `.ahr` replay viewer and the headless recorder's
+overlay draw the session viewer without the switchable session: they place a
+shown cursor as CUR-AREQ2 to CUR-AREQ4 say, but neither move a hidden cursor
+to its cell nor mirror the shape.
+
+#### CUR-AREQ1: A cursor per nested terminal
+
+The viewer keeps, for every nested terminal it shows (today the agent's
+terminal; each pane of a future in-house multiplexer the same way), the
+cursor as the program in it last set it: its position in that terminal's
+grid, whether it is shown (DECTCEM, `CSI ? 25 h/l`) and its shape (DECSCUSR,
+`CSI Ps SP q`, `Ps` 0–6; an undefined `Ps` is ignored and a soft reset,
+DECSTR `CSI ! p`, restores the default shape). The building block is
+`ah_mux_ah::cursor` (`PaneCursor`, `PaneViewport`, `FrameCursor`).
+
+#### CUR-AREQ2: The focused terminal's cursor is the hardware cursor
+
+When the nested terminal has the focus and no overlay of the viewer's own has
+it (CUR-AREQ3), every frame shows the hardware cursor at that terminal's
+cursor cell, translated to the screen: offset by the region the terminal is
+drawn in and by the viewer's scroll position, and placed on the row that
+shows the cursor's grid row (with the inline instruction entry of §6.0.1
+pushing the rows after it down). The hardware cursor is visible exactly when
+the program shows its cursor, and has the program's shape. A cursor the
+program hides is still moved to its cell, as tmux does: Claude Code, for one,
+hides the terminal cursor and draws its own, but keeps the hidden cursor at
+its input, where an input method opens its composition and a screen reader
+follows it. The cursor moves with every change the program makes: typing
+that advances it, multi-line input, output the program streams elsewhere on
+its screen while its cursor waits at the prompt. Every cell of the program's
+line is drawn in the column the program wrote it to, so the cursor stays
+next to the text it follows: a wide character (CJK, most emoji) covers its
+two columns and nothing is drawn for its second one.
+
+#### CUR-AREQ3: A focused overlay owns the cursor, and gives it back
+
+While one of Agent Harbor's own overlays takes the keys, the cursor is that
+overlay's: the command palette (LRK-AREQ4) and the incremental search (drawn
+over the status row) show it after the typed text, the instruction entry in
+its text area, and a live pane hosted beside the agent's terminal that has
+the focus (an editor, §6.0.3) shows its own program's cursor; overlays
+without a text input (the recorded-changes modal, the `?` shortcut help, a
+popup menu) hide it. Agent Harbor's own inputs use the terminal's default
+shape (`CSI 0 SP q`, the user's configured cursor). When the overlay closes,
+the next frame shows the nested terminal's cursor again, with its visibility
+and shape. Leader mode (LRK-AREQ3) does not move the cursor. The Agent
+Activity view (§6.0.2) has no text input in the live recorder and hides the
+cursor; switching back to the native view restores the agent's.
+
+#### CUR-AREQ4: A cursor scrolled off screen is hidden
+
+When the user scrolls Agent Harbor's scrollback (leader `PgUp`) so that the
+row holding the agent's cursor is not on screen, the hardware cursor is
+hidden; scrolling back to it shows it again.
+
+#### CUR-AREQ5: The cursor is part of the frame
+
+The cursor's position, visibility and shape are written with the frame they
+belong to, after its cells, in one write to the terminal (the live recorder's
+frames are committed whole, §4.1). The frame starts by hiding
+the cursor, so it is never visible at a cell the frame is drawing, and a
+shape change is written only when the shape changes. When the viewer exits it
+restores the terminal's default shape.
 
 ### 6.1 Pipeline Explorer UX (Detailed)
 
@@ -1060,6 +1187,58 @@ This approach ensures that snapshot positioning reflects the actual terminal sta
 - **vt100 accuracy**: Terminal state reflects actual program output interpretation
 - **Snapshot timing**: Snapshots associated with the line active at capture time
 - **Unified pipeline**: Same events processed by recording, storage, and display components
+
+### 7.7 Line Numbering and the Scrollback Cap
+
+`TerminalState` keeps a bounded scrollback above the screen (1,000,000 lines in
+the live recorder). Once it is full, every new line drops the oldest one off
+the top, so the number of lines **held** stops growing while the session keeps
+producing output. Lines therefore have two numberings:
+
+- the **absolute** `LineIndex`, counting every line the session has output
+  since the terminal was created; it never shifts, and moments (§6.0.1) are
+  anchored to it;
+- the **in-memory** `InMemoryLineIndex`, counting from the oldest line still
+  held. An absolute index is the in-memory index plus the number of lines that
+  have dropped off the top; an absolute line older than the oldest held one has
+  no content.
+
+The frames a full-screen agent leaves in the frame scrollback (7.2, "Alternate
+screen") are lines above the screen too, and the same cap holds them together
+with the scrollback. Frames are captured only while the scrollback is empty, so
+every frame line is older than every scrollback line: frame lines come first in
+the absolute numbering, and when frame lines and scrollback together pass the
+cap the oldest frame lines are discarded first. They count among the lines
+that have dropped off the top, so only the oldest lines are ever discarded and
+no held line's absolute index shifts.
+
+The SessionViewer works in the absolute numbering end to end: its scroll
+position, the window it renders, the moment it lands on, the click-to-open line
+map and the scroll indicator (§6) are all absolute, and only `TerminalState`
+converts to in-memory indices when it reads a line's content. The window may
+start no earlier than the oldest held line (`Home` lands there) and ends at the
+newest line. Selecting a moment whose line has dropped off the top lands the
+window on the oldest held line; the inline task entry is not drawn there,
+because the line it would sit on is gone. Such a jump never lands silently:
+the status row shows "this moment's output is no longer held; showing the
+oldest line kept" at its left edge, in the warning style of the relay notice
+and after it, separated by a middle dot, when both are up. The notice is
+transient, like the exit confirmation: the next key clears it, wherever
+that key goes (a viewer command, the instruction overlay and its `Esc`, or the
+agent), as does a wheel scroll; the next moment jump shows it again only if
+that moment has dropped off too. Reaching the cap therefore only discards the oldest lines: the
+viewer keeps following the agent's screen, scrolling and `End` keep working,
+and input that reaches the agent shows on screen for the life of the session.
+
+Replay for `branch-points` (3) follows the same rule: it replays the
+recording through a `TerminalState` with the live recorder's cap, walks the
+held lines in the absolute numbering, and prints each moment immediately
+before the line it was recorded at, so a moment recorded after the cap is
+printed next to its own line's text. A moment whose line has dropped off the
+top is not lost: it is printed before the oldest held line, ahead of every
+line, in recording order, and its `line` field in the JSON, Markdown and CSV
+output still reports the absolute line it was recorded at (1-based in
+Markdown and CSV).
 
 ---
 

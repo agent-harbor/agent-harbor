@@ -39,6 +39,7 @@ test-mocks = []
 agentharborfs-import-fuse = ["dep:fuser"]
 
 [dependencies]
+ah-agent-activity = { workspace = true }
 
 # ACP runtime (vendored)
 agent-client-protocol = { workspace = true }
@@ -181,6 +182,12 @@ ah-screen-archive = { workspace = true }
 ah-semantic-index = { path = "../ah-semantic-index", default-features = false }
 ah-snapshot-service = { workspace = true }
 ah-starting-point = { workspace = true }
+# TPWI M29 unit D2: `ahr_events::session_event_to_record` builds every AHR
+# event-stream payload through `ah_third_party_sinks::ahr_event_stream`, so a
+# session under a third-party grant records the event's tag, index, correlation
+# digest, length and SHA-256 instead of the serialized event. A trusted-local
+# session's payload is unchanged, byte for byte.
+ah-third-party-sinks = { workspace = true }
 ah-vm = { workspace = true }
 ah-voice = { workspace = true, default-features = false }
 ah-workspace-delta = { workspace = true, features = ["remote"] }
@@ -255,6 +262,7 @@ libc = { workspace = true }
 # sha2 + x509-parser power the IID verifier and SAN parsing; time
 # is rcgen's transitive — surfaced here so we can set NotBefore/After
 # windows on minted leaf certs.
+ciborium = "0.2"
 ed25519-dalek = { version = "2.2", default-features = false, features = [
   "std",
   "rand_core",
@@ -390,6 +398,8 @@ ah-access-pointd = { workspace = true }
 # Phase E.2 integration test for the placement-info REST endpoint
 # constructs a fake adapter manifest via ah-ampa-manifest.
 ah-ampa-manifest = { workspace = true }
+# Step 2b tests: the repo's software ES256 authenticator (a real signer, no mock).
+ah-authenticator = { path = "../ah-authenticator" }
 ah-cli = { workspace = true }
 # The agent-process cancellation barrier regression test needs a real
 # contained process owner (`AgentProcessHandle::spawn_contained_command_for_test`)

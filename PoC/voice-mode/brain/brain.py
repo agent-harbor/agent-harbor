@@ -297,14 +297,21 @@ class AcpAgent:
         self.cancel()
         return True
 
-    def open_turn(self, text):
+    def open_turn(self, text, listeners=()):
         """Send one prompt and return its Turn at once (the caller reads
-        turn.text_chunks()). Waits while another turn holds the session."""
+        turn.text_chunks()). Waits while another turn holds the session.
+
+        `listeners` (Turn.listeners) are attached before the prompt is sent:
+        the agent's first session/update can arrive, on the reader thread,
+        before this call returns, so a listener the caller attached
+        afterwards would miss it (a "working" event lost, and a client
+        waiting for it hangs)."""
         if self.current is not None:
             # Barge-in: the user spoke again before the last answer finished.
             self.cancel()
         self.turn_lock.acquire()
         turn = Turn(text)
+        turn.listeners.extend(listeners)
         self.current = turn
         turn.note("prompt_sent", chars=len(text))
         self.request_async(
@@ -464,8 +471,9 @@ class Request:
         self.turn = None
         self.note = None
         self.raw = ""
-        self.stopped = None  # (partial, change) of the in-flight request this one amended
+        self.stopped = None  # (partial, change): the running turn this one stopped, directly or via a queued amend
         self.superseded_by = None
+        self.carried = []  # context events taken over from the queued request this one amended
         self.error = None
         self.out = queue.Queue()
         self.log = []  # every protocol event sent, with its time
@@ -486,6 +494,26 @@ class Request:
 
 
 FINISHED = ("completed", "superseded", "cancelled", "failed")
+
+
+def carried_context(events):
+    """The events of a queued request that an amend supersedes which the
+    amend must still deliver (Brain.submit): all but its user words. Those
+    are the partial (or an earlier correction of it) that the amend's final
+    transcript replaces; a user event that is neither is another turn's
+    final words, which nothing replaces, so it is kept."""
+    return [e for e in events if not (e.get("type") == "user" and (e.get("partial") or e.get("corrects")))]
+
+
+def inherit_stop(stopped, change):
+    """Request.stopped for an amend of a queued request that had itself
+    stopped a running turn (Brain.submit). stopped: that request's
+    (partial, change), the partial being the words the stopped turn worked
+    on; change: this amend's "change" against the queued request's words.
+    The agent may reuse its work only if every step went on from the words
+    before ("extends" twice); otherwise it drops it ("differs")."""
+    partial, before = stopped
+    return partial, "extends" if before == "extends" and change == "extends" else "differs"
 
 
 def workspace_facts(cwd, when=None):
@@ -573,6 +601,19 @@ class Brain:
         and this request's prompt says so. If it already finished, nothing
         is cancelled; the "accepted" event reports its state ("completed")
         so the client knows its answer is stale.
+
+        A queued target never reaches the agent, so the context it carried
+        (screen readings, what the talker said, note fates, a conversation
+        start: everything but the user words this request corrects) would be
+        lost: it is carried over into this request, ahead of its own events
+        (carried_context). That includes what the target itself carried, so
+        a chain of amends of queued requests delivers every event once. If
+        the target had itself stopped a running turn (Request.stopped), the
+        agent has not yet been told so, and this request tells it
+        (inherit_stop). A running target's prompt was already sent, so
+        nothing is carried from it. Either way each event reaches the agent
+        once: the target and this request are decided under req_lock, and
+        _run checks the state under the same lock before it prompts.
         """
         rid = str(body.get("id") or uuid.uuid4().hex)
         req = Request(rid, list(body.get("events", [])), body.get("amends"), body.get("change"))
@@ -592,6 +633,14 @@ class Brain:
                     partial = next((e.get("corrects") for e in req.events if e.get("corrects")), None)
                     target.state = "superseded"
                     target.superseded_by = rid
+                    if target_state == "queued":
+                        req.carried = carried_context(target.events)
+                        req.events = req.carried + req.events
+                        if target.stopped is not None:
+                            # The target itself amended a running request: the
+                            # agent was never told that turn was stopped, so
+                            # this request tells it instead (inherit_stop).
+                            req.stopped = inherit_stop(target.stopped, req.change)
                     if target_state == "running":
                         req.stopped = (partial or "", req.change)
                         self.agent.cancel_turn(target.turn)
@@ -643,8 +692,9 @@ class Brain:
                         return  # superseded or cancelled while it waited; finally reports it
                     req.state = "running"
                     prompt = self._prompt(req, name)
-                turn = self.agent.open_turn(prompt)
-                turn.listeners.append(lambda entry: self._progress(req, entry))
+                # The listener goes in with the prompt, not after it: the
+                # agent's tool_call can be recorded before open_turn returns.
+                turn = self.agent.open_turn(prompt, listeners=[lambda entry: self._progress(req, entry)])
                 with self.req_lock:
                     req.turn = turn
                     if req.state != "running":
@@ -683,6 +733,8 @@ class Brain:
                 records = self.telemetry.between(turn.trace[0]["t"], end)
             entry = {
                 "id": req.id, "state": req.state, "amends": req.amends, "change": req.change,
+                "carried_events": len(req.carried),
+                "stopped": None if req.stopped is None else {"partial": req.stopped[0], "change": req.stopped[1]},
                 "received": req.received, "events": req.log, "note": req.note, "raw": req.raw,
                 "turn": None if turn is None else {"trace": turn.trace, "stop_reason": turn.stop_reason},
                 "telemetry": records, "breakdown": None, "prefetched_facts": self.facts,

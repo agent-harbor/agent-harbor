@@ -32,7 +32,7 @@ use ah_rest_api_contract::{LinkSpan, LinkTarget};
 use ratatui::Terminal;
 use ratatui::backend::Backend;
 use ratatui::crossterm::event::{KeyEvent, MouseEvent};
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 
 use crate::click_to_open::{self, EditorPlacement, OpenAction, OpenContext};
 use crate::compositor::{ViewCompositor, ViewRef, ViewSwitcher};
@@ -46,13 +46,14 @@ use crate::terminal::TerminalConfig;
 use crate::theme::Theme;
 use crate::view::HitTestRegistry;
 use crate::view::agent_session_view::render_agent_session;
-use crate::view::session_viewer::render_session_viewer;
+use crate::view::session_viewer::{apply_frame_cursor, render_session_viewer_frame};
 use crate::view_model::agent_session_model::{
     ACTIVITY_NAV_MODE, AgentSessionMouseAction, AgentSessionMsg, AgentSessionViewModel,
 };
 use crate::view_model::session_viewer_model::{
     SESSION_VIEWER_MODE, SessionViewerMouseAction, SessionViewerViewModel,
 };
+use ah_mux_ah::cursor::{CursorShapeSync, FrameCursor, OverlayCursor};
 
 /// Build the footer affordance label shown by the **native** SessionViewer —
 /// clicking it (or pressing the bound key) flips to the Agent Activity UI. The
@@ -310,6 +311,30 @@ impl TerminalModeSwitch for CrosstermModeSwitch {
     }
 }
 
+/// A [`TerminalModeSwitch`] that writes the mode changes to `out` instead of
+/// stdout, with the same bookkeeping as [`CrosstermModeSwitch`]. The live
+/// recorder passes its queued terminal output (`crate::live_relay`), so a
+/// switch lands in order with the frames queued around it and never blocks
+/// the relay on a terminal that stops draining.
+pub struct WriterModeSwitch<'a, W: io::Write>(pub &'a mut W);
+
+impl<W: io::Write> TerminalModeSwitch for WriterModeSwitch<'_, W> {
+    fn set_alternate_screen(&mut self, on: bool) -> io::Result<()> {
+        crate::terminal::set_alternate_screen_enabled_on(self.0, on)
+            .map_err(|e| io::Error::other(e.to_string()))
+    }
+
+    fn set_mouse_capture(&mut self, on: bool) -> io::Result<()> {
+        crate::terminal::set_mouse_capture_enabled_on(self.0, on)
+            .map_err(|e| io::Error::other(e.to_string()))
+    }
+
+    fn set_bracketed_paste(&mut self, on: bool) -> io::Result<()> {
+        crate::terminal::set_bracketed_paste_enabled_on(self.0, on)
+            .map_err(|e| io::Error::other(e.to_string()))
+    }
+}
+
 /// Outcome of dispatching a key through [`SwitchableSession::handle_key`].
 #[derive(Debug)]
 pub enum SwitchKeyOutcome {
@@ -505,6 +530,12 @@ pub struct SwitchableSession {
     palette_rect: Option<Rect>,
     /// The attached inbox order (LRK-AREQ7); `None` until `ah inbox` ships.
     inbox: Option<Box<dyn InboxSource>>,
+
+    // ── The hardware cursor (`specs/ah-agent-record.md` §6.0.6) ──
+    /// The cursor the most recent [`Self::render`] decided.
+    frame_cursor: FrameCursor,
+    /// The cursor shape last written to the terminal.
+    cursor_shape: CursorShapeSync,
 }
 
 /// State for an active click-to-open disambiguation popup.
@@ -661,6 +692,8 @@ impl SwitchableSession {
             palette: None,
             palette_rect: None,
             inbox: None,
+            frame_cursor: FrameCursor::default(),
+            cursor_shape: CursorShapeSync::default(),
         };
         // Compute the dynamic footer switch labels (resolved key + agent name)
         // and push them onto both view models, so the render sites draw the copy
@@ -1384,6 +1417,18 @@ impl SwitchableSession {
         let palette = self.palette.as_ref();
         let palette_rect = &mut self.palette_rect;
         *palette_rect = None;
+        // The frame's hardware cursor (`specs/ah-agent-record.md` §6.0.6):
+        // the topmost thing that takes the keys owns it. Above the primary
+        // view come the compositor's layer (a focused live pane shows its
+        // own cursor, a popup menu hides it) and then the command palette.
+        let frame_cursor = &mut self.frame_cursor;
+        let layer_cursor = |compositor: &ViewCompositor, area: Rect, below: FrameCursor| {
+            if compositor.has_visible_overlay() {
+                FrameCursor::resolve(Some(OverlayCursor::hidden()), None)
+            } else {
+                compositor.focused_pane_cursor(area).unwrap_or(below)
+            }
+        };
         match active {
             ActiveUi::Activity => {
                 self.activity_reg.clear();
@@ -1392,8 +1437,11 @@ impl SwitchableSession {
                 terminal.draw(|f| {
                     let area = f.area();
                     *last_area = area;
-                    // Pass 1+2: primary pane content + viewer chrome.
+                    // Pass 1+2: primary pane content + viewer chrome. The
+                    // Activity view positions its own composer's cursor; the
+                    // live recorder's has no composer, so it shows none.
                     render_agent_session(f, vm, theme, Some(reg));
+                    let mut cursor = FrameCursor::default();
                     if let Some(label) = &switcher_label {
                         *switcher_zone =
                             Some(draw_switcher_chrome(f.buffer_mut(), area, label, theme));
@@ -1401,10 +1449,17 @@ impl SwitchableSession {
                     // Pass 3: hosted panes + overlay pass, z-topmost.
                     if compositor.needs_layer() {
                         compositor.render_layer(area, f.buffer_mut(), true);
+                        cursor = layer_cursor(compositor, area, cursor);
+                        apply_frame_cursor(f, cursor);
                     }
                     if let Some(palette) = palette {
-                        *palette_rect = Some(render_command_palette(f, area, palette, theme));
+                        let (rect, palette_cursor) =
+                            render_command_palette(f, area, palette, theme);
+                        *palette_rect = Some(rect);
+                        cursor = FrameCursor::resolve(Some(palette_cursor), None);
+                        apply_frame_cursor(f, cursor);
                     }
+                    *frame_cursor = cursor;
                 })?;
             }
             ActiveUi::Native => {
@@ -1414,21 +1469,52 @@ impl SwitchableSession {
                 terminal.draw(|f| {
                     let area = f.area();
                     *last_area = area;
-                    render_session_viewer(f, vm, reg, theme);
+                    let mut cursor = render_session_viewer_frame(f, vm, reg, theme);
                     if let Some(label) = &switcher_label {
                         *switcher_zone =
                             Some(draw_switcher_chrome(f.buffer_mut(), area, label, theme));
                     }
                     if compositor.needs_layer() {
                         compositor.render_layer(area, f.buffer_mut(), true);
+                        cursor = layer_cursor(compositor, area, cursor);
                     }
                     if let Some(palette) = palette {
-                        *palette_rect = Some(render_command_palette(f, area, palette, theme));
+                        let (rect, palette_cursor) =
+                            render_command_palette(f, area, palette, theme);
+                        *palette_rect = Some(rect);
+                        cursor = FrameCursor::resolve(Some(palette_cursor), None);
                     }
+                    apply_frame_cursor(f, cursor);
+                    *frame_cursor = cursor;
                 })?;
             }
         }
         Ok(())
+    }
+
+    /// The hardware cursor the most recent [`Self::render`] decided
+    /// (`specs/ah-agent-record.md` §6.0.6).
+    pub fn frame_cursor(&self) -> FrameCursor {
+        self.frame_cursor
+    }
+
+    /// The bytes that complete the most recent frame's cursor on the
+    /// terminal, to be written right after it (§6.0.6 CUR-AREQ5): ratatui
+    /// shows and positions a visible cursor itself, but moves no hidden one
+    /// and knows no shape, so these move a hidden cursor to its cell (where
+    /// an input method and a screen reader still look for it) and select the
+    /// cursor's shape when it changed.
+    pub fn cursor_frame_suffix(&mut self) -> Vec<u8> {
+        let mut bytes = self.frame_cursor.hidden_placement();
+        bytes.extend_from_slice(&self.cursor_shape.sync(self.frame_cursor.shape));
+        bytes
+    }
+
+    /// Forget which cursor shape the terminal has, so the next frame writes
+    /// it again: a frame the terminal never took (the live relay refused it)
+    /// may have carried a shape change.
+    pub fn forget_cursor_shape(&mut self) {
+        self.cursor_shape = CursorShapeSync::default();
     }
 
     /// The clickable status-bar view-switcher zone from the most recent render
@@ -2258,13 +2344,14 @@ fn forward_key(key: &KeyEvent, app_cursor: bool) -> LiveKeyOutcome {
 /// Draw the command palette (LRK-AREQ4) centred over `area`: a search field,
 /// then one row per listed command, its name on the left and its keys on the
 /// right, the selection highlighted (scrolled into view). Returns the rect
-/// the palette occupies.
+/// the palette occupies and its cursor: the hardware cursor marks the end of
+/// the typed search (`specs/ah-agent-record.md` §6.0.6 CUR-AREQ3).
 fn render_command_palette(
     frame: &mut ratatui::Frame<'_>,
     area: Rect,
     palette: &CommandPalette,
     theme: &Theme,
-) -> Rect {
+) -> (Rect, OverlayCursor) {
     use ratatui::style::{Modifier, Style};
     use ratatui::text::{Line, Span};
     use ratatui::widgets::Paragraph;
@@ -2290,7 +2377,7 @@ fn render_command_palette(
     };
     let inner = ah_mux_ah::overlay::render_overlay_box(&spec, frame.buffer_mut());
     if inner.height == 0 || inner.width < 2 {
-        return rect;
+        return (rect, OverlayCursor::hidden());
     }
     let row_rect = |offset: u16| Rect {
         x: inner.x + 1,
@@ -2302,9 +2389,11 @@ fn render_command_palette(
     let search = Line::from(vec![
         Span::styled("\u{203a} ", Style::default().fg(theme.accent)),
         Span::styled(palette.query().to_string(), Style::default().fg(theme.text)),
-        Span::styled("\u{2581}", Style::default().fg(theme.muted)),
     ]);
-    frame.render_widget(Paragraph::new(search), row_rect(0));
+    let search_rect = row_rect(0);
+    let typed = (search.width() as u16).min(search_rect.width.saturating_sub(1));
+    let cursor = OverlayCursor::at(Position::new(search_rect.x + typed, search_rect.y));
+    frame.render_widget(Paragraph::new(search), search_rect);
 
     let visible = inner.height.saturating_sub(1) as usize;
     if entries.is_empty() {
@@ -2312,7 +2401,7 @@ fn render_command_palette(
             let none = Span::styled("No matching command", Style::default().fg(theme.muted));
             frame.render_widget(Paragraph::new(Line::from(none)), row_rect(1));
         }
-        return rect;
+        return (rect, cursor);
     }
     let selected = palette.selected_index().unwrap_or(0);
     let first = selected.saturating_sub(visible.saturating_sub(1));
@@ -2340,5 +2429,5 @@ fn render_command_palette(
         ]);
         frame.render_widget(Paragraph::new(line), row_rect(offset as u16 + 1));
     }
-    rect
+    (rect, cursor)
 }

@@ -320,6 +320,20 @@ impl<'a> ExecutorFeaturesStore<'a> {
         rows.iter().map(Self::map_row).collect()
     }
 
+    /// [`Self::list_for_executor_of_org`] on a caller-owned connection,
+    /// normally `org_id`'s signed transaction. The organization predicate is
+    /// explicit, so another organization's inventory of the same executor id
+    /// is never part of the answer, on either backend.
+    pub async fn list_for_executor_of_org_on(
+        conn: &mut sqlx::AnyConnection,
+        executor_id: &str,
+        org_id: &str,
+    ) -> Result<Vec<FeatureDescriptor>> {
+        let sql = portable_conn(conn, SELECT_EXECUTOR_ROWS_OF_ORG);
+        let rows = sqlx::query(&sql).bind(executor_id).bind(org_id).fetch_all(&mut *conn).await?;
+        rows.iter().map(Self::map_row).collect()
+    }
+
     /// List `executor_id`'s advertised features on a caller-owned connection,
     /// normally the requesting organization's signed transaction
     /// ([`crate::Database::begin_tenant_tx`]). On the hosted backend forced

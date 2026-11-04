@@ -1840,6 +1840,14 @@ pub fn render_agent_session(
             ("", false)
         };
 
+        // The live recorder's relay notice, while its relay is degraded,
+        // takes the left edge (`specs/ah-agent-record.md` § "Relay guarantees").
+        let footer_area = match vm.relay_notice() {
+            Some(notice) => {
+                crate::view::status_bar::render_relay_notice(frame, footer_area, notice, theme)
+            }
+            None => footer_area,
+        };
         let indicators = vm.footer_indicators();
         let slot_rect = crate::view::status_bar::render_unified_status_bar(
             frame,

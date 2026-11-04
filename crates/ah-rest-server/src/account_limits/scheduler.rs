@@ -99,7 +99,7 @@ use ah_account_limits::{
     CollectorOutcome, CollectorRank, CredentialFacts, Freshness, IntervalBounds, LimitSource,
     ObservationId, SignedInState, WindowValues, classify_freshness,
     exercise::{ExerciseOutcome, compare},
-    exponential_backoff_ms, next_collection,
+    exponential_backoff_ms, is_five_hour_limit_marker, next_collection,
     schedule::{DRIFT_BACKOFF_MS, HOST_CALLS_PER_MINUTE, MINUTE_MS},
 };
 use ah_config_types::account_limits::{AccountLimitsCollectorKind, AccountLimitsSettings};
@@ -2880,6 +2880,14 @@ impl AccountLimitsScheduler {
         let mut recorded = 0;
         for observation in &collected.windows {
             match store.record_observation(&self.deps.org_id, observation, None, now_ms).await {
+                // The count is the windows a refresh read, as its record and
+                // the CLI word it ("(3 windows)"): a 5-hour-limit marker
+                // (milestone AL48) is recorded with them but is no window.
+                Ok(_)
+                    if is_five_hour_limit_marker(
+                        observation.values.window_kind,
+                        &observation.values.scope,
+                    ) => {}
                 Ok(_) => recorded += 1,
                 Err(error) => warn!(%error, "account limits: a collected window was not recorded"),
             }

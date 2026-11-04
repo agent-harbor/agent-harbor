@@ -382,11 +382,16 @@ pub(crate) fn start_surface(
     }
 
     // The provider handle is dropped here, and that is deliberately harmless:
-    // `std::process::Child`'s `Drop` neither kills nor waits, so the detached
-    // host keeps running and the registry entry written above becomes the only
-    // thing that owns it. (This used to be a `std::mem::forget`, which implied
-    // `Drop` would otherwise have killed the host — it would not, so the
-    // `forget` bought nothing and leaked the handle.)
+    // the providers hold their hosts as `ah_proc_contain::ReapOnDrop`, whose
+    // drop neither kills nor waits, so the detached host keeps running and the
+    // registry entry written above becomes the only thing that can end it. The
+    // drop hands each host to a reaper thread, so a host that a later `stop`
+    // (which only signals the recorded pids) or a crash ends is reaped rather
+    // than left a zombie of this process — the desktop MCP server serves start
+    // and stop in one long-lived process. From here on the reaper owns those
+    // pids: nothing in this process may wait for them
+    // (`specs/Auto-Daemonization.md` § "Reaping what a long-lived process
+    // spawns").
     drop(provider);
     Ok(entry)
 }
@@ -864,12 +869,18 @@ mod tests {
 
         let a = start_surface("session-a", &config_for("session-a")).unwrap();
 
-        let mut host_b = std::process::Command::new(&fake)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn session-b's host");
+        // Let go right away, as `start_surface` lets its hosts go: the reaper
+        // then owns the pid, and `child_state` sees the host reaped once it is
+        // stopped.
+        let host_b = ah_proc_contain::ReapOnDrop::spawn(
+            std::process::Command::new(&fake)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()),
+        )
+        .expect("spawn session-b's host");
+        let host_b_pid = host_b.id();
+        drop(host_b);
         let b = SessionSurfaceEntry {
             session_id: "session-b".to_string(),
             provider: RemoteViewProvider::Rustdesk,
@@ -878,9 +889,9 @@ mod tests {
                 provider: RemoteViewProvider::Rustdesk,
                 state: ah_domain_types::remote_view::RemoteViewConnectionState::Connected,
                 viewer_count: 0,
-                host_pid: Some(host_b.id()),
+                host_pid: Some(host_b_pid),
             },
-            pids: vec![host_b.id()],
+            pids: vec![host_b_pid],
             dialable_id: Some("199058877".to_string()),
         };
         remote_view_registry::register(&b).unwrap();
@@ -926,9 +937,6 @@ mod tests {
         assert!(stop_surface("session-b").unwrap());
         assert_eq!(child_state(pid_b), ChildState::Exited);
         assert!(surface_state("session-b").unwrap().is_none());
-        // `child_state` already reaped it through `waitpid`; this is the
-        // handle's own reap, so the child is never left unwaited.
-        let _ = host_b.wait();
     }
 
     /// Starting a RustDesk host while *another* session already has a live one
@@ -1325,11 +1333,57 @@ mod tests {
         assert!(stop_surface("rd-dial").unwrap());
     }
 
-    /// Liveness of a process this test process spawned.
+    /// A host this process started and then stopped is not left as its zombie.
     ///
-    /// `kill(pid, 0)` is not usable here: the hosts are our own children, and a
-    /// terminated-but-unreaped child is a zombie that `kill(pid, 0)` still
-    /// reports as alive. `waitpid(WNOHANG)` distinguishes the two and reaps.
+    /// `start_surface` lets the provider go once the surface is registered, and
+    /// `stop_surface` ends the host through the registry's pids, which only
+    /// signals. Nothing waited for the host, so in a long-lived process — the
+    /// desktop MCP server serving `RemoteViewStart`/`RemoteViewStop` — every
+    /// stopped host stayed a zombie
+    /// (`issues/2026-11-03-long-lived-ah-processes-leave-a-zombie-for-every-helper-they-start-and-drop.org`,
+    /// case 3; `specs/Auto-Daemonization.md` § "Reaping what a long-lived
+    /// process spawns"). The check reads this process's children and never
+    /// calls `waitpid`, so it never reaps the host it inspects.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::serial(env, desktop_remote_view_registry)]
+    fn a_stopped_surface_leaves_no_zombie_host_in_the_process_that_started_it() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        use super::super::remote_view_registry::tests::{
+            RegistryDirGuard, RustdeskBinGuard, write_fake_host,
+        };
+        use ah_test_process_tree::children::{assert_reaped_within_budget, is_live_child};
+
+        let _guard = RegistryDirGuard::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _bin = RustdeskBinGuard::new(&write_fake_host(dir.path()));
+
+        let entry = start_surface(
+            "rd-reap",
+            &RemoteViewConfig {
+                provider: RemoteViewProvider::Rustdesk,
+                server_endpoint: "relay.example.com:21116".to_string(),
+                host_id: host_id_for_session("rd-reap"),
+                access_token: None,
+                web_client_url: None,
+            },
+        )
+        .unwrap();
+        let pids = entry.pids.clone();
+        assert!(!pids.is_empty(), "a started surface records its host pids");
+        for &pid in &pids {
+            assert!(
+                is_live_child(pid),
+                "the host {pid} must keep running once start_surface returns"
+            );
+        }
+
+        assert!(stop_surface("rd-reap").unwrap());
+
+        assert_reaped_within_budget(&pids, "remote-view hosts after stop_surface");
+    }
+
+    /// Liveness of a host this test process spawned and let go.
     #[cfg(unix)]
     #[derive(Debug, PartialEq, Eq)]
     enum ChildState {
@@ -1337,23 +1391,16 @@ mod tests {
         Exited,
     }
 
+    /// Whether `pid` has exited, giving a just-signalled host a moment to.
+    /// Never waits for it: see
+    /// [`child_exited`](super::super::remote_view_registry::tests::child_exited).
     #[cfg(unix)]
     fn child_state(pid: u32) -> ChildState {
-        // Give a just-signalled child a moment to be reaped.
-        for _ in 0..100 {
-            let mut status: libc::c_int = 0;
-            // SAFETY: waitpid on a PID this process spawned; WNOHANG never blocks.
-            let reaped = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
-            if reaped == pid as libc::pid_t {
-                return ChildState::Exited;
-            }
-            if reaped < 0 {
-                // Already reaped elsewhere (ECHILD) — it is gone either way.
-                return ChildState::Exited;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+        if super::super::remote_view_registry::tests::child_exited(pid) {
+            ChildState::Exited
+        } else {
+            ChildState::Running
         }
-        ChildState::Running
     }
 
     /// A surface must never be registered for a provider that launched nothing.
@@ -1525,12 +1572,17 @@ mod tests {
         // [`rustdesk_provider`](super::super::rustdesk_provider), finding 6).
         // The sweep under test reads the registry, so a directly-registered
         // entry is the same input either way.
-        let mut orphan_child = std::process::Command::new(&fake)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn the orphan's host");
+        // Let go right away, as `start_surface` lets its hosts go, so the
+        // reaper owns the pid.
+        let orphan_child = ah_proc_contain::ReapOnDrop::spawn(
+            std::process::Command::new(&fake)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()),
+        )
+        .expect("spawn the orphan's host");
+        let orphan_child_pid = orphan_child.id();
+        drop(orphan_child);
         let orphan = SessionSurfaceEntry {
             session_id: "d-orphan".to_string(),
             provider: RemoteViewProvider::Rustdesk,
@@ -1539,9 +1591,9 @@ mod tests {
                 provider: RemoteViewProvider::Rustdesk,
                 state: ah_domain_types::remote_view::RemoteViewConnectionState::Connected,
                 viewer_count: 0,
-                host_pid: Some(orphan_child.id()),
+                host_pid: Some(orphan_child_pid),
             },
-            pids: vec![orphan_child.id()],
+            pids: vec![orphan_child_pid],
             dialable_id: Some("199058877".to_string()),
         };
         remote_view_registry::register(&orphan).unwrap();
@@ -1569,8 +1621,5 @@ mod tests {
         // Cleanup: the live host is deliberately still running.
         assert!(stop_surface("d-live").unwrap());
         assert!(child_exited(live_pid), "leaked host {live_pid}");
-        // `child_exited` already reaped the orphan through `waitpid`; this is
-        // the handle's own reap, so the child is never left unwaited.
-        let _ = orphan_child.wait();
     }
 }

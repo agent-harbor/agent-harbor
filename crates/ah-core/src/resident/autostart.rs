@@ -179,6 +179,13 @@ pub struct AutostartSpec {
     /// login supervisor does not read — so the registration has to carry them.
     /// [`daemon_identity_environment`] is the production capture rule.
     pub environment: Vec<(String, String)>,
+    /// Exit statuses besides 0 that mean the program ended as intended, so a
+    /// supervisor that restarts a failed program must not restart it.
+    ///
+    /// Only the `systemd --user` unit needs them (`SuccessExitStatus=`, read by
+    /// its `Restart=on-failure`): the launchd job is not kept alive and the
+    /// Run key starts the program once.
+    pub success_exit_statuses: Vec<i32>,
 }
 
 impl AutostartSpec {
@@ -188,6 +195,7 @@ impl AutostartSpec {
             program: program.into(),
             args: Vec::new(),
             environment: Vec::new(),
+            success_exit_statuses: Vec::new(),
         }
     }
 
@@ -217,6 +225,17 @@ impl AutostartSpec {
         V: Into<String>,
     {
         self.environment = environment.into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+        self
+    }
+
+    /// The exit statuses, besides 0, that a restarting supervisor must accept
+    /// as a deliberate end ([`AutostartSpec::success_exit_statuses`]).
+    #[must_use]
+    pub fn with_success_exit_statuses<I>(mut self, statuses: I) -> Self
+    where
+        I: IntoIterator<Item = i32>,
+    {
+        self.success_exit_statuses = statuses.into_iter().collect();
         self
     }
 
@@ -823,6 +842,16 @@ pub fn render_linux_systemd_unit(spec: &AutostartSpec) -> anyhow::Result<String>
             systemd_escape_env(value)
         ));
     }
+    // systemd.service(5) `SuccessExitStatus=`: `Restart=on-failure` does not
+    // restart a program that exits with one of these.
+    // <https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#SuccessExitStatus=>
+    let success_exit_status = if spec.success_exit_statuses.is_empty() {
+        String::new()
+    } else {
+        let statuses: Vec<String> =
+            spec.success_exit_statuses.iter().map(ToString::to_string).collect();
+        format!("SuccessExitStatus={}\n", statuses.join(" "))
+    };
     Ok(format!(
         "[Unit]\n\
          Description={description}\n\
@@ -833,6 +862,7 @@ pub fn render_linux_systemd_unit(spec: &AutostartSpec) -> anyhow::Result<String>
          Type=simple\n\
          ExecStart={exec}\n\
          {environment}\
+         {success_exit_status}\
          Restart=on-failure\n\
          RestartSec=5s\n\
          \n\
@@ -918,6 +948,17 @@ pub fn parse_linux_unit_environment(unit: &str) -> Vec<(String, String)> {
             let (key, val) = unquoted.split_once('=')?;
             Some((systemd_unescape_env(key), systemd_unescape_env(val)))
         })
+        .collect()
+}
+
+/// The numeric `SuccessExitStatus=` values of an existing systemd user unit, in
+/// order (systemd.service(5)). Symbolic names and signals, which Agent Harbor
+/// never writes, are skipped.
+pub fn parse_linux_unit_success_exit_statuses(unit: &str) -> Vec<i32> {
+    unit.lines()
+        .filter_map(|line| line.trim().strip_prefix("SuccessExitStatus="))
+        .flat_map(str::split_whitespace)
+        .filter_map(|value| value.parse().ok())
         .collect()
 }
 
@@ -1200,7 +1241,11 @@ impl<'r> AutostartEngine<'r> {
         status.registration = Some(unit_path.display().to_string());
         let argv = parse_linux_unit_argv(&unit).unwrap_or_default();
         status.program = argv.first().map(PathBuf::from);
-        status.stale = !registration_matches(desired, &argv, &parse_linux_unit_environment(&unit));
+        // A unit without the success statuses this build declares restarts
+        // its daemon in a loop beside a running one, so it is stale too, and
+        // the daemon's self-heal rewrites it like a moved binary.
+        status.stale = !registration_matches(desired, &argv, &parse_linux_unit_environment(&unit))
+            || parse_linux_unit_success_exit_statuses(&unit) != desired.success_exit_statuses;
 
         // The `default.target.wants` symlink is what `systemctl --user enable`
         // creates and what systemd consults at login, so its presence is the

@@ -357,6 +357,21 @@
           pkgs.btrfs-progs # Btrfs utilities for subvolume snapshots
           # QEMU VM sessions create NoCloud seed ISOs for cloud-init.
           pkgs.cloud-utils # cloud-localds
+          pkgs.patchelf # Verify the packaged Background Process ELF closure.
+          # Isolated AppImage acceptance: a private headless Sway session uses
+          # Waybar's real StatusNotifier host, with no operator desktop involved.
+          pkgs.waybar
+          pkgs.appimage-run
+          pkgs.xkeyboard-config # Data used by the portable GTK/Winit keymap check.
+          pkgs.libxkbcommon
+          pkgs.libxkbcommon.dev
+          # Only expose the static multi-call binary for empty-root tests.
+          # BusyBox's applet links must not shadow real dpkg-deb/coreutils in
+          # the build environment (notably electron-builder's package tools).
+          (pkgs.runCommand "ah-background-test-shell" { } ''
+            mkdir -p "$out/bin"
+            ln -s ${pkgs.pkgsStatic.busybox}/bin/busybox "$out/bin/busybox"
+          '')
           pkgs.qemu # qemu-system-*, qemu-img
           pkgs.openssh # ssh, scp, ssh-keygen
           # System monitoring tools for performance tests
@@ -1120,6 +1135,7 @@
           pkgs.cacert
         ]
         ++ pkgs.lib.optionals isLinux [
+          pkgs.patchelf # Linux afterPack checks every Background Process ELF.
           pkgs.fontconfig
           pkgs.fontconfig.dev
           pkgs.freetype

@@ -3533,7 +3533,17 @@ async fn windows_and_history(
     harness: &Harness,
 ) -> (Vec<(LimitSource, f64)>, Vec<(LimitSource, f64)>) {
     let store = harness.store();
-    let latest = store.latest_windows(DEFAULT_TENANT_ID, Some(ACCOUNT)).await.expect("latest");
+    // The 5-hour-limit marker (milestone AL48) is evidence, not a window
+    // with a share; the primary writes it with its windows.
+    let latest: Vec<_> = store
+        .latest_windows(DEFAULT_TENANT_ID, Some(ACCOUNT))
+        .await
+        .expect("latest")
+        .into_iter()
+        .filter(|row| {
+            !ah_account_limits::is_five_hour_limit_marker(row.values.window_kind, &row.values.scope)
+        })
+        .collect();
     let mut history = Vec::new();
     for row in &latest {
         let key = ah_local_db::WindowKey {

@@ -222,6 +222,16 @@ fn main() -> Result<()> {
     });
     #[cfg(not(windows))]
     let result = result.map(|DispatchOutcome::Ordinary| None::<i32>);
+    // A daemon start beside a running daemon reports the usual error and
+    // exits with its own status (CLI/server.md § `ah server start`), which the
+    // per-user login unit counts as success.
+    if let Err(error) = &result {
+        if error.downcast_ref::<ah_cli::daemon::runtime::DaemonAlreadyRunning>().is_some() {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "Error: {error:?}");
+            std::process::exit(ah_cli::daemon::runtime::DAEMON_ALREADY_RUNNING_EXIT_STATUS);
+        }
+    }
     match result? {
         Some(status) => std::process::exit(status),
         None => Ok(()),
@@ -1061,6 +1071,12 @@ async fn run() -> Result<()> {
                     }
                     ah_cli::use_cmd::desktop::DesktopCommands::Click(ref args) => {
                         args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::StopAll(ref args) => {
+                        args.clone().stop().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::Resume(ref args) => {
+                        args.clone().resume().await
                     }
                     ah_cli::use_cmd::desktop::DesktopCommands::Scroll(ref args) => {
                         args.clone().run().await

@@ -1777,6 +1777,49 @@ fn test_a_progressing_command_gets_its_deadline_extended() {
     );
     monitor.start_command(fixture.pid(), "curl -O big.bin").expect("start");
     drain_ladder(&mut ladder);
+
+    // Progress, to the engine, is an observed file write
+    // (`RecoveryAction::shows_progress`: a written file, or a clean exit).
+    // `progress_download` signals READY *before* it creates its download
+    // file, then writes 4 KiB every 50 ms, so `spawn_ready` returning means
+    // nothing has been written yet. Sleeping 150 ms assumed a write had
+    // landed by then; on a loaded x86_64-linux shard it had not, the engine's
+    // verdict was "stalled", and the first decisive action -- the one
+    // `check_until_decided` stops at -- was `Kill` (run 41657925477).
+    //
+    // So wait for the writing itself. Two increases in the file's length mean
+    // the fixture is actively writing at the moment the check runs, which is
+    // the precondition this test's name states and the only thing that makes
+    // a progress verdict meaningful.
+    let download = std::env::temp_dir()
+        .join(format!("download_fixture_{}", fixture.pid()))
+        .join("downloaded_file.bin");
+    let writing = {
+        let until = Instant::now() + Duration::from_secs(15);
+        let mut last = 0u64;
+        let mut increases = 0;
+        loop {
+            if let Ok(len) = std::fs::metadata(&download).map(|m| m.len()) {
+                if len > last {
+                    last = len;
+                    increases += 1;
+                }
+            }
+            if increases >= 2 {
+                break true;
+            }
+            if Instant::now() >= until {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    assert!(
+        writing,
+        "the fixture must be writing before a progress verdict means anything: {}",
+        download.display()
+    );
+    // Past the deadline, so the next check diagnoses rather than waits.
     std::thread::sleep(Duration::from_millis(150));
 
     let results = check_until_decided(&mut monitor, Duration::from_secs(20));

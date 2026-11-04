@@ -1218,3 +1218,238 @@ async fn hub_history_devices(hub: &Hub, account_path: &str) -> std::collections:
     };
     history.rows.into_iter().map(|row| row.device_id).collect()
 }
+
+/// AL48 (operator 2026-11-03): a verified Ultra account with no 5-hour
+/// limit reads `no 5h cap` in the 5H cell of `ah account-limits` and `ah
+/// credentials status`, never its stale 5-hour share, and its plan reads
+/// `Ultra`; `--json` carries the served `five_hour_limit` (`absent`, its
+/// usage-API evidence) and `plan`, and leaves the superseded 5-hour window
+/// out; the one-account detail names the absent limit and its evidence. A
+/// Max account beside it reads exactly as before.
+///
+/// The Ultra account (registry plan tier `max_20x`) has a stale 5-hour
+/// reading at 93 %, a weekly reading, and the usage API's `absent` marker
+/// recorded after the 5-hour reading, as the usage collector writes it
+/// (`ah_account_limits::five_hour_marker_observation`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_al48_a_verified_ultra_account_reads_no_5h_cap() {
+    const ULTRA: &str = "claude:al48-ultra";
+    const MAX: &str = "claude:al48-max";
+    let hub = Hub::start(&keys(), Vec::new(), &[]).await;
+    let mut ultra = Account::new("al48-ultra".to_string(), AgentSoftware::Claude);
+    ultra.telemetry.plan_tier = Some("max_20x".to_string());
+    let mut max = Account::new("al48-max".to_string(), AgentSoftware::Claude);
+    max.telemetry.plan_tier = Some("max_5x".to_string());
+    let a = start_workstation(
+        "al48-a-",
+        &hub.url(),
+        KEY_A,
+        DEVICE_A,
+        0,
+        vec![ultra, max],
+        &[],
+    )
+    .await;
+
+    let now = now_ms();
+    let window =
+        |account: &str, kind: WindowKind, used: f64, observed: i64, reset: i64, seed: &str| {
+            let mut observation = reading(
+                DEVICE_A,
+                account,
+                kind,
+                used,
+                observed,
+                reset,
+                ResetBasis::Absolute,
+                seed,
+            );
+            if kind == WindowKind::Weekly {
+                observation.values.window_seconds = Some(604_800);
+            }
+            observation
+        };
+    let readings = [
+        window(
+            ULTRA,
+            WindowKind::Rolling5h,
+            93.0,
+            now - 10 * MINUTE_MS,
+            now + 2 * HOUR_MS,
+            "al48-ultra-5h",
+        ),
+        window(
+            ULTRA,
+            WindowKind::Weekly,
+            10.0,
+            now - 10 * MINUTE_MS,
+            now + 5 * 24 * HOUR_MS,
+            "al48-ultra-weekly",
+        ),
+        window(
+            MAX,
+            WindowKind::Rolling5h,
+            42.0,
+            now - 10 * MINUTE_MS,
+            now + 2 * HOUR_MS,
+            "al48-max-5h",
+        ),
+        window(
+            MAX,
+            WindowKind::Weekly,
+            30.0,
+            now - 10 * MINUTE_MS,
+            now + 5 * 24 * HOUR_MS,
+            "al48-max-weekly",
+        ),
+        ah_account_limits::five_hour_marker_observation(
+            &ah_account_limits::ObservedAccount {
+                account_id: ULTRA.to_string(),
+                agent: "claude".to_string(),
+                limit_provider: LimitProvider::Anthropic,
+            },
+            ah_account_limits::FiveHourSignal::UsageApi,
+            ah_account_limits::FiveHourVerdict::Absent,
+            LimitSource::ProviderApi,
+            Some("/api/oauth/usage".to_string()),
+            DEVICE_A,
+            now - 5 * MINUTE_MS,
+        ),
+    ];
+    for observation in &readings {
+        record(&a, observation, now_ms()).await;
+    }
+    wait_until(
+        "the hub serves the absent 5-hour limit and both plans",
+        &[&hub.node, &a],
+        || async {
+            let list = hub.list(KEY_A).await;
+            let served = |id: &str| account(&list, id).cloned();
+            match (served(ULTRA), served(MAX)) {
+                (Some(ultra), Some(max)) => {
+                    ultra.five_hour_limit.as_ref().is_some_and(|limit| limit.state == "absent")
+                        && ultra.windows.iter().any(|window| window.window_kind == "weekly")
+                        && ultra.plan_tier.as_deref() == Some("max_20x")
+                        && max.windows.len() == 2
+                        && max.plan_tier.as_deref() == Some("max_5x")
+                }
+                _ => false,
+            }
+        },
+    )
+    .await;
+
+    // The row of `id` in `table`, and what it must and must not say.
+    let row_of = |table: &str, id: &str| -> String {
+        table
+            .lines()
+            .find(|line| line.split_whitespace().next() == Some(id))
+            .unwrap_or_else(|| panic!("a row for {id}:\n{table}"))
+            .to_string()
+    };
+    let check_rows = |what: &str, table: &str| {
+        let ultra = row_of(table, ULTRA);
+        assert!(ultra.contains("no 5h cap"), "{what}: {ultra}\n{table}");
+        assert!(
+            !ultra.contains("93%"),
+            "{what}: the stale 5-hour share: {ultra}"
+        );
+        assert!(ultra.contains("Ultra"), "{what}: the plan: {ultra}");
+        assert!(ultra.contains("10%"), "{what}: the weekly share: {ultra}");
+        let max = row_of(table, MAX);
+        assert!(!max.contains("no 5h cap"), "{what}: {max}");
+        assert!(max.contains("42%") && max.contains("30%"), "{what}: {max}");
+        assert!(max.contains("Max"), "{what}: the plan: {max}");
+    };
+
+    let table = a.run(&["account-limits"]).await;
+    assert_eq!(table.code, Some(0), "{}\n{}", table.stdout, table.stderr);
+    check_rows("ah account-limits", &table.stdout);
+    // RESETS IN: no 5-hour side for the Ultra account.
+    let ultra_row = row_of(&table.stdout, ULTRA);
+    assert!(ultra_row.contains(" - · "), "the 5-hour reset: {ultra_row}");
+    let (stdout, _) = a.status(&[]).await;
+    check_rows("ah credentials status", &stdout);
+
+    for args in [
+        &["account-limits", "--json"][..],
+        &["credentials", "status", "--json"][..],
+    ] {
+        let json = a.run(args).await;
+        assert_eq!(
+            json.code,
+            Some(0),
+            "{args:?}: {}\n{}",
+            json.stdout,
+            json.stderr
+        );
+        let printed: serde_json::Value = serde_json::from_str(&json.stdout).expect("the JSON list");
+        let listed = |id: &str| -> serde_json::Value {
+            printed["accounts"]
+                .as_array()
+                .expect("accounts")
+                .iter()
+                .find(|account| account["account_id"] == id)
+                .unwrap_or_else(|| panic!("{args:?}: {id} listed"))
+                .clone()
+        };
+        let ultra = listed(ULTRA);
+        assert_eq!(
+            ultra["five_hour_limit"]["state"], "absent",
+            "{args:?}: {ultra}"
+        );
+        assert_eq!(
+            ultra["five_hour_limit"]["verified"], true,
+            "{args:?}: {ultra}"
+        );
+        assert_eq!(
+            ultra["five_hour_limit"]["evidence"]["signal"], "usage_api",
+            "{args:?}: {ultra}"
+        );
+        assert_eq!(ultra["plan"]["label"], "Ultra", "{args:?}: {ultra}");
+        assert!(
+            ultra["windows"]
+                .as_array()
+                .expect("windows")
+                .iter()
+                .all(|window| window["window_kind"] != "rolling_5h"
+                    && window["window_kind"] != "other"),
+            "{args:?}: the superseded window or the marker is served: {ultra}"
+        );
+        let max = listed(MAX);
+        assert_ne!(max["five_hour_limit"]["state"], "absent", "{args:?}: {max}");
+        assert_eq!(max["plan"]["label"], "Max", "{args:?}: {max}");
+    }
+
+    for args in [
+        &["account-limits", ULTRA][..],
+        &["credentials", "status", ULTRA][..],
+    ] {
+        let detail = a.run(args).await;
+        assert_eq!(
+            detail.code,
+            Some(0),
+            "{args:?}: {}\n{}",
+            detail.stdout,
+            detail.stderr
+        );
+        assert!(
+            detail.stdout.contains("Verified           no 5-hour limit (usage API, "),
+            "{args:?}:\n{}",
+            detail.stdout
+        );
+        assert!(
+            !detail.stdout.contains("93%"),
+            "{args:?}:\n{}",
+            detail.stdout
+        );
+    }
+    let detail = a.run(&["account-limits", MAX]).await;
+    assert_eq!(detail.code, Some(0), "{}\n{}", detail.stdout, detail.stderr);
+    assert!(
+        !detail.stdout.contains("5-hour limit") && !detail.stdout.contains("Verified"),
+        "{}",
+        detail.stdout
+    );
+    assert!(detail.stdout.contains("42%"), "{}", detail.stdout);
+}

@@ -26,6 +26,19 @@ keeps the venv, the tiktoken file and the rendered screenshots in
 writes `results.json`. `render.py` draws the synthetic screenshots used for
 OCR accuracy.
 
+`results.json` is the full M1 Pro run below. Single-stage runs on another
+machine go to `results/<date>-<host>-<stage>.json` with `--out`, beside the
+bench's console output (`.txt`, from the table on). A partial run with the
+default `--out` would merge its stages into `results.json` under the M1 Pro
+run's machine and replace that run's stage of the same name. `results/README.md`
+has each run's time and load, and `check_results.py` checks those files:
+
+```sh
+python3 check_results.py results/2026-11-03-m4-chrome.json results/2026-11-03-m4-ax.json \
+  --machine "Apple M4 Max" --readme README.md
+python3 -m unittest discover -s tests -v   # the checker's tests
+```
+
 How it measures:
 
 - Each measurement runs `--reps` times after one warm-up; the table shows the
@@ -173,18 +186,88 @@ process it started, and measures ScreenCaptureKit and
 CGWindowListCreateImage on it, Vision OCR fast and accurate with recall
 against the page's lines, and the whole pipeline (capture → OCR → the
 conductor's summary). No other window is captured, and only that page's
-text appears in `results.json` (`example_summary`).
+text appears in its results file (`example_summary`).
 
-m4 (Apple M4 Max, macOS 26.5.1), 2026-11-03 04:39 EET: **not measured, the
-screen was locked.** Both permissions are granted to the terminal session
-the bench runs in (`CGPreflightScreenCaptureAccess()` and
-`AXIsProcessTrusted()` return true), the Chrome window appeared
-(1400×1000 pt), but CGWindowListCreateImage returned only transparent
-zero pixels (2400×1600, one distinct value) and ScreenCaptureKit refused
-the window (`SCStreamErrorDomain -3811`). A locked session's windows
-capture blank, so the stage records `capture_blank` and the lock and
-stops. To measure: unlock m4's screen (keep the display awake for the
-run), then `./run.sh --only chrome`.
+m4 (Apple M4 Max, macOS 26.5.1), 2026-11-03 14:50:51–14:51:01 UTC, screen
+unlocked, 5 repetitions: [`results/2026-11-03-m4-chrome.json`](results/2026-11-03-m4-chrome.json)
+(console output: [`results/2026-11-03-m4-chrome.txt`](results/2026-11-03-m4-chrome.txt);
+run notes: [`results/README.md`](results/README.md)). **m4 was not idle**: its
+1-minute load average was 5.6 at the start and 5.3 at the end (16 cores),
+above the 4.0 bar the latency benches use; the operator asked for the run
+while the screen was unlocked. Wall times are therefore upper bounds, CPU
+time is the steadier number, and recall and token counts do not depend on
+load. n = 5 per stage, so the p90 is close to the maximum.
+
+The window was 1400×1000 pt (2800×2000 px), not blank, with 29 non-empty
+lines of known text.
+
+| Stage (Chrome window, 2800×2000 px)                   | median ms | p90 ms | CPU ms | energy mJ | tokens | word recall | ids recall |
+| ----------------------------------------------------- | --------: | -----: | -----: | --------: | -----: | ----------: | ---------: |
+| SCScreenshotManager window → CGImage                  |      35.9 |   39.4 |   0.88 |       2.2 |      — |           — |          — |
+| CGWindowListCreateImage window → CGImage (deprecated) |      13.1 |   13.5 |   0.39 |       0.9 |      — |           — |          — |
+| OCR fast                                              |      34.7 |   37.1 |   33.6 |       144 |    506 |        0.83 |       0.94 |
+| OCR accurate                                          |       187 |    189 |    194 |       806 |    482 |        0.97 |       1.00 |
+| pipeline: capture → OCR fast → summary                |      79.7 |   90.5 |   37.9 |       170 |    107 |           — |          — |
+| pipeline: capture → OCR accurate → summary            |       246 |    254 |    201 |       830 |    105 |           — |          — |
+
+Word precision: fast 0.77, accurate 0.96. The page's own text is 422
+tokens; the summary is about 105. Of the 40 identifiers in the summary,
+0.95 were on the page with accurate OCR and 0.60 with fast OCR.
+
+What this run supports:
+
+- Capture is cheap next to OCR: under 1 ms of CPU for either API against
+  194 ms for accurate OCR. ScreenCaptureKit captured the window this time;
+  the deprecated call was again faster in wall time (13 vs 36 ms).
+- Accurate OCR is the one that is good enough for code: it found every
+  identifier on the page, and 95 % of the identifiers in the summary were
+  real. Fast OCR is about 6× cheaper in CPU, but it missed about 6 % of the
+  identifiers, and 40 % of the identifiers it put in the summary were
+  not on the page. This agrees with recommendation 4 below.
+- The whole per-turn pipeline with accurate OCR cost about 0.2 s of CPU and
+  0.8 J here, and about 0.25 s of wall time even on a loaded m4. It finishes
+  well inside an utterance, so starting it at speech onset adds no latency.
+  The M1 Pro numbers above were taken on other images and under far heavier
+  load, so no per-machine speed-up is claimed from the two runs.
+
+## Accessibility text (`--only ax`, VMP-M6)
+
+m4, 2026-11-03 14:53:05–14:53:08 UTC, 5 repetitions:
+[`results/2026-11-03-m4-ax.json`](results/2026-11-03-m4-ax.json) (console
+output: [`results/2026-11-03-m4-ax.txt`](results/2026-11-03-m4-ax.txt)).
+The operator consented to the bench reading the focused windows of the
+running terminal, editor and browser. `AXIsProcessTrusted()` was true and
+every call returned `success`. **m4 was not idle** here either: `uptime`
+gave a 1-minute load of 4.75 just before the run and 5.09 just after, and
+the bench recorded 5.1 at both ends (it reads the load after entering the
+dev shell). Only timings, counts, the app names and the focused element's
+role are stored. The text read is never written, so neither the file nor
+this README holds any of it.
+
+| Target (focused window) | median ms | p90 ms | CPU ms | energy mJ | AX nodes | text chars | tokens | focused role |
+| ----------------------- | --------: | -----: | -----: | --------: | -------: | ---------: | -----: | ------------ |
+| terminal (iTerm2)       |      3.06 |   3.30 |   0.96 |       3.4 |       19 |        807 |    265 | `AXTextArea` |
+| editor (Cursor)         |      1.86 |   2.00 |   0.74 |       2.5 |       12 |         77 |     16 | none         |
+| browser (Google Chrome) |      10.5 |   11.8 |   3.78 |      12.0 |       63 |      1 916 |    578 | none         |
+
+No target had a selection.
+
+What this run supports:
+
+- Reading the AX tree is 50–270× cheaper in CPU than the accurate OCR
+  pipeline (0.7–3.8 ms against 201 ms) and 70–340× cheaper in energy. It
+  needs no pixels and no Screen Recording.
+- Coverage depends on the app. iTerm2 exposes its text area: 807
+  characters, the focused element and its role. Chrome exposed 1 916
+  characters of its focused window. Cursor exposed only 12 nodes and 77
+  characters and no focused element, so its editor text did not come
+  through AX in this run. Electron apps such as Cursor are known to build
+  the accessibility tree of their web content only when an assistive client
+  asks for it (`AXManualAccessibility`). The bench does not ask, so this is
+  untested here.
+- AX recall is **not** measured. The text came from the operator's own
+  windows, which have no known truth, and it is not stored. AX and OCR were
+  not run on the same window, so this run does not compare their recall.
 
 ## Screen source for the conductor (`source.py`)
 
@@ -213,10 +296,13 @@ dropped).
    CGWindowList query costs 12 ms CPU per call with ~100 windows, so polling
    it at 1 Hz would cost ~1% of a core: use notifications, and query only the
    front window when needed.
-2. **With Accessibility (not yet measured here):** focused element role,
-   `AXSelectedText`, and the focused text area's value around the cursor. This
-   gives the selection and the exact identifiers without pixels; it is the
-   expected best source for editors and terminals.
+2. **With Accessibility (measured on m4, "Accessibility text" above):**
+   focused element role, `AXSelectedText`, and the focused text area's value
+   around the cursor. This gives the selection and the exact identifiers
+   without pixels, for 1–4 ms of CPU against about 200 ms for OCR. It worked
+   for iTerm2 and Chrome. Cursor gave almost nothing (77 characters), so
+   editors built on Electron still need OCR unless their accessibility tree
+   can be switched on. AX recall against known text is not measured yet.
 3. **Before each user turn:** when VAD detects speech start, capture the front
    window in memory (SCK, CGWindowListCreateImage fallback; 3–5 ms CPU) and
    run Vision OCR **accurate, language correction off**, in a process that

@@ -22,12 +22,20 @@
 //! Every function is pure: the caller passes the clock (`now_ms`) and, for a
 //! clock time, the time zone, so a test with fake time renders the same
 //! frame on every host.
+//!
+//! **No 5-hour limit (milestone AL48).** An account whose served
+//! `five_hour_limit` is `absent` (a verified Ultra account) has no 5-hour
+//! window on any surface: its account-wide `rolling_5h` row, if a server
+//! still sends one, is superseded and read by no rule here
+//! ([`shown_windows`]); the order, the pace and the ETA are on its weekly
+//! window alone, and the 5h cell is [`BarCell::NoFiveHourCap`] ("no 5h
+//! cap"), never a share, a bar or an ETA.
 
 use std::cmp::Ordering;
 
 use ah_account_limits::{
-    DepletionKey, LimitEta, LimitEtaState, Pacing, PacingState, PacingWindow, WindowKind,
-    WindowStatus,
+    DepletionKey, FiveHourLimitState, FiveHourUnknownReason, LimitEta, LimitEtaState, Pacing,
+    PacingBasis, PacingState, PacingWindow, WindowKind, WindowStatus,
 };
 use ah_rest_api_contract::{
     AccountAvailability, AccountLimitWindow, AccountLimits, AccountResetCredits,
@@ -47,6 +55,15 @@ pub const REFRESHING: &str = "refreshing…";
 
 /// The DATA cell of an account whose provider publishes no limits.
 pub const NO_LIMIT_SOURCE: &str = "no limit source";
+
+/// The 5h cell of an account with no 5-hour limit (milestone AL48), in the
+/// terminal surfaces' words; the WebUI's is "No 5h cap".
+pub const NO_FIVE_HOUR_CAP: &str = "no 5h cap";
+
+/// What the 5h cell's indicator says in full (its hover and assistive text
+/// on the WebUI; the detail line on the terminal surfaces).
+pub const NO_FIVE_HOUR_CAP_DESCRIPTION: &str =
+    "No 5-hour limit: verified account; the weekly limit is the only one";
 
 // ---------------------------------------------------------------------------
 // Orders
@@ -218,9 +235,7 @@ fn availability_group(availability: &AccountAvailability) -> u8 {
 /// The highest used share among the account's windows at `now_ms`; credits
 /// balances are not shares and are left out.
 fn peak_used_percent_at(account: &AccountLimits, now_ms: i64) -> Option<f64> {
-    account
-        .windows
-        .iter()
+    shown_windows(account)
         .filter(|window| window.window_kind != "credits")
         .filter_map(|window| shown_used_percent(window, now_ms))
         .fold(None, |peak: Option<f64>, used| {
@@ -255,12 +270,99 @@ pub fn awaits_first_observation(account: &AccountLimits) -> bool {
     !account.no_limit_source && account.windows.is_empty()
 }
 
-/// The account-wide window of `kind` (`rolling_5h`, `weekly`).
+/// The state of the account's 5-hour limit as served (milestone AL48):
+/// `unknown` without a `five_hour_limit` (another provider, or a server that
+/// predates AL48), which reads as before.
+pub fn five_hour_state(account: &AccountLimits) -> FiveHourLimitState {
+    account.five_hour_limit.as_ref().map_or(FiveHourLimitState::Unknown, |limit| {
+        FiveHourLimitState::parse(&limit.state)
+    })
+}
+
+/// Whether the account has no 5-hour limit (milestone AL48).
+pub fn has_no_five_hour_limit(account: &AccountLimits) -> bool {
+    five_hour_state(account) == FiveHourLimitState::Absent
+}
+
+/// The row detail's 5-hour-limit line (milestone AL48; spec § "Accounts
+/// with no 5-hour limit", "The cell, on every surface"), in the WebUI row
+/// detail's words, as its key and its value: `Verified` / `no 5-hour limit
+/// (usage API, 12m ago)` for an absent limit, from the served evidence (a
+/// limit served absent but not verified says `5-hour limit` / `none (…)`);
+/// `5-hour limit` / `signals disagree` for an unknown state whose signals
+/// disagree. `None` otherwise: a present limit, or no evidence, reads as
+/// before AL48 and adds no line.
+pub fn five_hour_limit_detail(
+    account: &AccountLimits,
+    now_ms: i64,
+) -> Option<(&'static str, String)> {
+    let limit = account.five_hour_limit.as_ref()?;
+    match FiveHourLimitState::parse(&limit.state) {
+        FiveHourLimitState::Absent => {
+            let evidence = limit.evidence.as_ref().map_or_else(String::new, |evidence| {
+                format!(
+                    " ({}, {} ago)",
+                    five_hour_signal_name(&evidence.signal),
+                    short_duration(now_ms.saturating_sub(evidence.observed_at_ms))
+                )
+            });
+            Some(if limit.verified == Some(true) {
+                ("Verified", format!("no 5-hour limit{evidence}"))
+            } else {
+                ("5-hour limit", format!("none{evidence}"))
+            })
+        }
+        FiveHourLimitState::Unknown
+            if limit.reason.as_deref() == Some(FiveHourUnknownReason::SignalsDisagree.as_str()) =>
+        {
+            Some(("5-hour limit", "signals disagree".to_string()))
+        }
+        _ => None,
+    }
+}
+
+/// The key of the row detail's pace line: `Pace` for an account paced on
+/// its weekly window (no 5-hour limit, AL48), `5h pace` otherwise, as the
+/// WebUI row detail words it.
+pub fn pace_key(account: &AccountLimits, now_ms: i64) -> &'static str {
+    match pacing_at(account, now_ms).basis {
+        PacingBasis::Weekly => "Pace",
+        PacingBasis::Rolling5h => "5h pace",
+    }
+}
+
+/// A 5-hour-limit evidence signal in words; a signal this version does not
+/// know reads `other signal`, so a served free-text value is never shown.
+fn five_hour_signal_name(signal: &str) -> &'static str {
+    match signal {
+        "usage_api" => "usage API",
+        "usage_page" => "usage page",
+        "window" => "5-hour reading",
+        _ => "other signal",
+    }
+}
+
+/// Whether `window` is the account-wide `rolling_5h` window of an account
+/// whose 5-hour limit is absent: superseded, read by no rule (AL48).
+fn is_superseded(account: &AccountLimits, window: &AccountLimitWindow) -> bool {
+    window.window_kind == "rolling_5h" && window.scope.is_empty() && has_no_five_hour_limit(account)
+}
+
+/// The account's windows as every rule here reads them: all of them, except
+/// a superseded 5-hour window and a 5-hour-limit marker row (AL48). A
+/// current server never serves a marker; a hub that predates AL48 serves
+/// one as an ordinary `other` window, and this client still shows none.
+pub fn shown_windows(account: &AccountLimits) -> impl Iterator<Item = &AccountLimitWindow> {
+    account.windows.iter().filter(move |window| {
+        !is_superseded(account, window)
+            && !ah_account_limits::is_five_hour_limit_marker_str(&window.window_kind, &window.scope)
+    })
+}
+
+/// The account-wide window of `kind` (`rolling_5h`, `weekly`); never the
+/// superseded 5-hour window of an account with no 5-hour limit (AL48).
 pub fn account_wide<'a>(account: &'a AccountLimits, kind: &str) -> Option<&'a AccountLimitWindow> {
-    account
-        .windows
-        .iter()
-        .find(|window| window.window_kind == kind && window.scope.is_empty())
+    shown_windows(account).find(|window| window.window_kind == kind && window.scope.is_empty())
 }
 
 /// Whether `window` has rolled over at `now_ms`: the server said so, or its
@@ -314,7 +416,7 @@ pub fn pacing_at(account: &AccountLimits, now_ms: i64) -> Pacing {
         .iter()
         .filter_map(|window| pacing_window(window, now_ms))
         .collect();
-    ah_account_limits::pacing(&windows, now_ms)
+    ah_account_limits::pacing_with(&windows, now_ms, five_hour_state(account))
 }
 
 /// `account`'s depleted group, its reset and its weekly remaining share at
@@ -326,15 +428,21 @@ pub fn depletion_key_at(account: &AccountLimits, now_ms: i64) -> DepletionKey {
         .iter()
         .filter_map(|window| pacing_window(window, now_ms))
         .collect();
-    ah_account_limits::depletion_key(&windows)
+    ah_account_limits::depletion_key_with(&windows, five_hour_state(account))
 }
 
 /// The row detail's 5-hour pace (spec § WebUI dashboard, "Row detail"):
 /// `0.40× ideal pace`, `depleted (weekly)`; `None` without a 5-hour reading.
+/// An account with no 5-hour limit is paced on its weekly window (AL48):
+/// `0.40× ideal pace (weekly)`.
 pub fn pace_phrase(account: &AccountLimits, now_ms: i64) -> Option<String> {
     let pacing = pacing_at(account, now_ms);
+    let basis = match pacing.basis {
+        PacingBasis::Weekly => " (weekly)",
+        PacingBasis::Rolling5h => "",
+    };
     match pacing.state {
-        PacingState::Paced => pacing.score.map(|score| format!("{score:.2}× ideal pace")),
+        PacingState::Paced => pacing.score.map(|score| format!("{score:.2}× ideal pace{basis}")),
         PacingState::Depleted => Some(match pacing.depleted_window {
             Some(WindowKind::Weekly) => "depleted (weekly)".to_string(),
             _ => "depleted (5h)".to_string(),
@@ -403,6 +511,9 @@ pub enum BarCell {
     Absent,
     /// The account has a limit source and no reading yet ([`NO_DATA_CELL`]).
     NoData,
+    /// The 5h cell of an account with no 5-hour limit (AL48): the indicator
+    /// [`NO_FIVE_HOUR_CAP`], never a share, a bar, a marker or an ETA.
+    NoFiveHourCap,
     /// The window's bar.
     Bar(Bar),
 }
@@ -411,6 +522,9 @@ pub enum BarCell {
 pub fn bar_of(account: &AccountLimits, kind: WindowKind, now_ms: i64) -> BarCell {
     if account.no_limit_source {
         return BarCell::Absent;
+    }
+    if kind == WindowKind::Rolling5h && has_no_five_hour_limit(account) {
+        return BarCell::NoFiveHourCap;
     }
     if awaits_first_observation(account) {
         return BarCell::NoData;
@@ -602,7 +716,7 @@ pub fn data_cell(account: &AccountLimits, now_ms: i64, source: bool) -> String {
     if account.no_limit_source {
         return NO_LIMIT_SOURCE.to_string();
     }
-    let Some(newest) = account.windows.iter().max_by_key(|window| window.observed_at_ms) else {
+    let Some(newest) = shown_windows(account).max_by_key(|window| window.observed_at_ms) else {
         return NO_DATA_AVAILABLE.to_string();
     };
     let age = short_duration(now_ms.saturating_sub(newest.observed_at_ms));
@@ -618,7 +732,8 @@ pub fn data_cell(account: &AccountLimits, now_ms: i64, source: bool) -> String {
 }
 
 /// The account's plan, when one is known: the subscription's `family · tier`
-/// when served, else the plan tier.
+/// when served, else (AL48) a Claude plan's renamed tier label (`Pro`, `Max`,
+/// `Ultra`, `Max or Ultra`), else the plan tier.
 pub fn plan_label(account: &AccountLimits) -> Option<String> {
     account
         .subscription
@@ -630,6 +745,7 @@ pub fn plan_label(account: &AccountLimits) -> Option<String> {
                 .or(subscription.raw_tier.as_deref())
                 .map(|tier| format!("{} · {tier}", subscription.family))
         })
+        .or_else(|| account.plan.as_ref().and_then(|plan| plan.label.clone()))
         .or_else(|| account.plan_tier.clone())
 }
 
@@ -718,6 +834,7 @@ mod tests {
     //! The shared rules over contract values: pure functions, no mock.
 
     use super::*;
+    use ah_rest_api_contract::{AccountFiveHourLimit, AccountPlan};
 
     /// 2026-10-21T12:00:00Z, the shared vectors' clock.
     const NOW: i64 = 1_792_584_000_000;
@@ -774,6 +891,8 @@ mod tests {
             reset_credits: None,
             pacing: None,
             limit_eta: None,
+            five_hour_limit: None,
+            plan: None,
             created_at_ms: None,
             vault_credentials: Vec::new(),
             view: None,
@@ -1074,5 +1193,263 @@ mod tests {
             ids(&accounts),
             ["claude:late", "claude:five", "claude:soon"]
         );
+    }
+
+    /// The vectors of accounts with no 5-hour limit (milestone AL48), read
+    /// by the WebUI view model too
+    /// (`webui/app/src/viewmodel/__tests__/account-limits-vm.test.ts`).
+    const FIVE_HOUR_LIMIT_VECTORS: &str =
+        include_str!("../../ah-account-limits/tests/fixtures/pacing/five_hour_limit_vectors.json");
+
+    /// One account of the AL48 vectors as a server serves it: its
+    /// `five_hour_limit` (`null` is a server that predates AL48), its `plan`
+    /// (the vector's expected plan) and its windows, the superseded 5-hour
+    /// row of an absent account included as an older hub would send it.
+    fn five_hour_vector_account(row: &serde_json::Value) -> AccountLimits {
+        let mut listed = account(
+            row["account_id"].as_str().expect("id"),
+            row["windows"].as_array().expect("windows").iter().map(vector_window).collect(),
+        );
+        listed.limit_provider = row["limit_provider"].as_str().expect("provider").into();
+        listed.plan_tier = row["plan_tier"].as_str().map(str::to_string);
+        let limit = &row["five_hour_limit"];
+        listed.five_hour_limit = (!limit.is_null()).then(|| AccountFiveHourLimit {
+            state: limit["state"].as_str().expect("state").into(),
+            reason: limit["reason"].as_str().map(str::to_string),
+            verified: limit["verified"].as_bool(),
+            evidence: None,
+        });
+        let plan = &row["expected"]["plan"];
+        listed.plan = (!plan.is_null()).then(|| AccountPlan {
+            tier: plan["tier"].as_str().expect("tier").into(),
+            label: plan["label"].as_str().map(str::to_string),
+            raw_tier: listed.plan_tier.clone(),
+        });
+        listed
+    }
+
+    /// AL48: the shared vectors hold for the dense rules. The orders are
+    /// the expected ones (an absent account paced on its weekly window and
+    /// never 5h-depleted); the 5h cell is "no 5h cap" exactly for an absent
+    /// account; the pace's state, score and basis match; and the plan reads
+    /// its renamed label.
+    #[test]
+    fn test_al48_the_shared_five_hour_limit_vectors_hold_for_the_dense_rules() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(FIVE_HOUR_LIMIT_VECTORS).expect("vectors");
+        let now_ms = fixture["now_ms"].as_i64().expect("now_ms");
+        let vectors = fixture["vectors"].as_array().expect("vectors");
+        assert!(!vectors.is_empty(), "the fixture lost its vectors");
+        let mut absent_seen = 0;
+        for vector in vectors {
+            let name = vector["name"].as_str().expect("name");
+            let rows = vector["accounts"].as_array().expect("accounts");
+            let accounts: Vec<AccountLimits> = rows.iter().map(five_hour_vector_account).collect();
+            for (row, listed) in rows.iter().zip(&accounts) {
+                let id = &listed.account_id;
+                let expected = &row["expected"];
+                let no_cap = expected["five_hour_cell"].as_str() == Some("no_cap");
+                absent_seen += usize::from(no_cap);
+                let cell = bar_of(listed, WindowKind::Rolling5h, now_ms);
+                assert_eq!(
+                    cell == BarCell::NoFiveHourCap,
+                    no_cap,
+                    "{name}: {id}: the 5h cell, got {cell:?}"
+                );
+                if no_cap {
+                    assert_eq!(account_wide(listed, "rolling_5h"), None, "{name}: {id}");
+                    assert!(
+                        matches!(
+                            bar_of(listed, WindowKind::Weekly, now_ms),
+                            BarCell::Bar(_) | BarCell::NoData | BarCell::Absent
+                        ),
+                        "{name}: {id}: the weekly cell"
+                    );
+                }
+
+                let pacing = pacing_at(listed, now_ms);
+                let served = &expected["pacing"];
+                assert_eq!(
+                    pacing.state.as_str(),
+                    served["state"].as_str().expect("state"),
+                    "{name}: {id}: pacing state"
+                );
+                assert_eq!(
+                    pacing.basis.as_str(),
+                    served["basis"].as_str().expect("basis"),
+                    "{name}: {id}: pacing basis"
+                );
+                match (pacing.score, served["score"].as_f64()) {
+                    (Some(got), Some(want)) => {
+                        assert!(
+                            (got - want).abs() < 1e-9,
+                            "{name}: {id}: score {got} != {want}"
+                        );
+                    }
+                    (got, want) => assert_eq!(got, want, "{name}: {id}: score"),
+                }
+                assert_eq!(
+                    pacing.depleted_window.map(WindowKind::as_str),
+                    served["depleted_window"].as_str(),
+                    "{name}: {id}: depleted window"
+                );
+
+                assert_eq!(
+                    plan_label(listed).as_deref(),
+                    expected["plan"]["label"].as_str(),
+                    "{name}: {id}: plan label"
+                );
+            }
+            let ids = |order: DenseOrder| -> Vec<String> {
+                let mut sorted = accounts.clone();
+                sort_accounts(&mut sorted, order, now_ms);
+                sorted.into_iter().map(|account| account.account_id).collect()
+            };
+            let expected: Vec<String> = vector["expected"]["underutilization"]
+                .as_array()
+                .expect("underutilization")
+                .iter()
+                .map(|id| id.as_str().expect("an id").to_string())
+                .collect();
+            assert_eq!(
+                ids(DenseOrder::Underutilization),
+                expected,
+                "{name}: underutilization"
+            );
+            let expected: Vec<String> = vector["expected"]["provider"][0]["accounts"]
+                .as_array()
+                .expect("provider")
+                .iter()
+                .map(|id| id.as_str().expect("an id").to_string())
+                .collect();
+            assert_eq!(ids(DenseOrder::Provider), expected, "{name}: provider");
+        }
+        assert!(absent_seen > 0, "the fixture lost its absent accounts");
+    }
+
+    /// AL48: the cells of an absent account never read its superseded
+    /// 5-hour row: RESETS IN's 5-hour side is `-`, DATA reads the newest
+    /// shown reading, the pace says `(weekly)`, and the same rows with the
+    /// state `unknown` read as before.
+    #[test]
+    fn test_al48_an_absent_accounts_cells_skip_the_superseded_five_hour_row() {
+        let mut five = window("rolling_5h", Some(90.0), "ok", Some(NOW + 2 * HOUR_MS));
+        five.observed_at_ms = NOW - MINUTE_MS;
+        five.source = "proxy_header".into();
+        let mut weekly = window("weekly", Some(10.0), "ok", Some(NOW + 5 * DAY_MS));
+        weekly.window_seconds = Some(604_800);
+        weekly.observed_at_ms = NOW - 12 * MINUTE_MS;
+        let unknown = account("claude:ultra", vec![five, weekly]);
+        let mut absent = unknown.clone();
+        absent.five_hour_limit = Some(AccountFiveHourLimit {
+            state: "absent".into(),
+            reason: None,
+            verified: Some(true),
+            evidence: None,
+        });
+
+        assert!(has_no_five_hour_limit(&absent) && !has_no_five_hour_limit(&unknown));
+        assert_eq!(resets_in_cell(&unknown, NOW), "2h · 5d");
+        assert_eq!(resets_in_cell(&absent, NOW), "- · 5d");
+        assert_eq!(data_cell(&unknown, NOW, true), "fresh · 1m · proxy");
+        assert_eq!(data_cell(&absent, NOW, true), "fresh · 12m · api");
+        assert_eq!(shown_windows(&absent).count(), 1);
+        // Two days into the week, a tenth used: 0.10 / (2/7) = 0.35.
+        assert_eq!(
+            pace_phrase(&absent, NOW).as_deref(),
+            Some("0.35× ideal pace (weekly)")
+        );
+        let five_hour_pace = pace_phrase(&unknown, NOW).expect("a pace");
+        assert!(!five_hour_pace.contains("weekly"), "{five_hour_pace}");
+        assert!(matches!(
+            bar_of(&unknown, WindowKind::Rolling5h, NOW),
+            BarCell::Bar(_)
+        ));
+
+        // Signals that disagree read as before.
+        let mut disagree = unknown.clone();
+        disagree.five_hour_limit = Some(AccountFiveHourLimit {
+            state: "unknown".into(),
+            reason: Some("signals_disagree".into()),
+            verified: None,
+            evidence: None,
+        });
+        assert!(matches!(
+            bar_of(&disagree, WindowKind::Rolling5h, NOW),
+            BarCell::Bar(_)
+        ));
+        assert_eq!(resets_in_cell(&disagree, NOW), "2h · 5d");
+
+        // The detail line: the evidence of an absent limit, the
+        // disagreement, and nothing for an account read as before.
+        let detail = |account: &AccountLimits| {
+            five_hour_limit_detail(account, NOW).map(|(key, value)| format!("{key}: {value}"))
+        };
+        assert_eq!(
+            detail(&absent).as_deref(),
+            Some("Verified: no 5-hour limit")
+        );
+        let mut evidenced = absent.clone();
+        if let Some(limit) = evidenced.five_hour_limit.as_mut() {
+            limit.evidence = Some(ah_rest_api_contract::AccountFiveHourEvidence {
+                signal: "usage_api".into(),
+                verdict: "absent".into(),
+                source: "provider_api".into(),
+                source_detail: Some("/api/oauth/usage".into()),
+                observed_at_ms: NOW - 12 * MINUTE_MS,
+                device_id: "dev-al48-invented".into(),
+            });
+        }
+        assert_eq!(
+            detail(&evidenced).as_deref(),
+            Some("Verified: no 5-hour limit (usage API, 12m ago)")
+        );
+        assert_eq!(
+            detail(&disagree).as_deref(),
+            Some("5-hour limit: signals disagree")
+        );
+        assert_eq!(
+            (pace_key(&absent, NOW), pace_key(&unknown, NOW)),
+            ("Pace", "5h pace")
+        );
+        assert_eq!(five_hour_limit_detail(&unknown, NOW), None);
+    }
+
+    /// AL48, the mixed-version case: a hub that predates AL48 serves a
+    /// 5-hour-limit marker row as an ordinary `other` window (and no
+    /// `five_hour_limit`). No rule here reads it: it is not shown, not the
+    /// newest reading, and the account reads exactly as without it.
+    #[test]
+    fn test_al48_a_marker_served_by_a_pre_al48_hub_is_no_window() {
+        let mut weekly = window("weekly", Some(10.0), "ok", Some(NOW + 5 * DAY_MS));
+        weekly.observed_at_ms = NOW - 12 * MINUTE_MS;
+        let five = window("rolling_5h", Some(40.0), "ok", Some(NOW + 2 * HOUR_MS));
+        let plain = account("claude:mixed", vec![five, weekly]);
+        let mut marker = window("other", None, "ok", None);
+        marker.scope = "five_hour_limit/api".into();
+        marker.label = Some("absent".into());
+        marker.observed_at_ms = NOW;
+        let mut with_marker = plain.clone();
+        with_marker.windows.push(marker);
+
+        assert_eq!(shown_windows(&with_marker).count(), 2);
+        assert!(
+            shown_windows(&with_marker).all(|window| window.window_kind != "other"),
+            "the marker is shown"
+        );
+        assert_eq!(
+            data_cell(&with_marker, NOW, true),
+            data_cell(&plain, NOW, true)
+        );
+        assert_eq!(
+            resets_in_cell(&with_marker, NOW),
+            resets_in_cell(&plain, NOW)
+        );
+        assert_eq!(pace_phrase(&with_marker, NOW), pace_phrase(&plain, NOW));
+        // Without a served state the 5-hour window is read as before.
+        assert!(matches!(
+            bar_of(&with_marker, WindowKind::Rolling5h, NOW),
+            BarCell::Bar(_)
+        ));
     }
 }

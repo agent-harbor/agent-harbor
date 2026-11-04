@@ -1,0 +1,112 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# extension.toml - the built-in `finance-and-legal` Workspace Template.
+#
+# One CFO / General Counsel lead governing ledger reconciliation, cloud and
+# LLM unit economics, vendor invoices, and MSA/DPA redlining under the
+# `spend.approve` and `legal.approve` gates of the accounting-operations skill
+# (specs/Workspace-Templates.md, "The Six Built-In Workspace Templates").
+# `recommended_connectors` ids are catalog ids of
+# specs/Department-SaaS-Connectors.md.
+name = "finance-and-legal"
+version = "1.0.0"
+title = "Finance and Legal Department"
+description = "One finance and legal lead owning ledgers, unit economics, vendor invoices, MSAs/DPAs, and compliance evidence under spend and legal approval gates."
+readme = "README.md"
+categories = ["workspace-template"]
+
+[[options]]
+key = "monthly_spend_cap_usd"
+type = "int"
+label = "Monthly autonomous spend envelope in USD for the finance and legal owner"
+default = 2500
+
+[workspace_template]
+autonomy_mode = "department-owner"
+enabled_practices = [
+  "spec-driven-development",
+  "workspace-coordinator",
+  "spec-index-agent",
+  "accounting-operations",
+]
+recommended_connectors = [
+  "stripe-finance",
+  "quickbooks-accounting",
+  "xero-accounting",
+  "mercury-brex-treasury",
+  "docusign-pandadoc-legal",
+  "google-workspace-docs",
+]
+
+[[workspace_template.directories]]
+path = "departments/finance/inbox"
+readme = """
+# departments/finance/inbox
+
+Incoming statements, invoices, and receipts awaiting reconciliation.
+"""
+
+[[workspace_template.directories]]
+path = "departments/finance/ledgers"
+readme = """
+# departments/finance/ledgers
+
+Double-entry ledgers, cloud compute and token unit-economics records, and budget forecasts.
+"""
+
+[[workspace_template.directories]]
+path = "departments/legal/msas"
+readme = """
+# departments/legal/msas
+
+Counterparty MSAs, DPAs, and NDAs with the clause-deviation reports and redlines produced against the versioned playbooks.
+"""
+
+[[workspace_template.directories]]
+path = "departments/legal/compliance"
+readme = """
+# departments/legal/compliance
+
+Compliance evidence packs and filings. Any filing leaves the workspace only after legal approval from the owner.
+"""
+
+[[workspace_template.roles]]
+id = "finance_legal_owner"
+title = "Finance & Legal Owner (CFO / General Counsel)"
+department = "finance-legal"
+grants = ["spend.approve", "legal.approve", "task.create", "task.steer"]
+monthly_spend_usd = "${options.monthly_spend_cap_usd}"
+
+[workspace_template.escalation]
+default = ["finance_legal_owner"]
+"spend.approve" = ["finance_legal_owner"]
+"legal.approve" = ["finance_legal_owner"]
+"task.create" = ["finance_legal_owner"]
+"task.steer" = ["finance_legal_owner"]
+
+[[workspace_template.schedules]]
+id = "daily-ledger-and-token-reconciliation"
+title = "Daily Ledger and Token Reconciliation"
+department = "finance-legal"
+cron = "0 6 * * *"
+target = "@fleet-manager"
+owner_role = "finance_legal_owner"
+prompt = "Reconcile the statements and invoices in departments/finance/inbox/ against the ledgers, attribute cloud and LLM token spend to workloads, record the unit economics, and surface every unmatched item or anomaly with its evidence. Hold any payment or refund at the spend.approve gate."
+
+[[workspace_template.schedules]]
+id = "weekly-msa-dpa-redline-triage"
+title = "Weekly MSA/DPA Redline Triage"
+department = "finance-legal"
+cron = "0 8 * * 1"
+target = "@fleet-manager"
+owner_role = "finance_legal_owner"
+prompt = "Review counterparty MSAs and DPAs received this week against the versioned playbooks under departments/legal/, draft clause-level redlines into departments/legal/msas/, and hold every outward response at the legal.approve gate."
+
+[[workspace_template.schedules]]
+id = "monthly-close-and-compliance-pack"
+title = "Monthly Close and Compliance Pack"
+department = "finance-legal"
+cron = "0 7 1 * *"
+target = "@fleet-manager"
+owner_role = "finance_legal_owner"
+prompt = "Prepare the month-end close package from the ledgers and assemble the compliance evidence pack under departments/legal/compliance/. Hold any filing at the legal.approve gate."

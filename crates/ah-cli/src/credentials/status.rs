@@ -51,6 +51,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{IsTerminal as _, Write as _};
 use std::time::Duration;
 
+use ah_account_limits_hub::dense;
 use ah_core::control_plane_wire::UI_CREDENTIAL_CONNECTION_GUI_TOKEN;
 use ah_credentials::CredentialsConfig;
 use ah_credentials::account_health::{AccountHealthRecord, HealthState};
@@ -1462,6 +1463,11 @@ fn apply_window_update(list: &mut AccountLimitsList, update: &AccountLimitWindow
         return false;
     };
     account.availability = update.availability.clone();
+    // Milestone AL48: the account's 5-hour limit after the change; a server
+    // that predates it sends none, and the account keeps what it had.
+    if let Some(limit) = &update.five_hour_limit {
+        account.five_hour_limit = Some(limit.clone());
+    }
     match account.windows.iter_mut().find(|window| {
         window.window_kind == update.window.window_kind && window.scope == update.window.scope
     }) {
@@ -1486,6 +1492,12 @@ fn apply_credentials_update(
     };
     account.signed_in = update.signed_in.clone();
     account.plan_tier = update.plan_tier.clone();
+    // Milestone AL48: the renamed plan tier, replaced with the event's like
+    // `plan_tier` beside it (and as the WebUI's `applyCredentialsUpdated`
+    // replaces it), so a label never outlives the plan tier it was read
+    // from; an event without one (another provider, or a server that
+    // predates AL48) drops it.
+    account.plan = update.plan.clone();
     account.availability = update.availability.clone();
     account.credentials = update.credentials.clone();
     // A server that predates AL4b sends no summary: the renderer then
@@ -2595,7 +2607,7 @@ pub fn render_table_with(list: &AccountLimitsList, terminal: bool, held: &HeldCe
         })
         .collect();
     let layout = TableLayout {
-        plan: list.accounts.iter().any(|account| account.plan_tier.is_some()),
+        plan: list.accounts.iter().any(|account| plan_cell(account).is_some()),
         soft_hard: rows.iter().any(|cells| cells.soft_hard.is_some()),
     };
     let mut table = GridTable::new()
@@ -2700,16 +2712,20 @@ impl AccountCells {
             if awaits_first_observation(account) {
                 return NO_DATA_CELL.to_string();
             }
-            account
-                .windows
-                .iter()
-                .find(|window| window.window_kind == kind && window.scope.is_empty())
+            dense::account_wide(account, kind)
                 .map_or_else(|| "-".to_string(), |window| window_cell(window, now_ms))
+        };
+        // Milestone AL48: an account with no 5-hour limit reads `no 5h cap`
+        // in 5H, never its superseded window's share or reset.
+        let five_hour = if dense::has_no_five_hour_limit(account) {
+            dense::NO_FIVE_HOUR_CAP.to_string()
+        } else {
+            common("rolling_5h")
         };
         Self {
             account: account_cell(account),
-            plan: account.plan_tier.clone().unwrap_or_else(|| "-".to_string()),
-            five_hour: common("rolling_5h"),
+            plan: plan_cell(account).unwrap_or_else(|| "-".to_string()),
+            five_hour,
             weekly: common("weekly"),
             other: other_cell(account, now_ms),
             available: availability_cell(account, now_ms),
@@ -2718,6 +2734,18 @@ impl AccountCells {
             age: age_cell(account, now_ms),
         }
     }
+}
+
+/// The PLAN cell: a Claude plan's renamed tier label (`Pro`, `Max`, `Ultra`,
+/// `Max or Ultra`; milestone AL48) when the server serves one, else the
+/// stored plan tier as before. Unlike [`dense::plan_label`] it leaves the
+/// subscription's `family · tier` out, which this table never showed.
+fn plan_cell(account: &AccountLimits) -> Option<String> {
+    account
+        .plan
+        .as_ref()
+        .and_then(|plan| plan.label.clone())
+        .or_else(|| account.plan_tier.clone())
 }
 
 /// The account's credential summary: the server's, or (from a server that
@@ -2797,9 +2825,8 @@ fn other_cell(account: &AccountLimits, now_ms: i64) -> String {
     if awaits_first_observation(account) {
         return NO_DATA_CELL.to_string();
     }
-    let others: Vec<&AccountLimitWindow> = account
-        .windows
-        .iter()
+    // AL48: a 5-hour-limit marker a pre-AL48 hub serves is not a window.
+    let others: Vec<&AccountLimitWindow> = dense::shown_windows(account)
         .filter(|window| !is_common_window(window) && !is_reset_credits_row(window))
         .collect();
     let base = match others.as_slice() {
@@ -3298,10 +3325,23 @@ fn render_account_details(
     text.push_str(&account.account_id);
     text.push('\n');
     detail_line(text, 2, "Limit provider", &account.limit_provider);
-    let plan = match (&account.plan_tier, &summary.plan_tier_source) {
-        (Some(plan), Some(source)) => format!("{plan} (from {})", plan_source_name(source)),
-        (Some(plan), None) => plan.clone(),
-        (None, _) => "not reported yet".to_string(),
+    // The renamed tier label (AL48) names the stored plan tier it was read
+    // from when the two differ: `Ultra (max_20x, from credentials)`.
+    let label = account.plan.as_ref().and_then(|plan| plan.label.clone());
+    let plan = match (label, &account.plan_tier) {
+        (Some(label), Some(raw)) if label != *raw => {
+            let mut notes = vec![raw.clone()];
+            if let Some(source) = &summary.plan_tier_source {
+                notes.push(format!("from {}", plan_source_name(source)));
+            }
+            format!("{label} ({})", notes.join(", "))
+        }
+        (Some(label), None) => label,
+        _ => match (&account.plan_tier, &summary.plan_tier_source) {
+            (Some(plan), Some(source)) => format!("{plan} (from {})", plan_source_name(source)),
+            (Some(plan), None) => plan.clone(),
+            (None, _) => "not reported yet".to_string(),
+        },
     };
     detail_line(text, 2, "Plan", &plan);
     detail_line(text, 2, "Signed in", signed_in_name(&account.signed_in));
@@ -3318,9 +3358,15 @@ fn render_account_details(
     if let Some(record) = held.health(&account.account_id) {
         render_health(text, record, now_ms);
     }
+    // Milestone AL48: an absent 5-hour limit with its evidence, or signals
+    // that disagree; nothing for an account read as before.
+    if let Some((key, value)) = dense::five_hour_limit_detail(account, now_ms) {
+        detail_line(text, 2, key, &value);
+    }
     if pace {
         if let Some(phrase) = super::dense_table::pace_phrase(account, now_ms) {
-            detail_line(text, 2, "5h pace", &phrase);
+            // An account with no 5-hour limit is paced on its weekly window.
+            detail_line(text, 2, dense::pace_key(account, now_ms), &phrase);
         }
     }
     if let Some(refreshing) = &account.refreshing {
@@ -3446,7 +3492,8 @@ fn render_account_details(
         text.push_str(&format!("    {NO_DATA_FOOTER}\n"));
     } else {
         detail_line(text, 2, "Windows", "");
-        let mut windows: Vec<&AccountLimitWindow> = account.windows.iter().collect();
+        // A superseded 5-hour window (AL48) is not listed.
+        let mut windows: Vec<&AccountLimitWindow> = dense::shown_windows(account).collect();
         windows.sort_by_key(|window| {
             (
                 !is_common_window(window),
@@ -3659,6 +3706,8 @@ mod tests {
             reset_credits: None,
             pacing: None,
             limit_eta: None,
+            five_hour_limit: None,
+            plan: None,
             created_at_ms: None,
             vault_credentials: Vec::new(),
             view: None,
@@ -4233,6 +4282,7 @@ mod tests {
             account_id: "codex:work-b".into(),
             window: banked(2.0, "fresh"),
             availability: both.availability.clone(),
+            five_hour_limit: None,
             now_ms: NOW + MINUTE,
         };
         assert!(apply_window_update(&mut watched, &update));
@@ -4881,6 +4931,7 @@ claude:work-a
             availability: list.accounts[0].availability.clone(),
             credentials: vec![key.clone()],
             credential_summary: None,
+            plan: None,
             now_ms: NOW,
         };
         assert!(apply_credentials_update(&mut list, &update));
@@ -4894,6 +4945,214 @@ claude:work-a
         };
         assert!(apply_credentials_update(&mut list, &update));
         assert!(list.accounts[0].credential_summary.is_some());
+    }
+
+    /// A verified Ultra account with no 5-hour limit (milestone AL48), as a
+    /// server serves it: its stale 5-hour row (93 %) still in `windows`, as a
+    /// hub that predates AL48 would leave it, a weekly window, the usage
+    /// API's evidence observed 12 minutes ago and the renamed plan.
+    fn verified_ultra() -> AccountLimits {
+        let mut stale = window("rolling_5h", "", "stale");
+        stale.used_percent = Some(93.0);
+        stale.observed_at_ms = NOW - 2 * MINUTE;
+        let weekly = AccountLimitWindow {
+            used_percent: Some(10.0),
+            reset_at_ms: Some(NOW + 5 * DAY),
+            window_seconds: Some(604_800),
+            observed_at_ms: NOW - 12 * MINUTE,
+            source: "provider_api".into(),
+            ..window("weekly", "", "fresh")
+        };
+        let mut ultra = account(vec![stale, weekly]);
+        ultra.plan_tier = Some("max_20x".into());
+        ultra.five_hour_limit = Some(ah_rest_api_contract::AccountFiveHourLimit {
+            state: "absent".into(),
+            reason: None,
+            verified: Some(true),
+            evidence: Some(ah_rest_api_contract::AccountFiveHourEvidence {
+                signal: "usage_api".into(),
+                verdict: "absent".into(),
+                source: "provider_api".into(),
+                source_detail: Some("/api/oauth/usage".into()),
+                observed_at_ms: NOW - 12 * MINUTE,
+                device_id: "dev-invented".into(),
+            }),
+        });
+        ultra.plan = Some(ah_rest_api_contract::AccountPlan {
+            tier: "ultra".into(),
+            label: Some("Ultra".into()),
+            raw_tier: Some("max_20x".into()),
+        });
+        ultra
+    }
+
+    /// AL48: `ah credentials status` reads `no 5h cap` in 5H for an account
+    /// with no 5-hour limit, never its superseded window's share, and the
+    /// renamed plan in PLAN; the same rows served without `five_hour_limit`
+    /// and `plan` (a server that predates AL48), or with signals that
+    /// disagree, read exactly as before.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_al48_the_status_row_reads_no_5h_cap_and_the_renamed_plan() {
+        let ultra = verified_ultra();
+        let cells = AccountCells::of(&ultra, NOW);
+        assert_eq!(cells.five_hour, "no 5h cap");
+        assert_eq!(cells.plan, "Ultra");
+        assert_eq!(cells.weekly, "10% ↺5d");
+
+        let mut older = ultra.clone();
+        older.five_hour_limit = None;
+        older.plan = None;
+        let cells = AccountCells::of(&older, NOW);
+        assert_eq!(cells.five_hour, "93% ↺1h12m");
+        assert_eq!(cells.plan, "max_20x");
+
+        let mut disagree = ultra.clone();
+        disagree.five_hour_limit = Some(ah_rest_api_contract::AccountFiveHourLimit {
+            state: "unknown".into(),
+            reason: Some("signals_disagree".into()),
+            verified: None,
+            evidence: None,
+        });
+        assert_eq!(AccountCells::of(&disagree, NOW).five_hour, "93% ↺1h12m");
+
+        // A plan label without a stored plan tier still shows the column.
+        let mut bare_ultra = bare("claude", "ultra-b", "anthropic");
+        bare_ultra.plan = ultra.plan.clone();
+        let list = AccountLimitsList {
+            now_ms: NOW,
+            accounts: vec![bare_ultra],
+            sync_status: None,
+            view: None,
+        };
+        let table = render_table(&list, false);
+        let words: Vec<Vec<&str>> =
+            table.lines().map(|line| line.split_whitespace().collect()).collect();
+        assert_eq!(words[0][..2], ["ACCOUNT", "PLAN"], "\n{table}");
+        assert_eq!(words[1][..2], ["claude:ultra-b", "Ultra"], "\n{table}");
+    }
+
+    /// AL48: the one-account detail (both `ah credentials status ACCOUNT`
+    /// and `ah account-limits ACCOUNT`) says the 5-hour limit is absent with
+    /// its evidence, lists no superseded window, paces on the weekly window,
+    /// and says so when the signals disagree; an account read as before has
+    /// no such line.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_al48_the_detail_names_the_absent_five_hour_limit_and_its_evidence() {
+        let list = |account: AccountLimits| AccountLimitsList {
+            now_ms: NOW,
+            accounts: vec![account],
+            sync_status: None,
+            view: None,
+        };
+        let details = render_details(&list(verified_ultra()), &HeldCells::default(), true);
+        assert!(
+            details.contains("\n  Verified           no 5-hour limit (usage API, 12m ago)\n"),
+            "{details}"
+        );
+        assert!(
+            details.contains("\n  Plan               Ultra (max_20x)\n"),
+            "{details}"
+        );
+        assert!(
+            details.contains("\n  Pace               0.35× ideal pace (weekly)\n"),
+            "{details}"
+        );
+        assert!(
+            !details.contains("93%"),
+            "the superseded window is listed:\n{details}"
+        );
+        assert!(
+            details.contains("    weekly           10% ↺5d  (api, 12m ago)"),
+            "{details}"
+        );
+
+        let mut disagree = verified_ultra();
+        disagree.five_hour_limit = Some(ah_rest_api_contract::AccountFiveHourLimit {
+            state: "unknown".into(),
+            reason: Some("signals_disagree".into()),
+            verified: None,
+            evidence: None,
+        });
+        let details = render_details(&list(disagree), &HeldCells::default(), false);
+        assert!(
+            details.contains("\n  5-hour limit       signals disagree\n"),
+            "{details}"
+        );
+        assert!(details.contains("93% ↺1h12m"), "{details}");
+
+        let mut older = verified_ultra();
+        older.five_hour_limit = None;
+        older.plan = None;
+        let details = render_details(&list(older), &HeldCells::default(), true);
+        assert!(
+            !details.contains("5-hour limit") && !details.contains("Verified"),
+            "{details}"
+        );
+        assert!(
+            details.contains("\n  Plan               max_20x\n"),
+            "{details}"
+        );
+        assert!(details.contains("\n  5h pace "), "{details}");
+    }
+
+    /// AL48: a `window_updated` event carries the account's 5-hour limit
+    /// and a `credentials_updated` event its plan. A `window_updated` from a
+    /// server that predates AL48 keeps the 5-hour limit the account had; a
+    /// `credentials_updated` replaces the plan with the event's, as it does
+    /// `plan_tier`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_al48_events_carry_the_five_hour_limit_and_the_plan() {
+        let ultra = verified_ultra();
+        let mut older = ultra.clone();
+        older.five_hour_limit = None;
+        older.plan = None;
+        let mut list = AccountLimitsList {
+            now_ms: NOW,
+            accounts: vec![older],
+            sync_status: None,
+            view: None,
+        };
+        let mut update = AccountLimitWindowUpdated {
+            account_id: "claude:work-a".into(),
+            availability: ultra.availability.clone(),
+            window: ultra.windows[1].clone(),
+            five_hour_limit: ultra.five_hour_limit.clone(),
+            now_ms: NOW + 1,
+        };
+        assert!(apply_window_update(&mut list, &update));
+        assert_eq!(list.accounts[0].five_hour_limit, ultra.five_hour_limit);
+        assert_eq!(
+            AccountCells::of(&list.accounts[0], NOW).five_hour,
+            "no 5h cap"
+        );
+        update.five_hour_limit = None;
+        assert!(apply_window_update(&mut list, &update));
+        assert_eq!(list.accounts[0].five_hour_limit, ultra.five_hour_limit);
+
+        let mut credentials = AccountCredentialsUpdated {
+            account_id: "claude:work-a".into(),
+            signed_in: "signed_in".into(),
+            plan_tier: Some("max_20x".into()),
+            subscription: None,
+            availability: ultra.availability.clone(),
+            credentials: Vec::new(),
+            credential_summary: None,
+            plan: ultra.plan.clone(),
+            now_ms: NOW + 2,
+        };
+        assert!(apply_credentials_update(&mut list, &credentials));
+        assert_eq!(list.accounts[0].plan, ultra.plan);
+        assert_eq!(AccountCells::of(&list.accounts[0], NOW).plan, "Ultra");
+        // An event without a plan (a server that predates AL48) drops it,
+        // as the WebUI does: a label never outlives its plan tier.
+        credentials.plan = None;
+        credentials.plan_tier = Some("max_5x".into());
+        assert!(apply_credentials_update(&mut list, &credentials));
+        assert_eq!(list.accounts[0].plan, None);
+        assert_eq!(AccountCells::of(&list.accounts[0], NOW).plan, "max_5x");
     }
 
     /// The parser follows the WHATWG event-stream rules: CR, LF and CR LF end
@@ -4946,6 +5205,7 @@ claude:work-a
                 stale: false,
             },
             window: changed,
+            five_hour_limit: None,
             now_ms: NOW + 1,
         };
         assert!(apply_window_update(&mut list, &update));

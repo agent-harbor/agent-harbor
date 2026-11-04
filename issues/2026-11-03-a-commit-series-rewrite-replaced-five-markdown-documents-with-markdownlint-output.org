@@ -1,0 +1,90 @@
+#+TITLE: A rewrite of a February commit series replaced five Markdown documents with markdownlint-cli2's console output, and no hook or review caught it
+
+* Issue
+  :PROPERTIES:
+  :status: open (the documents are restored; the tool that wrote them is not identified)
+  :recorded: 2026-11-03
+  :observed_in: agent-harbor @ c44d55c9c (origin/agents); corrupting commits 0e0014917 and 5fcf300ef, committed 2026-02-24 11:42:04 +0200 by reo101
+  :area: committer-side formatting tooling (outside this repository); .pre-commit-config.yaml (markdownlint, markdownlint-fix, prettier); docs/, tests/nix-install-test/
+  :END:
+
+  Five tracked documents held, in place of their content, the four lines
+  that markdownlint-cli2 prints to stdout when it runs. Four still held
+  them on =agents= until this record's change restored them; the fifth was
+  restored by hand in February, as a half-resolved conflict.
+
+* Observed
+
+  =docs/Release-Checklist.md=, =docs/Install-Script-Testing.md=,
+  =docs/contributors/how-to-set-up-install-script-hosting.md= and
+  =tests/nix-install-test/README.md= each consisted of exactly:
+
+  #+begin_example
+  markdownlint-cli2 v0.20.0 (markdownlint v0.40.0)
+  Finding: --stdin specs/\*_/_.md
+  Linting: 263 file(s)
+  Summary: 0 error(s)
+  #+end_example
+
+  =docs/Linux-Repository-Setup.md= had the same content after =0e0014917=.
+  =fe5743bc5= replaced it with two copies of the document joined by a
+  conflict separator (=======); =752e95ed2= ("Address lint issues") then
+  let the separator become a heading (=- # [Release Checklist](...)=), and
+  the duplicate stayed until this change.
+
+* Expected
+
+  Not specified. Proposed: a commit, or a rewrite of a commit range, must
+  never replace a document with a tool's console output, and the
+  repository's hooks should reject a Markdown file whose whole content is a
+  linter banner. Today the corrupted files pass every hook: markdownlint
+  reports 0 errors on them and prettier accepts them.
+
+* Evidence
+
+  - =git log --format='%h ad=%ad cd=%cd' --date=iso 0bd387eb1^..5fcf300ef=:
+    fourteen commits by reo101, authored 2026-02-12 to 2026-02-16, all with
+    the same committer time, 2026-02-24 11:42:04 +0200. One operation
+    rewrote them all. The five corrupted files are the Markdown files that
+    two of those commits (=0e0014917=, =5fcf300ef=) touch.
+  - =fb2161bce= (on =origin/debug-ci-nix-errors=) is =0e0014917= before that
+    rewrite: same message, same author date, and a clean 32-line diff to the
+    same four documents. So the rewrite, not the authoring, corrupted them.
+  - The banner shows how the tool was called (inferred, not reproduced):
+    =Finding: --stdin specs/**/*.md= lists the globs markdownlint-cli2 used.
+    markdownlint-cli2 has no =--stdin= flag, so it took =--stdin= as a glob,
+    added the =specs/**/*.md= glob from =.markdownlint-cli2.yaml= (no
+    =--no-globs=), linted the 263 specs, and printed the banner on stdout.
+    Something then saved that stdout as each file's new content. That is
+    what a formatter pipeline that feeds a file on stdin and keeps stdout
+    does, such as =jj fix= or an editor's format-on-save. The
+    =specs/\*_/_.md= spelling is prettier's rewrite of =specs/**/*.md=, so
+    prettier ran on the output after that.
+  - No file in this repository calls markdownlint-cli2 with =--stdin= or
+    redirects its output: =git grep -n -E "markdownlint.*--stdin"= finds
+    nothing. The hooks call it with =--no-globs= and the file list, and
+    =--fix= edits in place; neither can produce this content. The
+    configuration that did is on the committer's machine.
+
+* Suggested direction
+
+  - Ask reo101 which tool rewrote the series on 2026-02-24, and correct the
+    markdownlint-cli2 entry in its configuration: the tool takes no
+    =--stdin=; with =--fix= and a file name it edits in place, and it must
+    not be used as a stdin-to-stdout formatter.
+  - Optionally, a pre-commit check that fails when a staged =.md= file
+    begins with =markdownlint-cli2 v=. It is cheap, but it guards one
+    tool's banner only. A broader alternative, a check for any staged
+    document that shrinks by more than a set fraction, would also flag
+    legitimate rewrites. That choice needs a decision.
+
+* Related
+
+  - Restored in the same change as this record: the four documents from the
+    parent of =0e0014917= (and =4a55d524d= for the README), with the edits
+    =fb2161bce= intended re-applied; =docs/Linux-Repository-Setup.md=
+    de-duplicated, with the =fb2161bce= edit re-applied, except that its
+    ~NO_CONFIRM=true curl … | sh~ example now sets the variable for =sh=, the
+    process that reads it, not for =curl=. The README's lost
+    =INSTALL_BASE_URL= section is not re-added: =0fb4ae0a5= removed that
+    feature afterwards.

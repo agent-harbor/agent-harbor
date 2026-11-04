@@ -4,6 +4,9 @@
 
 """Exercise the real x64 portable selector, Nix wrapper and derivation closures.
 
+The Linux CLI stager's Background Process selection is checked the same way,
+for x64 and arm64 (BPP-M2).
+
 An isolated, genuinely committed Git snapshot includes the current working-tree
 changes and the exact platform gitlink/checkout. No source revision, Nix command,
 derivation, channel-bearing Cargo graph or recipe is mocked. Inspection uses the
@@ -152,6 +155,44 @@ def clean_recipe_and_closures(h):
     assert not h.git("status", "--porcelain").stdout, "evaluation changed the committed source/lock"
 
 
+HELPER_STAGER = "scripts/stage-linux-cli-binaries.sh"
+HELPER_OUTPUT = "ah-background-portable"
+
+
+def helper_selection(h, architecture, channel=None):
+    """The Background Process output the real Linux CLI stager selects."""
+    environment = h.environment.copy()
+    if channel is not None:
+        environment["AH_BUILD_CHANNEL"] = channel
+    output = h.run(["bash", HELPER_STAGER, architecture, "--print-derivation"], env=environment).stdout
+    records = [line.split("\t") for line in output.splitlines() if line.startswith(HELPER_OUTPUT)]
+    assert len(records) == 1 and len(records[0]) == 2, "the stager must select exactly one helper output"
+    attribute, derivation = records[0]
+    assert derivation.startswith("/nix/store/") and derivation.endswith(".drv")
+    return attribute, derivation
+
+
+def background_helper_follows_channel(h):
+    # BPP-M2: build-cli-linux-{x64,arm64} stage the portable Background Process
+    # beside the BPP-M2c CLI outputs, so a release installer must not bundle a
+    # dev-channel helper. The closure check reads .drv files only, so the
+    # arm64 selection is checked here too, although this host cannot build it.
+    for architecture in ("x64", "arm64"):
+        attribute, derivation = helper_selection(h, architecture, "release")
+        assert attribute == HELPER_OUTPUT + "-release"
+        h.check_closure(f"{attribute} ({architecture})", derivation, "release")
+        dev_attribute, dev_derivation = helper_selection(h, architecture)
+        assert dev_attribute == HELPER_OUTPUT
+        assert helper_selection(h, architecture, "dev") == (dev_attribute, dev_derivation), "default dev selection changed"
+        h.check_closure(f"{dev_attribute} ({architecture})", dev_derivation, "dev")
+    with h.changed(HELPER_STAGER, lambda source: source.replace("channel_suffix=-release", "channel_suffix=", 1)):
+        attribute, derivation = helper_selection(h, "x64", "release")
+        assert attribute == HELPER_OUTPUT
+        failure = h.check_closure(attribute, derivation, "release", expected=1)
+        assert "a release output must build it with AH_BUILD_CHANNEL=release" in failure.stdout
+    assert not h.git("status", "--porcelain").stdout, "evaluation changed the committed source/lock"
+
+
 def rejects_old_dev_selection(h):
     with h.changed(SELECTOR, lambda source: source.replace("suffix=-release", "suffix=", 1)):
         selected = h.records(h.inspect("release").stdout)
@@ -219,7 +260,8 @@ def main():
     log_root = Path(os.environ.get("AH_TEST_LOG_DIR", ROOT / ".result/test-logs"))
     log_root.mkdir(parents=True, exist_ok=True)
     logs = Path(tempfile.mkdtemp(prefix="electron-linux-release-channels-", dir=log_root))
-    cases = (clean_recipe_and_closures, rejects_old_dev_selection, rejects_unwritten_override,
+    cases = (clean_recipe_and_closures, background_helper_follows_channel, rejects_old_dev_selection,
+             rejects_unwritten_override,
              rejects_dirty_tree, rejects_missing_revision, rejects_dirty_platform, rejects_wrong_platform_nar,
              rejects_invalid_channel)
     with tempfile.TemporaryDirectory(prefix="bpp-linux-channels-") as temporary:

@@ -89,6 +89,12 @@ pub static SNAPSHOT_MANAGEMENT_MODE: crate::view_model::input::InputMinorMode =
         KeyboardOperation::DismissOverlay,
     ]);
 
+/// What the status row says after a moment jump lands on the oldest held line
+/// because the moment's own line has dropped off the top of the scrollback
+/// (`specs/ah-agent-record.md` §7.7). A jump never lands there silently.
+pub const DROPPED_MOMENT_NOTICE: &str =
+    "this moment's output is no longer held; showing the oldest line kept";
+
 /// Deep-link navigation intent produced by activating a status-bar indicator.
 ///
 /// The Analytics session view itself is delivered by Session-Analytics M5; this
@@ -174,12 +180,17 @@ pub fn switch_to_dashboard_window() {
     let socket = ah_mux::tmux::resolve_tmux_socket();
     // Build the switch command with explicit client discovery via list-clients.
     let cmd = build_dashboard_switch_command(&socket);
-    let _ = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(&cmd)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    // Not waited for here, so the viewer never blocks on tmux; dropping the
+    // handle hands the shell to a reaper thread, so it does not stay a zombie
+    // of the viewer once the switch is done (`specs/Auto-Daemonization.md`
+    // § "Reaping what a long-lived process spawns").
+    let _ = ah_proc_contain::ReapOnDrop::spawn(
+        std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&cmd)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()),
+    );
 }
 
 /// Synchronous variant of [`switch_to_dashboard_window`].
@@ -421,13 +432,20 @@ pub struct SessionViewerViewModel {
     /// This represents an absolute line position in the complete terminal output history,
     /// using the same coordinate system as snapshot positioning (LineIndex).
     ///
-    /// When lines scroll out of memory, scroll_offset may need adjustment to stay within
-    /// the currently available content range, but the LineIndex type ensures type safety
-    /// and clear reasoning about absolute positioning.
+    /// Every line position the viewer computes (this offset, the display
+    /// structure's spans, the scroll indicator, the click-to-open line map) is
+    /// in this absolute numbering; only `TerminalState` converts to in-memory
+    /// indices when it reads a line. Once the recorder's scrollback passes its
+    /// cap, lines drop off the top: the count of lines held stops growing while
+    /// absolute indices keep advancing (`specs/ah-agent-record.md` §7.7).
     ///
-    /// Valid range: LineIndex(0) <= scroll_offset <= LineIndex(max(0, total_rows_in_memory - viewport_height))
-    /// When scroll_offset = LineIndex(0), the oldest available line is at the top of the viewport.
-    /// When scroll_offset = LineIndex(total_rows_in_memory - viewport_height), the newest lines are visible.
+    /// Valid range: `first_held_line() <= scroll_offset <= first_held_line() +
+    /// max(0, lines_in_memory - viewport_height)`, where [`Self::first_held_line`] is the
+    /// absolute index of the oldest line still in memory (0 until the cap is
+    /// reached). At the lower bound the oldest held line is at the top of the
+    /// viewport; at the upper bound the newest lines are visible. Callers may
+    /// store a value below the lower bound (e.g. `LineIndex(0)` for "the top");
+    /// [`Self::get_display_structure`] clamps it.
     pub scroll_offset: LineIndex,
     pub auto_follow: bool,
     /// True when `auto_follow` was disabled specifically by tmux wheel scrolling
@@ -503,6 +521,21 @@ pub struct SessionViewerViewModel {
     /// The live recorder's status-row additions (leader caption, leader-mode
     /// followers, inbox segment); `None` elsewhere.
     pub live_status: Option<LiveStatusRow>,
+
+    /// The live recorder's relay notice (`specs/ah-agent-record.md` § "Relay
+    /// guarantees"), e.g. `agent not reading input (12.0 KiB held)`, shown at
+    /// the left of the status row while the relay is degraded. `None` otherwise.
+    pub relay_notice: Option<String>,
+
+    /// The dropped-moment notice ([`DROPPED_MOMENT_NOTICE`]) while the last
+    /// moment jump landed on the oldest held line in place of a moment whose
+    /// line has dropped off (`specs/ah-agent-record.md` §7.7). Transient like
+    /// the exit confirmation: the next key clears it on every path a key
+    /// takes (`handle_key_event`, the live recorder's `run_operation`,
+    /// `handle_instruction_key`, closing the overlay, `refocus_on_agent_input`
+    /// before input written to the agent), as does a wheel scroll; the next
+    /// jump sets it again or clears it. `None` otherwise.
+    moment_notice: Option<&'static str>,
 
     /// Terminal file-link source map (Session-Viewer-UI-Extensions M5): the
     /// `SPAN_TERMINAL` [`LinkSpan`]s produced by the executor's eager resolver
@@ -678,6 +711,8 @@ impl SessionViewerViewModel {
             show_switch_affordance: false,
             switch_affordance_label: String::new(),
             live_status: None,
+            relay_notice: None,
+            moment_notice: None,
             link_spans: Vec::new(),
             click_to_open_enabled: false,
             last_terminal_area: ratatui::layout::Rect::default(),
@@ -978,6 +1013,10 @@ impl SessionViewerViewModel {
     /// Clear the task entry overlay contents without modifying the underlying model
     pub fn clear_task_entry_overlay(&mut self) {
         self.task_entry_visible = false;
+        // The dropped-moment notice belongs to the jump that opened the
+        // overlay; closing it (the recorder's `Esc`, a launched task) is the
+        // next key.
+        self.moment_notice = None;
     }
 
     /// Check if the session is in live recording mode
@@ -1074,6 +1113,10 @@ impl SessionViewerViewModel {
 
     /// Handle keyboard events
     fn handle_key_event(&mut self, key: KeyEvent) -> Vec<super::Msg> {
+        // The dropped-moment notice lasts until the next key; a key that jumps
+        // to another moment sets it again if that moment has dropped off too.
+        self.moment_notice = None;
+
         // The recorded-changes management modal captures all input while open.
         if self.changes_modal.is_some() {
             return self.handle_changes_modal_key(key);
@@ -1324,6 +1367,10 @@ impl SessionViewerViewModel {
     /// (`specs/ah-agent-record.md` §6.0.5). Operations the viewer has no
     /// handling for do nothing.
     pub fn run_operation(&mut self, operation: KeyboardOperation) -> Vec<super::Msg> {
+        // The live recorder runs its leader commands here without
+        // `handle_key_event`; the dropped-moment notice lasts until the next
+        // one, and a moment jump sets it again.
+        self.moment_notice = None;
         match operation {
             KeyboardOperation::MoveToNextSnapshot | KeyboardOperation::MoveToNextLine => {
                 debug!(operation = ?operation, "Resolved keyboard operation in session viewer");
@@ -1353,7 +1400,7 @@ impl SessionViewerViewModel {
             }
             KeyboardOperation::MoveToBeginningOfDocument => {
                 debug!(operation = ?operation, "Resolved keyboard operation in session viewer");
-                self.scroll_offset = LineIndex(0);
+                self.scroll_offset = LineIndex(self.first_held_line());
                 self.auto_follow = false;
                 self.auto_follow_suspended_by_wheel = false;
                 return vec![];
@@ -1444,6 +1491,7 @@ impl SessionViewerViewModel {
     }
 
     fn handle_mouse_scroll_up(&mut self) -> Vec<super::Msg> {
+        self.moment_notice = None;
         // Scroll up by 3 lines (typical mouse wheel scroll amount)
         let viewport_height = self.display_rows() as usize;
         let total_lines = self.total_rows();
@@ -1478,6 +1526,7 @@ impl SessionViewerViewModel {
     }
 
     fn handle_mouse_scroll_down(&mut self) -> Vec<super::Msg> {
+        self.moment_notice = None;
         // Scroll down by 3 lines (typical mouse wheel scroll amount)
         let viewport_height = self.display_rows() as usize;
 
@@ -1621,10 +1670,15 @@ impl SessionViewerViewModel {
     fn land_on_moment(&mut self, moment: &Snapshot) {
         if self.moment_source.is_rpc() && moment.anchor_byte < self.earliest_buffered_byte {
             self.pending_seek = Some(moment.clone());
+            self.moment_notice = None;
         } else {
             self.scrub_grid = None;
             self.pending_seek = None;
             self.scroll_to_snapshot(moment);
+            // A moment whose line has dropped off the top lands on the oldest
+            // held line (`scroll_to_snapshot` clamps there); say so (§7.7).
+            self.moment_notice =
+                (moment.line.as_usize() < self.first_held_line()).then_some(DROPPED_MOMENT_NOTICE);
         }
     }
 
@@ -1682,8 +1736,12 @@ impl SessionViewerViewModel {
             target_line.saturating_sub(available_height_for_content / 2)
         };
 
-        self.scroll_offset =
-            LineIndex(target_scroll.min(self.total_rows().saturating_sub(viewport_height)));
+        // A moment older than the oldest held line lands on the oldest held line.
+        self.scroll_offset = LineIndex(
+            target_scroll
+                .min(self.total_rows().saturating_sub(viewport_height))
+                .max(self.first_held_line()),
+        );
         self.auto_follow = false;
         self.auto_follow_suspended_by_wheel = false;
     }
@@ -1759,12 +1817,23 @@ impl SessionViewerViewModel {
         self.snapshot_footprint.total_nominal_bytes
     }
 
-    /// Actual number of terminal content lines in memory (unpadded).
+    /// Number of terminal content lines the session has output (unpadded),
+    /// including any that have dropped off the top of the scrollback: one past
+    /// the absolute index of the newest line.
     ///
     /// Unlike [`total_rows`](Self::total_rows), this does not pad up to the
     /// terminal height, so it reflects whether the content is really scrollable.
+    /// It keeps counting once the scrollback passes its cap, which is what the
+    /// scroll indicator's `N/N` shows (`specs/ah-agent-record.md` §6, §7.7).
     fn content_lines(&self) -> usize {
-        self.recording_terminal_state.borrow().total_output_lines_in_memory()
+        self.recording_terminal_state.borrow().total_output_lines()
+    }
+
+    /// The absolute index of the oldest line still held in memory: the number
+    /// of lines that have dropped off the top of the scrollback (0 until the
+    /// scrollback cap is reached). No viewport may start above it.
+    pub fn first_held_line(&self) -> usize {
+        self.recording_terminal_state.borrow().first_line_index_in_memory().as_usize()
     }
 
     /// The 1-based number of the last content line currently visible.
@@ -1895,6 +1964,13 @@ impl SessionViewerViewModel {
         self.status_bar.error_message = message;
     }
 
+    /// The dropped-moment notice the status row shows after a moment jump
+    /// landed on the oldest held line in place of a moment whose line has
+    /// dropped off the scrollback (`specs/ah-agent-record.md` §7.7).
+    pub fn moment_notice(&self) -> Option<&'static str> {
+        self.moment_notice
+    }
+
     /// Set status message
     pub fn set_status_message(&mut self, message: Option<String>) {
         self.status_bar.status_message = message;
@@ -1948,26 +2024,40 @@ impl SessionViewerViewModel {
         self.search_state = None;
     }
 
-    /// Current number of terminal rows in scrollback
+    /// One past the absolute index of the newest terminal row, in the same
+    /// numbering as [`Self::scroll_offset`]: the rows held in memory (padded up
+    /// to the terminal height) after the rows that have dropped off the top.
     pub fn total_rows(&self) -> usize {
-        let lines_in_memory = self.recording_terminal_state.borrow().total_output_lines_in_memory();
+        let state = self.recording_terminal_state.borrow();
+        let first_held = state.first_line_index_in_memory().as_usize();
         // For empty terminals, we conceptually have terminal_height worth of empty lines
-        lines_in_memory.max(self.terminal_rows as usize)
+        first_held + state.total_output_lines_in_memory().max(self.terminal_rows as usize)
     }
 
-    /// Clamp `scroll_offset` to the valid range `[0, max_scroll]`.
+    /// The valid range of the absolute scroll offset for a `viewport`-tall
+    /// window: from the oldest held line to the newest full window, which
+    /// collapses to the oldest held line when the content fits on one screen.
+    fn scroll_bounds(&self, viewport: usize) -> (usize, usize) {
+        let state = self.recording_terminal_state.borrow();
+        let first_held = state.first_line_index_in_memory().as_usize();
+        let max_scroll = first_held + state.total_output_lines_in_memory().saturating_sub(viewport);
+        (first_held, max_scroll)
+    }
+
+    /// Clamp `scroll_offset` to the valid range `[first_held_line, max_scroll]`.
     ///
-    /// The maximum scroll position is `total_content_lines - viewport_height`,
-    /// clamped to zero when content fits within a single screen. This helper
-    /// is called after every scroll-up operation and from `get_display_structure`
-    /// to repair stale offsets caused by content shrinking (e.g. Codex full-screen
-    /// redraws that reduce frame scrollback).
+    /// The maximum scroll position is the newest full window
+    /// (`first_held_line + lines_in_memory - viewport_height`), and the
+    /// minimum is the oldest line still held. This helper is called after
+    /// every scroll-up operation and from `get_display_structure` to repair
+    /// stale offsets caused by content shrinking (e.g. Codex full-screen
+    /// redraws that reduce frame scrollback) or by lines dropping off the top
+    /// of a full scrollback.
     fn clamp_scroll_offset(&mut self) {
-        let viewport = self.display_rows() as usize;
-        let content = self.recording_terminal_state.borrow().total_output_lines_in_memory();
-        let max_scroll = content.saturating_sub(viewport);
-        if self.scroll_offset.as_usize() > max_scroll {
-            self.scroll_offset = LineIndex(max_scroll);
+        let (min_scroll, max_scroll) = self.scroll_bounds(self.display_rows() as usize);
+        let clamped = self.scroll_offset.as_usize().clamp(min_scroll, max_scroll);
+        if clamped != self.scroll_offset.as_usize() {
+            self.scroll_offset = LineIndex(clamped);
         }
     }
 
@@ -2009,28 +2099,36 @@ impl SessionViewerViewModel {
     /// When task_entry is visible but not in the visible range, before_task_entry and after_task_entry are empty.
     pub fn get_display_structure(&mut self) -> DisplayStructure {
         let viewport_height = self.display_rows() as usize;
+        let (min_scroll, max_scroll) = self.scroll_bounds(viewport_height);
 
         let recording_state = self.recording_terminal_state.borrow();
         let total_lines_in_memory = recording_state.total_output_lines_in_memory();
 
+        // Every line position below is absolute (`LineIndex`), the numbering
+        // the view reads lines back in: the held lines start at `min_scroll`,
+        // the number of lines that have dropped off the top of the scrollback.
+        // Picking the window from the in-memory count instead froze the viewer
+        // once the scrollback passed its cap, because that count stops growing
+        // (`specs/ah-agent-record.md` §7.7).
+        //
         // Total lines for display: use the actual content size, padded to fill
         // the viewport when content is shorter than one screen. Never inflate
         // beyond content bounds — the old formula
         //   (scroll_offset + viewport_height).max(total_lines_in_memory)
         // created phantom lines that caused overscroll.
-        let total_lines = total_lines_in_memory.max(viewport_height);
+        let total_lines = min_scroll + total_lines_in_memory.max(viewport_height);
 
         // Compute effective scroll offset, clamped to valid content bounds.
         // Also repair the stored scroll_offset when it has become stale due to
         // content shrinking (e.g. Codex full-screen redraws that reduce frame
-        // scrollback). Without this, subsequent scroll operations would start
-        // from the stale position and the viewport would appear frozen.
-        let max_scroll = total_lines_in_memory.saturating_sub(viewport_height);
+        // scrollback) or lines dropping off the top. Without this, subsequent
+        // scroll operations would start from the stale position and the
+        // viewport would appear frozen.
         let effective_scroll_offset = if self.auto_follow && !self.task_entry_visible {
             // Auto-follow: show the last viewport_height lines
             total_lines.saturating_sub(viewport_height)
         } else {
-            let clamped = self.scroll_offset.as_usize().min(max_scroll);
+            let clamped = self.scroll_offset.as_usize().clamp(min_scroll, max_scroll);
             if clamped != self.scroll_offset.as_usize() {
                 self.scroll_offset = LineIndex(clamped);
             }
@@ -2160,6 +2258,9 @@ impl SessionViewerViewModel {
         if !self.task_entry_visible {
             return false;
         }
+        // A key in the overlay is the next key for the dropped-moment notice;
+        // its moment keys set it again if they land on a dropped moment.
+        self.moment_notice = None;
 
         struct NoOpAutocompleteManager;
         impl AutocompleteManager for NoOpAutocompleteManager {
@@ -2259,6 +2360,9 @@ impl SessionViewerViewModel {
     /// so `total_rows()` may not increase. Without this refocus, the user can type while scrolled
     /// up and never see their own input until they manually return to the bottom.
     pub fn refocus_on_agent_input(&mut self) {
+        // Input written to the agent ends the dropped-moment notice: the user
+        // has moved on, and the window is about to leave the oldest held line.
+        self.moment_notice = None;
         if self.session_mode != SessionViewerMode::LiveRecording {
             return;
         }

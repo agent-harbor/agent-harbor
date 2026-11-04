@@ -786,6 +786,7 @@ name = "ah-account-limits-hub"
 version = "0.6.16"
 dependencies = [
  "ah-account-limits",
+ "ah-config-types",
  "ah-local-db",
  "ah-rest-api-contract",
  "ah-rest-client",
@@ -863,6 +864,17 @@ dependencies = [
  "serde_json",
  "thiserror 1.0.69",
  "tokio",
+]
+
+[[package]]
+name = "ah-agent-activity"
+version = "0.6.16"
+dependencies = [
+ "ah-credentials",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -3150,6 +3162,7 @@ dependencies = [
  "ah-local-db",
  "ah-mcp-egress",
  "ah-platform-api",
+ "ah-third-party-sinks",
  "ah-transparency-log",
  "ah-vault-sync",
  "async-trait",
@@ -3618,11 +3631,13 @@ dependencies = [
  "ah-account-limits",
  "ah-account-limits-hub",
  "ah-acp-bridge",
+ "ah-agent-activity",
  "ah-agents",
  "ah-ampa-manifest",
  "ah-ampa-placement",
  "ah-analytics",
  "ah-auth",
+ "ah-authenticator",
  "ah-bot-manager",
  "ah-breakage-report",
  "ah-cli",
@@ -3681,6 +3696,7 @@ dependencies = [
  "ah-sudo-broker",
  "ah-test-paths",
  "ah-test-process-tree",
+ "ah-third-party-sinks",
  "ah-user-presence",
  "ah-vault",
  "ah-vm",
@@ -3697,6 +3713,7 @@ dependencies = [
  "cfdkim",
  "chrono",
  "ci-skip-tracker",
+ "ciborium",
  "clap",
  "config-core",
  "dashmap 6.2.1",
@@ -4049,6 +4066,7 @@ dependencies = [
 name = "ah-server"
 version = "0.6.16"
 dependencies = [
+ "ah-activation-store",
  "ah-config-types",
  "ah-connectivity",
  "ah-core",
@@ -4057,12 +4075,14 @@ dependencies = [
  "ah-ipc",
  "ah-local-db",
  "ah-passthrough-protocol",
+ "ah-proc-contain",
  "ah-proc-inspect",
  "ah-recorder",
  "ah-rest-api-contract",
  "ah-rest-client",
  "ah-rest-server",
  "ah-server",
+ "ah-test-process-tree",
  "ah-vault-sync-client",
  "anyhow",
  "async-trait",
@@ -4072,15 +4092,18 @@ dependencies = [
  "dirs 5.0.1",
  "fs2",
  "futures-util",
+ "hex",
  "hyper-util",
  "libc",
  "quinn",
+ "rand_core 0.6.4",
  "rcgen",
  "reqwest 0.12.28",
  "rustls 0.23.40",
  "serde",
  "serde_json",
  "serial_test",
+ "sha2 0.10.9",
  "sysinfo",
  "tempfile",
  "tokio",
@@ -4276,6 +4299,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-third-party-sinks"
+version = "0.6.16"
+dependencies = [
+ "ah-config-types",
+ "sha2 0.10.9",
+ "tempfile",
+]
+
+[[package]]
 name = "ah-transparency-log"
 version = "0.6.16"
 dependencies = [
@@ -4292,6 +4324,7 @@ dependencies = [
  "ah-account-limits-hub",
  "ah-acp-bridge",
  "ah-activation-store",
+ "ah-agent-activity",
  "ah-agents",
  "ah-analytics",
  "ah-client-api",
@@ -4323,6 +4356,7 @@ dependencies = [
  "ah-scenario-format",
  "ah-server",
  "ah-sudo-broker",
+ "ah-test-process-tree",
  "ah-test-scenarios",
  "ah-tui-multiplexer",
  "ah-workflows",
@@ -4580,7 +4614,9 @@ dependencies = [
 name = "ah-vm-recipe"
 version = "0.6.16"
 dependencies = [
+ "ah-proc-contain",
  "ah-source-snapshot",
+ "ah-test-process-tree",
  "ah-vm",
  "anyhow",
  "chrono",
@@ -12322,6 +12358,7 @@ dependencies = [
  "ah-scenario-format",
  "ah-static-inject",
  "ah-test-paths",
+ "ah-third-party-sinks",
  "aho-corasick",
  "amp-poc-backend",
  "anthropic-ai-sdk",

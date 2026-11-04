@@ -1509,3 +1509,27 @@ grok sessions list
 - [OpenCode.md](OpenCode.md) — reference ACP-first integration spec
 - Bundled docs: `~/.grok/docs/user-guide/{02-authentication,07-mcp-servers,10-hooks,14-headless-mode,17-sessions}.md`
 - xAI API keys: <https://console.x.ai>
+
+## Live-upgrade declaration
+
+The per-agent part of [Live-Upgrades.md § Session Activity, Checkpoints and Restart Capture](../Live-Upgrades.md#session-activity-checkpoints-and-restart-capture)
+(fields defined in its § Per-agent declarations). "Verified" means observed on
+real traffic; "assumption" means not yet observed, to be verified by LU-M5
+with the version probe and tests that `RecoveryCapability`
+([Agent-Session-Supervision.md §6](../Agent-Session-Supervision.md#6-versioned-recovery-capability-contract))
+records for each version range.
+
+| Field              | Declaration                                                                                                                                                                |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `resume`           | `grok --resume <id>`; the id is the session's UUIDv7 directory under `$GROK_HOME/sessions/` (§ Session continuation). Verified in code (`session_forker.rs`).              |
+| `quit`             | assumption: `/exit`.                                                                                                                                                       |
+| `idle_prompt`      | assumption.                                                                                                                                                                |
+| `turn_end_report`  | `Stop` / `StopFailure` / `StopCancelled` hooks → `ah agent turn-boundary ended` (in code; not observed in this work).                                                      |
+| `sub_agent_report` | assumption: none.                                                                                                                                                          |
+| `background_store` | assumption: none beyond the process tree.                                                                                                                                  |
+| `watcher_classes`  | assumption: as the generic relay rules.                                                                                                                                    |
+| `rearm`            | measured on 1.0.70 in the lab: a killed turn left no background process, so nothing was re-armed; the resumed turn is reported as failed with committed tool results kept. |
+| `resume_behavior`  | measured on 1.0.70 in the lab (mock LLM): after a checkpoint stop and after a mid-turn stop, grok --resume made no request in 40 to 45 s, so it starts no turn by itself.  |
+| `draft`            | assumption: read from the input line on screen.                                                                                                                            |
+| `quirks`           | no `AH_GROK_BINARY` override, so the pending-upgrade check resolves it from the search path only.                                                                          |
+| `tested_versions`  | 1.0.70 (resume_behavior measured in the lab).                                                                                                                              |

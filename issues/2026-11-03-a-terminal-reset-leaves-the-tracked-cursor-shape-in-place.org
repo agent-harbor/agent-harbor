@@ -1,0 +1,78 @@
+#+TITLE: A full terminal reset (RIS, ESC c) leaves the tracked cursor shape in place
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-03
+  :observed_in: agent-harbor bf918f933b (agents; DECSCUSR tracking landed in 72b0f9caac), tmux 3.6a
+  :area: crates/ah-recorder/src/terminal_state.rs (TermCallbacks), crates/ah-mux-ah/src/terminal_state.rs (TermCallbacks), the vt100 fork (Screen::ris)
+  :END:
+
+  Left open by
+  [[file:2026-11-03-the-live-viewer-shows-the-cursor-away-from-the-agents-input-line.org][the live viewer's misplaced cursor]]
+  (Finding E).
+
+* Observed
+
+  Both terminal states track the program's DECSCUSR shape from the vt100
+  parser's =unhandled_csi= callback, and reset it on DECSTR (=CSI ! p=).
+  The parser performs a full reset (RIS, =ESC c=) itself, without a
+  callback, so the shape selected before it stays tracked:
+
+  | Bytes fed                                   | Position, visibility after | Shape after                      |
+  |---------------------------------------------+----------------------------+----------------------------------|
+  | =ESC[11;5H ESC[?25l ESC[4 q=, then =ESC c= | 0,0 shown (reset)          | *4, steady underline (kept)*      |
+
+  for =ah_recorder::TerminalState::program_cursor= and for
+  =ah_mux_ah::terminal_state::TerminalState::pane_cursor= alike.
+
+  Reproducer: =crates/ah-tui/tests/live_recorder_cursor_followups.rs=
+  =a_terminal_reset_restores_the_default_cursor_shape=, a known failure
+  (passes today, with both violations in its log).
+
+  The same in tmux, through the recorder, with exact steps:
+
+  1. A private tmux server, =TMUX= unset: =tmux -S <tmpdir>/s -f /dev/null
+     new-session -d -s rec -x 100 -y 30 "<isolated env> ah agent record
+     --out-file <tmpdir>/s.ahr -- bash ris-agent.sh"= (the isolated env sets
+     HOME, AH_HOME, XDG_CACHE_HOME, XDG_RUNTIME_DIR, AH_SOCKET_DIR,
+     AH_LOG_FILE and =AH_REST_PORT=0=), and a session =direct= running
+     =bash ris-agent.sh= itself.
+  2. The stand-in =ris-agent.sh= (raw mode) prints =ESC[2J ESC[H RIS-AGENT
+     READY ESC[11;3H "> " ESC[4 q ESC[11;5H=; on =Ctrl-R= it prints =ESC c=
+     and then =ESC[2;1H "> " ESC[2;3H=, selecting no shape.
+  3. =tmux display -p -t <session>
+     '#{cursor_x},#{cursor_y},#{cursor_flag},#{cursor_shape}'= before and
+     after =tmux send-keys C-r=:
+
+  | Pane               | Before     | After RIS                          |
+  |--------------------+------------+------------------------------------|
+  | direct (tmux 3.6a) | 4,10,1,underline | 2,1,1,underline              |
+  | recorder           | 4,10,1,underline | 2,1,1,underline              |
+
+  So under tmux 3.6a the recorder agrees with the direct pane: tmux itself
+  keeps the shape across RIS. The defect is against the reset's
+  definition (a full reset returns the terminal to its power-on state,
+  which includes the default cursor shape), and would show under a
+  terminal that resets the shape on RIS.
+
+* Expected
+
+  A full reset restores the default shape (=CSI 0 SP q=) in the tracked
+  state, as DECSTR already does (=specs/ah-agent-record.md= §6.0.6
+  CUR-AREQ1). *Undecided:* whether the viewer should follow RIS's
+  definition or what tmux does; the spec does not say. The reproducer
+  asserts the former; if the decision is tmux's behaviour, record it in
+  CUR-AREQ1 and turn the case into a regression test of that instead.
+
+* Cause
+
+  =vt100::Screen::ris= (=ESC c= in =perform.rs='s =esc_dispatch=) resets
+  the screen without calling any =Callbacks= method, and
+  =TermFeatures::cursor_shape= lives outside the screen.
+
+* Fix (suggested)
+
+  Notice RIS where the PTY data is scanned (=TerminalState::process_data=
+  already scans for DEC private modes) or add a callback to the vt100 fork,
+  and reset =cursor_shape= in both terminal states.
