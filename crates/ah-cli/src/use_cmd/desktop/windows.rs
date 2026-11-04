@@ -26,8 +26,11 @@
 
 #![allow(clippy::disallowed_methods)] // CLI command intentionally prints to stdout
 
+use ah_core::desktop_input::DesktopOp;
 use anyhow::Result;
 use clap::Args;
+
+use ah_domain_types::desktop_protocol::WindowInfo;
 
 #[derive(Args, Clone, Debug)]
 pub struct WindowsArgs {
@@ -49,11 +52,46 @@ pub struct WindowsArgs {
 }
 
 impl WindowsArgs {
+    /// Print the listing in the verb's two formats. Shared by the direct and
+    /// the daemon-routed paths, so both print the same text.
+    fn print(&self, windows: &[WindowInfo]) -> Result<()> {
+        if self.json {
+            println!("{}", serde_json::to_string_pretty(windows)?);
+        } else if windows.is_empty() {
+            println!("No matching windows found.");
+        } else {
+            for window in windows {
+                let focus_marker = if window.focused { " *focused*" } else { "" };
+                let document =
+                    window.document.as_deref().map(|doc| format!(" [{doc}]")).unwrap_or_default();
+                println!(
+                    "{}: \"{}\"{}{}",
+                    window.app, window.title, document, focus_marker
+                );
+            }
+            println!("\n{} window(s) found.", windows.len());
+        }
+        Ok(())
+    }
+
     pub async fn run(self) -> Result<()> {
         // GuiAssert desktop substrate (GA3): an explicit selection routes this
         // verb through the binding and never falls back to the native path.
         if let Some(ga) = super::substrate::binding()? {
             return super::substrate::run_windows(&ga, &self).await;
+        }
+        // GA7 / DMI-AREQ1: the daemon enumerates the windows under its own grant.
+        if super::daemon_input::routed() {
+            let windows: Vec<WindowInfo> = super::daemon_input::perform_data(
+                DesktopOp::Windows {
+                    app: self.app.clone(),
+                    focused: self.focused,
+                    workspace: self.workspace.clone(),
+                },
+                "the window list",
+            )
+            .await?;
+            return self.print(&windows);
         }
         #[cfg(target_os = "macos")]
         {
@@ -71,27 +109,7 @@ impl WindowsArgs {
                 self.workspace.as_deref(),
             )
             .await?;
-
-            if self.json {
-                println!("{}", serde_json::to_string_pretty(&windows)?);
-            } else if windows.is_empty() {
-                println!("No matching windows found.");
-            } else {
-                for window in &windows {
-                    let focus_marker = if window.focused { " *focused*" } else { "" };
-                    let document = window
-                        .document
-                        .as_deref()
-                        .map(|doc| format!(" [{doc}]"))
-                        .unwrap_or_default();
-                    println!(
-                        "{}: \"{}\"{}{}",
-                        window.app, window.title, document, focus_marker
-                    );
-                }
-                println!("\n{} window(s) found.", windows.len());
-            }
-            return Ok(());
+            return self.print(&windows);
         }
 
         #[cfg(not(target_os = "macos"))]

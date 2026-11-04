@@ -2961,9 +2961,20 @@ impl AgentLaunch {
         // The same session facts the detached registration writes, for the
         // row a recorded foreground launch registers itself.
         let launch_session = work.launch_session();
-        crate::detach::run_detachable(
+        // A recorded launch a terminal shows becomes its viewer: the agent runs
+        // in a detached runner, and this process only draws it (Live-Upgrades
+        // LU-M3). Anything else keeps the in-process recorder it always had.
+        let view = cfg!(unix)
+            && !self.common.no_record
+            && !self
+                .common
+                .recording_headless(crate::common_agent_flags::viewer_terminal_available());
+        crate::detach::run_detachable_or_view(
             work,
-            self.run_in_this_process(launch_session, resolved_priority),
+            view,
+            // Boxed: the body's future is large, and inlining it into `run`
+            // overflows the entrypoint stack in debug builds.
+            Box::pin(self.run_in_this_process(launch_session, resolved_priority)),
         )
         .await
     }

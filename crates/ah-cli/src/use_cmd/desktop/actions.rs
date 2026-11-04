@@ -505,6 +505,28 @@ impl DoActionArgs {
         if let Some(ga) = super::substrate::binding()? {
             return super::substrate::run_action(&ga, &self).await;
         }
+        // GA7 / DMI-AREQ1: the daemon performs the accessibility action under its
+        // own grant. The value is typed text for the audit log, so only its
+        // length is recorded there.
+        if super::daemon_input::routed() {
+            super::daemon_input::perform(ah_core::desktop_input::DesktopOp::Action {
+                target: ah_core::desktop_input::Target {
+                    session: self.session.clone(),
+                    force_new: self.new_session,
+                    endpoint: self.endpoint.clone(),
+                },
+                app: self.app.clone(),
+                path: self.path.clone(),
+                action: self.action.clone(),
+                value: self.value.clone(),
+            })
+            .await?;
+            return report_local_ok(
+                "desktop_do_action",
+                self.json,
+                &format!("performed {} on {}", self.action, self.path),
+            );
+        }
         #[cfg(target_os = "macos")]
         {
             super::provider::perform_action(
@@ -724,6 +746,24 @@ impl FocusArgs {
         // verb through the binding and never falls back to the native path.
         if let Some(ga) = super::substrate::binding()? {
             return super::substrate::run_focus(&ga, &self).await;
+        }
+        // GA7 / DMI-AREQ1: the daemon moves keyboard focus under its own grant.
+        if super::daemon_input::routed() {
+            super::daemon_input::perform(ah_core::desktop_input::DesktopOp::Focus {
+                target: ah_core::desktop_input::Target {
+                    session: self.session.clone(),
+                    force_new: self.new_session,
+                    endpoint: self.endpoint.clone(),
+                },
+                app: self.app.clone(),
+                path: self.path.clone(),
+            })
+            .await?;
+            return report_local_ok(
+                "desktop_focus",
+                self.json,
+                &format!("focused {}", self.path),
+            );
         }
         #[cfg(target_os = "macos")]
         {
