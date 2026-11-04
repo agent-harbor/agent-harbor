@@ -1004,7 +1004,7 @@ test-rust-rerun-failed *args: build-rust-test-binaries
 [positional-arguments]
 test-rust *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driver
     status=0; \
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}}'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status' || status=$?; \
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" AH_TEST_OUTER_CARGO_SELECTION="{{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}}'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status' || status=$?; \
     if [ "$#" -eq 0 ]; then \
       just test-platform || status=$?; \
     else \
@@ -1058,7 +1058,7 @@ test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries build-lo
     if [ "$package_selected" -eq 1 ]; then \
       selector=''; \
     fi; \
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} '"$selector"' --profile single'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status' || status=$?; \
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" AH_TEST_OUTER_CARGO_SELECTION="'"$selector"'" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} '"$selector"' --profile single'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status' || status=$?; \
     if [ "$status" -eq 4 ] && [ "$package_selected" -eq 0 ] && [ -f "{{commercial-manifest}}" ]; then \
       echo "No match in this workspace — retrying in the commercial platform workspace..."; \
       status=0; \
@@ -2263,7 +2263,7 @@ test-tui-integration *args: build-rust-test-binaries
 # Run Rust tests with verbose output
 [positional-arguments]
 test-rust-verbose *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driver
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --verbose'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" AH_TEST_OUTER_CARGO_SELECTION="{{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --verbose'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
 
 # Run Rust tests with sharding (for CI parallelization)
 # Usage: just test-rust-shard <shard> <total>
@@ -2273,7 +2273,7 @@ test-rust-verbose *args: clean-ci-skipped-tests build-rust-test-binaries build-l
 # `ah review`, which runs the compiled ah-lib loop.
 [positional-arguments]
 test-rust-shard shard total *args: build-rust-test-binaries build-loop-driver
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --partition hash:{{shard}}/{{total}}'"$(shift 2; {{quote-args}})"
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" AH_TEST_OUTER_CARGO_SELECTION="{{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --partition hash:{{shard}}/{{total}}'"$(shift 2; {{quote-args}})"
 
 # Run the library-unit baseline used by generic PR workers. The complete
 # workspace suite also contains real-agent, VM, remote-SSH, editor, and
@@ -2491,6 +2491,24 @@ test-shf-m14-webui-e2e *args: webui-build-libs webui-build-csr
         AH_WEBUI_DIR="{{root-dir}}/webui/app/dist/client" \
         "{{root-dir}}/scripts/xvfb-run-test.sh" \
         node ../../node_modules/playwright/cli.js test --config=shf-m14/playwright.config.ts "$@"
+
+# Self-Hosted-Fleet M15 browser tests: fleet sessions in the local WebUI —
+# the merged session list with origin badges, and the terminal panel driving
+# a session on a hub's enrolled executor through the workstation daemon
+# (interactive and watch-only). The same real processes as M14
+# (shf-m14/fleet-harness.ts); builds the `ah` binary, the WebUI libraries and
+# the CSR WebUI first. Runs under Xvfb like the other browser e2e targets.
+[positional-arguments]
+test-shf-m15-webui-e2e *args: webui-build-libs webui-build-csr
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build -p ah-cli --bin ah
+    target_dir="${CARGO_TARGET_DIR:-{{root-dir}}/target}"
+    cd "{{root-dir}}/webui/e2e-tests"
+    AH_BIN="$target_dir/debug/ah" \
+        AH_WEBUI_DIR="{{root-dir}}/webui/app/dist/client" \
+        "{{root-dir}}/scripts/xvfb-run-test.sh" \
+        node ../../node_modules/playwright/cli.js test --config=shf-m15/playwright.config.ts "$@"
 
 # Run mock chat interface tests (M0.2 - standalone, no Electron required)
 # Uses headless Chromium via Playwright to test the /chat endpoint
@@ -4631,6 +4649,12 @@ test-devops-modules-ci-contract:
 # submodules with a scoped, read-only, unpersisted App token.
 test-private-submodule-checkout-contract:
     @bash "{{root-dir}}/tests/private-submodule-checkout-contract-test"
+
+# Validate that no workflow passes repro a REPROBUILD_* path with a `..`
+# segment, which repro v0.2.10+ refuses, and that release.yml's Windows x64
+# job exports REPROBUILD_REPO_ROOT before its first repro step.
+test-workflow-reprobuild-paths-contract:
+    @bash "{{root-dir}}/tests/workflow-reprobuild-paths-contract-test"
 
 # Validate that the manual release publisher keeps least-privilege tokens,
 # env-only inputs and a fail-closed expected artifact set.

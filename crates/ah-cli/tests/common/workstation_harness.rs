@@ -3,8 +3,9 @@
 
 //! A workstation: a real `ah daemon serve` in this process, federated with a
 //! hub through a `[servers.hub]` catalog entry whose API key is in an
-//! `api_key_file` (Self-Hosted-Fleet M13, M14). Used by
-//! `workstation_daemon_fleet_m13.rs` and `fleet_launch_m14.rs`, which include
+//! `api_key_file` (Self-Hosted-Fleet M13, M14, M15). Used by
+//! `workstation_daemon_fleet_m13.rs`, `fleet_launch_m14.rs` and
+//! `fleet_webui_m15.rs`, which include
 //! it by path beside `oss_hub_harness.rs` (whose [`TestLog`] it writes to).
 //!
 //! The daemon reads its locations from this process's environment, exactly

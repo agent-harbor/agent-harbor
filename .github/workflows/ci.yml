@@ -191,6 +191,9 @@ jobs:
       - name: Verify private submodule checkouts
         run: just test-private-submodule-checkout-contract
 
+      - name: Verify workflows pass repro no `..` paths
+        run: just test-workflow-reprobuild-paths-contract
+
       - name: Verify release publisher least privilege
         run: just test-publish-release-workflow-contract
 

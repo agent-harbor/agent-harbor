@@ -53,6 +53,8 @@
 //! Each test writes its own log under `target/test-logs/ah-cli/<suite>/` and
 //! names it (with its size) in every failure message.
 
+#[path = "common/fleet_executor_harness.rs"]
+mod fleet_executor_harness;
 #[path = "common/oss_hub_harness.rs"]
 mod oss_hub_harness;
 #[path = "../../ah-server/tests/common/recording_proxy.rs"]
@@ -67,221 +69,22 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use oss_hub_harness::{ChildGuard, ExecutorHost, Hub, TestLog, ah_bin, server_db};
+use fleet_executor_harness::{
+    AGENT, RUN_TIMEOUT, enroll, hub_status, path_with, placed_executor, runs, stand_in_agent,
+    wait_for_runs, wait_for_status,
+};
+use oss_hub_harness::{Hub, TestLog, ah_bin, server_db};
 use recording_proxy::RecordingProxy;
 use workstation_harness::{SERVER_NAME, Workstation};
 
 const SUITE: &str = "fleet-launch-m14";
 
-/// The agent every launch asks for; each executor's stand-in is named so.
-const AGENT: &str = "claude";
-
-/// A placed session reaching its executor and running there on a loaded host.
-const RUN_TIMEOUT: Duration = Duration::from_secs(240);
-
 /// How long an attach may take to paint, or a typed line to come back.
 const PAINT_TIMEOUT: Duration = Duration::from_secs(120);
 
 // =============================================================================
-// Executors
+// The hub's answers
 // =============================================================================
-
-/// One enrolled, connected executor of the hub.
-struct Enrolled {
-    executor_id: String,
-    /// Where its stand-in agent records each run (one line per run).
-    marker: PathBuf,
-    /// Its enrollment daemon's own log.
-    daemon_log: PathBuf,
-    /// The directory its sessions' recorder sockets are bound in.
-    socket_dir: PathBuf,
-    /// The root its scratch workspaces are created under.
-    scratch_root: PathBuf,
-    _daemon: ChildGuard,
-}
-
-/// The stand-in agent script: record `<display id>\t<$PWD>\t<pwd -P>` in
-/// `marker`, then run `body`. A `--version` probe (the hub's own launcher asks
-/// before it runs the agent) is answered and not recorded.
-fn stand_in_agent(display_id: &str, marker: &Path, body: &str) -> String {
-    format!(
-        "#!/bin/sh\ncase \"$1\" in --version) echo '1.0.0 (Claude Code)'; exit 0;; esac\nprintf '%s\\t%s\\t%s\\n' '{display_id}' \"$PWD\" \"$(pwd -P)\" >> '{}'\n{body}\n",
-        marker.display()
-    )
-}
-
-/// `PATH` with `bin_dir` first.
-fn path_with(bin_dir: &Path) -> OsString {
-    let mut path = OsString::from(bin_dir.as_os_str());
-    if let Some(inherited) = std::env::var_os("PATH") {
-        path.push(":");
-        path.push(inherited);
-    }
-    path
-}
-
-/// Enroll an executor with a freshly minted token, start its enrollment
-/// daemon with the stand-in agent running `body` (and `manifest`, when
-/// given), and wait until the hub holds its gateway lease.
-async fn enroll(
-    hub: &Hub,
-    root: &Path,
-    display_id: &str,
-    body: &str,
-    manifest: Option<&str>,
-    log: &mut TestLog,
-) -> Result<Enrolled> {
-    let host = ExecutorHost::under(root, display_id)?;
-    let (token, executor_id) = hub.mint_token(display_id).await?;
-    let token_file = root.join(format!("{display_id}.token"));
-    std::fs::write(&token_file, format!("{token}\n"))?;
-    host.enroll_install(hub, &token_file, log)?;
-
-    let bin_dir = root.join(display_id).join("bin");
-    std::fs::create_dir_all(&bin_dir)?;
-    let marker = root.join(format!("{display_id}.ran"));
-    ah_test_process_tree::write_executable(
-        bin_dir.join(AGENT),
-        stand_in_agent(display_id, &marker, body),
-    )?;
-    // Short and private: a Unix socket path is at most 108 bytes.
-    let socket_dir = oss_hub_harness_socket_dir(display_id)?;
-    let scratch_root = root.join(display_id).join("scratch");
-    let manifest_path = root.join(format!("{display_id}.features.yaml"));
-    if let Some(contents) = manifest {
-        std::fs::write(&manifest_path, contents)?;
-    }
-    let label = format!("enrollment-agent-{display_id}");
-    // The path `spawn_daemon` gives the daemon's `AH_LOG_FILE`.
-    let daemon_log = log.process_log(&label);
-    let daemon = host.spawn_daemon(
-        log,
-        &label,
-        &[
-            ("PATH", path_with(&bin_dir)),
-            (
-                "AH_EXECUTOR_FEATURES_MANIFEST",
-                manifest_path.into_os_string(),
-            ),
-            // The operator's served roots (Executor-Enrollment.md §6.9): the
-            // placed sessions' working directories are under the test root.
-            ("AH_EXECUTOR_WORKSPACE_ROOTS", root.as_os_str().to_owned()),
-            ("AH_SOCKET_DIR", socket_dir.clone().into_os_string()),
-            (
-                "AH_SCRATCH_WORKSPACES_DIR",
-                scratch_root.clone().into_os_string(),
-            ),
-        ],
-    )?;
-    oss_hub_harness::wait_for_connection(&hub.db_path, &executor_id, None, 0, log).await?;
-    Ok(Enrolled {
-        executor_id,
-        marker,
-        daemon_log,
-        socket_dir,
-        scratch_root,
-        _daemon: daemon,
-    })
-}
-
-/// A fresh short directory under `/tmp` for one executor's recorder sockets.
-fn oss_hub_harness_socket_dir(label: &str) -> Result<PathBuf> {
-    let dir = tempfile::Builder::new()
-        .prefix(&format!("m14-{}-", &label[..label.len().min(8)]))
-        .tempdir_in("/tmp")?
-        .keep();
-    Ok(std::fs::canonicalize(&dir)?)
-}
-
-/// The runs an executor's stand-in recorded: `(display id, $PWD, pwd -P)`.
-fn runs(marker: &Path) -> Vec<(String, String, String)> {
-    std::fs::read_to_string(marker)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.splitn(3, '\t');
-            Some((
-                fields.next()?.to_string(),
-                fields.next()?.to_string(),
-                fields.next()?.to_string(),
-            ))
-        })
-        .collect()
-}
-
-/// Wait until `executor`'s stand-in has run `expected` times.
-async fn wait_for_runs(executor: &Enrolled, expected: usize, log: &TestLog) -> Result<()> {
-    let deadline = Instant::now() + RUN_TIMEOUT;
-    while runs(&executor.marker).len() < expected {
-        ensure!(
-            Instant::now() < deadline,
-            "executor {} never ran its placed session (runs={:?}); {}",
-            executor.executor_id,
-            runs(&executor.marker),
-            log.context()
-        );
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    Ok(())
-}
-
-// =============================================================================
-// The hub's own record
-// =============================================================================
-
-/// The executor the hub placed `session_id` on.
-async fn placed_executor(db_path: &Path, session_id: &str) -> Result<Option<String>> {
-    let pool = server_db(db_path).await?;
-    let row: Option<(String,)> =
-        sqlx::query_as("SELECT executor_id FROM hosted_executor_assignments WHERE session_id = ?")
-            .bind(session_id)
-            .fetch_optional(&pool)
-            .await
-            .context("query hosted_executor_assignments")?;
-    pool.close().await;
-    Ok(row.map(|row| row.0))
-}
-
-/// The status the hub records for `session_id`.
-async fn hub_status(db_path: &Path, session_id: &str) -> Result<Option<String>> {
-    let pool = server_db(db_path).await?;
-    let row: Option<(String,)> = sqlx::query_as("SELECT status FROM sessions WHERE id = ?")
-        .bind(session_id)
-        .fetch_optional(&pool)
-        .await
-        .context("query session status")?;
-    pool.close().await;
-    Ok(row.map(|row| row.0))
-}
-
-/// Wait until the hub records `session_id` in a status `accept` takes; fail
-/// on a terminal status it does not take.
-async fn wait_for_status(
-    hub: &Hub,
-    session_id: &str,
-    accept: impl Fn(&str) -> bool,
-    log: &mut TestLog,
-) -> Result<String> {
-    let deadline = Instant::now() + RUN_TIMEOUT;
-    let mut last = None;
-    while Instant::now() < deadline {
-        match hub_status(&hub.db_path, session_id).await? {
-            Some(status) if accept(&status) => {
-                log.record(format!("session {session_id} is {status}"));
-                return Ok(status);
-            }
-            Some(status) if matches!(status.as_str(), "failed" | "cancelled" | "stopped") => {
-                bail!("session {session_id} ended {status}; {}", log.context())
-            }
-            other => last = other,
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    bail!(
-        "session {session_id} never reached the expected status (last {last:?}); {}",
-        log.context()
-    )
-}
 
 /// The first session id of a `CreateTaskResponse`.
 fn session_id_of(response: &serde_json::Value, log: &TestLog) -> Result<String> {

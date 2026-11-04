@@ -4,7 +4,7 @@
   :PROPERTIES:
   :status: open
   :recorded: 2026-10-08
-  :observed_in: agent-harbor @ 7bf9c12f5
+  :observed_in: agent-harbor @ 7bf9c12f5; again in release dry run 41732659870 @ 99132e71e (2026-11-04)
   :area: `.github/workflows/release.yml` (build-portable-linux-aarch64, build-electron-linux-arm64, build-docker-arm64); `just build-webui-csr-embed`
   :END:
 
@@ -80,3 +80,82 @@
   x86_64 and macOS tarballs went to downloads.agent-harbor.com that way, and
   linux/latest's aarch64 alias still serves 0.6.0. Restore them to the required
   set when this is closed.
+
+* 2026-11-04: the v0.6.17 dry run fails all four arm64 jobs again
+
+  Release dry run 41732659870 (agents @ 99132e71e) failed every arm64 job.
+  None of the four failures says anything about the tree.
+
+  The three Linux arm64 jobs ended in Yarn's fetch step exactly as recorded
+  above. Each exited with code 1, printed no =YN= error code, and stopped
+  14-50 s after "Fetch step" started. All three ran on ephemeral
+  =eph-linux-arm64= guests from m3's pool:
+
+  | job                                     | runner            | fetch step start | exit 1   |
+  |-----------------------------------------+-------------------+------------------+----------|
+  | Build Docker image (arm64)              | garm-fvhdepowy3pd | 22:50:15         | 22:51:04 |
+  | Build portable Linux binaries (aarch64) | garm-hk9evkmlngbs | 22:51:14         | 22:51:37 |
+  | Build Electron Linux (arm64)            | garm-bi6be5gxf8dq | 22:57:59         | 22:58:13 |
+
+  #+begin_example
+  ➤ YN0000: ┌ Fetch step
+  error: Recipe `build-webui-csr-embed` failed on line 7546 with exit code 1
+  ##[error]Process completed with exit code 1.
+  #+end_example
+
+  Minutes earlier, in each of the three jobs, the =setup-nix= substituter
+  preflight could not reach the private cache at all:
+
+  #+begin_example
+  substituter preflight: FAIL https://cache.metacraft-labs.com/metacraft-private-infrastructure — unreachable after 5 attempt(s): curl: (28) Failed to connect to cache.metacraft-labs.com port 443 after 8003 ms: Timeout …
+  #+end_example
+
+  The operator saw m3, which hosts those guests, at load 44-46 and 98% disk
+  during the run. That figure is the operator's observation, not one measured
+  for this record. No x64 or macOS job in the run had the preflight failure
+  or the Yarn exit. The guests' own disks were not the constraint: Docker
+  arm64 reported =/dev/vda1 45G 9.4G 35G 22% /= just before the step.
+
+  *Reading.* Connection timeouts to a reachable cache, followed by a
+  network-bound step that dies silently, on guests of one overloaded host:
+  the most likely cause is runner starvation on m3, not this repository.
+  That is an inference. It was not reproduced, because no Linux arm64 host
+  is available to this campaign. The cause recorded above ("not
+  established") still stands.
+
+  *A possible code factor*, also not measured: =.yarnrc.yml= sets no
+  =supportedArchitectures=. Yarn then fetches only the current platform's
+  optional packages. =yarn.lock= has 32 entries conditioned on
+  =os=linux & cpu=arm64= (and 32 on =cpu=x64=), so only the arm64 jobs ever
+  fetch the arm64 set. No x64 or macOS job exercises those downloads, and
+  they never sit in any cache those jobs warm.
+
+  The Windows arm64 installer job (ID 126254595701) did not reach a build.
+  It ran on =garm-hu21zaqgdjxb= from 22:50:14 to 23:39:00. It completed
+  "Install the pinned repro CLI" and was in "Set up the Reprobuild dev
+  environment" when GitHub ended it with:
+
+  #+begin_example
+  The self-hosted runner lost communication with the server. Verify the machine is running and has a healthy network connection. Anything in your workflow that terminates the runner process, starves it for CPU/Memory, or blocks its network access can cause this error.
+  #+end_example
+
+  That is the check-run annotation. Its log was never uploaded:
+  =gh run view --log --job 126254595701= returns =BlobNotFound= (HTTP 404). It is
+  the same pool on the same host, at the same time.
+
+  *Disposition (operator decision, 2026-11-04).* Treat the four failures as
+  infrastructure. The next release dry run covers them. If they recur
+  there, one =gh run rerun --failed= of that run is the allowed retry before
+  this is investigated further. Nothing in the tree changes for them, and
+  the arm64 artifacts stay best-effort as described under Consequence.
+
+  *Where the runner half belongs.* Capacity and reachability of m3's
+  =eph-linux-arm64= and =eph-win-arm64= pools are cross-repo infrastructure.
+  Under =metacraft-dev-guidelines/policies/recording-issues.md= § Which repo,
+  their record goes in =metacraft-pm/issues/=. That repository is not part of
+  this workspace, so the record was not written there. Related records
+  already in it: =2026-09-28-release-linux-arm64-runner-migration.md=,
+  =2026-09-29-windows-arm64-release-runner-migration.md=,
+  =2026-09-28-m3-mcl-001-loses-job-communication.md= and
+  =2026-10-26-codetracer-ci-lanes-time-out-on-cold-ephemeral-garm-slots.md=.
+  This file keeps the release-side record.

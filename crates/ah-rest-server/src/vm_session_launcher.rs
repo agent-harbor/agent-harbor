@@ -104,6 +104,18 @@ pub struct VmLaunchSpec {
     /// such as `AH_NIX_DEVSHELL` so the enrollment daemon can launch
     /// agents inside the cached agent devshell.
     pub runtime_env: BTreeMap<String, String>,
+    /// The session the VM is launched for (`/vm-sessions/launch` derives it
+    /// from the VM name and the token's `jti`). A launcher that keeps a
+    /// `session_instance` lease records it as the lease's `session_id`
+    /// (Durable-Execution-State-and-HA §2); the VM's resource name is
+    /// [`Self::vm_name`]. `None` from a caller with no session.
+    pub session_id: Option<String>,
+    /// The session's hard deadline, Unix seconds (Executor-Enrollment
+    /// §3.1.1, K2, decision D5): the launch time plus the maximum session
+    /// lifetime. The bootstrap token carries the same value, so the VM's SVID
+    /// never outlives it, and a launcher that keeps a lease records it as the
+    /// lease's `expires_at`, which the reaper enforces.
+    pub session_deadline_unix: Option<i64>,
 }
 
 /// Pluggable hook the [`crate::handlers::vm_sessions::launch`] handler
@@ -220,6 +232,10 @@ pub struct StubVmSessionLaunchCall {
     pub memory_mb: Option<u32>,
     pub disk_gb: Option<u32>,
     pub runtime_env: BTreeMap<String, String>,
+    /// The session the launch is for ([`VmLaunchSpec::session_id`]).
+    pub session_id: Option<String>,
+    /// The session's hard deadline ([`VmLaunchSpec::session_deadline_unix`]).
+    pub session_deadline_unix: Option<i64>,
 }
 
 /// Test launcher that records every `launch()` invocation and registers
@@ -344,6 +360,8 @@ impl VmSessionLauncher for StubVmSessionLauncher {
             memory_mb: spec.memory_mb,
             disk_gb: spec.disk_gb,
             runtime_env: spec.runtime_env.clone(),
+            session_id: spec.session_id.clone(),
+            session_deadline_unix: spec.session_deadline_unix,
         });
         if *self.fail_boot.lock().await {
             return Err(format!(

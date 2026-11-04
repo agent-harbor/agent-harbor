@@ -733,6 +733,7 @@ impl Cell {
                 executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(
                     &[0x6eu8; 32],
                 ),
+                max_session_lifetime_secs: None,
             },
             hosted_pg_names: Some(names.clone()),
             ..Default::default()
@@ -862,6 +863,7 @@ impl Cell {
                 expires_at: now + 3_600,
                 revoked_at: None,
                 session: None,
+                managed: None,
             })
             .await
             .expect("record the second executor's SVID");
@@ -973,6 +975,7 @@ impl Cell {
                 expires_at: now + 3_600,
                 revoked_at: None,
                 session: None,
+                managed: None,
             })
             .await
             .expect("record the executor's SVID");

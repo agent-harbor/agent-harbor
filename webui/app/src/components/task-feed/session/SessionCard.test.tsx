@@ -179,6 +179,33 @@ describe('M7: Session Card Component Tests', () => {
     cleanup();
   });
 
+  describe('Fleet origin badge (Self-Hosted-Fleet M15)', () => {
+    it('shows a fleet session with its server and executor', () => {
+      const session = createSession({
+        id: 'fleet-1',
+        labels: { 'agentHarbor.server': 'hub', 'agentHarbor.executorId': 'exec-a' },
+      });
+      setupMocks({ sessions: [session] });
+
+      render(() => <SessionCard session={session} />);
+
+      const badge = screen.getByTestId('session-origin');
+      expect(badge.getAttribute('data-server')).toBe('hub');
+      expect(badge.getAttribute('data-executor')).toBe('exec-a');
+      expect(badge.textContent).toContain('hub');
+      expect(badge.textContent).toContain('exec-a');
+    });
+
+    it('shows no origin badge for a session of this machine', () => {
+      const session = createSession();
+      setupMocks({ sessions: [session] });
+
+      render(() => <SessionCard session={session} />);
+
+      expect(screen.queryByTestId('session-origin')).toBeNull();
+    });
+  });
+
   describe('Layout Tests', () => {
     it('test_session_card_merged_compact_layout', () => {
       // Verifies merged sessions use 2-line compact layout (with 🔀 icon)

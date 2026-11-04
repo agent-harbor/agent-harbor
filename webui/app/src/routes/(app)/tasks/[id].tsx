@@ -1008,7 +1008,11 @@ function TaskDetailsPageInner() {
   // M8 — terminal panel is read-only (observer) for finished/recorded sessions
   // (replay), interactive for live sessions. Defined here so it can read the
   // resolved `task`/`focusedSessionId` without a temporal-dead-zone hazard.
-  const terminalReadOnly = createMemo(() => {
+  // The viewer's own choice to watch a live session's terminal without typing
+  // (the WebSocket's `mode=observer`, enforced by the server and, for a fleet
+  // session, by the daemon and the server it runs on; Self-Hosted-Fleet M15).
+  const [terminalWatchOnly, setTerminalWatchOnly] = createSignal(false);
+  const terminalEnded = createMemo(() => {
     const status = String(
       (task() as { status?: unknown } | null | undefined)?.status ?? '',
     ).toLowerCase();
@@ -1025,6 +1029,7 @@ function TaskDetailsPageInner() {
       'reclaimed',
     ].includes(status);
   });
+  const terminalReadOnly = createMemo(() => terminalEnded() || terminalWatchOnly());
   const terminalWsUrl = createMemo(() => {
     // Only build the WS URL when the Terminal view is active — avoids opening a
     // socket for sessions the user never inspects, and keeps the memo inert
@@ -2949,6 +2954,22 @@ function TaskDetailsPageInner() {
                     >
                       Terminal
                     </button>
+                    <Show when={centerView() === 'terminal' && !terminalEnded()}>
+                      <button
+                        type="button"
+                        aria-pressed={terminalWatchOnly()}
+                        data-testid="terminal-watch-only-toggle"
+                        title="Watch the terminal without typing into it"
+                        onClick={() => setTerminalWatchOnly(value => !value)}
+                        class={`ml-auto rounded px-2 py-1 text-xs font-medium transition-colors ${
+                          terminalWatchOnly()
+                            ? 'bg-amber-500/15 text-amber-300'
+                            : 'text-secondary hover:text-primary'
+                        }`}
+                      >
+                        Watch only
+                      </button>
+                    </Show>
                   </div>
                   <Show
                     when={centerView() === 'terminal'}
@@ -2990,14 +3011,31 @@ function TaskDetailsPageInner() {
                         'min-width': `${terminalViewLayout().desiredCenterWidthPx}px`,
                       }}
                     >
-                      {/* Remounted when the session ends while it is shown: the
-                        live socket is replaced by the recording playback. */}
-                      <Show when={terminalRecordingUrl() ? 'recording' : 'live'} keyed>
+                      {/* Remounted when the session ends while it is shown (the
+                        live socket is replaced by the recording playback) and
+                        when the viewer switches to watching only (the socket is
+                        reopened as an observer). */}
+                      <Show
+                        when={
+                          terminalRecordingUrl()
+                            ? 'recording'
+                            : terminalReadOnly()
+                              ? 'live-read-only'
+                              : 'live'
+                        }
+                        keyed
+                      >
                         <TerminalPanel
                           sessionId={focusedSessionId()!}
                           wsUrl={terminalWsUrl()}
                           recordingUrl={terminalRecordingUrl()}
                           readOnly={terminalReadOnly()}
+                          {...(terminalWatchOnly() && !terminalEnded()
+                            ? {
+                                readOnlyReason:
+                                  'Watching only: what you type is not sent to the session.',
+                              }
+                            : {})}
                           initialCols={terminalGrid().cols}
                           initialRows={terminalGrid().rows}
                           onGrid={grid => setTerminalGrid(grid)}

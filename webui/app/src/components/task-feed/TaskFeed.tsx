@@ -220,6 +220,7 @@ export const TaskFeed = (props: TaskFeedProps) => {
             fallback={<TaskFeedSessionsSection initialSessions={props.initialSessions} />}
           >
             <TaskFeedTasksSection tasks={props.initialTasks!.tasks} />
+            <TaskFeedSessionsSection initialSessions={props.initialSessions} fleetOnly />
           </Show>
         </div>
       </section>

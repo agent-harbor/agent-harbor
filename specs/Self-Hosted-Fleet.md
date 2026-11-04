@@ -179,7 +179,10 @@ and listener binding, and an API key read from a file.
   of a key file at an unchanged path is invisible to NixOS and needs
   `systemctl restart ah-fleet-hub`.
 - NixOS: `services.agent-harbor.fleet-hub` (`identity.*`, `byoExecutors`,
-  `gatewayUrl`, `rest.*`, `fleet.listen`, `apiKeyFile`, `apiKeyFiles`) and
+  `gatewayUrl`, `rest.*`, `fleet.listen`, `apiKeyFile`, `apiKeyFiles`,
+  `maxSessionLifetime`: the session-instance deadline of
+  [Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains),
+  `AH_MAX_SESSION_LIFETIME_SECS`, 24 hours by default, at most 366 days) and
   `services.agent-harbor.enrollment-daemon.enrollments.<name>.bootstrapTokenFile`,
   which runs `ah enroll install --bootstrap-token-file … --unless-enrolled`
   before the daemon starts (§3.2).
@@ -656,8 +659,8 @@ As implemented (M14): launching on the fleet.
 - **The local WebUI new-task form** (Advanced Launch Options) offers _Run on_
   (this machine or a connected server), _Executor_ (the server's choice or one
   of its executors) and _Required features_; a session launched there is
-  reported with its server and executor. Listing fleet sessions in the local
-  session list is M15.
+  reported with its server and executor; the local session list then shows it
+  too (M15, below).
 - **Per-agent launchers and `ah session new`** take `--server <NAME|URL>` with
   `--executor` / `--requires` (the shared `CommonAgentFlags`), resolved by
   `server_access::resolve_server_access` exactly as `ah agent start --server`:
@@ -686,6 +689,38 @@ As implemented (M14): launching on the fleet.
   `$XDG_RUNTIME_DIR/agent-harbor`, `<session id>.sock`). The hub routes the
   terminal WebSocket of a placed session to the executor its placement names,
   so `ah session attach` (plain, `--split`, `--running`) reaches it.
+
+As implemented (M15): fleet sessions in the local WebUI.
+
+- **The merged session list.** The daemon's REST API lists the sessions of
+  its connected servers together with its own, from its lifecycle index
+  (`GET /api/v1/sessions`, sorted, paged and counted together; a status or
+  agent filter applies to both; a task's or project's list has no fleet
+  sessions). A fleet session carries its origin as the labels a launch on the
+  fleet is addressed with: `agentHarbor.server` (the catalog name) and
+  `agentHarbor.executorId` (the enrolled executor). Its `/events` stream sends
+  its status as the index records each change, so the WebUI's session cards
+  follow it live without raising it; `GET /api/v1/sessions/{id}` answers the
+  hub's own view of the session (prompt included) with the origin added. A
+  session id two catalog entries both list is listed once.
+- **Origin badges.** The WebUI session card shows a fleet session's server and
+  executor (and titles a session listed without a prompt by its server); the
+  dashboard's task view, which lists this machine's work as tasks, lists the
+  fleet's sessions below them.
+- **The terminal panel.** A fleet session's terminal WebSocket on the daemon
+  is bridged to the session's terminal on the hub, opened by the daemon's
+  terminal opener (the transport `ah session attach` uses through the daemon,
+  M13) with the catalog entry's credential; the browser talks only to the
+  daemon and never holds the hub's credential (a failed attach is answered
+  with the opener's reason, which can name the hub's URL but never the
+  credential). While the panel is open the session is raised to its full
+  event and PTY stream (Federated-Remote-Daemon M2's elevation lease), held
+  until the socket closes, normally or not, and closing it lets the session
+  fall back to lifecycle tracking. The panel's
+  **Watch only** toggle reopens it as an observer (`mode=observer`), which the
+  daemon, the hub and the executor each enforce. An ended fleet session has
+  no live terminal: its panel plays the hub's `/pty` stream, which the daemon
+  relays through the same elevation.
 
 Verified on `agents` (2026-10-13, a test OSS hub with one enrolled executor):
 work requested for an enrolled executor runs on the hub because the

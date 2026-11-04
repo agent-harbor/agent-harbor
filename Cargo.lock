@@ -4612,7 +4612,9 @@ dependencies = [
 name = "ah-vm-recipe"
 version = "0.6.16"
 dependencies = [
+ "ah-proc-contain",
  "ah-source-snapshot",
+ "ah-test-process-tree",
  "ah-vm",
  "anyhow",
  "chrono",

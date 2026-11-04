@@ -193,7 +193,7 @@ setup = 'build-standalone-cli-binaries'
 # work: 46 minutes at load ~120, over an hour at load ~190; warm, about two
 # minutes of fingerprint checks. nextest cancels the whole run when a setup
 # script fails or is killed, so nextest does not kill this one: the script
-# bounds itself (2h) and exits 0 on failure, leaving the four checks to build
+# bounds itself (6h) and exits 0 on failure, leaving the four checks to build
 # for themselves.
 [scripts.setup.prebuild-nested-cargo-catalog-targets]
 command = ['bash', 'scripts/prebuild-nested-cargo-catalog-targets-for-tests.sh']
@@ -1411,8 +1411,24 @@ slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 # restarts hubs and daemons mid-session. They take 50-60 s on a quiet host,
 # right at the default profile's 60 s termination, and wait on bounded polls
 # (180 s each) of their own.
+#
+# Each launch also runs `ah claude --detach` on a real pseudo-terminal
+# (`native_pty_system`), so the binary shares the PTY pool.
 filter = 'package(ah-cli) & binary(direct_sessions_reach_hub_m20)'
+test-group = 'host-interactive-e2e'
 slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# The modified-migration launch reproductions run `ah` on a pseudo-terminal of
+# their own (`run_in_pty`, `openpty`), so they share the PTY pool.
+filter = 'package(ah-cli) & binary(modified_migration_launch)'
+test-group = 'host-interactive-e2e'
+
+[[profile.default.overrides]]
+# The recorder relay e2e runs the recorder on a real pseudo-terminal
+# (`native_pty_system`), so it shares the PTY pool.
+filter = 'package(ah-cli) & binary(recorder_relay_e2e)'
+test-group = 'host-interactive-e2e'
 
 # The one heavy outlier in the AgentHarborFS sandbox family:
 # `e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises`
@@ -1652,6 +1668,13 @@ slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 [[profile.default.overrides]]
 # Nested Cargo invocations can block on shared workspace locks during the full
 # workspace run; serialize and extend timeout to avoid false negatives.
+#
+# They also run last (`priority`, higher runs sooner). A nested cargo that has
+# to compile runs dozens of rustc processes, and the short checks running beside
+# it lost their CPU share: on hms at load ~250-350 (2026-11-02, the prebuild had
+# hit its bound, so the e2e_* checks compiled for themselves), five
+# cargo-test-catalog checks with a 60s budget timed out next to them, among
+# them three run_test_suite_* checks and both PTY source scans.
 filter = '''
 package(mock-agent) & test(run_smoke_via_just)
 | package(tui-testing) & test(test_cli_client_help)
@@ -1660,7 +1683,22 @@ package(mock-agent) & test(run_smoke_via_just)
 | package(cargo-test-catalog) & binary(cargo_lock_contract)
 '''
 test-group = 'nested-cargo'
+priority = -100
 slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# The two PTY source guards read every Rust source in the repository (~5 300
+# files, 160 MB). Alone they take 1.8-1.9s (hms, load ~80, 2026-11-04); in a
+# full run of nextest_resource_config_tests at da5e88814d, load ~80, both ran
+# out of 60s beside the e2e_* checks, whose nested cargo walks the target
+# directory at the same time. They run with the whole scheduler instead.
+filter = '''
+package(cargo-test-catalog) & binary(nextest_resource_config_tests) & (
+  test(=detected_pty_test_sources_are_accounted_for_by_resource_group)
+  | test(=terminal_command_executor_create_terminal_usage_is_detected_as_pty_backed)
+)
+'''
+threads-required = "num-test-threads"
 
 [[profile.default.overrides]]
 # The X9a PTY test drives the REAL run_dashboard loop under a pseudo-terminal
@@ -2256,6 +2294,16 @@ slow-timeout = { period = "120s", terminate-after = 5, grace-period = "15s" }
 # other daemon-spawning suites.
 [[profile.default.overrides]]
 filter = 'package(=ah-cli) & binary(=fleet_launch_m14)'
+test-group = 'daemon-spawn-heavy'
+slow-timeout = { period = "180s", terminate-after = 6, grace-period = "15s" }
+
+# Self-Hosted-Fleet M15: each test starts a real `ah server start` hub, an
+# `ah server enrollment-agent` executor and an in-process workstation daemon,
+# waits for a placed session to run (240 s), for the daemon to see it and for
+# a terminal to paint (120 s each); serialised by `#[serial]` and capped with
+# the other daemon-spawning suites.
+[[profile.default.overrides]]
+filter = 'package(=ah-cli) & binary(=fleet_webui_m15)'
 test-group = 'daemon-spawn-heavy'
 slow-timeout = { period = "180s", terminate-after = 6, grace-period = "15s" }
 
