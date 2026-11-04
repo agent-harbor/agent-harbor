@@ -157,9 +157,13 @@ pub fn daemon_autostart_spec() -> Result<AutostartSpec> {
                 .map_err(|bad| anyhow::anyhow!("daemon spawn argument is not valid UTF-8: {bad:?}"))
         })
         .collect::<Result<Vec<_>>>()?;
+    // Started at login beside a daemon that is already running, the unit's
+    // daemon exits with DAEMON_ALREADY_RUNNING_EXIT_STATUS: that daemon is
+    // serving, so the unit must not restart in a loop beside it.
     Ok(AutostartSpec::new(DAEMON_APP, program)
         .with_args(args)
-        .with_environment(daemon_identity_environment()))
+        .with_environment(daemon_identity_environment())
+        .with_success_exit_statuses([super::runtime::DAEMON_ALREADY_RUNNING_EXIT_STATUS]))
 }
 
 pub(crate) fn run_autostart(verb: ModeVerb) -> Result<AutostartReport> {
@@ -254,10 +258,14 @@ pub(crate) async fn run_remote_tasks(
             let desired = verb == ModeVerb::Enable;
             // An enforced key is an administrator's decision about this host;
             // silently writing a user-scope value that the merge would discard
-            // would report success for a change that never took effect.
-            if config.provenance.enforced.contains(key) {
-                anyhow::bail!("cannot change '{key}': it is enforced by system configuration");
-            }
+            // would report success for a change that never took effect. The
+            // pin may be on the key or on a table containing it (`daemon`).
+            crate::config_commands::refuse_pinned_write(
+                &config.provenance,
+                key,
+                config_core::Scope::User,
+                "change",
+            )?;
             let target = config.paths.user.clone();
             crate::config_commands::write_config_key(&target, key, toml::Value::Boolean(desired))
                 .with_context(|| format!("record {key} = {desired} in {}", target.display()))?;
@@ -406,4 +414,91 @@ fn emit<T: Serialize>(value: &T, json: bool, text: impl FnOnce() -> String) -> R
         println!("{rendered}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use config_core::{InjectedLayer, Scope, load_all_with_injected, paths::Paths};
+
+    /// A [`ConfigResult`] resolved only from `system_layer` (as the system
+    /// scope) over files in `dir`, which do not exist.
+    fn config_with_system_layer(
+        dir: &std::path::Path,
+        system_layer: serde_json::Value,
+    ) -> ConfigResult {
+        let paths = Paths {
+            system: dir.join("system.toml"),
+            user: dir.join("user.toml"),
+            repo: None,
+            repo_user: None,
+            cli_config: None,
+        };
+        let resolved = load_all_with_injected(
+            &paths,
+            None,
+            &[InjectedLayer::new(Scope::System, system_layer)],
+        )
+        .expect("resolve");
+        let effective = resolved.sandbox_effective_config();
+        ConfigResult {
+            effective,
+            config: serde_json::from_value(resolved.json.clone()).expect("typed config"),
+            clamped_keys: crate::security_floor::ClampedConsumerKeys::resolve(
+                &resolved.provenance,
+                ah_config_types::policy_floor::SessionPolicy::UNRESTRICTED,
+            ),
+            provenance: resolved.provenance,
+            resolved_json: resolved.json,
+            paths,
+            conflicts: resolved.conflicts,
+            command_execution: Default::default(),
+            layer_errors: resolved.layer_errors,
+            sandbox_clamp: Default::default(),
+            workspace: None,
+            db_workspace: None,
+            builtin_defaults: Vec::new(),
+        }
+    }
+
+    /// `ah server remote-tasks enable|disable` refuses to write
+    /// `daemon.accept-remote-tasks` when a system pin binds it — on the key, or
+    /// on the `daemon` table containing it. Before the fix only the exact-key
+    /// pin was refused; a table pin let the toggle write a user value the merge
+    /// discarded and report success.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_remote_tasks_toggle_refuses_a_key_a_table_pin_or_a_leaf_pin_binds() {
+        // The toggle is async and `logged` is not: run it first, then check
+        // and log the outcomes.
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut outcomes = Vec::new();
+        for (pin, verb) in [
+            ("daemon", ModeVerb::Enable),
+            ("daemon", ModeVerb::Disable),
+            ("daemon.accept-remote-tasks", ModeVerb::Enable),
+        ] {
+            let config =
+                config_with_system_layer(temp.path(), serde_json::json!({ "enforced": [pin] }));
+            let error = run_remote_tasks(verb, &config).await.err().map(|e| e.to_string());
+            outcomes.push((pin, verb, error));
+        }
+        let user_written = temp.path().join("user.toml").exists();
+        crate::unit_test_log::logged(
+            "the_remote_tasks_toggle_refuses_a_key_a_table_pin_or_a_leaf_pin_binds",
+            |log| {
+                for (pin, verb, error) in &outcomes {
+                    let expected = format!(
+                        "Cannot change 'daemon.accept-remote-tasks' in user scope: it is enforced \
+                         by the system scope's pin on '{pin}', which a user value cannot override"
+                    );
+                    log.ensure(
+                        error.as_deref() == Some(expected.as_str()),
+                        format!("{verb:?} under a pin on {pin} is refused: {error:?}"),
+                    )?;
+                }
+                log.ensure(!user_written, "no user config was written")
+            },
+        );
+    }
 }

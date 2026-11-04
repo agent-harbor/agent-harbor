@@ -1,0 +1,22 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-private-desktop"
+description = "Private headless desktops for screen-capture code and its tests: re-execution without the operator's desktop, GuiAssert headless sessions that refuse to be anything but private, and the fake operator desktop that proves nothing leaked"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+# Sessions and applications are GuiAssert verbs run through the binding.
+ah-desktop-guiassert = { workspace = true }
+# A scene whose tools are missing records a skip (or fails under
+# AH_REQUIRE_GUIASSERT_FIXTURE=1), as every GuiAssert test does.
+ci-skip-tracker = { workspace = true }
+# The test harness's work directory.
+tempfile = { workspace = true }
+thiserror = { workspace = true }

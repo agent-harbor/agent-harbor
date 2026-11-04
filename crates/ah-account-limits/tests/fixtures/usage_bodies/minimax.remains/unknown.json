@@ -1,0 +1,4 @@
+{"data": {"model_remains": [
+  {"model_name": "MiniMax-M2", "start_time": 1792836000000, "end_time": 1792854000000,
+   "current_interval_total_count": 1500, "current_interval_usage_count": 120}
+]}, "base_resp": {"status_code": 0, "status_msg": "success"}}

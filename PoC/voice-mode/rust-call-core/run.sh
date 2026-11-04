@@ -14,7 +14,10 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO="$(cd "$HERE/../../.." && pwd)"
+# ./flake.nix layered on the voice-mode shell and the repository's shell (the
+# pinned Rust toolchain), entered through ../dev-shell.sh (direnv).
+source "$HERE/../dev-shell.sh"
+voice_poc_dev_shell "$HERE" "$0" "$@"
 HOME_DIR="${VOICE_CALL_HOME:-$HOME/.cache/agent-harbor/voice-poc/rust-call-core}"
 MODELS="$HOME_DIR/models"
 WHISPER="$HOME_DIR/whisper"
@@ -47,14 +50,11 @@ if [[ " $* " == *" --whisper-model small "* ]]; then
   fetch "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin" "$WHISPER/ggml-small.bin"
 fi
 
-# Build inside the repo's dev shell (sherpa-onnx's build script downloads its
-# prebuilt dylibs into the target dir on first build).
+# sherpa-onnx's build script downloads its prebuilt dylibs into the target
+# dir on first build.
 if [ -z "${VOICE_CALL_NO_BUILD:-}" ]; then
-  if command -v direnv >/dev/null; then
-    (cd "$REPO" && direnv exec . sh -c "cd '$HERE' && cargo build --release -q")
-  else
-    (cd "$HERE" && cargo build --release -q)
-  fi
+  voice_poc_require_repo_shell cargo
+  (cd "$HERE" && cargo build --release -q)
 fi
 
 export DYLD_LIBRARY_PATH="$CARGO_TARGET_DIR/release${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"

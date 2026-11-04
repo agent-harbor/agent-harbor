@@ -365,7 +365,14 @@ async fn supervise(
         let mut child = match build_command(&config).spawn() {
             Ok(child) => child,
             Err(err) => {
-                warn!(error = %err, "plugin-host: failed to spawn child; backing off");
+                // Name the runner: a missing one (the JavaScript
+                // dependencies not installed) is the usual cause.
+                warn!(
+                    error = %err,
+                    tsx_bin = %config.tsx_bin.display(),
+                    serve_entry = %config.serve_entry.display(),
+                    "plugin-host: failed to spawn child; backing off"
+                );
                 attempt += 1;
                 restarts.store(attempt, Ordering::SeqCst);
                 if wait_backoff(&mut shutdown_rx, backoff(attempt, &config)).await {

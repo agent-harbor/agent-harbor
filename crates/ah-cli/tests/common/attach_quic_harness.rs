@@ -194,13 +194,20 @@ pub struct RecordedSession {
 
 impl RecordedSession {
     pub async fn start(root: PathBuf, id: &str, marker: &str) -> Result<Self> {
+        Self::start_script(root, id, &format!("echo {marker}; cat")).await
+    }
+
+    /// [`Self::start`] running `script` (`sh -c`) as the session's command,
+    /// for a test that needs the session to answer its input in a way only
+    /// the session can — not a local echo of what was typed.
+    pub async fn start_script(root: PathBuf, id: &str, script: &str) -> Result<Self> {
         let socket = root.join("s.sock");
         let child = tokio::process::Command::new(ah_bin())
             .args(["agent", "record", "--out-file"])
             .arg(root.join("s.ahr"))
             .args(["--headless", "--session-id", id, "--session-socket"])
             .arg(&socket)
-            .args(["--", "sh", "-c", &format!("echo {marker}; cat")])
+            .args(["--", "sh", "-c", script])
             .env("HOME", &root)
             .env("AH_HOME", &root)
             .stdin(Stdio::null())

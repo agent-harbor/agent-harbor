@@ -32,10 +32,10 @@ use super::phases::RecordProvenance;
 use ah_agents::session_pollution::PollutionFacts;
 use ah_agents::session_watchers::{
     AntiGravityNoEventReason, AntiGravitySessionWatcher, ClaudeCodeSessionWatcher,
-    CodexNoEventReason, CodexSessionWatcher, CopilotChatSessionWatcher, CopilotSessionWatcher,
-    CursorSessionWatcher, GeminiNoEventReason, GeminiRecordReader, GeminiSessionWatcher,
-    GrokSessionWatcher, IgnoredRecordReason, QwenSessionWatcher, ZedSessionWatcher,
-    jsonl_record_text,
+    ClaudeRecordsSeen, CodexNoEventReason, CodexSessionWatcher, CopilotChatSessionWatcher,
+    CopilotSessionWatcher, CursorSessionWatcher, GeminiNoEventReason, GeminiRecordReader,
+    GeminiSessionWatcher, GrokSessionWatcher, IgnoredRecordReason, MuseSessionWatcher,
+    QwenSessionWatcher, ZedSessionWatcher, jsonl_record_text,
 };
 use serde_json::Value;
 
@@ -248,6 +248,8 @@ fn version_pointers(agent: SessionFileAgent) -> &'static [&'static str] {
         SessionFileAgent::Copilot => &["/data/copilotVersion"],
         // The session JSON's `version`.
         SessionFileAgent::Opencode => &["/version"],
+        // `runtime.session.metadata`'s `record.build.semver`.
+        SessionFileAgent::Muse => &["/payload/record/build/semver"],
         // Gemini CLI, Grok, Goose and AntiGravity transcripts record no
         // agent version.
         // Cursor's stores and transcripts record no agent version either,
@@ -449,29 +451,45 @@ pub(crate) fn ignored_reason(agent: SessionFileAgent, record: &Value) -> Option<
         SessionFileAgent::Qwen => {
             QwenSessionWatcher::no_event_reason(record).map(IgnoredRecordReason::as_str)
         }
+        SessionFileAgent::Muse => {
+            MuseSessionWatcher::no_event_reason(record).map(IgnoredRecordReason::as_str)
+        }
         _ => None,
     }
 }
 
 /// [`ignored_reason`] for a file's records, record by record in file order.
 ///
-/// The Gemini CLI converter ([`GeminiNoEventReason`]) needs the records
-/// before a record to name its reason, since a message Gemini CLI appended
-/// again converts only once, so this keeps a [`GeminiRecordReader`] across
-/// the file's records (FSA2m class M11); every other agent's reason comes
-/// from the record alone.
+/// The Gemini CLI and Claude Code converters need the records before a
+/// record to name its reason, since a message Gemini CLI appended again
+/// (FSA2m class M11; [`GeminiNoEventReason`]) and a record Claude Code wrote
+/// again (`duplicate-record`, Native-Session-Migration.md R2) convert only
+/// once. This keeps a [`GeminiRecordReader`] and a [`ClaudeRecordsSeen`]
+/// across the file's records; every other agent's reason comes from the
+/// record alone.
 #[derive(Debug, Default)]
 pub(crate) struct IgnoredReasons {
     gemini: GeminiRecordReader,
+    claude: ClaudeRecordsSeen,
 }
 
 impl IgnoredReasons {
-    /// The reason for the file's next record, `record`.
-    pub(crate) fn next(&mut self, agent: SessionFileAgent, record: &Value) -> Option<&'static str> {
+    /// The reason for the file's next record, `record`, parsed from the
+    /// line `line`.
+    pub(crate) fn next(
+        &mut self,
+        agent: SessionFileAgent,
+        line: &str,
+        record: &Value,
+    ) -> Option<&'static str> {
         match agent {
             SessionFileAgent::Gemini => {
                 GeminiSessionWatcher::no_event_reason(&mut self.gemini, record)
                     .map(GeminiNoEventReason::as_str)
+            }
+            SessionFileAgent::ClaudeCode => {
+                ClaudeCodeSessionWatcher::ignored_reason_in_order(&mut self.claude, line, record)
+                    .map(IgnoredRecordReason::as_str)
             }
             _ => ignored_reason(agent, record),
         }
@@ -551,7 +569,7 @@ pub(crate) fn scan_jsonl(
         let kind = match serde_json::from_str::<Value>(trimmed) {
             Ok(record) if record.is_object() => {
                 thread = ThreadLink::of(&record);
-                skip_reason = reasons.next(agent, &record);
+                skip_reason = reasons.next(agent, trimmed, &record);
                 if structure.version.is_none() {
                     structure.version = agent_version(agent, &record);
                 }

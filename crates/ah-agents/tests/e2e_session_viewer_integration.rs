@@ -14,8 +14,8 @@
 //!
 //! # Architecture
 //!
-//! The SessionViewer uses agent-specific output matchers to determine where to place
-//! snapshot indicators in the terminal gutter. Each agent has distinctive output patterns:
+//! The SessionViewer uses agent-specific output matchers to determine the line each
+//! snapshot belongs to. Each agent has distinctive output patterns:
 //!
 //! - **Claude Code**: Uses Unicode symbols (✦ for tool start, ✓/✗ for completion)
 //! - **Codex**: Uses shell-style prompts (`shell>`, `python>`)

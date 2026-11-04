@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-10-11
+  :resolved: 2026-11-02
   :observed_in: agent-harbor 0.6.0 (host package) and `agents` @ e33b89f81
   :area: `crates/ah-fs-snapshots-daemon`, `crates/ah-cli/src/gc.rs`, `ah agent fs snapshot`
   :END:
@@ -92,3 +93,19 @@
 
   - [[file:../specs/Task-Resource-Management.md][Task-Resource-Management.md]] § 2 (R1–R3 ownership tags) and § 4.
   - =crates/ah-cli/src/gc.rs= =GcZfsSnapshotsArgs= (the existing reaper).
+
+* Resolution
+
+  Resolved by 2307a385f0, together with
+  [[file:2026-10-31-a-launch-with-fs-snapshots-disable-snapshots-the-whole-home-dataset-on-every-tool-call.org][2026-10-31-a-launch-with-fs-snapshots-disable-snapshots-the-whole-home-dataset-on-every-tool-call]].
+
+  - The leak GC's retained-snapshot pass also runs after each
+    retained-snapshot allocation, at most once per =AH_LEAK_GC_INTERVAL_SECS=
+    per user. Collection no longer depends on an =ah= daemon running on the
+    host. The pass is limited to snapshots the owner registry attributes to
+    a dead owner, and the periodic pass in the =ah= daemon is unchanged.
+  - A stale =ah agent fs snapshot= hook in a user's settings file is a no-op
+    unless snapshots were opted into (continuous snapshotting is now
+    opt-in).
+  - =ah gc zfs-snapshots --apply= destroys through the snapshots daemon, so
+    the unprivileged user can collect what the root daemon created.

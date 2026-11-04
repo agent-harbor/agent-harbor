@@ -751,6 +751,7 @@ impl Cell {
                 executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(
                     &[0x6eu8; 32],
                 ),
+                max_session_lifetime_secs: None,
             },
             hosted_pg_names: Some(names.clone()),
             ..Default::default()
@@ -879,6 +880,8 @@ impl Cell {
                 issued_at: now - 1,
                 expires_at: now + 3_600,
                 revoked_at: None,
+                session: None,
+                managed: None,
             })
             .await
             .expect("record the second executor's SVID");
@@ -989,6 +992,8 @@ impl Cell {
                 issued_at: now - 1,
                 expires_at: now + 3_600,
                 revoked_at: None,
+                session: None,
+                managed: None,
             })
             .await
             .expect("record the executor's SVID");
@@ -3897,9 +3902,6 @@ fn install_selected_practice(ah_home: &Path) {
 ///   [`PROGRAM_SECONDS`], so a prompt assembled at dispatch could not have
 ///   been recorded yet), its system text carries the fragment of the practice
 ///   only the request selected, and it records that selection.
-/// * Nothing of the request is parked in the server's memory for the placed
-///   session (`extras_consume::take_task_extras` finds nothing), as a
-///   restarted server's memory would hold nothing.
 /// * After a restart, the server recovers the placement (its agent is still
 ///   running) and dispatches it again; the session is not failed, the
 ///   executor's command carries exactly the recorded snapshot, and the run
@@ -3975,11 +3977,6 @@ async fn hosted_task_prompt_is_recorded_when_placed_and_survives_a_restart() {
         "the snapshot records the request's per-role selection: {:?}",
         snapshot.role_selections
     );
-    assert!(
-        ah_rest_server::extras_consume::take_task_extras(&session).is_none(),
-        "nothing of the request is kept in memory for a placed session"
-    );
-
     cell.restart_server().await;
     // The recovered dispatch has run once the placement is `running` under
     // the new instance and the session has not been failed for its prompt.

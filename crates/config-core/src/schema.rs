@@ -73,7 +73,12 @@ pub struct SchemaRoot {
     /// The section exists because this root is `deny_unknown_fields`: a key with no
     /// schema makes the whole file fail to load, so an invariant over keys nobody can
     /// write is an invariant over nothing.
+    ///
+    /// The schema is the section's own rather than `anyOf [section, null]`, for
+    /// the reason given on `sandbox`: a misspelled key inside `[credentials]` is
+    /// then reported by name instead of as "matches none of the permitted shapes".
     #[serde(default)]
+    #[schemars(with = "ah_config_types::credential_storage::CredentialsConfig")]
     pub credentials: Option<ah_config_types::credential_storage::CredentialsConfig>,
 
     /// `[manager_agent]`: only `[manager_agent.llm-policy]` is typed here (RAR2,
@@ -113,6 +118,14 @@ pub struct SchemaRoot {
     /// `specs/Encrypted-Chat-History-Database.md` § "Key storage".
     #[serde(default)]
     pub history: Option<ah_config_types::history::HistoryConfig>,
+
+    /// Importing this host's native agent sessions into a central server
+    /// (`[import]`: `upload`, `server`, `exclude`, `concurrency`,
+    /// `max-upload-bytes-per-second`, `low-priority`). See
+    /// `specs/Fleet-Session-Archive.md` §3 and `specs/Configuration.md`
+    /// § "`[import]` Section".
+    #[serde(default)]
+    pub import: Option<ah_config_types::import::ImportConfig>,
 
     /// `[data-sources.<kind>[:<partition>]]`: a sensitive data source's policy
     /// for agents (`agent-access`, `allowed-providers`, `allowed-accounts`) and
@@ -156,6 +169,15 @@ pub struct SchemaRoot {
     #[serde(default, rename = "step-up")]
     pub step_up: Option<ah_config_types::data_sources::StepUpConfig>,
 
+    /// `[screen-activity]`: whether screen capture is paused and what it never
+    /// captures (`exclusions.deny-apps`, `exclusions.deny-urls`). See
+    /// `specs/Screen-Activity-Archive.md` § "Capture building blocks as
+    /// implemented (SDS15)"; resolved, with repository and workspace layers
+    /// only narrowing, by
+    /// `ah_config_types::screen_activity::CaptureExclusionConfig::from_layers`.
+    #[serde(default, rename = "screen-activity")]
+    pub screen_activity: Option<ah_config_types::screen_activity::ScreenActivityConfig>,
+
     /// `[llm-proxy]`: the remote LLM API proxy agent launches route through
     /// (`url`), the Agent Harbor server that vouches for it (`server`) and an
     /// optional CA fingerprint pin (`ca-sha256`). See
@@ -188,6 +210,20 @@ pub struct SchemaRoot {
     /// materializer protocol".
     #[serde(default, rename = "project-materializers")]
     pub project_materializers: Option<ah_config_types::project_materializers::ProjectMaterializers>,
+
+    // The trusted `[plugin-host]` policy (Plugin Framework X10): restart,
+    // crash-window, circuit, deadline, I/O and resource limits for every plugin
+    // child an owner supervises. Settable only from trusted scopes;
+    // `ah_plugin_host::config::effective_policy` refuses it from a repository's
+    // `.agents/config*.toml`. See `specs/Configuration.md` §"`[plugin-host]`
+    // Section" and `specs/Plugin-Framework.md` §"Trusted `[plugin-host]` policy".
+    //
+    // A plain comment, not a doc comment, on purpose: a field's doc comment
+    // would replace the table's own schema description (generated from the knob
+    // table in `ah_config_types::plugin_host`), and `build.rs`'s mirror of this
+    // field would have to repeat it word for word.
+    #[serde(default, rename = "plugin-host")]
+    pub plugin_host: Option<ah_config_types::plugin_host::PluginHostPolicyConfig>,
 
     /// Collections stay at known top-level keys
     #[serde(default)]

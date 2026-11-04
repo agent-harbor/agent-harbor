@@ -1,0 +1,52 @@
+#+TITLE: Two hot-upgrade integration tests fail deterministically on agents: the surviving runner exits, and the post-takeover rollback test aborts in malloc
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-03
+  :observed_in: agents 2abe08905 (debug build), nixos-ci-bare-003, through =just test-rust-package-focused ah-cli=
+  :area: crates/ah-cli/tests/daemon_hot_upgrade_handover.rs (session_runner_survives_the_predecessors_force_termination_and_reconnects), crates/ah-cli/tests/daemon_hot_upgrade_m3.rs (e2e_public_activate_installed_version_rolls_back_daemon_on_post_takeover_publication_failure)
+  :related: [[file:2026-11-03-first-launch-after-a-hot-upgrade-replaces-the-upgraded-daemon.org][2026-11-03-first-launch-after-a-hot-upgrade-replaces-the-upgraded-daemon]]
+  :END:
+
+* Observed
+
+  Found while landing the fix of the related issue. Both tests fail on the
+  unchanged =agents= tip (one run of one) as well as with that fix applied
+  (three runs of three):
+
+  - =session_runner_survives_the_predecessors_force_termination_and_reconnects=
+    panics with "the session runner died with the force-terminated
+    predecessor". The runner (=ah agent record= around a =bash= wait loop)
+    has exited by then; its stderr ends with
+    =--- failed agent produced no captured output --- Error: Process exited
+    with non-zero status: Some(1)=. On the unchanged tip it is the same assertion
+    (=daemon_hot_upgrade_handover.rs:1056= there).
+  - =e2e_public_activate_installed_version_rolls_back_daemon_on_post_takeover_publication_failure=
+    fails in about 15 s and the test process aborts with
+    =Fatal glibc error: malloc.c:2610 (sysmalloc): assertion failed=. None
+    of the daemon or runner logs in its evidence directory records a crash,
+    so the abort is in the test binary itself.
+
+  In the same run the other 87 selected tests passed: the rest of
+  =daemon_hot_upgrade_handover=, and the =ah-cli= unit tests under
+  =daemon::= and =rest_cli::=.
+
+* Expected
+
+  specs/Daemon-Hot-Upgrades.md § Current implementation, step 3: "runners
+  started outside the daemon (terminal launches) survive and reconnect to
+  the successor"; the rollback test exercises § Phase 7 / step 6. Both
+  tests are the regression coverage for those claims and must pass.
+
+* Not yet known
+
+  Whether the runner's exit is the runner's parent-lifetime check (the
+  test's comment mentions a 250 ms parent-lifetime poll) or the wait loop
+  itself, and what corrupts the heap in the m3 test binary. Run them with
+  =RUST_BACKTRACE=1= and under =valgrind= or ASan first.
+  Run with the outer session's =LD_PRELOAD= and command-trace variables
+  cleared, as CI runs it,
+  =session_runner_survives_the_predecessors_force_termination_and_reconnects=
+  passes (2026-11-03, with LU-M2 applied). The rollback test's malloc abort
+  was not re-run.

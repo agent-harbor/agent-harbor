@@ -279,6 +279,11 @@ fn known_fixtures() -> Vec<(&'static str, &'static str, Input)> {
             Input::Body(ZaiQuotaLimit, parse(body!("zai.quota_limit", "v1.json"))),
         ),
         (
+            "v1",
+            "minimax v1",
+            Input::Body(MinimaxRemains, parse(body!("minimax.remains", "v1.json"))),
+        ),
+        (
             "p_usage_v1",
             "claude p_usage_max",
             screen(ClaudePrintUsage, screen!("claude", "p_usage_max.txt")),
@@ -447,6 +452,13 @@ fn unknown_fixtures() -> Vec<(&'static str, Input)> {
             Input::Body(
                 ZaiQuotaLimit,
                 parse(body!("zai.quota_limit", "unknown.json")),
+            ),
+        ),
+        (
+            "minimax unknown",
+            Input::Body(
+                MinimaxRemains,
+                parse(body!("minimax.remains", "unknown.json")),
             ),
         ),
         (
@@ -694,7 +706,8 @@ fn test_drift_in_a_known_variant_records_no_partial_window() {
         (
             AnthropicOauthUsage,
             parse(body!("anthropic.oauth_usage", "v1.json")),
-            6,
+            // Six windows and the 5-hour-limit marker (AL48).
+            7,
             vec!["limits", "0", "percent"],
             None,
             FieldClass::MissingField,
@@ -756,6 +769,14 @@ fn test_drift_in_a_known_variant_records_no_partial_window() {
             parse(body!("zai.quota_limit", "v1.json")),
             3,
             vec!["data", "limits", "2", "percentage"],
+            None,
+            FieldClass::MissingField,
+        ),
+        (
+            MinimaxRemains,
+            parse(body!("minimax.remains", "v1.json")),
+            2,
+            vec!["model_remains", "1", "end_time"],
             None,
             FieldClass::MissingField,
         ),

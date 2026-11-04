@@ -23,6 +23,9 @@ pub const INFO_COMMIT: &[u8] = b"AH/vault/commit/v1";
 pub const INFO_WRAP: &[u8] = b"AH/vault/wrap/v1";
 /// Domain-separation label for the Argon2id 2SKD combine step.
 pub const INFO_RUK: &[u8] = b"AH/vault/ruk/v1";
+/// Domain-separation label for the single-secret history passphrase KEK
+/// ([`crate::kdf::derive_passphrase_kek`], Sensitive Data Sources SDS4).
+pub const INFO_HISTORY_KEK: &[u8] = b"AH/chat-history/passphrase-kek/v1";
 
 /// Derive `OKM_LEN` bytes from `ikm` using HKDF-SHA-256 with the given `salt`
 /// and the mandatory domain-separation `info` label.

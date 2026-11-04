@@ -309,22 +309,32 @@ const REDACTED_CREDENTIAL: &str = "<redacted: delivered>";
 /// what a durable command keeps once it no longer needs to deliver them.
 fn without_credential_values(request: &PullRpcRequest) -> PullRpcRequest {
     let mut redacted = request.clone();
-    if let PullRpcRequest::ExecuteAgent {
-        credential_env,
-        credential_files,
-        credential_reference,
-        ..
-    } = &mut redacted
-    {
-        for entry in credential_env.iter_mut() {
-            entry.value = REDACTED_CREDENTIAL.to_string();
+    match &mut redacted {
+        PullRpcRequest::ExecuteAgent {
+            credential_env,
+            credential_files,
+            credential_reference,
+            ..
+        } => {
+            for entry in credential_env.iter_mut() {
+                entry.value = REDACTED_CREDENTIAL.to_string();
+            }
+            for file in credential_files.iter_mut() {
+                file.contents_utf8 = REDACTED_CREDENTIAL.to_string();
+            }
+            if credential_reference.is_some() {
+                *credential_reference = Some(REDACTED_CREDENTIAL.to_string());
+            }
         }
-        for file in credential_files.iter_mut() {
-            file.contents_utf8 = REDACTED_CREDENTIAL.to_string();
+        PullRpcRequest::ExecuteOperation(execution) => {
+            for entry in execution.credential_env.iter_mut() {
+                entry.value = REDACTED_CREDENTIAL.to_string();
+            }
+            if execution.credential_reference.is_some() {
+                execution.credential_reference = Some(REDACTED_CREDENTIAL.to_string());
+            }
         }
-        if credential_reference.is_some() {
-            *credential_reference = Some(REDACTED_CREDENTIAL.to_string());
-        }
+        _ => {}
     }
     redacted
 }
@@ -341,19 +351,29 @@ fn without_credential_values(request: &PullRpcRequest) -> PullRpcRequest {
 /// no credential is returned unchanged with no grant. A credentialed request
 /// without a configured key is refused: a durable command never carries a
 /// credential value.
+///
+/// An `ExecuteOperation` is sealed the same way: a registered command's
+/// execution carries the SDK token bound to its operation (Graph-Workflows
+/// GW4), which a durable command must not hold either.
 pub fn seal_execute_agent_credentials(
     mut request: PullRpcRequest,
     key: Option<&ah_local_db::ExecutorCredentialKey>,
     binding: &ah_local_db::GrantBinding<'_>,
 ) -> Result<(PullRpcRequest, Option<ah_local_db::SealedCredentialGrant>), PullClientError> {
-    let PullRpcRequest::ExecuteAgent {
-        credential_env,
-        credential_files,
-        credential_reference,
-        ..
-    } = &mut request
-    else {
-        return Ok((request, None));
+    let mut no_files = Vec::new();
+    let (credential_env, credential_files, credential_reference) = match &mut request {
+        PullRpcRequest::ExecuteAgent {
+            credential_env,
+            credential_files,
+            credential_reference,
+            ..
+        } => (credential_env, credential_files, credential_reference),
+        PullRpcRequest::ExecuteOperation(execution) => (
+            &mut execution.credential_env,
+            &mut no_files,
+            &mut execution.credential_reference,
+        ),
+        _ => return Ok((request, None)),
     };
     if credential_env.is_empty() && credential_files.is_empty() {
         return Ok((request, None));
@@ -361,7 +381,7 @@ pub fn seal_execute_agent_credentials(
     let key = key.ok_or_else(|| {
         PullClientError::Transport(
             "this server has no executor credential key, and a durable command never carries \
-             a credential value; refusing to dispatch a credentialed ExecuteAgent"
+             a credential value; refusing to dispatch a credentialed command"
                 .to_string(),
         )
     })?;
@@ -462,7 +482,12 @@ struct DurableExecutorPullClient {
 #[async_trait]
 impl ExecutorPullClient for DurableExecutorPullClient {
     async fn call(&self, request: PullRpcRequest) -> Result<PullRpcResponse, PullClientError> {
-        let execute_agent = matches!(&request, PullRpcRequest::ExecuteAgent { .. });
+        // A command that can carry a credential reference keeps, once
+        // finished, a payload without it.
+        let execute_agent = matches!(
+            &request,
+            PullRpcRequest::ExecuteAgent { .. } | PullRpcRequest::ExecuteOperation(_)
+        );
         // An agent or an operation's program: the placement's own launch.
         let launch = request.is_launch();
         let timeout = if launch {

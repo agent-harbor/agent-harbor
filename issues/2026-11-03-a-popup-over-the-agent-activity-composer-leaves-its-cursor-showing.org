@@ -1,0 +1,65 @@
+#+TITLE: A popup over the Agent Activity view's composer leaves the composer's cursor showing under it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-03
+  :observed_in: agent-harbor bf918f933b (agents; the cursor model landed in 72b0f9caac)
+  :area: crates/ah-tui/src/switchable.rs (SwitchableSession::render, the Activity branch), crates/ah-tui/src/view/agent_session_view.rs (the composer's cursor)
+  :END:
+
+  Left open by
+  [[file:2026-11-03-the-live-viewer-shows-the-cursor-away-from-the-agents-input-line.org][the live viewer's misplaced cursor]]
+  (Finding E).
+
+* Observed
+
+  The view an =ah session view= session shows with the Agent Activity view
+  active and its composer up (=SwitchableSession::new(ActiveUi::Activity,
+  ...)=, =AgentSessionViewModel::set_show_task_entry(true)=), 100x30:
+
+  | Frame                                   | Hardware cursor (ratatui) | =frame_cursor()=           |
+  |-----------------------------------------+---------------------------+----------------------------|
+  | the composer                            | shown at 4,17             | hidden, default shape      |
+  | the view-switcher popup over it         | *shown at 4,17*           | hidden, default shape      |
+
+  The popup (=open_view_switcher_submenu=, an =ah-mux-ah= floating
+  overlay; the click-to-open disambiguation menu is drawn the same way)
+  has no text input, but the composer's cursor keeps blinking under it.
+  =SwitchableSession::frame_cursor()= reports a hidden cursor for both
+  frames, which is not what the terminal shows.
+
+  Reproducer: =crates/ah-tui/tests/live_recorder_cursor_followups.rs=
+  =a_popup_over_the_activity_composer_hides_the_cursor=, a known failure:
+  it asserts the spec and passes while the viewer fails it the way recorded
+  here (=just test-rust-package-focused ah-tui -E
+  'binary(live_recorder_cursor_followups)'=: passes today, with both
+  violations in its log).
+
+* Expected
+
+  =specs/ah-agent-record.md= §6.0.6 CUR-AREQ3: "overlays without a text
+  input (the recorded-changes modal, the =?= shortcut help, a popup menu)
+  hide it". While the popup is open no cursor is shown; when it closes the
+  composer's cursor is back. =frame_cursor()= describes the cursor the
+  frame shows.
+
+* Cause
+
+  =render_agent_session= positions the composer's cursor itself, with
+  =Frame::set_cursor_position=, inside the =terminal.draw= closure.
+  =SwitchableSession::render='s Activity branch then resolves the
+  compositor layer (=FrameCursor::resolve(Some(OverlayCursor::hidden()),
+  None)= for a visible overlay) and calls =apply_frame_cursor=, which can
+  only set a position: ratatui 0.29 has no way to unset a frame's cursor
+  once set, so a hidden result leaves the composer's position in place.
+  The branch also starts from =FrameCursor::default()= rather than from the
+  composer's cursor, so =frame_cursor()= never reports it.
+
+* Fix (suggested)
+
+  Have the Activity view return its composer's cursor (as
+  =render_session_viewer_frame= returns the agent's) instead of setting it,
+  and resolve it with the layer and the palette before one
+  =apply_frame_cursor=; then drop the =known_failure= wrapper so the case
+  is the regression test.

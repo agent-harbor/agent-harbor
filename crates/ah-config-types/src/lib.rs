@@ -11,6 +11,7 @@
 //! like `RepoConfig` remain as nested sections.
 
 pub mod account_limits;
+pub mod account_policy;
 pub mod ask;
 pub mod branch;
 pub mod breakage_reports;
@@ -25,6 +26,7 @@ pub mod experimental;
 pub mod extensions;
 pub mod fleetctl;
 pub mod history;
+pub mod import;
 pub mod inbound_email;
 pub mod inbox;
 pub mod llm_policy;
@@ -34,6 +36,7 @@ pub mod milestones;
 pub mod monitoring;
 pub mod network;
 pub mod org;
+pub mod plugin_host;
 pub mod policy_floor;
 pub mod project_materializers;
 pub mod rendezvous;
@@ -43,6 +46,7 @@ pub mod research;
 pub mod sandbox;
 pub mod sandbox_defaults;
 pub mod sandbox_profiles;
+pub mod screen_activity;
 pub mod secret_shielding;
 pub mod server;
 pub mod session_trust;

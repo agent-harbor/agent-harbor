@@ -830,6 +830,7 @@ mod tests {
             unrestricted: false,
             web_search: false,
             snapshot_cmd: None,
+            activity_cmd: None,
             acp_binary: None,
             acp_stdio_command: None,
             output_config: AgentOutputConfig::default(),
@@ -844,6 +845,7 @@ mod tests {
             passthrough_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
+            allowed_tools: None,
         }
     }
 
@@ -1727,6 +1729,7 @@ mod tests {
             unrestricted: false,
             web_search: false,
             snapshot_cmd: None,
+            activity_cmd: None,
             acp_binary: None,
             acp_stdio_command: None,
             output_config: AgentOutputConfig::default(),
@@ -1741,6 +1744,7 @@ mod tests {
             passthrough_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
+            allowed_tools: None,
         };
 
         let result = agent.prepare_launch(config).await;
@@ -1857,6 +1861,7 @@ mod tests {
             unrestricted: false,
             web_search: false,
             snapshot_cmd: None,
+            activity_cmd: None,
             acp_binary: None,
             acp_stdio_command: None,
             output_config: AgentOutputConfig::default(),
@@ -1871,6 +1876,7 @@ mod tests {
             passthrough_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
+            allowed_tools: None,
         };
 
         let result = agent.prepare_launch(config).await;
@@ -1916,6 +1922,7 @@ mod tests {
             unrestricted: false,
             web_search: false,
             snapshot_cmd: None,
+            activity_cmd: None,
             acp_binary: None,
             acp_stdio_command: None,
             output_config: AgentOutputConfig::default(),
@@ -1930,6 +1937,7 @@ mod tests {
             passthrough_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
+            allowed_tools: None,
         };
 
         let result = agent.prepare_launch(config).await;

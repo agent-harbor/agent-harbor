@@ -7,12 +7,40 @@
  * and delivery settings.
  */
 
-import { Show, For, createSignal } from 'solid-js';
+import { Show, For, createResource, createSignal } from 'solid-js';
 
 import { SchedulingSubSection } from './SchedulingSubSection.js';
 import type { SchedulingVM } from '../../../viewmodel/scheduling-vm.js';
 import { buildOptionsForm } from '@agent-harbor/rest-client';
-import type { ExtraOptionSchema, ExtrasRequest, ExtrasWithEntry } from '@agent-harbor/rest-client';
+import type {
+  ExtraOptionSchema,
+  ExtrasRequest,
+  ExtrasWithEntry,
+  FleetExecutor,
+  FleetServer,
+} from '@agent-harbor/rest-client';
+
+/**
+ * Where a task may be launched besides this machine (Self-Hosted-Fleet M14):
+ * the local daemon's connected servers, and a reader of one server's
+ * executors (read by the daemon over its connection). Absent, or with no
+ * servers, the dialog offers no fleet target.
+ */
+export interface LaunchFleetSource {
+  servers: FleetServer[];
+  loadExecutors: (server: string) => Promise<FleetExecutor[]>;
+}
+
+/**
+ * Split the dialog's required-features text (`os.linux, gpu.cuda@>=12`) into
+ * one entry per feature, blanks dropped.
+ */
+export function parseRequiredFeatures(text: string): string[] {
+  return text
+    .split(/[\s,]+/)
+    .map(feature => feature.trim())
+    .filter(feature => feature.length > 0);
+}
 
 /**
  * One Extra the launch dialog offers as a PER-TASK session toggle (EX13/EX17).
@@ -65,6 +93,11 @@ export interface LaunchOptionsModalProps {
    * entry, since those are workspace surfaces rather than per-task selections.
    */
   extras?: LaunchExtraOption[];
+  /**
+   * The fleet targets the dialog offers (Self-Hosted-Fleet M14). Absent or
+   * empty: the task runs on this machine and no Fleet section is shown.
+   */
+  fleet?: LaunchFleetSource;
 }
 
 export interface LaunchOptions {
@@ -83,6 +116,15 @@ export interface LaunchOptions {
    * no offered Extra deviates from its default.
    */
   extras: ExtrasRequest;
+  /**
+   * The connected server to create the task on (Self-Hosted-Fleet M14); empty
+   * for this machine.
+   */
+  fleetServer: string;
+  /** That server's executor to place the task on; empty for the server's choice. */
+  fleetExecutor: string;
+  /** Executor features the task requires (`os.linux`, `gpu.cuda@>=12`). */
+  fleetRequires: string[];
 }
 
 const DEFAULT_OPTIONS: LaunchOptions = {
@@ -95,6 +137,9 @@ const DEFAULT_OPTIONS: LaunchOptions = {
   withDesktopName: '',
   allowDesktopSharing: false,
   extras: { with: [], without: [] },
+  fleetServer: '',
+  fleetExecutor: '',
+  fleetRequires: [],
 };
 
 /**
@@ -194,6 +239,24 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
     });
   };
 
+  // Self-Hosted-Fleet M14: the fleet target, and the chosen server's
+  // executors (read when a server is chosen).
+  const fleetServers = () => props.fleet?.servers ?? [];
+  const [requiresText, setRequiresText] = createSignal('');
+  const [fleetExecutors] = createResource(
+    () => options().fleetServer || undefined,
+    async server => {
+      try {
+        return (await props.fleet?.loadExecutors(server)) ?? [];
+      } catch {
+        return [] as FleetExecutor[];
+      }
+    },
+  );
+  const chooseFleetServer = (server: string) => {
+    setOptions(prev => ({ ...prev, fleetServer: server, fleetExecutor: '' }));
+  };
+
   // Track Scheduling section state so the Apply button label can switch.
   const [schedulingEnabled, setSchedulingEnabled] = createSignal<boolean>(
     props.schedulingVM?.enabled ?? false,
@@ -213,6 +276,7 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
     const current: LaunchOptions = {
       ...options(),
       extras: buildExtrasRequest(offeredExtras(), extrasState()),
+      fleetRequires: options().fleetServer ? parseRequiredFeatures(requiresText()) : [],
     };
     if (schedulingEnabled() && props.onSchedule) {
       props.onSchedule(current);
@@ -302,6 +366,70 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                   />
                 </Show>
               </OptionSection>
+
+              <Show when={fleetServers().length > 0}>
+                {/* Self-Hosted-Fleet M14: launch on a connected server. */}
+                <OptionSection title="Fleet">
+                  <div class="space-y-3" data-testid="launch-fleet-section">
+                    <div class="flex items-center justify-between">
+                      <span class="text-sm text-primary">Run on</span>
+                      <select
+                        data-testid="launch-fleet-server"
+                        aria-label="Run on"
+                        value={options().fleetServer}
+                        onChange={e => chooseFleetServer(e.currentTarget.value)}
+                        class="w-44 appearance-none rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                      >
+                        <option value="">This machine</option>
+                        <For each={fleetServers()}>
+                          {server => (
+                            <option value={server.name}>
+                              {server.state === 'online'
+                                ? server.name
+                                : `${server.name} (${server.state})`}
+                            </option>
+                          )}
+                        </For>
+                      </select>
+                    </div>
+                    <Show when={options().fleetServer}>
+                      <div class="flex items-center justify-between">
+                        <span class="text-sm text-primary">Executor</span>
+                        <select
+                          data-testid="launch-fleet-executor"
+                          aria-label="Executor"
+                          value={options().fleetExecutor}
+                          onChange={e => updateOption('fleetExecutor', e.currentTarget.value)}
+                          class="w-44 appearance-none rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                        >
+                          <option value="">Server's choice</option>
+                          <For each={fleetExecutors() ?? []}>
+                            {executor => (
+                              <option value={executor.id}>
+                                {(executor.capabilities?.os ?? executor.os)
+                                  ? `${executor.id} (${executor.capabilities?.os ?? executor.os})`
+                                  : executor.id}
+                              </option>
+                            )}
+                          </For>
+                        </select>
+                      </div>
+                      <div class="flex items-center justify-between">
+                        <span class="text-sm text-primary">Required features</span>
+                        <input
+                          type="text"
+                          data-testid="launch-fleet-requires"
+                          aria-label="Required features"
+                          value={requiresText()}
+                          onInput={e => setRequiresText(e.currentTarget.value)}
+                          placeholder="os.linux, gpu.cuda"
+                          class="w-44 rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-sm text-primary placeholder-muted focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                        />
+                      </div>
+                    </Show>
+                  </div>
+                </OptionSection>
+              </Show>
 
               <OptionSection title="Task Management">
                 <SelectOption

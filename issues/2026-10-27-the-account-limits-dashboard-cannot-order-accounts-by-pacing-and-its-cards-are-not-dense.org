@@ -1,0 +1,95 @@
+#+TITLE: The account limits dashboard cannot order accounts by pacing, and its cards are not dense
+
+* Issue
+  :PROPERTIES:
+  :status: in-progress (milestone AL28 "AL-WEBUI-SORT" with "AL-WEBUI-DENSE" of milestones/2026-10-21-Account-Limits-Dashboard.milestones.org)
+  :recorded: 2026-10-27
+  :observed_in: agent-harbor @ e8395847e2 (account-limits, = origin/agents), by reading the code; the operator's requests of 2026-10-26
+  :area: webui/shared/src/viewmodel/account-limits-vm.ts (AccountLimitsSortMode, toDashboardModel), webui/app/src/components/portal/AccountLimitsDashboard.tsx, crates/ah-rest-api-contract/src/account_limits.rs (AccountLimits)
+  :END:
+
+* Observed
+
+  The operator asked for two changes to the WebUI account limits page:
+  a sortable listing whose default order is a "5h underutilization"
+  score (AL-WEBUI-SORT), and a dense, one-row-per-account table in place
+  of the cards (AL-WEBUI-DENSE). In the code:
+
+  - The page offers two orders only: =AccountLimitsSortMode= is
+    ='provider' | 'availability'=, and the route opens on ='provider'=
+    (=createSignal<AccountLimitsSortMode>('provider')= in
+    =webui/app/src/routes/portal/account-limits.tsx=). No order compares an
+    account's use of its 5-hour limit with how much of the window has
+    elapsed. None sorts by time to the nearest reset, by name or by account
+    age, and the chosen order is not kept across visits.
+  - Nothing computes such a score anywhere. =ah_account_limits= has
+    =availability_order= and =peak_used_percent= (spec § Availability), and
+    neither looks at the elapsed share of a window. =AccountLimits= on REST
+    carries no pacing figure and no account creation time, so a client
+    cannot order by age at all.
+  - The page draws one card per account in a 1-3 column grid
+    (=AccountCard=). Each card stacks every window's meter, the provenance,
+    the refresh lines, the collector notes and the credential expiry, so a
+    screen holds a handful of accounts. No bar shows where linear pacing
+    would be at the current moment.
+
+* Expected
+
+  - specs/Account-Limits-Dashboard.md § WebUI dashboard ("Grouping and
+    sorting", "One card per account") specified exactly the two orders and
+    the cards. The new behavior is not specified there. Proposed (the
+    operator's requests of 2026-10-26), and specified by this change as
+    § "Pacing and the underutilization score" and the § WebUI dashboard
+    items "Sorting", "Dense table" and "Row detail":
+    - a canonical *5-hour underutilization score*, =u / e=: =u= is the
+      account-wide =rolling_5h= used share, and =e= the elapsed share of
+      the window, floored at one minute and clamped to 1. It is 0 when
+      nothing is used. A depleted 5-hour *or* weekly window is +infinity
+      (last), and an account with no 5-hour reading is unknown, between
+      the finite scores and the depleted accounts. Ties fall to the account
+      id. It is computed in the data layer and served on REST, so the
+      WebUI and account selection read one definition;
+    - the other orders: time to the nearest reset, alphabetical, account
+      age. The chosen order persists in the browser;
+    - a dense table: the account with its provider and plan; the 5-hour
+      and weekly bars, each with an ideal-burn marker at =elapsed / length=
+      and colored under or over it, and full when depleted; the compact
+      times to the resets; the bankable resets (AL27); freshness, source
+      and a refresh in flight (AL25/AL26). The rest goes in a
+      keyboard-accessible, single-open accordion, and the table collapses
+      its least important columns first on narrow screens.
+  - AL-AREQ1 ("Every account's limit state and reset time in one view")
+    and AL-AREQ4 are what the dense table serves. AL-AREQ8 (no change of
+    the selection policy) still holds: the score orders the dashboard only.
+
+* Evidence
+
+  - =webui/shared/src/viewmodel/account-limits-vm.ts=:
+    =export type AccountLimitsSortMode = 'provider' | 'availability';= and
+    =toDashboardModel= branching on those two.
+  - =crates/ah-rest-api-contract/src/account_limits.rs= =AccountLimits=:
+    the fields end at =reset_credits= and =vault_credentials=, with no
+    pacing and no creation time. The registry's =Account.created=
+    (=crates/ah-credentials/src/types.rs=) is never served.
+  - =webui/app/src/components/portal/AccountLimitsDashboard.tsx=: the
+    =AccountCard= grid (=grid-cols-1 md:grid-cols-2 xl:grid-cols-3=).
+
+* Design linkage (cross-reference for the credential-acquisition campaign)
+
+  Account selection wants the same pacing metric:
+  specs/Credentials-Management.md § Multi-Account Selection Policy, the
+  5-hour admission stage (=MAS-INV1=, =MAS-INV2=) and the reserve
+  planner's 5-hour inputs. The score is defined once, in
+  =ah_account_limits::pacing= (=pacing=, =pacing_order=,
+  =expected_fraction=, =nearest_reset_at_ms=), and served as =pacing= on
+  every REST account. CRED-SEL / MAS should read it rather than define a
+  second one. AL28 changes no selection behavior and does not edit
+  Credentials-Management.md; the decision belongs to that campaign.
+
+* Related
+
+  - specs/Account-Limits-Dashboard.md § Availability, § Banked resets
+    (the bankable column), § WebUI dashboard, § REST API.
+  - milestones/2026-10-21-Account-Limits-Dashboard.milestones.org AL5
+    (the page), AL25 and AL26 (liveness and live refresh), AL27 (the
+    =bankableResets= field the column renders), AL28.

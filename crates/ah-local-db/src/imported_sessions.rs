@@ -10,6 +10,10 @@
 //! terminal status and no placement, plus one `imported_sessions` row. The
 //! presence of that row is the session kind `imported`: the `sessions` column
 //! lists, which every session query reads in both dialects, stay unchanged.
+//! The one copy of the fact on the session row is its `imported` marker
+//! (migration `20261027000200_sessions_imported_marker`), which
+//! [`ImportedSessions::insert`] sets for the readers that cannot read this
+//! table (`mark_session_imported`).
 //!
 //! The row holds the provenance (origin node, agent, agent version, model,
 //! native session id and path, the importing host's name), the key
@@ -214,8 +218,9 @@ impl ImportedSessions {
     }
 
     /// Record `new` beside its `sessions` row, which the caller has written
-    /// on the same connection. Returns `false`, writing nothing, when the key
-    /// is registered already (a concurrent registration won): the caller
+    /// on the same connection, and set that row's `imported` marker
+    /// ([`mark_session_imported`]). Returns `false`, writing nothing, when the
+    /// key is registered already (a concurrent registration won): the caller
     /// rolls its transaction back, dropping the session row it wrote, and
     /// re-registers against the existing session.
     pub async fn insert(
@@ -254,7 +259,11 @@ impl ImportedSessions {
             .bind(&now)
             .execute(&mut *conn)
             .await?;
-        Ok(result.rows_affected() == 1)
+        if result.rows_affected() != 1 {
+            return Ok(false);
+        }
+        mark_session_imported(conn, org_id, new.session_id).await?;
+        Ok(true)
     }
 
     /// Store `new` as the native-file values of `session_id` and refresh its
@@ -385,6 +394,42 @@ impl ImportedSessions {
         Ok(())
     }
 
+    /// Link the imported session `child` of `org_id` to `parent`, a session
+    /// that Agent Harbor recorded, named by its id because it is never
+    /// imported (Fleet-Session-Archive.md §3, "Sub-agents and forks"):
+    /// `child`'s `parent_session_ids` becomes `[parent]`, replacing a link
+    /// [`Self::resolve_links`] made.
+    ///
+    /// Only when `parent` is a session of `org_id` other than `child`, checked
+    /// in the same statement; `false`, and nothing changes, otherwise.
+    pub async fn link_to_session(
+        conn: &mut sqlx::AnyConnection,
+        org_id: &str,
+        child: &str,
+        parent: &str,
+    ) -> crate::Result<bool> {
+        if child == parent {
+            return Ok(false);
+        }
+        let encoded = SpawnParentage::of_spawner(parent).encode();
+        let sql = portable_conn(
+            conn,
+            "UPDATE sessions SET parent_session_ids = ? WHERE id = ? AND CAST(org_id AS TEXT) = ? \
+             AND EXISTS (SELECT 1 FROM sessions parent WHERE parent.id = ? \
+             AND CAST(parent.org_id AS TEXT) = ?)",
+        );
+        let linked = sqlx::query(&sql)
+            .bind(encoded)
+            .bind(child)
+            .bind(org_id)
+            .bind(parent)
+            .bind(org_id)
+            .execute(&mut *conn)
+            .await?
+            .rows_affected();
+        Ok(linked == 1)
+    }
+
     /// The session ids of the imported sessions under `session`'s origin node
     /// and agent whose `column` names `session`'s native id, oldest
     /// registration first.
@@ -423,6 +468,43 @@ fn validate_parent_relation(relation: Option<&str>) -> crate::Result<()> {
         }
         _ => Ok(()),
     }
+}
+
+/// Set the `imported` marker of `session_id`'s `sessions` row (migration
+/// `20261027000200_sessions_imported_marker`), in the transaction that
+/// writes its `imported_sessions` row, so the two never disagree. Nothing
+/// clears it: a session is imported from its creation or never.
+///
+/// The marker exists for the readers that cannot read `imported_sessions`:
+/// on the hosted platform that table is request-signed, while the server's
+/// background store, which also projects sub-session events into their
+/// parents, connects as the worker login, which reads `sessions` through its
+/// cross-organization policy (Fleet-Session-Archive.md §3, "Sub-agents and
+/// forks"). [`crate::SessionStore::is_imported`] reads it.
+///
+/// Fails when the session row is not in `org_id`: an `imported_sessions` row
+/// whose session the projection could not see as imported must not commit.
+async fn mark_session_imported(
+    conn: &mut sqlx::AnyConnection,
+    org_id: &str,
+    session_id: &str,
+) -> crate::Result<()> {
+    let sql = portable_conn(
+        conn,
+        "UPDATE sessions SET imported = 1 WHERE id = ? AND CAST(org_id AS TEXT) = ?",
+    );
+    let marked = sqlx::query(&sql)
+        .bind(session_id)
+        .bind(org_id)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+    if marked != 1 {
+        return Err(crate::Error::generic(format!(
+            "imported session {session_id} has no sessions row in its tenant to mark"
+        )));
+    }
+    Ok(())
 }
 
 /// `child`'s parentage becomes `[parent]`.
@@ -470,4 +552,242 @@ async fn set_continues_from(
         .execute(&mut *conn)
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    //! The `sessions.imported` marker on SQLite, against the real migrated
+    //! schema (no mocks): set by the registration's insert in its
+    //! transaction, read by `SessionStore::is_imported`, and backfilled by
+    //! its migration for sessions imported before it.
+
+    use super::*;
+    use crate::tenant::{TenantContext, TenantId};
+
+    const SHA: &str = "abababababababababababababababababababababababababababababababab";
+    const MARKER_VERSION: i64 = 20261027000200;
+
+    fn new_import<'a>(session_id: &'a str, native_session_id: &'a str) -> NewImportedSession<'a> {
+        NewImportedSession {
+            session_id,
+            key: ImportKey {
+                origin_node: "exec-1",
+                agent: "codex",
+                native_session_id,
+            },
+            state: NativeFileState {
+                converter_version: 1,
+                native_len: 10,
+                native_sha256: SHA,
+            },
+            provenance: ImportProvenanceFields::default(),
+            owner_user_id: None,
+        }
+    }
+
+    /// Registration marks its session in the same transaction, a lost key
+    /// race marks nothing, a live session stays unmarked, the marker is
+    /// tenant-scoped, and an import whose session row is missing in the
+    /// tenant is refused rather than left unmarked.
+    #[tokio::test]
+    async fn insert_marks_the_imported_session_row() {
+        let db = crate::Database::open_in_memory().await.expect("db");
+        let tenant = TenantContext::default();
+        let org = tenant.org_id().as_str().to_string();
+        let store = crate::SessionStore::new(db.pool(), &tenant);
+        for id in ["imported", "loser", "live"] {
+            crate::test_insert_minimal_session_row(db.pool(), id, &org)
+                .await
+                .expect("session row");
+        }
+
+        let mut tx = db.pool().begin().await.expect("tx");
+        assert!(
+            ImportedSessions::insert(tx.as_mut(), &org, &new_import("imported", "n1"))
+                .await
+                .expect("insert")
+        );
+        // The same key again: the registration lost the race and marks nothing.
+        assert!(
+            !ImportedSessions::insert(tx.as_mut(), &org, &new_import("loser", "n1"))
+                .await
+                .expect("conflict")
+        );
+        tx.commit().await.expect("commit");
+
+        assert!(store.is_imported("imported").await.expect("read"));
+        assert!(!store.is_imported("loser").await.expect("read"));
+        assert!(!store.is_imported("live").await.expect("read"));
+        assert!(!store.is_imported("absent").await.expect("read"));
+        let other = TenantContext::new(
+            TenantId::new("00000000-0000-4000-8000-0000000000b2".to_string()).expect("org"),
+        );
+        assert!(
+            !crate::SessionStore::new(db.pool(), &other)
+                .is_imported("imported")
+                .await
+                .expect("read"),
+            "another tenant does not see the marker"
+        );
+
+        // No session row in the tenant: the insert fails, and its transaction
+        // is rolled back with it.
+        let mut tx = db.pool().begin().await.expect("tx");
+        let missing =
+            ImportedSessions::insert(tx.as_mut(), &org, &new_import("no-row", "n2")).await;
+        drop(tx);
+        assert!(
+            missing.is_err(),
+            "an import with no session row to mark must fail: {missing:?}"
+        );
+    }
+
+    /// A link to a session named by its id is made only to a session of the
+    /// child's tenant: one of another tenant, one that does not exist, or the
+    /// child itself changes nothing, and a valid one replaces the link to an
+    /// imported parent.
+    #[tokio::test]
+    async fn link_to_session_links_only_within_the_tenant() {
+        let db = crate::Database::open_in_memory().await.expect("db");
+        let tenant = TenantContext::default();
+        let org = tenant.org_id().as_str().to_string();
+        let other_org = "00000000-0000-4000-8000-0000000000b2";
+        for id in ["child", "recorded", "imported-parent"] {
+            crate::test_insert_minimal_session_row(db.pool(), id, &org)
+                .await
+                .expect("session row");
+        }
+        crate::test_insert_minimal_session_row(db.pool(), "foreign", other_org)
+            .await
+            .expect("foreign session row");
+        let parents = |id: &'static str| {
+            let store = crate::SessionStore::new(db.pool(), &tenant);
+            async move {
+                let row = store.get(id).await.expect("read").expect("row");
+                SpawnParentage::decode(row.parent_session_ids.as_deref()).ids().to_vec()
+            }
+        };
+
+        let mut tx = db.pool().begin().await.expect("tx");
+        set_parent(tx.as_mut(), &org, "child", "imported-parent").await.expect("set");
+        for refused in ["foreign", "absent", "child"] {
+            assert!(
+                !ImportedSessions::link_to_session(tx.as_mut(), &org, "child", refused)
+                    .await
+                    .expect("link"),
+                "{refused} is no parent of a session of this tenant"
+            );
+        }
+        tx.commit().await.expect("commit");
+        assert_eq!(parents("child").await, ["imported-parent"]);
+
+        let mut tx = db.pool().begin().await.expect("tx");
+        assert!(
+            ImportedSessions::link_to_session(tx.as_mut(), &org, "child", "recorded")
+                .await
+                .expect("link")
+        );
+        tx.commit().await.expect("commit");
+        assert_eq!(parents("child").await, ["recorded"]);
+    }
+
+    /// The migration marks the sessions imported before it from their
+    /// `imported_sessions` rows, and leaves every other session unmarked.
+    #[tokio::test]
+    async fn sqlite_upgrade_backfills_the_imported_marker() {
+        sqlx::any::install_default_drivers();
+        let pool = sqlx::any::AnyPoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("open sqlite");
+        let mut pending = Vec::new();
+        for migration in crate::migrations::SQLITE_MIGRATOR.iter() {
+            if migration.migration_type.is_down_migration() {
+                continue;
+            }
+            if migration.version >= MARKER_VERSION {
+                pending.push(migration);
+                continue;
+            }
+            sqlx::raw_sql(migration.sql.as_ref())
+                .execute(&pool)
+                .await
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "apply {} {}: {error}",
+                        migration.version, migration.description
+                    )
+                });
+        }
+        let org = TenantContext::default().org_id().as_str().to_string();
+        for id in ["old-import", "old-live"] {
+            crate::test_insert_minimal_session_row(&pool, id, &org)
+                .await
+                .expect("session row");
+        }
+        sqlx::query(
+            "INSERT INTO imported_sessions (session_id, org_id, origin_node, agent, \
+             native_session_id, converter_version, native_len, native_sha256, imported_at, \
+             updated_at) VALUES ('old-import', ?, 'exec-1', 'codex', 'n1', 1, 10, ?, 'now', 'now')",
+        )
+        .bind(&org)
+        .bind(SHA)
+        .execute(&pool)
+        .await
+        .expect("an import registered before the marker");
+
+        assert_eq!(
+            pending.first().map(|migration| migration.version),
+            Some(MARKER_VERSION),
+            "this test pins the upgrade into the imported marker"
+        );
+        for migration in pending {
+            sqlx::raw_sql(migration.sql.as_ref())
+                .execute(&pool)
+                .await
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "apply {} {}: {error}",
+                        migration.version, migration.description
+                    )
+                });
+        }
+        let marked: Vec<(String, i64)> =
+            sqlx::query_as("SELECT id, imported FROM sessions ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .expect("read the markers");
+        assert_eq!(
+            marked,
+            vec![("old-import".to_string(), 1), ("old-live".to_string(), 0)]
+        );
+
+        // The down migration drops the marker (its column CHECK does not
+        // block SQLite's DROP COLUMN) and keeps every session row.
+        let down = crate::migrations::SQLITE_MIGRATOR
+            .iter()
+            .find(|migration| {
+                migration.version == MARKER_VERSION && migration.migration_type.is_down_migration()
+            })
+            .expect("the marker's down migration");
+        sqlx::raw_sql(down.sql.as_ref())
+            .execute(&pool)
+            .await
+            .expect("apply the down migration");
+        let columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('sessions')")
+                .fetch_all(&pool)
+                .await
+                .expect("read the sessions columns");
+        assert!(
+            !columns.iter().any(|column| column == "imported"),
+            "{columns:?}"
+        );
+        let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions")
+            .fetch_one(&pool)
+            .await
+            .expect("count sessions");
+        assert_eq!(remaining, 2);
+    }
 }

@@ -38,6 +38,7 @@ use std::process::{Command, Stdio};
 use ah_agents::{AcquisitionOptions, codex::CodexAgent, gemini::GeminiAgent, run_acquisition};
 use ah_credentials::storage::{load_registry, save_registry, write_account_credentials};
 use ah_credentials::validation::validate_account_name;
+use ah_credentials::vault_account::MintedBy;
 use ah_credentials::{
     Account, AccountStatus, AgentSoftware, CapturedCredential, CredentialKind, CredentialsConfig,
     setup_token_credential_json,
@@ -65,13 +66,14 @@ fn prompt_line(prompt: &str, input: &mut impl BufRead, out: &mut impl Write) -> 
 }
 
 /// Copy `reader` line-by-line to `out` (so the user sees the provider CLI's
-/// consent URL / instructions as they arrive) while also returning everything
+/// consent URL / instructions as they arrive, with any token replaced by
+/// [`TOKEN_PLACEHOLDER`]) while also returning everything
 /// read, `\n`-joined, for token extraction.
 fn tee_lines(reader: impl BufRead, out: &mut impl Write) -> Result<String> {
     let mut captured = String::new();
     for line in reader.lines() {
         let line = line?;
-        writeln!(out, "{line}")?;
+        writeln!(out, "{}", redact_tokens(&line))?;
         captured.push_str(&line);
         captured.push('\n');
     }
@@ -125,7 +127,11 @@ fn extract_anthropic_token(output: &str) -> Option<String> {
 /// Run `claude setup-token` interactively, teeing its stdout so the user sees the
 /// consent URL / instructions while we also capture the minted token. stdin and
 /// stderr are inherited so the interactive flow works normally.
-fn run_claude_setup_token(claude_bin: &str, browser_cmd: Option<&str>) -> Result<String> {
+fn run_claude_setup_token(
+    claude_bin: &str,
+    browser_cmd: Option<&str>,
+    ui_to_stderr: bool,
+) -> Result<String> {
     let mut command = Command::new(claude_bin);
     if let Some(browser) = browser_cmd {
         command.env("BROWSER", browser);
@@ -146,14 +152,61 @@ fn run_claude_setup_token(claude_bin: &str, browser_cmd: Option<&str>) -> Result
     let captured = match child.stdout.take() {
         // Rust's stdout is line-buffered, so each teed line reaches the user
         // immediately — the consent URL must be visible while the CLI waits.
+        Some(stdout) if ui_to_stderr => {
+            tee_lines(BufReader::new(stdout), &mut std::io::stderr().lock())?
+        }
         Some(stdout) => tee_lines(BufReader::new(stdout), &mut std::io::stdout().lock())?,
         None => String::new(),
     };
     let status = child.wait().context("waiting for `claude setup-token`")?;
     if !status.success() {
-        bail!("`claude setup-token` exited with {status}");
+        if setup_token_was_cancelled(&status) {
+            bail!(
+                "`claude setup-token` was cancelled ({status}); no token was minted and nothing \
+                 was stored"
+            );
+        }
+        bail!("`claude setup-token` exited with {status}; nothing was stored");
     }
     Ok(captured)
+}
+
+/// Whether `status` is the ending of an interrupted run (Ctrl-C: exit status
+/// 130 from a shell-style wrapper, or SIGINT/SIGTERM) rather than a failure of
+/// the command itself.
+fn setup_token_was_cancelled(status: &std::process::ExitStatus) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        if matches!(status.signal(), Some(2 | 15)) {
+            return true;
+        }
+    }
+    matches!(status.code(), Some(130 | 143))
+}
+
+/// What replaces a token in text shown to the user.
+const TOKEN_PLACEHOLDER: &str = "<token captured, not shown>";
+
+/// `line` with every Anthropic token (`sk-ant-…`) replaced, so the teed output
+/// of `claude setup-token` shows the consent URL and instructions but never
+/// the minted secret (the captured copy keeps it for storage).
+fn redact_tokens(line: &str) -> String {
+    const NEEDLE: &str = "sk-ant-";
+    let mut shown = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(start) = rest.find(NEEDLE) {
+        shown.push_str(&rest[..start]);
+        let token_len = rest[start..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .map(char::len_utf8)
+            .sum::<usize>();
+        shown.push_str(TOKEN_PLACEHOLDER);
+        rest = &rest[start + token_len..];
+    }
+    shown.push_str(rest);
+    shown
 }
 
 /// The providers `ah credentials mint` can mint for.
@@ -223,6 +276,39 @@ pub struct MintArgs {
     /// Mint by attaching to a signed-in browser profile over CDP and driving
     /// the provider's consent page (CM3) instead of running the provider CLI.
     pub cdp: Option<CdpMintRequest>,
+    /// Into an existing account whose identity, or the new login's, is not
+    /// read from claims: the operator's assertion without a terminal
+    /// (decision Q82 rule 3).
+    pub same_account: bool,
+    /// Sign in with Codex's device-code flow ([`crate::credentials::device_code`],
+    /// decision Q85 path 2).
+    pub device_code: bool,
+    /// Write the teed provider output and the result summary to stderr
+    /// instead of stdout, for a caller whose own stdout is a machine-readable
+    /// object (`ah accounts add --json`).
+    pub ui_to_stderr: bool,
+}
+
+impl MintArgs {
+    /// The arguments of a Claude setup-token mint through `claude_bin` into
+    /// `account`: the provider CLI is run (no stdin, file or CDP source), and
+    /// the legacy-envelope, device-code and same-account options are off.
+    pub fn claude_setup_token(account: &str, claude_bin: &str, ui_to_stderr: bool) -> Self {
+        Self {
+            provider: "claude".to_string(),
+            account: account.to_string(),
+            vault_passphrase: None,
+            claude_bin: claude_bin.to_string(),
+            from_stdin: false,
+            from_file: None,
+            encrypted: false,
+            browser_cmd: None,
+            cdp: None,
+            same_account: false,
+            device_code: false,
+            ui_to_stderr,
+        }
+    }
 }
 
 /// The profile and settings of a CDP-attached mint.
@@ -275,18 +361,128 @@ pub async fn run_mint(config: &CredentialsConfig, args: MintArgs) -> Result<()> 
     if args.encrypted {
         bail!("{ENCRYPTED_MINT_REFUSAL}");
     }
+    if args.device_code {
+        if provider != MintProvider::Codex {
+            bail!(
+                "{}: --device-code signs in with Codex's device-code flow, which {} does not \
+                 offer; sign in with the browser flow instead (`ah credentials mint --provider \
+                 {}`)",
+                crate::credentials::device_code::DEVICE_CODE_UNAVAILABLE,
+                provider.agent().cli_arg(),
+                provider.agent().cli_arg()
+            );
+        }
+        if args.from_stdin || args.from_file.is_some() || args.cdp.is_some() {
+            bail!(
+                "--device-code runs a sign-in; it cannot be combined with --from-stdin, \
+                 --from-file, --browser-profile or --profile-dir"
+            );
+        }
+    }
     refuse_legacy_encrypted_account(config, provider, &args.account).await?;
     let vault_passphrase = args.vault_passphrase.clone();
+    // How the credential comes to be (Q83): a login read from a file or
+    // stdin is one Agent Harbor did not see signed in, recorded as an import.
+    let minted_by = if args.device_code {
+        MintedBy::DeviceCode
+    } else if args.from_stdin || args.from_file.is_some() {
+        MintedBy::Import
+    } else {
+        MintedBy::SignIn
+    };
+    // An account the vault already lists gets a credential of this device
+    // (decision Q85); one this device already holds is re-minted in place.
+    let target = crate::credentials::vault_accounts::mint_target(
+        config,
+        &args.account,
+        provider.agent(),
+        vault_passphrase.clone(),
+    )
+    .await?;
 
     let credential = match provider {
-        MintProvider::Claude => mint_claude(&args).await?,
+        MintProvider::Claude => mint_claude_setup_token(&args).await?,
+        MintProvider::Codex if args.device_code => {
+            crate::credentials::device_code::sign_in(&mut std::io::stderr().lock()).await?
+        }
         MintProvider::Codex | MintProvider::Gemini => {
             mint_via_provider_login(config, provider, &args).await?
         }
     };
 
-    let (account, key_path) =
+    match &target {
+        crate::credentials::vault_accounts::MintTarget::Existing(existing) => {
+            return crate::credentials::commands::store_in_existing(
+                config,
+                existing,
+                credential,
+                minted_by,
+                args.same_account,
+                vault_passphrase,
+                false,
+                "minted",
+                ah_credentials::vault_account::HolderServes::Device,
+            )
+            .await;
+        }
+        crate::credentials::vault_accounts::MintTarget::HeldHere => {
+            refuse_identity_change(config, provider, &args.account, &credential).await?;
+            crate::credentials::vault_accounts::refuse_copy_of_another_credential(
+                config,
+                &args.account,
+                provider.agent(),
+                &credential,
+                vault_passphrase.clone(),
+            )
+            .await?;
+        }
+        crate::credentials::vault_accounts::MintTarget::New => {
+            // Decision Q82 rule 2: a sign-in to an account the vault records
+            // under another name is minted there.
+            crate::credentials::vault_accounts::refuse_new_account_of_existing_identity(
+                config,
+                &args.account,
+                provider.agent(),
+                &credential,
+                vault_passphrase.clone(),
+            )
+            .await?;
+        }
+    }
+
+    let (mut account, key_path) =
         store_minted_account(config, provider, &args.account, &credential, None).await?;
+    if matches!(
+        target,
+        crate::credentials::vault_accounts::MintTarget::HeldHere
+    ) {
+        // A re-mint of the credential held here: the same credential, a new
+        // token family (Q85, "Re-authentication").
+        crate::credentials::vault_accounts::record_new_family_here(
+            config,
+            &account.name,
+            account.agent,
+            &credential,
+        )
+        .await?;
+    }
+    if matches!(target, crate::credentials::vault_accounts::MintTarget::New) {
+        crate::credentials::vault_accounts::record_minted_in_registry(
+            config,
+            &account.name,
+            account.agent,
+            &credential,
+            minted_by,
+        )
+        .await?;
+        if let Some(recorded) = load_registry(config)
+            .await
+            .context("load the credential registry")?
+            .find_account_by_name_and_agent(&account.name, &account.agent)
+        {
+            account = recorded.clone();
+        }
+    }
 
     // On the LLM proxy's own credential store a holdable login (a `codex
     // login` ChatGPT login) is taken into custody, as `add` and `import` take
@@ -318,12 +514,21 @@ pub async fn run_mint(config: &CredentialsConfig, args: MintArgs) -> Result<()> 
     )
     .await;
 
-    write_mint_summary(
-        &mut std::io::stdout().lock(),
-        provider,
-        &account.name,
-        &key_path,
-    )?;
+    if args.ui_to_stderr {
+        write_mint_summary(
+            &mut std::io::stderr().lock(),
+            provider,
+            &account.name,
+            &key_path,
+        )?;
+    } else {
+        write_mint_summary(
+            &mut std::io::stdout().lock(),
+            provider,
+            &account.name,
+            &key_path,
+        )?;
+    }
     let mut err = std::io::stderr().lock();
     writeln!(err, "  {}", vault_bridge::seal_after_store_note(&seal))?;
     if seal == vault_bridge::SealAfterStore::NoVault {
@@ -353,8 +558,13 @@ pub async fn run_mint(config: &CredentialsConfig, args: MintArgs) -> Result<()> 
     Ok(())
 }
 
-/// Claude: a setup-token from stdin, a file, or `claude setup-token`.
-async fn mint_claude(args: &MintArgs) -> Result<Value> {
+/// Claude: a setup-token from stdin, a file, the CDP consent mint, or
+/// `claude setup-token`; the credential JSON of a shared `LongLivedIssuedToken`.
+/// The one mint seam: `ah credentials mint`, `ah accounts add --method
+/// setup-token` and `ah credentials reauth` of a setup token all call it, so
+/// the mint has one implementation. Nothing is stored here, so a failure or a
+/// cancellation leaves every account as it was.
+pub(crate) async fn mint_claude_setup_token(args: &MintArgs) -> Result<Value> {
     let token = if let Some(cdp) = &args.cdp {
         writeln!(
             std::io::stderr(),
@@ -389,7 +599,8 @@ async fn mint_claude(args: &MintArgs) -> Result<Value> {
              Complete the consent in the browser it opens (your already-authenticated\n\
              session approves it). The token is then stored and sealed in the vault."
         )?;
-        let output = run_claude_setup_token(claude_bin, args.browser_cmd.as_deref())?;
+        let output =
+            run_claude_setup_token(claude_bin, args.browser_cmd.as_deref(), args.ui_to_stderr)?;
         match extract_anthropic_token(&output) {
             Some(t) => t,
             None => {
@@ -581,6 +792,35 @@ fn legacy_encrypted_account_refusal(account: &str) -> String {
     )
 }
 
+/// Refuse re-minting the credential this device holds of `account_name` with
+/// a login of another provider account (`specs/Vault-Account-Credentials-Operations.md`
+/// § Minting a credential in an existing account: a re-authentication keeps
+/// the credential and checks the identity as an attachment does).
+async fn refuse_identity_change(
+    config: &CredentialsConfig,
+    provider: MintProvider,
+    account_name: &str,
+    credential: &Value,
+) -> Result<()> {
+    let registry = load_registry(config).await.context("load the credential registry")?;
+    let Some(recorded) = registry
+        .find_account_by_name_and_agent(account_name, &provider.agent())
+        .and_then(|account| account.vault.as_ref())
+        .and_then(|view| view.identity.clone())
+    else {
+        return Ok(());
+    };
+    let identity = ah_credentials::vault_account::identity_of(provider.agent(), credential);
+    if identity.conflicts_with(&recorded) {
+        bail!(
+            "{}: the new login belongs to another provider account than '{account_name}'; nothing \
+             was stored (mint it under another account name)",
+            ah_credentials::vault_account::ACCOUNT_IDENTITY_MISMATCH
+        );
+    }
+    Ok(())
+}
+
 /// Fail if `account_name` already exists in the registry stored encrypted at rest
 /// (the legacy envelope), so a mint is refused before it spends a token.
 async fn refuse_legacy_encrypted_account(
@@ -695,11 +935,12 @@ mod tests {
         assert!(line.is_empty());
     }
 
-    /// The tee shows every line to the user and captures the same text for
-    /// token extraction; CRLF from the child is normalised by `lines()`.
+    /// The tee shows every line to the user, with the token replaced, and
+    /// captures the unredacted text for token extraction; CRLF from the child
+    /// is normalised by `lines()`.
     #[test]
     #[serial_test::parallel(env)]
-    fn tee_lines_echoes_and_captures_child_output() {
+    fn tee_lines_echoes_without_the_token_and_captures_child_output() {
         let child_out =
             "Open https://example.invalid/consent\r\nsk-ant-oat01-abcdEFGH1234_long-token\n";
         let mut out = Vec::new();
@@ -708,11 +949,32 @@ mod tests {
         let expected =
             "Open https://example.invalid/consent\nsk-ant-oat01-abcdEFGH1234_long-token\n";
         assert_eq!(captured, expected);
-        assert_eq!(String::from_utf8(out).expect("utf8"), expected);
+        assert_eq!(
+            String::from_utf8(out).expect("utf8"),
+            "Open https://example.invalid/consent\n<token captured, not shown>\n"
+        );
         assert_eq!(
             extract_anthropic_token(&captured).as_deref(),
             Some("sk-ant-oat01-abcdEFGH1234_long-token")
         );
+    }
+
+    /// Shown output never carries a token, wherever it sits in the line, and
+    /// prose around it is kept.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn redact_tokens_replaces_every_token_and_keeps_the_prose() {
+        assert_eq!(
+            redact_tokens("Open https://example.invalid/consent"),
+            "Open https://example.invalid/consent"
+        );
+        assert_eq!(
+            redact_tokens("token: sk-ant-oat01-abc_DEF-123 (and sk-ant-oat01-second) done"),
+            "token: <token captured, not shown> (and <token captured, not shown>) done"
+        );
+        // A bare prefix in prose is a token-shaped run of zero characters; it
+        // is replaced too, which only errs on the side of hiding.
+        assert!(!redact_tokens("sk-ant-oat01-secretvalue").contains("secretvalue"));
     }
 
     /// Pins the result text `ah credentials mint` prints to stdout.

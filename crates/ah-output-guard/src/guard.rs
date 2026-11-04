@@ -393,30 +393,18 @@ impl OutputGuard {
         // Update byte count
         total_bytes = total_bytes.saturating_add(chunk.len());
 
-        // Process complete lines
-        let mut last_newline = 0;
-
-        for (i, ch) in partial_line.char_indices() {
-            if ch == '\n' {
-                let line = partial_line[last_newline..i].to_string();
-
-                // Add to head if we have room
-                if head_lines.len() < head_capacity {
-                    head_lines.push(line);
-                }
-
-                total_lines += 1;
-                self.lines_processed += 1;
-                last_newline = i + 1;
+        // Process complete lines, keeping any incomplete line for next chunk
+        let (complete, incomplete) = split_complete_lines(&partial_line);
+        for line in complete {
+            // Add to head if we have room
+            if head_lines.len() < head_capacity {
+                head_lines.push(line.to_string());
             }
-        }
 
-        // Keep any incomplete line for next chunk
-        let remaining = if last_newline < partial_line.len() {
-            partial_line[last_newline..].to_string()
-        } else {
-            String::new()
-        };
+            total_lines += 1;
+            self.lines_processed += 1;
+        }
+        let remaining = incomplete.to_string();
 
         // Check if we need to transition to redirect mode
         let should_redirect =
@@ -543,22 +531,13 @@ impl OutputGuard {
         let chunk_str = String::from_utf8_lossy(chunk);
         partial_line.push_str(&chunk_str);
 
-        let mut last_newline = 0;
-        for (i, ch) in partial_line.char_indices() {
-            if ch == '\n' {
-                let line = partial_line[last_newline..i].to_string();
-                tail_buffer.push(line);
-                total_lines += 1;
-                self.lines_processed += 1;
-                last_newline = i + 1;
-            }
+        let (complete, incomplete) = split_complete_lines(&partial_line);
+        for line in complete {
+            tail_buffer.push(line.to_string());
+            total_lines += 1;
+            self.lines_processed += 1;
         }
-
-        let remaining = if last_newline < partial_line.len() {
-            partial_line[last_newline..].to_string()
-        } else {
-            String::new()
-        };
+        let remaining = incomplete.to_string();
 
         // Restore state
         self.state = GuardState::Redirecting {
@@ -716,6 +695,19 @@ impl OutputGuard {
     #[must_use]
     pub fn config(&self) -> &OutputGuardConfig {
         &self.config
+    }
+}
+
+/// Splits `buffered` into its complete (`\n`-terminated) lines, without the
+/// terminator, and the trailing incomplete line that waits for the next chunk.
+///
+/// The split happens on `char` boundaries only (`rsplit_once` and `split`
+/// search for a `char`), so no byte offset can fall inside a multi-byte
+/// UTF-8 character.
+fn split_complete_lines(buffered: &str) -> (Vec<&str>, &str) {
+    match buffered.rsplit_once('\n') {
+        Some((complete, incomplete)) => (complete.split('\n').collect(), incomplete),
+        None => (Vec::new(), buffered),
     }
 }
 
@@ -1018,6 +1010,76 @@ mod tests {
 
             // Verify the redirect file was created
             assert!(redirect_path.exists());
+        }
+    }
+}
+
+#[cfg(test)]
+mod multi_byte_tests {
+    use super::*;
+
+    /// Lines carrying multi-byte characters of every width, including one
+    /// next to each newline and an empty line.
+    const LINES: [&str; 5] = [
+        "> issuer — under `services.isonim-web.*`",
+        "中文输出",
+        "😀",
+        "",
+        "cafe\u{301} — done",
+    ];
+
+    /// The output split into chunks at every character boundary, so a chunk
+    /// may end just before or just after a newline or a multi-byte
+    /// character. (A chunk ending inside a character is decoded lossily, so
+    /// it is not a char-boundary concern of the line splitter.)
+    fn chunkings(output: &str) -> impl Iterator<Item = (&str, &str)> {
+        output.char_indices().map(|(at, _)| output.split_at(at))
+    }
+
+    #[test]
+    fn split_complete_lines_keeps_multi_byte_characters_whole() {
+        assert_eq!(split_complete_lines("—a\n中\n😀"), (vec!["—a", "中"], "😀"));
+        assert_eq!(split_complete_lines("—\n"), (vec!["—"], ""));
+        assert_eq!(split_complete_lines("\n\n"), (vec!["", ""], ""));
+        assert_eq!(
+            split_complete_lines("e\u{301}"),
+            (Vec::<&str>::new(), "e\u{301}")
+        );
+    }
+
+    #[test]
+    fn buffered_head_lines_survive_every_chunk_boundary() {
+        let output = format!("{}\n", LINES.join("\n"));
+        for (first, second) in chunkings(&output) {
+            let mut guard = OutputGuard::new(OutputGuardConfig::default().with_head_lines(10));
+            assert!(guard.process(first.as_bytes()).is_ok());
+            assert!(guard.process(second.as_bytes()).is_ok());
+            let summary = guard.finish();
+            assert_eq!(summary.head_lines, LINES, "split at {:?}", first.len());
+            assert_eq!(summary.total_lines, LINES.len());
+        }
+    }
+
+    #[test]
+    fn redirected_tail_lines_survive_every_chunk_boundary() {
+        let Ok(dir) = tempfile::tempdir() else {
+            panic!("a temporary directory for the redirect file");
+        };
+        let output = format!("{}\n", LINES.join("\n"));
+        for (first, second) in chunkings(&output) {
+            let config = OutputGuardConfig::default()
+                .with_max_lines(1)
+                .with_head_lines(1)
+                .with_tail_lines(10)
+                .with_redirect_path(dir.path().join("redirected.log"));
+            let mut guard = OutputGuard::new(config);
+            // The first line goes to the head and trips the redirect.
+            assert!(guard.process(b"head\nhead 2\n").is_ok());
+            assert!(guard.is_redirecting());
+            assert!(guard.process(first.as_bytes()).is_ok());
+            assert!(guard.process(second.as_bytes()).is_ok());
+            let summary = guard.finish();
+            assert_eq!(summary.tail_lines, LINES, "split at {:?}", first.len());
         }
     }
 }

@@ -812,6 +812,8 @@ mod tests {
                 mount_path: "/workspace".into(),
                 host: None,
                 devcontainer_details: None,
+
+                bound_clone: None,
             },
             vcs: ah_rest_api_contract::VcsInfo {
                 repo_url: None,
@@ -834,12 +836,15 @@ mod tests {
             starting_point_fallback_reason: None,
             head_snapshot: None,
             activity: Default::default(),
+            description: None,
+            withheld: Vec::new(),
             links: ah_rest_api_contract::SessionLinks {
                 self_link: "self".into(),
                 events: "events".into(),
                 logs: "logs".into(),
             },
             priority: Default::default(),
+            allowed_tools: None,
         }
     }
 
@@ -886,6 +891,7 @@ mod tests {
                 phase: None,
                 executive_summary: None,
                 elapsed_ms: None,
+                origins: Vec::new(),
             })
         }
 
@@ -1833,6 +1839,7 @@ fn build_create_task(params: Value) -> Result<CreateTaskRequest, String> {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        allowed_tools: None,
     })
 }
 

@@ -99,6 +99,7 @@ impl PassthroughRecorderTestHarness {
             marketplace_catalog: ah_rest_server::state::MarketplaceCatalogState::new().into(),
             credentials: None,
             chat_history_keys: ah_rest_server::state::unconfigured_chat_history_keys(),
+            session_index: Default::default(),
             db: Arc::clone(&db),
             background_db: Arc::clone(&db),
             config: config.clone(),
@@ -298,6 +299,8 @@ impl PassthroughRecorderTestHarness {
             grantee_resolver: std::sync::Arc::new(
                 ah_rest_server::grantee_resolver::StubGranteeResolver::owner(),
             ),
+            daemon_channels: Default::default(),
+            session_presence: Default::default(),
         };
 
         let server = Server::with_state(config, app_state).await.expect("server");
@@ -383,6 +386,7 @@ impl PassthroughRecorderTestHarness {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            allowed_tools: None,
         };
 
         let session_ids =

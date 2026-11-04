@@ -494,6 +494,11 @@ fn floor_warning(scope: ExtrasScope, privileged: bool, name: &str) -> Option<Str
 /// (`add = false`). When the resulting list is empty the key is removed entirely
 /// rather than leaving a `default = []` that would wholesale-clear lower scopes
 /// on merge. Returns the resulting list.
+///
+/// Refused, with nothing written, when a pin bound below `scope` covers
+/// `extensions.default` (`enforced = ["extensions"]` in the system file, say): the merge
+/// would discard the edit, and reporting it done is the failure
+/// `specs/Configuration.md` §"Admin-enforced values" forbids.
 pub fn write_extras_default(
     scope: ExtrasScope,
     paths: &Paths,
@@ -501,6 +506,11 @@ pub fn write_extras_default(
     add: bool,
 ) -> Result<Vec<String>> {
     let path = scope.config_path(paths)?;
+    config_core::load_all(paths, None)?.provenance.refuse_pinned_write(
+        "set",
+        "extensions.default",
+        scope.config_scope(),
+    )?;
     let identity = ref_identity(element);
 
     // A format-preserving patch committed through the shared compare-and-swap
@@ -960,5 +970,61 @@ mod tests {
             !text.contains("default"),
             "an emptied list is removed, not `[]`:\n{text}"
         );
+    }
+}
+
+#[cfg(test)]
+mod pin_tests {
+    use super::*;
+
+    fn paths_in(dir: &std::path::Path) -> Paths {
+        Paths {
+            system: dir.join("system.toml"),
+            user: dir.join("user.toml"),
+            repo: None,
+            repo_user: None,
+            cli_config: None,
+        }
+    }
+
+    /// `ah extensions add|remove` refuse an `[extensions] default` edit a pin
+    /// below the target scope covers — a pin on the `[extensions]` table or on
+    /// `extensions.default` itself — naming the pin, and write nothing; with no
+    /// pin the edit is written. Before, the edit was written and reported done
+    /// although the merge discarded it. (After upstream retired `[extras]` the
+    /// check still named `extras.default`, which neither pin covers.)
+    #[test]
+    fn an_extensions_default_edit_under_a_lower_pin_is_refused_and_not_written() {
+        for pinned in ["extensions", "extensions.default"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let paths = paths_in(dir.path());
+            std::fs::write(&paths.system, format!("enforced = [\"{pinned}\"]\n"))
+                .expect("write system");
+
+            let error = write_extras_default(ExtrasScope::User, &paths, "figma-wireframing", true)
+                .expect_err("refused under the pin");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Cannot set 'extensions.default' in user scope: it is enforced by the system \
+                     scope's pin on '{pinned}', which a user value cannot override"
+                )
+            );
+            assert!(
+                !paths.user.exists(),
+                "nothing is written under the pin on {pinned}"
+            );
+
+            std::fs::write(&paths.system, "").expect("clear system");
+            let default =
+                write_extras_default(ExtrasScope::User, &paths, "figma-wireframing", true)
+                    .expect("written without a pin");
+            assert_eq!(default, ["figma-wireframing"]);
+            assert!(
+                std::fs::read_to_string(&paths.user)
+                    .expect("user file")
+                    .contains("figma-wireframing")
+            );
+        }
     }
 }

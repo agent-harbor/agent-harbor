@@ -26,6 +26,9 @@
 
 #![cfg(unix)]
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -151,7 +154,9 @@ async fn run_command_over_forward(
 /// @tag ah-cli ssh-remote-sessions m4 loopback layer2
 /// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn ah_task_remote_end_to_end_linux() {
+    let _env = env_snapshot::EnvSnapshot::take();
     use_short_socket_tmpdir();
     let sshd = LocalSshd::start().expect("local sshd fixture");
 
@@ -247,7 +252,9 @@ async fn ah_task_remote_end_to_end_linux() {
 /// @tag ah-cli ssh-remote-sessions m4 loopback layer2
 /// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn ah_task_remote_auth_methods() {
+    let _env = env_snapshot::EnvSnapshot::take();
     use_short_socket_tmpdir();
 
     // Resolver leg: agent auth.
@@ -314,6 +321,7 @@ async fn ah_task_remote_auth_methods() {
 /// @tag ah-cli ssh-remote-sessions m4
 /// @spec specs/SSH-Remote-Sessions.md
 #[test]
+#[serial_test::parallel(env)]
 fn ah_task_without_remote_unchanged() {
     let args = RemoteTaskArgs::default();
     let resolved = resolve_remote_target(&args, &RemoteConfigDefaults::default(), None).unwrap();

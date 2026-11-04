@@ -1,21 +1,21 @@
 ╔════════════════════════════════════════════════════════════════════════════════════════════════════╗
-║  ▝▜█████▛▘  Opus 4.8 (1M context) · API Usage Billing                                              ║
-║    ▘▘ ▝▝    /tmp/.tmpaE7raO                                                                        ║
+║▝▜█████▛▘  Opus 4.8 (1M context) · API Usage Billing                                                ║
+║  ▘▘ ▝▝    /tmp/.tmpaE7raO                                                                          ║
 ║                                                                                                    ║
 ║                                                                                                    ║
-║  ❯ Run echo command to print hello and redirect to terminal-output.txt                             ║
+║❯ Run echo command to print hello and redirect to terminal-output.txt                               ║
 ║                                                                                                    ║
-║  ● Bash(echo "hello from terminal" > terminal-output.txt)                                          ║
-║    ⎿  (No output)                                                                                  ║
+║● Bash(echo "hello from terminal" > terminal-output.txt)                                            ║
+║  ⎿  (No output)                                                                                    ║
 ║                                                                                                    ║
-║  ● I executed the echo command which wrote "hello from terminal" to terminal-output.txt            ║
+║● I executed the echo command which wrote "hello from terminal" to terminal-output.txt              ║
 ║                                                                                                    ║
-║  ✻ Baked for 1s                                                                                    ║
+║✻ Baked for 1s                                                                                      ║
 ║                                                                                                    ║
-║  ──────────────────────────────────────────────────────────────────────────────────────────────────║
-║  ❯                                                                                                 ║
-║  ──────────────────────────────────────────────────────────────────────────────────────────────────║
-║    ⏵⏵ bypass permissions on (shift+tab to cycle)                                                   ║
+║────────────────────────────────────────────────────────────────────────────────────────────────────║
+║❯                                                                                                   ║
+║────────────────────────────────────────────────────────────────────────────────────────────────────║
+║  ⏵⏵ bypass permissions on (shift+tab to cycle)                                                     ║
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║

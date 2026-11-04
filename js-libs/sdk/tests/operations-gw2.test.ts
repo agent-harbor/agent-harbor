@@ -470,13 +470,16 @@ describe('wait events', () => {
 
 describe('GW2 error codes', () => {
   it('lists every code in the Rust ContractErrorCode::ALL order', () => {
-    expect(CONTRACT_ERROR_CODES.slice(-4)).toEqual([
+    expect(CONTRACT_ERROR_CODES.slice(-7)).toEqual([
       'effect_ambiguous',
       'wait_timed_out',
       'event_buffer_full',
       'not_registered',
+      'run_not_found',
+      'condition_unknown',
+      'completion_gate_unmet',
     ]);
-    expect(CONTRACT_ERROR_CODES).toHaveLength(25);
+    expect(CONTRACT_ERROR_CODES).toHaveLength(28);
   });
 
   it('recognises the new codes as contract errors', () => {

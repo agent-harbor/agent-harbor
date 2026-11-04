@@ -450,6 +450,7 @@ mod tests {
             requires: Vec::new(),
             origin: None,
             sub_session_launch: None,
+            allowed_tools: None,
         }
     }
 

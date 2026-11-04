@@ -878,6 +878,65 @@
         "null"
       ]
     },
+    "import": {
+      "additionalProperties": false,
+      "description": "Minimal import section for schema generation (mirrors `ah_config_types::import::ImportConfig`).",
+      "properties": {
+        "concurrency": {
+          "description": "Sessions converted and uploaded at once, 1 to 16 (default 2).",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "exclude": {
+          "description": "Native session paths never imported: a path (and everything under it) or a glob pattern; a leading ~/ is the home directory.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "low-priority": {
+          "description": "Run at the idle IO priority and a lowered CPU priority (default true).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "max-upload-bytes-per-second": {
+          "description": "Upload rate limit in bytes per second (default 4194304; 0 is unlimited).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "server": {
+          "description": "The server to import into: a [servers.<name>] name or an http(s) URL (default: the default enrollment's server).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "upload": {
+          "description": "Whether this host uploads its native sessions with `ah session import --upload` (default true; false uploads nothing).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "inbound-email": {
       "additionalProperties": false,
       "description": "Minimal inbound-email section for schema generation (mirrors `ah_config_types::inbound_email::InboundEmailConfig`).",
@@ -1152,6 +1211,169 @@
     "log-level": {
       "type": [
         "string",
+        "null"
+      ]
+    },
+    "plugin-host": {
+      "additionalProperties": false,
+      "default": null,
+      "description": "Trusted plugin-host policy (Plugin Framework X10): restart, crash-window, circuit, deadline, I/O and resource limits for every plugin child an owner supervises. Settable only from trusted scopes (system, user, database, environment, --config, flags); a repository's .agents/config.toml or .agents/config.user.toml may not set it. Every key is optional and takes its default.",
+      "properties": {
+        "abandon-grace-ms": {
+          "default": 5000,
+          "description": "How long a written request that its owner abandoned (deadline, owner cancellation or a dropped request future) may stay unanswered after the adapter's cancel notification. The abandoned request keeps its in-flight slot meanwhile (the child's declared concurrency is never exceeded); a child still sitting on it when the grace ends is killed as unresponsive.",
+          "format": "uint64",
+          "maximum": 300000.0,
+          "minimum": 10.0,
+          "type": "integer"
+        },
+        "crash-window-ms": {
+          "default": 60000,
+          "description": "Sliding window in which crashes are counted toward `max-crashes`.",
+          "format": "uint64",
+          "maximum": 86400000.0,
+          "minimum": 100.0,
+          "type": "integer"
+        },
+        "deadline-misses-before-kill": {
+          "default": 3,
+          "description": "Consecutive deadline misses after which the child is treated as hung, killed and counted as a crash.",
+          "format": "uint64",
+          "maximum": 1000.0,
+          "minimum": 1.0,
+          "type": "integer"
+        },
+        "handshake-timeout-ms": {
+          "default": 10000,
+          "description": "Bound on spawn-to-handshake-accepted.",
+          "format": "uint64",
+          "maximum": 300000.0,
+          "minimum": 10.0,
+          "type": "integer"
+        },
+        "inbound-queue-capacity": {
+          "default": 1024,
+          "description": "Child-originated notifications/requests buffered for the owner; an owner that subscribed but stops draining trips only that child.",
+          "format": "uint64",
+          "maximum": 65536.0,
+          "minimum": 1.0,
+          "type": "integer"
+        },
+        "max-crashes": {
+          "default": 5,
+          "description": "Crashes within `crash-window-ms` that open the circuit and emit the persistent crash-loop transition.",
+          "format": "uint64",
+          "maximum": 1000.0,
+          "minimum": 1.0,
+          "type": "integer"
+        },
+        "max-in-flight": {
+          "default": 8,
+          "description": "Requests written to the child but not yet answered. The handshake may negotiate it lower, never higher.",
+          "format": "uint64",
+          "maximum": 4096.0,
+          "minimum": 1.0,
+          "type": "integer"
+        },
+        "max-json-depth": {
+          "default": 64,
+          "description": "Maximum JSON array/object nesting of an inbound message.",
+          "format": "uint64",
+          "maximum": 128.0,
+          "minimum": 2.0,
+          "type": "integer"
+        },
+        "max-line-bytes": {
+          "default": 1048576,
+          "description": "Maximum NDJSON line in either direction.",
+          "format": "uint64",
+          "maximum": 67108864.0,
+          "minimum": 1024.0,
+          "type": "integer"
+        },
+        "memory-max-bytes": {
+          "default": 1073741824,
+          "description": "Memory ceiling for the child (Windows: Job committed memory for the whole tree; Linux: `RLIMIT_DATA` per process; macOS: not kernel-enforced).",
+          "format": "uint64",
+          "maximum": 68719476736.0,
+          "minimum": 16777216.0,
+          "type": "integer"
+        },
+        "queue-capacity": {
+          "default": 64,
+          "description": "Requests admitted per child (queued plus in flight); more fail fast.",
+          "format": "uint64",
+          "maximum": 65536.0,
+          "minimum": 1.0,
+          "type": "integer"
+        },
+        "request-deadline-ms": {
+          "default": 30000,
+          "description": "Default and maximum per-request deadline (queueing included).",
+          "format": "uint64",
+          "maximum": 3600000.0,
+          "minimum": 1.0,
+          "type": "integer"
+        },
+        "restart-budget": {
+          "default": 20,
+          "description": "Restarts allowed in one crash episode; exhaustion halts the child until an explicit reset.",
+          "format": "uint64",
+          "maximum": 10000.0,
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "restart-initial-delay-ms": {
+          "default": 250,
+          "description": "First restart delay after a crash; doubles per consecutive restart.",
+          "format": "uint64",
+          "maximum": 60000.0,
+          "minimum": 10.0,
+          "type": "integer"
+        },
+        "restart-jitter-percent": {
+          "default": 20,
+          "description": "Downward jitter applied to every delay, as a percentage of it.",
+          "format": "uint64",
+          "maximum": 100.0,
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "restart-max-delay-ms": {
+          "default": 30000,
+          "description": "Cap on the exponential restart delay; also the open-circuit cool-down before a half-open probe child is started.",
+          "format": "uint64",
+          "maximum": 3600000.0,
+          "minimum": 10.0,
+          "type": "integer"
+        },
+        "shutdown-grace-ms": {
+          "default": 2000,
+          "description": "Graceful shutdown window before the process tree is force-killed.",
+          "format": "uint64",
+          "maximum": 60000.0,
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "stable-recovery-ms": {
+          "default": 60000,
+          "description": "Continuous ready time that ends a crash episode and clears a persistent condition.",
+          "format": "uint64",
+          "maximum": 86400000.0,
+          "minimum": 10.0,
+          "type": "integer"
+        },
+        "stderr-max-bytes": {
+          "default": 65536,
+          "description": "Bytes of stderr tail retained per child (older bytes are counted and discarded; stderr is always drained so a child never blocks on it).",
+          "format": "uint64",
+          "maximum": 16777216.0,
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "type": [
+        "object",
         "null"
       ]
     },
@@ -1562,6 +1784,53 @@
           }
         },
         "type": "object"
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "screen-activity": {
+      "additionalProperties": false,
+      "description": "Minimal screen activity section for schema generation (mirrors `ah_config_types::screen_activity::ScreenActivityConfig`).",
+      "properties": {
+        "exclusions": {
+          "additionalProperties": false,
+          "description": "What the capture building blocks never capture, beyond the exclusions that are always on (secure text fields, private browser windows, capture-protected surfaces).",
+          "properties": {
+            "deny-apps": {
+              "description": "Applications never captured: an application id, bundle id or application (X11 `WM_CLASS`) name, matched case-insensitively, `*` matching any run of characters.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "deny-urls": {
+              "description": "Browser windows never captured, by URL: `host`, `host:port`, `host/path-prefix` or a full `scheme://host[:port][/path]`; a host covers its subdomains.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            }
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "paused": {
+          "description": "While true, no capture building block reads the screen (default false). A repository or workspace layer may pause capture, never resume it.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
       },
       "type": [
         "object",

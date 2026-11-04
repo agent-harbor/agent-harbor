@@ -433,8 +433,40 @@ pub fn opencode_credential_info(
     })
 }
 
+/// The coding-plan members of an OpenCode payload that this mapping
+/// deliberately does **not** read, and why.
+///
+/// `ah accounts add` seals a coding-plan key as an OpenCode provider-key
+/// member (`specs/Account-Onboarding.md`): `kimi-code` for the Kimi Code
+/// membership, `moonshotai` for the Kimi API Platform, `zai-coding-plan` for
+/// Z.ai and `minimax` for MiniMax. Each is used against its own
+/// Anthropic-compatible base URL, which its recipe records
+/// ([`ah_subscriptions::coding_plan::AnthropicCompatibleApi`]):
+///
+/// | member | base URL |
+/// |---|---|
+/// | `kimi-code` | `https://api.kimi.ai/coding` (China: `api.kimi.com/coding`) |
+/// | `moonshotai` | `https://api.moonshot.ai/anthropic` (China: `api.moonshot.cn/anthropic`) |
+///
+/// None of them is mapped here, and none may be added to the Anthropic arm
+/// below: [`ProviderKind::Anthropic`]'s base URL is `api.anthropic.com`, so
+/// a coding-plan key filed under it would be presented to **Anthropic** —
+/// sending a Moonshot key to a third party. Presenting these keys through
+/// the proxy needs a provider of their own in the proxy's injection rules
+/// (`llm_api_proxy::remote::injection`) and in the repository policy's
+/// `allowed-providers` vocabulary
+/// (`ah_config_types::llm_policy::UpstreamLlmProvider`), both owned by the
+/// credential-acquisition campaign (`specs/Credentials-Management.md`); it is
+/// a later milestone and a proposal to that campaign, not a change to make
+/// here. Until then a coding-plan account is read by the limit collectors
+/// (`ah_credentials::account_limits::account_ref`) and by onboarding, and the
+/// proxy presents nothing for it.
+pub const CODING_PLAN_OPENCODE_MEMBERS: &[&str] =
+    &["kimi-code", "moonshotai", "zai-coding-plan", "minimax"];
+
 /// The provider key of an OpenCode account (OpenAI before Anthropic before
-/// Google), if it stores one.
+/// Google), if it stores one. Never a coding-plan key
+/// ([`CODING_PLAN_OPENCODE_MEMBERS`]).
 pub fn opencode_provider_key_info(
     credentials: &serde_json::Value,
 ) -> Option<(ProviderKind, CredentialInfo)> {
@@ -1546,5 +1578,26 @@ mod tests {
             opencode_provider_key_info(&anthropic).map(|(provider, _)| provider),
             Some(ProviderKind::Anthropic)
         );
+    }
+
+    /// A coding-plan key is never presented through this mapping
+    /// ([`CODING_PLAN_OPENCODE_MEMBERS`]). It is Anthropic-*compatible*, not
+    /// Anthropic: filing one under [`ProviderKind::Anthropic`] would send a
+    /// Moonshot or Z.ai key to `api.anthropic.com`.
+    #[test]
+    fn a_coding_plan_key_is_never_presented_as_another_provider() {
+        for member in CODING_PLAN_OPENCODE_MEMBERS {
+            let payload = json!({ *member: {"type": "api", "key": "fake-coding-plan"} });
+            assert_eq!(
+                opencode_provider_key_info(&payload),
+                None,
+                "{member} must not resolve to a provider"
+            );
+            assert_eq!(
+                credential_info_from_stored(AgentSoftware::Opencode, &payload),
+                None,
+                "{member} must present no credential to the proxy"
+            );
+        }
     }
 }

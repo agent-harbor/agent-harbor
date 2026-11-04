@@ -365,6 +365,7 @@ interface HeartbeatPromptVars {
   outstandingRequests: string;
   autonomyBias: string;
   specRoot: string;
+  managerJournalDir?: string;
   userPreferences: string;
   instructionsInbox: string;
   availableCliTools: string;
@@ -379,6 +380,7 @@ export function renderHeartbeatDecisionPrompt(template: string, vars: HeartbeatP
     .replace('{{OUTSTANDING_REQUESTS}}', vars.outstandingRequests)
     .replace('{{AUTONOMY_BIAS}}', vars.autonomyBias)
     .replace('{{SPEC_ROOT}}', vars.specRoot)
+    .replace('{{MANAGER_JOURNAL_DIR}}', vars.managerJournalDir ?? '.ah/manager-journal')
     .replace('{{USER_PREFERENCES}}', vars.userPreferences)
     .replace('{{INSTRUCTIONS_INBOX}}', vars.instructionsInbox)
     .replace('{{AVAILABLE_CLI_TOOLS}}', vars.availableCliTools);
@@ -390,9 +392,12 @@ interface AnswerPromptVars {
   askingAgentMessages: string;
   currentPlan: string;
   autonomyBias: number;
+  operatorResponseLatency?: string;
+  concurrentUserSessions?: number;
   elapsedSinceRequest: string;
   recommendation: string;
   specRoot: string;
+  managerJournalDir?: string;
   consentBoundary: string;
   userPreferences: string;
   instructionsInbox: string;
@@ -406,9 +411,12 @@ export function renderAnswerQuestionPrompt(template: string, vars: AnswerPromptV
     .replace('{{ASKING_AGENT_MESSAGES}}', vars.askingAgentMessages)
     .replace('{{CURRENT_PLAN}}', vars.currentPlan)
     .replace('{{AUTONOMY_BIAS}}', String(vars.autonomyBias))
+    .replace('{{OPERATOR_RESPONSE_LATENCY}}', vars.operatorResponseLatency ?? '(not measured)')
+    .replace('{{CONCURRENT_USER_SESSIONS}}', String(vars.concurrentUserSessions ?? 1))
     .replace('{{ELAPSED_SINCE_REQUEST}}', vars.elapsedSinceRequest)
     .replace('{{RECOMMENDATION}}', vars.recommendation || '(none)')
     .replace('{{SPEC_ROOT}}', vars.specRoot)
+    .replace('{{MANAGER_JOURNAL_DIR}}', vars.managerJournalDir ?? '.ah/manager-journal')
     .replace('{{CONSENT_BOUNDARY}}', vars.consentBoundary)
     .replace('{{USER_PREFERENCES}}', vars.userPreferences)
     .replace('{{INSTRUCTIONS_INBOX}}', vars.instructionsInbox);

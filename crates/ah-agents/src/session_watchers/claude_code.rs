@@ -273,6 +273,46 @@ const CLAUDE_IGNORED_ATTACHMENTS: &[(&str, IgnoredRecordReason)] = &[
     ("plan_mode_exit", IgnoredRecordReason::RuntimeState),
 ];
 
+/// The description of the `Unknown` event a record Claude Code wrote again
+/// converts to ([`ClaudeCodeSessionWatcher::parse_record_once`]).
+const RECORD_WRITTEN_AGAIN: &str =
+    "Claude Code record written again (an identical copy already converted)";
+
+/// The records of one Claude Code transcript read so far, which tell a
+/// record Claude Code wrote again from its first copy
+/// ([`ClaudeCodeSessionWatcher::parse_record_once`]). The watch loop keeps
+/// one per watch, and the import audit one per file
+/// ([`ClaudeCodeSessionWatcher::ignored_reason_in_order`]), so both decide
+/// alike.
+///
+/// A copy is a record that carries a `uuid` and whose line is identical to
+/// an earlier line of the file. Only an identical line is a copy: a record
+/// that reuses an earlier record's `uuid` with different content is not
+/// shown to be the same message, and dropping it would lose that content, so
+/// it converts as written (`specs/Native-Session-Migration.md` R2, "A record
+/// written again"). Every line with a `uuid` costs one SHA-256 digest
+/// (32 bytes), not its text.
+#[derive(Debug, Default)]
+pub struct ClaudeRecordsSeen {
+    digests: HashSet<[u8; 32]>,
+}
+
+impl ClaudeRecordsSeen {
+    /// Note the record read now: `line`, its JSONL text, which carries the
+    /// record `uuid` `uuid`. `true` when an earlier record of the file had
+    /// the same text: this record is a copy. A record without a `uuid` is
+    /// not threaded and never a copy.
+    pub fn is_copy(&mut self, uuid: &str, line: &str) -> bool {
+        use sha2::Digest as _;
+        if uuid.is_empty() {
+            return false;
+        }
+        // The converters' record text: no line terminator, no leading BOM.
+        let text = line.trim().trim_start_matches('\u{feff}');
+        !self.digests.insert(sha2::Sha256::digest(text.as_bytes()).into())
+    }
+}
+
 /// What [`ClaudeCodeSessionWatcher::collect_record_uuids`] could not read
 /// a record `uuid` from.
 #[derive(Debug, Default)]
@@ -507,6 +547,48 @@ impl ClaudeCodeSessionWatcher {
         Ok((events, uuid, parent))
     }
 
+    /// [`Self::parse_record`] for the watch loop, which converts a record
+    /// Claude Code wrote again only once.
+    ///
+    /// Claude Code 2.1 sometimes appends a record it already wrote, whole (the
+    /// same `uuid` and `parentUuid`), far after the first copy. It keys a
+    /// transcript's messages by `uuid` when it loads one, so the copy is the
+    /// same message, already converted at its first place. `converted` holds
+    /// every record this watch has read or skipped (the prefix a watch from
+    /// an offset or from the end does not read converted earlier). A record
+    /// identical to one already there ([`ClaudeRecordsSeen::is_copy`]: the
+    /// same line, so the same `uuid` and content) converts to one `Unknown`
+    /// event that keeps its raw line, as the records this reader
+    /// does not convert by design do ([`Self::ignored_reason`],
+    /// [`IgnoredRecordReason::DuplicateRecord`]). The copy is no link of the
+    /// `parentUuid` chain (its first copy is), so it is returned without a
+    /// thread position and the causal gate passes it in file order
+    /// (`specs/Native-Session-Migration.md` R2, "A record written again").
+    fn parse_record_once(
+        &self,
+        line_offset: u64,
+        json_line: &str,
+        converted: &mut ClaudeRecordsSeen,
+    ) -> SessionWatcherResult<(Vec<SessionFileEvent>, Option<String>, Option<String>)> {
+        let (events, uuid, parent) = self.parse_record(line_offset, json_line)?;
+        let Some(id) = &uuid else {
+            return Ok((events, uuid, parent));
+        };
+        if !converted.is_copy(id, json_line) {
+            return Ok((events, uuid, parent));
+        }
+        let mut copy = SessionFileEvent::new(
+            format!("claude-{}", Uuid::new_v4()),
+            SessionEntryType::Unknown {
+                description: RECORD_WRITTEN_AGAIN.to_string(),
+            },
+            line_offset,
+            AgentType::ClaudeCode,
+        );
+        copy.raw_json = Some(json_line.to_string());
+        Ok((vec![copy], None, None))
+    }
+
     /// Convert a record into the events of its content, in block order.
     ///
     /// A `pr-link` record becomes a metadata-only `SessionHeader`
@@ -550,14 +632,33 @@ impl ClaudeCodeSessionWatcher {
     }
 
     /// Why this reader deliberately does not convert `record`, one parsed
-    /// transcript line, or `None` when it converts the record or does not
-    /// know its type.
+    /// transcript line read in order after the lines `read` has seen, or
+    /// `None` when it converts the record or does not know its type. `line`
+    /// is the record's text. A record identical to an earlier record of the
+    /// file ([`ClaudeRecordsSeen::is_copy`]) is a copy Claude Code wrote
+    /// again ([`IgnoredRecordReason::DuplicateRecord`]); the import
+    /// audit keeps one [`ClaudeRecordsSeen`] per file for this.
     ///
     /// The decisions, and the evidence for each, are in
     /// `docs/research/Claude-Session-File-Format.md` § "Records not converted
     /// by design". A record of a type or an attachment kind not listed there
     /// gets no reason, so that the import audit counts it as `unknown`
     /// until it is decided. A record the reader converts never gets one.
+    pub fn ignored_reason_in_order(
+        read: &mut ClaudeRecordsSeen,
+        line: &str,
+        record: &serde_json::Value,
+    ) -> Option<IgnoredRecordReason> {
+        let uuid = record.get("uuid").and_then(serde_json::Value::as_str).unwrap_or_default();
+        if read.is_copy(uuid, line) {
+            return Some(IgnoredRecordReason::DuplicateRecord);
+        }
+        Self::ignored_reason(record)
+    }
+
+    /// Why this reader deliberately does not convert `record`, judged on the
+    /// record alone; see [`Self::ignored_reason_in_order`], which also knows
+    /// the records before it.
     pub fn ignored_reason(record: &serde_json::Value) -> Option<IgnoredRecordReason> {
         use IgnoredRecordReason as Reason;
         let record_type = record.get("type").and_then(serde_json::Value::as_str)?;
@@ -631,7 +732,7 @@ impl ClaudeCodeSessionWatcher {
     /// is absent from the file.
     pub async fn transcript_record_uuids(session_path: &Path) -> std::io::Result<HashSet<String>> {
         let mut uuids = HashSet::new();
-        let scan = Self::collect_record_uuids(session_path, None, &mut uuids).await?;
+        let scan = Self::collect_record_uuids(session_path, None, &mut uuids, None).await?;
         if scan.unparsed_lines > 0 || scan.trailing_partial_line {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -776,11 +877,30 @@ impl ClaudeCodeSessionWatcher {
     /// A `start_from_end` watcher never forwards the prefix, but the first
     /// records it DOES forward thread onto it. Without this the gate would
     /// hold the entire tail until the hold limit expired on every record.
-    async fn seed_gate_from_prefix(session_path: &Path, end: u64, gate: &mut ParentChainGate) {
+    ///
+    /// The same `uuid`s go into `converted`: those records converted before
+    /// this watch, so a copy of one appended later converts to nothing new
+    /// ([`Self::parse_record_once`]).
+    async fn seed_gate_from_prefix(
+        session_path: &Path,
+        end: u64,
+        gate: &mut ParentChainGate,
+        converted: &mut ClaudeRecordsSeen,
+    ) {
         if end == 0 {
             return;
         }
-        for uuid in Self::record_uuids(session_path, Some(end)).await {
+        let mut uuids = HashSet::new();
+        if let Err(error) =
+            Self::collect_record_uuids(session_path, Some(end), &mut uuids, Some(converted)).await
+        {
+            warn!(
+                "ClaudeCodeSessionWatcher: Error collecting record uuids from {}: {}",
+                session_path.display(),
+                error
+            );
+        }
+        for uuid in uuids {
             gate.mark_seen(uuid);
         }
     }
@@ -794,7 +914,7 @@ impl ClaudeCodeSessionWatcher {
     /// a record pass the gate in file order instead of causal order.
     async fn record_uuids(session_path: &Path, end: Option<u64>) -> HashSet<String> {
         let mut uuids = HashSet::new();
-        if let Err(error) = Self::collect_record_uuids(session_path, end, &mut uuids).await {
+        if let Err(error) = Self::collect_record_uuids(session_path, end, &mut uuids, None).await {
             warn!(
                 "ClaudeCodeSessionWatcher: Error collecting record uuids from {}: {}",
                 session_path.display(),
@@ -807,11 +927,13 @@ impl ClaudeCodeSessionWatcher {
     /// Add to `uuids` every non-empty `uuid` among the complete records of
     /// `session_path` up to byte `end`, stopping at the first I/O error,
     /// which it returns (the set then holds what was read before it). Also
-    /// says which lines it could not read a `uuid` from at all.
+    /// says which lines it could not read a `uuid` from at all. With `seen`,
+    /// also notes each such record there, as read.
     async fn collect_record_uuids(
         session_path: &Path,
         end: Option<u64>,
         uuids: &mut HashSet<String>,
+        mut seen: Option<&mut ClaudeRecordsSeen>,
     ) -> std::io::Result<RecordUuidScan> {
         let mut scan = RecordUuidScan::default();
         let mut file = File::open(session_path).await?;
@@ -832,6 +954,9 @@ impl ClaudeCodeSessionWatcher {
                 };
                 if let Some(uuid) = value.get("uuid").and_then(|value| value.as_str()) {
                     if !uuid.is_empty() {
+                        if let Some(seen) = seen.as_deref_mut() {
+                            seen.is_copy(uuid, &line);
+                        }
                         uuids.insert(uuid.to_string());
                     }
                 }
@@ -897,6 +1022,10 @@ impl ClaudeCodeSessionWatcher {
         // publish the answer before the prompt; the gate restores the order
         // the `parentUuid` chain still records.
         let mut gate = ParentChainGate::new();
+        // Every record `uuid` this watch has converted (or that converted
+        // before it, for a watch that skips a prefix): a record Claude Code
+        // writes again converts once ([`Self::parse_record_once`]).
+        let mut converted = ClaudeRecordsSeen::default();
 
         // Wait for file to exist or be created
         let mut file = loop {
@@ -942,7 +1071,8 @@ impl ClaudeCodeSessionWatcher {
                 Ok(pos) => {
                     offset.store(pos, Ordering::Relaxed);
                     parser.reset(pos);
-                    Self::seed_gate_from_prefix(&session_path, pos, &mut gate).await;
+                    Self::seed_gate_from_prefix(&session_path, pos, &mut gate, &mut converted)
+                        .await;
                     debug!("ClaudeCodeSessionWatcher: Starting at offset {}", pos);
                 }
                 Err(e) => {
@@ -963,7 +1093,8 @@ impl ClaudeCodeSessionWatcher {
                 Ok(pos) => {
                     offset.store(pos, Ordering::Relaxed);
                     parser.reset(pos);
-                    Self::seed_gate_from_prefix(&session_path, pos, &mut gate).await;
+                    Self::seed_gate_from_prefix(&session_path, pos, &mut gate, &mut converted)
+                        .await;
                     debug!(
                         "ClaudeCodeSessionWatcher: Starting from end at offset {}",
                         pos
@@ -1077,7 +1208,7 @@ impl ClaudeCodeSessionWatcher {
 
                     let now = Instant::now();
                     for (line_offset, json_line) in lines {
-                        match watcher.parse_record(line_offset, &json_line) {
+                        match watcher.parse_record_once(line_offset, &json_line, &mut converted) {
                             Ok((events, uuid, parent)) => {
                                 // A record's events pass the gate together.
                                 let released =

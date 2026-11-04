@@ -118,6 +118,14 @@ pub struct AgentSessionDependencies {
     /// join` S3), e.g. ` viewing shared session · view `. Rendered in the Agent
     /// Activity footer's passive-label slot (no hit zone). `None` otherwise.
     pub shared_view_banner: Option<String>,
+    /// Whether the session has a native third-party terminal to show
+    /// (`specs/ah-agent-record.md` §6.0.2, "Presence of the switch depends on
+    /// there being a native view"). `true` for the record/replay path and for a
+    /// live follower (`ah session view`), whose structured event stream feeds
+    /// the Agent Activity view *alongside* the terminal; `false` only for a
+    /// structured-only session, such as a joined shared view, which has no
+    /// terminal and so offers no switch.
+    pub has_native_view: bool,
 }
 
 impl Clone for AgentSessionDependencies {
@@ -148,6 +156,7 @@ impl Clone for AgentSessionDependencies {
             backlog_floor_rx: None, // Receivers cannot be cloned, so we set to None
             live_session_event_rx: None, // Receivers cannot be cloned, so we set to None
             shared_view_banner: self.shared_view_banner.clone(),
+            has_native_view: self.has_native_view,
         }
     }
 }
@@ -186,6 +195,7 @@ impl AgentSessionDependencies {
             backlog_floor_rx: None,
             live_session_event_rx: None,
             shared_view_banner: None,
+            has_native_view: true,
         }
     }
 
@@ -225,6 +235,7 @@ impl AgentSessionDependencies {
             backlog_floor_rx: None,
             live_session_event_rx: None,
             shared_view_banner: None,
+            has_native_view: true,
         }
     }
 }

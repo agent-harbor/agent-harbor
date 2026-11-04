@@ -49,7 +49,7 @@ agent-harbor/
 │  ├─ skills/                    # Reusable agent skills (Desktop-Automation, Onboard-Project-VM, …)
 │  ├─ workflows/                 # `/cmd` workflow definitions
 │  ├─ guides/                    # AI-Development-Guide and related authoring guides
-│  └─ specs/                     # Feature-Catalog.md / Milestones-Files.md authoring specs
+│  └─ specs/                     # Feature-Catalog.md / Milestones-Files.md authoring specs + declarative Org schemas (milestones-file.schema.toml, manager-journal.schema.toml)
 ├─ platform/                     # GIT SUBMODULE — commercial layer (private repo)
 │  └─ crates/
 │     ├─ ah-auth/                # OAuth / password / email-verification for the hosted platform
@@ -138,6 +138,7 @@ agent-harbor/
 │  ├─ darwin-module.nix
 │  ├─ devshell.nix, packages.nix, package-sets/
 │  ├─ home-manager-module.nix
+│  ├─ linux-background.nix       # Linux Background Process: native (beside `ah`) and portable (Electron) builds
 │  ├─ nixos-modules/             # Reusable NixOS modules (vm-recipes, test isolation, …)
 │  ├─ sc27-base-images.nix       # SC27 base-image flake outputs
 │  ├─ sc28-devcontainer-images.nix # SC28 devcontainer flake outputs
@@ -183,7 +184,7 @@ The workspace contains **199 crates** under `crates/` (its members there, as `ca
 - `ah-tui-test` — **Bin** test driver for TUI scenarios. Not a workspace member: commented out of `[workspace] members` until it is updated for the new TUI architecture.
 - `tui-testing` — TUI testing framework with ZeroMQ IPC for screenshot capture.
 - `ah-client-api` — Client API trait shared between the TUI and `ah-rest-client`.
-- `ah-background` — **Bin** Tier-1 native launcher daemon (Slint UI) — M12 launcher window/hotkey/tray plumbing.
+- `ah-background` — **Bin** the Background Process (Tier 1, formerly `ah-tier1`): always-running per-user process that owns the tray icon (animated activity icon, feedback requests, fleet machines), the global launcher and hold-to-talk shortcuts, the Slint composer launcher (Task/Chat modes, `@`/`/` sigil autocomplete), voice dictation and always-on listening, and feedback notifications. Ships inside the GUI on macOS as `Agent Harbor Background Process.app` (`crates/ah-background/macos/`); the GUI starts it. See [Slint-Tier1-Launcher-PRD.md](Slint-Tier1-Launcher-PRD.md) and [Auto-Daemonization.md](Auto-Daemonization.md) §_Tier 1_.
 - `ah-macos-launcher` — **Lib + Bin** macOS sandbox launcher.
 
 #### 2. Core domain, configuration, and shared types

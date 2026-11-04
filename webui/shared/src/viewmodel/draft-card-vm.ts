@@ -44,6 +44,7 @@ import type { DraftRepository } from '../components/task-feed/draft/draftCardUti
 import type {
   LaunchExtraOption,
   LaunchOptions,
+  LaunchFleetSource,
 } from '../components/task-feed/draft/LaunchOptionsModal.js';
 import type { DraftSaveState } from '../state/types/index.js';
 import type { SpecSuggestionItem } from './spec-suggestions-vm.js';
@@ -419,6 +420,12 @@ export interface DraftCardViewProps {
   launchExtras: LaunchExtraOption[];
 
   /**
+   * The fleet targets the launch dialog offers (Self-Hosted-Fleet M14);
+   * absent when this machine is the only target.
+   */
+  launchFleet?: LaunchFleetSource;
+
+  /**
    * Called when the launch dialog is applied. The supplied {@link LaunchOptions}
    * carry the structured per-task `extras` request the consumer threads onto the
    * `CreateTaskRequest` for this task.
@@ -515,6 +522,9 @@ export interface DraftCardVMConfig {
    * section) so a caller that does not surface Extras keeps working unchanged.
    */
   launchExtras?: LaunchExtraOption[];
+
+  /** The fleet targets the launch dialog offers (Self-Hosted-Fleet M14). */
+  launchFleet?: LaunchFleetSource;
 
   /**
    * Called when the launch dialog is applied (carries the per-task Extras).
@@ -744,6 +754,11 @@ export class DraftCardVM {
     return this.config.launchExtras ?? [];
   }
 
+  /** The fleet targets the launch dialog offers, if any. */
+  get launchFleet(): LaunchFleetSource | undefined {
+    return this.config.launchFleet;
+  }
+
   /** Launch-dialog apply handler (carries the per-task Extras). Defaults no-op. */
   get onApplyLaunchOptions(): (options: LaunchOptions) => void {
     return this.config.onApplyLaunchOptions ?? (() => {});
@@ -796,6 +811,7 @@ export class DraftCardVM {
       onRemove: this.onRemove,
       validationErrors: this.validationErrors,
       launchExtras: this.launchExtras,
+      ...(this.launchFleet !== undefined ? { launchFleet: this.launchFleet } : {}),
       onApplyLaunchOptions: this.onApplyLaunchOptions,
       specSuggestions: this.specSuggestions,
     };

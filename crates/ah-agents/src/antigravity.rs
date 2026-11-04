@@ -967,17 +967,24 @@ impl AntiGravityAgent {
         // stays disabled rather than creating a second, conflicting policy
         // boundary around commands.
         let settings_path = gemini_cli_dir.join("settings.json");
-        let settings = serde_json::json!({
+        let mut settings = serde_json::json!({
             "enableTelemetry": false,
             "enableTerminalSandbox": false,
-            "model": config.model.clone().or_else(|| {
-                std::fs::read(&settings_path).ok()
-                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                    .and_then(|settings| settings["model"].as_str().map(str::to_owned))
-            }).unwrap_or_else(|| ah_domain_types::model_defaults::provider_model("antigravity")),
             "toolPermission": "always-proceed",
             "trustedWorkspaces": [config.working_dir.to_string_lossy()],
         });
+        // A model is written only when one was requested or the file already
+        // names one; otherwise AntiGravity keeps its own default
+        // (specs/Model-Selection.md).
+        let model = config.model.clone().or_else(|| {
+            std::fs::read(&settings_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .and_then(|settings| settings["model"].as_str().map(str::to_owned))
+        });
+        if let Some(model) = model {
+            settings["model"] = serde_json::Value::String(model);
+        }
         if let Err(e) = replace_session_file(
             &settings_path,
             &serde_json::to_vec_pretty(&settings)
@@ -2071,6 +2078,7 @@ mod tests {
     /// state replace links rather than writing through them, and nothing is
     /// seeded below a directory on the way that is a link: the files those
     /// links name (another home's agy settings) are never written.
+    #[cfg(unix)]
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn agy_session_settings_never_write_through_a_link() {

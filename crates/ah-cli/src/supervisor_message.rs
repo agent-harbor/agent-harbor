@@ -53,6 +53,12 @@ impl SupervisorNotifyScope {
         }
     }
 
+    /// The fixed recipient of a parent message: the launch's direct parent,
+    /// else the notification recipient.
+    fn message_recipient(&self) -> &str {
+        self.parent_session.as_deref().unwrap_or(&self.recipient_session)
+    }
+
     async fn dispatch_parent_message(
         &self,
         request: ParentMessageRequest,
@@ -65,9 +71,9 @@ impl SupervisorNotifyScope {
             request.sender == self.confirming_session,
             "message must use this launch's fixed sender"
         );
+        let parent = self.message_recipient();
         anyhow::ensure!(
-            request.recipient.strip_prefix("id:").unwrap_or(&request.recipient)
-                == self.recipient_session,
+            request.recipient.strip_prefix("id:").unwrap_or(&request.recipient) == parent,
             "message must use this launch's fixed recipient"
         );
         anyhow::ensure!(
@@ -88,7 +94,7 @@ impl SupervisorNotifyScope {
             remote_server: Some(server.clone()),
         };
         let args = MessageArgs {
-            recipient: format!("id:{}", self.recipient_session),
+            recipient: format!("id:{parent}"),
             message: request.message,
             await_reply: false,
             category: request.category,

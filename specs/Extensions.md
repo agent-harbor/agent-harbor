@@ -204,6 +204,12 @@ skills = true
   The flag **gates** where the Extension is
   selectable (per-task/per-role vs per-workspace — see Enablement
   Resolution).
+- **`[[input_commands]]`** contributes
+  [input commands](Input-Commands.md#contributed-commands): each entry has an
+  `id`, its `aliases`, a `title`, a `kind` (`results` or `suggestions`), the
+  `surfaces` it suits and the Extension-relative `executable` that answers a
+  query. It is code-bearing, so it derives the `privileged` warning, and it
+  never affects sessions.
 - **`[[project_materializers]]`** contributes
   [project materializers](Workspace-Repositories.md#project-materializer-protocol):
   each entry has an `id` (lowercase, unique in the Extension), an
@@ -1039,12 +1045,26 @@ At launch the translator materializes the effective Extension set into each
 agent's native surfaces, hooking the existing `<agent>-setup` bootstrap
 and `ah-lib`/`.agents` delivery:
 
-| Piece      | Claude Code                      | Cursor             | Goose                     | Codex         |
-| ---------- | -------------------------------- | ------------------ | ------------------------- | ------------- |
-| Skill      | `.claude/skills/<name>/SKILL.md` | (n/a)              | (n/a)                     | (n/a)         |
-| MCP        | `.mcp.json` entry                | `.cursor/mcp.json` | `--with-remote-extension` | `config.toml` |
-| Plugin     | plugin install                   | extension          | `--with-extension`        | —             |
-| Credential | env/keychain per `inject_as`     | env/keychain       | env/keychain              | env/keychain  |
+| Piece      | Claude Code                                                                                | Cursor             | Goose                     | Codex         |
+| ---------- | ------------------------------------------------------------------------------------------ | ------------------ | ------------------------- | ------------- |
+| Skill      | `.claude/skills/<name>/SKILL.md`                                                           | (n/a)              | (n/a)                     | (n/a)         |
+| MCP        | the session's own `--mcp-config` (a `.mcp.json` entry on a remote executor or a role root) | `.cursor/mcp.json` | `--with-remote-extension` | `config.toml` |
+| Plugin     | plugin install                                                                             | extension          | `--with-extension`        | —             |
+| Credential | env/keychain per `inject_as`                                                               | env/keychain       | env/keychain              | env/keychain  |
+
+**Claude Code's MCP servers are not written into the workspace.** A local or
+REST launch of Claude Code delivers an Extension's MCP servers through the
+session's own MCP configuration: the launcher writes them into the
+`--mcp-config` file under the session's home (the REST server first hands them to
+the launch in an owner-only file of the session's, `--mcp-config` on
+`ah agent start`). A repository's own `.mcp.json` is therefore never rewritten
+during a session nor removed at teardown, and a session under a tool allow-list,
+which loads no project file (`--setting-sources ""`), still receives the
+Extension's servers. Materializing for a remote executor (into that executor's
+home) or for a role root keeps the native `.mcp.json` file. In the translator
+this is `TranslationOutcome::mcp_delivery` (`McpDelivery::SessionLaunchConfig`,
+chosen per agent by `launch_mcp_delivery`); `materialize` and `teardown` touch the
+native MCP file only for `McpDelivery::NativeFile`.
 
 The translator queries the [Agent-Capability-Model](Agent-Capability-Model.md)
 (`supports_skills()`, MCP/plugin facets) to decide feasibility; an agent

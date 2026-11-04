@@ -289,6 +289,7 @@ async fn intend_running_lease(
             shard_id: Some(shard_id_for("org-1", "session", "0")),
             region: Some("us-east-1".to_string()),
             attributes: None,
+            expires_at: None,
         })
         .await
         .expect("intend");

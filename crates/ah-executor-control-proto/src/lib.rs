@@ -38,6 +38,7 @@
 use std::{fmt, io, sync::Arc, time::Duration};
 
 pub mod account_limits;
+pub mod svid_renewal;
 pub mod workspace;
 pub use account_limits::{
     AccountLimitObservationsRefused, AccountLimitObservationsReported,
@@ -707,6 +708,14 @@ pub const WORKFLOW_COMMANDS_ATTRIBUTE: &str = "workflowCommands";
 /// registering exactly the pinned program.
 pub const WORKFLOW_PINS_ATTRIBUTE: &str = "workflowPins";
 
+/// The [`OPERATION_PROGRAM_FEATURE`] attribute listing the script
+/// interpreters (`node`, `python`, `bash`, `sh`) the executor can run a
+/// script asset under, which placement matches with a `contains` constraint
+/// so a `script` execution lands only on an executor that has its pinned
+/// interpreter. An executor that predates it lists none and is placed no
+/// script.
+pub const INTERPRETERS_ATTRIBUTE: &str = "interpreters";
+
 /// The [`WORKFLOW_PINS_ATTRIBUTE`] entry of command `name` pinned at `digest`.
 pub fn workflow_pin(name: &str, digest: &str) -> String {
     format!("{name}@{digest}")
@@ -796,6 +805,18 @@ pub struct OperationExecutionRequest {
     /// under `ah sandbox`, and not at all when that is impossible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<OperationSandbox>,
+    /// Credential environment of the run: the SDK token a registered
+    /// workflow command's execution is given, bound to its own operation
+    /// (Graph-Workflows GW4). Minted by the server when it dispatches the
+    /// command and, like an `ExecuteAgent`'s, never carried by the durable
+    /// command: the dispatch seals it into a grant bound to the command and
+    /// its executor, leaving only [`Self::credential_reference`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credential_env: Vec<AgentCredentialEnv>,
+    /// The single-use reference the executor redeems for
+    /// [`Self::credential_env`] over its own connection when the run starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_reference: Option<String>,
 }
 
 /// How an operation's program run ended, as the executor reports it.
@@ -888,6 +909,37 @@ impl PullRpcError {
 }
 
 impl PullRpcRequest {
+    /// The session a request acts for, when it names one: the session whose
+    /// workspace, recording or run it reads or drives. A gateway delivers a
+    /// session-scoped executor identity only requests that name its own
+    /// session (`specs/Executor-Enrollment.md` §3.1.1), so a request that
+    /// names none (a branch, the executor itself) is never one of them.
+    pub fn session_id(&self) -> Option<&str> {
+        match self {
+            PullRpcRequest::GetSessionDiff { session_id }
+            | PullRpcRequest::GetSessionDiffPath { session_id, .. }
+            | PullRpcRequest::ReadSessionFile { session_id, .. }
+            | PullRpcRequest::GetSessionLogs { session_id, .. }
+            | PullRpcRequest::GetRecordingMoments { session_id }
+            | PullRpcRequest::RecordingSeek { session_id, .. }
+            | PullRpcRequest::GetRecordingHistory { session_id, .. }
+            | PullRpcRequest::StreamSessionEvents { session_id }
+            | PullRpcRequest::AwaitAgentResult { session_id, .. }
+            | PullRpcRequest::Workspace { session_id, .. }
+            | PullRpcRequest::CancelOperation { session_id } => Some(session_id),
+            PullRpcRequest::ExecuteAgent { session_id, .. } => session_id.as_deref(),
+            PullRpcRequest::ExecuteOperation(request) => Some(&request.session_id),
+            PullRpcRequest::ResumeAgent(request) => Some(&request.session_id),
+            PullRpcRequest::ListBranches { .. }
+            | PullRpcRequest::BranchStatus { .. }
+            | PullRpcRequest::BranchDiff { .. }
+            | PullRpcRequest::ReadBranchFile { .. }
+            | PullRpcRequest::WriteBranchFile { .. }
+            | PullRpcRequest::Heartbeat { .. }
+            | PullRpcRequest::Goodbye { .. } => None,
+        }
+    }
+
     /// Stable string used for tracing/log lines. Mirrors the variant name
     /// in lowercase snake_case.
     pub fn method_name(&self) -> &'static str {
@@ -1714,7 +1766,8 @@ mod tests {
 
     /// An operation execution survives the wire under its own method, is a
     /// launch (journaled, never re-run) while its cancel is not, and carries
-    /// no credential field at all.
+    /// no credential field when it has no credential (a script's execution);
+    /// a registered command's carries only its sealed reference.
     #[tokio::test]
     async fn operation_execution_round_trips_and_is_a_distinct_launch() {
         let (mut a, mut b) = duplex(64 * 1024);
@@ -1737,6 +1790,8 @@ mod tests {
                 sandbox_type: "local".into(),
                 flags: vec!["--allow-network".into(), "false".into()],
             }),
+            credential_env: Vec::new(),
+            credential_reference: None,
         });
         write_message(&mut a, &request).await.expect("write");
         let decoded: PullRpcRequest = read_message(&mut b).await.expect("read");
@@ -1747,6 +1802,28 @@ mod tests {
         let json = serde_json::to_string(&request).expect("serialize");
         assert!(json.contains(r#""method":"execute_operation""#), "{json}");
         assert!(!json.contains("credential"), "{json}");
+        let referenced = PullRpcRequest::ExecuteOperation(OperationExecutionRequest {
+            program: OperationProgram::Workflow {
+                command: "nest".into(),
+                digest: "sha256:ab".into(),
+                args: Vec::new(),
+            },
+            credential_reference: Some("grant-1".into()),
+            ..match &request {
+                PullRpcRequest::ExecuteOperation(execution) => execution.clone(),
+                _ => unreachable!("an execution"),
+            }
+        });
+        let json = serde_json::to_string(&referenced).expect("serialize");
+        assert!(
+            json.contains(r#""credential_reference":"grant-1""#),
+            "{json}"
+        );
+        assert!(!json.contains("credential_env"), "{json}");
+        assert_eq!(
+            serde_json::from_str::<PullRpcRequest>(&json).expect("decode"),
+            referenced
+        );
 
         let cancel = PullRpcRequest::CancelOperation {
             session_id: "s-1".into(),

@@ -1,0 +1,50 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# TPWI M29 unit C1 — the NEGATIVE CONTROL arm of
+# `tests/e2e-tests/acp-client-runs-scenario/tests/scenario_task_only_llm_mocked_m29.rs`.
+#
+# This is `m29_c1_scenario_task_writes_artifacts.yaml` with the two
+# `agentToolUse` steps removed and NOTHING else changed. The same stack runs:
+# the same REST server against the same kind of per-test PostgreSQL database,
+# the same `llm-api-proxy test-server`, the same AcpScenarioPlaybackAgent, the
+# same prompt, the same working directory layout.
+#
+# It exists because an artifact assertion that has only ever been observed in
+# its passing arm cannot be distinguished from one that asserts nothing. The
+# control requires the instrument to READ THE NEGATIVE: with the producing
+# steps withheld, the artifacts must be reported absent and the executed-step
+# ledger must contain no write step. Together with the positive arm it shows
+# that the artifact predicate discriminates between the two runs, rather than
+# being true of whatever it is pointed at.
+#
+# Do not add a step here. If this file ever produces an artifact, the control
+# has stopped being a control.
+
+name: M29 C1 Scenario Task Withholds Artifacts
+description: >-
+  TPWI M29 C1 negative control: the same scenario task with the artifact-producing
+  tool steps withheld, so the run must report the artifacts absent.
+tags: [e2e, tool_execution, negative-control, tpwi-m29, c1]
+acp:
+  capabilities:
+    loadSession: true
+
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Write the two C1 artifacts'
+        expectedResponse:
+          sessionId: 'm29-c1-artifacts'
+          stopReason: end_turn
+
+  - sessionStart:
+      sessionId: 'm29-c1-artifacts'
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: 'I wrote c1-artifact-one.txt and nested/c1-artifact-two.txt'
+
+expect:
+  stopReason: end_turn

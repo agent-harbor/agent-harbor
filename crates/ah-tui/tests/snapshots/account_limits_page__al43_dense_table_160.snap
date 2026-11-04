@@ -1,0 +1,52 @@
+---
+source: crates/ah-tui/tests/account_limits_page.rs
+expression: text
+---
+┌ Account limits ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│Fleet view from hub hub-al43 · live                                                                                                  Sort: 5h underutilization│
+│  Account                5h limit          Weekly limit      Resets in  Resets    Data                                                                        │
+│▶ claude:v11             ░░░░░░░░░│ reset  -                 5h -       —         reset since · 2h · proxy                                                    │
+│  anthropic              idle                                wk -                                                                                             │
+│  claude:v01             ██░░░│░░░░ under  ████░│░░░░ under  5h 2h30m   —         fresh · 2m · proxy                                                          │
+│  anthropic              ok until reset    ok until reset    wk 3d                                                                                            │
+│  claude:stale           █▎│░░░░░░░ under  -                 5h 4h      —         stale · 3h · api                                                            │
+│  anthropic              ok until reset                      wk -                                                                                             │
+│  claude:v05             ███░░│░░░░ under  -                 5h 2h30m   —         fresh · 2m · proxy                                                          │
+│  anthropic              ok until reset                      wk -                                                                                             │
+│  claude:v13             ███░░│░░░░ under  -                 5h 2h30m   —         fresh · 2m · proxy                                                          │
+│  anthropic              ok until reset                      wk -                                                                                             │
+│  claude:v12             ███████░░│ under  -                 5h -       —         fresh · 10m · proxy                                                         │
+│  anthropic              ok until reset                      wk -                                                                                             │
+│  codex:banked           ███░│░░░░░ under  ███████░│░ under  5h 3h      3 banked  fresh · 2m · api                                                            │
+│  openai-chatgpt · plus  ok until reset    ok until reset    wk 1d6h                                                                                          │
+│  claude:v00             █████│░░░░ under  -                 5h 2h30m   —         fresh · 2m · proxy                                                          │
+│  anthropic              ok until reset                      wk -                                                                                             │
+│  claude:v04             │░░░░░░░░░ over   -                 5h 5h      —         fresh · 2m · proxy                                                          │
+│  anthropic              limit in ~1h40m                     wk -                                                                                             │
+│  claude:v02             ██│██████░ over   -                 5h 4h      —         fresh · 2m · proxy                                                          │
+│  anthropic              limit in ~6m                        wk -                                                                                             │
+│  claude:v03             │████████▌ over   -                 5h 5h      —         fresh · 1m · proxy                                                          │
+│  anthropic              limit in ~1m                        wk -                                                                                             │
+│  claude:fresh           —                 —                 —          —         no data yet                                                                 │
+│  anthropic                                                                                                                                                   │
+│  claude:v08             -                 ███░░░░│░░ under  5h -       —         fresh · 2m · proxy                                                          │
+│  anthropic                                ok until reset    wk 2d                                                                                            │
+│  claude:v09             ████░░░░░░        -                 5h -       —         fresh · 2m · proxy                                                          │
+│  anthropic                                                  wk -                                                                                             │
+│  claude:v10             -                 -                 5h -       —         fresh · 2m · proxy                                                          │
+│  anthropic                                                  wk -                                                                                             │
+│  opencode:kimi          -                 -                 -          -         no limit source                                                             │
+│  kimi-code                                                                                                                                                   │
+│  opencode:mm            ░░░░░░│░░░ ?      -                 5h 2h      -         fresh · 2m · api                                                            │
+│  minimax                                                    wk -                                                                                             │
+│  claude:v07             █░░░░░░░│░ under  ███████│██ full   5h 1h      —         held · 2m · proxy                                                           │
+│  anthropic              ok until reset    limited           wk 2d                                                                                            │
+│  claude:v06             ████████│█ full   -                 5h 1h      —         held · 2m · proxy                                                           │
+│  anthropic              limited                             wk -                                                                                             │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│↑↓ j/k move · Enter details · s sort · Esc back                                                                                                               │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

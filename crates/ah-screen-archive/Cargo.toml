@@ -1,0 +1,52 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-screen-archive"
+description = "Screen Activity Archive layer 3 (SDS16): per-trust-mode sealed-chunk archives written with only a public key, and ingest after unlock into a page-encrypted FTS5 index with age/size retention"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+# The lockable-history-key custody (`LockedHistoryState`/`unlock`), reused
+# unchanged as the per-archive key: the capture tool keeps only the recipient
+# public key; the daemon recovers the private key on unlock.
+ah-local-db = { workspace = true }
+# The capture building blocks whose already-redacted output the archive seals
+# (exclusions are applied inside the block, before anything reaches the chunk).
+ah-screen-activity = { workspace = true }
+# Per-archive X25519 recipient key pair and the sealed-box envelope (fresh data
+# key per chunk, sealed to the archive public key) — SDS4's `wrap` primitives.
+ah-vault-crypto = { workspace = true }
+# Chunk chaining: a collision-resistant hash of the previous chunk.
+blake3 = { workspace = true }
+# RFC3339 capture timestamps and age-based retention.
+chrono = { workspace = true, features = ["serde"] }
+hex = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+# The async FTS5-in-SQLCipher index reuses ah-local-db's keyed `AnyPool` helpers.
+sqlx = { version = "0.8", default-features = false, features = [
+  "runtime-tokio",
+  "sqlite",
+  "any",
+] }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+# zstd compression of chunk bodies and index payloads (same framing as SDS3).
+zstd = { workspace = true }
+
+[dev-dependencies]
+# The recorded agent action stream (`ObservedEventTimeline`/`ObservedEvent`) the
+# SDS18 linkage test builds a real `ActionTimeline` from, so the test links to
+# the production action-record shape rather than an invented one.
+ah-core = { workspace = true }
+# A scripted `SnapshotSource` drives the real `capture_focused` building block
+# in the exclusions-before-sealing and agent-session tests (the contract types
+# are constructible).
+ah-desktop-guiassert = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

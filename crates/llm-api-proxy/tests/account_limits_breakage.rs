@@ -625,3 +625,39 @@ async fn test_al26_a_prepared_session_reports_nothing_once_the_launch_token_is_r
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+/// AL27: a usage body whose limit-reset member has an unknown shape
+/// (`juniper_tide` without `eligible`) records its windows and reports one
+/// `proxy_body` drift of that member alone: the body's surface, variant `v1`,
+/// the member's path, and no seeded marker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_al27_a_reshaped_reset_member_reports_its_own_drift_and_keeps_the_windows() {
+    let daemon = Daemon::start(json!({"enabled": true, "dry-run": true})).await;
+    let reporter = daemon.reporter();
+    let recorder = daemon.recorder(reporter.clone());
+    let body = serde_json::to_vec(&json!({
+        "five_hour": {"utilization": 31.0, "resets_at": "2031-07-19T11:22:33Z"},
+        "seven_day": {"utilization": 12.0, "resets_at": "2031-07-21T11:22:33Z"},
+        "juniper_tide": {"available": true, "arm": "Acme Marker Org"}
+    }))
+    .expect("serialize");
+    let observations = recorder
+        .usage_body_observations("work-a", UsageEndpoint::AnthropicOauthUsage, &body, 0)
+        .expect("the limits still read");
+    assert_eq!(
+        observations.len(),
+        3,
+        "the two windows and the 5-hour-limit marker (AL48), no banked-reset row"
+    );
+    recorder.record_usage_body("work-a", UsageEndpoint::AnthropicOauthUsage, None, &body);
+    posted(&reporter, 1).await;
+    let reports = daemon.reports_after_the_hour();
+    assert_eq!(reports.len(), 1, "{reports:#?}");
+    let report = &reports[0];
+    assert_eq!(report["collection_path"], "proxy_body");
+    assert_eq!(report["surface"], "anthropic.oauth_usage");
+    assert_eq!(report["variant"], "v1");
+    assert_eq!(report["error_class"], "missing_field");
+    assert_eq!(report["changed_fields"][0]["path"], "juniper_tide.eligible");
+    assert!(!report.to_string().contains("Acme Marker"), "{report}");
+}

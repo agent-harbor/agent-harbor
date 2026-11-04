@@ -13,14 +13,16 @@
 //!
 //! # Mocks
 //!
-//! * `ah-cred-test-server` replaces `api.anthropic.com`: its usage fixture
-//!   serves `/api/oauth/usage` to the production `anthropic.oauth_usage`
-//!   collector, and its inference fixture serves `/v1/messages` to the
-//!   production `anthropic.unified_probe`, answering with scripted
-//!   `anthropic-ratelimit-unified-*` headers and recording each request's
-//!   shape. Tests must never call a real provider, and least of all with a
-//!   request that spends an operator's quota (no real accounts in CI,
-//!   external determinism, blast radius).
+//! * `ah-cred-test-server` replaces `api.anthropic.com` and Code Assist
+//!   (`cloudcode-pa.googleapis.com`): its usage fixture serves
+//!   `/api/oauth/usage` to the production `anthropic.oauth_usage` collector
+//!   and `loadCodeAssist` / `retrieveUserQuota` to the production
+//!   `google_code_assist.retrieve_user_quota`, and its inference fixture
+//!   serves `/v1/messages` to the production `anthropic.unified_probe`,
+//!   answering with scripted `anthropic-ratelimit-unified-*` headers and
+//!   recording each request's shape. Tests must never call a real
+//!   provider, and least of all with a request that spends an operator's
+//!   quota (no real accounts in CI, external determinism, blast radius).
 //! * The in-flight test's `GatedCollector` holds its call open until the
 //!   test releases it, which no fixture server can do deterministically; it
 //!   stands in for a provider usage API only there.
@@ -37,7 +39,8 @@ use std::time::Duration;
 use ah_account_limits::{
     AccountHeaders, AccountLimitCollector, AccountRef, AnthropicOauthUsageCollector,
     AnthropicUnifiedProbeCollector, CollectContext, CollectError, CollectedLimits, CollectorId,
-    CollectorOutcome, CollectorRank, LimitProvider, LimitSource, model::CredentialKindFact,
+    CollectorOutcome, CollectorRank, GoogleCodeAssistQuotaCollector, LimitProvider, LimitSource,
+    model::CredentialKindFact,
 };
 use ah_config_types::account_limits::{AccountLimitsSettings, DeviceClass, ProbeSettings};
 use ah_cred_test_server::inference::{
@@ -62,6 +65,8 @@ const HOUR: i64 = 60 * MINUTE;
 const DEVICE: &str = "dev-al25-auto-refresh";
 
 const OAUTH_TOKEN: &str = "sk-ant-oat01-AL25MARKER-oauth-login-7b20";
+/// The invented access token of the Gemini CLI login.
+const GEMINI_TOKEN: &str = "ya29.AL25MARKER-gemini-login-3c91";
 
 /// The invented setup token of `setup-<name>`.
 fn setup_token(name: &str) -> String {
@@ -101,6 +106,25 @@ fn oauth_account(name: &str) -> ScheduledAccount {
         headers: AccountHeaders::new([(
             "authorization".to_string(),
             format!("Bearer {OAUTH_TOKEN}"),
+        )]),
+        access_expires_at_ms: Some(NOW + 365 * 24 * HOUR),
+        oauth_scopes: None,
+        google_cloud_project: None,
+        browser_profile: None,
+    })
+}
+
+/// A Gemini CLI login: Code Assist's free quota API serves it.
+fn gemini_account(name: &str) -> ScheduledAccount {
+    scheduled(AccountRef {
+        account_id: format!("gemini:{name}"),
+        agent: AgentSoftware::Gemini,
+        account_name: name.to_string(),
+        limit_provider: LimitProvider::GoogleCodeAssist,
+        credential_kind: Some(CredentialKindFact::RotatingToken),
+        headers: AccountHeaders::new([(
+            "authorization".to_string(),
+            format!("Bearer {GEMINI_TOKEN}"),
         )]),
         access_expires_at_ms: Some(NOW + 365 * 24 * HOUR),
         oauth_scopes: None,
@@ -397,6 +421,70 @@ async fn test_stale_readings_trigger_a_quota_free_refresh_without_refresh_enable
     assert_eq!(harness.probes_of("setup-a"), 0);
 }
 
+/// The Gemini leg of
+/// `test_stale_readings_trigger_a_quota_free_refresh_without_refresh_enabled`:
+/// with `refresh-enabled` off, a never-read Gemini CLI login is refreshed on
+/// the first tick through Code Assist's free `retrieveUserQuota` (after
+/// `loadCodeAssist` names its project), a fresh one is not called again, a
+/// reading that turned stale is refreshed once more, and with `auto-refresh`
+/// off nothing is called (negative control).
+#[tokio::test]
+async fn test_stale_gemini_readings_trigger_a_quota_free_refresh_without_refresh_enabled() {
+    let harness = Harness::new().await;
+    let settings = Settings::new(settings_of(DeviceClass::Production));
+    let scheduler = harness.scheduler(
+        settings.source(),
+        vec![gemini_account("gemini-a")],
+        vec![Arc::new(GoogleCodeAssistQuotaCollector::with_base_url(
+            &harness.url,
+        ))],
+    );
+    let quota_calls = || harness.provider.usage_calls().get("gemini").copied().unwrap_or(0);
+
+    let report = scheduler.tick().await;
+    assert!(!report.enabled, "the adaptive schedule stays off");
+    assert_eq!(report.calls, 0, "no scheduled call");
+    assert_eq!(report.stale_calls, 1, "{report:?}");
+    assert_eq!(quota_calls(), 1, "the never-read Gemini account");
+    let read = harness.windows_of("gemini:gemini-a").await;
+    assert!(!read.is_empty(), "the quota buckets are stored");
+    assert!(
+        read.iter()
+            .all(|(_, source, at)| *source == LimitSource::ProviderApi && *at == NOW),
+        "{read:?}"
+    );
+    let state = AccountLimitStore::new(harness.database.pool())
+        .collector_state(
+            DEFAULT_TENANT_ID,
+            "gemini:gemini-a",
+            "google_code_assist.retrieve_user_quota",
+        )
+        .await
+        .expect("state")
+        .expect("a row");
+    assert_eq!(state.last_outcome, Some(CollectorOutcome::Ok));
+
+    // Fresh: nothing, now and ten minutes later.
+    assert_eq!(scheduler.tick().await.stale_calls, 0);
+    harness.advance(10 * MINUTE);
+    assert_eq!(scheduler.tick().await.stale_calls, 0, "still fresh");
+    assert_eq!(quota_calls(), 1);
+
+    // Past the reading's freshness budget: one more call.
+    harness.advance(61 * MINUTE);
+    assert_eq!(scheduler.tick().await.stale_calls, 1);
+    assert_eq!(quota_calls(), 2);
+    assert_eq!(scheduler.tick().await.stale_calls, 0, "fresh again");
+
+    // Negative control: the trigger off, the account stale for hours.
+    settings.update(|settings| settings.auto_refresh = false);
+    harness.advance(5 * HOUR);
+    for _ in 0..3 {
+        assert_eq!(scheduler.tick().await.stale_calls, 0);
+    }
+    assert_eq!(quota_calls(), 2, "no call with auto-refresh off");
+}
+
 /// A path that cannot serve the account is not called again every tick:
 /// after the usage API answers 403 (`no_usage_scope`, which neither stops nor
 /// backs off the collector), the stale account is tried again only once
@@ -685,6 +773,8 @@ async fn test_manual_refresh_probes_a_setup_token_account_within_its_bounds() {
         ManualRefreshOutcome::Called {
             collector: "anthropic.oauth_usage",
             outcome: CollectorOutcome::Ok,
+            // Five windows; the 5-hour-limit marker the body also carries
+            // (AL48) is recorded but is no window, so it is not counted.
             windows: 5,
         }
     );

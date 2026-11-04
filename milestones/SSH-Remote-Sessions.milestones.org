@@ -837,7 +837,7 @@
 *** Verification
     - test_name: remote_agent_matrix_copilot_real_agent_over_ssh
       description: Real github-copilot-cli over ACP (authenticate handshake performed) lands its edit+command marker with the daemon nonce on the real remote FS, no local leak
-      status: blocked
+      status: pending
       file: crates/ah-cli/tests/remote_agent_matrix.rs
 
 ** M15: Enable gemini (proxy serves native Gemini wire)
@@ -1171,7 +1171,7 @@
       file: crates/ah-daemon/tests/readiness_handshake.rs
     - test_name: remote_agent_matrix_grok_real_agent_over_ssh
       description: Real grok over ACP lands its edit+command marker with the daemon nonce on the real remote FS, no local leak (shares goose's fixed path; grok binary present, runs). Blocked only by a load-induced 60s file-copy timeout in remote-session setup — verify on an unloaded host
-      status: blocked-on-load
+      status: pending
       file: crates/ah-cli/tests/remote_agent_matrix.rs
 
 ** M19: Migrate the SSH real-agent matrix to the production connect-redirect + CA-injection provider path
@@ -1327,7 +1327,7 @@
 *** Verification
     - test_name: just test-rust-single remote_agent_matrix_gemini_native_tui_lands_on_real_remote_fs
       description: gemini-native GREEN via the shared proxy-sourced allowlist — launch-internal execs (Node runtime relaunch) run LOCAL, only the declared tool command routes to the remote command-exec daemon; marker + nonce on the real remote FS, hermeticity proven, route-everything retired
-      status: planned
+      status: pending
       file: crates/ah-cli/tests/remote_agent_matrix.rs
 
 * Appendix A: RemoteMode matrix-cell sketch (illustrative)

@@ -608,6 +608,7 @@ mod tests {
                     },
                     "secretShielding": { "mode": "strict", "patterns": true },
                     "sudo": { "allow-dynamic": true, "allowed-commands": "apt-get *", "run-as": "root" },
+                    "allowedTools": ["Read", "Edit(./report/**)"],
                     "agents": [
                         {
                             "agent": { "software": "claude", "version": "1.2" },

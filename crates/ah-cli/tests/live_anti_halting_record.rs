@@ -1774,6 +1774,296 @@ async fn test_a_loop_the_agent_falls_into_reaches_a_live_monitor_once_and_is_ret
 }
 
 // ---------------------------------------------------------------------------
+// The live monitor reads arbitrary UTF-8 — what the agent's commands print,
+// the commands themselves — and must never panic on it: the release profile
+// is `panic = "abort"`, so a panic anywhere on this path ends `ah` and the
+// agent with it (an interactive `ai --ah-lite claude` session did, on an em
+// dash, 2026-10-31; `specs/Agent-Anti-Halting.md` § "Safety Invariants" 1).
+// ---------------------------------------------------------------------------
+
+/// Multi-byte characters of every width: an em dash (3 bytes), a CJK
+/// ideograph (3), an emoji (4), and a letter with a combining acute accent
+/// (1 + 2, two `char`s).
+const MULTI_BYTE: [&str; 4] = ["—", "中", "😀", "e\u{301}"];
+
+/// The line the agent's command was printing when the output guard's
+/// analysis sliced it at byte 10, inside its em dash, and aborted the session.
+const EM_DASH_LINE: &str =
+    "> issuer — under `services.isonim-web.*`. The two can run on one machine and";
+
+/// How a recording that ran to the agent's exit went.
+struct RecordedToTheEnd {
+    status: Option<std::process::ExitStatus>,
+    /// Whether the agent ran to its last line (`: > "$AGENT_DONE"`): the
+    /// passthrough recorder does not copy the agent's output to its own.
+    agent_done: bool,
+    stderr: String,
+    log: String,
+}
+
+impl RecordedToTheEnd {
+    /// The recorder's output, for an assertion message.
+    fn diagnostics(&self, log: &TestLog) -> String {
+        let tail = |text: &str| {
+            let lines: Vec<&str> = text.lines().collect();
+            lines[lines.len().saturating_sub(60)..].join("\n")
+        };
+        format!(
+            "{log}\n--- recorder exit: {:?} ---\n--- recorder stderr ---\n{}\n--- recorder log ---\n{}",
+            self.status,
+            tail(&self.stderr),
+            tail(&self.log)
+        )
+    }
+
+    /// The session survived its agent: the recording ended with the agent
+    /// (which reached its last line), successfully, and nothing on the way
+    /// panicked. A caught panic counts too: containment
+    /// (`run_output_guard`) only exists where panics unwind, and a shipped
+    /// build would have aborted at it.
+    fn assert_the_session_survived(&self, log: &TestLog) {
+        assert!(
+            self.status.is_some_and(|status| status.success()),
+            "the recording ends with the agent, successfully: {}",
+            self.diagnostics(log)
+        );
+        assert!(
+            self.agent_done,
+            "the agent ran to its end: {}",
+            self.diagnostics(log)
+        );
+        for (name, text) in [("stderr", &self.stderr), ("log", &self.log)] {
+            assert!(
+                !text.contains("panicked") && !text.contains("is not a char boundary"),
+                "nothing panicked (recorder {name}): {}",
+                self.diagnostics(log)
+            );
+        }
+    }
+}
+
+/// Record `agent` (a bash script) with `config` and wait for the recording
+/// to end, which it does when the agent exits.
+async fn record_to_the_end(
+    fixture: &mut Fixture,
+    session_id: &str,
+    config: &Path,
+    agent: &Path,
+) -> RecordedToTheEnd {
+    let stdout = fixture.dir().join("recorder.stdout");
+    let stderr = fixture.dir().join("recorder.stderr");
+    let recorder_log = fixture.dir().join("recorder.log");
+    let agent_done = fixture.dir().join("agent-done");
+    let recorder = fixture
+        .tree
+        .spawn(
+            Command::new(env!("CARGO_BIN_EXE_ah"))
+                .arg("--config")
+                .arg(config)
+                .args([
+                    "agent",
+                    "record",
+                    "--headless",
+                    "--passthrough",
+                    "--session-id",
+                    session_id,
+                ])
+                .arg("--repo")
+                .arg(&fixture.work)
+                .arg("--out-file")
+                .arg(fixture.dir().join("recording.ahr"))
+                .arg("--")
+                .arg(tool_from_path("bash"))
+                .arg(agent)
+                .current_dir(&fixture.work)
+                .env("AH_HOME", &fixture.ah_home)
+                .env("AH_TENANT_ID", ORG)
+                .env("AH_LOG_FILE", &recorder_log)
+                .env("RUST_LOG", "ah_agents=debug,ah_cli=debug,info")
+                .env_remove("AH_DAEMON_DB_PATH")
+                .env_remove("AH_SESSION_ID")
+                .env_remove("AH_TASK_MANAGER_SOCKET")
+                .env_remove("AH_CMDTRACE_SOCKET")
+                .env_remove("AH_RECORDINGS_DIR")
+                .env_remove("AH_NOTIFICATION_QUEUE_UNAVAILABLE")
+                .env("AGENT_DONE", &agent_done)
+                .env_remove("AH_SANDBOX_TOOLS_DIR")
+                .stdin(Stdio::null())
+                .stdout(File::create(&stdout).expect("recorder stdout"))
+                .stderr(File::create(&stderr).expect("recorder stderr")),
+        )
+        .expect("spawn ah agent record");
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let status = loop {
+        if let Some(status) = recorder.try_wait().expect("poll the recorder") {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            break None;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let read = |path: &Path| strip_ansi(&std::fs::read_to_string(path).unwrap_or_default());
+    RecordedToTheEnd {
+        status,
+        agent_done: agent_done.exists(),
+        stderr: read(&stderr),
+        log: read(&recorder_log),
+    }
+}
+
+/// A configuration under which no command is concluded stalled (whatever
+/// the test is about, it is not the hang ladder), with `extra` appended.
+fn write_quiet_config(fixture: &Fixture, extra: &str) -> PathBuf {
+    let config = fixture.dir().join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[anti_halting.timeouts]\n\
+             base_timeout = \"10m\"\n\
+             max_extended_timeout = \"10m\"\n\
+             extension_increment = \"10m\"\n\
+             sample_interval = \"100ms\"\n\
+             min_runtime_before_stuck_check = \"10m\"\n\
+             \n\
+             [anti_halting.diagnostics]\n\
+             artifacts_dir = \"{}\"\n\
+             \n\
+             [anti_halting.thinking_stall]\n\
+             enabled = false\n\
+             {extra}",
+            fixture.evidence.display()
+        ),
+    )
+    .expect("write the configuration");
+    config
+}
+
+/// The 2026-10-31 abort, reproduced through the production path: the agent's
+/// command prints the line that aborted the session, and lines that put a
+/// multi-byte character of every width at every offset around the
+/// ten-character timestamp prefix the guard's log detection inspects (with
+/// and without a date before it). The shim reports the output to the
+/// recorder's bridge, the command's monitor feeds it to its output guard,
+/// and the command's end runs the guard's content analysis over it — where
+/// `is_log_line` sliced `&trimmed[..10]`.
+///
+/// The session must survive with no panic at all, caught or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_multi_byte_command_output_does_not_end_the_session() {
+    let test = "multi_byte_command_output";
+    let mut fixture = Fixture::new(test);
+    let log = TestLog::new(test);
+    let session_id = format!("ses_{test}");
+    let _store = prepare_session_database(&fixture.ah_home, &session_id).await;
+    // Every line printed is in the guard's head, which is what it analyses.
+    let config = write_quiet_config(
+        &fixture,
+        "\n[anti_halting.output_guard]\npreview_head_lines = 500\n",
+    );
+
+    let mut lines = vec![EM_DASH_LINE.to_owned()];
+    for ch in MULTI_BYTE {
+        for offset in 0..=14 {
+            lines.push(format!("{}{ch}{}", "x".repeat(offset), "y".repeat(16)));
+            lines.push(format!(
+                "2024-01-{}{ch}{}",
+                "1".repeat(offset),
+                "z".repeat(4)
+            ));
+        }
+    }
+    let output = fixture.dir().join("output.txt");
+    std::fs::write(&output, format!("{}\n", lines.join("\n"))).expect("write the output");
+    // `cat` writes the lines with `write(2)` through libc, which is what the
+    // shim reports (a shell builtin such as `printf` writes from inside libc
+    // and is not seen), and joins the command's tree, so its output is the
+    // command's; the `sleep` lets the shim report the command first.
+    let agent = fixture.dir().join("agent.sh");
+    std::fs::write(
+        &agent,
+        format!(
+            "set -u\n\
+             \"$BASH\" -c 'sleep 1; cat \"$0\"' '{output}'\n\
+             : > \"$AGENT_DONE\"\n",
+            output = output.display()
+        ),
+    )
+    .expect("write the stand-in agent");
+
+    let recorded = record_to_the_end(&mut fixture, &session_id, &config, &agent).await;
+    recorded.assert_the_session_survived(&log);
+    // The command was monitored to its end, which is where the analysis runs.
+    assert!(
+        recorded
+            .log
+            .lines()
+            .any(|line| line.contains("a monitored command ended")
+                && line.contains("exit_code=Some(0)")),
+        "the printing command's end reached its monitor: {}",
+        recorded.diagnostics(&log)
+    );
+    drop(fixture.tree.teardown());
+}
+
+/// A loop over a command quoting multi-byte text — the agent searching for
+/// an em dash, say — through the production path: the session's loop
+/// detector concludes a `command_loop`, and the monitor builds the loop's
+/// feedback, whose display text cuts the command after 47 characters (where
+/// `ah-loop-detector` used to slice `&command[..47]`).
+///
+/// The loop is published, and the session survives with no panic.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_a_loop_over_a_multi_byte_command_does_not_end_the_session() {
+    let test = "multi_byte_command_loop";
+    let mut fixture = Fixture::new(test);
+    let mut log = TestLog::new(test);
+    let session_id = format!("ses_{test}");
+    let store = prepare_session_database(&fixture.ah_home, &session_id).await;
+    let config = write_quiet_config(
+        &fixture,
+        "\n[anti_halting.loop_detector]\n\
+         enabled = true\n\
+         window_size = 20\n\
+         command_repeat_threshold = 2\n\
+         min_diff_percent = 5\n",
+    );
+
+    // The monitor describes the command by its argv: `bash -c '<script>'`
+    // (argv[0] set with `exec -a`), so the script's em dashes start at byte
+    // 27 and the feedback's cut after 47 bytes lands inside one.
+    let script = format!("sleep 1; exit 1 # {}", "—".repeat(20));
+    let described = format!("bash -c '{script}'");
+    assert!(
+        !described.is_char_boundary(47),
+        "the test's command straddles byte 47: {described}"
+    );
+    let agent = fixture.dir().join("agent.sh");
+    std::fs::write(
+        &agent,
+        format!(
+            "set -u\n\
+             (exec -a bash \"$BASH\" -c '{script}') || true\n\
+             (exec -a bash \"$BASH\" -c '{script}') || true\n\
+             sleep 3\n\
+             : > \"$AGENT_DONE\"\n"
+        ),
+    )
+    .expect("write the stand-in agent");
+
+    let recorded = record_to_the_end(&mut fixture, &session_id, &config, &agent).await;
+    let queue = queue_events(&store, &session_id).await;
+    log.line(format!("queue: {queue:#?}"));
+    recorded.assert_the_session_survived(&log);
+    assert!(
+        queue.iter().any(|event| event.kind.as_str() == "loop.detected"),
+        "the loop was concluded: {}",
+        recorded.diagnostics(&log)
+    );
+    drop(fixture.tree.teardown());
+}
+
+// ---------------------------------------------------------------------------
 // Agent Notification Channel M11 phase 2b: the `auto_background` takeover
 // through the real recorder, the real command-trace shim and the real
 // `ah-command-relay` transport, against stand-in harnesses that spawn, wait

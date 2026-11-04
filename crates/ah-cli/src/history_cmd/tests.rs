@@ -18,6 +18,7 @@ use super::client::{path_segment, query_string, session_credentials_from};
 use super::*;
 
 #[test]
+#[serial_test::parallel(env)]
 fn a_session_token_without_a_listener_fails_closed() {
     assert!(session_credentials_from(None, None).expect("outside").is_none());
     assert!(session_credentials_from(Some("  ".into()), None).expect("blank").is_none());
@@ -49,6 +50,7 @@ fn a_session_token_without_a_listener_fails_closed() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn ids_and_queries_are_encoded() {
     assert_eq!(
         path_segment("gemini:alice@example.com:c 1/../x?y#z"),
@@ -69,6 +71,7 @@ fn ids_and_queries_are_encoded() {
 /// every source the caller may read; the service is the platform and the
 /// browser profile a participant.
 #[test]
+#[serial_test::parallel(env)]
 fn the_chat_history_view_maps_onto_history_filters() {
     let filter = chat_history_filter("chat", Some("chatgpt"), Some("alice@example.com"));
     assert_eq!(filter.sources, ["llm-chat-history"]);
@@ -155,6 +158,7 @@ fn fixture_message(id: &str, role: HistoryAuthorRole, body: &str) -> HistoryMess
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn renderings_are_markdown_documents() {
     let mut answer = fixture_message("1", HistoryAuthorRole::Llm, "Use **zstd** first.");
     answer.attachments.push(HistoryAttachment {
@@ -228,16 +232,25 @@ fn renderings_are_markdown_documents() {
 }
 
 #[test]
-fn the_mcp_tools_are_the_four_history_operations() {
+#[serial_test::parallel(env)]
+fn the_mcp_tools_are_the_five_history_operations() {
     let tools = mcp::tool_definitions();
     let names: Vec<&str> = tools.iter().filter_map(|tool| tool["name"].as_str()).collect();
+    // Five since SDS17 added `screen_activity_search`. `mcp.rs`'s own module
+    // documentation was updated with it ("five tools: ... and (SDS17)
+    // `screen_activity_search`") and this guard was not, so it failed on
+    // `Rust tests | aarch64-darwin` reporting the real surface as the wrong
+    // one. The list stays exhaustive and ordered on purpose: that is what
+    // catches a SIXTH tool appearing without a decision, which is the thing
+    // this test is for.
     assert_eq!(
         names,
         [
             "history_list_sources",
             "history_search",
             "history_get_conversation",
-            "history_get_thread"
+            "history_get_thread",
+            "screen_activity_search"
         ]
     );
     for tool in &tools {

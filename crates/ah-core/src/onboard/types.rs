@@ -128,10 +128,13 @@ impl OnboardingState {
         })
     }
 
-    /// Persist user selections to the configuration file.
-    pub fn persist_selections(&self, selections: &UserSelections) -> anyhow::Result<()> {
-        super::persist_selections(selections)?;
-        Ok(())
+    /// Persist user selections to the configuration file. A selection a pin
+    /// covers is not written; it is reported in the result.
+    pub fn persist_selections(
+        &self,
+        selections: &UserSelections,
+    ) -> anyhow::Result<super::config::PersistedSelections> {
+        Ok(super::persist_selections(selections)?)
     }
 
     /// Detect macOS-specific system state: daemon, CLI symlink, and FSKit extension.

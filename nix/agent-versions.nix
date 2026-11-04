@@ -5,7 +5,18 @@
 # compatibility window. Refresh this file from the vendor release APIs whenever
 # scripts/discover-agent-versions.py reports a new release.
 {
-  claude-code-default = "2.1.272";
+  # The oldest Claude Code the current Anthropic models accept. The API
+  # rejects an older client outright: on claude-opus-5-5, 2.1.272 got
+  # "API Error: 400 Claude Code 2.1.272 does not support this model; version
+  # 2.1.280 or newer is required" (fleet, 2026-11-02). The dev shell puts
+  # `claude-code-default` ahead of the user's own `claude` on PATH and every
+  # packaged claude-agent-acp adapter wraps it, so a default below this floor
+  # breaks every session that picks it up. Raise the floor when a newer model
+  # raises it; `checks.<system>.claude-code-default-floor` and the assertion
+  # on `claude-code-default-package` (nix/package-sets/tools.nix) refuse a
+  # default below it. Not touched by scripts/update-agent-versions.py.
+  claude-code-minimum = "2.1.280";
+  claude-code-default = "2.1.300";
   claude-code = [
     "2.1.140"
     "2.1.141"
@@ -17,36 +28,6 @@
     "2.1.147"
     "2.1.148"
     "2.1.149"
-    "2.1.221"
-    "2.1.222"
-    "2.1.223"
-    "2.1.224"
-    "2.1.225"
-    "2.1.226"
-    "2.1.227"
-    "2.1.228"
-    "2.1.229"
-    "2.1.231"
-    "2.1.232"
-    "2.1.233"
-    "2.1.234"
-    "2.1.235"
-    "2.1.236"
-    "2.1.237"
-    "2.1.238"
-    "2.1.239"
-    "2.1.240"
-    "2.1.241"
-    "2.1.245"
-    "2.1.246"
-    "2.1.247"
-    "2.1.248"
-    "2.1.250"
-    "2.1.251"
-    "2.1.252"
-    "2.1.257"
-    "2.1.258"
-    "2.1.259"
     "2.1.260"
     "2.1.261"
     "2.1.263"
@@ -71,6 +52,32 @@
     "2.1.284"
     "2.1.285"
     "2.1.286"
+    "2.1.287"
+    "2.1.288"
+    "2.1.289"
+    "2.1.290"
+    "2.1.291"
+    "2.1.292"
+    "2.1.293"
+    "2.1.294"
+    "2.1.295"
+    "2.1.296"
+    "2.1.299"
+    "2.1.300"
+    "2.1.301"
+    "2.1.302"
+    "2.1.303"
+    "2.1.304"
+    "2.1.305"
+    "2.1.306"
+    "2.1.307"
+    "2.1.308"
+    "2.1.309"
+    "2.1.310"
+    "2.1.311"
+    "2.1.312"
+    "2.1.314"
+    "2.1.316"
   ];
 
   claude-code-sha256 = {
@@ -133,186 +140,6 @@
       "darwin-x64" = "666a20a19d0119ced88dd386c3503700ee14f508c7ce3b0047277256a420226d";
       "linux-arm64" = "ab11cb6a2c43ef2dd1e68244b2dd470af07de163419a8b073a9b0e157ef64fc3";
       "linux-x64" = "2959c02a605a616fb39cfa23e2f76356b254699dfdd5e5e838fcfb0414e48984";
-    };
-    "2.1.221" = {
-      "darwin-arm64" = "7a181f36ed0fc4fbac6cee4ecf2b615eff93d8b434221fff5d7c878dc5ebf380";
-      "darwin-x64" = "f408b9f7e46439f6e34a3687ff67433fc6bc189f40220ce4f0a1e829e58f0a52";
-      "linux-arm64" = "d3c59d6bcc4adcf4cd85abca3bc13fa1131a34cb32f982bdf030d83a3b11e700";
-      "linux-x64" = "60db8e88d42c24b5199c92cfd56ec88370c510c3789c6f364af748354f087ada";
-    };
-    "2.1.222" = {
-      "darwin-arm64" = "c66a6cc6fa2e8145bb1a6e77831f2caf4b83690ff04650500dfa6e2c05ca997c";
-      "darwin-x64" = "36bfc6482a25730dbb1cee72589e522c66c45a4dc9ebfdd8a76a8113b01b6188";
-      "linux-arm64" = "a04be0a8d7fe0259571ab7411d51d85658d71a4a26ce62b60c908290372e6016";
-      "linux-x64" = "10caae8f22b915c26bfff0e013a4d45608c4f1ae287583626569156f447730e5";
-    };
-    "2.1.223" = {
-      "darwin-arm64" = "fcbe0b8d47570c501302dd1ad31cc26ac2810f022c45fa253936a6961dee32bf";
-      "darwin-x64" = "350e657428a6d34f7cf71f6738c5ebb6a1952ccb12fc1747f64297e065b1846f";
-      "linux-arm64" = "60e83d8db0e894d0e54413e5e7daa256d180db660f51e139a51b614fc30cf3ac";
-      "linux-x64" = "98226474f802e3094d6a86c5ade8883c16206d0fcb5c400b7401c800063e99d7";
-    };
-    "2.1.224" = {
-      "darwin-arm64" = "391df9d2ab04e4cf32199335720ac7715a582e91eaecfd4d2198a16f57ea59b3";
-      "darwin-x64" = "7ae17a768a7270c7bd6c5484587c3c650dff425b4beeeb03addc1f2a4a7d702a";
-      "linux-arm64" = "3e50836e227868746273653e0f8115cf5fc9cb34a081847c6040c81d80812c33";
-      "linux-x64" = "a2b5add7dc4bcd8eaa029f4e8bdac4df7769b4073698db7989d206baf9419c2d";
-    };
-    "2.1.225" = {
-      "darwin-arm64" = "08d6e85dd2b80883bb8da93cbeae3dc79b4704d6b84a05d614bf1ff4a5155b69";
-      "darwin-x64" = "0065d7155f83a3a5b0e0153ca3b70ad902b33dc06747c8b4e4d0bad58c6e0ec5";
-      "linux-arm64" = "209d4279c0a3dbb48bee6017d99430269ec6aba59cd8735b1fda0f9664139a45";
-      "linux-x64" = "0a3be8d18cb0f5357d38ce2d588601753a60b44cc9c622579ed8b8405dee231e";
-    };
-    "2.1.226" = {
-      "darwin-arm64" = "013a1cf17df5ff1dcc189d5d6fd3fdd5f097ddc3cd41aa9992e99805574febbe";
-      "darwin-x64" = "773b095876f13ddb8336bfae202a57c62e358b1882746f1d55e3680601a32c59";
-      "linux-arm64" = "feb715ee066d02a400c9d83941592f11c8e8fa6628c1e3c14262bc529f950498";
-      "linux-x64" = "4e9bec1177ce9690e8bd988b710ac24105e70da428dd094c5adcbbe786a55555";
-    };
-    "2.1.227" = {
-      "darwin-arm64" = "7432511ba3be818e01f23f6eef8630d214a8b618451e188c3c7d61a987eef6c7";
-      "darwin-x64" = "14484fb9a0480b6b638230685a7d9a248a5339b384a162e0df127e4a4a07249b";
-      "linux-arm64" = "db47335532cbcab67a4b3ab16d8f3f77976bf85d53c7d79f8296538aa22bfce6";
-      "linux-x64" = "6832dc3f1797b890b71116e5f2dbbf9a83fd3d0498c235b4b0f9cd0e6e499ad6";
-    };
-    "2.1.228" = {
-      "darwin-arm64" = "43484b1352cef03a08346f36ef0437755b1aad646ab9313ce187857b794b7247";
-      "darwin-x64" = "7852f1ae0efb64d46d77a57d8852daddc4a6ffb58aeda6267bd3f3428adc09b3";
-      "linux-arm64" = "2664006219497bf7021ac43156519cd42eda64ceb2a66f434ecab83e7831f942";
-      "linux-x64" = "d535985e6941a3eb00179ccd7f52ceb0c6623a0305a518ebc4e6514f84a94c99";
-    };
-    "2.1.229" = {
-      "darwin-arm64" = "d732f0ba0a539c58c2ffcaef06ed03b4e523726f0cb6cc27b3a5b7e7ae0a7a21";
-      "darwin-x64" = "1cb62183e9f89ea21eb4950b84896fa7101182c7dfcbbe92e7a293f0b20ba541";
-      "linux-arm64" = "ba53130acbda3ddb00b3dd5641f11733867f5d837a258b7e6ccef4927cc1a509";
-      "linux-x64" = "200338139a3df04a9ad22233837d1fb53fb6dffa21cd82e47559bfaa115acc1b";
-    };
-    "2.1.231" = {
-      "darwin-arm64" = "ba790279cab6ef77b713864d4bf5f764fcea87d3a3eb7591a41f741e45212b5c";
-      "darwin-x64" = "7c7c6179f55c985409af4c31603d19b9b64af4759d016f86b99bfbdb29042a90";
-      "linux-arm64" = "4ee7c484b11dece6521aa2173a19ea913428c1c78599186d62559d2d2aef4e32";
-      "linux-x64" = "47a01daebf794f6c86c13d1875ad6e5be0627029ad8600731161f24018ecde5b";
-    };
-    "2.1.232" = {
-      "darwin-arm64" = "7b39c1588df919d001dea3ffd5651adb682f2451b5a0e18d42d4233296b53cc7";
-      "darwin-x64" = "aa3d606d7bf0ea9739a6d0de11810e72a662e7a4e5061d67ee7f8bc47c8890f9";
-      "linux-arm64" = "20797ebc644dfc47a69865c46d5cf702c7dbedd48d4268063b8828ebd55b39d0";
-      "linux-x64" = "61d23f8749136907d586d5b11831ea8a5234d4c1dea40a5e55c33b52e204c6d1";
-    };
-    "2.1.233" = {
-      "darwin-arm64" = "bc466b6cde63edafc773f471a1fb98787fabb31f52240c8616ce7e1f587b212d";
-      "darwin-x64" = "8b3ae18df411098ce55705c4bb151e9c97e34df55fe379c7b6b3122a69f0ea74";
-      "linux-arm64" = "42df1841f74e9b2ac13f2c1a2a820ef6b9ac5b2efb8646bb25c9a92b8bd69194";
-      "linux-x64" = "55d281096f57d411ebbdd94dbf5e9ff3accb7c05713e37348c2c11d4b83bf9d9";
-    };
-    "2.1.234" = {
-      "darwin-arm64" = "08d8700313697cbe730a25420c908a299ce52d56f0eb2cf4fac94cab5109bc57";
-      "darwin-x64" = "1a7b2e8948609f1f732a6498cd17b805b5c5187d74a99adc61ebaa5a29efc34c";
-      "linux-arm64" = "24adda673591cd8345b03ec8245915bb151a259a1ebc3ef23649b57ba944aaa2";
-      "linux-x64" = "3473601ea695d5bf769c5b202844d4cb4fbf723ae995450fcb6973204775c84a";
-    };
-    "2.1.235" = {
-      "darwin-arm64" = "83b8f806f6f2eea316cfe246628e6c23374711d868f1fd0409db551b877b7748";
-      "darwin-x64" = "325a2dbc166ba8361a913ce588dce4a236789502060239acea52072bb51a54f1";
-      "linux-arm64" = "cff9592faa292db0f6ac21874f151b8c3d44e23bf0ab9fd1bcca95edc3469549";
-      "linux-x64" = "bfcf0ae2dbf94b2b6a106074aabf3938b9a10889c3b678e4cb5a00c03274d5d5";
-    };
-    "2.1.236" = {
-      "darwin-arm64" = "6bc4ba992d2786cbf0237c4453ca53c1fdf0c3b3d83ffa0025c0d8190ed27848";
-      "darwin-x64" = "3ce6a8e016fcae45ad3f2dc78f1980600d3908c302355396a0d6bc17b5d43333";
-      "linux-arm64" = "c38d37deaf1643083326c48a6acc0afb09dada126e6bda77ef1a4410ae60ca12";
-      "linux-x64" = "6c8818fa22187aa555c242be4abbacc44d6b71a32ac9631ee7b2b5d12f51f752";
-    };
-    "2.1.237" = {
-      "darwin-arm64" = "338901351d4ff17495738c67fc3e12a32c1b506738ac5e012eb782d3d8b5be43";
-      "darwin-x64" = "9f00789754a7b95febc6d4e37a3b6523d4d9c4c2333a2ce4bd596ad82186224e";
-      "linux-arm64" = "a701cfb6bb4703abc6f3ce47508c878ca8158ebdbeacd5c35c7d510c7bc70177";
-      "linux-x64" = "73975167f0108693cf6fd6614994781657ebb8456ebef5d247458734abfb3916";
-    };
-    "2.1.238" = {
-      "darwin-arm64" = "1c196c456373b57818ae87df84aecee96cb659448c0d6a6bbb401ac5758431b2";
-      "darwin-x64" = "d10bc7bb1720435f8830aa3ee74085f09348d2b1a2a152bdee251b770d76cc73";
-      "linux-arm64" = "28d736120a6b14c5eae1ad1470e73371818c9c2fa41e0b3c7040207aa2d4edee";
-      "linux-x64" = "0933b286cf94e1b2504b35ac165ab76b8f822735d53371c56393988c23040d58";
-    };
-    "2.1.239" = {
-      "darwin-arm64" = "2b4f7aafdaa65bcc2335f56a4b276317837203f2c5587b1f2a17ca78ad14e36f";
-      "darwin-x64" = "17426fd63e66cb0dfaeae34763e1836855a444850f1256c4e94ae7d6d2280ba7";
-      "linux-arm64" = "66f202c9b52a13318aa7d55e180130fb95ced04af6dc46fd1ea823b598f35556";
-      "linux-x64" = "7de1b1576e2e0be73ce91c2b4dedf16a41058ea633b957a36fdc6044ddfc0f3c";
-    };
-    "2.1.240" = {
-      "darwin-arm64" = "8917e01c99ea0ce6ed887a1729a4cda693c758fe542747be71756987b145c772";
-      "darwin-x64" = "244a4aa164f81ad15502bc64db4653c0025d551ecbb197910ce243b3cba115a9";
-      "linux-arm64" = "72be65c43d1db48e91abbe65254037f29fb7887d846a3890dcd4890b00265493";
-      "linux-x64" = "1386169da77de19a655f07a86ab80f5775983a50eb0c9c27a7daf16e7320322d";
-    };
-    "2.1.241" = {
-      "darwin-arm64" = "1495eb7c42d3b4451f5f1cd38b6d498d22a4a38c802bc2be5c1cf1795e64820d";
-      "darwin-x64" = "cf01b8cace66485ef5b476f14d96f69af61194a38c3df8412a80eb8f1316c10d";
-      "linux-arm64" = "2db0cb893ebed8ef8aee46656da45bc6801fa2586293dae64abfa3ade894a2fe";
-      "linux-x64" = "0771bd866cff82b76581fc0499f6529e1a36845078f144f8c81dccb3bc7037b8";
-    };
-    "2.1.245" = {
-      "darwin-arm64" = "9f7c2260251765a18d0b35198669dacc1912f6e8129a3b01f6b58d93365ff1f1";
-      "darwin-x64" = "de044bb543e826352f31587a74356e1b2dae94dc1b9c960a362d9f07df96c2a7";
-      "linux-arm64" = "d0da299303d710a7cc5cdece9629958f5128ce1a727e15463c651ed5cf385c7f";
-      "linux-x64" = "16ad2b94deaf7b29abed966d981c9991a47af0420f5be8ed4a3f83bea9f678bc";
-    };
-    "2.1.246" = {
-      "darwin-arm64" = "7b09f01cb76a38e0e3a7c47c5d698d382162a5ff26538fc778683770caf9218b";
-      "darwin-x64" = "336625850986371487de7ece776d583f36cc3b3bc7178fcfbde3656d010289fb";
-      "linux-arm64" = "f98296e6e61c507589d1a973b262976b734700ec4e055cb64afdbf6d9a337db7";
-      "linux-x64" = "1a0a662dc1bb938eaec38545abce9a4a69113d7d7f7c5e1a553ea276617b906a";
-    };
-    "2.1.247" = {
-      "darwin-arm64" = "5086b9b64d8bb842e1f599cdd3767ab08c6b2266e462fcc5686ae4b019cca8f7";
-      "darwin-x64" = "162e65d7bf8735dbcdc75b0122dbb126d5704a00e682bbdfc413749188a20cfd";
-      "linux-arm64" = "a68bb633f85e4a0e73465952ea624cf18992c3fa4db615feeb942ffad57d082a";
-      "linux-x64" = "5fb321bf417ffc5cd4e3f36e7c9c7e029bf47aaa36d5621db979fcc5e6eabe15";
-    };
-    "2.1.248" = {
-      "darwin-arm64" = "a3f276daa51919f378bcd797d44f8e3d09653c2858123157d272de38952efeef";
-      "darwin-x64" = "35c21b09d049a4d040c511cd9f73de01df83aa1d4b35a43ae1353bde413b42bc";
-      "linux-arm64" = "76655a3731274f36236632b9acbcb9bef7055de20041c411b761856043fbc0df";
-      "linux-x64" = "3edee3cb054bd6823674fd60d5c0e442825b28ee8fbf815af2d16bf0de072e16";
-    };
-    "2.1.250" = {
-      "darwin-arm64" = "506d7362a9c625306044879a9d91d8f33bd2eef963681b56be3295db5fe3e34b";
-      "darwin-x64" = "c247e9bf78fca8a081c8a746811d9641f4c38e727c341d253f359ddab6870f45";
-      "linux-arm64" = "0f4ff542f895526499ce23d8752c64cbb2ceb05a32cf6a1c0d1e31d82b20643d";
-      "linux-x64" = "2be252a00ac56e704d7fbf7e5e9ef1243584093334a861945238a0c27e84bdac";
-    };
-    "2.1.251" = {
-      "darwin-arm64" = "625869b01e0050f260b2980fac248fd9cef9e462612bded4ec9d3d49ff8969a5";
-      "darwin-x64" = "44221d72a3f35772faa85ad9a36a678084a516f720e64b45e26eb9015315500b";
-      "linux-arm64" = "65445bd4dd042079cc3fa43791b561370a05c8599e8ec47580e25a81050abbdd";
-      "linux-x64" = "fd5f10ff0eb58daec04900466b143ea98aab50abf208a422bc008eaec13f61f7";
-    };
-    "2.1.252" = {
-      "darwin-arm64" = "b661c6a094fcc32656bf7c0071c5b45bf900b34d4f0a1ab3d78fd59aeba2c2c7";
-      "darwin-x64" = "cbd43893229d397ba09f5a5d71e39b45832b2b86b61a3e9a32bb79e9b4901878";
-      "linux-arm64" = "6c0b32eaa936954a0f4d4ad2595f8416af288d9b3cbaf19e3cdd9a95d7c8853e";
-      "linux-x64" = "a715a45105e593fc9808d035d77781f88480b9897975a9df41837f0c591bd4b3";
-    };
-    "2.1.257" = {
-      "darwin-arm64" = "64590d7d9d9c189d33fb3dfa58c5408eaf2a10fe556bd84155d95efaab46b60e";
-      "darwin-x64" = "8f90c000b1e265dcd92b12c6d9d13bb5d354c495e6ba15c56eb171002923d80b";
-      "linux-arm64" = "22f7d48f17193952c3c2d0b8bf2f31db2cd08fd5fb09a374fa321496b711d017";
-      "linux-x64" = "9a64bda9d8722a1fa05bef9a5961d07e0331b99597eda9e2f6a732f3a0ff7f05";
-    };
-    "2.1.258" = {
-      "darwin-arm64" = "b63136194160791c27cfa7b0403060d85eb0752991625fde8c09f9acacb17c78";
-      "darwin-x64" = "c857db5cd712865623bd61e806cf3f7e8e279c9e5c7c0af5eca06ca6717fc7fb";
-      "linux-arm64" = "43dc490af55262edcb3e9b1cb315de22cc09ccb08bd52a4c39bc5eabaa63100f";
-      "linux-x64" = "704f1334ac65d3e89e1c6c1d7663293ad786a6166afdb71b5075337df630f976";
-    };
-    "2.1.259" = {
-      "darwin-arm64" = "884baa38fe1a624be25c4a91568bf5a08b5cf4e7d7acf29b7760e3525d964898";
-      "darwin-x64" = "af8741cff0d3fb5c4b893c7cb3613bd21b28fa61cca45469d60b8e5e161eb9d8";
-      "linux-arm64" = "c6ff03c389ccdeae0f19e9dc32488eeba61fbef4796f531dbfba6c00f45040d0";
-      "linux-x64" = "f7dd62ae415378018cd21dd950eb3bac174ab085830304d3b8b098146bfd47b6";
     };
     "2.1.260" = {
       "darwin-arm64" = "3c269f66801028823e24a63ced9fdd3988cb86cf85fccd9f03f87e463b9d3e3c";
@@ -457,6 +284,162 @@
       "darwin-x64" = "53e6a936e89519d695230f9cc97943991286b72766674fba11bee845f0a7c047";
       "linux-arm64" = "0292fa22ac2fd43e16be9d0e511ddd8347280d6e0ebaca744ef5b27e05d8d0f8";
       "linux-x64" = "fe503f65c6289d59c23e5b21ae44f03583f997dd33a2cbfc75ab4f96fb8fc73f";
+    };
+    "2.1.287" = {
+      "darwin-arm64" = "6eab8333fe2121553100d8f40bfada384a3e989b94f947e18ba6677a6fcb41ea";
+      "darwin-x64" = "f1863213e4f55aaadc2e6ee617f934ada29930e5de4c5e5f8f9e34a0d594fdd7";
+      "linux-arm64" = "e4daf793d1e74fb0d9874dd09e98690bbfd7be515f78a87fd05b9e2b4bb33b03";
+      "linux-x64" = "3920489a5109cff5786a1a392c25277408ff22bc796d5edb9c16a60e5a1718f0";
+    };
+    "2.1.288" = {
+      "darwin-arm64" = "bbe93063f7a0879a1021b2891e5c9354e5b3b98433e32efe6750f7710afed750";
+      "darwin-x64" = "946acab03a55b60e2016e30964c48b96ef6673cb5da684383f4835da410eede0";
+      "linux-arm64" = "359ab6a058fcde9741dff54979a212fd134cdf8e8cfc2f8de02bc350b9e2b9d5";
+      "linux-x64" = "0298068b686e7fdbaf9402a7a587bb7f49c0b0e084de09f69145a0719207640c";
+    };
+    "2.1.289" = {
+      "darwin-arm64" = "03d66745e3bb69ec727d66023696f3820bc0a00a8a5ba725eb6706d0c67cbe69";
+      "darwin-x64" = "358aa0e31666c48b2340ad9fa4003436105086ca12e1ecd4c5266d18598c2f7f";
+      "linux-arm64" = "d100d5e41dcbee220c80d3a3099292e4b5a508b57cafd181856efedf29f84f28";
+      "linux-x64" = "a186b99e4a9c88366cd49df2f7dad56c61fc306ef0140b19ee64b7c42a8d1348";
+    };
+    "2.1.290" = {
+      "darwin-arm64" = "b8412a3826b2dc8ecb1c0605970c28dea28355de5faa740407dd881acdd40237";
+      "darwin-x64" = "c3b1cb200701ce02fd5000cad06cdfab9858773a03ffc9c6483a2f35eae0c358";
+      "linux-arm64" = "24c31a685e363190c165353f10b4e8434fd22647c1dd76eb6d2a05634eb60b95";
+      "linux-x64" = "ea38ee1a1f946eea9bc6e97fb912dbe71fc379b25cc605d91b308afa1ca08be7";
+    };
+    "2.1.291" = {
+      "darwin-arm64" = "9a1d2ed6bb4421e8fc80c892c0413f293be3ee50ae3d7dda1a7622197a056690";
+      "darwin-x64" = "223bf4de0e8f38cb254fc38f82fda09f9fcfd4e2aac62b59ef7e7f1960a45ddd";
+      "linux-arm64" = "c18473a04cc4f077435d5d9081f09ebea46e699eb2825cea64741c4bccb87647";
+      "linux-x64" = "078fad28d0297c9a25d306b635b2d8816c6839347520f29eb54ffea5d56142fb";
+    };
+    "2.1.292" = {
+      "darwin-arm64" = "97a01e5bc74a199e67189435d0331ea3a24eac2e07db4b76d9148c5b0386138f";
+      "darwin-x64" = "a9739a215728ce72435885fedb19d1317ee1ccec61e246fbfb3acaf01689c473";
+      "linux-arm64" = "24caa9e6ff13bf227049a2626f1c816fc895023050f0ec3b12dbf14d897367e0";
+      "linux-x64" = "a967e7b1d8b4e47ee421d5433027880347952b0c0857abf880e2c942a4ec93b3";
+    };
+    "2.1.293" = {
+      "darwin-arm64" = "4e21122a227857da1178aca3299700c1fd7f2b77c93f12e73c2c76db796a105e";
+      "darwin-x64" = "267af22d4eb187b8d65d1592e6fabf57b1df6c254913d5a6c5d8b956a02cd002";
+      "linux-arm64" = "a43629e888f0a7d96c5e8de62abf44852433a7ff2481574688db3e5b6399491f";
+      "linux-x64" = "8968405e26db478af44eabc4635ab5ca557057b702a54460a59c13e1b253e978";
+    };
+    "2.1.294" = {
+      "darwin-arm64" = "def0d15e64dd7d89621f88d28214f885b1c38b0ddd69762fb8593e34915d6d53";
+      "darwin-x64" = "b4f8a4a7a43b53ff1cd639d83bd070e8af8725d9cb51abd257a9c611ce6c7274";
+      "linux-arm64" = "e5d2df19f30a6d63bf11188121f7edb2775249b57352a69269509a4b1496e763";
+      "linux-x64" = "27122ca7b624f537546fbef35b80c66370d974ff258f3d9b10ac50bb8771f262";
+    };
+    "2.1.295" = {
+      "darwin-arm64" = "0116ee2e0a513900b633d9951367f18747686478e2b462805b8c31609f047f70";
+      "darwin-x64" = "a6066492288585a1ef5e482cb28ad22714ab12cd48e367c0cee988b00cff724c";
+      "linux-arm64" = "cfb9dc1332fb6f92a683f835823e91b3179a803398ca7852cd2381a3cb1dea3b";
+      "linux-x64" = "4503bfe11a6c7fcc1e0b39b5e0d347c04248f750b03b0977b3ad6b531fe6f358";
+    };
+    "2.1.296" = {
+      "darwin-arm64" = "c9b5341637becbd423ddffc5b254afb645682a3868cb708bbc6cc0e7bb419937";
+      "darwin-x64" = "a6bf4f30be241053a923f3820ad23c5991d2f5ac2935b3a8dd64da218d9cc603";
+      "linux-arm64" = "f1f6e96e0d8342b9dbf41d7e88255397a6a52ce3d8736ad6a4c6b59c9b62fefa";
+      "linux-x64" = "24972e3bc859fab2b46ed4c1e51f7d6130f06d3bd550811a114640de3370d0de";
+    };
+    "2.1.299" = {
+      "darwin-arm64" = "ba5ab7b8c195fa03ab8d5bf3915c76153b576a2c40e79a5c46e265e7ed9744b3";
+      "darwin-x64" = "099dcc53dabbbefabed8926dab25b0318775c175a7c87bb6ba6c54fde9f8ece2";
+      "linux-arm64" = "4cd5ab006b49dc12a247fed4dbc42a925ad1aea1e711d9aa24587d285ee87c2f";
+      "linux-x64" = "2d894a4b1bfaaa9aab72aeff7803e3c73bc2510f279a171f6b8f59f72d17d077";
+    };
+    "2.1.300" = {
+      "darwin-arm64" = "475517caa611e3318a2f298fa071287ec98955538df78c58f709ecc01e5ae2d3";
+      "darwin-x64" = "5824fc36863e70bbd070491bb9359e217d3f17b38c45697c085b31a3a67356b3";
+      "linux-arm64" = "ae2295ae2da156936bf5831ab01971ce924d0c9a0af174e28d96fffa8d5fa0a6";
+      "linux-x64" = "674deba0bba9aee479f4503c438b49303b6fdd304b9a471b14977aaec5215453";
+    };
+    "2.1.301" = {
+      "darwin-arm64" = "1f04c69e1c24e4d0a716a863af0aad8fc64d49a499334c29701f073700276b99";
+      "darwin-x64" = "3439427bfce962fddcf557c5a058ca914fa63e06fee894f8e12a3f10e04d1871";
+      "linux-arm64" = "1e119036a802d359ba5f9886428e031586e8796f7a858d5a8ee179ac7b8604f0";
+      "linux-x64" = "bc1aad9982c7b59c7d889ff92595d61cf46e0a6eae074cb551d932a989bcd222";
+    };
+    "2.1.302" = {
+      "darwin-arm64" = "5262ce9de86243fed0d21edc39b271555d56780d0112e2b194439fe1c6662d37";
+      "darwin-x64" = "b9a913114f42870ec8e38848c88c855d73f73187871ec2e1ad05bbe54029d9ac";
+      "linux-arm64" = "2bd4f4e5ed5cb09955b490098f745321cb5491e7ea8c752ba1e3bb010cdadb10";
+      "linux-x64" = "60d7eb7f12fbb28a52533fe8be5884097403562aa02dc73991a021c7067e29a5";
+    };
+    "2.1.303" = {
+      "darwin-arm64" = "d2da3b003dc08b88b7230469014fe3e1dc6fe94bc8f648e89b34175d30269370";
+      "darwin-x64" = "6c5d63b43568c5d60963d40f05b0087cb03ba44a90740d27adc505f4157806db";
+      "linux-arm64" = "f384f49826336d4ac0484ac6ac9d8d16f64d244d186ce227cbd7cc088c03315d";
+      "linux-x64" = "375988f457756524234695cf2d8f64ace99c5f68682e47ea24862a843c191450";
+    };
+    "2.1.304" = {
+      "darwin-arm64" = "b9ac5374839f14abf3f1f45610637c332b5daee5ce0d1634726cef87aab78e6a";
+      "darwin-x64" = "f2ae409b46b1bdc1dec7afa12c6a094ff64e7d4ca272ca09f69dd0080c846703";
+      "linux-arm64" = "c487117526509ab6d2ee6013e14f181faf68d6d6afe6bb0d4b2b4a9feca5ecb3";
+      "linux-x64" = "ea0f135784631619a7a409d07322ecec964f9cc4fd377508ed1ba3f141f27912";
+    };
+    "2.1.305" = {
+      "darwin-arm64" = "ea3ea3c08d2a9634a4651e687fcf900d410c489bce2b00f22bd7352b91ba704f";
+      "darwin-x64" = "af7ad8d6d8b1e49059988f6657d91bb8b9feac127bf8bec005c4c27d0093f153";
+      "linux-arm64" = "5265a60217e667b75e126e887b49ac0f168ad8bb13c605c3e3df528519876dc0";
+      "linux-x64" = "86cb722ab68348877dba7971e4d0c659919e05e6228c05e006e83da320e656ef";
+    };
+    "2.1.306" = {
+      "darwin-arm64" = "b5d795b7760032d79954b55a9cd1876dcf3a8dc9608fd6bb9f618593f69fd44b";
+      "darwin-x64" = "fc273f4caaeb11189bfed82251496728cf1e650563cb9b5f70d91ec6bec42c17";
+      "linux-arm64" = "77d257d5e8b8730ec61d5a4992a8eb65550aaf9589f464988aa1a9684338d801";
+      "linux-x64" = "520bc6c1f40af466bd03a278b5ae1af1a2938bc7de5b9e5cb15526da20d71cfe";
+    };
+    "2.1.307" = {
+      "darwin-arm64" = "5b113a7752119470f1da419cb0e608af3361cae25b614216b13022093958fb2a";
+      "darwin-x64" = "f569c691f072acf92d3e11ca46c8de34a267157f3c80f3a3e6b5267478f52dfe";
+      "linux-arm64" = "1c67968ab8410c9644e2f4867167a0dab1a8c6c9de9cc83fe78449e5ae8a3633";
+      "linux-x64" = "6021eb72d20d0682b720bdc63acd2a5cd2270895d1f10d9ca2a88cbfa7b9dd0e";
+    };
+    "2.1.308" = {
+      "darwin-arm64" = "ca923c86ac84b30574a82331a05b6e066c27477a926ceaffe46a845a33e4dd37";
+      "darwin-x64" = "9a0bc140f5fb06e6366624d770371ef290e6731d1e84c4def5daf4df946d1b59";
+      "linux-arm64" = "fdd22e6cbb734d580f5664c48df4294eeec850218ff07f186f9af30426396ee1";
+      "linux-x64" = "356733f185fa988e6bf3aa9a555269fdd167982a2e2a80d3c8a78037bb92ad58";
+    };
+    "2.1.309" = {
+      "darwin-arm64" = "5eadc0009cdcdbc0d06e58110d7b2baf88ced6088b1c33a60a21217fe410619c";
+      "darwin-x64" = "200e0d775ae55c040db3bb8db8de3e22efcddbd7e0abff5ab50dd10f6853425d";
+      "linux-arm64" = "9796dd26899337f687739a0b39a7353b639f062a3436a7b941fcf19a1b757a9b";
+      "linux-x64" = "4d704a8aecbe038affa3000f498ae17c1b4f753add8facb8764120affc99b658";
+    };
+    "2.1.310" = {
+      "darwin-arm64" = "ffb64331bc0ee1b69efb7c2c428bd3ab516bc31b75bf60886b356c97c1c25ffd";
+      "darwin-x64" = "28fdbed5a84ef7d4205b5751c7f021e79151c4e319c4a401e48fe6aae86bbb39";
+      "linux-arm64" = "9c64d9a7442436b65fcd7cc02c1aa0051bb5a7041e7788576ed3b5f29c447d54";
+      "linux-x64" = "b73676430af12f97316a798b8371f81d640f90a58bdcb8f3ce56a835bb47df56";
+    };
+    "2.1.311" = {
+      "darwin-arm64" = "85d8c08707fcfd1e78ffa0204eefbc6ec9e4fe22f375fb2767ef85d957ed3161";
+      "darwin-x64" = "d34e1cb82015b050471a97574aa6ea6f698ecf3a97a61c980961f43ad9f838f5";
+      "linux-arm64" = "2e2496c9a8065df93acb0fca2d341f59a6b8777649b2e025ab8c9bcd5eef61f3";
+      "linux-x64" = "86dc1fcc69498159eaf15f446613e847010f9036bfbbdffd4c49350be8489ada";
+    };
+    "2.1.312" = {
+      "darwin-arm64" = "6b5ec691195e551b02c41df9f7d723f4ea61eaa03c2df90acefe3736f1aeb620";
+      "darwin-x64" = "9534770e162cfd6e39301d9ab775affce214df032a68484085bdbab966a7f8cf";
+      "linux-arm64" = "dc4af28917455e009d26704b82a438353a06149e825b6cdf782908b2d28661f5";
+      "linux-x64" = "4f4178ce41d83e23341ebfbaecdbcf8ea6bf7baea0690025abe49eeec3a5d01d";
+    };
+    "2.1.314" = {
+      "darwin-arm64" = "21d6e7b9a6f07b4cfcb7df13760b3b72aa25e084e13a5354413382987ba832ed";
+      "darwin-x64" = "404779a308a358ecec8b25c8bccf0ce79a94cf261d12cb74065518d189c174f8";
+      "linux-arm64" = "a66c0a8f5d0c87a439953d797985192bbcbaefbce2e0d7b2eaa8df30ef0f3ef2";
+      "linux-x64" = "4487042b4c4f5d88d4568f68ae98aae0b1ffae58864cf57fb868641bc5f84594";
+    };
+    "2.1.316" = {
+      "darwin-arm64" = "64c327e92b2c5e0f78c0a980c5a518121e1f0d140ca771ca5dd4488d1a2dcb3f";
+      "darwin-x64" = "203d22fbafdab9f6b0cda962ec573e32ab970894c63b1dfb0409378f28b9c344";
+      "linux-arm64" = "55cdb8e162d190432696ea54010e0fca2e18d06fa7a7127fd563b9ffd4f22624";
+      "linux-x64" = "fd13c70000fec3f2116dfbcbb6121210b4a29328bf0e46210a59dd594a67d824";
     };
   };
 

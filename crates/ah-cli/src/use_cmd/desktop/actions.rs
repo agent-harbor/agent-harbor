@@ -469,8 +469,8 @@ pub(crate) fn build_key_actions_payload(combo: &str) -> serde_json::Value {
 /// The Linux path reports through the Appium session id; local-session runs
 /// have no such id, so they report `local` — the field stays populated so
 /// downstream JSON consumers do not have to special-case a platform.
-#[cfg(target_os = "macos")]
-fn report_local_ok(command: &str, json: bool, summary: &str) -> anyhow::Result<()> {
+/// Platform-neutral: the daemon-routed path reports through it on every platform.
+pub(crate) fn report_local_ok(command: &str, json: bool, summary: &str) -> anyhow::Result<()> {
     use ah_domain_types::desktop_protocol::DesktopResult;
 
     if json {
@@ -504,6 +504,28 @@ impl DoActionArgs {
         // verb through the binding and never falls back to the native path.
         if let Some(ga) = super::substrate::binding()? {
             return super::substrate::run_action(&ga, &self).await;
+        }
+        // GA7 / DMI-AREQ1: the daemon performs the accessibility action under its
+        // own grant. The value is typed text for the audit log, so only its
+        // length is recorded there.
+        if super::daemon_input::routed() {
+            super::daemon_input::perform(ah_core::desktop_input::DesktopOp::Action {
+                target: ah_core::desktop_input::Target {
+                    session: self.session.clone(),
+                    force_new: self.new_session,
+                    endpoint: self.endpoint.clone(),
+                },
+                app: self.app.clone(),
+                path: self.path.clone(),
+                action: self.action.clone(),
+                value: self.value.clone(),
+            })
+            .await?;
+            return report_local_ok(
+                "desktop_do_action",
+                self.json,
+                &format!("performed {} on {}", self.action, self.path),
+            );
         }
         #[cfg(target_os = "macos")]
         {
@@ -725,6 +747,24 @@ impl FocusArgs {
         if let Some(ga) = super::substrate::binding()? {
             return super::substrate::run_focus(&ga, &self).await;
         }
+        // GA7 / DMI-AREQ1: the daemon moves keyboard focus under its own grant.
+        if super::daemon_input::routed() {
+            super::daemon_input::perform(ah_core::desktop_input::DesktopOp::Focus {
+                target: ah_core::desktop_input::Target {
+                    session: self.session.clone(),
+                    force_new: self.new_session,
+                    endpoint: self.endpoint.clone(),
+                },
+                app: self.app.clone(),
+                path: self.path.clone(),
+            })
+            .await?;
+            return report_local_ok(
+                "desktop_focus",
+                self.json,
+                &format!("focused {}", self.path),
+            );
+        }
         #[cfg(target_os = "macos")]
         {
             super::provider::focus_element(
@@ -849,6 +889,16 @@ impl TypeArgs {
         if let Some(ga) = super::substrate::binding()? {
             return super::substrate::run_type(&ga, &self).await;
         }
+        // GA7 / DMI-AREQ1: the daemon types the text; only its length is ever
+        // written to the audit log.
+        if super::daemon_input::routed() {
+            let message = super::daemon_input::perform(ah_core::desktop_input::DesktopOp::Type {
+                text: self.text.clone(),
+                app: None,
+            })
+            .await?;
+            return report_local_ok("desktop_type", self.json, &message);
+        }
         #[cfg(target_os = "macos")]
         {
             super::provider::type_text(&self.text).await?;
@@ -965,6 +1015,15 @@ impl KeyArgs {
         // verb through the binding and never falls back to the native path.
         if let Some(ga) = super::substrate::binding()? {
             return super::substrate::run_key(&ga, &self).await;
+        }
+        // GA7 / DMI-AREQ1: the daemon presses the keys under Agent Harbor's grant.
+        if super::daemon_input::routed() {
+            let message = super::daemon_input::perform(ah_core::desktop_input::DesktopOp::Key {
+                combo: self.key.clone(),
+                app: None,
+            })
+            .await?;
+            return report_local_ok("desktop_key", self.json, &message);
         }
         #[cfg(target_os = "macos")]
         {

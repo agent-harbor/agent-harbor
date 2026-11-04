@@ -733,6 +733,80 @@ impl CodexSessionWatcher {
         }
     }
 
+    /// Whether `record`, one parsed rollout line, is a record Codex writes
+    /// that carries no conversation: a `session_meta` header, a record that
+    /// projects to no event by design ([`Self::no_event_reason`], such as the
+    /// injected instructions and environment context of a session that never
+    /// got a prompt), or one carried raw by design ([`Self::carried_reason`]).
+    ///
+    /// A file whose records are all of these is an empty Codex session, not a
+    /// file of the wrong kind (`specs/Native-Session-Migration.md` R2): this
+    /// is Codex's pinned record vocabulary, listed in
+    /// `docs/research/Codex-Session-File-Format.md` under "Records that
+    /// convert to no event". A record of a type the reader does not know, or
+    /// one it rejects, is not one of them, and neither is a record of the
+    /// user's input that projects to no event ([`Self::carries_user_input`]).
+    pub fn is_non_conversational_record(record: &serde_json::Value) -> bool {
+        match Self::project_value(0, "", record) {
+            Ok(projected) if projected.events.is_empty() => {
+                projected.no_event_reason.is_some() && !Self::carries_user_input(record)
+            }
+            Ok(projected) => {
+                projected
+                    .events
+                    .iter()
+                    .all(|event| matches!(event.entry_type, SessionEntryType::SessionHeader { .. }))
+                    || Self::carried_reason(record).is_some()
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Whether `record`, one parsed rollout line, holds input the user gave:
+    /// an `event_msg/user_message` (the UI copy of a prompt), or a user
+    /// `message` (a `response_item` payload, or an older bare line) that is
+    /// not made only of context Codex injected ([`InjectedFragment`]).
+    ///
+    /// Such a record may project to no event: the UI copy converts from the
+    /// `response_item` Codex persists before it
+    /// (`record_user_prompt_and_emit_turn_item`), and an image-only prompt
+    /// has no text. A rollout with no conversation event that holds one has
+    /// therefore lost or could not convert a prompt (the event without its
+    /// response item, or a prompt of images only), and is never an empty
+    /// session (`specs/Native-Session-Migration.md` R2).
+    pub fn carries_user_input(record: &serde_json::Value) -> bool {
+        let str_at = |value: &serde_json::Value, pointer: &str| {
+            value.pointer(pointer).and_then(serde_json::Value::as_str).map(str::to_owned)
+        };
+        let message = match str_at(record, "/type").as_deref() {
+            Some("event_msg") => {
+                return str_at(record, "/payload/type").as_deref() == Some("user_message");
+            }
+            Some("response_item") => record.get("payload"),
+            Some("message") => Some(record),
+            _ => None,
+        };
+        message.is_some_and(|message| {
+            Self::is_user_message(message) && !Self::is_injected_context_only(message)
+        })
+    }
+
+    /// Whether every item of a message's `content` is a text item that is an
+    /// [`InjectedFragment`] or blank, and one at least is a fragment: the
+    /// message holds nothing the user typed or attached.
+    fn is_injected_context_only(payload: &serde_json::Value) -> bool {
+        let is_context =
+            |text: &str| text.trim().is_empty() || InjectedFragment::of(text).is_some();
+        let items_are_context = match payload.get("content") {
+            Some(serde_json::Value::String(text)) => is_context(text),
+            Some(serde_json::Value::Array(items)) => items.iter().all(|item| {
+                item.get("text").and_then(serde_json::Value::as_str).is_some_and(is_context)
+            }),
+            _ => false,
+        };
+        items_are_context && Self::has_injected_fragment(payload)
+    }
+
     /// The `type` tags still read through [`CodexRolloutLine`]: the
     /// enveloped `message`, `local_shell_call`, `function_call` and
     /// `function_call_output` lines Agent Harbor's own older writers

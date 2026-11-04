@@ -298,6 +298,28 @@ fn make_private(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The name `path` would be retired under now ([`retired_name`]), for a
+/// handover journal, which records it **before** the rename
+/// (`specs/Vault-Account-Registry.md` § Handover keeps one holder and a
+/// recoverable copy, decision Q72, step D3).
+pub fn planned_retired_name(path: &Path, owner: CopyOwner) -> std::io::Result<PathBuf> {
+    retired_name(path, owner)
+}
+
+/// Rename `path` to `target`, a name [`planned_retired_name`] chose, with
+/// mode `0600`. Never deletes and never overwrites: an existing `target`
+/// fails the rename.
+pub fn retire_file_as(path: &Path, target: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(target).is_ok() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("the retired name {} is taken", target.display()),
+        ));
+    }
+    std::fs::rename(path, target)?;
+    make_private(target)
+}
+
 /// Retire one copy: rename `path` to its retired name ([`retired_name`])
 /// with mode `0600`. Never deletes.
 pub fn retire_file(path: &Path, owner: CopyOwner) -> std::io::Result<PathBuf> {
@@ -615,6 +637,39 @@ pub async fn retire_account_while_locked(
         if path.is_file() {
             renamed.push(retire_file(&path, CopyOwner::AgentHarbor)?);
         }
+    }
+    let _ = remove_journal(config, account).await;
+    let mut registry = load_registry(config).await?;
+    if let Some(entry) = registry
+        .accounts
+        .iter_mut()
+        .find(|entry| entry.name == account.name && entry.agent == account.agent)
+    {
+        entry.status = AccountStatus::Retired;
+        entry.holder = Some(holder);
+    }
+    save_registry(config, &registry).await?;
+    Ok(renamed)
+}
+
+/// [`retire_account_while_locked`] for a handover, whose journal recorded
+/// the name the key file is retired under before the rename (decision Q72,
+/// step D3): the plain key file is renamed to `retired_key_file`.
+pub async fn retire_account_while_locked_as(
+    config: &CredentialsConfig,
+    account: &Account,
+    holder: HolderRecord,
+    retired_key_file: &Path,
+) -> crate::Result<Vec<PathBuf>> {
+    let mut renamed = Vec::new();
+    let plain = credential_file_path(config, &account.name, &account.agent, false)?;
+    if plain.is_file() {
+        retire_file_as(&plain, retired_key_file)?;
+        renamed.push(retired_key_file.to_path_buf());
+    }
+    let encrypted = credential_file_path(config, &account.name, &account.agent, true)?;
+    if encrypted.is_file() {
+        renamed.push(retire_file(&encrypted, CopyOwner::AgentHarbor)?);
     }
     let _ = remove_journal(config, account).await;
     let mut registry = load_registry(config).await?;

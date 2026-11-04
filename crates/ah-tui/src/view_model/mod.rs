@@ -119,8 +119,8 @@ pub use repository_selector_model::{
 };
 pub use session_indicators::{DockEdge, ScrollIndicator, SessionIndicatorsViewModel};
 pub use session_viewer_model::{
-    DisplayItem, GutterConfig, GutterPosition, SessionViewerFocusState as RecorderFocusState,
-    SessionViewerMode, SessionViewerMouseAction, SessionViewerMsg as RecorderMsg,
+    DisplayItem, SessionViewerFocusState as RecorderFocusState, SessionViewerMode,
+    SessionViewerMouseAction, SessionViewerMsg as RecorderMsg,
     SessionViewerViewModel as RecorderViewModel, StatusBarViewModel as RecorderStatusBarViewModel,
 };
 pub use settings_dialog::{

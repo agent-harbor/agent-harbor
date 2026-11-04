@@ -1,0 +1,48 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Muse campaign M2 — the scenario LLM mock serves the real Muse Code binary.
+#
+# One user turn, two model steps: the mock answers the first inference request
+# with a call to Muse's native `read_file` tool (scenario `readFile`, mapped by
+# `map_muse_tool_call`; the Responses handler places it in the `muse`
+# namespace), Muse runs the tool for real against the invented `notes.txt` the
+# test writes, and the second request is answered with the scripted reply.
+# Under `muse serve` the reminder children's own requests are answered by the
+# player (`muse_reminder_decision_args`) and never consume these steps.
+#
+# `acp.models` is the model catalog the mock serves at `GET /muse-code/models`;
+# its first entry is the default model. All content is invented.
+#
+# Only the LLM is mocked: the Muse binary is real
+# (crates/llm-api-proxy/tests/scenario_tests.rs, Muse M2 tests).
+
+name: muse_simple_message
+description: 'Real Muse Code reads an invented file through a scripted read_file call, then replies with scripted text'
+tags: [e2e, muse, tool_call, file_read]
+
+server:
+  mode: mock
+
+acp:
+  models:
+    - modelId: muse-scenario-model
+      name: Muse Scenario Model
+
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Read notes.txt and tell me the code word it contains'
+
+  - agentToolUse:
+      toolName: readFile
+      toolCallId: muse-read-notes-1
+      args:
+        path: 'notes.txt'
+      result: 'The code word is periwinkle.'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'The code word in notes.txt is periwinkle.'

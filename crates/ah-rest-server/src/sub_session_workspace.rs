@@ -990,6 +990,7 @@ pub(crate) mod tests {
         assert_eq!(
             no_slot.env,
             vec![
+                ("AH_NOTIFY_SESSION_ID".to_string(), "ses_parent".to_string()),
                 (
                     "AH_SUPERVISOR_SESSION_ID".to_string(),
                     "ses_parent".to_string()

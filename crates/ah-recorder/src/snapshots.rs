@@ -40,10 +40,10 @@ pub struct Snapshot {
     pub column: ColumnIndex,
     /// Snapped indicator line, computed at render time.
     ///
-    /// When set, the `▶` gutter indicator is displayed at this line instead
-    /// of `line`. This is the blank line immediately before the next tool
-    /// marker (e.g. `⏺` for Claude Code), giving the indicator a visually
-    /// clean position rather than landing mid-output.
+    /// When set, the moment is placed at this line (where the viewer marks the
+    /// branch point) instead of `line`. This is the blank line immediately
+    /// before the next tool marker (e.g. `⏺` for Claude Code), giving it a
+    /// visually clean position rather than landing mid-output.
     ///
     /// Populated by `TerminalState::compute_indicator_lines()`. When `None`,
     /// falls back to `line`.

@@ -378,6 +378,12 @@ fn write_entry_file(path: &Path, contents: &str) -> Result<()> {
 /// Terminate detached host PIDs (SIGTERM, then SIGKILL) that this process does
 /// not own as children. Sentinel PIDs (`<= 1`) are skipped so we never signal
 /// init or a whole process group.
+///
+/// It only signals, never waits: a host this process started is owned by the
+/// reaper its provider's handle was handed to, and a `waitpid` here would race
+/// it; a host another process started is reaped by that process, or by `init`
+/// (`specs/Auto-Daemonization.md` § "Reaping what a long-lived process
+/// spawns").
 #[cfg(unix)]
 pub(crate) fn terminate_pids(pids: &[u32]) {
     let targets: Vec<u32> = pids.iter().copied().filter(|&pid| pid > 1).collect();
@@ -665,20 +671,19 @@ pub(crate) mod tests {
         }
     }
 
-    /// Whether a process *this* test process spawned has exited, waiting up to
-    /// two seconds for it to.
+    /// Whether a host *this* test process spawned and let go has exited and
+    /// been reaped, waiting up to two seconds for it to.
     ///
-    /// `kill(pid, 0)` is not usable for an own child: a terminated-but-unreaped
-    /// child is a zombie that `kill(pid, 0)` still reports as alive.
-    /// `waitpid(WNOHANG)` distinguishes the two, and reaps.
+    /// This never waits for the host itself: once `start_surface` lets a
+    /// provider go, the reaper its handle was handed to owns the host's pid,
+    /// and a `waitpid` here would race it (`specs/Auto-Daemonization.md` §
+    /// "Reaping what a long-lived process spawns"). `kill(pid, 0)` still
+    /// answers for an exited host that nothing reaped, which stays a zombie,
+    /// so this also fails when the reaping does.
     #[cfg(unix)]
     pub(crate) fn child_exited(pid: u32) -> bool {
         for _ in 0..100 {
-            let mut status: libc::c_int = 0;
-            // SAFETY: waitpid on a PID this process spawned; WNOHANG never blocks.
-            let reaped = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
-            // A negative return is ECHILD — already reaped, so also gone.
-            if reaped == pid as libc::pid_t || reaped < 0 {
+            if !super::super::rustdesk_provider::pid_alive(pid) {
                 return true;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));

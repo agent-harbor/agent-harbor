@@ -58,8 +58,8 @@ use ah_cli::session_file_cmd::{
     NativeSessionImportResult, SessionFileAgent, import_native_session_file_to_ahr_with,
 };
 use ah_cli::session_import::{
-    CONVERTER_VERSION, ConversionMode, IMPORT_EXTENSION_FIELD, ImportOptions, ParentRelation,
-    convert_native_session,
+    CONVERTER_VERSION, ConversionMode, EmptySession, IMPORT_EXTENSION_FIELD, ImportOptions,
+    ParentRelation, convert_native_session,
 };
 use ah_recorder::AhrReader;
 use ah_recorder::ahr_events::AhrEvent;
@@ -1637,6 +1637,305 @@ async fn antigravity_store_session_keeps_every_record() {
         },
     )
     .await;
+}
+
+// ---------------------------------------------------------------------------
+// FSA8: sessions with nothing to import
+// ---------------------------------------------------------------------------
+//
+// The FSA8 dry run over a real host reported 1,872 sessions `unconvertible`:
+// 1,863 Codex rollouts, 7 Claude Code transcripts, 1 Muse session and 1
+// AntiGravity trajectory store. Each held only records its agent writes for a
+// session that never got a prompt, or (AntiGravity) a trajectory with no
+// step. Native-Session-Migration.md R2 calls that an empty session: nothing
+// to import, and no failure. The fixtures below are each class's structural
+// signature, with synthetic content.
+
+/// The conversion of `input` is refused as an [`EmptySession`] of `agent`
+/// with `records` native records.
+async fn assert_empty_session(
+    log: &mut FailureLog,
+    input: &Path,
+    agent: SessionFileAgent,
+    records: u64,
+) {
+    let error = convert_native_session(input, &options(agent))
+        .await
+        .expect_err("a session with nothing to import converts to nothing");
+    log.note(&format!("{}: {error:#}", agent.as_str()));
+    let empty = error.downcast_ref::<EmptySession>().unwrap_or_else(|| {
+        panic!(
+            "an empty {} session, not a refusal: {error:#}",
+            agent.as_str()
+        )
+    });
+    assert_eq!(empty.agent, agent);
+    assert_eq!(empty.path, input);
+    assert_eq!(empty.native_records, records);
+}
+
+/// The conversion of `input` is refused, and not as an empty session: its
+/// records are not all ones the agent is known to write.
+async fn assert_refused_as_unknown(log: &mut FailureLog, input: &Path, agent: SessionFileAgent) {
+    let error = convert_native_session(input, &options(agent))
+        .await
+        .expect_err("a file of records the agent does not write is refused");
+    log.note(&format!("{} (refused): {error:#}", agent.as_str()));
+    assert!(error.downcast_ref::<EmptySession>().is_none(), "{error:#}");
+    assert!(
+        format!("{error:#}").contains("is this the right file"),
+        "{error:#}"
+    );
+}
+
+/// The three records of the Codex class: `session_meta` (`cli_version`
+/// 0.0.0, a build from source), then the injected `# AGENTS.md
+/// instructions` and `<environment_context>` messages, neither a prompt.
+fn codex_no_prompt_lines() -> Vec<String> {
+    let t = CODEX_TIMES;
+    let injected = |time: &str, text: &str| {
+        json!({"timestamp": time, "type": "response_item",
+               "payload": {"type": "message", "role": "user",
+                           "content": [{"type": "input_text", "text": text}]}})
+        .to_string()
+    };
+    vec![
+        codex_meta(
+            t[0],
+            CODEX_SESSION,
+            json!({"cli_version": "0.0.0", "source": "unknown", "instructions": "base"}),
+        ),
+        injected(
+            t[1],
+            "# AGENTS.md instructions for /synthetic/codex-work\n\n<INSTRUCTIONS>\nBe brief.\n</INSTRUCTIONS>",
+        ),
+        injected(
+            t[2],
+            "<environment_context>\n  <cwd>/synthetic/codex-work</cwd>\n  <shell>bash</shell>\n</environment_context>",
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn fsa8_codex_session_without_a_prompt_is_an_empty_session() {
+    let mut log = FailureLog::new(SUITE, "fsa8_codex_session_without_a_prompt");
+    let temp = TempDir::new().expect("temp dir");
+    let input = codex_rollout(temp.path(), CODEX_SESSION);
+
+    write_lines(&input, &codex_no_prompt_lines());
+    assert_empty_session(&mut log, &input, SessionFileAgent::Codex, 3).await;
+
+    // A record Codex carries raw by design (a turn boundary) keeps it empty.
+    let mut lines = codex_no_prompt_lines();
+    lines.push(
+        json!({"timestamp": CODEX_TIMES[3], "type": "event_msg",
+               "payload": {"type": "task_complete", "last_agent_message": null}})
+        .to_string(),
+    );
+    write_lines(&input, &lines);
+    assert_empty_session(&mut log, &input, SessionFileAgent::Codex, 4).await;
+
+    // A record of a type Codex is not known to write makes it suspect again.
+    let mut lines = codex_no_prompt_lines();
+    lines.push(
+        json!({"timestamp": CODEX_TIMES[3], "type": "fsa8_future_record",
+               "payload": {"marker": "UNKNOWN"}})
+        .to_string(),
+    );
+    write_lines(&input, &lines);
+    assert_refused_as_unknown(&mut log, &input, SessionFileAgent::Codex).await;
+
+    // So does a file without the `session_meta` header that names it.
+    write_lines(&input, &codex_no_prompt_lines()[1..]);
+    assert_refused_as_unknown(&mut log, &input, SessionFileAgent::Codex).await;
+
+    // The control: once a prompt follows, the same session converts.
+    let mut lines = codex_no_prompt_lines();
+    lines.push(
+        json!({"timestamp": CODEX_TIMES[3], "type": "response_item",
+               "payload": {"type": "message", "role": "user",
+                           "content": [{"type": "input_text", "text": "Open the PR."}]}})
+        .to_string(),
+    );
+    write_lines(&input, &lines);
+    let converted = convert_native_session(&input, &options(SessionFileAgent::Codex))
+        .await
+        .expect("a session with a prompt converts");
+    assert_eq!(converted.stats.mapped_events, 1, "the prompt");
+    assert_eq!(converted.provenance.agent_version.as_deref(), Some("0.0.0"));
+}
+
+/// No rollout that holds the user's input is an empty session, though the
+/// input may project to no event: the UI copy of a prompt whose
+/// `response_item` is missing, or a prompt of images only, is a prompt the
+/// conversion lost, so the file is refused for a person to look at. A prompt
+/// that only mentions an injected marker, or follows the injected context in
+/// the same message, is a prompt and converts.
+#[tokio::test]
+async fn fsa8_codex_rollout_holding_user_input_is_never_empty() {
+    let mut log = FailureLog::new(SUITE, "fsa8_codex_rollout_holding_user_input");
+    let temp = TempDir::new().expect("temp dir");
+    let input = codex_rollout(temp.path(), CODEX_SESSION);
+    let with = |record: Value| {
+        let mut lines = codex_no_prompt_lines();
+        lines.push(record.to_string());
+        lines
+    };
+    let user_message = |content: Value| {
+        json!({"timestamp": CODEX_TIMES[3], "type": "response_item",
+               "payload": {"type": "message", "role": "user", "content": content}})
+    };
+
+    // The UI copy of a prompt, without the response item it mirrors.
+    write_lines(
+        &input,
+        &with(json!({"timestamp": CODEX_TIMES[3], "type": "event_msg",
+                     "payload": {"type": "user_message", "message": "Open the PR.",
+                                 "images": []}})),
+    );
+    assert_refused_as_unknown(&mut log, &input, SessionFileAgent::Codex).await;
+
+    // A prompt of an image only, and its UI copy without text.
+    let mut lines = with(user_message(json!([
+        {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
+    ])));
+    lines.push(
+        json!({"timestamp": CODEX_TIMES[4], "type": "event_msg",
+               "payload": {"type": "user_message", "message": "",
+                           "images": ["data:image/png;base64,AAAA"]}})
+        .to_string(),
+    );
+    write_lines(&input, &lines);
+    assert_refused_as_unknown(&mut log, &input, SessionFileAgent::Codex).await;
+
+    // Prompts that look like injected context and are not: each converts.
+    for content in [
+        json!([{"type": "input_text", "text": "<environment_context> what is this block?"}]),
+        json!([
+            {"type": "input_text",
+             "text": "<environment_context>\n  <cwd>/synthetic/codex-work</cwd>\n</environment_context>"},
+            {"type": "input_text", "text": "Open the PR."}
+        ]),
+    ] {
+        write_lines(&input, &with(user_message(content.clone())));
+        let converted = convert_native_session(&input, &options(SessionFileAgent::Codex))
+            .await
+            .unwrap_or_else(|error| panic!("{content}: a prompt converts: {error:#}"));
+        assert_eq!(converted.stats.mapped_events, 1, "the prompt of {content}");
+    }
+}
+
+#[tokio::test]
+async fn fsa8_claude_code_transcript_of_state_records_is_an_empty_session() {
+    let mut log = FailureLog::new(SUITE, "fsa8_claude_code_state_records");
+    let temp = TempDir::new().expect("temp dir");
+    let input = temp.path().join(format!("projects/-synthetic/{CLAUDE_SESSION}.jsonl"));
+    // The class's signature: `mode`, `permission-mode`, two `system`
+    // records (`informational`, `local_command`), `file-history-snapshot`,
+    // two `cost-state` and `last-prompt`.
+    let lines = vec![
+        json!({"type": "mode", "mode": "default", "sessionId": CLAUDE_SESSION}).to_string(),
+        json!({"type": "permission-mode", "permissionMode": "default",
+               "sessionId": CLAUDE_SESSION})
+        .to_string(),
+        claude_record(
+            json!({"type": "system", "subtype": "informational", "content": "note",
+                             "level": "info", "isMeta": false, "uuid": "s1",
+                             "timestamp": CLAUDE_TIMES[0]}),
+        ),
+        claude_record(json!({"type": "system", "subtype": "local_command",
+                             "content": "<command-name>/model</command-name>",
+                             "level": "info", "isMeta": false, "uuid": "s2",
+                             "timestamp": CLAUDE_TIMES[1]})),
+        json!({"type": "file-history-snapshot", "messageId": "m1", "isSnapshotUpdate": false,
+               "snapshot": {"messageId": "m1", "trackedFileBackups": {},
+                            "timestamp": CLAUDE_TIMES[1]}})
+        .to_string(),
+        json!({"type": "cost-state", "sessionId": CLAUDE_SESSION, "totalCostUSD": 0}).to_string(),
+        json!({"type": "cost-state", "sessionId": CLAUDE_SESSION, "totalCostUSD": 0}).to_string(),
+        json!({"type": "last-prompt", "leafUuid": "s2", "sessionId": CLAUDE_SESSION}).to_string(),
+    ];
+    write_lines(&input, &lines);
+    assert_empty_session(&mut log, &input, SessionFileAgent::ClaudeCode, 8).await;
+
+    let mut foreign = lines;
+    foreign.push(json!({"type": "launched", "agentId": "a1"}).to_string());
+    write_lines(&input, &foreign);
+    assert_refused_as_unknown(&mut log, &input, SessionFileAgent::ClaudeCode).await;
+}
+
+/// A Muse record envelope (`docs/research/Muse-Session-File-Format.md`).
+fn muse_record(sequence: u64, payload_type: &str, payload: Value) -> String {
+    json!({"schema_version": 1, "id": format!("rec-{sequence}"), "sequence": sequence,
+           "record_type": "event", "payload_type": payload_type, "payload_schema_version": 1,
+           "payload": payload, "durability": "durable", "causation_id": null,
+           "recorded_at": 1_790_000_000_000_u64 + sequence,
+           "stream": {"kind": "session", "id": "0d000000-0000-4000-8000-000000000001"}})
+    .to_string()
+}
+
+#[tokio::test]
+async fn fsa8_muse_session_without_a_turn_is_an_empty_session() {
+    let mut log = FailureLog::new(SUITE, "fsa8_muse_session_without_a_turn");
+    let temp = TempDir::new().expect("temp dir");
+    let input = temp
+        .path()
+        .join("muse/sessions/2026/01/05/0d000000-0000-4000-8000-000000000001/session.jsonl");
+    // A transaction frame of the two permission records, then the session's
+    // metadata, lifecycle, naming and task records, and no `run` event.
+    let child = |index: u64, payload_type: &str| json!({"child_index": index, "record_json": muse_record(index, payload_type, json!({}))});
+    let frame = json!({"retained_frame": "session_permission_transaction",
+                       "transaction_id": "t1", "frame_schema_version": 1,
+                       "outer_log_ordinal": 0, "content_sha256": "0",
+                       "children": [child(0, "runtime.session.permission_format_declared"),
+                                    child(1, "runtime.session.permission_profile_committed")]})
+    .to_string();
+    let lines = vec![
+        frame,
+        muse_record(
+            2,
+            "runtime.session.metadata",
+            json!({"kind": "metadata", "record": {"workspace_root": "/synthetic/muse-work"}}),
+        ),
+        muse_record(
+            3,
+            "session.opened.observed",
+            json!({"kind": "session_opened"}),
+        ),
+        muse_record(
+            4,
+            "runtime.session",
+            json!({"kind": "agent_tree_initialized"}),
+        ),
+        muse_record(5, "runtime.command_intake.session_name.received", json!({})),
+        muse_record(6, "runtime.session.task", json!({"state": "proposed"})),
+        muse_record(7, "session.name.changed", json!({"name": "synthetic-name"})),
+        muse_record(8, "session.end", json!({"kind": "session_end"})),
+    ];
+    write_lines(&input, &lines);
+    // The reader hands on one event, the header: the native records of a
+    // reader conversion are the events it hands on.
+    assert_empty_session(&mut log, &input, SessionFileAgent::Muse, 1).await;
+
+    let mut foreign = lines;
+    foreign.push(muse_record(9, "fsa8.future.record", json!({})));
+    write_lines(&input, &foreign);
+    let error = convert_native_session(&input, &options(SessionFileAgent::Muse))
+        .await
+        .expect_err("a record Muse does not write is carried raw, with no conversation");
+    log.note(&format!("muse (refused): {error:#}"));
+    assert!(error.downcast_ref::<EmptySession>().is_none(), "{error:#}");
+}
+
+#[tokio::test]
+async fn fsa8_antigravity_trajectory_without_a_step_is_an_empty_session() {
+    use ah_agents::agy_session::trajectory::fixture::write_database;
+    let mut log = FailureLog::new(SUITE, "fsa8_antigravity_trajectory_without_a_step");
+    let temp = TempDir::new().expect("temp dir");
+    let id = "0c000000-0000-4000-8000-0000000000f8";
+    let input = temp.path().join(format!(".gemini/antigravity-cli/conversations/{id}.db"));
+    write_database(&input, id, &[]);
+    assert_empty_session(&mut log, &input, SessionFileAgent::AntiGravity, 0).await;
 }
 
 // ---------------------------------------------------------------------------

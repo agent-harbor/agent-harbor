@@ -405,6 +405,17 @@ consume them through the binding, in `crates/ah-screen-activity`:
 - **Pixel window detection** (`detect_windows`): `vision-windows`, with its
   image-pixel boxes mapped to desktop coordinates through the capture's
   `ImageRef` (`desktop = origin + image / scale`).
+- **Accessibility snapshot** (SDS15, `ah desktop snapshot`): `windows`,
+  `tree --window <id>` (with a deadline), `screenshot --window <id>` and
+  `ocr --image` through `GuiAssertSource`, with every exclusion applied in
+  Agent Harbor before the result leaves the building block; the live forms of
+  change and window detection run over its redacted frames
+  (`RedactedChangeDetector`, `detect_windows_redacted`)
+  ([Screen-Activity-Archive.md § Capture building blocks as implemented (SDS15)](../Screen-Activity-Archive.md#capture-building-blocks-as-implemented-sds15)).
+  GuiAssert writes captures to a path, so the building blocks stage them only
+  in a memory-backed directory and point GuiAssert's `TMPDIR` there. The
+  contract's `Window` has no capture-protection field
+  ([issue](../../issues/2026-10-27-guiassert-contract-has-no-capture-protection.org)).
 
 The threshold, the keyframe rule and the coordinate mapping are Agent Harbor
 policy; every pixel computation is GuiAssert's. Agent Harbor has no native

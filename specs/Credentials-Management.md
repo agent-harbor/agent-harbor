@@ -34,7 +34,7 @@ projection**. The credential _lifecycle-automation_ initiative builds on it:
   [coverage audit](Remote-LLM-Proxy-Coverage.md) lists the gaps.
 - [Vault-Account-Registry.md](Vault-Account-Registry.md) — the approved design that makes the
   vault the one registry of every account, held logins included
-  ([§ Vault Account Registry](#vault-account-registry), `VAR-AREQ1`), and its proposed revision
+  ([§ Vault Account Registry](#vault-account-registry), `VAR-AREQ1`), and its revision
   [Vault-Account-Credentials.md](Vault-Account-Credentials.md), which lists each account with the
   credentials minted in it so several devices can use one account (`VAR-AREQ2`).
 - [Account-Selection-Test-Strategy.md](Account-Selection-Test-Strategy.md) - the proposed test strategy for
@@ -71,7 +71,9 @@ Where `{config-dir}` follows Agent Harbor's user configuration directory in the[
 
 ### Account Metadata
 
-The `accounts.toml` file maintains account registry with user-friendly names, automatically derived aliases, and per-account encryption settings. Account uniqueness is determined by the (name, agent) pair, allowing the same name to be reused across different agents:
+The `accounts.toml` file maintains account registry with user-friendly names, automatically derived aliases, and per-account encryption settings. Account uniqueness is determined by the (name, agent) pair, allowing the same name to be reused across different agents.
+
+Agent Harbor rewrites `accounts.toml` whenever the registry changes (`add`, `remove`, `set`, custody changes, and, since the vault became the account registry (VAR-AREQ1, [Vault-Account-Credentials.md § Local registry](Vault-Account-Credentials.md#local-registry)), every `sync`, `push` or `pull` that changes the device's view of the vault: the `[[accounts.credentials]]` and `[accounts.vault]` tables). A rewrite keeps every value but not comments or hand-made layout, so a setting written by hand (a holder record, `models`, policy weights) must be a key, not a comment.
 
 ```toml
 [[accounts]]
@@ -336,6 +338,33 @@ temporary acquisition HOME and stores the result in the credential registry. The
 profile remains AH-owned persistent state so future re-auth attempts can reuse cookies and only
 surface interactive login when the provider actually requires it.
 
+**The kind is preserved.** `reauth` chooses its acquirer by the credential kind the account holds
+([Credential-Automation.md](Credential-Automation.md), "Credential Kinds and Multi-Executor Sync
+Strategy"), not only by its agent, and the registry entry and the stored payload record the same
+kind after every outcome:
+
+- A Claude account holding a **setup token** (`LongLivedIssuedToken`, the narrow `user:inference`,
+  one-year `CLAUDE_CODE_OAUTH_TOKEN`) is **re-minted as a setup token** through the code path of
+  `ah credentials mint --provider claude` (`claude setup-token`, the same store step). The account
+  keeps its name, id, aliases, shared path and kind; the old token is replaced only after the new one
+  parsed. `--claude-bin` names the binary.
+- Replacing a setup token with a **regular Claude login** (a rotating, executor-scoped credential
+  that every other holder invalidates) is a kind change and is never silent. `--method web` on a
+  setup-token account, and any other route to the regular login, is refused before anything is
+  driven unless `--allow-kind-change` is given; the refusal names the kind and says how to re-mint
+  a setup token. With the flag, a warning naming both kinds is written to stderr first, and the
+  registry then records the kind of the login that was stored.
+- Every other account re-runs its agent's login; the registry records the kind of the login that
+  was stored (an executor-scoped login is `rotating-token`), never a stale label.
+- A mint or login that fails, is cancelled (Ctrl-C), or yields no token stores nothing: the
+  credential file and the registry entry are unchanged. Each of the missing binary, the failed
+  exit, the cancellation, a missing token and a refused kind change has its own error message.
+- No token appears in any output: the teed `claude setup-token` output shows the consent URL and
+  instructions with the minted token replaced.
+
+See [Account-Onboarding.md](Account-Onboarding.md) for `ah accounts add claude --method
+setup-token`, which mints the first token.
+
 ### `ah credentials import <agent> [name]`
 
 Import credentials from the user's system (home directory, keychain, environment variables) without re-authenticating:
@@ -365,6 +394,13 @@ ah credentials import --encrypted codex sensitive
 - **Grok**: Reads from `$GROK_HOME/auth.json` when set, otherwise `~/.grok/auth.json`; if neither
   exists, `XAI_API_KEY` or `GROK_CODE_XAI_API_KEY` can be imported as deterministic metered xAI
   API-key credentials.
+
+**Key-first onboarding for coding-plan providers (🚧 proposed).** Kimi, GLM and MiniMax token plans
+authenticate with a static key or a long-lived issued token, so the proposed onboarding is key-first:
+probe the key against the provider, then seal it into the vault once so the existing credential sync
+makes it available fleet-wide. No such probe-then-seal command exists yet; the related fleet
+account policy is only drafted (FP0) on the local-only branch `feat/subscription-model` (not pushed). See M26 in
+`milestones/Credential-Automation.milestones.org`.
 
 ### `ah credentials encrypt <account-name>`
 
@@ -425,6 +461,12 @@ ah agent start --agent codex --account ? task-789
 2. **Task metadata**: Check if task specifies required agent and account
 3. **Agent default**: Use most recently used active account for the agent type
 4. **Interactive selection**: Prompt user if multiple accounts exist and none specified
+
+Steps 2 and 3, and a continuation's re-bound account, are preferences: an
+account known to be at a usage limit is skipped by them while another account
+is free, and every strategy skips it too. Only step 1 (`--account`) uses it,
+with a warning
+([§ Accounts known to be at a limit](#accounts-known-to-be-at-a-limit)).
 
 A launch with `--home-isolation host` and no `--account` never reaches step 4,
 whatever its stdin is: it chooses among the agent's active accounts with the
@@ -506,6 +548,46 @@ the agent's own base-URL variable) keeps that endpoint and is not wrapped
 unless capture is required
 ([LLM Request Capture § When capture runs](LLM-Request-Capture.md#when-capture-runs-the-default-and-the-opt-outs)).
 
+#### Placeholder credentials and interactive Claude Code
+
+An interactive Claude Code stops at "Detected a custom API key in your
+environment … Do you want to use this API key?" (default "No") whenever
+`ANTHROPIC_API_KEY` holds a key whose last 20 characters are not in
+`customApiKeyResponses.approved` of the global configuration it reads
+(`~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json`; Claude Code 2.1.300).
+It asks about no other credential form. A launch with the caller's own HOME
+(`--home-isolation host`, the fleet's `ai --ah-lite`) reads the user's own
+`~/.claude.json`, which Agent Harbor never writes, so approving the key there is
+not an option, and relocating `CLAUDE_CONFIG_DIR` would take the user's
+settings, history and projects away from the session. Therefore:
+
+- **A placeholder** (remote LLM proxy mode's `ah-proxy-managed`, the custom
+  `--llm-api` placeholder) reaches Claude Code as `ANTHROPIC_AUTH_TOKEN`, never
+  as `ANTHROPIC_API_KEY` (`CredentialRole::placeholder_vars`). Claude Code sends
+  it as `Authorization: Bearer` in the same API-billing mode and does not ask.
+  The remote proxy drops every account-bound header (`authorization` and
+  `x-api-key` alike) before it adds the account's, so what the provider sees is
+  unchanged. This holds for host-home and isolated launches, with request
+  capture on or off.
+- **A placeholder for a subscription** is presented as one. When the remote
+  proxy's account is a claude.ai login it holds, the device's Claude Code runs
+  on a placeholder `.credentials.json` in a session-scoped
+  `CLAUDE_SECURESTORAGE_CONFIG_DIR`. When the account is a static subscription
+  token (a setup token, decision Q99), it runs on the placeholder in
+  `CLAUDE_CODE_OAUTH_TOKEN`, with `ANTHROPIC_AUTH_TOKEN` removed. Either way
+  Claude Code runs in subscription mode: no "API Usage Billing" label, and no
+  notice that claude.ai connectors are disabled because another auth source
+  takes precedence over the user's claude.ai login. `ANTHROPIC_AUTH_TOKEN`
+  stays for the placeholders of an API-key account and of a custom
+  `--llm-api` endpoint, whose sessions are API usage
+  ([Remote-LLM-Proxy-Placeholder-Logins.md](Remote-LLM-Proxy-Placeholder-Logins.md#what-the-devices-agent-sees)).
+- **A configured key** (`--llm-api-key`, a preset key, an API-key account) is a
+  real Anthropic API key and stays in `ANTHROPIC_API_KEY`. In an isolated launch
+  the AH-owned session `.claude.json` approves it the way Claude Code records an
+  approval itself (the key's last 20 characters). With the caller's own HOME it
+  asks once, exactly as Claude Code does for a key the user exports.
+- **An operator-exported credential** is untouched (precedence 2 above).
+
 ### Stored accounts with the host HOME
 
 `--home-isolation host` runs the agent against the caller's real HOME. That HOME
@@ -528,6 +610,11 @@ whose agent has active accounts in the registry uses one of them:
   this choice; a configured `round-robin` or `highest-limit` applies as
   configured. The governed repositories' LLM policy narrows the candidates,
   and when it leaves none the launch is refused with the policy error.
+  An account known to be at a limit is not chosen while another is free,
+  whichever step would have named it, and a limit met at start moves a
+  one-shot launch to the next account
+  ([§ Accounts known to be at a limit](#accounts-known-to-be-at-a-limit),
+  [§ A limit met at start](#a-limit-met-at-start); FC10).
 - It is **never** chosen by prompting. The interactive "Select account" picker
   of [Account Selection](#account-selection-in-ah-agent-start) does not run for
   a host-home launch, whatever its stdin is. A wrapper commonly gives `ah` a
@@ -562,26 +649,66 @@ cannot be attributed to a permitted account.
 
 **With `--account`, the account is projected without touching the HOME.**
 The credential travels in the agent's environment, or in an AH-owned config
-directory that holds only the auth file the agent reads:
+directory whose only own file is the auth file the agent reads:
 
 | Agent    | Account kind             | Carrier                                                                                                                                  |
 | -------- | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
 | claude   | setup token              | `CLAUDE_CODE_OAUTH_TOKEN`                                                                                                                |
 | claude   | claude.ai OAuth          | `ANTHROPIC_AUTH_TOKEN`, from the projected file named by `AH_CLAUDE_CREDENTIALS_JSON_FILE`                                               |
-| codex    | ChatGPT login or API key | `CODEX_HOME` naming a directory that holds only the account's `auth.json`; an API key also travels as `OPENAI_API_KEY` / `CODEX_API_KEY` |
+| codex    | ChatGPT login or API key | `CODEX_HOME`: the account's `auth.json`, the caller's other entries linked (Q109); an API key is also `OPENAI_API_KEY` / `CODEX_API_KEY` |
 | grok     | API key or login         | `GROK_HOME` naming a directory holding the account's `auth.json`; an API key also travels as `XAI_API_KEY`                               |
 | opencode | provider API keys        | `OPENCODE_AUTH_CONTENT`: the account as OpenCode's `auth.json` content, which OpenCode reads instead of its `auth.json`                  |
 | amp      | access token             | `AMP_API_KEY`                                                                                                                            |
 | agy      | Google login             | `HOME` (and `GEMINI_DIR`) naming a mirror of the caller's HOME whose `.gemini` holds the account's two token files and keyring markers   |
 
-Claude Code keeps the caller's HOME and configuration. Codex and Grok run with
-the projected config directory, so for that launch they do not see the
-caller's `~/.codex` or `~/.grok` configuration and sessions; anything they write
-there is discarded with the directory (see below). A Codex launch routed to a
+Claude Code keeps the caller's HOME and configuration. Grok runs with the
+projected config directory, so for that launch it does not see the caller's
+`~/.grok` configuration and sessions; anything it writes there is discarded
+with the directory (see below). Codex keeps the caller's configuration too
+(decision Q109, below). A Codex launch routed to a
 custom endpoint (`--llm-api`, `--llm-api-proxy-url`) keeps the adapter's own
 API-key home instead, and the account travels as the key or through the
 proxy. OpenCode and Amp keep the caller's HOME and configuration; only the
 credential is the account's.
+
+**Codex keeps the caller's settings and hooks (decision Q109, 2026-10-31).**
+Codex reads its login and its configuration from one `CODEX_HOME`, so a
+directory holding only the account's `auth.json` ran Codex without the
+caller's `config.toml` (model, profiles, MCP servers, `[projects]` trust,
+`[hooks]`) and `hooks.json` (HL18 of the host-home launch milestones). The
+projected `.codex` therefore links every entry of the caller's Codex
+directory (an exported `CODEX_HOME`, else `~/.codex`) except `auth.json` and
+files named after it, which are the account's (0600, never a link; a link
+found there is removed before the login is written). This is the layout of a
+held-login session directory
+([Placeholder logins](Remote-LLM-Proxy-Placeholder-Logins.md#what-the-devices-agent-sees)),
+and it follows the same decisions:
+
+- The trust the caller recorded for its own hooks is keyed by the paths of
+  the caller's files, so it is carried onto the projection's paths, hashes
+  unchanged, in the session-flags layer
+  ([3rd-Party-Agents/Codex.md § Hook trust follows a relocated `CODEX_HOME`](3rd-Party-Agents/Codex.md#hook-trust-follows-a-relocated-codex_home),
+  decision Q101): no hooks review for a hook the caller trusted, and a new or
+  changed hook still needs one.
+- Agent Harbor writes nothing through the links. What Codex itself writes
+  through them lands in the caller's files, as it would in a host-home launch
+  without an account: its sessions and history, and an edit it makes to
+  `config.toml` (a project the user trusts, a model the user saves, Codex
+  0.165's own `[tui]` notice state; Codex follows a linked `config.toml` to
+  its target, `codex-rs/core/src/config/edit.rs`,
+  `resolve_symlink_write_paths`). Codex
+  never writes its login there: `auth.json` is the projection's own file,
+  re-imported into the account on a refresh. An entry Codex creates that
+  the caller's directory did not have is discarded with the projection.
+- Rejected: copying `config.toml` (an isolated home's choice), which would
+  discard the user's edits and keep a stale copy for every concurrent
+  launch of the account; and running Codex on the caller's `CODEX_HOME`
+  with the login elsewhere, which Codex cannot do.
+
+A caller whose `config.toml` sets `cli_auth_credentials_store = "keyring"`
+makes Codex read its login from the OS keyring under a key derived from the
+projection's path, which holds nothing, so such a launch is not signed in;
+the projection does not override the setting.
 
 agy reads its login only under `$HOME/.gemini` (its CLI stack's
 `<data root>/antigravity-oauth-token` and its login and language-server
@@ -700,6 +827,17 @@ without a live registration. A process that cannot be shown to be gone counts
 as live.
 
 ### Remote proxy accounts
+
+> 🚧 **Changing (UCP-Q1, UCP-Q4, decided 2026-11-03).** The start-up
+> credential of a remote-mode session is chosen per agent and version by
+> the rules of
+> [ACS-AREQ1](3rd-Party-Agents/Credential-Switching.md#acs-areq1-the-proxy-touches-an-agents-auth-headers-only-where-that-agents-version-allows-it):
+> Claude Code is to start with a real login prepared on the device, and the
+> proxy's substitution described below remains only where a source study or
+> a blessing allows it
+> ([Unified-Capture-Path.md § Decisions](Unified-Capture-Path.md#decisions),
+> [Credential-Substitution-Review.md](3rd-Party-Agents/Credential-Substitution-Review.md)).
+> Until ACS-M2 the substitution runs as described.
 
 A remote LLM proxy ([Remote-LLM-Proxy.md](Remote-LLM-Proxy.md)) presents
 credentials from **the proxy host's own registry**, not from the device. The
@@ -1122,9 +1260,13 @@ tests in [`crates/ah-cli/tests/agent_launch_developer_caches.rs`](../crates/ah-c
 ☐ Approved, 2026-10-26 (commit `bd53ba150`); nothing is implemented except
 adoption (Q80). The design, decisions Q67-Q79, the migration of the current
 deployment and the resolved open questions are in
-[Vault-Account-Registry.md](Vault-Account-Registry.md). ☐ Proposed revision,
-2026-10-26, awaiting the operator: accounts and the credentials minted in them
-are separate records, so one account can be used on several devices at once
+[Vault-Account-Registry.md](Vault-Account-Registry.md). ☐ Revision approved
+2026-10-27 (approved by the operator's instruction to implement VAR-AREQ1 and VAR-AREQ2), implemented in three phases (2026-10-27; what
+remains is listed in
+[Vault-Account-Credentials.md § Implementation notes (phase 3)](Vault-Account-Credentials.md#implementation-notes-phase-3)
+and [Operations § Implementation (phase 3)](Vault-Account-Credentials-Operations.md#implementation-phase-3)):
+accounts and the credentials minted in them are separate records, so one
+account can be used on several devices at once
 ([Vault-Account-Credentials.md](Vault-Account-Credentials.md), decisions
 Q81-Q92, `VAR-AREQ2`).
 
@@ -1138,7 +1280,7 @@ decision
 
 _Approved 2026-10-26 (commit `bd53ba150`)._
 
-> **Revision 2026-10-26, awaiting the operator's re-approval.** The outcome
+> **Revision 2026-10-26, approved 2026-10-27** (approved by the operator's instruction to implement VAR-AREQ1 and VAR-AREQ2). The outcome
 > is unchanged. One phrase changes, because an account can now have several
 > credentials, each with its own holder
 > ([Vault-Account-Credentials.md](Vault-Account-Credentials.md)), so "which
@@ -1146,7 +1288,7 @@ _Approved 2026-10-26 (commit `bd53ba150`)._
 >
 > - Approved: "and for each one which device holds its secret, whether it is
 >   active or retired"
-> - Proposed: "and for each one its credentials and which device holds each
+> - Approved 2026-10-27: "and for each one its credentials and which device holds each
 >   one's secret, whether it is active or retired"
 >
 > Nothing else in this areq changes: "single-holder login" still names each
@@ -1177,7 +1319,7 @@ distributed to another device; only a handover to a new holder moves it.
 
 #### VAR-AREQ2: One account can be used on several devices at once
 
-_Stated 2026-10-26; proposed wording, awaiting the operator's confirmation._
+_Stated 2026-10-26; wording approved 2026-10-27 (approved by the operator's instruction to implement VAR-AREQ1 and VAR-AREQ2)._
 The operator's statement is quoted under _Rationale_; the outcome is the first
 paragraph, and the means the operator named (a credential minted per device)
 is recorded as a non-negotiable constraint.
@@ -1333,6 +1475,103 @@ happy" from "policy gave up and we picked the least-bad option".
 
 The single-account fast path (`SelectionReason::OnlyAccount`) short-circuits above the strategy
 dispatch and is unaffected by `Auto`.
+
+<a id="accounts-known-to-be-at-a-limit"></a>
+
+#### ✓ Accounts known to be at a limit (FC10, decision Q98)
+
+An account is **known to be at a limit** when one of its plan windows (any kind and scope except
+`overage`) was reported at its limit (`limited`; for a reading in `RateLimitInfo` form, nothing
+remaining or 100 % used) and that window's reset is still ahead. This is the `held` state of
+[Account-Limits-Dashboard.md § Staleness and presumed resets](Account-Limits-Dashboard.md): a held
+limit does not age, so the freshness budget of decision Q86 (15 minutes, or twice the scheduler's
+interval) never discards it, and a limit whose reset has passed holds nothing (the window rolled
+over). An account nobody has observed ("no data yet" in `ah credentials status`) is **not** known
+to be at a limit: it is usable. The rules, for every local launch path (`ah agent start`, the
+direct launchers, the host-home launch of the dotfiles `ai --ah-lite`) and the remote proxy host:
+
+1. **A launch never starts on an account known to be at a limit while another usable account
+   covers the agent.** Such an account is removed from the candidates before the single-account
+   shortcut and before every strategy (`default`, `round-robin`, `highest-limit`, `auto`), after the
+   repository policy filter (`credential_selection::select_credential_with_load`). The scored
+   policy applies the same rule inside `select_assignments` (`ah_credentials::selection`), so
+   `ah review`, session forks, the resume fallback and the remote proxy's ranking follow it too.
+   When **every** permitted account is at a limit, the launch is not refused: the account whose
+   limit lifts first is chosen (`SelectionReason::AllAtLimit`), and a line on stderr says so and
+   names when its limit lifts.
+2. **A pin is a preference, not an override.** A configured default
+   (`[credentials] default-accounts`), a task's account hint, and a continuation's session affinity
+   (its persisted `associated_account`, re-bound by
+   `session_affinity::rebind_continuation`, which then falls back inside the persisted policy and
+   records `SessionAccountSwitched(resume_account_unavailable)`) are skipped while their account
+   is known to be at a limit and another account is free. On the remote proxy host the affinity
+   record and the device's hint (steps 2 and 3 of
+   [Remote-LLM-Proxy-Account-Selection.md § Which account a session gets](Remote-LLM-Proxy-Account-Selection.md#which-account-a-session-gets))
+   follow the same rule.
+3. **Only `--account` overrides.** An account the user names for this launch is used even when it
+   is known to be at a limit (the remote proxy's named account likewise, step 1), with a `warn`
+   saying until when.
+4. **The local proxy's alternates** (`--llm-api-proxy-url` sessions, the automated switcher of
+   `RAR5`) are ordered with every free account before those at a limit, so the switcher, which
+   takes alternates in order, tries free accounts first.
+
+The window component is consistent with this: a spent weekly quota is the floor of
+`weekly_pressure` (`log2` of zero clamped to −2), never the neutral 0 of "no telemetry".
+
+_Before FC10:_ none of this held. The scored policy treated a spent weekly window exactly like an
+unobserved one (`weekly_pressure` returned 0 for zero remaining quota) and broke the tie with the
+rotation hint, which `auto` never advances, so the first candidate in most-recently-used order won
+every time; the other strategies, the configured default, task hints and affinity read no limit
+at all. The account that reached its limit, being the one in use, was the most recently used, and
+a launch started on it again and again (`ai --ah-lite -p hi claude` on a weekly-limited account
+while 19 other accounts had no data).
+
+<a id="a-limit-met-at-start"></a>
+
+#### ✓ A limit met at start moves the launch (FC10, decision Q98)
+
+A **one-shot** local launch (`-p`, `exec`, `--non-interactive`;
+`ah_agents::one_shot::is_one_shot_launch`) on an account the launch **chose** (no `--account`)
+whose agent exits non-zero after meeting a usage limit on its first request is made again, and
+the next selection skips the account (rule 1 above). Detection uses the transparent capture
+wrapper's limit recorder
+([Account-Limits-Dashboard.md § Rank 1](Account-Limits-Dashboard.md), sink (a), which waits for its
+writes before it exits): after the agent exits, the launcher reads the daemon database and moves
+when the account has a plan window at its limit with the reset ahead, observed during this
+launch, and the first observation of that window during this launch was already the limit (no
+request on the account succeeded first). For Claude Code that is the `429` whose
+`anthropic-ratelimit-unified-7d-status` (or `-5h-`) is `rejected`. "First" has to be provable, so
+the launch is not moved when another window of the account was observed earlier in the launch,
+when the window had a reading under its limit within the store's 10-minute deduplication period
+before the refusal (an answered request repeating that reading leaves no history row of its own),
+or when the account's `overage` window was seen open in the launch (extra usage answered the
+requests, Claude Code's `isUsingOverage`).
+
+The launch is made again from its own argv, with exactly the environment it started with (nothing
+the first attempt set on the launcher's own environment reaches it) and its assembled prompt
+handed over, as a re-run in a branch view is; a line on stderr names the account,
+the window and its reset. A continuation with the same session id re-binds through rule 2, so the
+switch is on the session row. The moves end with the registry (each needs an account newly known
+to be at a limit) and are capped at 10. Implementation: `crates/ah-cli/src/agent/limit_rollover.rs`
+and `AgentStartArgs::run_prepared_command_and_exit`.
+
+Why the launch and not the proxy: on the capture path the agent sends its own login and the
+wrapper never substitutes another account's credential; moving a running agent to another login
+is the credential-switching shim's job, whose local mode is deferred
+([3rd-Party-Agents/Credential-Switching.md](3rd-Party-Agents/Credential-Switching.md); M1′, approved
+in its Q1 on 2026-10-28, runs in remote mode only). A limit met before the agent produced
+anything loses nothing when the launch is made again. Sessions through the local LLM API proxy (`--llm-api-proxy-url`) keep the proxy's own
+`RAR5` switching, and remote mode the proxy host's roll-over (Q94).
+
+Not moved: an account named with `--account`; an interactive launch (the agent shows the limit to
+the person at it and keeps running); a limit met after the agent was answered, or one that cannot
+be shown to have come first; a launch whose agent shares a stdin that is a pipe, a socket or a
+file (the first agent may have read it, and a re-made launch could not give it again; under the
+session recorder the agent's stdin is the recorder's terminal); a launch whose
+capture wrapper records no limits (no daemon database, no device id, or a devcontainer or VM); a
+launch that registered its own session row (`adopted_session_row`). The refused attempt's own
+output (Claude Code's "You've hit your weekly limit") has already reached stdout when the move
+starts.
 
 ### Weekly-Limit Resets and Capacity Planning (provider-gated)
 
@@ -2487,6 +2726,18 @@ runs it reads the count and, once OD-33 allows, the list (ids hashed, status and
 probe ever calls consume**, and none sends the reserve header. How a claim changes the schedule can
 only be learned from a claim the operator makes by hand (recorded passively, question 52), never
 from a probe.
+
+_Cross-reference (2026-10-26, account-limits milestone AL27; append-only, no decision row is
+changed):_ the read of D2's reset-credit part is implemented in
+[Account-Limits-Dashboard.md § Banked resets](Account-Limits-Dashboard.md#banked-resets): per
+account, `available_count` with its `as_of_ms` (`observed_at_ms`) and source, from the usage
+body only (no list read, OD-33; no claim; no reserve header, `MAS-INV22`), served as
+`reset_credits` on REST. It also reads Claude's limit resets from the Claude Code 2.1.300
+bundle's view of its `/api/oauth/usage` body (`juniper_tide`, `cedar_ember`; mapping unconfirmed,
+`confirmed: false`), and records that `anthropic-ratelimit-unified-representative-claim` names
+the binding window, not a grant; Claude's claim is `POST
+/api/organizations/{orgId}/reset_rate_limits`, which no read path calls. The selection snapshot
+still counts banked supply as 0 (`MAS-INV26` is this spec's to apply).
 
 ##### Design element records (`E25`..`E27`)
 
@@ -4817,6 +5068,67 @@ Local files are paths in this repository at `57e007a8561` unless marked; web pag
   commands still require `--accounts-strategy auto` or `accounts.toml` opt-in; `RoundRobin` and
   `HighestLimit` remain selectable indefinitely.
 
+### Proposed by account-limits AL48: accounts with no 5-hour limit (for the account-selection campaign to adopt)
+
+> **Status:** proposed by the account-limits campaign (milestone AL48, 2026-11-03), for the
+> credential-acquisition and account-selection campaign to adopt, amend or reject. Nothing in this
+> subsection is implemented in selection, and account-limits changes no selection code
+> ([Account-Limits-Dashboard.md § AL-AREQ8](Account-Limits-Dashboard.md#al-areq8-non-goal-changing-the-selection-policy-or-spending-resets)).
+> Routing issue:
+> `issues/2026-11-03-account-selection-reads-a-verified-ultra-accounts-superseded-five-hour-window.org`.
+
+**The fact.** Source: the Anthropic @claudeai announcement of 2026-10-30 and secondary reports,
+relayed by the operator on 2026-11-03. It has not been verified live.
+
+- Max 20x is renamed Ultra ($200). It has **no 5-hour limit** once the account is verified, which
+  Anthropic decides automatically from account and payment history.
+- A new or unverified Ultra account keeps a temporary 5-hour cap.
+- Max 5x is renamed Max ($100) and keeps its 5-hour cap.
+- The weekly caps are unchanged.
+
+The row "Claude Pro, Max 5x and 20x" of
+[Provider structure](#mas-research) therefore no longer holds for a verified Ultra account.
+
+**What account-limits now serves.** The store keeps 5-hour-limit marker rows (`window_kind` `other`,
+scope `five_hour_limit/api` or `five_hour_limit/page`). An `anthropic` account in the
+account-limits list carries `five_hour_limit {state: present | absent | unknown, verified,
+evidence}` and `plan {tier: pro | max | ultra | unknown}`. When the state is `absent`, the
+account-wide `rolling_5h` row in `account_limit_windows` is **superseded**: it stays in the store,
+but it describes a limit that no longer applies. The derivation is
+`ah_account_limits::five_hour_limit_state`. A `LimitSnapshotSource` reader can apply it to the
+stored rows, or read the served object
+([Account-Limits-Dashboard.md § Accounts with no 5-hour limit](Account-Limits-Dashboard.md#accounts-with-no-5-hour-limit-al48-operator-2026-11-03)).
+
+**Proposed for selection.**
+
+1. **Read absent as absent.** For an account whose 5-hour state is `absent`, do not read the
+   superseded `rolling_5h` row. Today `five_hour_risk` reads it, and so does the
+   [Five-hour admission](#five-hour-admission) stage (`MAS-INV1` / `MAS-INV2`). The 5-hour
+   admission constraint does not apply: there is no 5-hour capacity to exhaust. `five_hour_risk`
+   is 0 for such an account. An absent limit is not a 0 % window (a fresh window with all its
+   capacity) and not a 100 % window (exhausted). It has no 5-hour term at all.
+2. **The weekly terms bind alone.** `weekly_pressure`, `new_window_bonus` and the reserve
+   planner's weekly inputs are unchanged. They are now the account's only limit.
+3. **Prefer it for heavy and parallel work.** A verified Ultra account binds only on its weekly
+   limit, so it has more burst capacity than an account capped every five hours. For a heavy or
+   multi-slot launch (`select_assignments` with several slots, `ah review codebase`) it is the
+   better candidate, as long as its weekly share allows. The concurrency cap that stands in for
+   the 5-hour gate (2 per account) may be raised for it.
+4. **The two pickers the operator named.**
+   - The `ai --ah-lite` free-capacity pick: `ah <agent>` with `auto` account resolution, through
+     this policy.
+   - `ah accounts rotate`'s low-5h and round-robin pick (`pick_claude_account`).
+
+   Both should apply 1 to 3. As it stands, a verified Ultra account's last 5-hour reading, taken
+   before verification, would keep ranking it, whatever that reading was.
+
+5. **Unknown stays as today.** `unknown`, including signals that disagree, is read exactly as
+   before AL48. Only `absent` changes anything.
+6. **Pacing.** For an absent account the account-limits pacing score is computed on the weekly
+   window (`pacing.basis: "weekly"`). If selection adopts `ah_account_limits::pacing`, as
+   [Account-Limits-Dashboard.md § Pacing](Account-Limits-Dashboard.md#pacing-and-the-underutilization-score)
+   proposes, it should call `pacing_with` with the 5-hour state.
+
 ## Repository-Scoped Provider and Account Routing & Restrictions ✓
 
 > **Implementation Status:** ✓ Implemented (`RAR1`–`RAR6` in
@@ -5302,7 +5614,21 @@ As of 2026-05-22, credential selection has four runtime layers:
    configuration, and the proposed in-agent shim that switches a session through the agent's own
    login handling is specified, in
    [3rd-Party-Agents/Credential-Switching.md](3rd-Party-Agents/Credential-Switching.md)
-   (ACS-AREQ1).
+   (ACS-AREQ1). The measured selection per agent and version range is data
+   (`agent-credential-switching/strategy.toml`, read through
+   `ah_credentials::switch_strategy` by the remote proxy's switch
+   coordinator). ☐ `AgentSoftware::credential_switching_capability()` below
+   predates those measurements and has not been reconciled with them: it
+   still classifies Claude Code as a re-reading agent
+   (`DynamicCredentialHelper`, the withdrawn `apiKeyHelper` path), which the
+   2026-10-26 records contradict for a retryable error. It is still not
+   reconciled after M1′ was approved (2026-10-28): M1′ runs in remote mode
+   through the switch coordinator, which reads the strategy table and not
+   this capability, while the capability's `subscription_strategy` selects
+   the local mid-session hot swap (`ah_credentials::hot_swap_to_alternate`
+   writes Claude Code's serving-token file because of it, pinned by
+   `refresh_orchestration_m5`), so changing it changes that local path and
+   belongs with the shim's local mode.
 
 As of 2026-05-21, account-backed proxy sessions also carry a dynamic credential source pointing at
 the resolved Agent Harbor credentials storage directory. The proxy still seeds the session with the
@@ -5799,26 +6125,30 @@ Credential storage configuration follows Agent Harbor's standard [configuration 
 
 ```toml
 [credentials]
-# Storage location (relative to config directory)
+# Registry directory, relative to the configuration directory (see the note
+# below). Unset: $AH_HOME/credentials, else <config dir>/agent-harbor/credentials.
 storage-path = "credentials"
 
-# Global encryption defaults (optional)
-encryption-enabled = false  # Default encryption for new accounts
-encryption-cipher = "xchacha20-poly1305"  # Default committing AEAD (aes-256-gcm supported where AES-NI is guaranteed)
-# Argon2id KDF cost parameters
-argon2-memory-kib = 65536   # 64 MiB
-argon2-iterations = 3
-argon2-parallelism = 1
+# Global encryption defaults (specified, not implemented; see below)
+# encryption-enabled = false  # Default encryption for new accounts
+# encryption-cipher = "xchacha20-poly1305"  # Default committing AEAD (aes-256-gcm supported where AES-NI is guaranteed)
 
-# Auto-verification settings
-auto-verify-interval = "24h"  # Check credential validity periodically
-auto-verify-on-start = true  # Verify credentials when Agent Harbor starts
+# Default account selection: the account used for an agent when none is named.
+default-accounts = { codex = "work", claude = "personal" }
 
-# Default account selection
-default-accounts = [
-  { agent = "codex", account = "work" },
-  { agent = "claude", account = "personal" },
-]
+# default | round-robin | highest-limit | auto
+selection-strategy = "default"
+
+[credentials.crypto]
+# Argon2id KDF cost parameters of an encrypted account's key
+memory-kib = 65536   # 64 MiB
+iterations = 3
+parallelism = 1
+cache-ttl-secs = 900  # how long an unlocked key stays cached
+
+[credentials.auto-verify]
+on-start = true      # Verify credentials when Agent Harbor starts
+interval = 86400     # Seconds between background checks (unset: none)
 
 [credentials.selection]
 # Hard cap on the live sessions one account serves (SelectionStrategy::Auto).
@@ -5854,7 +6184,24 @@ allowed-providers = ["anthropic", "openai"]
 allowed-accounts = ["blocksense"]
 ```
 
-**Note**: Individual accounts can override the global `encryption-enabled` setting with their own `encrypted` field in `accounts.toml`.
+The keys and their shapes are specified in
+[Configuration.md § `[credentials]` Section](Configuration.md#credentials-section),
+and the configuration schema rejects any other key in `[credentials]`, failing the
+whole file.
+
+**Global encryption defaults are specified but not implemented.**
+`encryption-enabled` (default `false`) chooses whether a new account is
+encrypted, and `encryption-cipher` its AEAD; an account overrides them with its
+own `encrypted` field in `accounts.toml`. The configuration schema does not
+accept either key yet, so a file that sets one fails to load. Until they are
+implemented, whether an account is encrypted is only its `encrypted` field, set
+by `ah credentials encrypt` / `decrypt`.
+
+**A relative `storage-path` is not yet resolved against the configuration
+directory.** `ah_credentials::config::CredentialsConfig::storage_dir` uses the
+value as given, so a relative path resolves against the process's working
+directory. Write an absolute path until the reader conforms
+(`issues/2026-10-27-a-relative-credentials-storage-path-resolves-against-the-working-directory.org`).
 
 ### TUI Settings
 

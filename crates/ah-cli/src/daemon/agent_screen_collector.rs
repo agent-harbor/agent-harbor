@@ -428,6 +428,7 @@ impl AccountLimitCollector for AgentScreenCollector {
                     facts: None,
                     retry_after: None,
                     variant: Some(read.variant),
+                    member_drifts: Vec::new(),
                 })
             }
             ScreenState::SignedOut => Err(CollectError::SignedOut),

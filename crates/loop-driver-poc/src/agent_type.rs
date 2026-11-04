@@ -103,6 +103,7 @@ impl From<AgentSoftware> for AcpAgentType {
             | AgentSoftware::Acp
             | AgentSoftware::Amp
             | AgentSoftware::Grok
+            | AgentSoftware::Muse
             | AgentSoftware::AntiGravity
             | AgentSoftware::Cursor
             | AgentSoftware::Antigravity => AcpAgentType::OpenCode,

@@ -1,0 +1,121 @@
+#+TITLE: The WebUI embed dirties the tree, so "Build Linux packages" refuses the release portable CLI it stages into the Electron x64 app
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-04
+  :observed_in: release dry run 41732659870 on agents @ 99132e71e, job "Build Linux packages" (ID 126254595629, runner gpu-server-002-agent-harbor-002); recipe and script unchanged at agents @ a5d3c8c2d
+  :area: =scripts/build-webui-csr-embed.sh= (=git add --force webui/app/dist/client/=); =scripts/stage-electron-linux-portable-cli.sh= via =just stage-electron-linux-portable-cli-x64= in =build-electron-linux-x64=; =releaseChannelEnv= in =nix/packages.nix=; =.github/workflows/release.yml= =build-linux=
+  :owner: BPP-M2 (the home-pc driver); it blocks the v0.6.17 release cut that validates BPP-M1
+  :milestone: [[file:../milestones/2026-11-02-Background-Process-Packaging.milestones.org][BPP-M2c]]
+  :END:
+
+* Observed
+
+  "Build Linux packages" failed 4 h 13 min in, in its step "Build Electron
+  Linux app (x64) for the unified agent-harbor package":
+
+  #+begin_example
+  just stage-electron-linux-portable-cli-x64
+         error: packages.x86_64-linux.ah-portable-release refuses a dirty tree (99132e71e59e2e7fce04e06417906c24fe51d9b1-dirty): a release-channel build comes only from a committed revision on a release ref (specs/Local-State-Channels.md § Build channels). Commit first, or build the default output without `-release`, which is a dev build.
+  error: Recipe `stage-electron-linux-portable-cli-x64` failed on line 7936 with exit code 1
+  error: Recipe `build-electron-linux-x64` failed on line 7924 with exit code 1
+  #+end_example
+
+  332af7f28 (BPP-M2c) added =stage-electron-linux-portable-cli-x64= to
+  =build-electron-linux-x64=. With =AH_BUILD_CHANNEL=release= it builds the
+  =-release= portable outputs, and those carry the release guard
+  (=releaseChannelEnv=), which refuses =self.dirtyRev=.
+
+  The tree is dirty because of an earlier step of the same job. "Build WebUI
+  CSR assets for embedding" runs =just build-webui-csr-embed=, which ends with:
+
+  #+begin_example
+  # Make the built assets visible to the Nix flake (flakes only see git-tracked files).
+  git add --force webui/app/dist/client/
+  #+end_example
+
+  Staging an ignored build output in the index is a tracked change as far as
+  Nix is concerned. From that step on, every evaluation in the job sees
+  =<rev>-dirty=.
+
+  The same run's separate "Build Electron Linux (x64)" job (ID 126254595642,
+  gpu-server-002-agent-harbor-001) runs the same recipe, but its steps include
+  no embed. Its =stage-electron-linux-portable-cli-x64= built
+  =ah-portable-release= without a refusal, and the job passed in 3 h 37 min.
+
+  Both jobs print "Git tree … is dirty" during dev-shell setup, before
+  either has built anything. The cause of that early warning was not examined.
+  It does not block staging: the Electron x64 job staged cleanly an hour
+  later. The embed's index change persists for the rest of its job.
+
+* Expected
+
+  =specs/Local-State-Channels.md= § Build channels: the release workflow's
+  installers are =release=-channel builds of a clean commit on a release ref,
+  and the Nix release outputs refuse a dirty tree. The release workflow
+  checks that the checkout is clean before any build job runs. A job must not
+  then dirty its own tree ahead of a release-output evaluation.
+  BPP-M2c's deliverables require the x64 Electron payload to come from the
+  release outputs. BPP-M2c's Implementation Details already order the staging
+  "before generated Electron build metadata changes the working tree". The
+  embed is a change of the same kind that the ordering did not cover.
+
+* Evidence
+
+  *The failure.* Job log of "Build Linux packages" in
+  https://github.com/agent-harbor/agent-harbor/actions/runs/41732659870
+  (the driver's scratchpad copy is =linux-pkgs.log=), and the passing
+  "Build Electron Linux (x64)" log (=electron-x64.log=).
+
+  *Reproduction on m4* (Nix 2.34.8+1). This is a one-file flake whose single
+  output copies =releaseChannelEnv='s two tests, with =dist/= in =.gitignore=:
+
+  #+begin_src nix
+  {
+    outputs = { self }: {
+      release =
+        if self ? dirtyRev then throw "release refuses a dirty tree (${self.dirtyRev})"
+        else if !(self ? rev) then throw "release refuses a source without self.rev"
+        else "release ok (${self.rev})";
+    };
+  }
+  #+end_src
+
+  #+begin_example
+  --- clean commit:
+  release ok (5f867639ee8362b441a4a9e03d09f55719bc94fb)
+  --- untracked, ignored dist/ only:
+  release ok (5f867639ee8362b441a4a9e03d09f55719bc94fb)
+  --- after git add --force dist/ (as build-webui-csr-embed.sh does):
+         error: release refuses a dirty tree (5f867639ee8362b441a4a9e03d09f55719bc94fb-dirty)
+  #+end_example
+
+  Producing the ignored bundle does not dirty the tree. Force-adding it does.
+
+* Suggested direction
+
+  Either fix keeps the release guard as it is. Which one is BPP-M2's design
+  choice:
+
+  - *Stage before the embed.* In =build-linux=, build or stage the
+    release portable CLI before =build-webui-csr-embed= runs. The x64
+    Electron job already shows that order works. The cost: it ties step
+    order in the workflow to a property of the recipe, and nothing checks
+    that order today. A contract test would have to pin it.
+  - *Let the embed pass the guard.* Make the WebUI bundle visible to the
+    flake without changing the index the release guard reads. One way is a
+    flake input or an =--override-input= that names the built directory; the
+    flake already builds =ah-webui-csr= itself in the x64 job's closure. The
+    cost: it changes how every embed consumer, the Docker image among them,
+    sees the bundle.
+
+  Relaxing =releaseChannelEnv= to tolerate a dirty tree is not an option
+  (DBISO-AREQ11).
+
+* Related
+
+  - [[file:../milestones/2026-11-02-Background-Process-Packaging.milestones.org][BPP-M2c]],
+    which added the staging recipe and its release selection.
+  - =2026-11-04-release-docker-amd64-fetches-the-private-platform-input-from-github-and-fails-with-404.org=,
+    the other BPP-M2c regression in the same dry run.

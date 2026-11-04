@@ -1,0 +1,78 @@
+#+TITLE: The Claude screen recognizer reports an idle prompt as a pending question, so the hub lists working sessions as awaiting input
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-04
+  :observed_in: agent-harbor @ ah 0.6.16-dev (channel release, /nix/store/rzz4gqzpvbc2s8wx6sgf55i5fn7w3zfq-agent-harbor-cli-0.6.16)
+  :area: crates/ah-tui/src/native_tui_question_pipe.rs, crates/ah-agents (Claude recognizer), crates/ah-tui/src/record.rs
+  :END:
+
+* Observed
+  Interactive Claude Code sessions launched with =ai --ah-lite claude= on
+  fleet hosts that are idle at their prompt, or waiting on their own
+  background sub-agents, are reported by the hub as awaiting input. On
+  2026-11-04 12:25 UTC, 25 of the 47 running sessions in
+  =ah session list --server macbook-2012 --status running --json= had
+  =awaiting_input: true=.
+
+  For two of them the parked question was screen content that is not a
+  question:
+
+  - Session =6c55fd5b= (nixos-ci-bare-003, window =promote-recorders@promotions=).
+    The main agent was idle at its prompt while a background sub-agent ran;
+    the manager had just typed a note into the input box. =ah session show=:
+
+    #+begin_example
+    "awaiting_input": true,
+    "awaiting_input_source": "6c55fd5b-...:native-question:9",
+    {"type":"agent_question",
+     "prompt":"new task? /clear to save 190.5k tokens · ◎ /goal active (10h)",
+     "options":["Note from manager promotions: codetracer-trace-format-nim is owned by xps-nixos:",
+                "landed on agents (eaccb0f, 1f0b4c7), so do not push another one. If a recorder n",
+                "Reply with anything you have already pushed there."]}
+    #+end_example
+
+    The "prompt" is Claude Code's status-line hint, and the "options" are the
+    three wrapped lines of the unsent text in the input box.
+
+  - Session =d2042442= (xps-nixos, a dotfiles session): prompt
+    ="◐ medium · /effort"= (the effort indicator), options = two wrapped
+    lines of text sitting in the input box.
+
+  A genuine native question at the same time (session =f7c5c71e=,
+  xps-nixos, a sub-agent's Bash permission prompt "Do you want to proceed?"
+  with =Yes=/=No=) was recognized correctly.
+
+* Expected
+  The recognizer's job is readiness: "a question is now rendered and awaiting
+  input" (=native_tui_question_pipe.rs= module doc, Agent-Question-Automation
+  M12). Claude Code's idle prompt, its status-line hints (=/clear=, =/effort=,
+  =/goal active=) and the contents of its input box are not a question, so
+  they must not park an =agentQuestion= or set =awaiting_input=. A session
+  that is idle at its prompt is in the turn-ended state
+  (specs/Live-Upgrades.md § the LU-M5 change: the detector reads the event's
+  kind, turn ended vs question pending), not awaiting a reply to a question.
+
+* Evidence
+  #+begin_src sh
+  ah session list --server macbook-2012 --status running --json | jq '[.[] | select(.awaiting_input)] | length'
+  ssh nixos-ci-bare-003 ah session show 6c55fd5b --json | jq '.recent_events[] | select(.type=="agent_question")'
+  ssh nixos-ci-bare-003 tmux capture-pane -p -t 'ai:promote-recorders@promotions'   # the same screen
+  #+end_src
+
+  The rate (25/47) is measured; how many of the 25 are false positives was
+  checked only for the three sessions named above.
+
+* Suggested direction
+  Make the Claude recognizer require the structure of a Claude question or
+  permission dialog (a numbered option list with a cursor marker, a
+  "Do you want to …" / "Esc to cancel" footer) and treat the bordered input
+  box and the status line below it as the idle prompt. A regression scenario
+  can render Claude's idle prompt with text in the input box and a status
+  hint, and assert that nothing is parked.
+
+* Related
+  - specs/Live-Upgrades.md (LU-M5: kind field for turn ended vs question pending)
+  - issues/2026-10-29-no-spec-names-how-the-cli-says-a-session-awaits-input-so-show-printed-the-raw-signal-label.org
+  - specs/Fleet-Monitoring.md (draft): its attention state depends on this signal

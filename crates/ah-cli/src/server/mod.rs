@@ -51,6 +51,12 @@ pub mod in_vm_local_services;
 // Self-Hosted-Fleet M5 — the executor's recording-upload token, issued by the
 // hub over the enrollment's SVID-authenticated connection.
 pub mod recording_credentials;
+// Batch K1 — the enrollment daemon renews the SVID it redeemed itself, and
+// tells the gateway over the live connection.
+pub mod svid_renewal;
+// Batch K2a — whether the account agent sessions run as can become root, the
+// informational label of Executor-Enrollment §3.1.1 (`Hello`, `ah health`).
+pub mod session_root_probe;
 // Fleet-Session-Archive FSA7 — the executor's half of resuming an archived
 // session on an enrolled executor (`ResumeAgent`).
 pub mod archived_resume_executor;
@@ -68,6 +74,9 @@ pub mod service_activator;
 // SafetyActionStore conditional create + provider idempotency + ledger import
 // on recovery). Provider credentials live ONLY here.
 pub mod safety_controller;
+
+/// `ah server set-password`: the WebUI sign-in password (Self-Hosted-Fleet §3.9).
+pub mod set_password;
 
 use anyhow::Result;
 use clap::{Args, Subcommand};
@@ -205,6 +214,11 @@ pub enum ServerCommands {
     ActivateRoot(crate::daemon::activate::ActivateRootArgs),
     /// Measure the server's RSS, FD, thread, and idle CPU footprint.
     Footprint(crate::daemon::footprint::FootprintArgs),
+    /// Set the password the hub's WebUI signs in with (Self-Hosted-Fleet
+    /// §3.9). Reads it from a file, the terminal or standard input, never from
+    /// an argument or an environment variable; stores only its hash.
+    #[command(name = "set-password")]
+    SetPassword(set_password::SetPasswordArgs),
 }
 
 impl ServerArgs {
@@ -233,6 +247,7 @@ impl ServerArgs {
             Some(ServerCommands::CleanupInstalledVersion(args)) => args.run().await,
             Some(ServerCommands::ActivateRoot(args)) => args.run().await,
             Some(ServerCommands::Footprint(args)) => args.run().await,
+            Some(ServerCommands::SetPassword(args)) => args.run(),
             // Backwards-compatible flat form `ah server <access-point-flags>`:
             // identical to `ah server start <flags>`, so apply the same
             // SC2 unified-server defaults.

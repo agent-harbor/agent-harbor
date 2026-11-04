@@ -30,11 +30,11 @@
 //! that the session ran on the chosen machine, not merely that a row says so.
 //! Each placed session must also end `completed` on the hub. The executors
 //! hold no REST credential for the hub, exactly as a daemon enrolled through
-//! `ah enroll install` does. This hub has no session signing secret (no token
-//! key, no `AH_JWT_SECRET`); its in-process gateway signs the executor's
-//! recording-upload token with a per-process key its REST stack shares, so the
-//! first placed session's recording must reach the hub (Self-Hosted-Fleet.md
-//! §3.5, "A hub without a session secret").
+//! `ah enroll install` does. This hub is API-key authenticated with no
+//! `AH_JWT_SECRET` and no `--server-token-key`, so it provisions its default
+//! token-signing key (Self-Hosted-Fleet.md §3.3) and its in-process gateway
+//! signs the executor's recording-upload token with the session secret derived
+//! from it. The first placed session's recording must reach the hub.
 //! * `test_placed_session_recording_reaches_oss_hub` (Self-Hosted-Fleet M5) —
 //!   a hub with a token key issues the executor a recording-upload token over
 //!   its SVID-authenticated fleet connection, and the placed session's
@@ -77,17 +77,29 @@ const AGENT: &str = "claude";
 struct Enrolled {
     executor_id: String,
     marker: PathBuf,
+    /// What the stand-in agent saw of the per-session variables, one
+    /// `KEY=value` (or `KEY=<unset>`) line each, appended per run.
+    agent_env: PathBuf,
     _daemon: ChildGuard,
 }
 
+/// The per-session variables the stand-in agent records.
+const RECORDED_AGENT_ENV: &[&str] = &[
+    "AH_SESSION_ID",
+    "AH_SESSION_FORK_SOCKET",
+    "AH_SUPERVISOR_NOTIFY_SOCKET",
+    "AH_TASK_MANAGER_SOCKET",
+];
+
 /// Enroll `host` with a freshly minted token, start its daemon with a
-/// stand-in agent on `PATH` (and `manifest`, when given), and wait until the
-/// hub holds its gateway lease.
+/// stand-in agent on `PATH` (and `manifest`, when given, and `extra_env` in
+/// the daemon's environment), and wait until the hub holds its gateway lease.
 async fn enroll_executor(
     hub: &Hub,
     root: &Path,
     display_id: &str,
     manifest: Option<&str>,
+    extra_env: &[(&str, OsString)],
     log: &mut TestLog,
 ) -> Result<Enrolled> {
     let host = ExecutorHost::under(root, display_id)?;
@@ -96,15 +108,27 @@ async fn enroll_executor(
     std::fs::write(&token_file, format!("{token}\n"))?;
     host.enroll_install(hub, &token_file, log)?;
 
-    // The stand-in agent: records the executor that ran it, then exits 0.
+    // The stand-in agent: records the per-session variables it got, then the
+    // executor that ran it (the marker last, so a run is counted only once its
+    // environment is on disk), then exits 0.
     let bin_dir = root.join(display_id).join("bin");
     std::fs::create_dir_all(&bin_dir)?;
     let marker = root.join(format!("{display_id}.ran"));
+    let agent_env = root.join(format!("{display_id}.env"));
+    let record_env: String = RECORDED_AGENT_ENV
+        .iter()
+        .map(|key| {
+            format!(
+                "echo \"{key}=${{{key}-<unset>}}\" >> '{}'\n",
+                agent_env.display()
+            )
+        })
+        .collect();
     let agent = bin_dir.join(AGENT);
     ah_test_process_tree::write_executable(
         &agent,
         format!(
-            "#!/bin/sh\necho \"{display_id}\" >> '{}'\nexit 0\n",
+            "#!/bin/sh\n{record_env}echo \"{display_id}\" >> '{}'\nexit 0\n",
             marker.display()
         ),
     )?;
@@ -119,21 +143,25 @@ async fn enroll_executor(
     if let Some(contents) = manifest {
         std::fs::write(&manifest_path, contents)?;
     }
-    let daemon = host.spawn_daemon(
-        log,
-        &format!("enrollment-agent-{display_id}"),
-        &[
-            ("PATH", path),
-            (
-                "AH_EXECUTOR_FEATURES_MANIFEST",
-                manifest_path.into_os_string(),
-            ),
-        ],
-    )?;
+    let mut env: Vec<(&str, OsString)> = vec![
+        ("PATH", path),
+        (
+            "AH_EXECUTOR_FEATURES_MANIFEST",
+            manifest_path.into_os_string(),
+        ),
+        // The operator's served roots (Executor-Enrollment.md §6.9): the
+        // placed session's working directory is under the test's root,
+        // not under the executor's home (its default served root), and
+        // an executor refuses a cwd it does not serve.
+        ("AH_EXECUTOR_WORKSPACE_ROOTS", root.as_os_str().to_owned()),
+    ];
+    env.extend(extra_env.iter().map(|(key, value)| (*key, value.clone())));
+    let daemon = host.spawn_daemon(log, &format!("enrollment-agent-{display_id}"), &env)?;
     oss_hub_harness::wait_for_connection(&hub.db_path, &executor_id, None, 0, log).await?;
     Ok(Enrolled {
         executor_id,
         marker,
+        agent_env,
         _daemon: daemon,
     })
 }
@@ -389,7 +417,7 @@ async fn test_daemon_enrollment_advertises_os_feature() -> Result<()> {
     let hub = Hub::new(tmp.path().join("hub-home"), "hub-m4")?;
     let mut server = hub.start(&[], &mut log, "hub start").await?;
 
-    let executor = enroll_executor(&hub, tmp.path(), "m4-advertiser", None, &mut log).await?;
+    let executor = enroll_executor(&hub, tmp.path(), "m4-advertiser", None, &[], &mut log).await?;
     let os_feature = host_os_feature();
 
     // Recorded by the access point on Hello receipt, stamped as usable, with
@@ -461,8 +489,8 @@ async fn test_single_user_executor_placement() -> Result<()> {
         "overrides:\n  - name: {}\n    health:\n      unavailable:\n        reason: \"withdrawn by the operator for the M4 test\"\n",
         host_os_feature()
     );
-    let exec_a = enroll_executor(&hub, root, "m4-exec-a", Some(&withdrawn), &mut log).await?;
-    let exec_b = enroll_executor(&hub, root, "m4-exec-b", None, &mut log).await?;
+    let exec_a = enroll_executor(&hub, root, "m4-exec-a", Some(&withdrawn), &[], &mut log).await?;
+    let exec_b = enroll_executor(&hub, root, "m4-exec-b", None, &[], &mut log).await?;
     ensure!(
         exec_a.executor_id < exec_b.executor_id,
         "the withdrawn executor must sort first ({} vs {})",
@@ -481,10 +509,10 @@ async fn test_single_user_executor_placement() -> Result<()> {
     );
     wait_for_run(&exec_a, 1, &exec_b, 0, &log).await?;
     wait_for_completed(&hub, &session, &mut log).await?;
-    // Self-Hosted-Fleet M5 review: this hub has no session signing secret
-    // (no token key, no `AH_JWT_SECRET`), and its in-process gateway still
-    // issues the executor a recording-upload token, signed with a
-    // per-process key its REST stack shares, so the recording reaches the hub.
+    // Self-Hosted-Fleet M5 review: this API-key hub signs the executor's
+    // recording-upload token with the session secret derived from its default
+    // token-signing key, which its REST stack verifies with, so the recording
+    // reaches the hub.
     wait_for_recording_finalized(&hub, &session, &mut log).await?;
 
     let (placed, session) =
@@ -675,7 +703,7 @@ async fn test_placed_session_recording_reaches_oss_hub() -> Result<()> {
             "hub start",
         )
         .await?;
-    let executor = enroll_executor(&hub, root, "m5-recorder", None, &mut log).await?;
+    let executor = enroll_executor(&hub, root, "m5-recorder", None, &[], &mut log).await?;
 
     // The client knows the hub only as a catalog entry with an API key file.
     let client_home = root.join("client-home");
@@ -775,6 +803,84 @@ async fn test_placed_session_recording_reaches_oss_hub() -> Result<()> {
     // the final sequence the executor reported.
     wait_for_recording_finalized(&hub, &session_id, &mut log).await?;
 
+    drop(executor);
+    server.stop();
+    log.record("passed");
+    Ok(())
+}
+
+/// issues/2026-11-02-a-placed-agent-inherits-the-executor-daemons-ah-session-id.org:
+/// an executor's daemon started from inside another Agent Harbor session (an
+/// agent that ran `ah login`) carries that session's per-session variables.
+/// The agent the executor runs for a placed session gets its OWN session id as
+/// `AH_SESSION_ID` and none of the inherited per-session endpoints — its `ah`
+/// commands default to them (Agent-Notification-Channel.md), so inherited ones
+/// would act on another session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn test_a_placed_agent_runs_as_its_own_session_not_the_daemons() -> Result<()> {
+    let mut log = TestLog::create(
+        SUITE,
+        "test_a_placed_agent_runs_as_its_own_session_not_the_daemons",
+    )?;
+    let tmp = tempfile::tempdir().context("tempdir")?;
+    let root = tmp.path();
+    let hub = Hub::new(root.join("hub-home"), "hub-identity")?;
+    let mut server = hub.start(&[], &mut log, "hub start").await?;
+    // What the daemon inherits from the session that launched it.
+    let foreign: [(&str, OsString); 4] = [
+        ("AH_SESSION_ID", "the-launching-session".into()),
+        ("AH_SESSION_FORK_SOCKET", "/nonexistent/fork.sock".into()),
+        (
+            "AH_SUPERVISOR_NOTIFY_SOCKET",
+            "/nonexistent/notify.sock".into(),
+        ),
+        (
+            "AH_TASK_MANAGER_SOCKET",
+            "/nonexistent/task-manager.sock".into(),
+        ),
+    ];
+    let executor = enroll_executor(&hub, root, "identity-exec", None, &foreign, &mut log).await?;
+
+    let (placed_on, session_id) =
+        place(&hub, root, &["--executor", &executor.executor_id], &mut log).await?;
+    assert_eq!(placed_on, executor.executor_id, "{}", log.context());
+    let deadline = Instant::now() + RUN_TIMEOUT;
+    while runs(&executor.marker) < 1 {
+        ensure!(
+            Instant::now() < deadline,
+            "the executor never ran the placed session; {}",
+            log.context()
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let seen = std::fs::read_to_string(&executor.agent_env)
+        .with_context(|| format!("the stand-in recorded no environment; {}", log.context()))?;
+    log.record(format!("agent environment:\n{seen}"));
+    let value = |key: &str| {
+        seen.lines()
+            .find_map(|line| line.strip_prefix(&format!("{key}=")))
+            .map(str::to_string)
+    };
+    assert_eq!(
+        value("AH_SESSION_ID").as_deref(),
+        Some(session_id.as_str()),
+        "the agent's AH_SESSION_ID is its placed session; {}",
+        log.context()
+    );
+    for key in [
+        "AH_SESSION_FORK_SOCKET",
+        "AH_SUPERVISOR_NOTIFY_SOCKET",
+        "AH_TASK_MANAGER_SOCKET",
+    ] {
+        assert_eq!(
+            value(key).as_deref(),
+            Some("<unset>"),
+            "{key} of the launching session must not reach the placed agent; {}",
+            log.context()
+        );
+    }
+    wait_for_completed(&hub, &session_id, &mut log).await?;
     drop(executor);
     server.stop();
     log.record("passed");

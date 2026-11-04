@@ -19,6 +19,9 @@
  * https://www.electronjs.org/docs/latest/tutorial/security#15-do-not-use-shellopenexternal-with-untrusted-content
  */
 
+/** Where Help → Report Issue, and the Background Process status dialog, send the user. */
+export const REPORT_ISSUE_URL = 'https://github.com/agent-harbor/agent-harbor/issues';
+
 /** The schemes the main window may open in the system browser. */
 const EXTERNAL_SCHEMES = new Set(['http:', 'https:']);
 

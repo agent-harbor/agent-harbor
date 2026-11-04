@@ -35,6 +35,15 @@
 //! and [`test_enroll_drops_a_saved_request_gone_from_the_server`] (an expired or
 //! removed request is dropped with a clear message).
 //!
+//! [`e2e_pulled_account_launches_with_host_home`] (Host-Home Launch Composition
+//! HL10) launches the accounts a second device received -- by `enroll`'s pull,
+//! encrypted at rest on their origin, or only by the daemon's background pass --
+//! with `ah claude --home-isolation host --account` and in an isolated HOME,
+//! through a real `ah server start` process as the relay. Its background pass
+//! is `sync::run_background_pass` called directly: the live daemon starts that
+//! pass only for a platform server with an `ah login` session, and a
+//! single-user `ah server` authenticates with an API key.
+//!
 //! # Mocks and substitutions (justification)
 //!
 //! None of the credential path is mocked: the `ah` binary, the vault, the
@@ -51,6 +60,9 @@
 //!
 //! No secret is printed: the per-test log records command lines and exit
 //! statuses, and output only for commands whose output cannot carry a value.
+
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
 
 use std::collections::BTreeSet;
 use std::io::Write as _;
@@ -763,8 +775,9 @@ async fn add_encrypted_account(host: &Host, name: &str, token: &str, registry_pa
 // =============================================================================
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn test_second_device_enrolls_pulls_and_launches() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let log = TestLog::new("second-device");
     let relay = Relay::start().await;
     let a = device_a_with_account(&relay, &log).await;
@@ -868,8 +881,9 @@ async fn test_second_device_enrolls_pulls_and_launches() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn test_tombstone_prevents_resurrection() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let log = TestLog::new("tombstone");
     let relay = Relay::start().await;
     let a = device_a_with_account(&relay, &log).await;
@@ -1053,8 +1067,9 @@ fn local_envelope(host: &Host, object_id: &str) -> Value {
 /// joining host (no vault, no registry entry) and its request does not linger on
 /// the relay; the same grant is accepted by a host that pins the right one (G2).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn test_enroll_pinned_to_another_vault_is_refused() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let log = TestLog::new("enroll-pin");
     let relay = Relay::start().await;
     let a = device_a_with_account(&relay, &log).await;
@@ -1202,8 +1217,9 @@ fn relay_pending(a: &Host, log: &TestLog) -> Vec<Value> {
 /// device is the one that was approved). A wrong passphrase opens nothing and
 /// drops nothing (G2, `specs/Self-Hosted-Fleet.md` § 3.6.1).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn test_enroll_resumes_after_timeout_and_later_approval() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let log = TestLog::new("enroll-resume");
     let relay = Relay::start().await;
     let a = device_a_with_account(&relay, &log).await;
@@ -1294,8 +1310,9 @@ async fn test_enroll_resumes_after_timeout_and_later_approval() {
 /// one that expired (the relay keeps a request for an hour) and one that was
 /// removed on the server (an approver withdrawing it). Nothing is joined.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn test_enroll_drops_a_saved_request_gone_from_the_server() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let log = TestLog::new("enroll-gone");
     let relay = Relay::start().await;
     let a = device_a_with_account(&relay, &log).await;
@@ -1373,8 +1390,9 @@ fn copy_umk(from: &Host, to: &Host) {
 /// under its own passphrase. A host holding a copy of another vault is
 /// refused when the grant arrives, and keeps its copy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn test_host_with_a_copied_vault_enrolls_as_a_device() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let log = TestLog::new("copied-umk-enroll");
     let relay = Relay::start().await;
     let a = device_a_with_account(&relay, &log).await;
@@ -1487,8 +1505,9 @@ async fn registry_labels(host: &Host) -> BTreeSet<String> {
 /// when a later pass can open it), and changes nothing the second time it runs
 /// (G9a, G9c).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn test_background_pass_materializes_retries_and_applies_tombstones() {
+    let _env = env_snapshot::EnvSnapshot::take();
     use ah_cli::credentials::sync::run_background_pass;
     use ah_vault_sync_client::{VaultSyncClient, VaultSyncTransport};
 
@@ -1636,13 +1655,16 @@ async fn test_background_pass_materializes_retries_and_applies_tombstones() {
     assert!(!registry_labels(&b).await.contains("second/claude"));
 }
 
-/// The edges of a removal: an account the sync policy never sealed gets no
-/// tombstone (and so no deletion reaches another device from it), and a removal
-/// made while the vault is locked is recorded in `pending-removals.json`
+/// The edges of a removal: a rotating login the sync policy never seals is
+/// still recorded in the vault, as a held entry with no secret (the vault is
+/// the account registry, VAR-AREQ1, `specs/Vault-Account-Credentials.md`), so
+/// its removal is a tombstone that reaches every device; and a removal made
+/// while the vault is locked is recorded in `pending-removals.json`
 /// (owner-only, no credential) and sealed by the next unlocked push (G9c).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn test_removal_edges_unsealed_account_and_locked_vault() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let log = TestLog::new("removal-edges");
     let relay = Relay::start().await;
     let a = device_a_with_account(&relay, &log).await;
@@ -1679,31 +1701,30 @@ async fn test_removal_edges_unsealed_account_and_locked_vault() {
         matches!(row["status"].as_str(), Some("skipped" | "refused")),
         "the policy keeps it local: {row}"
     );
+    let held = local_envelope(&a, &local_id);
     assert!(
-        relay.object_version(&local_id).is_none(),
-        "nothing was uploaded for it"
+        held["tombstone"] == true
+            && held["credential"].is_null()
+            && !contains_bytes(held.to_string().as_bytes(), b"invented-refresh"),
+        "only its held entry, with no secret, is in the vault: {held}"
     );
 
     let removed = a.must_json(&["credentials", "--json", "remove", "local-only"], &log);
-    assert_eq!(removed["vault_removal"], "not-synced", "{removed}");
+    assert_eq!(removed["vault_removal"], "tombstoned", "{removed}");
     let pushed = a.must_json(
         &["credentials", "--json", "push", "--server", RELAY_NAME],
         &log,
     );
     assert!(
-        !string_set(&pushed["pushed"]).contains(&local_id),
-        "no tombstone was uploaded: {pushed}"
+        string_set(&pushed["pushed"]).contains(&local_id),
+        "the removal is uploaded: {pushed}"
     );
+    let removal = local_envelope(&a, &local_id);
     assert!(
-        relay.object_version(&local_id).is_none(),
-        "the relay never learns of it"
-    );
-    assert!(
-        ah_vault::Vault::open(a.credentials_dir())
-            .read_object(&local_id)
-            .expect("read")
-            .is_none(),
-        "no tombstone object exists in A's own vault"
+        removal["tombstone"] == true
+            && removal["deleted_at"].is_string()
+            && removal["entry"]["state"] == "removed",
+        "the held entry became a deletion tombstone: {removal}"
     );
 
     // A removal while the vault is locked is recorded, not lost.
@@ -1804,8 +1825,9 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 /// * the hub's session and session-list answers, and every file under its home,
 ///   carry no `agentHarbor.credentialProjection` label.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn test_remote_session_gets_projected_setup_token() -> anyhow::Result<()> {
+    let _env = env_snapshot::EnvSnapshot::take();
     use anyhow::Context as _;
     let mut hub_log = HubLog::create(
         "fleet-credentials-m7",
@@ -2126,4 +2148,295 @@ async fn session_count(db_path: &Path) -> anyhow::Result<i64> {
     let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM sessions").fetch_one(&pool).await?;
     pool.close().await;
     Ok(count)
+}
+
+// =============================================================================
+// HL10: a pulled account launches with the host HOME and in an isolated HOME
+// =============================================================================
+
+/// An account the daemon's background pass materialized; never `pull`ed.
+const SYNCED_ACCOUNT: &str = "synced";
+
+/// Stops the per-user daemon a launch may have started under `AH_HOME` (its
+/// `server.pid`) however the test ends, so no `ah daemon serve` outlives the
+/// device directory it serves.
+struct DaemonStop(PathBuf);
+
+impl Drop for DaemonStop {
+    fn drop(&mut self) {
+        let pid = std::fs::read_to_string(self.0.join("server.pid"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|value| value.get("pid").and_then(Value::as_i64));
+        if let Some(pid) = pid {
+            let _ = Command::new("kill")
+                .arg(pid.to_string())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+/// What the stand-in agent of one direct launch reported.
+struct DirectLaunch {
+    output: Output,
+    /// `oauth=…`, `api_key=…` and `home=…` lines, empty when the agent never ran.
+    seen: Vec<String>,
+}
+
+impl DirectLaunch {
+    fn saw(&self, line: &str) -> bool {
+        self.seen.iter().any(|l| l == line)
+    }
+}
+
+impl Host {
+    /// The unsandboxed direct launch the `ai --ah-lite` wrapper composes
+    /// (`ah claude --no-sandbox --working-copy in-place --fs-snapshots disable
+    /// --home-isolation <mode> --account <name>`), one-shot, with a stand-in
+    /// Claude that records the credential and the HOME it was given.
+    ///
+    /// Recording (`--no-record`) and request capture (`--no-monitoring`) are
+    /// off: with capture on, Claude is handed a placeholder and the capture
+    /// proxy presents the stored credential, so the agent's environment would
+    /// no longer show which credential the launch read. Neither changes how
+    /// the account is resolved or read from the registry.
+    fn launch_direct(
+        &self,
+        home_isolation: &str,
+        account: &str,
+        unlocked: bool,
+        log: &TestLog,
+    ) -> DirectLaunch {
+        let work = self.home.join("work");
+        std::fs::create_dir_all(&work).expect("mkdir work");
+        init_git_repo(&work);
+        let observed = self.home.join("observed-direct-env.txt");
+        let _ = std::fs::remove_file(&observed);
+        let agent = self.home.join("fake-claude-direct");
+        ah_test_process_tree::write_executable(
+            &agent,
+            format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = \"--version\" ]; then echo '1.2.3 (Claude Code)'; exit 0; fi\n\
+                 {{\n\
+                 echo \"oauth=${{CLAUDE_CODE_OAUTH_TOKEN:-<unset>}}\"\n\
+                 echo \"api_key=${{ANTHROPIC_API_KEY:-<empty>}}\"\n\
+                 echo \"home=$HOME\"\n\
+                 }} > \"{}\" 2>&1\n\
+                 echo OK\n\
+                 exit 0\n",
+                observed.display()
+            ),
+        )
+        .expect("write the stand-in agent");
+        let mut cmd = self.ah_with(
+            &[
+                "claude",
+                "--no-sandbox",
+                "--working-copy",
+                "in-place",
+                "--fs-snapshots",
+                "disable",
+                "--home-isolation",
+                home_isolation,
+                "--account",
+                account,
+                "--no-record",
+                "--no-monitoring",
+                "--",
+                "-p",
+                "report the environment",
+            ],
+            unlocked,
+        );
+        cmd.current_dir(&work)
+            .env("AH_CLAUDE_BINARY", &agent)
+            .env("CLAUDE_CONFIG_DIR", self.home.join(".claude"))
+            .env("AH_SOCKET_DIR", self.home.join("sockets"))
+            // A host environment variable must not decide the answer.
+            .env("ANTHROPIC_API_KEY", "sk-ant-api03-HL10-AMBIENT-KEY")
+            .env("AH_LOG_LEVEL", "error")
+            .env_remove("TMUX");
+        let output = self.run(
+            cmd,
+            &format!("ah claude --home-isolation {home_isolation} --account {account}"),
+            None,
+            log,
+            true,
+        );
+        let seen = std::fs::read_to_string(&observed)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        DirectLaunch { output, seen }
+    }
+}
+
+/// Host-Home Launch Composition **HL10**: an account pushed from one device
+/// and received on a second launches with an explicit `--account` in the
+/// host-home direct launch (`--home-isolation host`) and in an isolated HOME,
+/// through a real `ah server start` process as the relay:
+///
+/// * a plaintext account the second device received by `device enroll`'s pull;
+/// * an account encrypted at rest on its origin, with the vault unlocked
+///   (`AH_VAULT_PASSPHRASE`), and refused with the unlock remedy named when
+///   the vault is locked, before the agent starts;
+/// * an account known only through the daemon's background pass
+///   (`sync::run_background_pass`, called directly as the daemon calls it:
+///   the live daemon starts the pass only for a platform server with an
+///   `ah login` session, and this relay authenticates with an API key);
+///
+/// and the host-home launches leave the host's own Claude configuration
+/// without the stored credential.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
+async fn e2e_pulled_account_launches_with_host_home() -> anyhow::Result<()> {
+    let _env = env_snapshot::EnvSnapshot::take();
+    use ah_cli::credentials::sync::run_background_pass;
+    use ah_vault_sync_client::{VaultSyncClient, VaultSyncTransport};
+    use anyhow::Context as _;
+
+    let mut hub_log = HubLog::create(
+        "fleet-credentials-m7",
+        "e2e_pulled_account_launches_with_host_home",
+    )?;
+    let log = TestLog::new("host-home");
+    let tmp = tempfile::tempdir().context("tempdir")?;
+    let hub = Hub::new(tmp.path().join("hub-home"), "hub-hl10")?;
+    let mut server = hub.start(&[], &mut hub_log, "hub start").await?;
+
+    // --- device A: a plaintext and an encrypted-at-rest account, pushed ----------------
+    let a = Host::new("device-a", PASS_A);
+    let _daemon_a = DaemonStop(a.home.clone());
+    a.must(&["credentials", "init", "--device-name", "device-a"], &log);
+    a.mint_setup_token(ACCOUNT, SETUP_TOKEN, &log);
+    add_encrypted_account(&a, ENCRYPTED_ACCOUNT, ENCRYPTED_TOKEN, PASS_A).await;
+    a.register_server(&hub.rest_base(), &hub.api_key, &log);
+    a.must(
+        &["credentials", "--json", "push", "--server", RELAY_NAME],
+        &log,
+    );
+
+    // --- device B joins the vault; its enroll pulls both accounts ---------------------
+    let b = Host::new("device-b", PASS_B);
+    let _daemon_b = DaemonStop(b.home.clone());
+    let enrolled = enroll_through_relay(&a, &b, &log);
+    assert!(
+        enrolled.status.success(),
+        "device enroll failed; {}",
+        log.context()
+    );
+    let names = b.registry_names().await;
+    assert!(
+        names.contains(ACCOUNT) && names.contains(ENCRYPTED_ACCOUNT),
+        "pulled: {names:?}"
+    );
+
+    // --- an account B learns only from the daemon's background pass ------------------
+    a.mint_setup_token(SYNCED_ACCOUNT, SETUP_TOKEN_2, &log);
+    a.must(&["credentials", "push", "--server", RELAY_NAME], &log);
+    assert!(
+        !b.registry_names().await.contains(SYNCED_ACCOUNT),
+        "B has not received the new account yet"
+    );
+    let client = VaultSyncClient::new(
+        VaultSyncTransport::from_url_api_key(&hub.rest_base(), &hub.api_key)
+            .context("relay transport")?,
+    );
+    {
+        let mut vault = ah_vault::Vault::open(b.credentials_dir());
+        vault.unlock(PASS_B).context("B unlocks its vault")?;
+        let report =
+            run_background_pass(&client, &b.credentials_config(), &mut vault, Some(PASS_B))
+                .await
+                .context("the background pass")?;
+        vault.lock();
+        assert!(
+            report.bridge.materialized.contains(&format!("{SYNCED_ACCOUNT}/claude")),
+            "the pass wrote the account into B's registry: {:?}",
+            report.bridge.materialized
+        );
+    }
+    assert!(b.registry_names().await.contains(SYNCED_ACCOUNT));
+
+    let home_line = format!("home={}", b.home.display());
+    for mode in ["host", "isolated"] {
+        // The plaintext accounts are ordinary registry accounts: they launch
+        // with the vault locked.
+        for (account, token) in [(ACCOUNT, SETUP_TOKEN), (SYNCED_ACCOUNT, SETUP_TOKEN_2)] {
+            let launch = b.launch_direct(mode, account, false, &log);
+            assert!(
+                launch.output.status.success(),
+                "{mode}: the launch with {account} failed; {}",
+                log.context()
+            );
+            assert!(
+                launch.saw(&format!("oauth={token}")),
+                "{mode}: the agent was given {account}'s token; {}",
+                log.context()
+            );
+            assert!(
+                launch.saw("api_key=<empty>"),
+                "{mode}: an ambient ANTHROPIC_API_KEY is blanked; {}",
+                log.context()
+            );
+            assert_eq!(
+                launch.saw(&home_line),
+                mode == "host",
+                "{mode}: the agent runs with the caller's HOME only in host mode; {}",
+                log.context()
+            );
+        }
+
+        // The encrypted-at-rest account launches through the unlocked vault ...
+        let launch = b.launch_direct(mode, ENCRYPTED_ACCOUNT, true, &log);
+        assert!(
+            launch.output.status.success(),
+            "{mode}: the launch with the encrypted account failed; {}",
+            log.context()
+        );
+        assert!(
+            launch.saw(&format!("oauth={ENCRYPTED_TOKEN}")),
+            "{mode}: the encrypted account launched through the vault; {}",
+            log.context()
+        );
+        // ... and with the vault locked it is refused, naming the remedy,
+        // before the agent starts.
+        let launch = b.launch_direct(mode, ENCRYPTED_ACCOUNT, false, &log);
+        assert!(
+            !launch.output.status.success(),
+            "{mode}: a locked vault cannot supply an encrypted account"
+        );
+        assert!(launch.seen.is_empty(), "{mode}: the agent never started");
+        let stderr = String::from_utf8_lossy(&launch.output.stderr);
+        assert!(
+            stderr.contains("unlock") && stderr.contains("AH_VAULT_PASSPHRASE"),
+            "{mode}: the failure names the unlock remedy: {stderr}"
+        );
+
+        if mode == "host" {
+            // The stored credentials were projected, not written into the
+            // caller's HOME (HL5).
+            for (path, bytes) in all_files_under(&b.home.join(".claude")).into_iter().chain(
+                all_files_under(&b.home).into_iter().filter(|(p, _)| {
+                    p.parent() == Some(b.home.as_path())
+                        && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".claude"))
+                }),
+            ) {
+                for token in [SETUP_TOKEN, SETUP_TOKEN_2, ENCRYPTED_TOKEN] {
+                    assert!(
+                        !contains_bytes(&bytes, token.as_bytes()),
+                        "a host-home launch wrote a stored credential to {}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+
+    server.stop();
+    Ok(())
 }

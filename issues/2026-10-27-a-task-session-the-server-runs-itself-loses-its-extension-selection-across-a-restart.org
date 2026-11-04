@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-10-27
+  :resolved: 2026-11-04
   :observed_in: agent-harbor @ 81b98c1e838 (=enabled-practices=, with the uncommitted Enabled-Practices EP2 gap closure, which leaves this path as it was)
   :area: =crates/ah-rest-server/src/extras_consume.rs= (=register_task_extras=, =take_task_extras=, the =PENDING= registry); =crates/ah-rest-server/src/handlers/tasks.rs= (=create_task=); =crates/ah-rest-server/src/executor.rs= (=start_task_inner=, =claimable_queued_sessions=)
   :END:
@@ -58,3 +59,18 @@
 
   - =issues/2026-10-02-rest-task-creation-silently-ignores-extensions-and-idempotency-key.org= — the same request field's other gap.
   - [[file:../milestones/2026-10-06-Enabled-Practices.milestones.org][Enabled-Practices EP2]] — closed the hosted-placement half of this.
+
+* Resolution
+
+  Resolved upstream by 347e25503b2 (=fix(extensions): deliver Claude MCP
+  servers through the session config=), reached =enabled-practices= when
+  =origin/agents= was merged on 2026-11-04. =POST /api/v1/tasks= now stores the
+  request's =ExtrasRequest= with each session
+  (=InternalSession::extras_request=, =StoredExtrasRequest=); the =PENDING=
+  registry, =register_task_extras= and =take_task_extras= are gone. Every
+  launch, a relaunch after a server restart included, reads the stored request
+  in =start_task_inner= (=executor::stored_task_extras_request=) and uses it
+  both to materialize the session's Extensions and to assemble its prompt
+  (=session_prompt::session_prompt_snapshot=), so a session queued before a
+  restart runs with its selection. A stored request that cannot be read
+  refuses the launch instead of running without it.

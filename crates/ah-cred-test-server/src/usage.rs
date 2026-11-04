@@ -29,7 +29,9 @@
 //!   `GET /v1/users/me/balance` (Kimi; documented) —
 //!   [`moonshot_balance_body`], and `GET /api/monitor/usage/quota/limit`
 //!   (Z.ai; the community CodexBar's reading) — [`zai_quota_limit_body`]
-//!   (milestone AL20). Copilot's token exchange (`GET
+//!   (milestone AL20);
+//! * `GET /v1/api/openplatform/coding_plan/remains` (MiniMax; the community
+//!   scripts' reading) — [`minimax_remains_body`] (milestone AL29). Copilot's token exchange (`GET
 //!   /copilot_internal/v2/token`, [`GITHUB_COPILOT_TOKEN_CALLS`]) and
 //!   GitHub's OAuth token endpoint (`POST /login/oauth/access_token`,
 //!   [`GITHUB_OAUTH_TOKEN_CALLS`]) only count their calls.
@@ -94,6 +96,8 @@ pub enum UsageFixture {
     Moonshot,
     /// `GET /api/monitor/usage/quota/limit` (Z.ai; milestone AL20).
     Zai,
+    /// `GET /v1/api/openplatform/coding_plan/remains` (MiniMax; milestone AL29).
+    Minimax,
 }
 
 impl UsageFixture {
@@ -109,6 +113,7 @@ impl UsageFixture {
             UsageFixture::DeepSeek => "deepseek",
             UsageFixture::Moonshot => "moonshot",
             UsageFixture::Zai => "zai",
+            UsageFixture::Minimax => "minimax",
         }
     }
 
@@ -124,6 +129,7 @@ impl UsageFixture {
             UsageFixture::DeepSeek => deepseek_balance_body(),
             UsageFixture::Moonshot => moonshot_balance_body(),
             UsageFixture::Zai => zai_quota_limit_body(),
+            UsageFixture::Minimax => minimax_remains_body(),
         })
     }
 }
@@ -318,6 +324,8 @@ pub const USAGE_BODY_MARKERS: &[&str] = &[
     "account-fixture-al8-0001",
     "work-a@example.com",
     "fixture-project-al8",
+    // The banked-reset body's upsell banner (AL27): noted, never stored.
+    "fixture-upsell-al27",
 ];
 
 /// An invented `/api/oauth/usage` body: utilization percentages, ISO 8601
@@ -375,6 +383,27 @@ pub fn chatgpt_usage_body() -> Value {
         }],
         "rate_limit_reached_type": null
     })
+}
+
+/// [`chatgpt_usage_body`] with the banked-reset members Codex reads beside
+/// the limits (milestone AL27; `RateLimitStatusWithResetCredits` in
+/// `third-party/codex/codex-rs/backend-client/src/types.rs`):
+/// `rate_limit_reset_credits` set to `reset_credits` and an invented
+/// `rate_limit_upsell` banner.
+pub fn chatgpt_usage_body_with_reset_credits(reset_credits: Value) -> Value {
+    let mut body = chatgpt_usage_body();
+    body["rate_limit_reset_credits"] = reset_credits;
+    body["rate_limit_upsell"] = json!({"kind": "fixture-upsell-al27", "cta": "invented"});
+    body
+}
+
+/// [`anthropic_usage_body`] with Claude Code's limit-reset member `member`
+/// (`juniper_tide` or `cedar_ember`) set to `value` (milestone AL27): the
+/// layout the Claude Code 2.1.300 bundle validates, unconfirmed on the wire.
+pub fn anthropic_usage_body_with_limit_resets(member: &str, value: Value) -> Value {
+    let mut body = anthropic_usage_body();
+    body[member] = value;
+    body
 }
 
 /// An invented `retrieveUserQuota` body: one bucket per model and token type.
@@ -540,6 +569,36 @@ pub fn zai_quota_limit_body() -> Value {
     })
 }
 
+/// The intervals the MiniMax fixture names, Unix milliseconds: a five-hour
+/// interval ending 2027-01-15T10:00:00Z and a daily one ending
+/// 2027-01-16T00:00:00Z, each as `(start_time, end_time)`.
+pub const MINIMAX_INTERVALS_MS: [(i64, i64); 2] = [
+    (1_799_989_200_000, 1_800_007_200_000),
+    (1_800_000_000_000, 1_800_086_400_000),
+];
+
+/// An invented `/v1/api/openplatform/coding_plan/remains` body in the layout
+/// the community scripts read (`model_remains[]` with per-model interval
+/// counts; unconfirmed on the wire, `ah_account_limits::bodies`): a
+/// five-hour text model, a daily speech model and an unmetered image model.
+pub fn minimax_remains_body() -> Value {
+    let [(text_start, text_end), (speech_start, speech_end)] = MINIMAX_INTERVALS_MS;
+    json!({
+        "model_remains": [
+            {"model_name": "MiniMax-M2", "start_time": text_start, "end_time": text_end,
+             "remains_time": 3_600_000, "current_interval_total_count": 1500,
+             "current_interval_usage_count": 1380},
+            {"model_name": "speech-2.6-hd", "start_time": speech_start,
+             "end_time": speech_end, "remains_time": 43_200_000,
+             "current_interval_total_count": 200, "current_interval_usage_count": 200},
+            {"model_name": "image-01", "start_time": speech_start, "end_time": speech_end,
+             "remains_time": 43_200_000, "current_interval_total_count": 0,
+             "current_interval_usage_count": 0}
+        ],
+        "base_resp": {"status_code": 0, "status_msg": "success"}
+    })
+}
+
 fn has_bearer(headers: &HeaderMap) -> bool {
     headers
         .get(header::AUTHORIZATION)
@@ -639,6 +698,11 @@ pub(crate) async fn moonshot_balance(
 
 pub(crate) async fn zai_quota_limit(State(state): State<AppState>, headers: HeaderMap) -> Response {
     respond(&state, UsageFixture::Zai, &headers, None)
+}
+
+/// `GET /v1/api/openplatform/coding_plan/remains` (MiniMax; milestone AL29).
+pub(crate) async fn minimax_remains(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    respond(&state, UsageFixture::Minimax, &headers, None)
 }
 
 /// `GET /copilot_internal/v2/token`: the exchange of a GitHub token for a

@@ -138,17 +138,24 @@ async function check(response: Response, what: string): Promise<Response> {
 
 /**
  * Remove every account limits row of the mock's default organization, and every
- * registry account.
+ * registry account. `baseUrl` names another mock server (AL41: the hub); the
+ * page's mock daemon by default.
  */
-export async function resetAccountLimits(): Promise<void> {
+export async function resetAccountLimits(baseUrl: string = getMockApiBaseUrl()): Promise<void> {
   await check(
-    await fetch(`${getMockApiBaseUrl()}/__mock__/account-limits`, { method: 'DELETE' }),
+    await fetch(`${baseUrl}/__mock__/account-limits`, { method: 'DELETE' }),
     'reset account limits',
   );
 }
 
-/** Add registry accounts, then store observations and facts, as the proxy and collectors would. */
-export async function seedAccountLimits(seed: AccountLimitsSeed): Promise<void> {
+/**
+ * Add registry accounts, then store observations and facts, as the proxy and
+ * collectors would. `baseUrl` as for {@link resetAccountLimits}.
+ */
+export async function seedAccountLimits(
+  seed: AccountLimitsSeed,
+  baseUrl: string = getMockApiBaseUrl(),
+): Promise<void> {
   const body = {
     windows: (seed.windows ?? []).map(window => ({ scope: '', ...window })),
     credentials: (seed.credentials ?? []).map(facts => ({ factors: [], ...facts })),
@@ -157,7 +164,7 @@ export async function seedAccountLimits(seed: AccountLimitsSeed): Promise<void> 
     ...(seed.refresh === undefined ? {} : { refresh: seed.refresh }),
   };
   await check(
-    await fetch(`${getMockApiBaseUrl()}/__mock__/account-limits`, {
+    await fetch(`${baseUrl}/__mock__/account-limits`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),

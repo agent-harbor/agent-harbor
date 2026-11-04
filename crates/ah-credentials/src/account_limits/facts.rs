@@ -658,7 +658,7 @@ fn access_token_jwt(payload: &Value) -> Option<&str> {
 /// ([RFC 7515 §7.1](https://www.rfc-editor.org/rfc/rfc7515#section-7.1)),
 /// decoded without verifying the signature: only times and a plan name are
 /// read from them, and nothing is trusted for access.
-pub(super) fn jwt_claims(token: &str) -> Option<Value> {
+pub fn jwt_claims(token: &str) -> Option<Value> {
     if token.len() > MAX_JWT_BYTES {
         return None;
     }
@@ -684,11 +684,33 @@ fn jwt_expiry(token: &str) -> Option<DateTime<Utc>> {
     Utc.timestamp_opt(seconds, 0).single()
 }
 
-/// The plan the payload names: Claude's `claudeAiOauth.subscriptionType`, or
-/// the ChatGPT plan of a Codex id token.
+/// The finer Claude plan a stored `rateLimitTier` names, beside a
+/// `subscriptionType` of `max` that spans both Max plans (milestone AL48;
+/// `specs/Account-Limits-Dashboard.md` § "Accounts with no 5-hour limit",
+/// the plan tier table): Max 20x, renamed Ultra on 2026-10-30, and Max 5x,
+/// renamed Max. `default_claude_max_20x` is the spelling the existing
+/// fixtures show; the 5x spelling is its counterpart. Any other value keeps
+/// the plain `max`.
+const CLAUDE_MAX_RATE_LIMIT_TIERS: &[(&str, &str)] = &[
+    ("default_claude_max_20x", "max_20x"),
+    ("default_claude_max_5x", "max_5x"),
+];
+
+/// The plan the payload names: Claude's `claudeAiOauth.subscriptionType`
+/// (made `max_20x` or `max_5x` by a known `rateLimitTier`, AL48), or the
+/// ChatGPT plan of a Codex id token.
 fn plan_tier_of(payload: &Value) -> Option<String> {
-    let claude =
-        non_empty_string_at(payload, &["claudeAiOauth", "subscriptionType"]).map(str::to_string);
+    let claude = non_empty_string_at(payload, &["claudeAiOauth", "subscriptionType"]).map(|plan| {
+        let rate_limit_tier = non_empty_string_at(payload, &["claudeAiOauth", "rateLimitTier"]);
+        match (plan, rate_limit_tier) {
+            ("max", Some(tier)) => CLAUDE_MAX_RATE_LIMIT_TIERS
+                .iter()
+                .find(|(known, _)| *known == tier)
+                .map_or(plan, |&(_, finer)| finer),
+            _ => plan,
+        }
+        .to_string()
+    });
     let chatgpt = || {
         let id_token = non_empty_string_at(payload, &["tokens", "id_token"])?;
         let claims = jwt_claims(id_token)?;
@@ -847,6 +869,42 @@ mod tests {
         assert_eq!(
             StoredCredentialMetadata::from_payload(AgentSoftware::Claude, &payload).plan_tier,
             None
+        );
+    }
+
+    /// AL48: a Claude `max` login's `rateLimitTier` tells the two Max plans
+    /// apart (Max 20x is now Ultra, Max 5x is now Max); without one, or with
+    /// one this version does not know, the plan stays `max`, and another
+    /// plan is not touched.
+    #[test]
+    fn test_al48_a_claude_max_plan_is_refined_by_its_rate_limit_tier() {
+        let plan = |subscription: &str, tier: Option<&str>| {
+            let mut oauth = json!({"accessToken": "fixture", "subscriptionType": subscription});
+            if let Some(tier) = tier {
+                oauth["rateLimitTier"] = json!(tier);
+            }
+            StoredCredentialMetadata::from_payload(
+                AgentSoftware::Claude,
+                &json!({"claudeAiOauth": oauth}),
+            )
+            .plan_tier
+        };
+        assert_eq!(
+            plan("max", Some("default_claude_max_20x")).as_deref(),
+            Some("max_20x")
+        );
+        assert_eq!(
+            plan("max", Some("default_claude_max_5x")).as_deref(),
+            Some("max_5x")
+        );
+        assert_eq!(plan("max", None).as_deref(), Some("max"));
+        assert_eq!(
+            plan("max", Some("default_claude_invented")).as_deref(),
+            Some("max")
+        );
+        assert_eq!(
+            plan("pro", Some("default_claude_max_20x")).as_deref(),
+            Some("pro")
         );
     }
 

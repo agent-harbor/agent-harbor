@@ -37,10 +37,27 @@
 //!
 //! The contract is specified under `ah agent start` in
 //! `specs/CLI/server.md` ("Signals and exit status").
+//!
+//! Off Unix no stop signal is handled (every stop-signal path is Unix-only),
+//! so the module's signal-handling items are compiled but unused there.
+
+#![cfg_attr(not(unix), allow(dead_code))]
 
 use std::future::Future;
 use std::process::ExitStatus;
 use std::time::Duration;
+
+/// Off Unix, the `libc` names this module's portable parts are typed with
+/// (`libc` is a Unix-only dependency of this crate). No stop signal is
+/// received there ([`PendingStopSignals`] installs no handler), so only the
+/// types and `SIGINT`'s identity are needed.
+#[cfg(not(unix))]
+#[allow(non_camel_case_types)]
+mod libc {
+    pub(crate) use std::ffi::c_int;
+    pub(crate) type pid_t = i32;
+    pub(crate) const SIGINT: c_int = 2;
+}
 
 /// How long a launch that was told to stop waits for its agent before it
 /// settles the row, and before it kills the agent.
@@ -150,6 +167,7 @@ impl LaunchPosition {
 /// former reaches the agent twice. Where the origin is not reported (macOS),
 /// `SIGINT` is read as the keyboard interrupt it almost always is (the
 /// terminal's rule), and `SIGTERM` / `SIGHUP` as sent to the launch alone.
+#[cfg(unix)]
 pub(crate) fn agent_already_received(
     received: ReceivedSignal,
     agent_pgid: libc::pid_t,
@@ -196,7 +214,7 @@ fn forwarded_signal_reached_the_command(
 /// Off Linux the kernel's own signals carry no origin (they read as
 /// [`SignalOrigin::Unknown`]), so a reported origin is either the supervisor's
 /// tree-wide stop, which reached the agent too, or a `kill(2)`, which did not.
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn forwarded_signal_reached_the_command(
     _signal: libc::c_int,
     origin: SignalOrigin,
@@ -215,6 +233,7 @@ fn forwarded_signal_reached_the_command(
 /// wakes up to handle the hangup; under `exec` that leader was the agent.
 /// Darwin sends the leader no `SIGCONT` with the hangup, and does not report
 /// a terminal signal's origin anyway.
+#[cfg(unix)]
 fn pairs_with_sigcont(received: ReceivedSignal, launch_leads_session: bool) -> bool {
     received.signal == libc::SIGHUP
         && received.origin == SignalOrigin::Kernel
@@ -621,8 +640,10 @@ impl<'a> LaunchWait<'a> {
 
 /// A stop signal reached a launch with an adopted row before its agent was
 /// spawned: there is no agent to forward it to, so the run is over. The row
-/// (when `location` names one) is settled `stopped`, and the launch ends by
-/// the signal, as the launch would have under `exec`, which it had not
+/// (when `location` names one) is settled `stopped`, the Git worktree the
+/// launch prepared for itself is removed ([`LAUNCH_WORKTREE`]: the process
+/// ends here, so no guard of `AgentStartArgs::run` will), and the launch ends
+/// by the signal, as the launch would have under `exec`, which it had not
 /// reached yet.
 async fn stop_before_spawn(
     location: Option<&crate::session_priority::AdoptedRowLocation>,
@@ -641,6 +662,7 @@ async fn stop_before_spawn(
         )
         .await;
     }
+    remove_launch_worktree_before_dying().await;
     #[cfg(unix)]
     {
         die_by(received.signal)
@@ -649,6 +671,161 @@ async fn stop_before_spawn(
     {
         flush_stdio();
         std::process::exit(128 + received.signal)
+    }
+}
+
+/// A Git worktree the launch prepared for itself and so must remove, however
+/// it ends (`specs/FS-Snapshots/Git-Based-Snapshots.md` § "Cleanup"): the
+/// provider's cleanup token, and where the worktree is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LaunchOwnedWorktree {
+    pub(crate) cleanup_token: String,
+    pub(crate) path: std::path::PathBuf,
+}
+
+/// Where the launch's Git worktree is known to every path that ends the
+/// process before `AgentStartArgs::run` returns.
+///
+/// `run` registers the worktree as soon as it is prepared, when it arms the
+/// guard of its return path (`GitWorktreeRemovedOnReturn`). A stop signal
+/// that arrives before the agent is spawned ends the process from the
+/// stop-signal watcher's task ([`stop_before_spawn`]), where no guard of
+/// `run`'s frame runs; it removes the registered worktree first. Whichever
+/// path removes it takes it out of the slot *under the lock*, so the other
+/// path — racing with it, or arriving later — waits for the removal to finish
+/// and then finds nothing to do: the worktree is never removed twice. A path
+/// that removed the worktree by other means forgets it here ([`Self::forget`]).
+pub(crate) struct LaunchWorktreeSlot {
+    worktree: std::sync::Mutex<Option<LaunchOwnedWorktree>>,
+}
+
+/// The launch's Git worktree, for the process that is the launch.
+pub(crate) static LAUNCH_WORKTREE: LaunchWorktreeSlot = LaunchWorktreeSlot::new();
+
+/// What [`LaunchWorktreeSlot::remove_registered`] found and did.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WorktreeRemoval {
+    /// Nothing was registered: another path removed the worktree, or the
+    /// launch has none.
+    Nothing,
+    /// The registered worktree's directory was already gone, so there was
+    /// nothing to remove; the path that removed it prunes the registration.
+    AlreadyGone,
+    /// The worktree was removed.
+    Removed,
+    /// The removal failed; the worktree is no longer registered (a second
+    /// attempt would fail the same way), so it is left to be reclaimed.
+    Failed(String),
+}
+
+impl LaunchWorktreeSlot {
+    pub(crate) const fn new() -> Self {
+        Self {
+            worktree: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<LaunchOwnedWorktree>> {
+        // A panic while the lock was held cannot have left the slot
+        // inconsistent: it holds one value, written whole.
+        self.worktree.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Make `worktree` the launch's. One launch runs per process, so a slot
+    /// that is already taken is a bug worth a warning; the newer worktree
+    /// wins, as it is the one the running launch owns.
+    pub(crate) fn register(&self, worktree: LaunchOwnedWorktree) {
+        let mut slot = self.lock();
+        if let Some(previous) = slot.as_ref().filter(|previous| **previous != worktree) {
+            tracing::warn!(
+                previous = %previous.path.display(),
+                registered = %worktree.path.display(),
+                "the launch registered a second Git worktree; the first is no longer removed \
+                 by its stop path"
+            );
+        }
+        *slot = Some(worktree);
+    }
+
+    /// The worktree with `cleanup_token` was removed by a path that did not
+    /// go through this slot: there is nothing left for the stop path to do.
+    pub(crate) fn forget(&self, cleanup_token: &str) {
+        let mut slot = self.lock();
+        if slot.as_ref().is_some_and(|worktree| worktree.cleanup_token == cleanup_token) {
+            *slot = None;
+        }
+    }
+
+    /// Remove the registered worktree now, with the Git provider's cleanup
+    /// (`git worktree remove --force`, then `git worktree prune`: the same
+    /// removal `ah agent workspace cleanup` runs for a `git:` token). `why`
+    /// says, in the log, on which path the launch is ending. With `only`, a
+    /// registered worktree with another token is left alone (the guard of
+    /// `run`'s return path removes only the worktree it was armed for).
+    pub(crate) fn remove_registered(&self, only: Option<&str>, why: &str) -> WorktreeRemoval {
+        self.remove_registered_with(only, why, |worktree| {
+            ah_fs_snapshots::FsSnapshotProvider::cleanup(
+                &ah_fs_snapshots::GitProvider::new(),
+                &worktree.cleanup_token,
+            )
+            .map_err(|error| error.to_string())
+        })
+    }
+
+    /// [`Self::remove_registered`] with the removal itself as `remove`, which
+    /// runs while the slot is locked: a concurrent caller waits for it and
+    /// then sees the slot empty.
+    pub(crate) fn remove_registered_with(
+        &self,
+        only: Option<&str>,
+        why: &str,
+        remove: impl FnOnce(&LaunchOwnedWorktree) -> Result<(), String>,
+    ) -> WorktreeRemoval {
+        let mut slot = self.lock();
+        let Some(worktree) = slot.take_if(|worktree| {
+            only.is_none_or(|cleanup_token| worktree.cleanup_token == cleanup_token)
+        }) else {
+            return WorktreeRemoval::Nothing;
+        };
+        if !worktree.path.exists() {
+            return WorktreeRemoval::AlreadyGone;
+        }
+        match remove(&worktree) {
+            Ok(()) => {
+                tracing::info!(
+                    worktree = %worktree.path.display(),
+                    "removed the launch's Git worktree {why}"
+                );
+                WorktreeRemoval::Removed
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    worktree = %worktree.path.display(),
+                    "could not remove the launch's Git worktree {why}"
+                );
+                WorktreeRemoval::Failed(error)
+            }
+        }
+    }
+}
+
+/// Remove the launch's Git worktree before the process ends by a stop signal
+/// ([`stop_before_spawn`]). The removal runs `git` and blocks for as long as
+/// `git worktree remove --force` takes on the checkout, so it runs on the
+/// runtime's blocking pool rather than on the worker thread the watcher task
+/// (or the launch's main task, from `LaunchWait::spawn`) is polled on, and
+/// is awaited: the process must not die before it is done.
+async fn remove_launch_worktree_before_dying() {
+    let removal = tokio::task::spawn_blocking(|| {
+        LAUNCH_WORKTREE.remove_registered(None, "before its agent was spawned")
+    })
+    .await;
+    if let Err(error) = removal {
+        tracing::warn!(
+            %error,
+            "the removal of the launch's Git worktree did not finish before the launch ends"
+        );
     }
 }
 

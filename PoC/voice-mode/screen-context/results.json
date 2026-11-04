@@ -1,0 +1,605 @@
+{
+  "meta": {
+    "machine": "Apple M1 Pro",
+    "macos": "26.5.2",
+    "load_at_start": [
+      226.8,
+      235.6,
+      212.8
+    ],
+    "reps": 5,
+    "permissions": {
+      "accessibility": false,
+      "screen_recording": true
+    },
+    "tokenizer": "tiktoken cl100k_base",
+    "load_at_end": [
+      209.9,
+      222.0,
+      215.3
+    ]
+  },
+  "window": {
+    "frontmost_app (NSWorkspace)": {
+      "n": 20,
+      "wall_ms_median": 0.01,
+      "wall_ms_p90": 0.04,
+      "cpu_ms_median": 0.02,
+      "energy_mj_median": 0.0
+    },
+    "window_list (CGWindowListCopyWindowInfo)": {
+      "n": 20,
+      "wall_ms_median": 32.21,
+      "wall_ms_p90": 462.19,
+      "cpu_ms_median": 11.78,
+      "energy_mj_median": 27.96,
+      "windows": 102,
+      "windows_with_title": 89
+    },
+    "front_window (app + title)": {
+      "n": 20,
+      "wall_ms_median": 39.55,
+      "wall_ms_p90": 274.29,
+      "cpu_ms_median": 11.64,
+      "energy_mj_median": 26.92,
+      "output_tokens": 14,
+      "title_available": true
+    }
+  },
+  "ax": {
+    "trusted": false,
+    "terminal": {
+      "n": 5,
+      "wall_ms_median": 47.32,
+      "wall_ms_p90": 238.87,
+      "cpu_ms_median": 0.24,
+      "energy_mj_median": 0.24,
+      "app": "iTerm2",
+      "error": "kAXErrorAPIDisabled (no Accessibility permission)",
+      "nodes": 0,
+      "text_chars": 0,
+      "output_tokens": 0,
+      "has_selection": false,
+      "focused_role": null
+    },
+    "editor": {
+      "n": 5,
+      "wall_ms_median": 0.2,
+      "wall_ms_p90": 0.45,
+      "cpu_ms_median": 0.07,
+      "energy_mj_median": 0.2,
+      "app": "Antigravity",
+      "error": "kAXErrorAPIDisabled (no Accessibility permission)",
+      "nodes": 0,
+      "text_chars": 0,
+      "output_tokens": 0,
+      "has_selection": false,
+      "focused_role": null
+    },
+    "browser": {
+      "n": 5,
+      "wall_ms_median": 0.88,
+      "wall_ms_p90": 2.31,
+      "cpu_ms_median": 0.11,
+      "energy_mj_median": 0.18,
+      "app": "Google Chrome",
+      "error": "kAXErrorAPIDisabled (no Accessibility permission)",
+      "nodes": 0,
+      "text_chars": 0,
+      "output_tokens": 0,
+      "has_selection": false,
+      "focused_role": null
+    }
+  },
+  "capture": {
+    "screen_recording": true,
+    "window_size_pt": [
+      1427.0,
+      2486.0
+    ],
+    "screencapture -x -l <id> (PNG file, window)": {
+      "n": 5,
+      "wall_ms_median": 1758.48,
+      "wall_ms_p90": 2746.25,
+      "cpu_ms_median": 220.76,
+      "energy_mj_median": 499.9,
+      "rc": 0,
+      "png_bytes": 1601506
+    },
+    "screencapture -x -m (PNG file, display)": {
+      "n": 5,
+      "wall_ms_median": 1725.68,
+      "wall_ms_p90": 2808.13,
+      "cpu_ms_median": 116.71,
+      "energy_mj_median": 251.08,
+      "rc": 0,
+      "png_bytes": 543043
+    },
+    "SCShareableContent (enumerate)": {
+      "n": 5,
+      "wall_ms_median": 601.92,
+      "wall_ms_p90": 1663.02,
+      "cpu_ms_median": 77.09,
+      "energy_mj_median": 117.25
+    },
+    "SCScreenshotManager (window, in-memory CGImage)": {
+      "n": 5,
+      "wall_ms_median": 220.94,
+      "wall_ms_p90": 288.38,
+      "cpu_ms_median": 4.63,
+      "energy_mj_median": 7.06,
+      "pixels": [
+        2854,
+        4972
+      ]
+    },
+    "SCScreenshotManager (display, in-memory CGImage)": {
+      "n": 5,
+      "wall_ms_median": 146.25,
+      "wall_ms_p90": 356.1,
+      "cpu_ms_median": 2.82,
+      "energy_mj_median": 3.47,
+      "pixels": [
+        3024,
+        1964
+      ]
+    },
+    "CGWindowListCreateImage (window, deprecated)": {
+      "n": 5,
+      "wall_ms_median": 42.07,
+      "wall_ms_p90": 49.44,
+      "cpu_ms_median": 2.38,
+      "energy_mj_median": 2.66,
+      "pixels": [
+        2854,
+        4972
+      ]
+    }
+  },
+  "ocr": {
+    "images": {
+      "editor-2880x1800": [
+        2880,
+        1800
+      ],
+      "editor-window-1600x1000": [
+        1600,
+        1000
+      ],
+      "editor-1x-1440x900": [
+        1440,
+        900
+      ],
+      "terminal-2880x1800": [
+        2880,
+        1800
+      ],
+      "filelist-2880x1800": [
+        2880,
+        1800
+      ]
+    },
+    "cold": {
+      "fast": {
+        "n": 3,
+        "ocr_ms_median": 3041.2,
+        "ocr_ms_max": 6756.9,
+        "cpu_ms_median": 383.3,
+        "energy_mj_median": 715.1,
+        "python_import_ms_median": 2132.5
+      },
+      "fast+lc": {
+        "n": 3,
+        "ocr_ms_median": 2021.3,
+        "ocr_ms_max": 2198.2,
+        "cpu_ms_median": 471.4,
+        "energy_mj_median": 1019.4,
+        "python_import_ms_median": 1847.3
+      },
+      "accurate": {
+        "n": 3,
+        "ocr_ms_median": 3622.8,
+        "ocr_ms_max": 9503.7,
+        "cpu_ms_median": 944.5,
+        "energy_mj_median": 1884.4,
+        "python_import_ms_median": 1354.4
+      },
+      "accurate+lc": {
+        "n": 3,
+        "ocr_ms_median": 10842.5,
+        "ocr_ms_max": 10910.2,
+        "cpu_ms_median": 1824.7,
+        "energy_mj_median": 3743.8,
+        "python_import_ms_median": 1650.1
+      }
+    },
+    "warm": {
+      "editor-2880x1800 fast": {
+        "n": 5,
+        "wall_ms_median": 274.93,
+        "wall_ms_p90": 373.43,
+        "cpu_ms_median": 123.84,
+        "energy_mj_median": 272.15,
+        "word_recall": 0.766,
+        "word_precision": 0.769,
+        "identifier_recall": 0.894,
+        "text_chars": 1741,
+        "output_tokens": 638,
+        "truth_tokens": 680
+      },
+      "editor-2880x1800 fast+lc": {
+        "n": 5,
+        "wall_ms_median": 1008.0,
+        "wall_ms_p90": 1314.27,
+        "cpu_ms_median": 276.22,
+        "energy_mj_median": 597.33,
+        "word_recall": 0.755,
+        "word_precision": 0.761,
+        "identifier_recall": 0.894,
+        "text_chars": 1741,
+        "output_tokens": 633,
+        "truth_tokens": 680
+      },
+      "editor-2880x1800 accurate": {
+        "n": 5,
+        "wall_ms_median": 1176.92,
+        "wall_ms_p90": 3965.85,
+        "cpu_ms_median": 519.12,
+        "energy_mj_median": 1056.79,
+        "word_recall": 0.964,
+        "word_precision": 0.967,
+        "identifier_recall": 0.989,
+        "text_chars": 1845,
+        "output_tokens": 694,
+        "truth_tokens": 680
+      },
+      "editor-2880x1800 accurate+lc": {
+        "n": 5,
+        "wall_ms_median": 3156.31,
+        "wall_ms_p90": 3942.1,
+        "cpu_ms_median": 1317.18,
+        "energy_mj_median": 2773.83,
+        "word_recall": 0.938,
+        "word_precision": 0.931,
+        "identifier_recall": 0.989,
+        "text_chars": 1862,
+        "output_tokens": 700,
+        "truth_tokens": 680
+      },
+      "editor-window-1600x1000 fast": {
+        "n": 5,
+        "wall_ms_median": 164.73,
+        "wall_ms_p90": 508.04,
+        "cpu_ms_median": 65.82,
+        "energy_mj_median": 141.74,
+        "word_recall": 0.748,
+        "word_precision": 0.778,
+        "identifier_recall": 0.848,
+        "text_chars": 1057,
+        "output_tokens": 380,
+        "truth_tokens": 406
+      },
+      "editor-window-1600x1000 fast+lc": {
+        "n": 5,
+        "wall_ms_median": 1554.35,
+        "wall_ms_p90": 2167.78,
+        "cpu_ms_median": 185.67,
+        "energy_mj_median": 359.26,
+        "word_recall": 0.736,
+        "word_precision": 0.765,
+        "identifier_recall": 0.848,
+        "text_chars": 1057,
+        "output_tokens": 378,
+        "truth_tokens": 406
+      },
+      "editor-window-1600x1000 accurate": {
+        "n": 5,
+        "wall_ms_median": 1625.1,
+        "wall_ms_p90": 1983.03,
+        "cpu_ms_median": 373.55,
+        "energy_mj_median": 778.33,
+        "word_recall": 0.956,
+        "word_precision": 0.956,
+        "identifier_recall": 0.987,
+        "text_chars": 1148,
+        "output_tokens": 421,
+        "truth_tokens": 406
+      },
+      "editor-window-1600x1000 accurate+lc": {
+        "n": 5,
+        "wall_ms_median": 1710.01,
+        "wall_ms_p90": 2132.94,
+        "cpu_ms_median": 803.1,
+        "energy_mj_median": 1806.35,
+        "word_recall": 0.95,
+        "word_precision": 0.944,
+        "identifier_recall": 0.987,
+        "text_chars": 1153,
+        "output_tokens": 423,
+        "truth_tokens": 406
+      },
+      "editor-1x-1440x900 fast": {
+        "n": 5,
+        "wall_ms_median": 223.58,
+        "wall_ms_p90": 428.3,
+        "cpu_ms_median": 93.7,
+        "energy_mj_median": 185.72,
+        "word_recall": 0.423,
+        "word_precision": 0.448,
+        "identifier_recall": 0.532,
+        "text_chars": 1678,
+        "output_tokens": 696,
+        "truth_tokens": 680
+      },
+      "editor-1x-1440x900 fast+lc": {
+        "n": 5,
+        "wall_ms_median": 2064.51,
+        "wall_ms_p90": 4648.14,
+        "cpu_ms_median": 357.05,
+        "energy_mj_median": 704.48,
+        "word_recall": 0.456,
+        "word_precision": 0.468,
+        "identifier_recall": 0.521,
+        "text_chars": 1677,
+        "output_tokens": 719,
+        "truth_tokens": 680
+      },
+      "editor-1x-1440x900 accurate": {
+        "n": 5,
+        "wall_ms_median": 1341.88,
+        "wall_ms_p90": 1588.98,
+        "cpu_ms_median": 499.53,
+        "energy_mj_median": 1017.47,
+        "word_recall": 0.974,
+        "word_precision": 0.982,
+        "identifier_recall": 1.0,
+        "text_chars": 1847,
+        "output_tokens": 687,
+        "truth_tokens": 680
+      },
+      "editor-1x-1440x900 accurate+lc": {
+        "n": 5,
+        "wall_ms_median": 3351.56,
+        "wall_ms_p90": 5436.89,
+        "cpu_ms_median": 1312.91,
+        "energy_mj_median": 2730.42,
+        "word_recall": 0.964,
+        "word_precision": 0.953,
+        "identifier_recall": 1.0,
+        "text_chars": 1864,
+        "output_tokens": 699,
+        "truth_tokens": 680
+      },
+      "terminal-2880x1800 fast": {
+        "n": 5,
+        "wall_ms_median": 938.54,
+        "wall_ms_p90": 1147.24,
+        "cpu_ms_median": 179.48,
+        "energy_mj_median": 347.11,
+        "word_recall": 0.86,
+        "word_precision": 0.762,
+        "identifier_recall": 0.878,
+        "text_chars": 2510,
+        "output_tokens": 734,
+        "truth_tokens": 724
+      },
+      "terminal-2880x1800 fast+lc": {
+        "n": 5,
+        "wall_ms_median": 2959.78,
+        "wall_ms_p90": 4508.14,
+        "cpu_ms_median": 505.29,
+        "energy_mj_median": 976.81,
+        "word_recall": 0.86,
+        "word_precision": 0.762,
+        "identifier_recall": 0.878,
+        "text_chars": 2510,
+        "output_tokens": 733,
+        "truth_tokens": 724
+      },
+      "terminal-2880x1800 accurate": {
+        "n": 5,
+        "wall_ms_median": 3231.27,
+        "wall_ms_p90": 5358.93,
+        "cpu_ms_median": 588.57,
+        "energy_mj_median": 1176.58,
+        "word_recall": 0.93,
+        "word_precision": 0.979,
+        "identifier_recall": 0.945,
+        "text_chars": 2430,
+        "output_tokens": 703,
+        "truth_tokens": 724
+      },
+      "terminal-2880x1800 accurate+lc": {
+        "n": 5,
+        "wall_ms_median": 6580.13,
+        "wall_ms_p90": 10189.91,
+        "cpu_ms_median": 1333.11,
+        "energy_mj_median": 2954.59,
+        "word_recall": 0.907,
+        "word_precision": 0.929,
+        "identifier_recall": 0.928,
+        "text_chars": 2445,
+        "output_tokens": 704,
+        "truth_tokens": 724
+      },
+      "filelist-2880x1800 fast": {
+        "n": 5,
+        "wall_ms_median": 186.39,
+        "wall_ms_p90": 259.29,
+        "cpu_ms_median": 110.42,
+        "energy_mj_median": 267.62,
+        "word_recall": 0.944,
+        "word_precision": 0.95,
+        "identifier_recall": 0.93,
+        "text_chars": 1898,
+        "output_tokens": 811,
+        "truth_tokens": 768
+      },
+      "filelist-2880x1800 fast+lc": {
+        "n": 5,
+        "wall_ms_median": 384.5,
+        "wall_ms_p90": 416.84,
+        "cpu_ms_median": 244.04,
+        "energy_mj_median": 633.75,
+        "word_recall": 0.931,
+        "word_precision": 0.937,
+        "identifier_recall": 0.887,
+        "text_chars": 1898,
+        "output_tokens": 811,
+        "truth_tokens": 768
+      },
+      "filelist-2880x1800 accurate": {
+        "n": 5,
+        "wall_ms_median": 1179.06,
+        "wall_ms_p90": 1291.36,
+        "cpu_ms_median": 500.35,
+        "energy_mj_median": 1001.65,
+        "word_recall": 0.934,
+        "word_precision": 1.0,
+        "identifier_recall": 0.93,
+        "text_chars": 1748,
+        "output_tokens": 775,
+        "truth_tokens": 768
+      },
+      "filelist-2880x1800 accurate+lc": {
+        "n": 5,
+        "wall_ms_median": 4596.97,
+        "wall_ms_p90": 6115.37,
+        "cpu_ms_median": 1306.8,
+        "energy_mj_median": 2952.51,
+        "word_recall": 0.934,
+        "word_precision": 1.0,
+        "identifier_recall": 0.93,
+        "text_chars": 1748,
+        "output_tokens": 775,
+        "truth_tokens": 768
+      }
+    }
+  },
+  "live": {
+    "pipeline": {
+      "error": "SCK -3811 on the frontmost (Chrome) window; fixed afterwards with a CGWindowListCreateImage fallback, not re-measured: the screen was locked"
+    },
+    "window fast": {
+      "n": 5,
+      "wall_ms_median": 603.99,
+      "wall_ms_p90": 842.33,
+      "cpu_ms_median": 335.52,
+      "energy_mj_median": 783.03,
+      "pixels": [
+        2854,
+        4972
+      ],
+      "text_chars": 8254,
+      "output_tokens": 2044,
+      "summary_tokens": 57
+    },
+    "window accurate": {
+      "n": 5,
+      "wall_ms_median": 5510.62,
+      "wall_ms_p90": 9298.5,
+      "cpu_ms_median": 1923.31,
+      "energy_mj_median": 3613.78,
+      "pixels": [
+        2854,
+        4972
+      ],
+      "text_chars": 8227,
+      "output_tokens": 2222,
+      "summary_tokens": 63
+    },
+    "display fast": {
+      "n": 5,
+      "wall_ms_median": 153.76,
+      "wall_ms_p90": 977.07,
+      "cpu_ms_median": 74.43,
+      "energy_mj_median": 152.06,
+      "pixels": [
+        3024,
+        1964
+      ],
+      "text_chars": 563,
+      "output_tokens": 176,
+      "summary_tokens": 68
+    },
+    "display accurate": {
+      "n": 5,
+      "wall_ms_median": 401.55,
+      "wall_ms_p90": 581.2,
+      "cpu_ms_median": 272.8,
+      "energy_mj_median": 506.91,
+      "pixels": [
+        3024,
+        1964
+      ],
+      "text_chars": 580,
+      "output_tokens": 190,
+      "summary_tokens": 67
+    }
+  },
+  "summary": {
+    "editor-2880x1800 ids<=20": {
+      "raw_ocr_tokens": 694,
+      "summary_tokens": 89,
+      "summary_identifiers_correct": 0.95
+    },
+    "editor-2880x1800 ids<=40": {
+      "raw_ocr_tokens": 694,
+      "summary_tokens": 132,
+      "summary_identifiers_correct": 0.975,
+      "example": "app: Visual Studio Code\nwindow: bench.py \u2014 screen-context\nfocus: screen-context/bench.py:42\nvisible: cpu_ms energy_mj result bench.py README.md render.py flake.nix time.perf_counter EXPLORER VOICE-MODE CPU rusage_info_v6 buf ctypes.c_uint64 if_libc.proc_pid_rusage os.getpid _RUSAGE_INFO_V6 ctypes.byref nan _tb.numer _tb.denom to_ms ri_energy_nj pyproject.toml reps conductor-design.md walls cpus energies extra child_usage walls.append cpus.append energies.append UTF-8 screen-context rusage pid instructions warmup"
+    },
+    "editor-2880x1800 ids<=80": {
+      "raw_ocr_tokens": 694,
+      "summary_tokens": 179,
+      "summary_identifiers_correct": 0.958
+    },
+    "editor-2880x1800 title-only": {
+      "summary_tokens": 13
+    },
+    "terminal-2880x1800 ids<=20": {
+      "raw_ocr_tokens": 703,
+      "summary_tokens": 71,
+      "summary_identifiers_correct": 0.95
+    },
+    "terminal-2880x1800 ids<=40": {
+      "raw_ocr_tokens": 703,
+      "summary_tokens": 158,
+      "summary_identifiers_correct": 0.925,
+      "example": "app: iTerm2\nwindow: zahary@m1pro: ~/ah/voice-mode \u2014 zsh \u2014 180\u00d744\nvisible: test voice-poc tests talker fix call README docs conductor vad_hangover_is_bounded poc MLX origin/agents FAILED m1pro ah/voice-mode x44 voice run.sh LFM df22cale0 speech LFM2.5-Audio MiniCPM-o f6ce OpenAI-compatible branch e40 gpu-server-002 e584b ZFS turn_detector_flushes_on_silence barge_in_cancels_tts brain_reply_is_spoken call:itests:iscreen_context_is_attached wake_word_requires_voice_id transcript_survives_reconnect src/vad.rs:118:9 turn backends"
+    },
+    "terminal-2880x1800 ids<=80": {
+      "raw_ocr_tokens": 703,
+      "summary_tokens": 208,
+      "summary_identifiers_correct": 0.963
+    },
+    "terminal-2880x1800 title-only": {
+      "summary_tokens": 28
+    },
+    "filelist-2880x1800 ids<=20": {
+      "raw_ocr_tokens": 775,
+      "summary_tokens": 78,
+      "summary_identifiers_correct": 1.0
+    },
+    "filelist-2880x1800 ids<=40": {
+      "raw_ocr_tokens": 775,
+      "summary_tokens": 125,
+      "summary_identifiers_correct": 1.0,
+      "example": "app: Finder\nwindow: agent-harbor\nvisible: Oct bytes AGENTS.md CHANGELOG.md COPYRIGHT Document Cargo.lock LOCK Cargo.toml TOML DEEPSEEK_IMPLEMENTATION_SUMMARY.md IMPLEMENTATION_CHECKLIST.md iCloud IMPLEMENTATION_SUMMARY.md LICENSE LICENSING.md MAINTAINERS.md Mac-AgentHarborFS-Sandbox-Tests.status.md PoC QA-STATUS.md README.md Readiness.md Task-Search.md YARN-PNP-ELECTRON.md _demo_scenario.json clippy.toml agent-harbor Date Modified Size Kind Documents Downloads Locations Drive Justfile Network Folder adapters agent-harbor-public"
+    },
+    "filelist-2880x1800 ids<=80": {
+      "raw_ocr_tokens": 775,
+      "summary_tokens": 149,
+      "summary_identifiers_correct": 1.0
+    },
+    "filelist-2880x1800 title-only": {
+      "summary_tokens": 10
+    }
+  },
+  "vlm": {
+    "load1": 209.9,
+    "cpus": 10,
+    "memory_free_pct": 28,
+    "skipped": "machine busy (load 210 on 10 cores, 28% memory free); a 3B VLM would need ~3 GB and seconds per image, and would perturb every other number"
+  }
+}

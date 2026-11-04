@@ -75,15 +75,39 @@ pub struct AgentLaunchConfig {
     /// For Claude: enables --dangerously-skip-permissions
     /// For Copilot: enables --allow-all-tools
     /// For Amp: enables --dangerously-allow-all
+    ///
+    /// Ignored when [`Self::allowed_tools`] is set: a launch with an allow-list
+    /// never bypasses permissions, whatever this says.
     pub unrestricted: bool,
+
+    /// The per-task tool allow-list (`CreateTaskRequest::allowedTools`,
+    /// `ah agent start --allowed-tools`).
+    ///
+    /// `None`: the launch is as it always was ([`Self::unrestricted`] decides).
+    /// `Some(list)`: the agent CLI runs with exactly these tools (entries in the
+    /// CLI's own vocabulary), its permission prompts are not bypassed, and a
+    /// call outside the list is refused without asking. Only an agent whose
+    /// `AgentSoftware::supports_tool_allow_list` is true maps it; `ah agent
+    /// start` refuses to launch any other agent with one, and the REST server
+    /// refuses the task, so a list is never silently ignored.
+    pub allowed_tools: Option<Vec<String>>,
 
     /// Whether to enable web search capabilities
     /// For Codex: enables --search flag
     /// No effect for Claude yet
     pub web_search: bool,
 
-    /// Command to execute after each tool use or agent edit (if supported by the agent)
+    /// Command to execute after each tool use or agent edit (if supported by
+    /// the agent): a filesystem snapshot. Set only when continuous snapshots
+    /// are opted into (`specs/FS-Snapshots/FS-Snapshots-Overview.md`
+    /// § "Continuous snapshots are opt-in").
     pub snapshot_cmd: Option<String>,
+
+    /// Base command for turn-boundary notifications (`<cmd> --activity
+    /// awaiting-input` / `--activity resumed`), which only notify the session
+    /// recorder and never snapshot. Installed whether or not continuous
+    /// snapshots are on.
+    pub activity_cmd: Option<String>,
 
     /// Model to use for the agent (optional, agent-specific defaults apply)
     pub model: Option<String>,
@@ -585,8 +609,10 @@ impl AgentLaunchConfig {
             working_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
             copy_credentials: true, // Default to true for convenience
             unrestricted: true,
+            allowed_tools: None,
             web_search: false,
             snapshot_cmd: None,
+            activity_cmd: None,
             model: None,
             acp_binary: None,
             acp_stdio_command: None,
@@ -900,6 +926,12 @@ impl AgentLaunchConfig {
         self
     }
 
+    /// Bound the launch to `tools` ([`Self::allowed_tools`]).
+    pub fn allowed_tools(mut self, tools: Option<Vec<String>>) -> Self {
+        self.allowed_tools = tools;
+        self
+    }
+
     pub fn web_search(mut self, web_search: bool) -> Self {
         self.web_search = web_search;
         self
@@ -907,6 +939,11 @@ impl AgentLaunchConfig {
 
     pub fn snapshot_cmd(mut self, cmd: impl Into<String>) -> Self {
         self.snapshot_cmd = Some(cmd.into());
+        self
+    }
+
+    pub fn activity_cmd(mut self, cmd: impl Into<String>) -> Self {
+        self.activity_cmd = Some(cmd.into());
         self
     }
 

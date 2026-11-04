@@ -262,6 +262,16 @@ pub async fn launch_continuation(
     )?;
     let org_id = tenant_ctx.org_id().as_str().to_string();
     let allow_unscoped = state.config.deployment_mode == crate::config::DeploymentMode::SingleUser;
+    // A session that ran under a tool allow-list is not resumed on an
+    // executor: the executor's resume launches the agent with no list, so the
+    // continuation would hold every tool the source was denied
+    // (`specs/REST-Service/API.md` § "Per-task tool allow-list").
+    let source_session = state
+        .session_store
+        .get_session_for_tenant(&source_session_id, &org_id, allow_unscoped)
+        .await
+        .map_err(|error| ServerError::Internal(format!("{error:#}")))?;
+    refuse_resuming_an_allow_listed_session(source_session.as_ref().map(|s| &s.session))?;
 
     let continuation_id = request
         .continuation_id
@@ -781,6 +791,35 @@ fn empty_launch_params(session_id: &str) -> TaskLaunchParamsRecord {
 /// dispatches it: it continues `continues_from` (none for a native session
 /// resumed in place), runs `agent` with the turn `prompt` in `cwd` (when the
 /// caller named one) and carries `labels`.
+/// A minimal claude session record, for tests elsewhere in the crate.
+#[cfg(test)]
+pub(crate) fn tests_support_session() -> ah_rest_api_contract::Session {
+    tests_support_internal_session().session
+}
+
+/// [`tests_support_session`] with its server-side wrapper.
+#[cfg(test)]
+pub(crate) fn tests_support_internal_session() -> crate::models::InternalSession {
+    continuation_session("test-session", None, "claude", "", None, Default::default())
+}
+
+/// Refuse to launch a continuation of a session that ran under a tool
+/// allow-list (`Session::allowed_tools`): the executor's resume carries no
+/// list. A registered continuation (a run that already happened) is a record
+/// and is not affected.
+fn refuse_resuming_an_allow_listed_session(
+    source: Option<&ah_rest_api_contract::Session>,
+) -> Result<(), ServerError> {
+    if source.is_some_and(|session| session.allowed_tools.is_some()) {
+        return Err(ServerError::BadRequest(
+            "this session ran under a tool allow-list (allowedTools), which a continuation \
+             launched on an executor does not carry; it cannot be resumed there"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn continuation_session(
     session_id: &str,
     continues_from: Option<&str>,
@@ -797,6 +836,8 @@ fn continuation_session(
     let software = ah_domain_types::AgentSoftware::from_str_flexible(agent)
         .unwrap_or(ah_domain_types::AgentSoftware::Claude);
     crate::models::InternalSession {
+        extras_request: None,
+        provisioned_workspace_cleanup: None,
         session: Session {
             id: session_id.to_string(),
             org_id: None,
@@ -829,6 +870,8 @@ fn continuation_session(
                 mount_path: cwd.unwrap_or(".").to_string(),
                 host: None,
                 devcontainer_details: None,
+
+                bound_clone: None,
             },
             vcs: VcsInfo {
                 repo_url: None,
@@ -851,12 +894,15 @@ fn continuation_session(
             starting_point_fallback_reason: None,
             head_snapshot: None,
             activity: Default::default(),
+            description: None,
+            withheld: Vec::new(),
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{session_id}"),
                 events: format!("/api/v1/sessions/{session_id}/events"),
                 logs: format!("/api/v1/sessions/{session_id}/logs"),
             },
             priority: Default::default(),
+            allowed_tools: None,
         },
         logs: Vec::new(),
         events: vec![SessionEvent::status(
@@ -871,6 +917,21 @@ fn continuation_session(
 
 #[cfg(test)]
 mod tests {
+
+    /// A continuation of a session that ran under a tool allow-list is not
+    /// launched on an executor, whose resume carries no list.
+    #[test]
+    fn a_continuation_of_an_allow_listed_session_is_refused() {
+        let mut internal =
+            continuation_session("cont", Some("src"), "claude", "", None, Default::default());
+        assert!(refuse_resuming_an_allow_listed_session(Some(&internal.session)).is_ok());
+        assert!(refuse_resuming_an_allow_listed_session(None).is_ok());
+        internal.session.allowed_tools = Some(vec!["Read".to_string()]);
+        let refused = refuse_resuming_an_allow_listed_session(Some(&internal.session))
+            .expect_err("an allow-listed source is refused");
+        assert!(refused.to_string().contains("tool allow-list"), "{refused}");
+    }
+
     use super::*;
     use ah_rest_api_contract::SessionContinuationOutcome;
 

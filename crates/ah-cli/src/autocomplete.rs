@@ -488,6 +488,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn empty_needle_rules_match_the_dashboard() {
+        #[cfg(unix)]
         let cwd = std::env::current_dir().expect("cwd");
         let repo = tracked_files_repo();
         assert!(

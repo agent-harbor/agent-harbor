@@ -12,9 +12,13 @@
 //!
 //! - `enable` of an Extension that is neither installed nor built in;
 //! - a name the `[extensions]` section reserves (`default`, `trust`);
-//! - a key a more foundational layer **pins** — a pin masks the key out of
-//!   every layer above it, so a value written at the target scope could never
-//!   take effect — naming the pinning scope as `ah config --explain` does;
+//! - a key a more foundational layer **pins** — on the key itself, on its
+//!   `[extensions.<NAME>]` table or on `[extensions]` — since a pin masks the
+//!   key out of every layer above it, so a value written (or cleared) at the
+//!   target scope could never take effect. The refusal is the one every
+//!   configuration writer reports (`Provenance::refuse_pinned_write`,
+//!   `specs/Configuration.md` §"Admin-enforced values"), naming the key, the
+//!   target scope, the pinning scope and the pinned path;
 //! - a write that would make the final enablement-resolution step fail (two
 //!   providers of an exclusive slot, a provider missing a contract option, a
 //!   missing `depends_on` Extension, an effective `conflicts` Extension),
@@ -66,15 +70,6 @@ pub enum EnablementRefusal {
     NotInstalled(String),
     /// A name reserved by the `[extensions]` section, or not one key segment.
     InvalidName(String),
-    /// A more foundational layer pins the key.
-    Pinned {
-        /// `extensions.<name>.enabled`.
-        key: String,
-        /// The pinning layer, described with its location.
-        pinned_by: String,
-        /// The target layer, described with its location.
-        target: String,
-    },
     /// The write would make the final enablement-resolution step fail.
     WouldNotResolve(FinalStepFailures),
 }
@@ -88,15 +83,6 @@ impl std::fmt::Display for EnablementRefusal {
                  `ah extensions add {name} --from <path>` or `ah extensions install {name}`"
             ),
             EnablementRefusal::InvalidName(message) => f.write_str(message),
-            EnablementRefusal::Pinned {
-                key,
-                pinned_by,
-                target,
-            } => write!(
-                f,
-                "refusing to write {key} at the {target}: it is pinned by the {pinned_by}, so \
-                 no value at a scope above it can take effect (see `ah config {key} --explain`)"
-            ),
             EnablementRefusal::WouldNotResolve(failures) => write!(
                 f,
                 "refusing the write: Extension enablement would not resolve after it: \
@@ -198,19 +184,17 @@ impl EnablementArgs {
         let key = fragment::enabled_key(name);
         let describe = scope_describer(config);
 
-        // A pin set by a layer below the target masks the key out of the
-        // target, so the write could never take effect. A pin at the target is
-        // that layer's own and leaves its value writable.
-        if let Some(pinning) = config.provenance.pinned_by.get(&key).copied() {
-            if pinning < target_scope {
-                return Err(EnablementRefusal::Pinned {
-                    key,
-                    pinned_by: describe(pinning),
-                    target: describe(target_scope),
-                }
-                .into());
-            }
-        }
+        // A pin set by a layer below the target on the key, on a table
+        // containing it or on a key inside it masks the key out of the target,
+        // so the write (or the clear) could never take effect: refused by the
+        // rule every configuration writer shares, as a value-free
+        // `PinnedWrite`. A pin at or above the target leaves its value
+        // writable.
+        config.provenance.refuse_pinned_write(
+            if self.clear { "delete" } else { "set" },
+            &key,
+            target_scope,
+        )?;
 
         // The resolution after the write, computed in memory, against the one
         // before it: only a failure the write introduces refuses it.

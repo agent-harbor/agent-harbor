@@ -1545,18 +1545,24 @@ impl SessionManager {
         provider_name: &str,
         same_account: SameAccount,
     ) -> bool {
-        let Some(config_hash) =
-            self.sessions.read().await.get(api_key).map(|session| session.config_hash)
-        else {
-            return false;
-        };
+        self.peek_permitted_credential(api_key, provider_name, same_account)
+            .await
+            .is_some()
+    }
+
+    /// The credential [`Self::switch_to_next_permitted_credential`] would
+    /// switch to, without switching: the session's state is unchanged. A
+    /// detour (decision Q95) sends one request with it.
+    pub async fn peek_permitted_credential(
+        &self,
+        api_key: &str,
+        provider_name: &str,
+        same_account: SameAccount,
+    ) -> Option<CredentialSet> {
+        let config_hash = self.sessions.read().await.get(api_key)?.config_hash;
         let config_cache = self.config_cache.read().await;
-        let Some((config, _)) = config_cache.get(&config_hash) else {
-            return false;
-        };
-        let Some(state) = config.credential_state.get(provider_name) else {
-            return false;
-        };
+        let (config, _) = config_cache.get(&config_hash)?;
+        let state = config.credential_state.get(provider_name)?;
         let active_label = config.active_account_label(provider_name);
         // The serving credential itself is no candidate.
         let mut failed = state.failed_credential_ids.clone();
@@ -1566,7 +1572,7 @@ impl SessionManager {
             failed.insert(credential_attempt_id(&active_label, &provider.headers));
         }
         Self::next_permitted_alternate(config, provider_name, &failed, &active_label, same_account)
-            .is_some()
+            .map(|(_, credential)| credential)
     }
 
     /// SDS7: add the session row's data-source governing set to the proxy
@@ -1788,6 +1794,12 @@ impl SessionManager {
             }
         }
         Ok(())
+    }
+
+    /// How many sessions are prepared now (expired ones count until the
+    /// next cleanup).
+    pub async fn session_count(&self) -> usize {
+        self.sessions.read().await.len()
     }
 
     /// Clean up expired sessions
@@ -2174,6 +2186,86 @@ fn session_parked_response(
     )
 }
 
+/// Account health of the local proxy's credential switcher (decision Q95,
+/// `specs/Remote-LLM-Proxy-Account-Selection.md` § Account health, § Local
+/// mode): the same state machine as the remote proxy's
+/// ([`ah_credentials::account_health::AccountHealthBook`]), so a single
+/// provider `401` never moves a session here either. Shared by every session
+/// of the process, keyed `<provider>:<account>` (the local switcher knows an
+/// account by its provider and name, not always by its agent). Kept in
+/// memory: the local proxy writes no health file.
+#[derive(Debug, Default)]
+struct LocalAccountHealth {
+    book: std::sync::Mutex<ah_credentials::account_health::AccountHealthBook>,
+    /// Added to the health clock: moved by tests only, so the rules are
+    /// exercised without waiting minutes.
+    clock_offset_ms: std::sync::atomic::AtomicI64,
+}
+
+impl LocalAccountHealth {
+    fn key(provider: &str, account: &str) -> String {
+        format!("{provider}:{account}")
+    }
+
+    fn now_ms(&self) -> i64 {
+        ah_credentials::account_health::health_now_ms()
+            .saturating_add(self.clock_offset_ms.load(Ordering::Relaxed))
+    }
+
+    fn book(&self) -> std::sync::MutexGuard<'_, ah_credentials::account_health::AccountHealthBook> {
+        self.book.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A provider `401` to `account` of `provider`, whose body was `body`
+    /// (only its error code is kept).
+    fn record_auth_failure(
+        &self,
+        provider: &str,
+        account: &str,
+        body: &str,
+    ) -> ah_credentials::account_health::HealthTransition {
+        use ah_credentials::account_health::{
+            HealthSettings, HealthTransition, auth_failure_class,
+        };
+        let key = Self::key(provider, account);
+        let class = auth_failure_class(body.as_bytes());
+        let transition = self.book().record_auth_failure(
+            &key,
+            &class,
+            self.now_ms(),
+            &HealthSettings::default(),
+        );
+        match transition {
+            HealthTransition::BecameSuspect => info!(
+                account = %key,
+                class = %class,
+                "upstream answered 401; the account is suspect (not marked unhealthy unless 401s \
+                 persist)"
+            ),
+            HealthTransition::BecameUnhealthy => warn!(
+                account = %key,
+                class = %class,
+                "401s persisted past the window; the account is unhealthy and sessions move off it"
+            ),
+            _ => {}
+        }
+        transition
+    }
+
+    /// A successful answer with `account`'s credential: it is healthy again.
+    fn record_success(&self, provider: &str, account: &str) {
+        let key = Self::key(provider, account);
+        let now_ms = self.now_ms();
+        if self.book().record_success(&key, now_ms).changed_record() {
+            info!(account = %key, "the account answered successfully; healthy again");
+        }
+    }
+
+    fn is_unhealthy(&self, provider: &str, account: &str) -> bool {
+        self.book().is_unhealthy(&Self::key(provider, account))
+    }
+}
+
 /// Main LLM API proxy struct
 pub struct LlmApiProxy {
     config: Arc<RwLock<ProxyConfig>>,
@@ -2215,6 +2307,15 @@ pub struct LlmApiProxy {
     /// Provider overload absorption for OpenAI Responses traffic
     /// ([`crate::overload`]), fixed at construction from [`ProxyConfig::overload`].
     overload_policy: crate::overload::OverloadPolicy,
+    /// Decision Q95: when provider `401`s move a session to another account.
+    account_health: Arc<LocalAccountHealth>,
+    /// What observes every exchange this proxy serves: the session's full
+    /// LLM traffic capture for its AHR file (HD-AREQ5, installed when
+    /// `--record-llm-traffic-in-ahr` resolved for a trusted session) and the
+    /// session-silence watch (HD-AREQ2, installed when
+    /// `--proxy-silence-threshold` was given). Two independent opt-ins
+    /// ([`Self::set_exchange_monitors`]).
+    monitors: crate::traffic_capture::ExchangeMonitors,
 }
 
 impl LlmApiProxy {
@@ -2284,7 +2385,22 @@ impl LlmApiProxy {
             limit_windows: Arc::new(RwLock::new(HashMap::new())),
             note_injectors: Arc::new(RwLock::new(HashMap::new())),
             overload_policy,
+            account_health: Arc::default(),
+            monitors: crate::traffic_capture::ExchangeMonitors::default(),
         })
+    }
+
+    /// Observe every exchange this proxy serves with `monitors`: the AHR
+    /// traffic capture (HD-AREQ5, `specs/Halt-Discovery.md` § "LLM traffic
+    /// capture in AHR") and the session-silence watch (HD-AREQ2, § "Session
+    /// silence detection").
+    pub fn set_exchange_monitors(&mut self, monitors: crate::traffic_capture::ExchangeMonitors) {
+        self.monitors = monitors;
+    }
+
+    /// What observes this proxy's exchanges.
+    pub fn exchange_monitors(&self) -> &crate::traffic_capture::ExchangeMonitors {
+        &self.monitors
     }
 
     /// Check if scenario mode is enabled
@@ -2300,6 +2416,28 @@ impl LlmApiProxy {
             .scenarios
             .first()
             .and_then(|record| record.scenario.effective_initial_prompt())
+    }
+
+    /// The model catalog the first loaded scenario declares (`acp.models`), as
+    /// `(model id, display name)` pairs in declaration order; empty when it
+    /// declares none or scenario mode is off. The Muse catalog route serves it.
+    pub async fn first_scenario_models(&self) -> Vec<(String, Option<String>)> {
+        let Some(player) = self.scenario_player.as_ref() else {
+            return Vec::new();
+        };
+        let player = player.read().await;
+        player
+            .scenarios
+            .first()
+            .and_then(|record| record.scenario.acp.as_ref())
+            .and_then(|acp| acp.models.as_ref())
+            .map(|models| {
+                models
+                    .iter()
+                    .map(|model| (model.model_id.clone(), model.name.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Prepare a session with custom routing configuration
@@ -3655,6 +3793,10 @@ impl LlmApiProxy {
                 // The account currently active is the one that served this
                 // successful response (including after any prior switch below).
                 Ok(response) => {
+                    // Decision Q95: a success heals a suspect or unhealthy
+                    // account.
+                    let health_account = self.health_account(api_key, &active_provider.name).await;
+                    self.account_health.record_success(&active_provider.name, &health_account);
                     if let Some(account) = holding_on.take() {
                         self.record_wait_completed(
                             ledger.as_deref(),
@@ -3696,6 +3838,18 @@ impl LlmApiProxy {
                     retry_after,
                     headers,
                 });
+            }
+
+            // Decision Q95: every provider `401` is evidence about the
+            // account's health, recorded before anything decides. Only an
+            // unhealthy account's `401` moves the session (below).
+            let health_account = self.health_account(api_key, &active_provider.name).await;
+            if status == 401 {
+                self.account_health.record_auth_failure(
+                    &active_provider.name,
+                    &health_account,
+                    &message,
+                );
             }
 
             let account_label = self
@@ -3878,6 +4032,96 @@ impl LlmApiProxy {
                 active_provider = provider_with_credential_set(&active_provider, &credential);
                 transient_retries = 0;
                 continue;
+            }
+            // Decision Q95: a `401` to an account that is not (yet)
+            // unhealthy moves nothing. The session keeps its account; this
+            // one request is sent once more on a permitted alternate (a
+            // detour), so the agent does not see a fault that may be
+            // transient. The detour's answer, success or fault, goes to the
+            // agent. With no alternate the `401` goes to the agent. An
+            // unhealthy account's `401` falls through to the switch below.
+            if status == 401
+                && !self.account_health.is_unhealthy(&active_provider.name, &health_account)
+            {
+                timing.add_credential_wait(credential_switch_started.elapsed());
+                // SDS7: an unread governing set cannot vouch for another
+                // account, so no detour either.
+                let alternate = if governing_set_unread {
+                    None
+                } else {
+                    self.session_manager
+                        .peek_permitted_credential(
+                            api_key,
+                            &active_provider.name,
+                            SameAccount::Exclude,
+                        )
+                        .await
+                };
+                let Some(alternate) = alternate else {
+                    info!(
+                        provider = %active_provider.name,
+                        account = %account_label,
+                        "the account answered 401 but is not unhealthy and no permitted \
+                         alternate exists; passing the 401 to the agent"
+                    );
+                    return Err(Error::Provider {
+                        provider: active_provider.name,
+                        status,
+                        message,
+                        retry_after,
+                        headers,
+                    });
+                };
+                info!(
+                    provider = %active_provider.name,
+                    from = %account_label,
+                    to = %alternate.account_name,
+                    "the account answered 401 but is not unhealthy; detouring this request once"
+                );
+                let detour_provider = provider_with_credential_set(&active_provider, &alternate);
+                let result = self
+                    .send_provider_request_absorbing_overload(
+                        Some(api_key),
+                        Some(&alternate.account_name),
+                        &detour_provider,
+                        request.clone(),
+                        client_format,
+                        OverloadAccounting {
+                            budget: &mut overload_retry,
+                            timing: &mut *timing,
+                        },
+                    )
+                    .await;
+                if let Some(account) = holding_on.take() {
+                    self.record_wait_completed(
+                        ledger.as_deref(),
+                        &account,
+                        ah_domain_types::RateLimitWaitOutcome::SwitchedAfterRetryFailure,
+                    )
+                    .await;
+                }
+                return match result {
+                    Ok(response) => {
+                        self.account_health
+                            .record_success(&active_provider.name, &alternate.account_name);
+                        Ok((response, Some(alternate.account_name)))
+                    }
+                    Err(error) => {
+                        if let Error::Provider {
+                            status: 401,
+                            message,
+                            ..
+                        } = &error
+                        {
+                            self.account_health.record_auth_failure(
+                                &active_provider.name,
+                                &alternate.account_name,
+                                message,
+                            );
+                        }
+                        Err(error)
+                    }
+                };
             }
             let has_permitted_alternate = self
                 .session_manager
@@ -4146,6 +4390,29 @@ impl LlmApiProxy {
             active_provider = provider_with_credential_set(&active_provider, &credential);
             transient_retries = 0;
         }
+    }
+
+    /// The name account health (decision Q95) knows the account serving
+    /// `provider_name` for the session by: its name
+    /// ([`SessionManager::serving_account`]), shared by every session using
+    /// it. An account the launcher did not name gets a name of its own
+    /// session (a hash of the session key, which never leaves the process),
+    /// so the `401`s of two sessions' unnamed accounts are never pooled.
+    async fn health_account(&self, api_key: &str, provider_name: &str) -> String {
+        if let Some(account) = self.session_manager.serving_account(api_key, provider_name).await {
+            return account;
+        }
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        api_key.hash(&mut hasher);
+        format!("unnamed-{:016x}", hasher.finish())
+    }
+
+    /// Advance the health clock of decision Q95 by `ms` (tests: the
+    /// persistence window is minutes long).
+    #[cfg(test)]
+    fn advance_account_health_clock(&self, ms: i64) {
+        self.account_health.clock_offset_ms.fetch_add(ms, Ordering::Relaxed);
     }
 
     /// Record `SessionRateLimitWaitCompleted` (best effort: the request goes
@@ -4646,6 +4913,19 @@ impl LlmApiProxy {
     /// Get metrics collector
     pub fn metrics(&self) -> &Arc<MetricsCollector> {
         &self.metrics
+    }
+
+    /// How many sessions `/prepare-session` prepared and are still held.
+    pub async fn prepared_session_count(&self) -> usize {
+        self.session_manager.session_count().await
+    }
+
+    /// The local inference backends, when `--backends` configured any.
+    pub fn local_backends(&self) -> &[Arc<crate::backends::backend::Backend>] {
+        self.backend_router
+            .as_ref()
+            .map(|router| router.registry.backends())
+            .unwrap_or(&[])
     }
 
     /// Check if scenario playback is enabled
@@ -6362,6 +6642,169 @@ mod tests {
                 "Bearer alt-token".to_string()
             ]
         );
+    }
+
+    /// A provider that answers `401` (Anthropic's `authentication_error`) to
+    /// the primary token while `fail_primary` is set, and `200` otherwise.
+    async fn spawn_auth_failure_provider(
+        fail_primary: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::response::IntoResponse;
+        use axum::{Json, Router, routing::post};
+
+        let seen_authorizations = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let handler_seen = seen_authorizations.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |headers: HeaderMap| {
+                let handler_seen = handler_seen.clone();
+                let fail_primary = fail_primary.clone();
+                async move {
+                    let authorization = headers
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    handler_seen.lock().unwrap().push(authorization.clone());
+                    if authorization == "Bearer primary-token"
+                        && fail_primary.load(Ordering::SeqCst)
+                    {
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            Json(serde_json::json!({
+                                "type": "error",
+                                "error": {
+                                    "type": "authentication_error",
+                                    "message": "invalid x-api-key"
+                                }
+                            })),
+                        )
+                            .into_response()
+                    } else {
+                        (StatusCode::OK, Json(openai_success_payload())).into_response()
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        (format!("http://{}/v1", address), seen_authorizations)
+    }
+
+    /// The authorizations the provider saw since the last call.
+    fn drain_seen(seen: &std::sync::Mutex<Vec<String>>) -> Vec<String> {
+        std::mem::take(&mut *seen.lock().unwrap())
+    }
+
+    /// Decision Q95 in local mode (spec § Account health, § Local mode): a
+    /// single `401` moves no session. The request is detoured once to the
+    /// permitted alternate and the session stays on its account, whose next
+    /// success heals it; `401`s persisting past the window (+0, +2m, +3m10s
+    /// on the injected health clock) mark it unhealthy, and only then is the
+    /// session switched, after which the account costs it no attempt.
+    #[tokio::test]
+    async fn test_local_switcher_moves_a_session_only_when_401s_persist() {
+        let fail_primary = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (base_url, seen) = spawn_auth_failure_provider(fail_primary.clone()).await;
+        let (proxy, session_api_key) = proxy_with_switching_session(base_url).await;
+        let primary = "Bearer primary-token".to_string();
+        let alt = "Bearer alt-token".to_string();
+
+        // One 401: detoured, not switched (twice: the session stays).
+        for attempt in ["first", "second"] {
+            let response =
+                proxy.proxy_request(switch_test_request(&session_api_key)).await.unwrap();
+            assert_eq!(
+                response.status, 200,
+                "{attempt}: the agent does not see the 401"
+            );
+            assert_eq!(
+                drain_seen(&seen),
+                [primary.clone(), alt.clone()],
+                "{attempt}: the request is detoured once; the session keeps its account"
+            );
+        }
+        // The account's next success heals it.
+        fail_primary.store(false, Ordering::SeqCst);
+        proxy.proxy_request(switch_test_request(&session_api_key)).await.unwrap();
+        assert_eq!(drain_seen(&seen), [primary.as_str()]);
+
+        // 401s that persist past the window.
+        fail_primary.store(true, Ordering::SeqCst);
+        for advance in [0, 2 * 60_000] {
+            proxy.advance_account_health_clock(advance);
+            proxy.proxy_request(switch_test_request(&session_api_key)).await.unwrap();
+            assert_eq!(
+                drain_seen(&seen),
+                [primary.clone(), alt.clone()],
+                "+{advance} ms: still detoured, not switched"
+            );
+        }
+        proxy.advance_account_health_clock(70_000);
+        let response = proxy.proxy_request(switch_test_request(&session_api_key)).await.unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            drain_seen(&seen),
+            [primary.clone(), alt.clone()],
+            "the 401 that met the rule switches the session"
+        );
+        proxy.proxy_request(switch_test_request(&session_api_key)).await.unwrap();
+        assert_eq!(
+            drain_seen(&seen),
+            [alt.as_str()],
+            "the session was switched: the unhealthy account costs it nothing"
+        );
+    }
+
+    /// Decision Q95 in local mode: a single `401` with no permitted
+    /// alternate goes to the agent as the provider's `401` (no switch was
+    /// due, so it is not reported as exhausted credentials).
+    #[tokio::test]
+    async fn test_local_switcher_passes_a_single_401_on_without_an_alternate() {
+        let fail_primary = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (base_url, seen) = spawn_auth_failure_provider(fail_primary).await;
+        let proxy = LlmApiProxy::new(ProxyConfig::default()).await.unwrap();
+        let session_api_key = "sk-session-no-alternate".to_string();
+        proxy
+            .prepare_session_extended(
+                session_api_key.clone(),
+                vec![ExtendedProviderDefinition {
+                    provider: ProviderDefinition {
+                        name: "openai".to_string(),
+                        base_url,
+                        headers: HashMap::from([(
+                            "authorization".to_string(),
+                            "Bearer primary-token".to_string(),
+                        )]),
+                        auth_mode: AuthMode::ApiKey,
+                        browser_backend: None,
+                    },
+                    alternate_credentials: Vec::new(),
+                    dynamic_credential_source: None,
+                }],
+                vec![ModelMapping {
+                    source_pattern: "gpt".to_string(),
+                    provider: "openai".to_string(),
+                    model: "gpt-4o".to_string(),
+                }],
+                "openai".to_string(),
+                true,
+            )
+            .await
+            .unwrap();
+
+        let error = proxy.proxy_request(switch_test_request(&session_api_key)).await.unwrap_err();
+        assert!(
+            matches!(error, Error::Provider { status: 401, .. }),
+            "the provider's 401 is passed on: {error:?}"
+        );
+        assert_eq!(drain_seen(&seen), ["Bearer primary-token".to_string()]);
     }
 
     /// Test: transient provider faults are retried without switching credentials.

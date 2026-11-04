@@ -72,6 +72,11 @@ path = "tests/launcher_session_priority.rs"
 harness = true
 
 [[test]]
+name = "launcher_foreground_report"
+path = "tests/launcher_foreground_report.rs"
+harness = true
+
+[[test]]
 name = "launcher_resume_carry"
 path = "tests/launcher_resume_carry.rs"
 harness = true
@@ -99,6 +104,8 @@ ah-fs-snapshots-traits = { workspace = true }
 # `launcher_session_priority.rs` reads a launch's session row straight from the
 # daemon database, where a row nobody settled still reads `running`.
 ah-local-db = { workspace = true }
+# `launcher_recording.rs` reads the AHR recording `ah muse` writes.
+ah-recorder = { workspace = true }
 # `launcher_task_priority.rs` runs the real REST server in the test process so
 # it can read the session's durable timeline after `ah` has talked to it.
 ah-rest-api-contract = { workspace = true }

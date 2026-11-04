@@ -37,6 +37,11 @@ User onboarding configures Agent Harbor for first-time use with a **login-first,
    `completed_at`, `version`) to the configuration file and sealing any newly imported local
    credentials into the vault
 
+☐ Proposed, awaiting operator approval: an optional step before the completion
+metadata is written names the Manager and sets up voice (the say-it check,
+voice enrollment and the always-on offer). See
+[Manager Name and Voice Setup](#manager-name-and-voice-setup).
+
 Steps 1 and 2 replace what used to be an explicit executor-enrollment ceremony, and placing them
 **before** tool and credential setup ensures that signing in on a second workstation (or after a
 reinstall) immediately pulls the user's existing coding-agent credentials and browser sessions from
@@ -1156,6 +1161,35 @@ Next steps: Run `ah tui`
 When onboarding was triggered automatically on first use of `ah`, `ah tui`, or `ah webui`, exiting
 the completion screen immediately launches the requested TUI or WebUI session.
 
+#### Admin-enforced (pinned) values
+
+An administrator may pin a key onboarding writes — `multiplexer`, `agents`,
+`daemon.autostart`, `sign-in-skipped` (all under `[general]` or their own
+table) or `remote-server` — in a scope below the user's (the system file, a
+database org or team layer; [Configuration → Admin-enforced
+values](Configuration.md#admin-enforced-values)). The merge would discard a
+user value for such a key, so onboarding checks every write against the pins
+of the configuration `ah` loads and **does not write** a pinned one. After the
+wizard it says so for each, and claims success only for what was saved:
+
+```text
+
+Configuration saved to /Users/name/.config/agent-harbor/config.toml
+Not saved: Cannot save 'multiplexer' in user scope: it is enforced by the system scope's pin on 'multiplexer', which a user value cannot override. The admin-enforced value is in effect.
+
+Onboarding is finished, but the settings listed as not saved above were not changed.
+Next steps: Run `ah tui`
+```
+
+`Configuration saved to …` is printed only for a file that was written (none,
+when every answer was pinned), and a write that failed is listed the same way
+(`Not saved: could not record …`). `POST /api/onboard/select-tools` refuses a
+pinned selection with `409 Conflict` carrying the same message and writes
+nothing, since its response cannot report a partial save.
+
+Known gap: the wizard still offers the choice for a pinned key; it does not
+yet show the enforced value in its place.
+
 **Implementation:** `crates/ah-cli/src/onboard/wizard.rs` - `render_complete()`
 
 ### Re-Running Behavior
@@ -1828,6 +1862,204 @@ interface WizardState {
 
 ---
 
+<a id="manager-name-and-voice-setup"></a>
+
+## Manager Name and Voice Setup (☐ proposed, awaiting operator approval)
+
+<!-- cspell:words Lyra Onyx Bonny Wiggles -->
+
+_Status:_ ☐ proposed — awaiting operator approval (drafted 2026-11-03 for
+VMP-M9 of
+[2026-11-02-Voice-Mode-Prototypes](../milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org)).
+Nothing in this section is approved or implemented, and it changes none of the
+wizard steps above until the operator approves it.
+
+This step asks the user to name their Manager and, optionally, to set up
+voice. The rules it applies are in
+[Voice-Channel.md → Manager Name, Wake Detection and Voice Enrollment](Voice-Channel.md#manager-name-and-voice-enrollment):
+what the name is used for, the vetting rules, the say-it check, voice
+enrollment and several Manager names. This section defines only the flow. The
+open questions referred to as `MN-Q1` to `MN-Q9` and `MN-Q12` are listed there,
+and `MN-Q10`, `MN-Q11` and `MN-Q13`
+[below](#manager-name-onboarding-open-questions).
+
+### Place in the wizards
+
+The step is optional and comes after Browser Credential Migration and before
+the Completion Screen, in both the [TUI wizard](#tui-onboarding-ah-onboard) and
+the [GUI wizard](#gui-onboarding-electron-wizard). `StepPlan` and the GUI's
+"Step X of Y" count it. The existing steps are renumbered when this section is
+approved. As with every other step, the logic is in the shared `ah-core`
+backend and the GUI reaches it through the onboarding REST API
+([Architecture: Shared Backend](#architecture-shared-backend)).
+
+### Flow
+
+1. **Choose a name.** The step shows about five names from the suggestion
+   pool, drawn across styles (for example Lyra, Vega, Onyx, Hermes, Alfred,
+   with a maritime name such as Bonny or Morgan and a playful one such as
+   Wiggles), in a new random order each time it is shown. It leaves out names
+   the user already gives another Manager. A sixth choice, **"Let me choose my
+   own name"**, takes a typed name and checks it against the vetting rules.
+   When the name fails a rule, the step says which rule and why, and offers the
+   suggestions again (whether the user may keep it anyway is `MN-Q4`).
+
+   ```text
+   ┌─ Onboarding — Name your Manager ─────────────────────┐
+   │                                                      │
+   │  You address your Manager by name: "Lyra, run the    │
+   │  tests". Pick a name that is easy to say and rare in │
+   │  conversation.                                       │
+   │                                                      │
+   │     ◯ Lyra       ◯ Hermes      ◯ Morgan              │
+   │     ◯ Onyx       ◯ Wiggles                           │
+   │     ◯ Let me choose my own name                      │
+   │                                                      │
+   │  Enter: choose · S: skip voice setup                 │
+   └──────────────────────────────────────────────────────┘
+   ```
+
+2. **Say it a few times** (optional). The user says `{name}, <short request>`
+   a few times and sees, for each take, whether the name was caught and what
+   was heard instead. A name that fails the check is shown with what was heard
+   ("heard as 'hardware' in 2 of 5"), and the user is offered another name. The
+   number of takes and the pass bar are `MN-Q5`. When this computer has no
+   microphone, or the permission is denied (the check then hears digital
+   silence), the step says so, explains how to grant the permission on this
+   platform, and moves on to step 4 without recording.
+
+3. **Voice enrollment** (optional). The user reads three short passages (about
+   30 s of speech) so that only their voice wakes the Manager. The step says
+   what is kept and where (`MN-Q7`), and that enrollment can be redone or
+   deleted later.
+
+4. **The always-on offer.** The step offers "Listen for '{name}, …' on this
+   computer", unchecked: always-on mode stays off by default
+   ([Voice-Channel.md → Desktop Global Audio Entry](Voice-Channel.md#desktop-global-audio-entry)).
+   The offer states what turning it on means: the microphone listener runs while
+   the computer is on, the tray shows it, and it can be turned off from the tray
+   at any time. Asking this in onboarding changes approved text, listed in
+   [Changes to approved text](#manager-name-changes-to-approved-text) (`MN-Q13`).
+   - **It is the existing mode.** The offer is the `ResidentMode::AlwaysOnVoice`
+     mode of [Data Structures](#data-structures). Its state comes from
+     `detect_modes()`, and the answer is applied with
+     `set_mode(AlwaysOnVoice, enabled)` in the TUI, or with
+     `{ "always_on_voice": … }` in `POST /api/onboard/modes` in the GUI, as the
+     run-modes step applies its two modes. The step does not write the
+     configuration key itself, so pins, the response's resolved state and
+     failures are handled as they are for the other modes: a failure is
+     shown, leaves the checkbox off, and does not block the step.
+   - **It is never hidden.** When `always_on_voice.unavailable_reason` is set,
+     the checkbox is shown disabled with that reason, as `ModeStatus` requires
+     and as the run-modes step does ("Neither control is silently omitted when
+     merely unavailable"). A computer without the background process that hosts
+     the listener has no `ModeUnavailable` variant today; the proposal adds
+     one (`ListenerNotInstalled`, rendered as "Needs the Agent Harbor desktop
+     app"). The pin that makes the tray item "managed" is shown the same way.
+   - Whether the offer is made for a name that did not pass the say-it check,
+     or whose check was skipped, is `MN-Q5`.
+
+### Quick skip and redoing it later
+
+- **Quick skip.** One action on the first screen ("S: skip voice setup", a
+  "Skip" button in the GUI) skips the whole step. Nothing is recorded, the name
+  stays what it was (`MN-Q10` for a first run), and always-on stays as it was.
+  Steps 2 and 3 each have their own skip as well, and step 4 is a checkbox that
+  is off unless the user checks it.
+- **A skip is not asked again.** The step records that it was completed or
+  skipped, so later automatic runs do not ask again, as
+  [Resumability & Skippability](#6-resumability--skippability) requires.
+- **Redoing it.** Re-running onboarding (`ah onboard`, Settings → Help → "Run
+  Setup Wizard") shows the step with the current name selected, as
+  [Re-Running Behavior](#re-running-behavior) does for the other steps. From
+  there the user can rename the Manager, which runs the say-it check again for
+  the new name; enroll again, which replaces the profile; delete the profile;
+  or change the always-on choice. Reaching this step without the rest of the
+  wizard is `MN-Q11`.
+
+### Per-workspace Manager names
+
+The name this step sets is the user's default, and it applies in every
+workspace that does not set its own. A workspace's own name is set by the same
+step, run for that workspace (`MN-Q11` for the entry point). Its suggestions
+leave out the user's other Manager names, and a typed name is checked against
+them (vetting rule 5). The rules for several names are in
+[Voice-Channel.md → Several Manager names](Voice-Channel.md#several-manager-names);
+where a workspace's name is stored is `MN-Q8`.
+
+### Completion screen and saved settings
+
+The Completion Screen adds a **Manager** line: the name, whether the say-it
+check passed, whether a voice profile is enrolled, and whether always-on is
+on. For example: `Lyra · checked with your voice · voice enrolled · always-on
+off`.
+
+The step writes, in the user scope:
+
+```toml
+[voice.desktop]
+leader = "Lyra"            # the Manager's name (the default for every workspace)
+
+[onboarding]
+voice = "completed"        # or "skipped"
+```
+
+The always-on answer is not written here: `set_mode` records it in the
+resident-mode key the background process reads
+(`background.always-on-voice`). The two keys above join the list in
+[Admin-enforced (pinned) values](#admin-enforced-pinned-values): a pinned one
+is not written and is reported the same way. The voice profile is a file, not
+a configuration value
+([Voice-Channel.md → Voice enrollment](Voice-Channel.md#voice-enrollment)).
+
+<a id="manager-name-changes-to-approved-text"></a>
+
+### Changes to approved text
+
+The always-on offer contradicts three statements outside this proposal. They
+are **not** edited here; approving `MN-Q13` would change them as follows.
+
+1. This spec, [Data Structures](#data-structures), the `ResidentMode` doc
+   comment: "Onboarding asks about the first two; the rest are reachable from
+   settings and the Tier-1 launcher." It would say that onboarding asks about
+   the first two in the run-modes step and about `AlwaysOnVoice` in the Manager
+   name and voice step.
+2. This spec, TUI Step 2, "What these are, mechanically": "the modes
+   onboarding does **not** ask about (quick-launch shortcuts, always-on
+   voice)". Always-on voice would leave that list.
+3. [Auto-Daemonization.md](Auto-Daemonization.md) (status: Implemented,
+   Production), "The two choices onboarding presents": "Onboarding does not
+   enumerate the matrix. It asks two questions". It would add that a later,
+   optional step offers always-on voice, unchecked.
+
+The proposal also adds a `ModeUnavailable` variant for a computer without the
+listener's background process (`ListenerNotInstalled`), in the same
+`Data Structures` block.
+
+<a id="manager-name-onboarding-open-questions"></a>
+
+### Open questions for this step
+
+- **Decision Needed (MN-Q10):** When the user skips the step on a first run,
+  does the Manager keep the spec's default name, `Harbor`, or get a name from
+  the suggestion pool? On the developer's voice the prototypes measured
+  `Harbor` as a poor wake word: 5 of 11 caught, and misheard as "hardware" or
+  "however" in about 40% of utterances.
+- **Decision Needed (MN-Q11):** How does the user reach this step without
+  re-running the whole wizard, for this computer or for one workspace? For
+  example `ah onboard --step manager-name`, an `ah voice` subcommand, or a
+  Settings → Voice entry. Is the step offered once to users who completed
+  onboarding before it existed, or only when they re-run onboarding?
+- **Decision Needed (MN-Q13):** May onboarding ask about always-on voice? The
+  milestone asks for the offer, but three approved statements say onboarding
+  asks only about autostart and remote tasks (listed in
+  [Changes to approved text](#manager-name-changes-to-approved-text)).
+  Approving means changing those three statements and adding the
+  `ListenerNotInstalled` unavailable reason. Declining means removing step 4,
+  so always-on stays reachable only from settings and the Tier-1 launcher.
+
+---
+
 ## Install Script Automation
 
 ### Purpose
@@ -2249,6 +2481,9 @@ Same backend logic, different presentation:
 - Should wizard offer to install missing agents? (e.g., `brew install codex`)
 - Should daemon installation be mandatory or optional?
 - Should wizard support offline mode (no REST API calls)?
+- The Manager name and voice setup step has its own open questions (☐ proposed, awaiting operator
+  approval): [Open questions for this step](#manager-name-onboarding-open-questions) and
+  [Voice-Channel.md → Open questions](Voice-Channel.md#manager-name-open-questions).
 
 ---
 

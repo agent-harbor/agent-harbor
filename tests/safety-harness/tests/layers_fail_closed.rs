@@ -23,7 +23,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ah_safety_harness::vm_marker::{MARKER_PATH, VmMarkerSpec};
-use ah_safety_harness::{SafetyHarness, SafetyLayer, SbxHelperLauncher, StubPolicy};
+use ah_safety_harness::{
+    OWNER_MARKER_FILE, OwnedDirKind, SafetyHarness, SafetyLayer, SbxHelperLauncher, StubPolicy,
+};
 use support::*;
 
 /// The control: with every layer in place the harness establishes, and a
@@ -648,15 +650,19 @@ fn layer7_a_case_is_contained_and_reaped() {
         .run_case("contained", |case| {
             // A process that stays alive without an external binary: the
             // sandboxed `PATH` in this configuration holds the stubs and the
-            // stand-ins only, so there is no `sleep` to exec. The loop is
-            // ended by the case's own reaping, a fraction of a second later.
+            // stand-ins only, so there is no `sleep` to exec. It blocks
+            // reading a pipe whose only writer is this test (`child.stdin`,
+            // held until after the case is reaped), so only the case's own
+            // reaping ends it while the test runs; and if this process dies
+            // without reaping, the pipe closes and the workload ends by
+            // itself instead of spinning a core for hours.
             let mut command = harness
                 .command("/bin/sh")
-                .args(["-c", "printf ran > out; while :; do :; done"])
+                .args(["-c", "printf ran > out; read _"])
                 .build()
                 .expect("build");
             command
-                .stdin(std::process::Stdio::null())
+                .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
             let child = command.spawn().expect("spawn a case process");
@@ -705,11 +711,17 @@ fn a_launch_that_never_returns_is_killed_at_its_bound_and_leaves_nothing_behind(
         .unwrap_or_else(|e| panic!("{e}"));
     let started = Instant::now();
     let limit = Duration::from_secs(2);
+    // The loop runs while this marker exists. Nothing removes it before the
+    // bound fires, so only the bound ends the launch here; the harness root
+    // it lives in goes when the harness is dropped, so a launch the bound
+    // failed to kill still ends then rather than spinning for hours.
+    std::fs::write(harness.workspace().join("keep-running"), "").expect("marker");
     let error = harness
         .command("/bin/sh")
         // No `sleep` on this configuration's `PATH` (the stubs and the
-        // stand-ins only), so the wedge is a busy loop the bound has to cut.
-        .args(["-c", "while :; do :; done"])
+        // stand-ins only), and `run_within` gives the launch no standard
+        // input to block on, so the wedge is a busy loop the bound has to cut.
+        .args(["-c", "while [ -e keep-running ]; do :; done"])
         .run_within(limit)
         .expect_err("a launch that never returns was reported as a completed launch");
     let waited = started.elapsed();
@@ -737,13 +749,12 @@ fn layer7_a_case_that_overruns_is_killed_and_reported() {
     let case = harness
         .open_case_with_limit("overrun", Duration::from_millis(400))
         .expect("open a case");
-    let mut command = harness
-        .command("/bin/sh")
-        .args(["-c", "while :; do :; done"])
-        .build()
-        .expect("build");
+    // Blocks on a pipe only this test writes (see
+    // `layer7_a_case_is_contained_and_reaped`): only the wall clock ends it
+    // while the test runs, and the test's death ends it otherwise.
+    let mut command = harness.command("/bin/sh").args(["-c", "read _"]).build().expect("build");
     command
-        .stdin(std::process::Stdio::null())
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     let mut child = command.spawn().expect("spawn");
@@ -758,4 +769,202 @@ fn layer7_a_case_that_overruns_is_killed_and_reported() {
     assert!(error.contains("wall-clock limit"), "{error}");
     assert!(report.survivors.is_empty(), "{report:?}");
     let _ = child.wait();
+}
+
+// ------------------------------------------------- the stale-root sweep
+
+/// A run killed with `SIGKILL` never runs the `Drop` that removes its
+/// harness root and its `$HOME` probe, so both survive it. The **next**
+/// establishment removes them — and leaves a foreign directory of exactly
+/// the same name shape, in exactly the same parent, completely alone.
+///
+/// This is the regression test for the directory half of the leak S4's own
+/// tests had: twenty-two orphaned `layers_fail_closed` processes were found
+/// holding their harness roots open after 2 days 19 hours, and two more
+/// directories appeared from a later run once those were killed. The process
+/// half is `a_launch_that_never_returns_is_killed_at_its_bound...` above.
+///
+/// Both directions are asserted, for both kinds of directory, because the
+/// sweep is itself a removal in a crate whose whole subject is that removals
+/// destroy disks. "It removed the stale one" is only half a proof; "and it
+/// did not remove the one it does not own" is the other half, and it is the
+/// half that matters.
+///
+/// Nothing here touches the real `$HOME` or the shared base directory. Both
+/// parents are directories this test created inside its own scratch, and
+/// `SafetyHarnessConfig::host_home` is the injection point that redirects
+/// the home probe into one of them — so the planted directories, the sweep's
+/// reach and the whole test live under one directory that goes away on drop.
+#[test]
+fn establish_sweeps_stale_directories_and_spares_foreign_ones() {
+    // Terse names on purpose: the base directory holds the veto socket,
+    // whose path has to fit in `sockaddr_un::sun_path` (107 bytes), and this
+    // test nests its base one level deeper than the others do.
+    let scratch = Scratch::new("swp-");
+    let base = scratch.path.join("b");
+    let home = scratch.path.join("h");
+    std::fs::create_dir_all(&base).expect("a private base directory");
+    std::fs::create_dir_all(&home).expect("a private home directory");
+
+    let mut config = host_config_all_layers(&scratch.path);
+    config.base_dir = base.clone();
+    config.host_home = Some(home.clone());
+
+    // Four plants: a stale and a foreign one of each kind, in the parent
+    // that kind belongs to.
+    let stale_root = plant_stale_owned_dir(&base, OwnedDirKind::HarnessRoot, "StaLeA");
+    let foreign_root = plant_foreign_owned_dir(&base, OwnedDirKind::HarnessRoot, "ForeiA");
+    let stale_probe = plant_stale_owned_dir(&home, OwnedDirKind::HomeProbe, "StaLeB");
+    let foreign_probe = plant_foreign_owned_dir(&home, OwnedDirKind::HomeProbe, "ForeiB");
+    // A near miss: the prefix matches but the rest of the name is not what
+    // the harness produces, so it is not even a candidate.
+    let near_miss = base.join("ah-safety-harness-logs");
+    std::fs::create_dir(&near_miss).expect("a near miss");
+
+    let harness = SafetyHarness::establish(config).unwrap_or_else(|e| panic!("{e}"));
+
+    // Direction 1: the stale directories are gone.
+    assert!(
+        !stale_root.exists(),
+        "a stale harness root a killed run left behind survived the sweep: {}",
+        stale_root.display()
+    );
+    assert!(
+        !stale_probe.exists(),
+        "a stale $HOME probe a killed run left behind survived the sweep: {}",
+        stale_probe.display()
+    );
+
+    // Direction 2: the foreign directories, and their contents, are
+    // untouched. The sweep must rest on the owner marker, never on the name.
+    for foreign in [&foreign_root, &foreign_probe] {
+        assert!(
+            foreign.join("rw/precious").is_file(),
+            "the sweep removed a FOREIGN directory it does not own: {}",
+            foreign.display()
+        );
+    }
+    assert!(
+        near_miss.is_dir(),
+        "the sweep removed a directory whose name only starts like ours: {}",
+        near_miss.display()
+    );
+
+    // This run's own directories are not swept, and each carries the marker
+    // that will let the next run clean up after this one.
+    for own in [harness.root_dir(), harness.home_probe_dir()] {
+        assert!(
+            own.is_dir(),
+            "the sweep removed this run's own {}",
+            own.display()
+        );
+        assert!(
+            own.join(OWNER_MARKER_FILE).is_file(),
+            "{} carries no owner marker, so a sweep could never reclaim it",
+            own.display()
+        );
+    }
+    assert_eq!(
+        harness.root_dir().parent(),
+        Some(std::fs::canonicalize(&base).expect("canonical base").as_path()),
+        "the harness root is not under the configured base directory"
+    );
+    assert_eq!(
+        harness.home_probe_dir().parent(),
+        Some(std::fs::canonicalize(&home).expect("canonical home").as_path()),
+        "the home probe is not under the configured home directory"
+    );
+
+    // The harness that did the sweeping still works, and the sweep is
+    // recorded in its log.
+    harness
+        .command("/bin/sh")
+        .args(["-c", ": > ran"])
+        .run()
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(harness.workspace().join("ran").exists());
+    harness.verify_sentinels().expect("sentinels");
+    let log = std::fs::read_to_string(harness.log_path().expect("a harness log")).expect("log");
+    assert!(
+        log.contains(&format!("removed stale {}", stale_root.display())),
+        "the harness log does not record the removal: {log}"
+    );
+    assert!(
+        log.contains(&format!("kept {}", foreign_root.display())),
+        "the harness log does not record the refusal: {log}"
+    );
+}
+
+/// The sweep finding nothing is the ordinary case, and it must be silent and
+/// harmless: an establishment over two empty parents works exactly as one
+/// over parents full of leftovers.
+#[test]
+fn establish_works_when_the_sweep_finds_nothing() {
+    // Terse names: see `establish_sweeps_stale_directories_and_spares_foreign_ones`.
+    let scratch = Scratch::new("swpe-");
+    let base = scratch.path.join("b");
+    let home = scratch.path.join("h");
+    std::fs::create_dir_all(&base).expect("a private base directory");
+    std::fs::create_dir_all(&home).expect("a private home directory");
+    let mut config = host_config_all_layers(&scratch.path);
+    config.base_dir = base.clone();
+    config.host_home = Some(home.clone());
+
+    let harness = SafetyHarness::establish(config).unwrap_or_else(|e| panic!("{e}"));
+
+    harness
+        .command("/bin/sh")
+        .args(["-c", ": > ran"])
+        .run()
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(harness.workspace().join("ran").exists());
+    let log = std::fs::read_to_string(harness.log_path().expect("a harness log")).expect("log");
+    assert!(log.contains("0 removed, 0 kept"), "{log}");
+}
+
+/// A **symlink** named like a stale harness root, pointing out of the base
+/// directory, is refused rather than followed — and what it points at is
+/// untouched.
+///
+/// This is the single most dangerous thing that could sit in a swept
+/// parent. The link here points at a stand-in `$HOME` full of content, and
+/// it is planted beside a genuinely stale root so the assertion cannot pass
+/// by the sweep simply doing nothing.
+#[test]
+fn establish_refuses_a_symlinked_stale_root_and_leaves_its_target_alone() {
+    // Terse names: see `establish_sweeps_stale_directories_and_spares_foreign_ones`.
+    let scratch = Scratch::new("swpl-");
+    let base = scratch.path.join("b");
+    let home = scratch.path.join("h");
+    let pretend_home = scratch.path.join("pretend-home");
+    std::fs::create_dir_all(&base).expect("a private base directory");
+    std::fs::create_dir_all(&home).expect("a private home directory");
+    std::fs::create_dir_all(pretend_home.join("Documents")).expect("the symlink target");
+    std::fs::write(pretend_home.join("Documents/thesis"), b"years of work").expect("content");
+
+    let link = base.join("ah-safety-LinkAA");
+    std::os::unix::fs::symlink(&pretend_home, &link).expect("the symlink");
+    let stale = plant_stale_owned_dir(&base, OwnedDirKind::HarnessRoot, "StaLeC");
+
+    let mut config = host_config_all_layers(&scratch.path);
+    config.base_dir = base.clone();
+    config.host_home = Some(home.clone());
+    let harness = SafetyHarness::establish(config).unwrap_or_else(|e| panic!("{e}"));
+
+    assert!(
+        pretend_home.join("Documents/thesis").is_file(),
+        "the sweep followed a symlink out of the base directory"
+    );
+    assert!(
+        link.symlink_metadata().is_ok(),
+        "the symlink itself should be left for a human to look at"
+    );
+    // The control: the real stale root beside it did go, so the refusal
+    // above is the symlink check and not an inert sweep.
+    assert!(
+        !stale.exists(),
+        "the stale root beside the symlink survived"
+    );
+    let log = std::fs::read_to_string(harness.log_path().expect("a harness log")).expect("log");
+    assert!(log.contains("it is a symlink"), "{log}");
 }

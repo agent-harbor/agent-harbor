@@ -4,6 +4,7 @@
  */
 
 import type { CreateTaskRequest, DraftTask, DraftUpdate, ExtrasRequest } from '../../../api.js';
+import { TASK_EXECUTOR_LABEL, TASK_SERVER_LABEL } from '../../../api.js';
 import type { AgentSelection } from './ModelMultiSelect.js';
 
 export type DraftRepository = {
@@ -93,6 +94,13 @@ export const buildDraftTaskRequest = (input: {
    * the server falls through to the layered defaults exactly as before.
    */
   extras?: ExtrasRequest;
+  /**
+   * The fleet target chosen in the launch dialog (Self-Hosted-Fleet M14): the
+   * local daemon creates the task on `server`, which places it on `executor`
+   * or on an executor advertising every one of `requires`. Absent (or an
+   * empty server): the task runs on this machine.
+   */
+  fleet?: DraftFleetTarget;
 }): CreateTaskRequest => {
   const primaryAgent = input.agents[0];
   if (!primaryAgent) {
@@ -131,7 +139,38 @@ export const buildDraftTaskRequest = (input: {
     request.extras = input.extras;
   }
 
+  const fleet = input.fleet;
+  if (fleet && fleet.server.trim()) {
+    request.labels = {
+      ...(request.labels ?? {}),
+      [TASK_SERVER_LABEL]: fleet.server.trim(),
+      ...(fleet.executor?.trim() ? { [TASK_EXECUTOR_LABEL]: fleet.executor.trim() } : {}),
+    };
+    const requires = (fleet.requires ?? []).map(requiredFeature).filter(entry => entry.feature);
+    if (requires.length > 0) {
+      request.requires = requires;
+    }
+  }
+
   return request;
+};
+
+/** A launch's fleet target (see `buildDraftTaskRequest`'s `fleet`). */
+export type DraftFleetTarget = {
+  server: string;
+  executor?: string;
+  requires?: string[];
+};
+
+/**
+ * One required feature as the task contract takes it: `name` or
+ * `name@<semver requirement>` (`os.linux`, `gpu.cuda@>=12`).
+ */
+export const requiredFeature = (text: string): { feature: string; versionReq?: string } => {
+  const [feature, versionReq] = text.trim().split('@', 2);
+  return versionReq?.trim()
+    ? { feature: (feature ?? '').trim(), versionReq: versionReq.trim() }
+    : { feature: (feature ?? '').trim() };
 };
 
 /**

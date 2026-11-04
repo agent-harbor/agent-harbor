@@ -37,6 +37,11 @@
 
 #![allow(clippy::disallowed_methods)] // tests print diagnostics (repo convention)
 
+// Its only user, the program-purity test, is Unix-only.
+#[cfg(unix)]
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write as _;
@@ -93,16 +98,19 @@ impl Drop for TestLog {
 // ---------------------------------------------------------------------------
 
 /// The committed fixture Extensions.
+#[cfg(unix)]
 fn fixture_extensions_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/enabled-practices-ep2/extensions")
 }
 
 /// The committed golden files.
+#[cfg(unix)]
 fn golden_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/enabled-practices-ep2")
 }
 
 /// Load a fixture Extension (or any Extension directory) for assembly.
+#[cfg(unix)]
 fn load(dir: &Path, options: &[(&str, &str)]) -> AssemblyExtension {
     let overrides: BTreeMap<String, String> =
         options.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect();
@@ -170,12 +178,14 @@ impl LaunchFixture {
         }
     }
 
+    #[cfg(unix)]
     fn store(&self) -> PathBuf {
         self.home.join("extensions")
     }
 
     /// Install a committed fixture Extension into the store, as
     /// `ah extensions add` leaves it.
+    #[cfg(unix)]
     fn install_fixture(&self, name: &str) -> PathBuf {
         let target = self.store().join(name);
         copy_tree(&fixture_extensions_dir().join(name), &target);
@@ -188,7 +198,8 @@ impl LaunchFixture {
 
     /// `ah agent start` with this home; `(succeeded, stderr)`.
     fn launch(&self, log: &mut TestLog, role: &str) -> (bool, String) {
-        self.launch_with_env(log, role, &[])
+        let repo = self.repo.clone();
+        self.launch_from(log, role, &repo, &[])
     }
 
     /// [`Self::launch`] with `extra` environment variables set.
@@ -198,8 +209,33 @@ impl LaunchFixture {
         role: &str,
         extra: &[(&str, &str)],
     ) -> (bool, String) {
-        let repo = self.repo.to_string_lossy().to_string();
-        let args = [
+        let repo = self.repo.clone();
+        self.launch_in(log, role, &repo, &[], extra)
+    }
+
+    /// [`Self::launch`] with `--cwd <cwd>` (and the process started there)
+    /// and `extra` flags appended.
+    fn launch_from(
+        &self,
+        log: &mut TestLog,
+        role: &str,
+        cwd: &Path,
+        extra: &[&str],
+    ) -> (bool, String) {
+        self.launch_in(log, role, cwd, extra, &[])
+    }
+
+    /// [`Self::launch_from`] with `env` environment variables also set.
+    fn launch_in(
+        &self,
+        log: &mut TestLog,
+        role: &str,
+        cwd: &Path,
+        extra: &[&str],
+        env: &[(&str, &str)],
+    ) -> (bool, String) {
+        let repo = cwd.to_string_lossy().to_string();
+        let mut args = vec![
             "agent",
             "start",
             "--agent",
@@ -214,8 +250,9 @@ impl LaunchFixture {
             "--cwd",
             &repo,
         ];
+        args.extend_from_slice(extra);
         let mut command = Command::new(env!("CARGO_BIN_EXE_ah"));
-        command.current_dir(&self.repo).env("AH_HOME", &self.home).args(args);
+        command.current_dir(cwd).env("AH_HOME", &self.home).args(&args);
         for key in [
             "AH_API_BASE_URL",
             "AH_REMOTE_SERVER",
@@ -232,7 +269,7 @@ impl LaunchFixture {
         for key in git {
             command.env_remove(key);
         }
-        command.envs(extra.iter().copied());
+        command.envs(env.iter().copied());
         let output = command.output().expect("run the ah binary");
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -245,6 +282,7 @@ impl LaunchFixture {
     }
 }
 
+#[cfg(unix)]
 fn copy_tree(from: &Path, to: &Path) {
     fs::create_dir_all(to).expect("create the copy");
     for entry in fs::read_dir(from).expect("read the source tree") {
@@ -290,6 +328,7 @@ fn set_executable(path: &Path) {
 /// @tag integration
 #[cfg(unix)]
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_practices_prompt_golden_per_combination() {
     let mut log = TestLog::new("e2e_practices_prompt_golden_per_combination");
     let ah_lib = AhLib::embedded();
@@ -398,7 +437,9 @@ fn e2e_practices_prompt_golden_per_combination() {
 /// @tag integration
 #[cfg(unix)]
 #[test]
+#[serial_test::serial(env)]
 fn e2e_practices_prompt_program_is_pure() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let mut log = TestLog::new("e2e_practices_prompt_program_is_pure");
     let temp = tempfile::tempdir().expect("tempdir");
     let probe_dir = temp.path().join("purity-probe");
@@ -601,6 +642,7 @@ fn e2e_practices_prompt_program_is_pure() {
 /// @tag enabled-practices
 /// @tag integration
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_practices_base_prompt_mandatory() {
     let mut log = TestLog::new("e2e_practices_base_prompt_mandatory");
     let ah_lib = AhLib::embedded();
@@ -728,6 +770,68 @@ fn e2e_practices_base_prompt_mandatory() {
     );
 }
 
+/// Plugin Framework X10 (`specs/Configuration.md` §"Repository discovery"):
+/// `ah agent start --role` resolves the role from the repository the launch is
+/// in — the nearest version-control root above `--cwd`, the same repository its
+/// policy-floor gate reads — not from `--cwd` taken literally. A role defined
+/// only in the repository's `.agents/config.toml` is known to a launch from a
+/// subdirectory, both where a local launch assembles the prompt and where a
+/// remote (`--server`) launch checks the role before dispatch; an unknown role
+/// is still refused at both. Before, a subdirectory launch read
+/// `<subdirectory>/.agents/config.toml`, which does not exist, and refused the
+/// repository's role as unknown.
+///
+/// @tag ah-cli
+/// @tag integration
+#[test]
+#[serial_test::parallel(env)]
+fn e2e_role_prompt_resolves_from_the_repository_of_a_subdirectory_launch() {
+    let mut log =
+        TestLog::new("e2e_role_prompt_resolves_from_the_repository_of_a_subdirectory_launch");
+    let fixture = LaunchFixture::new();
+    fixture.write_user("");
+    fs::create_dir_all(fixture.repo.join(".git")).expect("the repository's .git");
+    let sub = fixture.repo.join("sub").join("dir");
+    fs::create_dir_all(&sub).expect("a subdirectory");
+    let custom = fixture.repo.join("house-lite.md");
+    fs::write(
+        &custom,
+        "# House role (X10-REPO-ROLE)\n\nFollow the house style.\n",
+    )
+    .expect("the role prompt");
+    fs::write(
+        fixture.repo.join(".agents").join("config.toml"),
+        format!(
+            "[prompts.roles.house]\nlite-prompt = {}\n",
+            toml_string(&custom)
+        ),
+    )
+    .expect("the repository configuration");
+    let remote = ["--server", "http://127.0.0.1:9"];
+
+    let (ok, stderr) = fixture.launch_from(&mut log, "house", &sub, &[]);
+    assert!(
+        !ok && stderr.contains(PAST_ASSEMBLY),
+        "a local launch from {} assembles the repository's role: {stderr}",
+        sub.display()
+    );
+    let (ok, stderr) = fixture.launch_from(&mut log, "house", &sub, &remote);
+    assert!(!ok, "the remote launch has no server to reach: {stderr}");
+    assert!(
+        !stderr.contains("unknown --role"),
+        "a remote launch from {} knows the repository's role: {stderr}",
+        sub.display()
+    );
+
+    for extra in [&[][..], &remote[..]] {
+        let (ok, stderr) = fixture.launch_from(&mut log, "nonesuch", &sub, extra);
+        assert!(
+            !ok && stderr.contains("unknown --role 'nonesuch'"),
+            "an unknown role is refused ({extra:?}): {stderr}"
+        );
+    }
+}
+
 /// A missing fragment file, a failing prompt program and an unresolved option
 /// each fail assembly before launch, through the real `ah` binary over an
 /// Extension store and scoped TOML, each naming what failed. A control launch
@@ -742,6 +846,7 @@ fn e2e_practices_base_prompt_mandatory() {
 /// @tag integration
 #[cfg(unix)]
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_practices_prompt_assembly_refuses_missing_assets() {
     let mut log = TestLog::new("e2e_practices_prompt_assembly_refuses_missing_assets");
     let enable = "[extensions.branch-rules]\nenabled = true\n\n\

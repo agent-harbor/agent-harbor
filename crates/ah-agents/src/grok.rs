@@ -479,9 +479,22 @@ impl GrokAgent {
         // keeps the launch configuration out of the caller's `~/.grok`. An
         // isolated launch always prepares its session home, which replaces
         // any stale `GROK_HOME` (the ACP path relies on that).
-        let launch_grok_home = (!config.uses_isolated_home())
-            .then(|| Self::config_env(config, "GROK_HOME"))
-            .flatten();
+        //
+        // A host-home launch without one runs in the caller's own `~/.grok`,
+        // which Agent Harbor never writes (specs/3rd-Party-Agents/
+        // Grok-Build.md: "AH does not mutate the user's real `~/.grok/`
+        // directly"). Its endpoint reaches Grok through the
+        // `GROK_*_BASE_URL` variables `apply_common_env` sets, which end with
+        // the process; written into `config.toml` it outlived the launch,
+        // broke every later plain `grok` (a `--llm-api` loopback port nothing
+        // listens on any more) and travelled into the sessions that link or
+        // copy that file. `--always-approve` is a command-line flag already;
+        // the remaining automation settings are the user's own there.
+        let host_home = !config.uses_isolated_home();
+        let launch_grok_home = host_home.then(|| Self::config_env(config, "GROK_HOME")).flatten();
+        if host_home && launch_grok_home.is_none() {
+            return Ok(Self::session_grok_home(&config.home_dir));
+        }
         let grok_home = match launch_grok_home {
             Some(grok_home) => {
                 let grok_home = PathBuf::from(grok_home);
@@ -945,6 +958,7 @@ mod tests {
             unrestricted: true,
             web_search: false,
             snapshot_cmd: None,
+            activity_cmd: None,
             model: None,
             acp_binary: None,
             acp_stdio_command: None,
@@ -963,6 +977,7 @@ mod tests {
             passthrough_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
+            allowed_tools: None,
         }
     }
 
@@ -1468,6 +1483,99 @@ exit 0
             !config_content.contains("[endpoints]"),
             "default Grok endpoint config should stay untouched without an API key"
         );
+    }
+
+    /// The tree under `dir` as sorted `(relative path, content)` pairs.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn tree_snapshot(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let relative = path.strip_prefix(root).unwrap().display().to_string();
+                if path.is_dir() {
+                    out.push((format!("{relative}/"), Vec::new()));
+                    walk(root, &path, out);
+                } else {
+                    out.push((relative, std::fs::read(&path).unwrap_or_default()));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(dir, dir, &mut out);
+        out.sort();
+        out
+    }
+
+    /// A host-home launch without an AH-owned `GROK_HOME` runs Grok in the
+    /// caller's own `~/.grok` and must leave it exactly as it was: the
+    /// `--llm-api` endpoint (here the loopback discard port the sandbox-mode
+    /// matrix used, which polluted a developer's real `~/.grok/config.toml`)
+    /// reaches Grok through its environment only. `_AH_TEST_HOME` stands in
+    /// for the passwd home, so the stand-in is the "real home"; `HOME` is
+    /// redirected elsewhere, as the matrix test did.
+    #[tokio::test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[serial_test::serial(env)]
+    async fn host_home_launch_never_writes_the_callers_grok_home() {
+        use crate::test_support::EnvVarGuard;
+
+        let user_config = "[models]\ndefault = \"grok-4.7\"\n\n[ui]\nyolo = false\n";
+        let proxy_url = "http://127.0.0.1:9/v1";
+        for seeded in [true, false] {
+            let real_home = TempDir::new().unwrap();
+            let redirected_home = TempDir::new().unwrap();
+            let work = TempDir::new().unwrap();
+            if seeded {
+                std::fs::create_dir_all(real_home.path().join(".grok")).unwrap();
+                std::fs::write(real_home.path().join(".grok/config.toml"), user_config).unwrap();
+            }
+            let _home_guard = EnvVarGuard::set("HOME", redirected_home.path());
+            let _test_home_guard = EnvVarGuard::set("_AH_TEST_HOME", real_home.path());
+            let _grok_home_guard = EnvVarGuard::remove("GROK_HOME");
+            let before = tree_snapshot(real_home.path());
+
+            // What `build_agent_config` passes for `--home-isolation host`.
+            let launch_home = ah_core::resolve_real_user_home().expect("real home");
+            assert_eq!(
+                launch_home,
+                real_home.path(),
+                "the stand-in must be in effect"
+            );
+            let mut config = test_config(&launch_home, work.path());
+            config.api_server = Some(proxy_url.to_string());
+            config.api_key = Some("xai-test-key".to_string());
+            config.model = Some("grok-composer-2.5-fast".to_string());
+            config.copy_credentials = true;
+            assert!(!config.uses_isolated_home());
+
+            let cmd = GrokAgent::new().prepare_launch(config).await.unwrap();
+            let envs = command_envs(&cmd);
+
+            assert_eq!(
+                tree_snapshot(real_home.path()),
+                before,
+                "a host-home Grok launch wrote into the caller's home (seeded: {seeded})"
+            );
+            assert!(
+                std::fs::read_dir(redirected_home.path()).unwrap().next().is_none(),
+                "a host-home Grok launch wrote into the caller's HOME (seeded: {seeded})"
+            );
+            assert_eq!(
+                envs.get("GROK_HOME").map(String::as_str),
+                Some(real_home.path().join(".grok").to_str().unwrap())
+            );
+            for key in [
+                "GROK_CLI_CHAT_PROXY_BASE_URL",
+                "GROK_API_BASE_URL",
+                "GROK_MODELS_BASE_URL",
+            ] {
+                assert_eq!(envs.get(key).map(String::as_str), Some(proxy_url), "{key}");
+            }
+            assert!(command_args(&cmd).contains(&"--always-approve".to_string()));
+        }
     }
 
     #[tokio::test]

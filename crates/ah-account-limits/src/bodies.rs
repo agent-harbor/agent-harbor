@@ -20,7 +20,10 @@
 //!   name a model (`scope.model.display_name`, with `percent` and
 //!   `resets_at`); and `extra_usage` `{is_enabled, monthly_limit,
 //!   used_credits, utilization, currency}`, whose amounts are in minor units
-//!   of the currency (cents for USD).
+//!   of the currency (cents for USD). Its optional `cedar_ember` and
+//!   `juniper_tide` members, Claude Code's limit-reset programs (milestone
+//!   AL27, unconfirmed on the wire), are the account's banked-reset row
+//!   ([`parse_anthropic_limit_resets`]).
 //! * **ChatGPT** `GET https://chatgpt.com/backend-api/wham/usage`
 //!   ([`parse_chatgpt_wham_usage`]): `RateLimitStatusPayload` in
 //!   `third-party/codex/codex-rs/codex-backend-openapi-models/src/models/`
@@ -28,7 +31,12 @@
 //!   limit_window_seconds, reset_after_seconds, reset_at}`, `credits`,
 //!   `additional_rate_limits[]`), mapped as Codex's backend client maps it
 //!   (`rate_limit_snapshots_from_payload` in
-//!   `third-party/codex/codex-rs/backend-client/src/client.rs`).
+//!   `third-party/codex/codex-rs/backend-client/src/client.rs`). Its optional
+//!   `rate_limit_reset_credits.available_count`, the number of banked
+//!   rate-limit resets (milestone AL27; `RateLimitStatusWithResetCredits` in
+//!   `backend-client/src/types.rs`), is the account's banked-reset row
+//!   ([`parse_chatgpt_reset_credits`], [`crate::model::RESET_CREDITS_SCOPE`]);
+//!   `rate_limit_upsell` is noted, not stored.
 //! * **Gemini Code Assist** `POST https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota`
 //!   ([`parse_gemini_retrieve_user_quota`]): `RetrieveUserQuotaResponse`
 //!   `{buckets: [{remainingAmount, remainingFraction, resetTime, tokenType,
@@ -86,6 +94,19 @@
 //!   (five-hour `unit` 3, weekly `unit` 6, resets in epoch milliseconds).
 //!   That the Coding Plan has five-hour and weekly windows is documented
 //!   (docs.z.ai). AL20's live step confirms the shape.
+//! * **MiniMax** `GET https://www.minimax.io/v1/api/openplatform/coding_plan/remains`
+//!   ([`parse_minimax_remains`]; milestone AL29): `{model_remains:
+//!   [{model_name, start_time, end_time, remains_time,
+//!   current_interval_total_count, current_interval_usage_count}],
+//!   base_resp: {status_code, status_msg}}`. **Unconfirmed on the wire**:
+//!   MiniMax documents the Token Plan (<https://platform.minimax.io/docs/token-plan/intro>)
+//!   but not this body; the layout is the community scripts' reading
+//!   (cc-switch's extractor, the OpenClaw `minimax-usage` skills). They
+//!   **disagree** on whether `current_interval_usage_count` counts the
+//!   requests used or the requests remaining, so the parser states each
+//!   window's length, total and reset and leaves its used share unknown
+//!   until AL29's live step settles the member's meaning (AL-AREQ9: never a
+//!   guessed reading).
 //!
 //! A body is parsed in memory and only the derived window fields leave this
 //! module: no identifier, email or other text of the body is kept (the label
@@ -107,18 +128,36 @@
 //! before the quota is a variant of the same surface
 //! ([`LOAD_CODE_ASSIST_VARIANT`], [`read_load_code_assist`]). Every id is
 //! registered for its surface in `ah_breakage_report::registry`.
+//!
+//! # Optional members
+//!
+//! A member that a body may or may not carry, and whose absence says only
+//! that the account or the backend lacks a feature, is read **after** the
+//! variant's strict parse and outside it ([`read_usage_reading`]): today the
+//! ChatGPT body's `rate_limit_reset_credits` and the Anthropic body's
+//! `cedar_ember` and `juniper_tide` (milestone AL27). Its own
+//! recognition is the member's presence, so no variant changes and no new
+//! id is registered. A present member of a shape the parser does not know is
+//! a drift of **that member only** ([`UsageReading::field_drifts`], the
+//! recognised variant's id and the member's path): its window is left out
+//! and every other window of the body is recorded, because a feature the
+//! provider adds or reshapes beside the limits must not blind the dashboard
+//! to the limits themselves.
 
 use ah_breakage_report::{ChangedField, Expected, FieldPath, Observed};
+use ah_domain_types::model_defaults::identifiers;
 use serde_json::{Map, Value};
 
 use crate::ObservedAccount;
+use crate::five_hour_limit::{FiveHourSignal, FiveHourVerdict};
 use crate::headers::{
     CODEX_DEFAULT_LIMIT_ID, codex_credits_balance, codex_window_kind_and_scope,
     parse_reset_time_ms, status_from_used_percent,
 };
 use crate::model::{
-    FIVE_HOURS_SECONDS, LimitProvider, LimitSource, ObservationId, ResetBasis, SEVEN_DAYS_SECONDS,
-    WindowKind, WindowObservation, WindowStatus, WindowValues,
+    FIVE_HOURS_SECONDS, LimitProvider, LimitSource, ObservationId, RESET_CREDITS_SCOPE,
+    RESET_CREDITS_UNIT, ResetBasis, SEVEN_DAYS_SECONDS, WindowKind, WindowObservation,
+    WindowStatus, WindowValues,
 };
 use crate::variants::{FieldClass, ParseFailure, Variant, VariantError, read_variant};
 
@@ -152,6 +191,10 @@ pub enum UsageEndpoint {
     /// `GET https://api.z.ai/api/monitor/usage/quota/limit` (the GLM Coding
     /// Plan's quota windows; milestone AL20, unconfirmed on the wire).
     ZaiQuotaLimit,
+    /// `GET https://www.minimax.io/v1/api/openplatform/coding_plan/remains`
+    /// (the MiniMax Token Plan's per-model request windows; milestone AL29,
+    /// unconfirmed on the wire).
+    MinimaxRemains,
 }
 
 impl UsageEndpoint {
@@ -165,6 +208,7 @@ impl UsageEndpoint {
         UsageEndpoint::DeepSeekBalance,
         UsageEndpoint::MoonshotBalance,
         UsageEndpoint::ZaiQuotaLimit,
+        UsageEndpoint::MinimaxRemains,
     ];
 
     /// The request path, without a query string. It is the window's
@@ -179,6 +223,7 @@ impl UsageEndpoint {
             UsageEndpoint::DeepSeekBalance => "/user/balance",
             UsageEndpoint::MoonshotBalance => "/v1/users/me/balance",
             UsageEndpoint::ZaiQuotaLimit => "/api/monitor/usage/quota/limit",
+            UsageEndpoint::MinimaxRemains => "/v1/api/openplatform/coding_plan/remains",
         }
     }
 
@@ -191,7 +236,8 @@ impl UsageEndpoint {
             | UsageEndpoint::OpenRouterKey
             | UsageEndpoint::DeepSeekBalance
             | UsageEndpoint::MoonshotBalance
-            | UsageEndpoint::ZaiQuotaLimit => "GET",
+            | UsageEndpoint::ZaiQuotaLimit
+            | UsageEndpoint::MinimaxRemains => "GET",
             UsageEndpoint::GeminiRetrieveUserQuota => "POST",
         }
     }
@@ -226,6 +272,10 @@ impl UsageEndpoint {
             // (`open.bigmodel.cn`) serves the same path for its own accounts
             // and is not matched.
             UsageEndpoint::ZaiQuotaLimit => &["api.z.ai"],
+            // The international origin only, as for Kimi and Z.ai: the China
+            // platform (`www.minimaxi.com`) serves the same path for its own,
+            // separate accounts and is not matched.
+            UsageEndpoint::MinimaxRemains => &["www.minimax.io"],
         }
     }
 
@@ -240,6 +290,7 @@ impl UsageEndpoint {
             UsageEndpoint::DeepSeekBalance => LimitProvider::DeepSeek,
             UsageEndpoint::MoonshotBalance => LimitProvider::Moonshot,
             UsageEndpoint::ZaiQuotaLimit => LimitProvider::Zai,
+            UsageEndpoint::MinimaxRemains => LimitProvider::Minimax,
         }
     }
 
@@ -255,6 +306,7 @@ impl UsageEndpoint {
             UsageEndpoint::DeepSeekBalance => "deepseek.balance",
             UsageEndpoint::MoonshotBalance => "moonshot.balance",
             UsageEndpoint::ZaiQuotaLimit => "zai.quota_limit",
+            UsageEndpoint::MinimaxRemains => "minimax.remains",
         }
     }
 
@@ -299,6 +351,7 @@ impl UsageEndpoint {
             UsageEndpoint::DeepSeekBalance => DEEPSEEK_VARIANTS,
             UsageEndpoint::MoonshotBalance => MOONSHOT_VARIANTS,
             UsageEndpoint::ZaiQuotaLimit => ZAI_VARIANTS,
+            UsageEndpoint::MinimaxRemains => MINIMAX_VARIANTS,
         }
     }
 
@@ -518,6 +571,36 @@ pub fn read_usage_body(
     body: &[u8],
     now_ms: i64,
 ) -> Result<(&'static str, Vec<BodyWindow>), UsageBodyError> {
+    read_usage_reading(endpoint, body, now_ms).map(|reading| (reading.variant, reading.windows))
+}
+
+/// A usage body read in full ([`read_usage_reading`]): the recognised
+/// variant, every window (the variant's own and those of the optional
+/// members read beside it), and the drift of each optional member that did
+/// not read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageReading {
+    /// The recognised variant's id.
+    pub variant: &'static str,
+    /// Every window, the variant's first, in a deterministic order.
+    pub windows: Vec<BodyWindow>,
+    /// One [`UsageBodyError::Drift`] per optional member whose shape is not
+    /// the known one (module docs, "Optional members"): that member's
+    /// window is left out, and every other window is kept.
+    pub field_drifts: Vec<UsageBodyError>,
+}
+
+/// Read the body of one `endpoint` response through the endpoint's variants
+/// and then its optional members (module docs, "Variants" and "Optional
+/// members"). A body no variant reads is [`UsageBodyError::Drift`] with no
+/// window at all; a body whose variant reads but one of whose optional
+/// members does not is a reading with that member's drift in
+/// [`UsageReading::field_drifts`].
+pub fn read_usage_reading(
+    endpoint: UsageEndpoint,
+    body: &[u8],
+    now_ms: i64,
+) -> Result<UsageReading, UsageBodyError> {
     let drift = |error| UsageBodyError::Drift {
         surface: endpoint.surface(),
         error,
@@ -527,11 +610,71 @@ pub fn read_usage_body(
             matched: Vec::new(),
         })
     })?;
-    read_variant(endpoint.variants(), &body).map_err(drift)
+    read_body_reading(endpoint, &body).map_err(drift)
+}
+
+/// [`read_usage_reading`] of a parsed body.
+fn read_body_reading(
+    endpoint: UsageEndpoint,
+    body: &UsageBody,
+) -> Result<UsageReading, VariantError> {
+    let (variant, mut windows) = read_variant(endpoint.variants(), body)?;
+    // Milestone AL48: whether the body shows a 5-hour limit, read from the
+    // variant's own windows and anchors, before the optional members add
+    // theirs.
+    let five_hour_verdict = match endpoint {
+        UsageEndpoint::AnthropicOauthUsage => anthropic_five_hour_verdict(body, &windows),
+        _ => None,
+    };
+    let mut field_drifts = Vec::new();
+    for (window, failure) in optional_members(endpoint, body) {
+        match failure {
+            None => windows.extend(window),
+            Some(ParseFailure { class, field }) => field_drifts.push(UsageBodyError::Drift {
+                surface: endpoint.surface(),
+                error: VariantError::Parse {
+                    variant,
+                    class,
+                    field,
+                },
+            }),
+        }
+    }
+    if let Some(verdict) = five_hour_verdict {
+        windows.push(five_hour_marker_window(endpoint, verdict));
+    }
+    Ok(UsageReading {
+        variant,
+        windows,
+        field_drifts,
+    })
+}
+
+/// The optional members of an `endpoint` body that are read outside its
+/// variants' strict parse (module docs, "Optional members"): per member, its
+/// window (if it states one) or its parse failure. Called only on a body a
+/// variant read.
+fn optional_members(
+    endpoint: UsageEndpoint,
+    body: &UsageBody,
+) -> Vec<(Option<BodyWindow>, Option<ParseFailure>)> {
+    match endpoint {
+        UsageEndpoint::ChatgptWhamUsage => vec![match chatgpt_reset_credits(body) {
+            Ok(credits) => (credits.window(), None),
+            Err(failure) => (None, Some(failure)),
+        }],
+        UsageEndpoint::AnthropicOauthUsage => vec![match anthropic_limit_resets(body) {
+            Ok(resets) => (resets.and_then(ClaudeLimitResets::window), None),
+            Err(failure) => (None, Some(failure)),
+        }],
+        _ => Vec::new(),
+    }
 }
 
 /// Read an already parsed body `value` of `endpoint` (the browser collector's
-/// in-page JSON, whose layout is the endpoint's own).
+/// in-page JSON, whose layout is the endpoint's own). An optional member that
+/// does not read is left out, as by [`read_usage_reading`]; the page has no
+/// field-drift report of its own.
 pub(crate) fn read_usage_value(
     endpoint: UsageEndpoint,
     value: &Value,
@@ -541,7 +684,7 @@ pub(crate) fn read_usage_value(
         value: value.clone(),
         now_ms,
     };
-    read_variant(endpoint.variants(), &body)
+    read_body_reading(endpoint, &body).map(|reading| (reading.variant, reading.windows))
 }
 
 // ---------------------------------------------------------------------------
@@ -790,13 +933,13 @@ const ANTHROPIC_WINDOWS: &[(&str, WindowKind, &str, Option<i64>)] = &[
     (
         "seven_day_opus",
         WindowKind::Weekly,
-        "opus",
+        identifiers::OPUS,
         Some(SEVEN_DAYS_SECONDS),
     ),
     (
         "seven_day_sonnet",
         WindowKind::Weekly,
-        "sonnet",
+        identifiers::SONNET,
         Some(SEVEN_DAYS_SECONDS),
     ),
 ];
@@ -833,6 +976,73 @@ pub(crate) fn scope_from_display_name(name: &str) -> String {
     scope.trim_end_matches('_').to_string()
 }
 
+/// The `kind` of the `limits[]` entry that is the 5-hour (session) limit in
+/// the existing fixtures (`anthropic.oauth_usage/v1.json`: `{"kind":
+/// "session", "group": "session", …}`), the only spelling read (spec §
+/// "Accounts with no 5-hour limit", signal (a)).
+const ANTHROPIC_SESSION_LIMIT_KIND: &str = "session";
+
+/// What an Anthropic usage body says about the account's 5-hour limit
+/// (milestone AL48; spec § "Accounts with no 5-hour limit", signal (a)),
+/// from the variant's `windows` and the body's anchors:
+///
+/// * **present** when `five_hour` yielded the account-wide `rolling_5h`
+///   window (the idle reading included), or `limits[]` holds an entry of
+///   `kind` `session`;
+/// * **absent** when `five_hour` is missing or `null`, `limits[]` is an
+///   array with no `session` entry, and `seven_day` yielded the account-wide
+///   weekly window (the body reads the account's limits, so it is not an
+///   empty or partial answer);
+/// * `None` (no evidence) otherwise, such as a body with no `limits[]`.
+///
+/// How a verified account's body really represents the missing limit is
+/// unconfirmed (spec Open Question 25): nothing beyond the fixtures' members
+/// is read, and a shape this rule does not know is no evidence.
+fn anthropic_five_hour_verdict(
+    body: &UsageBody,
+    windows: &[BodyWindow],
+) -> Option<FiveHourVerdict> {
+    let members = body.members()?;
+    let account_wide = |kind| {
+        windows
+            .iter()
+            .any(|window| window.window_kind == kind && window.scope.is_empty())
+    };
+    let session_entry = members.get("limits").and_then(Value::as_array).map(|limits| {
+        limits.iter().any(|entry| {
+            entry.get("kind").and_then(Value::as_str) == Some(ANTHROPIC_SESSION_LIMIT_KIND)
+        })
+    });
+    if account_wide(WindowKind::Rolling5h) || session_entry == Some(true) {
+        return Some(FiveHourVerdict::Present);
+    }
+    let five_hour_missing = matches!(members.get("five_hour"), None | Some(Value::Null));
+    (five_hour_missing && session_entry == Some(false) && account_wide(WindowKind::Weekly))
+        .then_some(FiveHourVerdict::Absent)
+}
+
+/// The 5-hour-limit marker of a usage body (milestone AL48): an `other`
+/// window scoped [`crate::FIVE_HOUR_LIMIT_API_SCOPE`] whose `label` is the
+/// verdict, with no value. Every path that records the body's windows (the
+/// proxy, the provider-API collector, the browser collector's JSON route)
+/// records it with them.
+fn five_hour_marker_window(endpoint: UsageEndpoint, verdict: FiveHourVerdict) -> BodyWindow {
+    BodyWindow {
+        endpoint,
+        window_kind: WindowKind::Other,
+        scope: FiveHourSignal::UsageApi.scope().to_string(),
+        label: Some(verdict.as_str().to_string()),
+        used_percent: None,
+        used: None,
+        limit_value: None,
+        unit: None,
+        status: WindowStatus::Ok,
+        reset_at_ms: None,
+        reset_basis: ResetBasis::Absolute,
+        window_seconds: None,
+    }
+}
+
 /// The Anthropic body's variants.
 const ANTHROPIC_VARIANTS: &[BodyVariant] = &[Variant {
     id: BODY_VARIANT_V1,
@@ -846,6 +1056,194 @@ fn anthropic_v1_recognise(body: &UsageBody) -> bool {
     body.members().is_some_and(|members| {
         members.contains_key("five_hour") || members.contains_key("seven_day")
     })
+}
+
+/// The Claude windows a limit reset can clear, as Claude Code 2.1.300 lists
+/// them for its grant program (the `cedar_ember` client module's window
+/// list). A name outside it is dropped, so that no provider text is stored.
+pub const CLAUDE_RESET_WINDOWS: &[&str] = &[
+    "five_hour",
+    "seven_day",
+    "seven_day_overage_included",
+    "seven_day_opus",
+    "seven_day_sonnet",
+    "seven_day_cowork",
+    "seven_day_omelette",
+    "seven_day_oauth_apps",
+];
+
+/// What a Claude `/api/oauth/usage` body states about the account's limit
+/// resets (milestone AL27), read passively from the body Claude Code itself
+/// fetches. **Unconfirmed on the wire (U)**: the layout is the Claude Code
+/// 2.1.300 bundle's own reading of two optional members of that body, which
+/// it requests as `/api/oauth/usage?at_wall=1&skip_spend=1` (and
+/// `?cedar_ember=1&skip_spend=1`) when an account reaches a limit; whether a
+/// plain request carries them, and which member a given account gets, is
+/// not known (the milestone's NEEDS-LIVE step):
+///
+/// * `cedar_ember` (a grant program): `{eligible, ineligible_reason?,
+///   at_limit?, grants?: [{id, resets_left, resets_total, usable_now,
+///   clears: [<window>], starts_at?, ends_at?, paused?, …}], next_grant_id?,
+///   weekly_resets_at?, cooldown_until?}`;
+/// * `juniper_tide` (the weekly session-limit reset): `{eligible,
+///   ineligible_reason?, in_experiment?, arm?, available?,
+///   next_available_at?, weekly_resets_at?, resets_per_week?}`.
+///
+/// The `anthropic-ratelimit-unified-representative-claim` header is **not**
+/// a grant: Claude Code reads it as the `rateLimitType` of a limit error,
+/// the window the aggregate status and reset describe, and offers a grant
+/// for that window from the body above. A grant's id is never kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudeLimitResets {
+    /// Resets usable now: the next grant's `resets_left` when it is
+    /// `usable_now` and not paused (`cedar_ember`), or 1 when `available`
+    /// (`juniper_tide`); 0 otherwise.
+    pub available_count: u32,
+    /// When the next reset becomes available, Unix milliseconds:
+    /// `juniper_tide.next_available_at`, or `cedar_ember.cooldown_until`;
+    /// `None` when the body names no time.
+    pub next_available_at_ms: Option<i64>,
+    /// The windows a reset clears, from [`CLAUDE_RESET_WINDOWS`] only:
+    /// `five_hour` for the session-limit reset, the next grant's `clears`
+    /// for a grant.
+    pub clears: Vec<&'static str>,
+}
+
+impl ClaudeLimitResets {
+    /// The banked-reset row of this reading: the count in `limit_value`, the
+    /// next availability as its `reset_at_ms`, the cleared windows as its
+    /// label (`five_hour`, `five_hour,seven_day`).
+    fn window(self) -> Option<BodyWindow> {
+        Some(BodyWindow {
+            endpoint: UsageEndpoint::AnthropicOauthUsage,
+            window_kind: WindowKind::Credits,
+            scope: RESET_CREDITS_SCOPE.to_string(),
+            label: (!self.clears.is_empty()).then(|| self.clears.join(",")),
+            used_percent: None,
+            used: None,
+            limit_value: Some(f64::from(self.available_count)),
+            unit: Some(RESET_CREDITS_UNIT.to_string()),
+            status: WindowStatus::Ok,
+            reset_at_ms: self.next_available_at_ms,
+            reset_basis: ResetBasis::Absolute,
+            window_seconds: None,
+        })
+    }
+}
+
+/// Read the limit-reset members of a Claude `/api/oauth/usage` body
+/// ([`ClaudeLimitResets`]). `Ok(None)` when neither member is present, or
+/// the present ones say the account is not eligible (no such feature for
+/// it); a member of another shape is [`UsageBodyError::Drift`] of that
+/// member alone ([`read_usage_reading`]). A `cedar_ember` the account is
+/// eligible for is preferred, since it states counts.
+pub fn parse_anthropic_limit_resets(
+    body: &[u8],
+) -> Result<Option<ClaudeLimitResets>, UsageBodyError> {
+    const ENDPOINT: UsageEndpoint = UsageEndpoint::AnthropicOauthUsage;
+    let drift = |error| UsageBodyError::Drift {
+        surface: ENDPOINT.surface(),
+        error,
+    };
+    let body = UsageBody::from_bytes(body, 0).ok_or_else(|| {
+        drift(VariantError::UnknownVariant {
+            matched: Vec::new(),
+        })
+    })?;
+    let (variant, _) = read_variant(ENDPOINT.variants(), &body).map_err(drift)?;
+    anthropic_limit_resets(&body).map_err(|ParseFailure { class, field }| {
+        drift(VariantError::Parse {
+            variant,
+            class,
+            field,
+        })
+    })
+}
+
+/// The names in a `clears` array that [`CLAUDE_RESET_WINDOWS`] knows.
+fn known_reset_windows(object: &Object<'_>, key: &'static str) -> Field<Vec<&'static str>> {
+    let Some(items) = object.array(key)? else {
+        return Ok(Vec::new());
+    };
+    let mut known = Vec::new();
+    for item in items.iter() {
+        let Value::String(name) = item else {
+            return Err(object.mismatch(key, Expected::Array));
+        };
+        if let Some(window) = CLAUDE_RESET_WINDOWS.iter().find(|window| **window == name) {
+            if !known.contains(window) {
+                known.push(*window);
+            }
+        }
+    }
+    Ok(known)
+}
+
+/// The limit-reset members of a body an Anthropic variant recognised.
+fn anthropic_limit_resets(body: &UsageBody) -> Field<Option<ClaudeLimitResets>> {
+    let root = root(body)?;
+    if let Some(program) = root.object("cedar_ember")? {
+        let eligible = program.required("eligible", Expected::Bool, program.bool("eligible")?)?;
+        if eligible {
+            let next_id = program.string("next_grant_id")?;
+            let cooldown_until = program.reset_time("cooldown_until")?;
+            let mut available_count = 0;
+            let mut clears = Vec::new();
+            if let Some(grants) = program.array("grants")? {
+                for grant in grants.iter() {
+                    let grant = grants.object(grant)?;
+                    let id = grant.required("id", Expected::String, grant.string("id")?)?;
+                    let left = grant.required(
+                        "resets_left",
+                        Expected::Number,
+                        grant.number("resets_left")?,
+                    )?;
+                    if left.fract() != 0.0 {
+                        return Err(grant.unparseable("resets_left", Expected::Number));
+                    }
+                    if !(0.0..=f64::from(RESET_CREDITS_COUNT_MAX)).contains(&left) {
+                        return Err(grant.out_of_range("resets_left"));
+                    }
+                    let usable = grant.bool("usable_now")?.unwrap_or(false);
+                    let paused = grant.bool("paused")?.unwrap_or(false);
+                    let grant_clears = known_reset_windows(&grant, "clears")?;
+                    // Claude Code offers only the program's next grant.
+                    if next_id == Some(id) {
+                        clears = grant_clears;
+                        if usable && !paused {
+                            available_count = left as u32;
+                        }
+                    }
+                }
+            }
+            return Ok(Some(ClaudeLimitResets {
+                available_count,
+                next_available_at_ms: if available_count == 0 {
+                    cooldown_until
+                } else {
+                    None
+                },
+                clears,
+            }));
+        }
+    }
+    if let Some(program) = root.object("juniper_tide")? {
+        let eligible = program.required("eligible", Expected::Bool, program.bool("eligible")?)?;
+        let available = program.bool("available")?.unwrap_or(false);
+        let next_available_at_ms = program.reset_time("next_available_at")?;
+        if eligible {
+            return Ok(Some(ClaudeLimitResets {
+                available_count: u32::from(available),
+                next_available_at_ms: if available {
+                    None
+                } else {
+                    next_available_at_ms
+                },
+                clears: vec!["five_hour"],
+            }));
+        }
+    }
+    Ok(None)
 }
 
 /// Parse a `GET /api/oauth/usage` body. The body must be an object with a
@@ -1188,6 +1586,114 @@ pub fn parse_chatgpt_wham_plan_type(body: &[u8]) -> Option<String> {
     let value: Value = serde_json::from_slice(body).ok()?;
     let plan = value.get("plan_type")?.as_str()?.trim();
     (!plan.is_empty()).then(|| plan.to_string())
+}
+
+/// The largest banked-reset count a `wham/usage` body may state. Codex
+/// grants one reset at launch and more are earned (`specs/Credentials-Management.md`
+/// § Banked reset credits); a count beyond this is taken as a change of
+/// meaning and the member as drifted.
+pub const RESET_CREDITS_COUNT_MAX: u32 = 1_000;
+
+/// What a `GET /backend-api/wham/usage` body states about banked rate-limit
+/// resets (milestone AL27), read as Codex's passive usage reader reads it:
+/// `rate_limit_reset_credits` is an optional `RateLimitResetCreditsSummary
+/// {available_count: i64}` and `rate_limit_upsell` an optional opaque value
+/// (`RateLimitStatusWithResetCredits` in
+/// `third-party/codex/codex-rs/backend-client/src/types.rs`, read by
+/// `get_rate_limits_with_reset_credits` in `client/rate_limit_resets.rs`,
+/// which sends no reserve header).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ChatgptResetCredits {
+    /// `rate_limit_reset_credits.available_count`; `None` when the member is
+    /// absent or `null` (an account or a backend without the feature). `0`
+    /// is a reading: the account has the feature and no reset banked.
+    pub available_count: Option<u32>,
+    /// Whether `rate_limit_upsell` is present and not `null`. Noted, not
+    /// stored: Codex shows it only for the signed-in account
+    /// (`account_processor.rs`, `matches_active_account`), and its content
+    /// is the backend's banner, which nothing here displays.
+    pub upsell_present: bool,
+}
+
+impl ChatgptResetCredits {
+    /// The banked-reset row of this reading (spec § Window kinds and scopes,
+    /// [`crate::model::RESET_CREDITS_SCOPE`]), when the body stated a count.
+    fn window(self) -> Option<BodyWindow> {
+        let count = self.available_count?;
+        Some(BodyWindow {
+            endpoint: UsageEndpoint::ChatgptWhamUsage,
+            window_kind: WindowKind::Credits,
+            scope: RESET_CREDITS_SCOPE.to_string(),
+            label: None,
+            used_percent: None,
+            used: None,
+            limit_value: Some(f64::from(count)),
+            unit: Some(RESET_CREDITS_UNIT.to_string()),
+            status: WindowStatus::Ok,
+            reset_at_ms: None,
+            reset_basis: ResetBasis::Absolute,
+            window_seconds: None,
+        })
+    }
+}
+
+/// Read the banked-reset members of a `wham/usage` body (milestone AL27).
+/// `Ok` with no count when the body has none; [`UsageBodyError::Drift`] when
+/// the body is not a known `wham/usage` body at all, or when
+/// `rate_limit_reset_credits` is present in a shape Codex would not read (not
+/// an object, `available_count` missing, not a whole number, negative or
+/// above [`RESET_CREDITS_COUNT_MAX`]). Such a member drifts alone: the
+/// body's windows still read ([`read_usage_reading`]).
+pub fn parse_chatgpt_reset_credits(
+    body: &[u8],
+    now_ms: i64,
+) -> Result<ChatgptResetCredits, UsageBodyError> {
+    const ENDPOINT: UsageEndpoint = UsageEndpoint::ChatgptWhamUsage;
+    let drift = |error| UsageBodyError::Drift {
+        surface: ENDPOINT.surface(),
+        error,
+    };
+    let body = UsageBody::from_bytes(body, now_ms).ok_or_else(|| {
+        drift(VariantError::UnknownVariant {
+            matched: Vec::new(),
+        })
+    })?;
+    let (variant, _) = read_variant(ENDPOINT.variants(), &body).map_err(drift)?;
+    chatgpt_reset_credits(&body).map_err(|ParseFailure { class, field }| {
+        drift(VariantError::Parse {
+            variant,
+            class,
+            field,
+        })
+    })
+}
+
+/// The banked-reset members of a body a ChatGPT variant recognised.
+fn chatgpt_reset_credits(body: &UsageBody) -> Field<ChatgptResetCredits> {
+    let root = root(body)?;
+    let upsell_present = root.value("rate_limit_upsell").is_some();
+    let available_count = match root.object("rate_limit_reset_credits")? {
+        None => None,
+        Some(credits) => {
+            let count = credits.required(
+                "available_count",
+                Expected::Number,
+                credits.number("available_count")?,
+            )?;
+            // An `i64` in Codex: a fraction is not a count.
+            if count.fract() != 0.0 {
+                return Err(credits.unparseable("available_count", Expected::Number));
+            }
+            if !(0.0..=f64::from(RESET_CREDITS_COUNT_MAX)).contains(&count) {
+                return Err(credits.out_of_range("available_count"));
+            }
+            Some(count as u32)
+        }
+    };
+    Ok(ChatgptResetCredits {
+        available_count,
+        upsell_present,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2182,6 +2688,147 @@ fn zai_v1_parse(body: &UsageBody) -> Field<Vec<BodyWindow>> {
     Ok(windows)
 }
 
+// ---------------------------------------------------------------------------
+// MiniMax /v1/api/openplatform/coding_plan/remains (milestone AL29)
+// ---------------------------------------------------------------------------
+
+/// The unit of a MiniMax Token Plan window: model requests (the community
+/// scripts and the console both count requests, "次数").
+pub const MINIMAX_REMAINS_UNIT: &str = "requests";
+
+/// The longest model name the parser keeps as a window scope. A longer one
+/// is not a model id and is drift.
+const MINIMAX_MODEL_SCOPE_MAX: usize = 48;
+
+/// The MiniMax body's variants.
+const MINIMAX_VARIANTS: &[BodyVariant] = &[Variant {
+    id: BODY_VARIANT_V1,
+    recognise: minimax_v1_recognise,
+    parse: minimax_v1_parse,
+}];
+
+/// `v1`: an object with a top-level `model_remains` array.
+fn minimax_v1_recognise(body: &UsageBody) -> bool {
+    body.members()
+        .and_then(|members| members.get("model_remains"))
+        .is_some_and(Value::is_array)
+}
+
+/// A model name as a window scope: lowercased, ASCII letters, digits, `.`,
+/// `_` and `-` only, at most [`MINIMAX_MODEL_SCOPE_MAX`] bytes. `None` for
+/// anything else, which the caller reports as drift rather than storing
+/// arbitrary body text.
+fn minimax_model_scope(name: &str) -> Option<String> {
+    let name = name.trim().to_ascii_lowercase();
+    let valid = !name.is_empty()
+        && name.len() <= MINIMAX_MODEL_SCOPE_MAX
+        && name.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        });
+    valid.then_some(name)
+}
+
+/// Parse a `GET /v1/api/openplatform/coding_plan/remains` body. The body must
+/// be an object with a `model_remains` array; a `base_resp.status_code`
+/// other than 0 is an error envelope answered with HTTP 200, and drift.
+///
+/// Each entry with a positive `current_interval_total_count` is one window,
+/// scoped by its `model_name` ([`minimax_model_scope`]): its length is
+/// `end_time - start_time` (a five-hour interval is `rolling_5h`, a day
+/// `daily`, any other length `other`), its reset is `end_time`, its limit
+/// the total, in [`MINIMAX_REMAINS_UNIT`]. Its used share and status are
+/// **unknown**: whether `current_interval_usage_count` counts used or
+/// remaining requests is unconfirmed (module docs), so neither reading is
+/// stored. The count is still checked: a negative one, or one above the
+/// total (impossible under either reading), is drift. So is an interval
+/// that ends before it starts, two entries for one model, an unusable model
+/// name, and a body with no window at all.
+pub fn parse_minimax_remains(body: &[u8], now_ms: i64) -> Result<Vec<BodyWindow>, UsageBodyError> {
+    parse_usage_body(UsageEndpoint::MinimaxRemains, body, now_ms)
+}
+
+fn minimax_v1_parse(body: &UsageBody) -> Field<Vec<BodyWindow>> {
+    const ENDPOINT: UsageEndpoint = UsageEndpoint::MinimaxRemains;
+    let root = root(body)?;
+    if let Some(base) = root.object("base_resp")? {
+        if base.number("status_code")?.is_some_and(|code| code != 0.0) {
+            return Err(base.out_of_range("status_code"));
+        }
+    }
+    let models = root.required(
+        "model_remains",
+        Expected::Array,
+        root.array("model_remains")?,
+    )?;
+    let mut windows: Vec<BodyWindow> = Vec::new();
+    for item in models.iter() {
+        let model = models.object(item)?;
+        let total = model.required(
+            "current_interval_total_count",
+            Expected::Number,
+            non_negative(&model, "current_interval_total_count")?,
+        )?;
+        if total <= 0.0 {
+            // A model this plan does not meter.
+            continue;
+        }
+        let count = model.required(
+            "current_interval_usage_count",
+            Expected::Number,
+            non_negative(&model, "current_interval_usage_count")?,
+        )?;
+        if count > total {
+            return Err(model.out_of_range("current_interval_usage_count"));
+        }
+        let name = model.required("model_name", Expected::String, model.string("model_name")?)?;
+        let scope = minimax_model_scope(name).ok_or_else(|| model.out_of_range("model_name"))?;
+        let start = model.required(
+            "start_time",
+            Expected::Number,
+            model.reset_time("start_time")?,
+        )?;
+        let end = model.required("end_time", Expected::Number, model.reset_time("end_time")?)?;
+        // `remains_time` (time left in the interval) is read for its type only.
+        model.number("remains_time")?;
+        if end <= start {
+            return Err(model.out_of_range("end_time"));
+        }
+        let seconds = (end - start) / 1_000;
+        let window_kind = match seconds {
+            FIVE_HOURS_SECONDS => WindowKind::Rolling5h,
+            86_400 => WindowKind::Daily,
+            _ => WindowKind::Other,
+        };
+        if windows.iter().any(|window| window.scope == scope) {
+            // Two entries for one model: which one counts is unknown.
+            return Err(model.out_of_range("model_name"));
+        }
+        windows.push(BodyWindow {
+            endpoint: ENDPOINT,
+            window_kind,
+            scope,
+            label: Some("model_requests".to_string()),
+            used_percent: None,
+            used: None,
+            limit_value: Some(total),
+            unit: Some(MINIMAX_REMAINS_UNIT.to_string()),
+            status: WindowStatus::Unknown,
+            reset_at_ms: Some(end),
+            reset_basis: ResetBasis::Absolute,
+            window_seconds: Some(seconds),
+        });
+    }
+    if windows.is_empty() {
+        return Err(failure(
+            FieldClass::MissingField,
+            models.path.clone(),
+            Expected::Object,
+            Observed::Missing,
+        ));
+    }
+    Ok(windows)
+}
+
 /// The members a Z.ai body may name its plan in, in CodexBar's order.
 const ZAI_PLAN_MEMBERS: &[&str] = &["planName", "plan", "plan_type", "packageName", "level"];
 
@@ -2349,9 +2996,20 @@ mod tests {
         assert_close(credits.used, 12.5);
         assert_eq!(credits.unit.as_deref(), Some("usd"));
         assert_eq!(credits.status, WindowStatus::Ok);
+        // Milestone AL48: the body shows a 5-hour limit (its `five_hour`
+        // window and its `limits[]` `session` entry), so it carries the
+        // usage-API 5-hour-limit marker, `present`.
+        let marker = window(
+            &anthropic,
+            WindowKind::Other,
+            crate::FIVE_HOUR_LIMIT_API_SCOPE,
+        );
+        assert_eq!(marker.label.as_deref(), Some("present"));
+        assert_eq!(marker.used_percent, None);
+        assert_eq!(marker.reset_at_ms, None);
         // No window for null members, the unknown session limit or anything
         // else.
-        assert_eq!(anthropic.len(), 7, "{anthropic:#?}");
+        assert_eq!(anthropic.len(), 8, "{anthropic:#?}");
         assert!(anthropic.iter().all(|w| w.endpoint == UsageEndpoint::AnthropicOauthUsage));
 
         // ChatGPT: primary, secondary, per-limit scopes and credits.
@@ -2611,6 +3269,336 @@ mod tests {
         .expect("parses");
         assert_eq!(repeated.len(), 1);
         assert_close(repeated[0].used_percent, 50.0);
+    }
+
+    /// [`chatgpt_body`] with the banked-reset members Codex reads
+    /// (`RateLimitStatusWithResetCredits`): invented values.
+    fn chatgpt_body_with_reset_credits(reset_credits: Value, upsell: Value) -> Value {
+        let mut body = chatgpt_body();
+        body["rate_limit_reset_credits"] = reset_credits;
+        body["rate_limit_upsell"] = upsell;
+        body
+    }
+
+    /// The `(kind, scope)` keys of `windows`, sorted.
+    fn keys(windows: &[BodyWindow]) -> Vec<(WindowKind, String)> {
+        let mut keys: Vec<_> = windows.iter().map(|w| (w.window_kind, w.scope.clone())).collect();
+        keys.sort();
+        keys
+    }
+
+    /// AL27: `rate_limit_reset_credits.available_count` becomes the
+    /// account's banked-reset row (`credits` / `reset_credits`, the count in
+    /// `limit_value`, unit `resets`, status `ok`, no reset), beside every
+    /// window the body already gave; `0` is a reading of its own; an absent
+    /// or `null` member gives no row; `rate_limit_upsell` is noted.
+    #[test]
+    fn test_al27_wham_usage_reset_credits_become_the_banked_reset_row() {
+        let base = parse_chatgpt_wham_usage(&bytes(chatgpt_body()), NOW_MS).expect("parses");
+        let body = chatgpt_body_with_reset_credits(
+            json!({"available_count": 3}),
+            json!({"kind": "invented-banner", "cta": "fixture"}),
+        );
+        let reading = read_usage_reading(
+            UsageEndpoint::ChatgptWhamUsage,
+            &bytes(body.clone()),
+            NOW_MS,
+        )
+        .expect("reads");
+        assert_eq!(reading.variant, BODY_VARIANT_V1);
+        assert!(
+            reading.field_drifts.is_empty(),
+            "{:?}",
+            reading.field_drifts
+        );
+        assert_eq!(reading.windows.len(), base.len() + 1);
+        let banked = window(&reading.windows, WindowKind::Credits, RESET_CREDITS_SCOPE);
+        assert_eq!(banked.limit_value, Some(3.0));
+        assert_eq!(banked.unit.as_deref(), Some(RESET_CREDITS_UNIT));
+        assert_eq!(banked.status, WindowStatus::Ok);
+        assert_eq!(banked.used_percent, None);
+        assert_eq!(banked.used, None);
+        assert_eq!(banked.reset_at_ms, None);
+        assert_eq!(banked.window_seconds, None);
+        assert_eq!(banked.label, None);
+        // The body's other windows are exactly those it gave before.
+        let others: Vec<BodyWindow> = reading
+            .windows
+            .iter()
+            .filter(|w| w.scope != RESET_CREDITS_SCOPE)
+            .cloned()
+            .collect();
+        assert_eq!(others, base);
+        // The same row through the plain parser the collectors share.
+        assert_eq!(
+            parse_chatgpt_wham_usage(&bytes(body.clone()), NOW_MS).expect("parses"),
+            reading.windows
+        );
+        assert_eq!(
+            parse_chatgpt_reset_credits(&bytes(body), NOW_MS),
+            Ok(ChatgptResetCredits {
+                available_count: Some(3),
+                upsell_present: true,
+            })
+        );
+
+        // Zero banked resets is shown, not dropped.
+        let zero = chatgpt_body_with_reset_credits(json!({"available_count": 0}), Value::Null);
+        let windows = parse_chatgpt_wham_usage(&bytes(zero.clone()), NOW_MS).expect("parses");
+        assert_eq!(
+            window(&windows, WindowKind::Credits, RESET_CREDITS_SCOPE).limit_value,
+            Some(0.0)
+        );
+        assert_eq!(
+            parse_chatgpt_reset_credits(&bytes(zero), NOW_MS),
+            Ok(ChatgptResetCredits {
+                available_count: Some(0),
+                upsell_present: false,
+            })
+        );
+
+        // Negative control: no member, or `null`, is no row at all.
+        for absent in [
+            chatgpt_body(),
+            chatgpt_body_with_reset_credits(Value::Null, Value::Null),
+        ] {
+            let windows = parse_chatgpt_wham_usage(&bytes(absent.clone()), NOW_MS).expect("parses");
+            assert_eq!(windows, base);
+            assert_eq!(
+                parse_chatgpt_reset_credits(&bytes(absent), NOW_MS),
+                Ok(ChatgptResetCredits::default())
+            );
+        }
+        // Another endpoint's body never gives the row, whatever it carries.
+        let mut anthropic = anthropic_body();
+        anthropic["rate_limit_reset_credits"] = json!({"available_count": 3});
+        let windows = parse_anthropic_oauth_usage(&bytes(anthropic)).expect("parses");
+        assert!(windows.iter().all(|w| w.scope != RESET_CREDITS_SCOPE));
+    }
+
+    /// AL27: a `rate_limit_reset_credits` of a shape the parser does not
+    /// know drifts **alone**: every other window of the body is still read,
+    /// the banked-reset row is left out, and the reading names the drift
+    /// (the recognised variant, the member's path and class; never a
+    /// value). A drift elsewhere in the body still drifts the whole body.
+    #[test]
+    fn test_al27_a_reshaped_reset_credits_member_drifts_alone() {
+        let base = parse_chatgpt_wham_usage(&bytes(chatgpt_body()), NOW_MS).expect("parses");
+        for (member, class, path) in [
+            (
+                json!(3),
+                FieldClass::TypeMismatch,
+                "rate_limit_reset_credits",
+            ),
+            (
+                json!("3"),
+                FieldClass::TypeMismatch,
+                "rate_limit_reset_credits",
+            ),
+            (
+                json!([]),
+                FieldClass::TypeMismatch,
+                "rate_limit_reset_credits",
+            ),
+            (
+                json!({}),
+                FieldClass::MissingField,
+                "rate_limit_reset_credits.available_count",
+            ),
+            (
+                json!({"available_count": null}),
+                FieldClass::MissingField,
+                "rate_limit_reset_credits.available_count",
+            ),
+            (
+                json!({"available_count": "3"}),
+                FieldClass::TypeMismatch,
+                "rate_limit_reset_credits.available_count",
+            ),
+            (
+                json!({"available_count": 2.5}),
+                FieldClass::TypeMismatch,
+                "rate_limit_reset_credits.available_count",
+            ),
+            (
+                json!({"available_count": -1}),
+                FieldClass::OutOfRange,
+                "rate_limit_reset_credits.available_count",
+            ),
+            (
+                json!({"available_count": RESET_CREDITS_COUNT_MAX + 1}),
+                FieldClass::OutOfRange,
+                "rate_limit_reset_credits.available_count",
+            ),
+        ] {
+            let body = bytes(chatgpt_body_with_reset_credits(member.clone(), Value::Null));
+            let reading = read_usage_reading(UsageEndpoint::ChatgptWhamUsage, &body, NOW_MS)
+                .unwrap_or_else(|error| panic!("{member}: the body still reads: {error}"));
+            assert_eq!(
+                reading.windows, base,
+                "{member}: every other window, no banked row"
+            );
+            assert_eq!(reading.field_drifts.len(), 1, "{member}");
+            let drift = &reading.field_drifts[0];
+            assert_eq!(drift.surface(), "openai_chatgpt.wham_usage", "{member}");
+            assert_eq!(drift.variant(), BODY_VARIANT_V1, "{member}");
+            assert_eq!(drift.error_class(), class.as_str(), "{member}");
+            let detail = drift.detail();
+            assert_eq!(detail.changed_fields.len(), 1, "{member}");
+            assert_eq!(
+                detail.changed_fields[0].path().as_string(),
+                path,
+                "{member}"
+            );
+            // The plain parser keeps the windows too.
+            assert_eq!(
+                parse_chatgpt_wham_usage(&body, NOW_MS),
+                Ok(base.clone()),
+                "{member}"
+            );
+            // The member's own reader names the same drift.
+            assert_eq!(
+                parse_chatgpt_reset_credits(&body, NOW_MS).expect_err("drifts"),
+                drift.clone(),
+                "{member}"
+            );
+        }
+        // Negative control: a drift of the limits themselves is still the
+        // whole body's, whatever the banked-reset member says.
+        let mut broken =
+            chatgpt_body_with_reset_credits(json!({"available_count": 3}), Value::Null);
+        broken["rate_limit"]["primary_window"]["used_percent"] = json!("most");
+        let error = read_usage_reading(UsageEndpoint::ChatgptWhamUsage, &bytes(broken), NOW_MS)
+            .expect_err("the limits drifted");
+        assert_eq!(error.error_class(), "type_mismatch");
+        // And a body that is no wham/usage body is not read for the member.
+        assert!(
+            parse_chatgpt_reset_credits(&bytes(json!({"available_count": 3})), NOW_MS).is_err()
+        );
+        assert_eq!(keys(&base).len(), base.len(), "the base keys are distinct");
+    }
+
+    /// [`anthropic_body`] with invented limit-reset members, in the layout
+    /// the Claude Code 2.1.300 bundle validates (U: unconfirmed on the wire).
+    fn anthropic_body_with(member: &str, value: Value) -> Vec<u8> {
+        let mut body = anthropic_body();
+        body[member] = value;
+        bytes(body)
+    }
+
+    /// AL27, Claude: an eligible `cedar_ember` grant program gives the next
+    /// grant's `resets_left` when it is usable now, with the windows it
+    /// clears (known names only) and never its id; an exhausted program
+    /// gives 0 and its cooldown as the next availability. An eligible
+    /// `juniper_tide` gives 1 available, or 0 with `next_available_at`. An
+    /// ineligible program, or none, gives no row; a reshaped one drifts
+    /// alone; the limits are read as before either way.
+    #[test]
+    fn test_al27_claude_limit_reset_members_become_the_banked_reset_row() {
+        let base = parse_anthropic_oauth_usage(&bytes(anthropic_body())).expect("parses");
+        let read = |body: &[u8]| {
+            read_usage_reading(UsageEndpoint::AnthropicOauthUsage, body, NOW_MS).expect("reads")
+        };
+        let grant = |usable: bool, left: u32| {
+            json!({"eligible": true, "at_limit": true, "next_grant_id": "grant-fixture-a",
+                "grants": [
+                    {"id": "grant-fixture-b", "resets_left": 5, "resets_total": 5,
+                     "usable_now": true, "clears": ["seven_day"]},
+                    {"id": "grant-fixture-a", "label": "Invented grant", "resets_left": left,
+                     "resets_total": 2, "usable_now": usable,
+                     "clears": ["five_hour", "invented_window", "seven_day"]}
+                ],
+                "cooldown_until": "2025-10-10T09:00:00Z"})
+        };
+        let body = anthropic_body_with("cedar_ember", grant(true, 2));
+        let reading = read(&body);
+        assert!(reading.field_drifts.is_empty());
+        assert_eq!(reading.windows.len(), base.len() + 1);
+        let row = window(&reading.windows, WindowKind::Credits, RESET_CREDITS_SCOPE);
+        assert_eq!(row.limit_value, Some(2.0));
+        assert_eq!(row.label.as_deref(), Some("five_hour,seven_day"));
+        assert_eq!(row.reset_at_ms, None);
+        assert_eq!(row.status, WindowStatus::Ok);
+        assert!(
+            !format!("{reading:?}").contains("grant-fixture"),
+            "no grant id is kept"
+        );
+        // Not usable now: 0, next available at the cooldown.
+        let spent =
+            parse_anthropic_limit_resets(&anthropic_body_with("cedar_ember", grant(false, 1)))
+                .expect("reads")
+                .expect("eligible");
+        assert_eq!(spent.available_count, 0);
+        assert_eq!(spent.next_available_at_ms, rfc3339("2025-10-10T09:00:00Z"));
+
+        // The weekly session-limit reset.
+        let juniper = |available: bool| {
+            json!({"eligible": true, "in_experiment": true, "arm": "reset",
+                "available": available, "next_available_at": "2025-10-16T08:00:00Z",
+                "resets_per_week": 1})
+        };
+        let now = parse_anthropic_limit_resets(&anthropic_body_with("juniper_tide", juniper(true)))
+            .expect("reads")
+            .expect("eligible");
+        assert_eq!(
+            now,
+            ClaudeLimitResets {
+                available_count: 1,
+                next_available_at_ms: None,
+                clears: vec!["five_hour"],
+            }
+        );
+        let later =
+            parse_anthropic_limit_resets(&anthropic_body_with("juniper_tide", juniper(false)))
+                .expect("reads")
+                .expect("eligible");
+        assert_eq!(later.available_count, 0);
+        assert_eq!(later.next_available_at_ms, rfc3339("2025-10-16T08:00:00Z"));
+
+        // Negative controls: no member, or an ineligible one, is no row.
+        for body in [
+            bytes(anthropic_body()),
+            anthropic_body_with(
+                "juniper_tide",
+                json!({"eligible": false, "available": true,
+                "ineligible_reason": "not_at_wall"}),
+            ),
+            anthropic_body_with(
+                "cedar_ember",
+                json!({"eligible": false,
+                "ineligible_reason": "no_grant"}),
+            ),
+        ] {
+            assert_eq!(read(&body).windows, base);
+            assert_eq!(parse_anthropic_limit_resets(&body), Ok(None));
+        }
+
+        // A reshaped member drifts alone.
+        for (member, value, path) in [
+            (
+                "juniper_tide",
+                json!({"available": true}),
+                "juniper_tide.eligible",
+            ),
+            ("juniper_tide", json!("yes"), "juniper_tide"),
+            (
+                "cedar_ember",
+                json!({"eligible": true, "grants": [{"id": "g", "resets_left": -1}]}),
+                // `grants` reads as `*`: the report contract's path scanner
+                // takes a vowel-poor word for a possible identifier.
+                "cedar_ember.*[].resets_left",
+            ),
+        ] {
+            let body = anthropic_body_with(member, value.clone());
+            let reading = read(&body);
+            assert_eq!(reading.windows, base, "{value}");
+            assert_eq!(reading.field_drifts.len(), 1, "{value}");
+            assert_eq!(
+                reading.field_drifts[0].detail().changed_fields[0].path().as_string(),
+                path,
+                "{value}"
+            );
+        }
     }
 
     /// The body and the headers of one Codex account name the same windows,

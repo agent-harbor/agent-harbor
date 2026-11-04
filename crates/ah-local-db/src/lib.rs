@@ -15,6 +15,7 @@ pub mod branch_workspaces;
 pub mod cache_gap_samples;
 pub mod chat_history;
 pub mod chat_history_keys;
+pub mod chat_history_lock;
 pub mod command_journal;
 pub mod commands;
 pub mod compaction_events;
@@ -26,6 +27,7 @@ pub mod crash_recovery;
 pub mod db_time;
 pub mod delegated_agents;
 pub mod dialect;
+pub mod direct_sessions;
 pub mod enrollment;
 pub mod event_spool;
 pub mod execution_contracts;
@@ -69,6 +71,7 @@ pub mod session_git_state;
 pub mod session_obligations;
 pub mod session_parentage;
 pub mod session_suggestions;
+pub mod session_workspace_cleanups;
 pub mod shard_coordinator;
 pub mod shards;
 pub mod share_grants;
@@ -81,6 +84,7 @@ pub mod team_membership;
 pub mod tenant;
 pub mod vault_storage;
 pub mod vm_lifecycle;
+pub mod workflow_runs;
 pub mod workspace_catalog;
 pub mod workspace_feed;
 pub mod workspace_references;
@@ -158,8 +162,10 @@ pub use delegated_agents::{
 /// and second-stage pickup staging. M14 adds [`IssuedSvidStore`] for the
 /// rotation eligibility / revocation table.
 pub use enrollment::{
-    BootstrapPickupRow, BootstrapPickupStore, ConsumeJtiOutcome, EnrollmentJtiStore, IssuedSvidRow,
-    IssuedSvidStore, PickupRedeemOutcome,
+    BootstrapPickupRow, BootstrapPickupStore, ConsumeJtiOutcome, EXECUTOR_CLASS_MANAGED,
+    EXECUTOR_CLASS_STANDARD, EnrollmentJtiStore, IssuedSvidRow, IssuedSvidStore,
+    ManagedExecutorClass, ManagedHostOs, PickupRedeemOutcome, SVID_SCOPE_EXECUTOR,
+    SVID_SCOPE_SESSION, SvidSessionScope, session_is_live_on,
 };
 
 /// Replay / retry state of the provider-neutral inbound message API.
@@ -189,11 +195,12 @@ pub use account_limit_changes::{AccountLimitChange, AccountLimitChanges, ChangeO
 /// credential facts and collector bookkeeping
 /// (specs/Account-Limits-Dashboard.md).
 pub use account_limits::{
-    AccountLimitStore, CollectorExerciseState, CollectorStateRow, DeviceClientBinding,
-    DeviceIngestProgress, HISTORY_DAILY_RETENTION_MS, HISTORY_FULL_RETENTION_MS,
-    HISTORY_HOURLY_RETENTION_MS, HISTORY_READ_LIMIT, HistoryPage, HistoryUntil, ImportReport,
-    LatestChange, LatestWindowRow, LimitObservationRow, PruneReport, PulledWindowRow,
-    REMERGE_CANDIDATES, RecordOutcome, SyncCursorRow, UnsyncedHold, WindowKey,
+    AccountLimitStore, BatchMembers, CollectorExerciseState, CollectorStateRow,
+    DeviceClientBinding, DeviceIngestProgress, DeviceRosterAccount, DeviceStatusRow,
+    HISTORY_DAILY_RETENTION_MS, HISTORY_FULL_RETENTION_MS, HISTORY_HOURLY_RETENTION_MS,
+    HISTORY_READ_LIMIT, HistoryPage, HistoryUntil, ImportReport, LatestChange, LatestWindowRow,
+    LimitObservationRow, PruneReport, PulledWindowRow, REFRESHING_RESTATE_MS, REMERGE_CANDIDATES,
+    RecordOutcome, SyncCursorRow, UnsyncedHold, WindowKey,
 };
 /// Learned prompt-cache lifetime samples: the idle gap before a session-tied
 /// request on a `learned` cache surface and whether it read the cache, from
@@ -239,8 +246,10 @@ pub use executor_features::{
 /// write-ahead lease layer (I1/I2/I3) plus the shared `lease_id` +
 /// `ah-owner=<deployment-id>` tag-stamping helpers.
 pub use instance_leases::{
-    AH_LEASE_TAG, AH_OWNER_TAG, DesiredState, InstanceLease, IntendParams, LeaseError, LeaseKind,
-    LeaseResult, LeaseState, LeaseStore, lease_tags, owner_tags,
+    AH_LEASE_TAG, AH_OWNER_TAG, DEFAULT_MAX_SESSION_LIFETIME_SECS, DesiredState, InstanceLease,
+    IntendParams, LeaseError, LeaseKind, LeaseResult, LeaseState, LeaseStore,
+    MAX_SESSION_LIFETIME_CEILING_SECS, lease_tags, owner_tags, session_instance_deadline,
+    unix_to_lease_timestamp,
 };
 
 pub use quarantine::{ObservedUnknown, QuarantineRecord, QuarantineStore};
@@ -284,6 +293,7 @@ pub use config_fragments::{
 pub use conversation_dispatches::{
     APPROVALS as DISPATCH_APPROVALS, ConversationDispatches, NewDispatch, StoredDispatch,
 };
+pub use direct_sessions::{DirectSessionRecord, DirectSessions};
 pub use execution_contracts::{
     CALLER_KINDS, ContractInsertOutcome, ExecutionContracts, NewContract, StoredContract,
 };
@@ -330,6 +340,14 @@ pub use task_operations::{
 /// conditional writes the database decides.
 pub use task_wait_events::{
     DeliverOutcome, TaskWaitEventStore, WaitEventMatch, WaitEventRow, wait_event_timestamp,
+};
+/// Durable workflow-graph runs and their node instances (Graph-Workflows
+/// GW4): one row per (task, key), controller steps committed by
+/// compare-and-swap together with the instances they wrote.
+pub use workflow_runs::{
+    HOSTED_BACKGROUND_RUN_COLUMNS, HOSTED_RUN_PROGRESS_POLICY,
+    HOSTED_RUN_PROGRESS_POLICY_PREDICATE, NodeInstanceRow, RunInsertOutcome, UnsettledRun,
+    WorkflowRunRow, WorkflowRunStore, WorkflowRunSweepReader,
 };
 pub use workspace_catalog::{
     AcceptedSource, CatalogConflict, CatalogWorkspace, CreateOutcome, EnrollOutcome, Enrollment,
@@ -378,6 +396,12 @@ pub use session_obligations::{
 /// by `ah review`'s registrar and the REST server's durable session store so
 /// their rows cannot drift apart.
 pub use session_parentage::SpawnParentage;
+/// The local task manager's write-ahead record of the workspaces it must
+/// remove when their sessions end (Git-Based-Snapshots.md § Cleanup, "Task
+/// session worktrees").
+pub use session_workspace_cleanups::{
+    NewSessionWorkspaceCleanup, SessionWorkspaceCleanup, SessionWorkspaceCleanupStore,
+};
 
 /// Admission control + per-workload connection budgets (Durable-Execution-
 /// State-and-HA M8 §4): the connection-budget partition that keeps one queue
@@ -486,8 +510,12 @@ pub use executor_gateways::{
     HOSTED_COMMANDS_GATEWAY_POLICY, HOSTED_COMMANDS_GATEWAY_UPDATE_COLUMNS,
     HOSTED_EXECUTOR_GATEWAY_POLICY, HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION,
     HOSTED_EXECUTOR_GATEWAY_PRESENCE_POLICY, HOSTED_EXECUTOR_GATEWAY_PRESENCE_RESULT,
-    HOSTED_EXECUTOR_GATEWAY_PRESENCE_SEARCH_PATH, HOSTED_ISSUED_SVIDS_GATEWAY_POLICY,
-    hosted_executor_gateway_presence_body, hosted_executor_gateway_role,
+    HOSTED_EXECUTOR_GATEWAY_PRESENCE_SEARCH_PATH, HOSTED_GATEWAY_SESSION_PLACEMENT_ARGUMENT_TYPES,
+    HOSTED_GATEWAY_SESSION_PLACEMENT_ARGUMENTS, HOSTED_GATEWAY_SESSION_PLACEMENT_BODY,
+    HOSTED_GATEWAY_SESSION_PLACEMENT_FUNCTION, HOSTED_GATEWAY_SESSION_PLACEMENT_POLICY,
+    HOSTED_GATEWAY_SESSION_PLACEMENT_RESULT, HOSTED_GATEWAY_SESSION_PLACEMENT_SEARCH_PATH,
+    HOSTED_ISSUED_SVIDS_GATEWAY_POLICY, hosted_executor_gateway_presence_body,
+    hosted_executor_gateway_role, hosted_gateway_session_placement_is_live,
     verify_executor_gateway_database,
 };
 pub use executor_team_authorizations::{ExecutorTeamAuthorization, ExecutorTeamAuthorizationStore};
@@ -711,6 +739,14 @@ pub use vm_lifecycle::{
     open_in_memory_cv14_only,
 };
 
+/// The server's index of recorded sessions under tenancy
+/// (`specs/Fleet-Session-Archive.md` §4, FSA5).
+pub use chat_history::session_index::{
+    IndexedTurnKind, MatchTier, SessionExcerptTurn, SessionExcerptWindow, SessionIndexAppend,
+    SessionIndexAppendOutcome, SessionIndexBacklogItem, SessionIndexDocument, SessionIndexEntry,
+    SessionIndexExcerpt, SessionIndexHit, SessionIndexMetadata, SessionIndexQuery,
+    SessionIndexSearch,
+};
 /// Encrypted and `zstd`-compressed chat & coding session history store, `.ahr`
 /// archive encryption at rest, HMAC-SHA-256 blind-index search, and background
 /// backfill cursor state machine ([`specs/Encrypted-Chat-History-Database.md`]).

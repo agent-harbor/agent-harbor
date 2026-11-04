@@ -1,0 +1,117 @@
+#+TITLE: A PostgreSQL deployment outside the hosted plane cannot serve under a least-privilege login
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-31
+  :observed_in: agent-harbor @ d64b90934f8 (origin/agents) + the TPWI M29 C1 working tree
+  :area: crates/ah-rest-server/src/dependencies.rs, crates/ah-local-db/src/models.rs, platform/crates/ah-platform-api/src/schema/rls.sql
+  :END:
+
+* Observed
+
+  A REST server configured with a PostgreSQL =database_path= that is **not** the
+  real-hosted plane cannot serve, under any non-superuser login, a deployment
+  that runs its sessions itself. Measured 2026-10-31 while building TPWI M29
+  unit C1 (=tests/e2e-tests/acp-client-runs-scenario/tests/scenario_task_only_llm_mocked_m29.rs=)
+  against a per-test PostgreSQL 16.13 database migrated by
+  =ah_migrate::run_migration= with =platform_names=, i.e. carrying the product
+  catalog and the platform's forced-RLS security layer.
+
+  Three distinct refusals, in the order they were hit:
+
+  1. **No org-context authority can be configured at all.**
+     =Database::begin_tenant_tx= *"always requires an explicit provider and
+     fails closed when it is absent"* on PostgreSQL
+     (=crates/ah-local-db/src/connection.rs=), and before this unit the ONLY
+     code that attached one was the =real_hosted= branch of
+     =DefaultServerDependencies::build=. Every tenant-store operation on a
+     non-hosted PostgreSQL server was therefore refused, including the
+     =resolve_database_configuration= call =POST /api/v1/tasks= makes before it
+     writes anything, so the server answered =500= to every task creation.
+
+     This one is **fixed in the C1 working tree**: =build= now has a branch that
+     connects an already-prepared PostgreSQL schema and attaches the production
+     =PlatformTenantTransactionContext= when =platform.org_context_signer= is
+     configured. The two below are not fixed.
+
+  2. **The local/self-hosted stores write on bare pooled connections, which
+     forced RLS refuses.** Serving as the restricted request role
+     (=ah_platform_api::test_support::prepare_request_login=), task creation
+     answered =500= with:
+
+     : Database error: error returned from database: new row violates row-level
+     :   security policy for table "sessions"
+
+     =ah_local_db='s =SessionStore::new= keeps =database: None=, so its
+     =begin_operation= falls through to =pool.begin()= instead of
+     =Database::begin_tenant_tx= (=crates/ah-local-db/src/models.rs=, around the
+     =begin_operation= definitions). The =ah_tenant_isolation= policy's
+     =WITH CHECK (org_id::text = @SEC_SCHEMA@.current_org_id())= then compares
+     the row's organization against a context that connection never
+     established. The same boot also logged the same refusal for
+     =scheduled_tasks= from the audit-log reaper seed, as a =WARN=:
+
+     : audit-log reaper seed: create_task failed: database error: error returned
+     :   from database: new row violates row-level security policy for table
+     :   "scheduled_tasks"
+
+     Which store variant is used is keyed on =real_hosted=
+     (=dependencies.rs=, the =session_store= / =db_session_store= /
+     =db_task_store= selections), not on whether the database demands a signed
+     context. That keying is the defect: the requirement is a property of the
+     DATABASE, and =Database::has_tenant_transaction_context= already answers
+     it exactly.
+
+  3. **Flipping the keying is not sufficient on its own.** Keying the session
+     store on =db.has_tenant_transaction_context()= instead of =real_hosted=
+     fixed (2) and moved the refusal to the boot:
+
+     : recover durable session delivery projections: operation not supported by
+     :   this backend: session delivery recovery requires an explicit
+     :   background-worker store
+
+     A hosted deployment satisfies that with a SECOND pool on
+     =platform.worker_database_url= under the worker login, and the split is
+     deliberate: =rls.sql= grants the request role the schema-wide DML
+     (=GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA @SCHEMA@ TO
+     @REQUEST@=) and grants the worker role the =ah_worker_cross_org= policies
+     on the nineteen relations a background worker crosses organizations on. A
+     deployment that performs both halves in one process therefore needs an
+     identity satisfying both, and =REVOKE=/policy-wise no single non-superuser
+     login does.
+
+* Expected
+
+  A PostgreSQL deployment that is not the hosted plane should either
+
+  - **serve**, under a declared identity model: either one login holding both
+    halves (documented as such, with the policies to match), or the same
+    request/worker pool split the hosted plane uses, made available to a
+    non-hosted deployment through configuration; or
+  - **refuse at boot, by name**, saying that a PostgreSQL =database_path=
+    outside the hosted plane is unsupported — rather than booting and then
+    answering =500= to the first task with a row-level-security message from
+    three layers down.
+
+  Whichever is chosen, the store-variant selection should be keyed on
+  =Database::has_tenant_transaction_context()= rather than on =real_hosted=,
+  because that is the question being asked.
+
+* Impact
+
+  TPWI M29 unit C1 requires a scenario task to run end to end against real
+  PostgreSQL with real tools on a real filesystem. The hosted plane cannot host
+  it — =hosted_placement::local_execution_allowed= is false for every
+  real-hosted configuration by design, since *"a hosted server never runs a
+  tenant's session"* — so the unit runs the non-hosted shape, and because of
+  this issue it must serve under the cluster's migration-capable identity. That
+  identity bypasses row-level security, so C1 establishes a real signed
+  organization context (read back from the platform's own =current_org_id()=
+  accessor inside the transaction) but does **not** establish that forced RLS
+  scopes its reads. The RLS claim stays with
+  =crates/ah-rest-server/tests/{hosted_rls_boot,draft_store_request_role_pg,hosted_boot_pg}.rs=,
+  which assert it under the restricted roles.
+
+  No test, assertion or fixture was weakened to work around this; the
+  constraint is stated in C1's module header and in its milestone row.

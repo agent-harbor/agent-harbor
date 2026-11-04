@@ -86,6 +86,8 @@ fn vm_provisioning_mints_jwt_and_stages_share() {
         org_id: tenant,
         project_id: Some(project),
         feature_set_hint: &features,
+        session_id: Some("test-vm-session"),
+        lease_id: None,
     };
 
     let outcome = vm_provisioning::stage_for_vm(vm_id, &cfg).expect("stage_for_vm");
@@ -98,6 +100,21 @@ fn vm_provisioning_mints_jwt_and_stages_share() {
     assert_eq!(claims.project_id.as_deref(), Some(project));
     assert_eq!(claims.feature_set_hint, features);
     assert_eq!(claims.jti, outcome.token_jti, "outcome must echo the JTI");
+    // Executor-Enrollment §3.1.1: a per-session VM's token is session-scoped,
+    // and (K2b, D5) names the session's hard deadline.
+    assert!(
+        claims.session_deadline.is_some(),
+        "the token names a deadline"
+    );
+    assert_eq!(
+        claims.session_scope().expect("a known scope"),
+        Some(ah_local_db::SvidSessionScope {
+            session_id: "test-vm-session".to_string(),
+            lease_id: None,
+            deadline: claims.session_deadline,
+        }),
+        "a per-session VM's token must be scoped to its session"
+    );
 
     // (2) per-VM share tempdir contains `bootstrap.json` at mode 0444.
     let json_path = outcome.share_dir.join("bootstrap.json");

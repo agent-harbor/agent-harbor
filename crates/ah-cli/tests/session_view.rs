@@ -31,6 +31,9 @@
 
 #![cfg(unix)]
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -63,6 +66,7 @@ fn drain_until(rx: crossbeam_channel::Receiver<Vec<u8>>, needle: &'static [u8]) 
 /// 1. The follower bridge decodes a recorder's `PtyData` frame and delivers the
 ///    bytes onto the crossbeam channel the viewer's select loop feeds from.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn follower_streams_recorder_pty_to_viewer_channel() {
     let tmp = tempfile::tempdir().unwrap();
     let sock = tmp.path().join("session.sock");
@@ -112,6 +116,7 @@ async fn follower_streams_recorder_pty_to_viewer_channel() {
 /// 2. Bytes pushed to the keystroke sink reach the recorder as a
 ///    `FollowerToServer::Keystrokes` frame (the interactive back-channel).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn follower_forwards_keystrokes_to_recorder() {
     let tmp = tempfile::tempdir().unwrap();
     let sock = tmp.path().join("session.sock");
@@ -162,6 +167,7 @@ async fn follower_forwards_keystrokes_to_recorder() {
 /// 3. The deps builder threads the REST client in as the live Share-popup seam
 ///    and binds the session id, keeping Ctrl+Alt+S wired to the server.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn deps_builder_threads_share_client_and_session_id() {
     let client = RestClient::from_url("http://127.0.0.1:1", AuthConfig::default())
         .expect("build rest client");
@@ -204,7 +210,9 @@ async fn deps_builder_threads_share_client_and_session_id() {
 ///    `ah-sess/<short>/<exec>.sock` topology and the follower round-trips PtyData
 ///    through the tunnel.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn remote_via_daemon_resolves_via_runtime_resolver() {
+    let _env = env_snapshot::EnvSnapshot::take();
     use ah_server::rpc::server::serve_control_socket_with_remote_and_tunnel;
 
     let tmp = tempfile::tempdir().unwrap();

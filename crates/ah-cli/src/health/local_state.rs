@@ -165,6 +165,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn json_carries_head_and_digest_per_root() {
         let json = serde_json::to_value(sample()).expect("serialize");
         assert_eq!(json["build"]["channel"], "dev");
@@ -180,6 +181,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn human_output_names_each_root_with_head_and_short_digest() {
         let text = format_human(&sample());
         assert!(text.contains("Local state\n"), "{text}");
@@ -198,6 +200,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_running_binary_reports_every_embedded_root() {
         let report = collect();
         let names: Vec<_> = report

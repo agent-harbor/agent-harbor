@@ -178,6 +178,62 @@ repos:
         pass_filenames: false
         stages: [pre-commit, pre-push, manual]
 
+      - id: webui-deps-fingerprint
+        name: the WebUI dependency fingerprint matches its pin
+        # nix/webui-csr.nix fails evaluation -- every Nix build of `ah` and of
+        # the flake's consumers -- when a WebUI dependency input (package.json,
+        # yarn.lock, .yarnrc.yml, any workspace member's package.json) moves
+        # without a repin. Only CI's `lint` job evaluated that, after the push:
+        # bd442f4bee reached `agents` with a new electron-app devDependency, no
+        # lockfile entry and no repin, and broke the Nix build of every pin
+        # cut from it. This recomputes the fingerprint without Nix (a dozen
+        # file reads) from the working tree, at commit time, and names
+        # `just repin-webui-deps`. The push is gated by `webui-deps-pin`
+        # below, which has Nix evaluate the commit actually pushed.
+        entry: python3 scripts/hooks/check-webui-deps-fingerprint.py
+        language: system
+        # `always_run`: the platform package.json it hashes moves with a
+        # gitlink change, which the changed-file list does not surface.
+        always_run: true
+        pass_filenames: false
+        stages: [pre-commit, manual]
+
+      - id: webui-deps-pin
+        name: the WebUI dependency fingerprint is repinned
+        # nix/webui-csr.nix asserts its pinned fingerprint against a hash of
+        # every input of the fixed-output Yarn cache, but only when something
+        # builds the WebUI: a manifest or lock change pushed without a repin
+        # broke `nix build .#ah` downstream three times (11ee00dc7/be07ff4a2,
+        # 4179bbe584, bd442f4bee). Evaluating the fingerprint takes seconds
+        # and builds nothing; the failure names `just repin-webui-deps`.
+        # `webui-deps-fingerprint` above says the same at commit time without
+        # Nix; this is the authoritative check, on the pushed commit.
+        entry: python3 scripts/hooks/check-webui-deps-pin.py
+        language: system
+        # `always_run`: the platform input moves through flake.lock and the
+        # gitlink, and a merge brings in manifest changes from the other
+        # parent; a changed-file filter would miss either.
+        always_run: true
+        pass_filenames: false
+        stages: [pre-push, manual]
+
+      - id: verify-webui-deps-pin-guard
+        name: verify the WebUI dependency-pin gate
+        entry: python3 -m unittest scripts.test_check_webui_deps_pin
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|scripts/hooks/check-webui-deps-pin\.py|scripts/test_check_webui_deps_pin\.py)$
+        pass_filenames: false
+
+      - id: webui-csr-deps-contract
+        name: the WebUI dependency oracle agrees with nix/webui-csr.nix
+        # The oracle hard-codes both pins; a repin that moves only the Nix
+        # side turns `lint` red (4179bbe584). Pure Python, no Nix.
+        entry: python3 tests/webui_csr_deps_contract.py
+        language: system
+        files: ^(?:nix/webui-csr\.nix|tests/webui_csr_deps_contract\.py)$
+        pass_filenames: false
+        stages: [pre-commit, pre-push, manual]
+
       - id: tpwi-ledger-citations
         name: TPWI ledger citations resolve to their parts
         # M14 residual 10 split the campaign ledger into an index plus six
@@ -265,7 +321,7 @@ repos:
         # `just reinstall-pre-commit-hooks` (Justfile), so both are in scope.
         entry: python3 -m unittest scripts.test_install_git_hooks
         language: system
-        files: ^(?:\.pre-commit-config\.yaml|Justfile|nix/devshell\.nix|scripts/hook_test_env\.py|scripts/install-git-hooks\.sh|scripts/test_install_git_hooks\.py)$
+        files: ^(?:\.pre-commit-config\.yaml|Justfile|nix/devshell\.nix|nix/git-hook-install-checks\.nix|scripts/hook_test_env\.py|scripts/install-git-hooks\.sh|scripts/test_install_git_hooks\.py)$
         pass_filenames: false
 
       - id: verify-cargo-lock-guard
@@ -351,6 +407,22 @@ repos:
         files: ^scripts/(?:assemble-macos-app\.py|bundle-macos-dylib-closure\.sh|lib/macos-binary-utils\.sh|test_assemble_macos_app\.py)$
         pass_filenames: false
 
+      - id: verify-macos-background-process-check
+        name: verify the macOS Background Process release check
+        # release.yml runs scripts/check-macos-background-process.py after the
+        # final re-sign and on the DMG; it is what turns a build without the
+        # Background Process (or without its audio-input entitlement) into a
+        # failed release. Its tests run on real ad-hoc-signed fixture bundles
+        # on macOS (layout tests only elsewhere) and also pin the release.yml
+        # steps that call it, so either side changing alone is caught here.
+        # The staging test runs stage-darwin-cli-binaries.sh (and the
+        # fix-macos-nix-refs.sh / macos-binary-utils.sh it uses) on compiled
+        # binaries, so an ah-background left pointing into /nix/store fails too.
+        entry: python3 -m unittest scripts/test_check_macos_background_process.py
+        language: system
+        files: ^(?:\.github/workflows/release\.yml|scripts/(?:check-macos-background-process\.py|test_check_macos_background_process\.py|stage-darwin-cli-binaries\.sh|fix-macos-nix-refs\.sh|lib/macos-binary-utils\.sh)|crates/ah-background/macos/(?:Info\.plist\.in|entitlements\.plist))$
+        pass_filenames: false
+
       - id: verify-drift-watcher-is-passive
         name: verify the drift watcher does not write to the repository
         # `just prek-watched` polls `git diff` at 5 Hz while prek is running.
@@ -409,10 +481,12 @@ repos:
         # A pinned-version change (nix/agent-versions.nix) must come with the
         # probe's measurements of the new versions
         # (`just probe-agent-credential-switch-versions <agent> <ver>`;
-        # specs/3rd-Party-Agents/Credential-Switching-Measurement.md).
+        # specs/3rd-Party-Agents/Credential-Switching-Measurement.md), and the
+        # strategy table (agent-credential-switching/strategy.toml) must cover
+        # every pinned and recorded version with the rows the records select.
         entry: python3 scripts/probe_agent_credential_switch.py check-coverage
         language: system
-        files: ^(?:nix/agent-versions\.nix|agent-credential-switching/.*\.jsonl|scripts/probe_agent_credential_switch\.py)$
+        files: ^(?:nix/agent-versions\.nix|agent-credential-switching/.*\.(?:jsonl|toml)|scripts/probe_agent_credential_switch\.py)$
         pass_filenames: false
 
       - id: verify-platform-runner
@@ -673,7 +747,7 @@ repos:
         files: \.(c|cc|h|hpp|hh|cpp|go|rs|py|sh|bash|zsh|js|jsx|ts|tsx|yml|yaml|toml)$
         # The public integration surface ships under Apache-2.0 (see
         # spdx-addlicense-apache below), so keep the AGPL stamper away from it.
-        exclude: (\.yarn|next-env\.d\.ts|^third_party/|^public-repo/|^js-libs/rest-client/|^ah-lib/|^apps/docs\.agent-harbor\.com/)
+        exclude: (\.yarn|next-env\.d\.ts|^third_party/|^public-repo/|^js-libs/rest-client/|^js-libs/embed/|^js-libs/embed-protocol/|^ah-lib/|^apps/docs\.agent-harbor\.com/)
         types: [file]
 
       - id: spdx-addlicense-apache
@@ -683,9 +757,14 @@ repos:
         entry: |
           bash -c '
           set -euo pipefail
-          # Public integration surface (REST client SDK, public-repo CI/config, docs
-          # site harness code) is published under Apache-2.0 so third parties can build
-          # against it. Markdown-only areas are covered by a directory LICENSE, not
+          # Public integration surface (REST client SDK, the TPWI embed SDK and its
+          # protocol package, public-repo CI/config, docs site harness code) is
+          # published under Apache-2.0 so third parties can build
+          # against it. `js-libs/embed*` belong here because they run on, or are
+          # imported by, a third party page: AGPL-3.0 §13 would reach a site that
+          # merely links them, which is the opposite of what an integration surface
+          # is for. See LICENSING.md for the per-package register.
+          # Markdown-only areas are covered by a directory LICENSE, not
           # per-file headers: ah-lib (ah-lib/LICENSE) and docs CONTENT (*.md/*.mdx,
           # CC-BY-4.0 via apps/docs.agent-harbor.com/LICENSE) — those extensions are
           # intentionally absent from the file pattern below.
@@ -701,8 +780,59 @@ repos:
           fi
           ' --
         language: system
-        files: ^(public-repo/|js-libs/rest-client/|ah-lib/|apps/docs\.agent-harbor\.com/).*\.(c|cc|h|hpp|hh|cpp|go|rs|py|sh|bash|zsh|js|jsx|mjs|ts|tsx|yml|yaml|toml)$
+        files: ^(public-repo/|js-libs/rest-client/|js-libs/embed/|js-libs/embed-protocol/|ah-lib/|apps/docs\.agent-harbor\.com/).*\.(c|cc|h|hpp|hh|cpp|go|rs|py|sh|bash|zsh|js|jsx|mjs|ts|tsx|yml|yaml|toml)$
         exclude: (\.yarn|next-env\.d\.ts|/dist/|/node_modules/|/\.next/)
+        types: [file]
+
+      - id: spdx-apache-surface-is-not-reciprocal
+        name: SPDX headers — no reciprocal licence on the Apache-2.0 surface
+        # `addlicense` ADDS a header to a file that has none; it never CORRECTS
+        # one that is wrong. Measured 2026-10-29 with addlicense 1.2.0: a
+        # headerless file gains `Apache-2.0`, and a file already carrying
+        # `AGPL-3.0-only` is left untouched. So the stamper above cannot see a
+        # MISLICENSED file, only an unlicensed one — and the two hooks together
+        # leave a hole exactly where the surfaces meet, because the AGPL stamper
+        # EXCLUDES this surface while the Apache stamper accepts any header it
+        # finds. `js-libs/embed` and `js-libs/embed-protocol` sat in that hole:
+        # 36 files carried AGPL-3.0-only on the public integration surface and
+        # both stampers passed them. This hook is the half addlicense cannot do.
+        #
+        # Bash rather than python3, deliberately: `check-added-large-files` and
+        # `tpwi-ledger-citations` are already unrunnable on a host without
+        # python3, and a licence gate should not acquire the same dependency.
+        entry: |
+          bash -c '
+          set -uo pipefail
+          bad=()
+          for f in "$@"; do
+            # The FIRST SPDX identifier in the file is the file`s own licence.
+            id=$(grep -m1 -oE "SPDX-License-Identifier: [A-Za-z0-9.+-]+" "$f" 2>/dev/null | sed "s/.*: //")
+            [ -z "$id" ] && continue          # addlicense owns the absent case
+            [ "$id" = "Apache-2.0" ] && continue
+            bad+=("$f ($id)")
+          done
+          if [ ${#bad[@]} -gt 0 ]; then
+            echo
+            echo "These files are on the Apache-2.0 integration surface but declare"
+            echo "a different licence. A reciprocal licence here reaches the third"
+            echo "party that merely links the package, which is what the surface"
+            echo "exists to avoid (see LICENSING.md):"
+            printf "  %s\n" "${bad[@]}"
+            exit 1
+          fi
+          ' --
+        language: system
+        files: ^(public-repo/|js-libs/rest-client/|js-libs/embed/|js-libs/embed-protocol/|ah-lib/|apps/docs\.agent-harbor\.com/).*\.(c|cc|h|hpp|hh|cpp|go|rs|py|sh|bash|zsh|js|jsx|mjs|ts|tsx|yml|yaml|toml)$
+        # `ah-lib/tests/` is RECORDED DEBT, NOT PERMISSION. On this hook's first
+        # run (2026-10-29) it found 12 files there declaring AGPL-3.0-only while
+        # `ah-lib/LICENSE` is Apache-2.0 and `scripts/sync-to-public-repo.sh`
+        # copies the whole directory into the published repository — the same
+        # drift this hook exists to stop, found independently. They are excluded
+        # rather than relicensed because changing the licence of 12 files is a
+        # decision, not a lint fix; it is filed, and `ah-lib/`'s non-test files
+        # were measured clean, so the exclusion is as narrow as the debt.
+        # Removing this line is the fix; widening it is not.
+        exclude: (\.yarn|next-env\.d\.ts|/dist/|/node_modules/|/\.next/|^ah-lib/tests/)
         types: [file]
 
       # ========================================================================

@@ -10,10 +10,9 @@
 #   ./make-synthetic.sh [OUT_DIR] [--name Harbor]
 #   default OUT_DIR: ~/.cache/agent-harbor/voice-poc/recordings/synthetic
 set -euo pipefail
-if [[ -z "${VOICE_POC_IN_NIX:-}" ]]; then
-  export VOICE_POC_IN_NIX=1
-  exec nix --extra-experimental-features 'nix-command flakes' shell nixpkgs#uv nixpkgs#portaudio -c "$0" "$@"
-fi
+# ./flake.nix (uv, Python 3.11, PortAudio), entered through ../dev-shell.sh.
+source "$(dirname "${BASH_SOURCE[0]}")/../dev-shell.sh"
+voice_poc_dev_shell "$(dirname "${BASH_SOURCE[0]}")" "$0" "$@"
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 OUT="$HOME/.cache/agent-harbor/voice-poc/recordings/synthetic"
 NAME=Harbor

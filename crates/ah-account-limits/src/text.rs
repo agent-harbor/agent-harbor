@@ -95,6 +95,7 @@
 //! longer than a real window could.
 
 use ah_domain_types::AgentSoftware;
+use ah_domain_types::model_defaults::identifiers;
 use chrono::{LocalResult, Offset as _, TimeZone as _};
 use chrono_tz::Tz;
 
@@ -648,14 +649,14 @@ const CLAUDE_WINDOWS: &[(&str, WindowKind, &str, &str, i64)] = &[
     (
         "Opus limit",
         WindowKind::Weekly,
-        "opus",
+        identifiers::OPUS,
         "seven_day_opus",
         SEVEN_DAYS_SECONDS,
     ),
     (
         "Sonnet limit",
         WindowKind::Weekly,
-        "sonnet",
+        identifiers::SONNET,
         "seven_day_sonnet",
         SEVEN_DAYS_SECONDS,
     ),

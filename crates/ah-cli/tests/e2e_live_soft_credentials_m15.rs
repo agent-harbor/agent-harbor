@@ -85,6 +85,9 @@
 //! stdin / env to the `ah` children and request headers to the probes, and the
 //! per-test log records commands and statuses, never values.
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -1332,8 +1335,9 @@ fn live_specs(gate: &SoftLiveGate) -> Vec<SoftCredentialSpec> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn e2e_live_cached_soft_credentials_propagate_and_serve_ah_ask() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let gate = soft_live_gate_from_env();
     if !gate.run() {
         let msg = gate
@@ -1494,8 +1498,9 @@ fn hermetic_specs(mock_base: &str) -> (Vec<SoftCredentialSpec>, SoftCredentialAc
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn e2e_hermetic_cached_soft_credentials_propagate_without_login_ceremony() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let log = TestLog::new("hermetic");
 
     // The mock provider, already "logged in": it accepts exactly the invented

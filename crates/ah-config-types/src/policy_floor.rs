@@ -697,6 +697,25 @@ security_critical_keys! {
         // absent floor: raw body capture is off by default.
         AbsentFloor::SafeValueIsTheDefault,
         GrantFloor::PinBool { required: false, refusal: FloorRefusalKind::ThirdPartyPlaintextArtifactsForbidden };
+    /// The full LLM traffic in the session's AHR file (`specs/Halt-Discovery.md`
+    /// § "LLM traffic capture in AHR"). The same complete payloads as
+    /// `record-llm-bodies`, so the same lattice and the same grant pin.
+    MonitoringRecordLlmTrafficInAhr => "monitoring.record-llm-traffic-in-ahr",
+        Monotonicity::BoolSafe(false),
+        // absent floor: the AHR traffic capture is off by default.
+        AbsentFloor::SafeValueIsTheDefault,
+        GrantFloor::PinBool { required: false, refusal: FloorRefusalKind::ThirdPartyPlaintextArtifactsForbidden };
+    /// The per-session cap on that capture. A byte size, which the floor's value
+    /// domain renders as text, so it is unordered: reported by
+    /// `--explain-security`, never clamped. Raising it widens nothing a
+    /// lower-trust scope could not already reach, because only a trusted scope
+    /// can turn the capture on (`record-llm-traffic-in-ahr` is `BoolSafe(false)`
+    /// with the safe value as its default).
+    MonitoringLlmTrafficMaxBytes => "monitoring.llm-traffic-max-bytes",
+        Monotonicity::Unordered,
+        // absent floor: the default (2 GiB) is not the smallest size.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
     /// The session trust class — "third-party mode" in the deliverable's list.
     SessionTrustClass => "session.trust-class",
         Monotonicity::Ladder(&[
@@ -858,6 +877,46 @@ security_critical_keys! {
     RepoLlmPolicyTags => "repo.llm-policy.tags",
         Monotonicity::TrustedScopesOnly,
         // absent floor: no default tags.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[credentials.account-policy.<account>] allowed-classifications`
+    /// (`specs/Fleet-Account-Repo-Policy.md`, P1; FP3): the repository classes
+    /// an account may see. The account token is a template (`*`):
+    /// [`classify_key`] maps every `credentials.account-policy.<token>.<field>`
+    /// spelling onto these keys, and [`crate::account_policy`] folds their
+    /// layers. Layers intersect, every layer narrowing: account policy only
+    /// ever removes an account from repositories (P2's deny-elsewhere), so no
+    /// layer, trusted or not, can lift what another restricts.
+    CredentialsAccountPolicyAllowedClassifications =>
+        "credentials.account-policy.*.allowed-classifications",
+        Monotonicity::Intersection { agent_qualified_tokens: false },
+        // absent floor: an account without a policy is unrestricted (P1).
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[credentials.account-policy.<account>] allowed-organizations` (FP3).
+    CredentialsAccountPolicyAllowedOrganizations =>
+        "credentials.account-policy.*.allowed-organizations",
+        Monotonicity::Intersection { agent_qualified_tokens: false },
+        // absent floor: unrestricted when absent, as above.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[credentials.account-policy.<account>] allowed-tags` (FP3).
+    CredentialsAccountPolicyAllowedTags => "credentials.account-policy.*.allowed-tags",
+        Monotonicity::Intersection { agent_qualified_tokens: false },
+        // absent floor: unrestricted when absent, as above.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[credentials.account-policy.<account>] allowed-repos` (FP3).
+    CredentialsAccountPolicyAllowedRepos => "credentials.account-policy.*.allowed-repos",
+        Monotonicity::Intersection { agent_qualified_tokens: false },
+        // absent floor: unrestricted when absent, as above.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[credentials.account-policy.<account>] denied-repos` (FP3): repository
+    /// ids the account may never see. Adding an entry tightens; layers union.
+    CredentialsAccountPolicyDeniedRepos => "credentials.account-policy.*.denied-repos",
+        Monotonicity::GrowIsTightening,
+        // absent floor: an absent deny list is empty (P2).
         AbsentFloor::LowerScopeStands,
         GrantFloor::LatticeOnly;
     /// `[data-sources.<source>] agent-access` (SDS7, `SDS-AREQ2`): whether a
@@ -1079,6 +1138,66 @@ security_critical_keys! {
         // additions stand.
         AbsentFloor::LowerScopeStands,
         GrantFloor::LatticeOnly;
+    /// `[screen-activity] paused` (SDS15; `specs/Screen-Activity-Archive.md`
+    /// § "Capture building blocks as implemented (SDS15)"): no capture
+    /// building block reads the screen while it is true. A repository or
+    /// workspace layer may pause capture, never resume it.
+    ScreenActivityPaused => "screen-activity.paused",
+        Monotonicity::BoolSafe(true),
+        // absent floor: the default is `false` (capture runs once its owner
+        // turned it on), not the safe `true`.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[screen-activity.exclusions] deny-apps` (SDS15): applications never
+    /// captured. Adding one tightens, so a narrow-only layer may only add.
+    ScreenActivityDenyApps => "screen-activity.exclusions.deny-apps",
+        Monotonicity::GrowIsTightening,
+        // absent floor: the default is the empty list.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[screen-activity.exclusions] deny-urls` (SDS15): URL patterns whose
+    /// browser windows are never captured. Adding one tightens.
+    ScreenActivityDenyUrls => "screen-activity.exclusions.deny-urls",
+        Monotonicity::GrowIsTightening,
+        // absent floor: the default is the empty list.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[anti_halting.proxy_silence] on_silence` (HD-AREQ2/HD-AREQ3,
+    /// `specs/Halt-Discovery.md` § "Session silence detection" and
+    /// § "Investigation of silent sessions").
+    ///
+    /// `notify` records the silence incident and delivers it. `investigate`
+    /// **launches a new agent session** on a budget, which reads the stalled
+    /// session's evidence and files issues into a repository. A repository's
+    /// own `.agents/config.toml` deciding that a silence spawns agents and
+    /// writes issues is precisely what the monotonic floor exists to bound,
+    /// so only a trusted scope may ask for it.
+    ///
+    /// Settled before H4 ships rather than after: the key is accepted today
+    /// (and reported as not-yet-honoured), and a floor added after the
+    /// behaviour exists would be a floor added after the window it guards.
+    AntiHaltingProxySilenceOnSilence => "anti_halting.proxy_silence.on_silence",
+        Monotonicity::Ladder(&["investigate", "notify"]),
+        // absent floor: `notify` is both the default and the safe rung.
+        AbsentFloor::SafeValueIsTheDefault,
+        // A third-party grant adds nothing the lattice does not already say:
+        // `investigate` is unreachable from any untrusted scope either way.
+        GrantFloor::LatticeOnly;
+    /// The kebab spelling of [`Self::AntiHaltingProxySilenceOnSilence`]'s
+    /// table.
+    ///
+    /// `[anti_halting]` is read under either spelling
+    /// (`ah_cli::live_anti_halting::ANTI_HALTING_KEBAB_KEY`), and the floor
+    /// matches the **literal** dotted path a layer wrote. One spelling
+    /// declared and the other not would be a floor with a bypass, which is
+    /// worse than no floor: it states a guarantee it does not keep. The
+    /// subsection's own keys accept one spelling each (the serde aliases
+    /// `proxy-silence` / `on-silence` are deliberately absent, and
+    /// `settings_notices` reports them), so these two entries close the set.
+    AntiHaltingProxySilenceOnSilenceKebab => "anti-halting.proxy_silence.on_silence",
+        Monotonicity::Ladder(&["investigate", "notify"]),
+        AbsentFloor::SafeValueIsTheDefault,
+        GrantFloor::LatticeOnly;
 }
 
 /// The fields of a `[data-sources.<source>]` table that are security-critical
@@ -1136,6 +1255,43 @@ pub fn data_source_key(dotted: &str) -> Option<SecurityCriticalKey> {
     let rest = dotted.strip_prefix("data-sources.")?;
     DATA_SOURCE_FIELD_KEYS.iter().find_map(|(suffix, key)| {
         rest.strip_suffix(suffix).filter(|source| !source.is_empty()).map(|_| *key)
+    })
+}
+
+/// The account-policy keys by field suffix (FP3).
+const ACCOUNT_POLICY_FIELD_KEYS: &[(&str, SecurityCriticalKey)] = &[
+    (
+        ".allowed-classifications",
+        SecurityCriticalKey::CredentialsAccountPolicyAllowedClassifications,
+    ),
+    (
+        ".allowed-organizations",
+        SecurityCriticalKey::CredentialsAccountPolicyAllowedOrganizations,
+    ),
+    (
+        ".allowed-tags",
+        SecurityCriticalKey::CredentialsAccountPolicyAllowedTags,
+    ),
+    (
+        ".allowed-repos",
+        SecurityCriticalKey::CredentialsAccountPolicyAllowedRepos,
+    ),
+    (
+        ".denied-repos",
+        SecurityCriticalKey::CredentialsAccountPolicyDeniedRepos,
+    ),
+];
+
+/// The templated account-policy key a concrete dotted path names
+/// (`credentials.account-policy.work.allowed-classifications`), if any. The
+/// account token is the segment between the prefix and the field; it is not
+/// empty and holds no further `.` (labels are dot-free; the CLI refuses one).
+pub fn account_policy_key(dotted: &str) -> Option<SecurityCriticalKey> {
+    let rest = dotted.strip_prefix("credentials.account-policy.")?;
+    ACCOUNT_POLICY_FIELD_KEYS.iter().find_map(|(suffix, key)| {
+        rest.strip_suffix(suffix)
+            .filter(|token| !token.is_empty() && !token.contains('.'))
+            .map(|_| *key)
     })
 }
 
@@ -1304,9 +1460,14 @@ pub fn narrow_layer(
 /// Total over all strings: a key not in the security-critical set is an ordinary
 /// preference, which is the deliverable's two-class split stated as a function.
 pub fn classify_key(dotted: &str) -> KeyClass {
-    // A data-source path names its source, so it is matched against the
-    // templated `data-sources.*.<field>` keys rather than spelled literally.
-    match SecurityCriticalKey::from_dotted(dotted).or_else(|| data_source_key(dotted)) {
+    // A data-source path names its source, and an account-policy path its
+    // account, so both are matched against their templated keys
+    // (`data-sources.*.<field>`, `credentials.account-policy.*.<field>`)
+    // rather than spelled literally.
+    match SecurityCriticalKey::from_dotted(dotted)
+        .or_else(|| data_source_key(dotted))
+        .or_else(|| account_policy_key(dotted))
+    {
         Some(key) => KeyClass::SecurityCritical(key),
         None => KeyClass::OrdinaryPreference,
     }
@@ -2423,8 +2584,9 @@ mod tests {
         // Independently counted from the declaration: 10 sandbox keys
         // (mode, profile, allow-network, debug, containers, vm, allow-kvm,
         // rw-paths, overlay-paths, blacklist-paths), 3 secret-shielding
-        // (mode, patterns, secrets), 3 monitoring (profile, plaintext-artifacts,
-        // record-llm-bodies), 1 session trust class, 2 branch hooks, 3 extensions
+        // (mode, patterns, secrets), 5 monitoring (profile, plaintext-artifacts,
+        // record-llm-bodies, record-llm-traffic-in-ahr, llm-traffic-max-bytes —
+        // the last two Halt Discovery H2), 1 session trust class, 2 branch hooks, 3 extensions
         // (default, trust.unsigned, trust.require-signature), 1 network, 3
         // credentials (storage, broker-isolation, native-projection — TPWI M18),
         // 1 agent-session-user, 5 repo.llm-policy (allowed-providers,
@@ -2438,12 +2600,17 @@ mod tests {
         // BI5), 2 account-limits fallback exercise keys (device-class,
         // ratio — Account Limits Dashboard AL23) and 5 setup-token probe keys
         // (enabled, min-interval, stale-after, max-per-day, exclude-accounts —
-        // AL25).
+        // AL25), 3 screen-activity capture keys (paused,
+        // exclusions.deny-apps, exclusions.deny-urls — SDS15) and 5
+        // account-policy keys (allowed-classifications, allowed-organizations,
+        // allowed-tags, allowed-repos, denied-repos — Fleet-Account-Repo-Policy
+        // FP3) and 2 proxy-silence keys (on_silence, under both the snake and
+        // kebab spellings of the anti_halting table — Halt-Discovery HD-AREQ2).
         assert_eq!(
-            10 + 3 + 3 + 1 + 2 + 3 + 1 + 3 + 1 + 5 + 9 + 4 + 2 + 4 + 2 + 5,
-            58
+            10 + 3 + 5 + 1 + 2 + 3 + 1 + 3 + 1 + 5 + 9 + 4 + 2 + 4 + 2 + 5 + 3 + 5 + 2,
+            70
         );
-        assert_eq!(SecurityCriticalKey::ALL.len(), 58);
+        assert_eq!(SecurityCriticalKey::ALL.len(), 70);
 
         let mut seen: Vec<&str> = Vec::new();
         for key in SecurityCriticalKey::ALL {
@@ -2865,6 +3032,14 @@ mod tests {
                 K::MonitoringRecordLlmBodies,
                 AbsentFloor::SafeValueIsTheDefault,
             ),
+            (
+                K::MonitoringRecordLlmTrafficInAhr,
+                AbsentFloor::SafeValueIsTheDefault,
+            ),
+            (
+                K::MonitoringLlmTrafficMaxBytes,
+                AbsentFloor::LowerScopeStands,
+            ),
             (K::SessionTrustClass, AbsentFloor::LowerScopeStands),
             (K::BranchPreCreate, AbsentFloor::LowerScopeStands),
             (K::BranchPostCreate, AbsentFloor::LowerScopeStands),
@@ -2901,6 +3076,28 @@ mod tests {
             ),
             (K::RepoLlmPolicyOrganization, AbsentFloor::LowerScopeStands),
             (K::RepoLlmPolicyTags, AbsentFloor::LowerScopeStands),
+            // FP3: an account without a policy is unrestricted, and an absent
+            // deny list is empty, so none of the five has a default to clamp to.
+            (
+                K::CredentialsAccountPolicyAllowedClassifications,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::CredentialsAccountPolicyAllowedOrganizations,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::CredentialsAccountPolicyAllowedTags,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::CredentialsAccountPolicyAllowedRepos,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::CredentialsAccountPolicyDeniedRepos,
+                AbsentFloor::LowerScopeStands,
+            ),
             // SDS7: `agent-access` defaults to `never`, masking to on and a
             // directory to read-only, each its own safe value; the rest have a
             // default the lattice does not know (a number, every method, `open`)
@@ -2978,6 +3175,22 @@ mod tests {
                 K::AccountLimitsProbeExcludeAccounts,
                 AbsentFloor::LowerScopeStands,
             ),
+            // SDS15: capture is not paused by default (the safe value is
+            // `true`), and both deny lists default to the empty list.
+            (K::ScreenActivityPaused, AbsentFloor::LowerScopeStands),
+            (K::ScreenActivityDenyApps, AbsentFloor::LowerScopeStands),
+            (K::ScreenActivityDenyUrls, AbsentFloor::LowerScopeStands),
+            // Halt Discovery: `notify` is both the default and the safe rung;
+            // `investigate` spawns an agent session and files issues into a
+            // repository.
+            (
+                K::AntiHaltingProxySilenceOnSilence,
+                AbsentFloor::SafeValueIsTheDefault,
+            ),
+            (
+                K::AntiHaltingProxySilenceOnSilenceKebab,
+                AbsentFloor::SafeValueIsTheDefault,
+            ),
         ];
         assert_eq!(expected.len(), SecurityCriticalKey::ALL.len());
         for (key, want) in expected {
@@ -3013,6 +3226,7 @@ mod tests {
                 "sandbox.overlay-paths",
                 "monitoring.plaintext-artifacts",
                 "monitoring.record-llm-bodies",
+                "monitoring.record-llm-traffic-in-ahr",
                 "network.allow-dynamic-domains",
                 "data-sources.*.agent-access",
                 "data-sources.*.masking",
@@ -3023,6 +3237,8 @@ mod tests {
                 "breakage-reports.enabled",
                 "credentials.account-limits.fallback-exercise.device-class",
                 "credentials.account-limits.probe.enabled",
+                "anti_halting.proxy_silence.on_silence",
+                "anti-halting.proxy_silence.on_silence",
             ]
         );
         // And the split is observable, not decorative: each half behaves

@@ -13,7 +13,7 @@ cargo build --package ah-cli --release
 
 echo "Testing session socket server..."
 echo "Terminal 1: Starting sandbox with session socket"
-timeout 10 "$TARGET_ROOT/release/ah" agent sandbox -- bash -c 'for i in {1..5}; do echo "Line $i"; sleep 1; done' &
+timeout 10 "$TARGET_ROOT/release/ah" sandbox -- bash -c 'for i in {1..5}; do echo "Line $i"; sleep 1; done' &
 SANDBOX_PID=$!
 
 # Wait a moment for session socket to be created

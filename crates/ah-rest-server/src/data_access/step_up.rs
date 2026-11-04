@@ -552,7 +552,7 @@ pub fn validate_passphrase(passphrase: &str) -> Result<(), FactorError> {
 
 /// Write `value` as JSON to `path`, owner-only, atomically (a temporary file in
 /// the same directory, then a rename).
-fn write_private_json<T: Serialize>(path: &Path, value: &T) -> Result<(), FactorError> {
+pub(crate) fn write_private_json<T: Serialize>(path: &Path, value: &T) -> Result<(), FactorError> {
     let bytes = serde_json::to_vec_pretty(value)
         .map_err(|error| FactorError::Io(format!("encoding the factors: {error}")))?;
     let dir = path

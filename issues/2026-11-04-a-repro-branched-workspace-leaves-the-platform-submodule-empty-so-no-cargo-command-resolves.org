@@ -1,0 +1,69 @@
+#+TITLE: A =repro branch= workspace leaves =agent-harbor='s =platform= submodule empty, so no Cargo command in the product workspace resolves
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-04
+  :observed_in: agent-harbor @ c39f0ea53 (agents) in a workspace created by =repro branch= (=repro 0.2.19=, workspace metadata @ 11987c7); reprobuild @ the workspace's checkout (code read)
+  :area: agent-harbor's =platform= submodule (=.gitmodules=, =crates/ah-rest-server/Cargo.toml= path dependencies into =platform/=); workspace setup (=repos/platform.toml=, =repro branch= / =repro ws enable=)
+  :END:
+
+* Observed
+
+  In the =badges-launchers= sibling workspace, created by =repro branch=, the
+  product repository's =platform= submodule was never initialized:
+  =git -C agent-harbor submodule status platform= prints
+  =-009e54c92ce7720f4b83fcc0cd4f375e1720fea1 platform= and =agent-harbor/platform/=
+  is an empty directory. The product Cargo workspace depends on that tree by
+  path (=crates/ah-rest-server/Cargo.toml=:
+  =ah-auth = { path = "../../platform/crates/ah-auth" }=, and others), so every
+  Cargo command in =agent-harbor/= — =cargo metadata=, every =just test-rust-*=
+  recipe, =just lint-rust= — fails to load the workspace before it builds
+  anything.
+
+  Nothing in the workspace populates it:
+
+  - the workspace metadata declares =platform= as a sibling repository at the
+    workspace root (=repos/platform.toml=: =path = "platform"=), which is
+    checked out (=platform/= at =009e54c=, the very commit the submodule pins),
+    but nothing connects that checkout to =agent-harbor/platform=;
+  - reprobuild deliberately never initializes a submodule: its fast-forward
+    runs =git submodule update --recursive= *without* =--init=, "so it never
+    materializes a checkout the operator did not ask for"
+    (=reprobuild/libs/repro_workspace_vcs/src/git_actions.nim=, the comment
+    above the =submodule update= call in the merge-ff action);
+  - =agent-harbor/AGENTS.md= § "Testing your changes" describes the
+    =platform/= submodule as present ("the commercial platform workspace in
+    the =platform/= submodule") and gives no step that initializes it.
+
+  Other checkouts differ only by hand: the =hub-launch= sibling's
+  =agent-harbor/platform= has =.git/modules/platform= (someone ran
+  =git submodule update --init=), and the =ah-prereq-config= checkout's is
+  empty. In =badges-launchers= an implementation agent made the product
+  workspace build by adding a detached =git worktree= of the sibling
+  =platform/= checkout at =agent-harbor/platform= (=009e54c=). That is a local
+  workaround: the gitlink is unchanged and nothing of it is committed.
+
+* Expected
+
+  Not specified. No spec says who materializes a participating repository's
+  submodule in a =repro=-created workspace, and reprobuild's spec leaves
+  submodule initialization to the operator. Proposed: a fresh
+  =repro branch= / =repro ws enable --default= of the =agent-harbor= project
+  yields a product checkout whose =platform= submodule is populated at its
+  gitlink — declared once in the workspace metadata (or in a reprobuild
+  manifest field that names a submodule as required) rather than repaired per
+  checkout. Until then, the product's recipes that load the Cargo workspace
+  should refuse with a message naming the fix
+  (=git -C agent-harbor submodule update --init platform=) instead of Cargo's
+  missing-path error, and =AGENTS.md= should name that step.
+
+* Related
+
+  - =reprobuild-pm/issues/2026-10-28-a-managed-repo-declared-at-a-submodule-path-is-checked-out-off-the-parents-gitlink.md=:
+    the earlier layout, where =repos/platform.toml= declared the repository
+    *at* the submodule path and =repro ws enable= cloned it off the gitlink.
+    Moving =platform= to the workspace root removed that overlap and left the
+    submodule unpopulated, which is this issue.
+  - =issues/2026-11-02-the-cargo-lock-hook-checks-against-the-checked-out-platform-not-its-pin.org=:
+    a checkout of =platform/= at the wrong revision; this one has none.

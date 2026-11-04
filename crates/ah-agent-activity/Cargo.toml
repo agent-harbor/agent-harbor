@@ -1,0 +1,23 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-agent-activity"
+description = "Agent activity record, safe-checkpoint predicate, restart capture and activity discrepancies for Live Upgrades (LU-M5)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+# The session's secret shielding: the same detector the outbound path uses,
+# so the capture is redacted by the rule the rest of the system applies.
+ah-credentials = { workspace = true }
+# The keyword-assignment rule of `redact_text`, which runs before the detector.
+regex = "1.10"
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

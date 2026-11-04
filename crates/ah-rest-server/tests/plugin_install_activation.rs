@@ -15,6 +15,8 @@
 //! appears LIVE on the same `/api/v1/plugin/{frames,inbox}` SSE. [`disable_extra`]
 //! removes the skills + plugin and reloads, and the marker no longer appears.
 
+mod plugin_host_support;
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -71,7 +73,7 @@ fn host_config(plugins_dir: &Path) -> PluginHostConfig {
     let root = repo_root();
     PluginHostConfig {
         plugins_dir: plugins_dir.to_path_buf(),
-        tsx_bin: root.join("node_modules/.bin/tsx"),
+        tsx_bin: plugin_host_support::repo_tsx_bin(),
         serve_entry: root.join("js-libs/plugin-host/src/serve.ts"),
         commercial: false,
         backoff_base: Duration::from_millis(50),
@@ -170,7 +172,7 @@ async fn test_install_activates_plugin_end_to_end() {
     std::env::set_var("AH_PLUGIN_HOST_PLUGINS_DIR", &plugins_dir);
     std::env::set_var(
         "AH_PLUGIN_HOST_TSX_BIN",
-        repo_root().join("node_modules/.bin/tsx"),
+        plugin_host_support::repo_tsx_bin(),
     );
     std::env::set_var(
         "AH_PLUGIN_HOST_SERVE_ENTRY",

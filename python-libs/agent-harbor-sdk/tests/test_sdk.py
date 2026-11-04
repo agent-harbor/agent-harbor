@@ -1066,11 +1066,19 @@ class Gw2OperationsTests(FakeOperationsCase):
     # -- error codes -----------------------------------------------------------
 
     def test_contract_error_codes_follow_the_contract_order(self) -> None:
-        self.assertEqual(len(CONTRACT_ERROR_CODES), 25)
-        self.assertEqual(len(set(CONTRACT_ERROR_CODES)), 25)
+        self.assertEqual(len(CONTRACT_ERROR_CODES), 28)
+        self.assertEqual(len(set(CONTRACT_ERROR_CODES)), 28)
         self.assertEqual(
-            CONTRACT_ERROR_CODES[-4:],
-            ("effect_ambiguous", "wait_timed_out", "event_buffer_full", "not_registered"),
+            CONTRACT_ERROR_CODES[-7:],
+            (
+                "effect_ambiguous",
+                "wait_timed_out",
+                "event_buffer_full",
+                "not_registered",
+                "run_not_found",
+                "condition_unknown",
+                "completion_gate_unmet",
+            ),
         )
 
     def test_the_gw2_codes_are_recognised_as_contract_errors(self) -> None:

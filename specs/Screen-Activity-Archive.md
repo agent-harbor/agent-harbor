@@ -1,10 +1,14 @@
-<!-- cspell:words screenpipe Recall's ukg Rewind's SSIM keyframes keyframe denylist VBS ScreenCaptureKit DXGI ddagrab pipewire wlr screencopy guiassert fdinfo VAAPI vaapi libx264 smaps rollup PSS Xvfb DKMT veryfast -->
+<!-- cspell:words screenpipe Recall's ukg Rewind's SSIM keyframes keyframe denylist VBS ScreenCaptureKit DXGI ddagrab pipewire wlr screencopy guiassert fdinfo VAAPI vaapi libx264 smaps rollup PSS Xvfb DKMT veryfast WHATWG unredacted ramfs Mullvad privatebrowsing -->
 
 # Screen Activity Archive
 
-> **Status:** ☐ Proposed (2026-10-20). Only two layer-1 building blocks are
-> implemented: change detection and pixel-only window detection over GuiAssert's
-> vision verbs (`crates/ah-screen-activity`, GuiAssert-Substrate milestone GA4).
+> **Status:** ☐ Proposed (2026-10-20). The layer-1 capture building blocks
+> are implemented on Linux (SDS15, `crates/ah-screen-activity`, `ah desktop
+snapshot`): the accessibility snapshot with its OCR fallback, change
+> detection and pixel-only window detection over GuiAssert's vision verbs, and
+> the exclusions applied inside them
+> ([as implemented](#capture-building-blocks-as-implemented-sds15)); the macOS
+> and Windows native readers are written but not yet compiled or run.
 > The capture cost is measured on Linux (SDS14, `just bench-screen-capture`;
 > macOS and Windows pending), and the GuiAssert integration and the default
 > sampling parameters are decided from it ([Capture cost](#capture-cost-sds14)).
@@ -51,6 +55,7 @@ search over it.
 | ---------------------------------------------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------- |
 | Screenshots, recording, OCR for agent sessions       | ⚠     | `ah desktop screenshot`, `ah desktop ocr`, session recording ([Computer-Use.md](Computer-Use/Computer-Use.md)); not an archive               |
 | GuiAssert vision (segmentation, window detection)    | 🚧     | Through the binding (GA4): `ChangeDetector`, `segment_states` and `detect_windows` in `crates/ah-screen-activity`; awaits review             |
+| Capture building blocks (`ah desktop snapshot`)      | 🚧     | SDS15: snapshot, OCR fallback, exclusions, redacted change and window detection on Linux; macOS and Windows readers not yet compiled         |
 | Capture cost benchmark (`just bench-screen-capture`) | 🚧     | `crates/ah-screen-capture-bench` (SDS14): Linux measured over the full hour; macOS and Windows pending ([Capture cost](#capture-cost-sds14)) |
 | Sealed-to-public-key write path                      | ☐      | Planned for history and `.ahr` recordings in SDS4; reused here                                                                               |
 | Capture tool, archive store, search, trust modes     | ☐      | This spec                                                                                                                                    |
@@ -341,6 +346,178 @@ Windows are measured.
 | Entry frequency ceiling         | one entry per pipeline per sample interval                                                                 | Follows from sampling; no burst can exceed it                                                                                                                                                                                                                                                                                            |
 | Continuous video                | off by default; 2 fps, hardware H.264 where available, else libx264 `veryfast` CRF 30, a keyframe a minute | The cheapest complete visual record (1.3 % of a core and 9.9 MiB an hour with VAAPI; 2.0 % and 21.6 MiB with libx264), but it has no per-change entries and exclusions (SAA-AREQ5) would have to be burned into every frame before encoding; for modes that require a full visual record (organization monitoring, agent-session review) |
 | GuiAssert `serve` restart       | every 20 requests                                                                                          | Bounds the daemon at about 20 × 12 MiB above its start (`ssim` peaked at 301 MiB PSS for the whole pipeline)                                                                                                                                                                                                                             |
+
+### Capture building blocks as implemented (SDS15)
+
+Implemented on Linux on 2026-10-27, from the Linux defaults above (SDS14 is
+still `in_progress`: macOS and Windows are not measured). macOS and Windows
+have native snapshot readers that have not been compiled or run yet (below).
+
+**Where it lives.** `crates/ah-screen-activity` is the library:
+`snapshot` (the focused-window snapshot and the redacted display frame),
+`exclusions` (the rules, the deny-list patterns and the pause gate),
+`guiassert_source` (the reader over GuiAssert), `frame` (frames decoded and
+redacted in memory), `staging` (memory-backed files for GuiAssert's
+path-based contract), `accessibility` (the record format, moved from the
+SDS14 benchmark so the archive and the benchmark share it) and the change
+detectors. `ah desktop snapshot`, `detect-changes` and `detect-windows`
+([CLI/desktop.md](CLI/desktop.md#ah-desktop-snapshot)) are thin commands
+over it. `crates/ah-private-desktop` holds the private headless desktop that
+the benchmark and every SDS15 test run in (the isolation re-exec, the
+private GuiAssert session, the fixture scene, the fake operator desktop and
+its process scan).
+
+**GuiAssert integration, per the SDS14 decision.** Every desktop read is a
+GuiAssert verb through the binding: `windows`, `tree --window`, `screenshot
+--window` or the display, `ocr --image`, `vision-compare`, `vision-windows`.
+A one-shot `ah desktop snapshot` uses the CLI transport; a capture loop
+(SDS16) uses `guiassert serve` restarted every 20 requests.
+
+**One snapshot** (`capture_focused`) reads in this order: the pause gate;
+the window list and the focused window's tree; the window verdict; the
+pause gate again (a pause during the first read takes no pixel); the pixels;
+a second window list and tree; the pause gate again. Focus that moved to
+another window, or a window that moved, discards the snapshot. A window that
+became private or deny-listed between the reads is excluded. A field that is
+secure in either read is removed from the text of the first and blanked at
+its bounds from both. The text is pruned by node path, and paths are role
+indices, so a field that turned secure only in the second read must be at a
+node of the same role and bounds in the first; otherwise (a node inserted
+before it renumbered it) the snapshot is discarded as `tree-changed`, since
+its plain text could survive in the first read under its old path. A pause that landed during the capture,
+even one already lifted, discards it (the gate's ticket carries a generation
+that every pause and resume bumps). An excluded window yields only
+`{"status": "excluded", "reason": …}`: nothing about the window but the
+rule's name.
+
+**Exclusions** (`ExclusionPolicy`), applied inside the building block:
+
+- _Secure text fields_: GuiAssert's `protected` state (its C3: AT-SPI
+  `password text`, macOS `AXSecureTextField`), a native password role, or UI
+  Automation `IsPassword`. The node and its subtree leave the text; its
+  bounds plus 2 px are blanked. A showing secure field without bounds, or a
+  truncated tree (an unread part may hold one), withholds the pixels.
+- _Private and incognito windows_: a window title or accessible window name
+  ending in "(Incognito)" (Chromium and Chrome put it on the accessible
+  title), "(Private)" (Brave), "Private Browsing" (Firefox and its forks),
+  "InPrivate" or containing "[InPrivate]" (Edge); and every window of Tor
+  Browser and Mullvad Browser (always private, so their titles carry no
+  marker). A page whose title merely mentions incognito mode is not a
+  private window; one whose title ends in a marker is excluded (harmless).
+  The markers are English only: see "Residual risks" below.
+- _Capture-protected windows_: macOS `NSWindow.sharingType = none`
+  (`kCGWindowSharingState`), Windows `SetWindowDisplayAffinity`. Linux has
+  no such mechanism (an X server or a wlroots screencopy gives every pixel
+  to any client allowed to capture), so the GuiAssert reader reports a known
+  `false` there. GuiAssert's contract has no field for it, so on macOS and
+  Windows the GuiAssert reader reports _unknown_, which excludes every window
+  ([issue](../issues/2026-10-27-guiassert-contract-has-no-capture-protection.org));
+  the native readers read it directly.
+- _Deny lists_ (`[screen-activity.exclusions] deny-apps`, `deny-urls`,
+  [Configuration.md](Configuration.md#screen-activity-section)): an
+  application entry is compared case-insensitively with every identity the
+  platform gives (application id, bundle id, name; X11 has no application
+  id, so the name is `WM_CLASS`), `*` matching any run. A URL entry is
+  `host`, `host:port`, `host/path-prefix` or `scheme://host[:port][/path]`,
+  matched with the WHATWG parser: hosts after IDNA mapping, case-insensitive,
+  covering subdomains, a leading `www.` dropped (Chromium's bar hides it);
+  userinfo never taken for the host; ports with the scheme's default filled
+  in; a path prefix at a segment boundary,
+  case-insensitively and after percent-decoding. A browser's URL is its
+  address bar, found by the bar's accessible name ("Address and search bar",
+  "Search or enter address", …). A bar that shows no scheme matches any
+  scheme and port a pattern names. A browser is recognised by every
+  identity its platform reports (`WM_CLASS`, the AT-SPI name, a Flatpak or
+  Snap id such as `com.microsoft.Edge`), because only a recognised browser
+  whose bar cannot be read is excluded as an unknown state.
+- _Pause_: `[screen-activity] paused`, and the `PauseGate` a capture tool
+  shares with whatever pauses it.
+- _Fail closed_: an unreadable or timed-out tree (an application that stops
+  answering AT-SPI: excluded before any pixel is taken), a window with no
+  application identity while `deny-apps` is set, a browser whose bar cannot
+  be read or does not parse while `deny-urls` is set, and unknown capture
+  protection are all excluded as `unknown-state`.
+
+The three keys are security-critical (`policy_floor`, `BoolSafe(true)` and
+`GrowIsTightening`) and folded with SDS7's `narrow_layer`: repository and
+workspace layers may only pause and add. The always-on exclusions have no
+key. A configuration that does not load or a malformed entry refuses the
+capture.
+
+**Pixels never touch disk unredacted.** GuiAssert writes a capture to the
+path it is given, so that path is in a private (0700) directory on tmpfs or
+ramfs (`$XDG_RUNTIME_DIR`, else `/dev/shm`; `statfs(2)` checked), read into
+memory and unlinked when the verb returns; every GuiAssert child gets
+`TMPDIR` there too, so Tesseract's scratch stays in memory. Without such a
+directory a snapshot is text-only. Redaction is in memory: secure fields,
+and every window in front of the captured one (a window capture without a
+compositor is a crop of the screen). Only redacted frames (`RedactedFrame`,
+which only the snapshot module can make) are encoded, compared or read by
+OCR. In the display frame for pixel-only work (`capture_display`), every
+on-screen window is judged: an excluded one, or one whose tree is unreadable
+or truncated, is blanked whole. That over-redacts an allowed window lying
+over an excluded one; the alternative, subtracting the windows in front,
+would trust that they are opaque.
+
+**Text first.** The tree's text in reading order is the snapshot's text when
+it carries at least one letter or digit beyond the window title; only then is
+OCR skipped. Otherwise OCR reads the redacted frame and the snapshot says
+`textSource: "ocr"`.
+
+**Change detection and window detection** over redacted frames:
+`RedactedChangeDetector` (the SDS14 `ChangeDetector` rule, 4x4 tiles,
+threshold 0.1, against the last keyframe) and `detect_windows_redacted`;
+`ah desktop detect-changes` and `detect-windows` expose them, and the file
+forms (`ChangeDetector`, `detect_windows`) for recordings the caller holds.
+
+**Native readers, pending.** `ah desktop snapshot --substrate native` has an
+AX reader on macOS and a UI Automation reader on Windows, behind the
+`native-desktop-snapshot` feature of `ah-cli`, off by default: the host they
+were written on has no macOS or Windows toolchain, so neither has been
+compiled. Neither takes pixels yet, so neither has an OCR fallback. Until
+they are verified, macOS and Windows snapshots need `--substrate guiassert`.
+
+**Residual risks** (SDS15 review, 2026-10-27), each recorded where it is not
+fixed here:
+
+- _Private windows are recognised by English title markers only_. A
+  browser in another language, a browser in permanent private mode other
+  than Tor and Mullvad Browser (Firefox with
+  `browser.privatebrowsing.autostart` titles its windows like normal ones),
+  Safari, or a browser the list does not know, is captured as a normal
+  window. The title is the window manager's and the accessible name, not
+  the drawn title bar, so a narrow window does not lose its marker; the
+  markers were not checked against real browsers
+  ([issue](../issues/2026-10-27-private-browser-windows-are-recognised-only-by-english-title-markers.org)).
+- _GuiAssert writes its helpers' output to its state directory_. On Linux
+  every capture helper's standard output goes to a file under
+  `<state-dir>/<backend>/run-*/` while it runs; for `x11_probe list` that is
+  every window's title, excluded windows included. Agent Harbor's default
+  state directory is under `$TMPDIR`, which may be on disk. No pixel is
+  written there (an `strace` of the exclusion tests shows the raw frames
+  only in the staging directory), and pointing `AH_GUIASSERT_STATE_DIR` at a
+  tmpfs directory keeps the titles in memory too
+  ([issue](../issues/2026-10-27-guiassert-writes-tool-output-under-the-state-directory.org)).
+- _An existing `guiassert serve` daemon_ (`AH_GUIASSERT_SOCKET`) was started
+  with its own `TMPDIR`, so its OCR scratch (of frames that are already
+  redacted) is wherever that is. The raw capture still goes to the staging
+  path Agent Harbor names.
+- _A crash between the capture and its read_ leaves that raw frame in the
+  staging directory (memory-backed, mode 0700) until the directory is
+  cleaned up: at logout for `$XDG_RUNTIME_DIR`, at reboot for `/dev/shm`.
+- _Pixel-only window detection over the redacted display_ (`detect-windows`
+  without an image) may report a blanked rectangle as a window: an excluded
+  window's position and size, never its content.
+- _A capture whose scale is not a positive number_ cannot be redacted, so
+  its pixels are withheld (and a display frame is an error) rather than
+  blanked at the wrong place.
+
+**Tests.** `crates/ah-screen-activity/tests/capture_building_blocks.rs` and
+`crates/ah-cli/tests/desktop_snapshot_cli.rs` run real GTK 4 fixture windows
+in private GuiAssert sessions, each in an isolated re-execution under a fake
+operator desktop whose processes are scanned, as the SDS14 smoke test does.
+The races (focus moving, a field turning secure, a pause, a window moving)
+are unit tests over a scripted reader in `snapshot/tests.rs`.
 
 ### Trust modes
 

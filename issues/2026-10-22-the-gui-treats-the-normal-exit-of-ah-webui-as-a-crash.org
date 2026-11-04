@@ -63,6 +63,17 @@
   =[ah-webui]= log lines for "Unexpected exit after …ms uptime" following
   "Subprocess exited with code 0".
 
+  Measured 2026-11-03 on home-pc in the packaged x64 AppImage (BPP-M2's
+  =just test-linux-appimage-background=, private headless Sway and session
+  bus): =[main] WebUI ready at: http://127.0.0.1:3003=, then =[ah-webui]
+  Subprocess exited with code 0=, =Crash within 10000ms of start (after
+  2519ms). Not auto-restarting.=, status ={"status":"error",...}= and
+  =[notifications] Notification failed: Agent Harbor WebUI Error= (the private
+  bus has no notification server; a desktop would show it). The window still
+  loads the WebUI, so every launch of a packaged GUI reports a WebUI error
+  that did not happen. Log:
+  =.result/test-logs/appimage-background-hvmr7osc/appimage.log=.
+
 * Suggested direction
 
   Treat a code-0 exit of the launcher as the end of the spawn step and stop

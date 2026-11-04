@@ -20,6 +20,8 @@
     "tests/**/*",
     "cred-harness/**/*",
     "tpwi-m22/**/*",
+    "shf-m14/**/*",
+    "shf-m15/**/*",
     "test-helpers/**/*",
     "reporters/**/*",
     "*.spec.ts",

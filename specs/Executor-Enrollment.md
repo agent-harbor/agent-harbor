@@ -422,10 +422,15 @@ consulted, and the executor images grant the `agent` session account
 passwordless `sudo` on purpose (development VMs and recipes need it): an agent
 there can read the identity key as root, whatever this check finds. The owner
 decided on 2026-10-21 to keep that grant and to move the executor's identity
-key out of root's reach instead (a TPM- or KMS-backed key, or a key held on a
-separate VM or host), in an infrastructure batch after Batch E2. Until then an
-executor whose session account can become root must be treated as one whose
-agents can act with its identity
+out of root's reach instead, and on 2026-10-26 to do so only for hosted and
+managed executors: there the identity lives on the host and each session in a
+VM of its own, and a per-session VM's own identity is session-scoped
+(§3.1.1, "Identity domains", which also gives the phased plan). On a
+personal, BYO or operator host whose session account can become root, the
+agents can still act with the executor's identity; the owner accepted that to
+keep the local sandbox the zero-setup default (§3.1.1). Revocation applies to
+such a host's live connection at once, so revoking the executor ends what a
+stolen key can do
 (`issues/2026-10-20-the-session-account-the-images-provision-has-passwordless-sudo.org`).
 
 ### 2.4 Automatic enrollment — the default path for a user's own machine
@@ -563,7 +568,9 @@ in the clear. It is derived as
 random id persisted under `$STATE/agent-harbor/device-id`, which is stable for
 as long as that state directory survives.
 
-The human-facing **device name** defaults to the hostname and is what
+The human-facing **device name** defaults to the hostname (`AH_DEVICE_NAME`
+when set, the same name a direct session's registration gives its host,
+[Auto-Daemonization.md](Auto-Daemonization.md) AD-AREQ6) and is what
 `ah enroll list`, the WebUI fleet view, and the tray tooltip display; it is
 settable with `ah login --device-name` and is never used as an identity.
 
@@ -623,6 +630,260 @@ an unauthenticated local-only mode.
 - **aw‑agent (executor) identity:** `spiffe://<org>/ah/agent/<node-id>`
 - **aw‑serve identity:** `spiffe://<org>/ah/serve`
 - **Human clients (ah CLI / web):** OIDC (JWT) or enterprise mTLS. We _can_ also support SPIFFE for internal service users.
+
+#### 3.1.1 Identity domains
+
+An executor host runs two kinds of code, and they hold different credentials:
+
+- The **controller domain** is the enrollment daemon (§3.9). It holds the
+  executor's SVID and its private key, the enrollment registry, the
+  bootstrap handoff and the control socket. It is the only party that talks
+  to the gateway as the executor: it redeems credential grants, asks for
+  recording-upload tokens and answers pull-RPCs.
+- The **session domain** is where an agent session runs untrusted code: the
+  session account (§2.3.3), its sandbox, or a guest VM. It holds only
+  credentials scoped to its own session, each short-lived and bound to it:
+  the credentials its `ExecuteAgent` redeemed
+  ([Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways),
+  "Executor credentials travel as a single-use reference"), a task-scoped SDK
+  token, and its recording-upload token. It never holds the SVID.
+
+How far apart the two domains are depends on the kind of executor:
+
+| Executor kind                                                                                                          | Where the two domains are                                                                                                   | What an agent with root in its session can reach                                              | Hardening                     |
+| ---------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- | ----------------------------- |
+| **Hosted and managed**: a platform-managed host (`managed_executor_host`) and its per-session VMs (`session_instance`) | the host holds the identity; each session runs in its own VM or microVM, which shares no credential namespace with the host | its own session's credentials                                                                 | fully hardened (K1–K4 below)  |
+| **Per-session VM that enrolls itself** (`/vm-sessions/launch`, a per-session cloud VM)                                 | one VM, which is the session; its identity is **session-scoped** (below)                                                    | its own session's credentials and an identity that serves nothing but that session            | session-scoped identity (K1)  |
+| **Personal, BYO and operator**: a user's own device (`source = "auto"`), a BYO executor, an operator-enrolled host     | one operating system; the boundary is the session account (§2.3.3)                                                          | the SVID key, when the session account can become root (the images grant passwordless `sudo`) | unchanged; informational only |
+
+**Owner decision (2026-10-26): the fully hardened model applies only to
+hosted and managed executors.** Personal, BYO and operator hosts keep the
+behaviour above: no forced guest VM and no new placement restriction. They
+only report the exposure: the executor listing and `ah health` say whether
+the session account can become root ("The session-root label" below). The reason is the first-run experience. The local sandbox is the
+default precisely so that an existing project works on the machine it already
+builds on, with no image to build and no setup tax
+([Agent-Harbor-Sandboxing-Strategies.md §2](Sandboxing/Agent-Harbor-Sandboxing-Strategies.md#2-developer-illusion--ux),
+[Sandbox-Spec.md](Sandboxing/Sandbox-Spec.md): the built-in `local` profile is
+the default on every command). Forcing a guest VM on a person's own machine
+would put that setup tax in front of every first-time user. On those hosts
+the session account's privilege is the operator's choice, as co-tenant
+isolation is
+([Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#multi-tenant-executors-isolation-is-a-deployment-choice-finding-from-review)).
+
+Two rules apply to every executor kind, because they cost nothing and add no
+friction:
+
+- **A live connection follows its SVID.** The gateway re-reads the issuance
+  row of the SVID a connection presented periodically (with its lease
+  renewal, every 5 s) and before every credential-grant redemption,
+  recording-upload or session-import token and command delivery. Once that
+  row is revoked or expired, the gateway closes the connection and delivers
+  nothing more on it (`access_point::recheck_live_identity`,
+  `command_dispatch_worker`). Revocation no longer waits for a reconnect.
+- **A service daemon renews its SVID.** SVIDs live for an hour
+  (`enrollment::DEFAULT_SVID_TTL_SECS`). An enrollment daemon renews the SVID
+  it redeemed itself (one under its identity directory) once two thirds of
+  its lifetime have passed, over the existing rotation path:
+  `POST /api/v1/executors/enroll` with `method = "svid_renewal"`, proving
+  possession of the current key (§3.7, "Renewal"). It then tells the gateway
+  over the live connection (`ControlMessage::SvidRenewed`), which checks that
+  the new serial is the same identity, rebinds its lease to it and keeps the
+  connection. The next reconnect presents the new certificate. A daemon whose
+  renewal keeps failing reaches the old certificate's expiry and is treated
+  as before: its connection is closed, and an `auto` row re-runs the §2.4.2
+  mint.
+
+**Session-scoped identities.** A per-session VM holds its own SVID inside the
+session domain, so that identity is what the session can steal. It is
+therefore bound to its session. The bootstrap token carries the session
+(`scope = "session"`, `session_id`, and the instance lease id when there is
+one), and the issuance row records it (`issued_svids.scope`, `session_id`,
+`lease_id`). Every per-session VM token is minted this way:
+`/vm-sessions/launch` and the in-process LR2 path
+(`vm_provisioning::stage_for_vm`) build the same scope
+(`vm_sessions::vm_session_bootstrap_scope`). When the VM's launcher keeps a
+`session_instance` lease (the cloud launcher does; Tart and devcontainer
+launches keep none), the lease's intent is committed **before** the token is
+minted (`VmSessionLauncher::reserve_instance_lease`;
+[Durable-Execution-State-and-HA.md §2](Durable-Execution-State-and-HA.md#2-state-machine-and-crash-safe-invariants),
+I1), so the token and the issuance name a lease that already exists, and a
+launch whose lease intent fails boots nothing. Such an identity:
+
+- is never a placement candidate: no task, sub-session or session of any
+  member is placed on it, pinned or not;
+- is delivered nothing but its own session's work: the gateway refuses a
+  command, a credential grant or a recording-upload token for any other
+  session, and every session-import token;
+- lives no longer than its session: a renewal is refused once the session is
+  terminal, and tearing the VM down revokes the session's SVIDs;
+- lives no longer than its session's hard deadline (D5 below, Batch K2b): the
+  token carries the deadline (`session_deadline`, the launch plus the maximum
+  session lifetime), the issuance records it
+  (`issued_svids.session_deadline`), the SVID's `not_after` is the earlier of
+  the one-hour lifetime and the deadline, a renewal is capped the same way,
+  and nothing is issued or renewed once it has passed
+  (`401 session_deadline_passed` at redemption);
+- cannot share an executor id with a pool executor of its organization: an
+  enrollment whose id has a live issuance of the other scope is refused
+  (`409 executor_id_in_use`).
+
+A stolen per-session identity is therefore worth exactly the session it was
+issued for, which the thief already ran, and for no longer than that
+session's deadline.
+
+<!-- cspell:words nopass -->
+
+**The session-root label.** Every enrollment daemon reports in its `Hello`
+whether the account it runs agent sessions as can become root: on Unix, a
+passwordless `sudo` rule to root for every command (`sudo -n -l` as the
+account, or `sudo -n -l -U <account>` from a root daemon), a `permit nopass`
+`doas` rule (`doas -C /etc/doas.conf`, run as the account) or uid 0; on
+Windows, membership of the local Administrators group, nested groups
+included (`session_root_probe`). The answer is `yes`, `no` or `unknown`
+(passwordless rules for specific commands only, a session account decided per
+request, a probe that could not run), with the account, how it gains root and
+a one-line reason. It travels as the feature `session.root_access` (§6.8),
+appended after the manifest merge, so it is persisted with the rest of the
+inventory and an executor that predates it, which advertises no such feature,
+reads as `unknown`. `GET /api/v1/executors` reports it as `sessionRoot`,
+`ah executor list` as a `session-root=` column, and `ah health` prints it for
+the host it runs on. For a personal, BYO or operator executor it is a label
+only: no placement rule reads it and nothing is refused because of it. It is
+also the executor's own claim, and nothing checks it: an executor can report
+any value, so the label tells an operator about a host they trust, never the
+server about one it does not. Placement reads it, with the host's session
+shape (`session.shape`, §6.8), only for an executor whose issuance is
+managed-class, a claim the platform mints and no executor can make (decision
+D4 below, "Managed executors").
+
+**Managed executors (Batch K2b).** "Managed" is the class of a
+platform-provisioned host, and only the platform makes an executor one:
+
+- **The claim.** The platform's managed-executor orchestrator mints the host's
+  enrollment token through the enrollment authority
+  (`ManagedHostEnrollment`, implemented by the server's
+  `enrollment::ManagedHostTokenMinter`), after the host's lease intent and
+  before its substrate create, so the token travels in the host's bootstrap
+  payload. The token carries `executor_class = "managed"`, the operating
+  system the platform provisioned (`managed_os`) and its binding
+  (`single_principal`, with the bound principal as `owner_user_id`). The
+  redemption records them on the issuance (`issued_svids.executor_class`,
+  `managed_os`, `single_principal`; the class is always executor-scoped). No
+  REST route mints the claim: the operator bootstrap token, self-enrollment
+  and `/vm-sessions/launch` mint standard tokens whatever the request says,
+  and a redemption takes the class from the token alone. A renewal copies the
+  stored issuance's class unchanged, so it never adds it (nor drops it), and
+  one executor id never holds live identities of both classes
+  (`409 executor_id_in_use`, as for the two scopes). A token whose class the
+  server cannot place (an unknown class or OS, a managed per-session token, a
+  single-principal binding naming no principal) is refused.
+- **The binding** (D6). The orchestrator binds a host to a single principal
+  when its provisioning request asks for it (`singlePrincipal`), and the
+  principal is the authenticated user who provisioned it, never one the
+  request names. A bound host takes that principal's work only (team widening
+  does not apply). An unbound host is multi-principal.
+- **The placement rule.** For a managed-class executor (and only for one),
+  every placement, hosted or local, applies
+  (`placement::managed_host_admission_on`):
+  - bound to a single principal: that principal's work, nobody else's;
+  - unbound on Windows: nobody's work, until the Windows guest runtime exists
+    (K4); placing work whose only candidates are such hosts answers
+    `409 managed_windows_host_not_single_principal`;
+  - unbound otherwise: work only when its `Hello` says each session runs in a
+    guest of its own (`session.shape = guest`) or its session account cannot
+    become root (`session.root_access = no`). A bare host whose account can
+    (`yes`) or may (`unknown`) become root takes nobody's work; when it was the
+    only candidate the placement answers
+    `409 managed_host_sessions_not_isolated`. The guest runtime is K2c, so
+    until then every unbound managed host that can become root is refused,
+    which leaves hosted placement onto BYO executors, the only kind production
+    runs today, unchanged.
+
+  A personal, BYO or operator executor is placed exactly as before, whatever
+  it reports. The gateway stores every executor's `Hello` as reported (the
+  feature-set hash a heartbeat compares is computed over the stored
+  inventory); what makes a `guest` shape mean something is the class of the
+  issuance placement checks, not the gateway.
+
+- **Production.** Managed executors are not offered in production yet: the
+  hosted cell provisions through the in-process backend, which creates no
+  host, and no orchestrator there has an enrollment authority attached. Both
+  arrive with the real `ProvisioningBackend` (K2d).
+
+**The phased plan** (tracked in
+`issues/2026-10-20-the-session-account-the-images-provision-has-passwordless-sudo.org`):
+
+1. **K1**: this section; the live-connection re-check and SVID renewal for
+   every executor; session-scoped identities for self-enrolling per-session
+   VMs.
+2. **K2**: on managed hosts, every session runs in a guest VM of its own while
+   the host keeps the identity; the platform `ProvisioningBackend` that
+   creates them. The owner settled its design on 2026-10-28:
+   - **D1. A QEMU/KVM guest counts as a microVM** (`IsolationMechanism::MicroVm`
+     in the platform orchestrator's `IsolationBoundary`): each session gets its own kernel, which is
+     the boundary that matters. A managed Linux host therefore needs
+     `/dev/kvm`; Firecracker and Cloud Hypervisor stay optional.
+   - **D2. The host reaches the guest; the guest never reaches the host.** The
+     host daemon opens SSH into the guest with a key it mints for that guest
+     alone and discards with it. The session bundle (the credentials the host
+     redeemed over its own SVID connection, the task-scoped SDK token, the
+     recording-upload token) goes in by file copy, and the results come back
+     on the SSH session's stdout. The guest has no route to the host daemon's
+     control socket, its identity directory or the gateway connection.
+   - **D3. The workspace lives in the guest.** Every session-scoped call the
+     executor serves (§6.9's `Workspace` verb, the `git` inspections,
+     snapshots, the recording) is forwarded to that session's guest. Nothing
+     session-scoped runs on, or writes to, the host's filesystem
+     ([Durable-Execution-State-and-HA.md §2](Durable-Execution-State-and-HA.md#2-state-machine-and-crash-safe-invariants):
+     a `session_instance` shares no writable filesystem with the host).
+   - **D4. "Managed" is a platform claim, not an executor's.** The platform
+     mints a managed-class claim into the enrollment token it provisions a
+     managed host with, and the issuance records it (`issued_svids`). The
+     `Hello`'s description of how a host runs sessions (a guest VM per
+     session) is trusted only from a managed-class issuance, so no executor
+     can promote itself into hosted placement.
+   - **D5. A session instance ends.** A `session_instance` lease gets a hard
+     deadline: its start plus the maximum session lifetime, **24 hours** by
+     default and overridable by the operator. A session-scoped SVID's
+     `not_after` is the earlier of the default one-hour lifetime and that
+     deadline, and no renewal extends past it.
+   - **D6. A Windows managed host takes hosted work only when it is bound to a
+     single principal.** Until the Windows guest runtime exists (K4), hosted
+     work for a Windows managed host that serves more than one principal is
+     refused with `409`.
+
+   It lands in four sub-batches:
+   - **K2a (delivered)**: every per-session VM token is session-scoped (the
+     in-process `stage_for_vm` path minted an executor-scoped one); the
+     cloud launcher's lease id (`lease-<bootstrap jti>`) is recorded as intent
+     before the token is minted and travels in the token into
+     `issued_svids.lease_id`; the session-root label above.
+   - **K2b (delivered)**: the managed-class claim and its placement rule (D4,
+     "Managed executors" above), the Windows rule (D6), and the session
+     deadline (D5): the maximum session lifetime is the server's
+     `max_session_lifetime_secs` (`AH_MAX_SESSION_LIFETIME_SECS`; the NixOS
+     fleet-hub module's `maxSessionLifetime`), 24 hours by default and at most
+     366 days (a larger setting is capped); the cloud
+     launcher records it on the `session_instance` lease (`expires_at`), the
+     token and the issuance carry it, and the reaper ends the lease and
+     revokes the session's SVIDs past it
+     ([Durable-Execution-State-and-HA.md §3](Durable-Execution-State-and-HA.md#3-the-reconciler--reaper)).
+     The lease's `session_id` now names the session the VM runs (it held the
+     VM's name, which the lease keeps as `attributes.vm_name`).
+   - **K2c (pending)**: the guest-session runtime on a managed host (D2) and
+     the forwarding of session-scoped calls into the guest (D3).
+   - **K2d (pending)**: the real platform `ProvisioningBackend` (today only an
+     in-process fake) and the guest images, built from the
+     `ah-vm-image-templates` `agents` branch.
+
+3. **K3**: the executor generates its key and sends a CSR, so the server
+   never holds or ships a private key; hardware-backed keys (TPM, cloud KMS)
+   where the host has them; key rotation.
+4. **K4**: the Windows guest runtime; re-measuring an agent with `sudo` on a
+   managed executor, and closing the issue. (The exposure report for
+   personal, BYO and operator hosts moved forward to K2a: the session-root
+   label.)
 
 ### 3.2 SPIRE deployment (managed via NixOS modules)
 
@@ -923,8 +1184,42 @@ Two enrollment methods are supported:
    `POST /api/v1/executors/{executor_id}/revoke`. The route requires the
    current tenant's `executor.admin`/`ManageExecutors` grant and atomically
    marks every still-active SVID for that `(tenant, executor_id)` pair revoked.
-   Revoked identities are immediately excluded from placement and are rejected
-   by the authoritative PostgreSQL issuance check on their next QUIC connect.
+   Revoked identities are immediately excluded from placement, a connection
+   that presented one is closed at the gateway's next check of it (at most
+   5 s later, and before anything more is delivered on it; §3.1.1), and the
+   issuance check refuses them on every later QUIC connect.
+
+   **Renewal.** An enrolled executor renews its SVID with
+   `method = "svid_renewal"` on the same endpoint. The proof is
+   `{ "cert_pem", "org_id", "signed_at", "signature" }`: the current leaf,
+   its organization, a Unix time within 5 minutes of the server's, and an
+   ECDSA P-256 signature with the current key over
+   `agent-harbor/executor-svid-renewal/v1 ‖ serial ‖ org_id ‖ signed_at`
+   (`ah_executor_control_proto::svid_renewal`). The server checks that the
+   leaf chains to its CA, that the signature verifies with the leaf's key,
+   and, in a transaction signed for `org_id`, that the serial is an active
+   issuance of that organization for the leaf's SPIFFE id. It spends the
+   proof once, in the store that makes bootstrap tokens single-use. What it
+   spends is the signed statement, not the signature bytes: an ECDSA
+   signature is malleable (`(r, n - s)` verifies wherever `(r, s)` does), so
+   a key on the signature would let one observed proof renew twice, and an
+   executor makes one renewal per signing second. It then issues a new leaf
+   for the same SPIFFE id with the same scope: organization, team, owner and
+   session (`rotate_svid_by_serial`). A session-scoped identity is renewed
+   only while its session is live. Renewal and revocation serialize per
+   identity: the renewal takes the executor's issuance lock (and its
+   session's, for a session-scoped identity) and re-reads the row under it,
+   and every revocation of the executor, the presence reaper's included, and
+   a session's teardown take the same lock
+   (`IssuedSvidStore::lock_identity_on`, `lock_session_on`). A renewal that
+   waited for a revocation is refused, and a revocation that waited for a
+   renewal revokes the renewed serial too, so no renewal outlives a
+   revocation. The old serial stays valid until it expires, so a connection
+   that presented it keeps working; the executor rebinds it to the new serial
+   (§3.1.1). A revoked, expired, unknown or foreign serial, a bad signature,
+   a stale time and a replayed proof are refused with `401 renewal_refused`.
+   A key held by a TPM or KMS (K3) changes only who signs; the proof stays
+   the same.
 
 2. **`iid_*` / cloud-native node attestation** — preferred where
    available. The in-VM enroller fetches the cloud's native
@@ -1390,12 +1685,23 @@ the task id, operation id, key and attempt; the program (`script`: path,
 interpreter, bytes and `sha256:` digest; `workflow`: command name, pinned
 digest and request arguments); the JSON input; the working directory (the
 task workspace on this executor); `timeout_seconds`; and the sandbox (type and
-flags) the task's sessions run under. It never carries a credential. The
-executor re-verifies the pin before anything runs — script bytes against
-their digest, its own registration's program against the pinned digest
-(`asset_mismatch` otherwise; an unregistered command is `not_started`) — and
-runs the program contained, with an environment built from nothing, as the
-server's own executor does. The response is `OperationExited` with the
+flags) the task's sessions run under. A script's request carries no
+credential. A registered command's execution is given the SDK token bound to
+its own operation (Graph-Workflows GW4, so a graph the command starts —
+directly or through operations it creates, which inherit its nested-workflow
+path — is bounded by the run that invoked it; the token carries the role its
+operation was created under, creates sessions only as operations and
+replaces no task graph or loop state,
+[Graph Workflows, Workflow runs](Graph-Workflows.md#workflow-runs)):
+the dispatching server mints it into
+`credential_env` and the router seals it into the command's credential grant
+like an `ExecuteAgent`'s credentials, so the durable command carries only
+`credential_reference`, which the executor redeems over its own connection
+when the run starts. The executor re-verifies the pin before anything runs —
+script bytes against their digest, its own registration's program against
+the pinned digest (`asset_mismatch` otherwise; an unregistered command is
+`not_started`) — and runs the program contained, with an environment built
+from nothing but the redeemed credential, as the server's own executor does. The response is `OperationExited` with the
 outcome and the output tails. Like `ExecuteAgent` the request is
 non-idempotent and recorded in the executor's command journal before the program starts, so a redelivery after
 a crash is answered `OutcomeUnknown` and never runs it twice; the gateway
@@ -1679,9 +1985,15 @@ Executor-side reconnect (the `ah-enrollment-daemon.service` unit):
   the connection; the daemon enters an exponential-backoff
   reconnect loop: 1 s, 2 s, 5 s, 10 s, 30 s, 60 s (capped).
 - Each reconnect attempt uses the **current** SVID — the SPIRE
-  agent / file-IDP watcher rotates SVIDs in the background; the
-  daemon picks up new materials on the next reconnect without
-  re-running enrollment.
+  agent / file-IDP watcher rotates SVIDs in the background, and the
+  daemon renews the SVID it redeemed itself (§3.1.1, §3.7 "Renewal");
+  the daemon picks up new materials on the next reconnect without
+  re-running enrollment, and keeps the live connection across a
+  renewal.
+- While connected, the gateway re-checks the presented SVID (§3.1.1). A
+  connection whose SVID was revoked or expired is closed by the gateway;
+  the reconnect then presents the same, refused identity, which is the
+  revocation case below.
 - On reconnect the daemon sends `Hello` first to let the server
   match it to its remembered executor row, then resumes Heartbeat.
 - If reconnect fails because the SVID was revoked (server reaped
@@ -1807,6 +2119,26 @@ asks for `cow-overlay` is told which of `snapshot.zfs`, `snapshot.btrfs` and
 advertises, and — separately, because the remedy differs — which are present
 and `unavailable` with the reason the operator gave.
 
+**`session.root_access` is a non-canonical convention in use today.** Every
+enrollment daemon advertises it (version `1.0.0`, `SystemWide`, `Available`)
+after its probes and the manifest merge, so a manifest cannot rewrite it. Its
+attributes are `access` (`yes`, `no` or `unknown`), and, when known,
+`account` (the session account), `via` (`sudo`, `doas`, `uid0`,
+`administrators`) and `detail` (the probe's reason). It is the session-root
+label of §3.1.1: the executor listing reads it, and placement reads it only
+for a managed-class executor ("Managed executors"). An executor that
+advertises no such feature predates the label and is listed as `unknown`; a
+value this server does not recognise also reads as `unknown`.
+
+**`session.shape` is a non-canonical convention in use today** (Batch K2b).
+Every enrollment daemon advertises it (version `1.0.0`, `SystemWide`,
+`Available`) after the manifest merge, with one attribute, `shape`: `guest`
+when each session runs in a guest VM of its own, `bare` when sessions run on
+the host. Daemons report `bare` until the guest-session runtime exists (K2c).
+An executor that advertises no such feature, or any other value, reads as
+`bare`. Placement trusts it only from a managed-class issuance (§3.1.1, D4);
+for every other executor it means nothing.
+
 **`vault.device` is a non-canonical convention in use today.** An executor
 whose host is a device of the user's credential vault
 ([Self-Hosted-Fleet.md §3.6](Self-Hosted-Fleet.md#36-credentials-on-every-executor))
@@ -1817,34 +2149,34 @@ host's `vault/this-device.json`; only the id is read, never a key. A launching
 device reads it (`GET /api/v1/executors/{id}/features`) to seal a credential for
 that executor. A host that is not a vault device advertises nothing.
 
-| Group        | Name                   | Attributes                                                                                                                                                        | Notes                                                                                                                                                                             |
-| ------------ | ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `browser`    | `automation`           | `engines: [chromium\|firefox\|webkit]`, `headed: bool`, `cdp_screencast: bool`, `vnc: bool`                                                                       | Backed by `ah browser`.                                                                                                                                                           |
-| `desktop`    | `automation`           | `os: linux-wayland\|linux-x11\|macos\|windows`, `accessibility_backend: at-spi\|ui_automation\|nsaccessibility`, `appium_version: <semver>`                       | Backed by `ah desktop`.                                                                                                                                                           |
-| `desktop`    | `rustdesk`             | `version: <semver>`                                                                                                                                               | RustDesk available for remote interactive viewport.                                                                                                                               |
-| `desktop`    | `vnc`                  | —                                                                                                                                                                 | Generic VNC server reachable.                                                                                                                                                     |
-| `vm`         | `kvm`                  | `kernel_min: <semver>`, `nested_virt: bool`                                                                                                                       | Linux VM via KVM/Lima/Colima.                                                                                                                                                     |
-| `vm`         | `apple_virtualization` | `arch: arm64\|x86_64`                                                                                                                                             | macOS Virtualization.framework.                                                                                                                                                   |
-| `vm`         | `hyperv`               | —                                                                                                                                                                 | Windows.                                                                                                                                                                          |
-| `vm`         | `wsl2`                 | `distro: <name>`                                                                                                                                                  | Windows Subsystem for Linux 2.                                                                                                                                                    |
-| `container`  | `docker`               | `version: <semver>`                                                                                                                                               | —                                                                                                                                                                                 |
-| `container`  | `podman`               | `version: <semver>`                                                                                                                                               | —                                                                                                                                                                                 |
-| `container`  | `gvisor`               | —                                                                                                                                                                 | runtime sandbox available.                                                                                                                                                        |
-| `gpu`        | `cuda`                 | `version: <semver>`, `devices: [{vendor, model, vram_bytes}]`                                                                                                     | Mirrors `ResourceCapacity.gpu` but as a capability gate.                                                                                                                          |
-| `gpu`        | `rocm`                 | `version: <semver>`                                                                                                                                               | AMD.                                                                                                                                                                              |
-| `gpu`        | `metal`                | `version: <semver>`                                                                                                                                               | macOS Metal.                                                                                                                                                                      |
-| `messaging`  | `imessage`             | `apple_id_account: <opaque-id>`                                                                                                                                   | macOS executor with Messages.app + accessibility permission granted to AH agent.                                                                                                  |
-| `messaging`  | `signal_desktop`       | `version: <semver>`                                                                                                                                               | Signal Desktop installed and logged in.                                                                                                                                           |
-| `messaging`  | `kakaotalk_desktop`    | `version: <semver>`                                                                                                                                               | —                                                                                                                                                                                 |
-| `messaging`  | `wechat_desktop`       | `version: <semver>`                                                                                                                                               | —                                                                                                                                                                                 |
-| `network`    | `egress_public`        | `tier: low\|medium\|high`                                                                                                                                         | Some executors are LAN-only and cannot reach the public internet.                                                                                                                 |
-| `network`    | `port_forward`         | —                                                                                                                                                                 | Can publish a port reachable by clients via the access-point.                                                                                                                     |
-| `crypto`     | `tpm2`                 | —                                                                                                                                                                 | TPM2 sealing available.                                                                                                                                                           |
-| `crypto`     | `secure_enclave`       | `vendor: apple\|amd-sev\|intel-tdx`                                                                                                                               | —                                                                                                                                                                                 |
-| `operations` | `program`              | `workflowCommands: {<name>: {digest, interpreter?, idempotent, timeoutSeconds?, inputSchema?, outputSchema?, description?}}`, `workflowPins: ["<name>@<digest>"]` | Runs task operations' pinned programs (`ExecuteOperation`, §6.3); the commands are the executor's own registrations.                                                              |
-| `sessions`   | `resume`               | `sources: ["archived", "native"]`                                                                                                                                 | Answers `ResumeAgent` (§6.3) for those source kinds (`native` since FSA7b); the enrollment daemon adds it before the manifest merge, so an override can withdraw it.              |
-| `sessions`   | `prompt_snapshot`      | —                                                                                                                                                                 | Delivers `ExecuteAgent`'s and `ResumeAgent`'s `prompt_snapshot` (§6.3) to the agent; added like `sessions.resume`. Required to place a session whose prompt the server assembles. |
-| `os`         | `*`                    | `family, version, kernel`                                                                                                                                         | Always emitted (one per executor).                                                                                                                                                |
+| Group        | Name                   | Attributes                                                                                                                                                                                                          | Notes                                                                                                                                                                                                                                                                                                                                      |
+| ------------ | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `browser`    | `automation`           | `engines: [chromium\|firefox\|webkit]`, `headed: bool`, `cdp_screencast: bool`, `vnc: bool`                                                                                                                         | Backed by `ah browser`.                                                                                                                                                                                                                                                                                                                    |
+| `desktop`    | `automation`           | `os: linux-wayland\|linux-x11\|macos\|windows`, `accessibility_backend: at-spi\|ui_automation\|nsaccessibility`, `appium_version: <semver>`                                                                         | Backed by `ah desktop`.                                                                                                                                                                                                                                                                                                                    |
+| `desktop`    | `rustdesk`             | `version: <semver>`                                                                                                                                                                                                 | RustDesk available for remote interactive viewport.                                                                                                                                                                                                                                                                                        |
+| `desktop`    | `vnc`                  | —                                                                                                                                                                                                                   | Generic VNC server reachable.                                                                                                                                                                                                                                                                                                              |
+| `vm`         | `kvm`                  | `kernel_min: <semver>`, `nested_virt: bool`                                                                                                                                                                         | Linux VM via KVM/Lima/Colima.                                                                                                                                                                                                                                                                                                              |
+| `vm`         | `apple_virtualization` | `arch: arm64\|x86_64`                                                                                                                                                                                               | macOS Virtualization.framework.                                                                                                                                                                                                                                                                                                            |
+| `vm`         | `hyperv`               | —                                                                                                                                                                                                                   | Windows.                                                                                                                                                                                                                                                                                                                                   |
+| `vm`         | `wsl2`                 | `distro: <name>`                                                                                                                                                                                                    | Windows Subsystem for Linux 2.                                                                                                                                                                                                                                                                                                             |
+| `container`  | `docker`               | `version: <semver>`                                                                                                                                                                                                 | —                                                                                                                                                                                                                                                                                                                                          |
+| `container`  | `podman`               | `version: <semver>`                                                                                                                                                                                                 | —                                                                                                                                                                                                                                                                                                                                          |
+| `container`  | `gvisor`               | —                                                                                                                                                                                                                   | runtime sandbox available.                                                                                                                                                                                                                                                                                                                 |
+| `gpu`        | `cuda`                 | `version: <semver>`, `devices: [{vendor, model, vram_bytes}]`                                                                                                                                                       | Mirrors `ResourceCapacity.gpu` but as a capability gate.                                                                                                                                                                                                                                                                                   |
+| `gpu`        | `rocm`                 | `version: <semver>`                                                                                                                                                                                                 | AMD.                                                                                                                                                                                                                                                                                                                                       |
+| `gpu`        | `metal`                | `version: <semver>`                                                                                                                                                                                                 | macOS Metal.                                                                                                                                                                                                                                                                                                                               |
+| `messaging`  | `imessage`             | `apple_id_account: <opaque-id>`                                                                                                                                                                                     | macOS executor with Messages.app + accessibility permission granted to AH agent.                                                                                                                                                                                                                                                           |
+| `messaging`  | `signal_desktop`       | `version: <semver>`                                                                                                                                                                                                 | Signal Desktop installed and logged in.                                                                                                                                                                                                                                                                                                    |
+| `messaging`  | `kakaotalk_desktop`    | `version: <semver>`                                                                                                                                                                                                 | —                                                                                                                                                                                                                                                                                                                                          |
+| `messaging`  | `wechat_desktop`       | `version: <semver>`                                                                                                                                                                                                 | —                                                                                                                                                                                                                                                                                                                                          |
+| `network`    | `egress_public`        | `tier: low\|medium\|high`                                                                                                                                                                                           | Some executors are LAN-only and cannot reach the public internet.                                                                                                                                                                                                                                                                          |
+| `network`    | `port_forward`         | —                                                                                                                                                                                                                   | Can publish a port reachable by clients via the access-point.                                                                                                                                                                                                                                                                              |
+| `crypto`     | `tpm2`                 | —                                                                                                                                                                                                                   | TPM2 sealing available.                                                                                                                                                                                                                                                                                                                    |
+| `crypto`     | `secure_enclave`       | `vendor: apple\|amd-sev\|intel-tdx`                                                                                                                                                                                 | —                                                                                                                                                                                                                                                                                                                                          |
+| `operations` | `program`              | `workflowCommands: {<name>: {digest, interpreter?, idempotent, timeoutSeconds?, inputSchema?, outputSchema?, description?}}`, `workflowPins: ["<name>@<digest>"]`, `interpreters: ["node", "python", "bash", "sh"]` | Runs task operations' pinned programs (`ExecuteOperation`, §6.3); the commands are the executor's own registrations, and `interpreters` lists the script interpreters on the `PATH` its executions run with (`[operations] execution-path`, else its own) — a script is placed only where its pinned interpreter is (Graph-Workflows GW4). |
+| `sessions`   | `resume`               | `sources: ["archived", "native"]`                                                                                                                                                                                   | Answers `ResumeAgent` (§6.3) for those source kinds (`native` since FSA7b); the enrollment daemon adds it before the manifest merge, so an override can withdraw it.                                                                                                                                                                       |
+| `sessions`   | `prompt_snapshot`      | —                                                                                                                                                                                                                   | Delivers `ExecuteAgent`'s and `ResumeAgent`'s `prompt_snapshot` (§6.3) to the agent; added like `sessions.resume`. Required to place a session whose prompt the server assembles.                                                                                                                                                          |
+| `os`         | `*`                    | `family, version, kernel`                                                                                                                                                                                           | Always emitted (one per executor).                                                                                                                                                                                                                                                                                                         |
 
 Feature names are stable; attributes may extend by appending new
 optional keys. A new required attribute requires a major-version bump

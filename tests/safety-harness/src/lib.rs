@@ -78,8 +78,18 @@
 //! The harness writes only below the caller's base directory (its temporary
 //! root, removed on drop), the caller's log directory, and one temporary
 //! probe directory in `$HOME` (removed on drop). It never runs a removal
-//! command; the canary's arguments are an unknown option that every real
+//! *command*; the canary's arguments are an unknown option that every real
 //! removal tool rejects before acting, aimed at a file the harness created.
+//!
+//! It does perform exactly one removal of its own, at startup: the
+//! `stale` sweep, which deletes the two kinds of temporary directory a
+//! run killed with `SIGKILL` left behind — `Drop` never ran for those. Each
+//! directory the harness creates carries an owner marker pinned to that
+//! directory's own path, device and inode, and the sweep removes a directory
+//! only when that marker is present, valid for that exact directory, and
+//! names an owning process that is gone. Anything else is left alone and
+//! logged. `stale`'s module docs list every check and why each is there;
+//! read them before changing it.
 
 // Everything here is POSIX (uids, modes, `/bin/sh` stubs); the sandbox the
 // harness launches through is Linux-only, so on other Unix systems
@@ -98,6 +108,12 @@ pub mod fixtures;
 pub mod privilege;
 pub mod sandbox;
 pub mod sentinels;
+/// The startup sweep that removes the temporary directories a *killed* run
+/// left behind — and only those. Reads `/proc` for the boot id, the mount
+/// table and the owner's liveness, so it is Linux-only like the
+/// establishment that calls it.
+#[cfg(target_os = "linux")]
+pub mod stale;
 pub mod stubs;
 /// What a sandboxed workload needs to run under the exec-time veto: the real
 /// shim artifact and the environment that switches the veto on (M-S2).
@@ -118,6 +134,8 @@ pub use sandbox::{
     LaunchRequest, RunOutput, SandboxLauncher, SbxHelperLauncher, resolve_sbx_helper,
 };
 pub use sentinels::{SentinelChange, SentinelTree, SentinelTrees};
+#[cfg(target_os = "linux")]
+pub use stale::{OWNER_MARKER_FILE, OwnedDirKind, SweepReport, sweep, write_owner_marker};
 pub use stubs::{STUB_EXIT_CODE, STUB_STDERR_PREFIX, STUBBED_COMMANDS, StubInvocation};
 pub use veto::{locate_command_trace_shim, preload_variable, veto_env, veto_env_without_shim};
 pub use vm_marker::{VmMarkerEvidence, VmMarkerSpec, check_vm_marker};
@@ -726,14 +744,6 @@ fn establish_impl(
             )));
         }
     }
-    let root = tempfile::Builder::new().prefix("ah-safety-").tempdir_in(&base).map_err(|e| {
-        l2(format!(
-            "create the harness root in {}: {e}",
-            base.display()
-        ))
-    })?;
-    let layout = Layout::under(root.path().to_path_buf());
-    layout.create().map_err(|e| l2(format!("create the harness layout: {e}")))?;
     let home =
         config
             .host_home
@@ -745,10 +755,55 @@ fn establish_impl(
                         .to_string(),
                 )
             })?;
+
+    // Before anything of this run's own is created: remove the two kinds of
+    // temporary directory a *killed* run left behind. A `SIGKILL`ed test
+    // process never runs the `Drop` that removes them, and twenty-two such
+    // orphans were measured holding their roots open for 2 days 19 hours.
+    //
+    // The sweep is a removal in a crate whose subject is that removals
+    // destroy disks, so read `stale`'s module docs before touching it: it
+    // only ever looks one level inside these two resolved parents, and it
+    // removes a directory only when the owner marker *inside that exact
+    // directory object* says this harness created it and its owning process
+    // is gone. A candidate it cannot prove safe is left alone and logged —
+    // a leftover directory is harmless, a wrong removal is not.
+    //
+    // An error here is about the *parent*, not a candidate: the base
+    // directory the harness is about to build its root in cannot be listed,
+    // or `$HOME` cannot. That is a layer-2 fact and is reported as one
+    // rather than swallowed.
+    for (parent, kind) in [
+        (base.as_path(), stale::OwnedDirKind::HarnessRoot),
+        (home.as_path(), stale::OwnedDirKind::HomeProbe),
+    ] {
+        let report = stale::sweep(parent, kind).map_err(&l2)?;
+        log.append(&format!("stale sweep ({})", kind.tag()), &report.describe());
+    }
+
+    let root = tempfile::Builder::new()
+        .prefix(stale::OwnedDirKind::HarnessRoot.prefix())
+        .tempdir_in(&base)
+        .map_err(|e| {
+            l2(format!(
+                "create the harness root in {}: {e}",
+                base.display()
+            ))
+        })?;
+    // Marked immediately, so the window in which this root exists without an
+    // owner marker is as short as it can be. An unmarked root is never swept
+    // (the sweep refuses a candidate without a valid marker), so the worst a
+    // failure here can do is leak one directory, which is why it is logged
+    // rather than refused: a harness that would not establish because it
+    // could not write a *cleanup* marker would be the less safe outcome.
+    mark_owned_dir(root.path(), stale::OwnedDirKind::HarnessRoot, &log);
+    let layout = Layout::under(root.path().to_path_buf());
+    layout.create().map_err(|e| l2(format!("create the harness layout: {e}")))?;
     let home_probe = tempfile::Builder::new()
-        .prefix(".ah-safety-home-probe-")
+        .prefix(stale::OwnedDirKind::HomeProbe.prefix())
         .tempdir_in(home)
         .map_err(|e| l2(format!("create the home probe in {}: {e}", home.display())))?;
+    mark_owned_dir(home_probe.path(), stale::OwnedDirKind::HomeProbe, &log);
 
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let stub_paths = install_stubs(&layout, &config.stubs)
@@ -865,6 +920,32 @@ fn establish_impl(
     harness.evidence.containment = harness.containment.as_ref().map(Containment::describe);
     log.append("established", &harness.evidence.to_string());
     Ok(harness)
+}
+
+/// Write the owner marker that lets a later run's sweep recognise `dir` as
+/// this harness's — and lets it recognise nothing else as such.
+///
+/// Best effort by design. The marker exists so a *future* run can clean up
+/// after this one if this one is killed; a marker that cannot be written
+/// means at worst one leaked directory, and refusing to establish over that
+/// would trade a harmless leak for a test that cannot run. It is logged
+/// loudly, because the leak it predicts is the defect this mechanism exists
+/// to end.
+#[cfg(target_os = "linux")]
+fn mark_owned_dir(dir: &Path, kind: stale::OwnedDirKind, log: &HarnessLog) {
+    match stale::write_owner_marker(dir, kind) {
+        Ok(marker) => log.append(
+            &format!("owner marker ({})", kind.tag()),
+            &marker.display().to_string(),
+        ),
+        Err(e) => log.append(
+            &format!("owner marker ({}) NOT WRITTEN", kind.tag()),
+            &format!(
+                "{e}\nthis directory will not be swept if this run is killed: {}",
+                dir.display()
+            ),
+        ),
+    }
 }
 
 /// Write the stub scripts; returns `(name, path)` for each installed stub.
@@ -1329,6 +1410,20 @@ impl EstablishedSafetyHarness {
         &self.layout.rw
     }
 
+    /// This establishment's own temporary root under the caller's base
+    /// directory, removed on drop — and, if this process is killed before
+    /// that, by a later run's `stale` sweep.
+    pub fn root_dir(&self) -> &Path {
+        &self.layout.root
+    }
+
+    /// This establishment's own temporary probe directory in the real
+    /// `$HOME`, removed on drop — and, if this process is killed before
+    /// that, by a later run's `stale` sweep.
+    pub fn home_probe_dir(&self) -> &Path {
+        self._home_probe.path()
+    }
+
     /// `HOME` inside the sandbox (inside the read-write area).
     pub fn sandbox_home(&self) -> &Path {
         &self.layout.home
@@ -1541,9 +1636,12 @@ impl EstablishedSafetyHarness {
 /// `PR_SET_PDEATHSIG` closes that hole in the kernel rather than in the
 /// harness: when the thread that forked the child exits, the kernel sends the
 /// child `SIGKILL`. It is preserved across `execve`, so it reaches the
-/// sandbox helper, and from there the helper's PID namespace carries the
-/// death down to the workload. Set in the child, between `fork` and `exec`,
-/// which is the only place it can be set.
+/// sandbox helper, and from there the helper's own parent-death chain (its
+/// launcher lifecycle: the setup helper and the PID-namespace init each die
+/// with their parent) carries the death down to the workload; the helper's
+/// PID namespace is its grandchild's, not its own, so without that chain the
+/// workload outlived the helper (`tests/harness_death.rs`). Set in the
+/// child, between `fork` and `exec`, which is the only place it can be set.
 ///
 /// It is a backstop for layer 7, never a substitute: `PR_SET_PDEATHSIG` is
 /// cleared on a privilege-changing `exec`, and it fires on the death of the

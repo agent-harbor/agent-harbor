@@ -258,10 +258,18 @@ pub async fn open_daemon_manager() -> Result<Arc<SandboxJobManager>> {
     let dir = daemon_sandbox_state_dir();
     let signer = CapabilitySigner::load_or_generate(&dir.join("sandbox-capability.key"))?;
     let mut config = SandboxJobConfig::new(daemon_sandbox_ledger_dir());
+    #[cfg(unix)]
+    let snapshots_socket =
+        ah_fs_snapshots_daemon::client::DaemonClient::new().socket_path().to_string();
+    // There is no snapshot daemon off Unix, so there is no socket to pin: the
+    // manager refuses to open (the endpoints answer 501) rather than let a
+    // job's launcher resolve one from defaults.
+    #[cfg(not(unix))]
+    let snapshots_socket = String::new();
     config.pinned_env = daemon_pinned_env(
         |key| std::env::var(key).ok(),
         ah_local_db::Database::default_daemon_path().map_err(anyhow::Error::from),
-        ah_fs_snapshots_daemon::client::DaemonClient::new().socket_path().to_string(),
+        snapshots_socket,
     )?;
     if let Ok(extra) = std::env::var("AH_SANDBOX_JOB_EXTRA_LABELS") {
         config.extra_labels = extra
@@ -600,6 +608,7 @@ mod tests {
     /// request, and an unresolvable or relative database refuses to open the
     /// manager instead of falling back to a default.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_job_launcher_inherits_the_daemons_identity_and_never_the_request_s() {
         let daemon_env = |key: &str| match key {
             "AH_HOME" => Some(abs("/fixture/daemon/ah-home")),

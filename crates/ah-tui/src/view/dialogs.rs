@@ -147,13 +147,21 @@ pub fn render_settings_dialog(
     let inner_area = dialog_block.inner(area);
     frame.render_widget(dialog_block, area);
 
-    // Split into tabs, content, and footer
+    // Split into tabs, content, the admin-enforced notice (only after a save
+    // that left pinned values out), and footer
+    let notice = pinned_notice_lines(settings_state);
+    let notice_height = if notice.is_empty() {
+        0
+    } else {
+        pinned_notice_height(&notice, inner_area.width, inner_area.height / 2)
+    };
     let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3), // Tab bar
-            Constraint::Min(0),    // Content area
-            Constraint::Length(3), // Footer (scope selector)
+            Constraint::Length(3),             // Tab bar
+            Constraint::Min(0),                // Content area
+            Constraint::Length(notice_height), // Admin-enforced values not saved
+            Constraint::Length(3),             // Footer (scope selector)
         ])
         .split(inner_area);
 
@@ -182,8 +190,30 @@ pub fn render_settings_dialog(
         }
     }
 
+    if !notice.is_empty() {
+        let text: Vec<Line> = notice
+            .iter()
+            .enumerate()
+            .map(|(i, line)| {
+                let style = Style::default().fg(theme.warning);
+                Line::from(Span::styled(
+                    line.clone(),
+                    if i == 0 {
+                        style.add_modifier(Modifier::BOLD)
+                    } else {
+                        style
+                    },
+                ))
+            })
+            .collect();
+        let paragraph = Paragraph::new(text)
+            .wrap(Wrap { trim: false })
+            .style(Style::default().bg(theme.surface));
+        frame.render_widget(paragraph, layout[2]);
+    }
+
     // Render footer with scope selector
-    render_settings_footer(frame, layout[2], settings_state, theme, hit_registry);
+    render_settings_footer(frame, layout[3], settings_state, theme, hit_registry);
 
     // If a save confirmation popup is active, render it on top of the
     // settings dialog content so the user can choose whether to persist
@@ -193,6 +223,37 @@ pub fn render_settings_dialog(
             render_save_confirmation_popup(frame, area, confirm, theme);
         }
     }
+}
+
+/// The notice the settings dialog shows after a save that left values out
+/// because an administrator pinned them below the selected scope
+/// (`specs/Configuration.md` §"Admin-enforced values"): a heading, then one
+/// line per value naming the key, the scope, the pinning scope and the pinned
+/// path. Empty when the last save wrote every value.
+pub(crate) fn pinned_notice_lines(settings_state: &SettingsDialogState) -> Vec<String> {
+    if settings_state.unsaved_pinned.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![
+        "Saved, except these admin-enforced values (left as they are in the file):".to_owned(),
+    ];
+    lines.extend(settings_state.unsaved_pinned.iter().map(|refusal| format!("• {refusal}")));
+    lines
+}
+
+/// Rows the word-wrapped `notice` needs at `width`, at most `max`. A line that
+/// wraps gets one spare row, since breaking at words can take one more row
+/// than the character count alone.
+fn pinned_notice_height(notice: &[String], width: u16, max: u16) -> u16 {
+    let width = usize::from(width.max(1));
+    let rows: usize = notice
+        .iter()
+        .map(|line| {
+            let chars = line.chars().count().max(1);
+            chars.div_ceil(width) + usize::from(chars > width)
+        })
+        .sum();
+    u16::try_from(rows).unwrap_or(u16::MAX).min(max)
 }
 
 /// Render tab bar for settings dialog
@@ -1893,6 +1954,14 @@ pub fn build_session_viewer_shortcuts(
         "Show sandbox execution follower pane",
         "View",
     );
+    // In the live recorder's agent terminal the keys above are the agent's;
+    // Agent Harbor's are reached after the leader, and leader `?` lists them
+    // all in the command palette (`specs/ah-agent-record.md` §6.0.5).
+    push(
+        key_of(Op::AhLeader),
+        "Leader in the live recorder (then ? lists all)",
+        "View",
+    );
 
     entries
 }
@@ -2037,6 +2106,135 @@ mod tests {
     use crate::view_model::{AgentSelectionViewModel, ModalViewModel};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+
+    fn rendered_settings_buffer(state: &SettingsDialogState) -> ratatui::buffer::Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(140, 45)).unwrap();
+        let theme = Theme::default();
+        let mut hit_registry = HitTestRegistry::new();
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                render_settings_dialog(frame, area, state, &theme, &mut hit_registry);
+            })
+            .unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    /// The cell where `needle` starts on screen, if it is shown.
+    fn find_in_buffer(buffer: &ratatui::buffer::Buffer, needle: &str) -> Option<(u16, u16)> {
+        let width = usize::from(buffer.area.width);
+        let needle: Vec<String> = needle.chars().map(String::from).collect();
+        (0..buffer.area.height).find_map(|y| {
+            (0..width.saturating_sub(needle.len()))
+                .find(|&x| {
+                    needle.iter().enumerate().all(|(i, symbol)| {
+                        buffer[(u16::try_from(x + i).unwrap(), y)].symbol() == symbol
+                    })
+                })
+                .map(|x| (u16::try_from(x).unwrap(), y))
+        })
+    }
+
+    fn rendered_settings_dialog(state: &SettingsDialogState) -> String {
+        let buffer = rendered_settings_buffer(state);
+        let mut text = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                text.push_str(buffer[(x, y)].symbol());
+            }
+            text.push('\n');
+        }
+        text
+    }
+
+    /// Plugin Framework X10 (`specs/Configuration.md` §"Admin-enforced
+    /// values"): after a save that left a pinned value out, the settings
+    /// dialog shows a notice naming the key, the scope, the pinning scope and
+    /// the pinned path, and shows none when every value was written.
+    #[test]
+    fn the_settings_dialog_shows_each_pinned_value_a_save_left_out() {
+        let mut state = SettingsDialogState::new(&crate::settings::Settings::default(), None);
+        let clean = rendered_settings_dialog(&state);
+        assert!(!clean.contains("admin-enforced"), "{clean}");
+
+        state.unsaved_pinned.push(config_core::provenance::PinnedWrite {
+            verb: "save",
+            key: "theme".to_owned(),
+            target: config_core::Scope::User,
+            pinned: "general-pin".to_owned(),
+            pin_scope: config_core::Scope::System,
+        });
+        assert_eq!(
+            pinned_notice_lines(&state),
+            [
+                "Saved, except these admin-enforced values (left as they are in the file):",
+                "• Cannot save 'theme' in user scope: it is enforced by the system scope's pin on \
+                 'general-pin', which a user value cannot override",
+            ]
+        );
+        let shown = rendered_settings_dialog(&state);
+        for part in [
+            "Saved, except these admin-enforced values",
+            "Cannot save 'theme' in user scope",
+            "system scope's pin on",
+            "'general-pin'",
+        ] {
+            assert!(shown.contains(part), "missing {part:?} in\n{shown}");
+        }
+        // The footer (scope selector) is still shown below the notice.
+        assert!(shown.contains("Scope:"), "{shown}");
+    }
+
+    /// The notice gets the rows its word-wrapped lines need: one per line that
+    /// fits, and for a line that wraps its character rows plus one spare (word
+    /// breaks can take one more); never more than `max`.
+    #[test]
+    fn the_pinned_notice_gets_the_rows_its_lines_need() {
+        let line = |n: usize| "x".repeat(n);
+        assert_eq!(pinned_notice_height(&[line(10)], 10, 20), 1);
+        assert_eq!(pinned_notice_height(&[line(9), line(10)], 10, 20), 2);
+        assert_eq!(pinned_notice_height(&[line(11)], 10, 20), 3);
+        assert_eq!(pinned_notice_height(&[line(21)], 10, 20), 4);
+        assert_eq!(pinned_notice_height(&[line(10), line(21)], 10, 20), 5);
+        assert_eq!(pinned_notice_height(&[line(21)], 10, 3), 3);
+        assert_eq!(pinned_notice_height(&[String::new()], 10, 20), 1);
+    }
+
+    /// The notice's heading is bold and its value lines are not; and however
+    /// many values a save left out, the notice takes at most half of the
+    /// dialog, so the active tab's fields and the footer stay visible.
+    #[test]
+    fn the_pinned_notice_has_a_bold_heading_and_leaves_the_tab_visible() {
+        let mut state = SettingsDialogState::new(&crate::settings::Settings::default(), None);
+        for i in 0..40 {
+            state.unsaved_pinned.push(config_core::provenance::PinnedWrite {
+                verb: "save",
+                key: format!("key-{i}"),
+                target: config_core::Scope::User,
+                pinned: format!("key-{i}"),
+                pin_scope: config_core::Scope::System,
+            });
+        }
+        let buffer = rendered_settings_buffer(&state);
+        let shown = rendered_settings_dialog(&state);
+
+        let heading = find_in_buffer(&buffer, "Saved, except these admin-enforced values")
+            .unwrap_or_else(|| panic!("the heading is shown in\n{shown}"));
+        assert!(
+            buffer[heading].modifier.contains(Modifier::BOLD),
+            "the heading is bold"
+        );
+        let value = find_in_buffer(&buffer, "• Cannot save 'key-0'")
+            .unwrap_or_else(|| panic!("the first value is shown in\n{shown}"));
+        assert!(
+            !buffer[value].modifier.contains(Modifier::BOLD),
+            "a value line is not bold"
+        );
+
+        // The General tab's first field and the footer survive a long notice.
+        assert!(find_in_buffer(&buffer, "Theme").is_some(), "{shown}");
+        assert!(shown.contains("Scope:"), "{shown}");
+    }
 
     /// Test that cursor is present and correctly positioned when Agent Selection modal
     /// is first opened with empty input. This ensures users see a visible cursor

@@ -570,25 +570,32 @@ impl FsSnapshotProvider for BtrfsProvider {
     ) -> Result<PreparedWorkspace> {
         match mode {
             WorkingCopyMode::CowOverlay => {
+                // A reference without the snapshot's path (one built from a
+                // session record rather than returned by `snapshot_now`) names
+                // nothing to clone. Refuse it as an error: this runs inside the
+                // REST server, where a panic ends the server for every session.
+                let snapshot_path = snap.meta.get("snapshot_path").ok_or_else(|| {
+                    ah_fs_snapshots_traits::Error::provider(
+                        "Btrfs snapshot missing path metadata; cannot branch from it",
+                    )
+                })?;
                 let unique_id = self.generate_unique_id();
-                let branch_path = snap
-                    .meta
-                    .get("snapshot_path")
-                    .map(|p| Path::new(p).with_file_name(format!("ah_branch_{}", unique_id)))
-                    .unwrap_or_else(|| PathBuf::from(format!("ah_branch_{}", unique_id)));
+                let branch_path =
+                    Path::new(snapshot_path).with_file_name(format!("ah_branch_{}", unique_id));
+                let branch_path_str = branch_path.to_str().ok_or_else(|| {
+                    ah_fs_snapshots_traits::Error::provider(format!(
+                        "Btrfs branch path is not valid UTF-8: {}",
+                        branch_path.display()
+                    ))
+                })?;
 
                 // Create a writable snapshot from the readonly snapshot via daemon.
-                self.daemon_client
-                    .clone_btrfs(
-                        snap.meta.get("snapshot_path").unwrap(),
-                        branch_path.to_str().unwrap(),
-                    )
-                    .map_err(|e| {
-                        ah_fs_snapshots_traits::Error::provider(format!(
-                            "Btrfs daemon clone failed: {}",
-                            e
-                        ))
-                    })?;
+                self.daemon_client.clone_btrfs(snapshot_path, branch_path_str).map_err(|e| {
+                    ah_fs_snapshots_traits::Error::provider(format!(
+                        "Btrfs daemon clone failed: {}",
+                        e
+                    ))
+                })?;
 
                 Ok(PreparedWorkspace {
                     exec_path: branch_path.clone(),
@@ -787,6 +794,37 @@ impl FsSnapshotProvider for BtrfsProvider {
                 token
             )))
         }
+    }
+}
+
+#[cfg(test)]
+mod branch_reference_tests {
+    use super::BtrfsProvider;
+    use ah_fs_snapshots_traits::{
+        FsSnapshotProvider, SnapshotProviderKind, SnapshotRef, WorkingCopyMode,
+    };
+
+    /// A reference that does not carry the snapshot's path (the resume path
+    /// builds one from the session record) is refused with an error, not a
+    /// panic: the provider runs inside the REST server, where a panic took
+    /// the whole server down on a dormant session's wake-up.
+    #[test]
+    fn a_reference_without_its_snapshot_path_is_refused_not_a_panic() {
+        let snapshot = SnapshotRef {
+            id: "resume-session".to_string(),
+            label: None,
+            provider: SnapshotProviderKind::Btrfs,
+            meta: std::collections::HashMap::new(),
+        };
+        let result = std::panic::catch_unwind(|| {
+            BtrfsProvider::new().branch_from_snapshot(&snapshot, WorkingCopyMode::CowOverlay)
+        });
+        let outcome = result.expect("branching from a reference without a path must not panic");
+        let error = outcome.expect_err("a reference without a path names nothing to clone");
+        assert!(
+            error.to_string().contains("missing path metadata"),
+            "the refusal names the missing path: {error}"
+        );
     }
 }
 

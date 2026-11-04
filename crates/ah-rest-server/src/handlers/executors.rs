@@ -580,6 +580,17 @@ pub async fn check_fleet_availability(
 // Executor Summary Endpoint (M12)
 // =============================================================================
 
+/// The `byOs` key of the executor summary for an executor known only from
+/// its gateway lease: the operating system its advertised `os.*` feature
+/// names (`capability_vocabulary::operating_system`, the projection the
+/// inventory uses), else `unknown`.
+fn gateway_summary_os(features: &[FeatureDescriptor]) -> String {
+    capability_vocabulary::operating_system(features)
+        .map(|os| os.trim().to_lowercase())
+        .filter(|os| !os.is_empty())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
 /// Get executor summary for dashboard badge.
 ///
 /// GET /api/v1/executors/summary
@@ -622,15 +633,19 @@ pub async fn get_executor_summary(
         }
     }
 
-    // A hosted REST replica does not own the long-lived QUIC connections, so
-    // its in-memory host registry cannot describe operator-supplied executors.
-    // Fold in the same durable, live-SVID gateway authority used by placement
-    // and the full inventory endpoint. Unknown OS is deliberate: gateway
-    // ownership does not yet persist the executor's display-only Hello labels.
-    if state.config.deployment_mode == DeploymentMode::MultiTenant
-        && state.config.platform.enabled
-        && state.config.platform.byo_executor_enabled
-    {
+    // The REST process's in-memory host registry cannot describe
+    // operator-supplied executors: on a hosted deployment the long-lived QUIC
+    // connections are owned by another process, and on a single-user hub
+    // (`ah server start`) an executor enrolled through the enrollment daemon
+    // holds a gateway lease but never joins the registry. Fold in the same
+    // durable, live-SVID gateway authority used by placement and the full
+    // inventory endpoint, wherever BYO executors are enabled — the gate the
+    // inventory (`handlers::capabilities`) has used since Fleet Connect M2,
+    // which Self-Hosted-Fleet M14 extends to the summary so the dashboard
+    // badge counts the machines the listing shows. Each executor's OS is
+    // projected from its advertised `os.*` feature (Self-Hosted-Fleet M4),
+    // `unknown` when it advertised none.
+    if state.config.platform.byo_executor_enabled {
         let org_id = team_ctx.org_id().as_str();
         let team_id = team_ctx.team().map(|team| team.as_str());
         let summary_unavailable = |error: String| {
@@ -638,11 +653,9 @@ pub async fn get_executor_summary(
                 org_id,
                 team_id = team_id.unwrap_or("<org-level>"),
                 error = %error,
-                "hosted BYO executor summary authority is unavailable"
+                "BYO executor summary authority is unavailable"
             );
-            ServerError::Internal(
-                "Hosted BYO executor summary is temporarily unavailable".to_string(),
-            )
+            ServerError::Internal("BYO executor summary is temporarily unavailable".to_string())
         };
         // In the caller's signed org transaction: the team predicate reads the
         // forced-RLS `executor_team_authorizations` (see
@@ -661,16 +674,38 @@ pub async fn get_executor_summary(
         )
         .await
         .map_err(|error| summary_unavailable(error.to_string()))?;
-        tx.commit().await.map_err(|error| summary_unavailable(error.to_string()))?;
         let registry_ids: std::collections::HashSet<&str> =
             all_hosts.iter().map(|host| host.name.as_str()).collect();
+        let mut gateway_os = Vec::new();
         for gateway in gateways {
             if registry_ids.contains(gateway.executor_id.as_str()) {
                 continue;
             }
+            // A feature inventory that cannot be read is reported as an
+            // unknown OS rather than failing the badge: the executor is still
+            // live and counted.
+            let features: Vec<FeatureDescriptor> =
+                ah_local_db::ExecutorFeaturesStore::list_for_executor_on(
+                    &mut tx,
+                    &gateway.executor_id,
+                )
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(
+                        executor_id = %gateway.executor_id,
+                        error = %error,
+                        "could not read this executor's advertised features; \
+                         counting its OS as unknown"
+                    );
+                    Vec::new()
+                });
+            gateway_os.push(gateway_summary_os(&features));
+        }
+        tx.commit().await.map_err(|error| summary_unavailable(error.to_string()))?;
+        for os_key in gateway_os {
             total += 1;
             available += 1;
-            let entry = by_os.entry("unknown".to_string()).or_insert(OsExecutorCount {
+            let entry = by_os.entry(os_key).or_insert(OsExecutorCount {
                 total: 0,
                 available: 0,
             });
@@ -1065,6 +1100,7 @@ mod tests {
             org_id: None,
             source: None,
             capabilities,
+            session_root: Default::default(),
         }
     }
 

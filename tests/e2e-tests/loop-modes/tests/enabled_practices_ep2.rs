@@ -47,6 +47,10 @@
 //! Each cell writes its full output to its own log under
 //! `target/test-logs/loop-modes/` and names it only on failure.
 
+// The two cases that run a `/bin/sh` prompt program or fork a ZFS workspace
+// are Unix-only, and so are the fixtures only they use.
+#![cfg_attr(not(unix), allow(dead_code))]
+
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -527,7 +531,9 @@ impl PracticeHarness {
     /// stdin), and enable it for local launches. Answers the counter file.
     ///
     /// Counting runs is the observable for "assembled once per launch":
-    /// assembly is the only thing that runs a prompt program.
+    /// assembly is the only thing that runs a prompt program. The program is
+    /// a `/bin/sh` script, so this is Unix-only.
+    #[cfg(unix)]
     fn install_counting_practice(&mut self) -> PathBuf {
         let counter = self.t.workspace().parent().expect("parent").join("ep2-program-runs");
         let dir = self.t.ah_home().join("extensions/counted-guidance");
@@ -1478,6 +1484,7 @@ fn seed_repository(repo: &Path) {
 ///
 /// @tag enabled-practices
 /// @tag e2e
+#[cfg(unix)]
 #[test]
 fn e2e_practices_prompt_reaches_agent_per_launch_path() {
     let mut h = PracticeHarness::new("e2e_practices_prompt_reaches_agent_per_launch_path");
@@ -1872,6 +1879,8 @@ fn e2e_practices_system_prefix_excludes_task_context() {
 ///
 /// @tag enabled-practices
 /// @tag e2e
+// The snapshots daemon (and its client) is Unix-only.
+#[cfg(unix)]
 #[test]
 fn e2e_practices_disabled_practice_absent_from_new_sessions() {
     // The private daemon's hermetic HOME hides the default location of this

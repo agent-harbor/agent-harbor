@@ -52,9 +52,9 @@ use ah_agents::cursor_session::CursorSourceKind;
 use ah_agents::session_pollution::{PollutionFacts, PollutionRoots, TestPollution};
 use ah_agents::session_watchers::store_layout::GROK_SUMMARY_FILE;
 use ah_agents::session_watchers::{
-    CodexNoEventReason, CopilotChatSessionWatcher, CursorSessionWatcher, SessionEntryType,
-    SessionFileEvent, SessionWatcherError, ZedSessionWatcher, is_legacy_session_document,
-    legacy_session_document_records,
+    CodexNoEventReason, CopilotChatSessionWatcher, CursorSessionWatcher, IgnoredRecordReason,
+    SessionEntryType, SessionFileEvent, SessionWatcherError, ZedSessionWatcher,
+    is_legacy_session_document, legacy_session_document_records,
 };
 use ah_recorder::AhrEvent;
 use serde::{Deserialize, Serialize};
@@ -70,7 +70,7 @@ use crate::session_file_cmd::{
     NativeReadError, NativeReadOptions, NativeSessionRead, SessionFileAgent, read_ahr_events,
     read_native_session, reads_jsonl,
 };
-use crate::session_import::{convert_native_read, write_frames_to_ahr};
+use crate::session_import::{EmptySession, convert_native_read, write_frames_to_ahr};
 
 /// One session to audit: a file, or one session of a SQLite store.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -561,6 +561,10 @@ pub(crate) async fn audit_session(
             ahr_expected,
             ahr_events,
         },
+        // The conversion found only the agent's own non-conversational
+        // records (a Muse session's header, say, which the read passed on as
+        // its session information): an empty session, as for the upload.
+        Err(error) if error.downcast_ref::<EmptySession>().is_some() => SessionOutcome::Empty,
         Err(error) => SessionOutcome::ConversionFailed {
             class: error_class(&error),
         },
@@ -781,10 +785,17 @@ pub(crate) fn account_records(
                         // that no converted prompt came before (`paired=no`):
                         // the copy is fine, but it says that a prompt was
                         // lost, so it stays `no-event`.
-                        if let Some(reason) = line
-                            .ignored_reason
-                            .filter(|_| matches!(kind, RecordKind::NoEvent | RecordKind::Unknown))
-                        {
+                        //
+                        // A record the agent wrote again whole
+                        // (`duplicate-record`) is `ignored` whatever its line
+                        // maps to: events are matched to lines by the line's
+                        // hash, and an identical copy shares its first copy's
+                        // hash, so it would otherwise inherit the first
+                        // copy's `converted`.
+                        if let Some(reason) = line.ignored_reason.filter(|reason| {
+                            matches!(kind, RecordKind::NoEvent | RecordKind::Unknown)
+                                || *reason == IgnoredRecordReason::DuplicateRecord.as_str()
+                        }) {
                             context.push_str(" reason=");
                             context.push_str(reason);
                             let mut unpaired = false;
@@ -1690,5 +1701,59 @@ mod tests {
         .context("reading /home/u/SECRET");
         assert_eq!(error_class(&error), "io:PermissionDenied");
         assert_eq!(error_class(&anyhow::anyhow!("SECRET")), "other");
+    }
+
+    /// Muse campaign M5: the dry-run import of the real-binary Muse fixtures
+    /// (`crates/ah-agents/tests/fixtures/muse/1.4.8/`, invented content)
+    /// converts every session without a failure: the version comes from the
+    /// log, the session id and working directory from its header, every
+    /// line (transaction frames included) is converted or ignored for a
+    /// documented reason, none is unknown or lost, and the AHR read back
+    /// holds every event the timeline should yield.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn muse_fixture_sessions_audit_clean() {
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../ah-agents/tests/fixtures/muse/1.4.8");
+        let roots = PollutionRoots::with_extra_temporary_roots(Vec::new());
+        for name in ["echo", "tools"] {
+            let job = job(
+                SessionFileAgent::Muse,
+                &fixtures.join(name).join("session.jsonl"),
+            );
+            let scanned = scan_session(&job).expect("scan the Muse fixture");
+            assert_eq!(scanned.version.as_deref(), Some("1.4.8"), "{name}");
+            let scratch = tempfile::tempdir().expect("scratch");
+            let audit = audit_session(&job, &scanned, &roots, scratch.path()).await;
+            assert!(
+                matches!(
+                    audit.outcome,
+                    SessionOutcome::Converted { ahr_expected, ahr_events, .. }
+                        if ahr_expected == ahr_events && ahr_events > 0
+                ),
+                "{name}: {:?}",
+                audit.outcome
+            );
+            assert!(
+                audit.phase_failures.is_empty(),
+                "{name}: {:?}",
+                audit.phase_failures
+            );
+            let provenance = audit.provenance.expect("provenance");
+            assert!(provenance.native_session_id && provenance.cwd && provenance.agent_version);
+            for kind in [
+                RecordKind::Unknown,
+                RecordKind::NoEvent,
+                RecordKind::OrphanToolResult,
+            ] {
+                assert_eq!(
+                    audit.record_counts.get(&kind).copied().unwrap_or(0),
+                    0,
+                    "{name}: {kind:?} records: {:?}",
+                    audit.record_counts
+                );
+            }
+            assert!(audit.record_counts.get(&RecordKind::Converted).copied().unwrap_or(0) > 0);
+        }
     }
 }

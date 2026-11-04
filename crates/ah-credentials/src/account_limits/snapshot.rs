@@ -49,9 +49,31 @@ pub struct AccountLimits {
     /// The account-wide weekly window (`weekly`, scope `""`): the input of
     /// `weekly_pressure`, `new_window_bonus` and the M11 planner.
     pub weekly: Option<RateLimitInfo>,
+    /// The account's plan window at its limit whose reset is latest, of any
+    /// window kind and scope and however old the reading
+    /// ([`LimitSnapshotSource::exhausted_window`] read without a clock), or
+    /// `None` when no window was reported at its limit with a reset time.
+    /// [`Self::limited_until`] reads it against a clock: selection never
+    /// chooses an account it holds while another candidate is free
+    /// (`specs/Credentials-Management.md` § Multi-Account Selection Policy,
+    /// "Accounts known to be at a limit"; fleet bug FC10).
+    pub limit_reached: Option<RateLimitInfo>,
 }
 
 impl AccountLimits {
+    /// Until when the account is known to be at a limit at `now`: the reset
+    /// of [`Self::limit_reached`] while it is still ahead, else `None`. A
+    /// held limit does not age (`ah_account_limits::classify_freshness`
+    /// checks `Held` before staleness, decision Q86's freshness budget does
+    /// not apply to it), so a reading of any age counts; a limit whose reset
+    /// has passed holds nothing (the window rolled over).
+    pub fn limited_until(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        self.limit_reached
+            .as_ref()
+            .and_then(|window| window.reset_at)
+            .filter(|reset_at| *reset_at > now)
+    }
+
     /// The window a reader that wants "the account's plan usage" reads: the
     /// weekly window, else the rolling 5-hour window. The session cost
     /// report (`ah session cost`), the highest-limit strategy and
@@ -110,6 +132,12 @@ pub trait LimitSnapshotSource: std::fmt::Debug + Send + Sync {
         AccountLimits {
             rolling_5h: self.window(&id, WindowKind::Rolling5h, ""),
             weekly: self.window(&id, WindowKind::Weekly, ""),
+            // Read without a clock: `i64::MIN` makes every window at its
+            // limit with a reset time "held", and the latest reset among them
+            // is the one `limited_until` compares with the caller's `now`
+            // (held at `now` exactly when that latest reset is still ahead),
+            // so the selection policy stays a pure function of its `now`.
+            limit_reached: self.exhausted_window(&id, i64::MIN),
         }
     }
 }
@@ -125,6 +153,10 @@ impl StoreLimitSnapshots {
     pub fn from_windows(windows: impl IntoIterator<Item = WindowValues>) -> Self {
         let mut by_account: HashMap<String, Vec<WindowValues>> = HashMap::new();
         for window in windows {
+            // A `load` report (decision Q86) is no window of the account.
+            if ah_account_limits::is_load_window(window.window_kind, &window.scope) {
+                continue;
+            }
             by_account.entry(window.account_id.clone()).or_default().push(window);
         }
         Self { by_account }
@@ -282,7 +314,9 @@ fn info_holds(values: &RateLimitInfo, now_ms: i64) -> bool {
 /// The per-window value of one store row, in the shape the selection policy
 /// reads. Counts come from `used` and `limit_value` (whole numbers when the
 /// provider gave counts); `usage_percent` is the used share rounded and
-/// clamped to 0-100. The store keeps no banked resets (M11), so
+/// clamped to 0-100. The store's banked-reset row (milestone AL27) is a
+/// display fact, not a selection input (AL-AREQ8; `MAS-INV26` counts banked
+/// supply only once a claim is reachable without a human), so
 /// `available_resets` is zero and `reset_expiries` empty.
 pub fn rate_limit_info_from_window(window: &WindowValues) -> RateLimitInfo {
     let count = |value: Option<f64>| {
@@ -424,6 +458,36 @@ mod tests {
             StoreLimitSnapshots::default().account_limits(&account),
             AccountLimits::default()
         );
+    }
+
+    /// AL27 negative control (AL-AREQ8, `MAS-INV26`): a banked-reset row in
+    /// the store changes nothing selection reads. It is no account-wide
+    /// window, no held window, and no reset the M11 planner may spend.
+    #[test]
+    fn test_al27_a_banked_reset_row_is_not_a_selection_input() {
+        let banked = WindowValues {
+            used_percent: None,
+            used: None,
+            limit_value: Some(3.0),
+            unit: Some(ah_account_limits::RESET_CREDITS_UNIT.into()),
+            reset_at_ms: None,
+            window_seconds: None,
+            ..row(
+                WindowKind::Credits,
+                ah_account_limits::RESET_CREDITS_SCOPE,
+                WindowStatus::Ok,
+                0,
+            )
+        };
+        assert_eq!(rate_limit_info_from_window(&banked).available_resets, 0);
+        let source = StoreLimitSnapshots::from_windows([banked]);
+        let account = Account::new("work-a".into(), AgentSoftware::Claude);
+        assert_eq!(source.account_limits(&account), AccountLimits::default());
+        assert_eq!(
+            source.window("claude:work-a", WindowKind::Credits, ""),
+            None
+        );
+        assert_eq!(source.exhausted_window("claude:work-a", NOW), None);
     }
 
     /// Response headers in the shape a Claude subscription returns them, as

@@ -122,16 +122,73 @@ fn a_stopped_leftover_is_continued_so_it_can_act_on_sigterm() {
         term_grace: Duration::from_secs(15),
         ..quick()
     };
+    // Captured BEFORE the stop, because this is the exact input
+    // `wait_for_exit` uses to decide whether to watch this member's pidfd.
+    // When this assertion fired on a self-hosted runner the message read only
+    // "25.001299642s", which is the symptom and nothing else; the elapsed time
+    // alone cannot distinguish "the exit was noticed late" from "the shell was
+    // slow to die", and the two want opposite fixes.
+    let probed = walk::probe(group as i32);
+    let restricted = walk::proc_restricted();
     let started = Instant::now();
     let report = ProcessTree::of_this_process().stop(&in_group(group), &escalation, NEVER);
     assert!(report.killed.is_empty(), "it needed SIGKILL: {report:?}");
     assert!(report.remaining.is_empty(), "{report:?}");
     assert!(marker.exists(), "its SIGTERM trap ran");
-    assert!(
-        started.elapsed() < Duration::from_secs(10),
-        "{:?}",
-        started.elapsed()
-    );
+    // What the stop DID is asserted above and holds on every host: the shell
+    // got its CONT with its TERM, ran its handler, and nothing had to KILL it.
+    //
+    // How long it took to notice is a different claim, and on a `hidepid`
+    // `/proc` it is unreachable by construction rather than slow. `walk::list`
+    // answers `Listing::Partial` whenever `proc_restricted()`, `remember_where`
+    // latches `members_lost` on the first `Partial`, nothing clears it, and
+    // `RetirementState::Complete` requires `!members_lost` -- so the loop runs
+    // to both deadlines and the elapsed time is `term_grace + kill_grace` to
+    // the millisecond. `retirement.rs`'s
+    // `retirement_cont_delivers_pending_term...` reached the same wall and
+    // settled it the same way: assert the REASON the conclusion is out of
+    // reach, not the conclusion.
+    //
+    // And the latch is deliberate, not a defect to route around.
+    // `ah-plugin-host`'s `process::tests::namespace` builds a `hidepid`
+    // `/proc` and asserts exactly it (review item RR4-1): "the walk never
+    // calls such a listing complete -- so a kill is answered 'unconfirmed'
+    // and a retirement is never reported clean under it, EVEN FOR A TREE THAT
+    // DID DIE". A tree cannot be called dead through a listing this process
+    // is not allowed to trust, and the 25 seconds is that rule's price.
+    //
+    // To exercise this by hand, use that pattern and the job built for it --
+    // those tests remount their own namespace's `/proc` and CI runs them in
+    // `sandbox-isolation`, whose prerequisite check verifies
+    // `unshare -Urmn --pid --fork --mount-proc` first. A quick one-off is
+    //
+    //   unshare --user --map-root-user --mount --pid --fork --mount-proc \
+    //     bash -c 'mount -o remount,hidepid=2 /proc; <this test binary>'
+    //
+    // which is how this was pinned on 2026-11-02: plain `/proc` ok three for
+    // three, `hidepid=invisible` 25.0009s / 25.0011s / 25.0023s before this
+    // change and ok at 25.02s after. Whether paying both graces is the right
+    // price on such a host is a question for the containment spec, not a bug;
+    // see `issues/2026-10-13-a-restricted-proc-makes-every-leftover-stop-take-both-grace-periods.org`.
+    if restricted {
+        assert!(
+            started.elapsed() >= escalation.term_grace,
+            "a restricted /proc cannot complete retirement, so the stop should \
+             have run to its deadlines; it took {:?}, probe before the stop: \
+             {probed:?}",
+            started.elapsed()
+        );
+    } else {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?} (term_grace {:?} + kill_grace {:?} = {:?}); \
+             probe before the stop: {probed:?}, /proc restricted: {restricted}",
+            started.elapsed(),
+            escalation.term_grace,
+            escalation.kill_grace,
+            escalation.term_grace + escalation.kill_grace
+        );
+    }
     assert_eq!(child.wait().expect("reap").code(), Some(0));
 }
 
@@ -442,6 +499,40 @@ fn only_processes_in_other_mount_namespaces_are_selected_even_when_non_dumpable(
              in namespaces of its own"
         );
     };
+    // Both assertions below require this process to be able to READ a
+    // non-dumpable process's `/proc/<pid>/stat`: the host must be listed and
+    // uninspectable, the session listed and inspectable. A `/proc` carrying
+    // `hidepid`, an LSM, or a MAC policy may refuse that read, which is
+    // `walk::Probe::Hidden` -- and `Walker` records such a process by leaving
+    // it OUT of the listing and marking the listing `Partial`, exactly as its
+    // module docs say ("a listing that holds one is partial on every
+    // platform"). `find`'s `expect("listed")` would then fire on a premise
+    // that is ABSENT, which reads as a defect in the selection and is not one.
+    //
+    // `living_descendants` drops the `Listing` verdict, so the premise is
+    // checked here per process instead. Measured: both reads succeed on a
+    // NixOS workstation, and on the self-hosted `gpu-server-001` runner this
+    // test fails at `expect("listed")` while the same binary passes locally.
+    if let Some(hidden) = [(host, "host"), (session, "session")]
+        .into_iter()
+        .find(|(pid, _)| !matches!(walk::probe(*pid), walk::Probe::Live(_)))
+        .map(|(_, which)| which)
+    {
+        // SAFETY: kill and reap our own children.
+        unsafe {
+            libc::kill(host, libc::SIGKILL);
+            libc::waitpid(host, std::ptr::null_mut(), 0);
+            libc::kill(session, libc::SIGKILL);
+            libc::waitpid(session, std::ptr::null_mut(), 0);
+        }
+        let reason = format!(
+            "this process may not read a non-dumpable process's /proc entry -- the {hidden} \
+             process probes as hidden rather than live, so it is absent from the listing and \
+             the listing is partial; this test asserts which of two non-dumpable processes is \
+             inspectable, which presupposes both can be listed"
+        );
+        ci_skip_tracker::skip_void!(reason.as_str());
+    }
     let own = MountNamespace::of_this_process().expect("own namespace");
     let tree = ProcessTree::of_this_process();
     let listed = tree.living_descendants();

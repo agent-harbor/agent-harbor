@@ -11,11 +11,13 @@ pub mod account_limits;
 pub mod bindings;
 pub mod channels;
 pub mod cross_agent_messaging;
+pub mod direct_sessions;
 pub mod domain;
 pub mod endpoint;
 pub mod error;
 pub mod execution_profiles;
 pub mod fleet;
+pub mod fleet_servers;
 pub mod link_map;
 pub mod llm_proxy;
 pub mod login_mailboxes;
@@ -23,6 +25,8 @@ pub mod org;
 pub mod recording;
 pub mod redaction;
 pub mod sandbox_jobs;
+pub mod session_lifecycle;
+pub mod session_search;
 pub mod sharing;
 pub mod speculation;
 pub mod sudo;
@@ -32,6 +36,7 @@ pub mod types;
 pub mod validation;
 pub mod workflow;
 pub mod workflow_graph;
+pub mod workflow_run;
 
 pub use account_limits::*;
 pub use ah_domain_types::{
@@ -40,11 +45,13 @@ pub use ah_domain_types::{
 pub use bindings::*;
 pub use channels::*;
 pub use cross_agent_messaging::*;
+pub use direct_sessions::*;
 pub use domain::*;
 pub use endpoint::*;
 pub use error::*;
 pub use execution_profiles::*;
 pub use fleet::*;
+pub use fleet_servers::*;
 pub use link_map::{
     LinkResolution, LinkSpan, LinkTarget, ResolvePathRequest, ResolvePathResponse, SPAN_ACTIVITY,
     SPAN_TERMINAL, SessionLinkSpansEvent,
@@ -57,6 +64,8 @@ pub use login_mailboxes::{
     login_mailbox_problem,
 };
 pub use recording::*;
+pub use session_lifecycle::*;
+pub use session_search::*;
 pub use speculation::*;
 pub use sudo::*;
 pub use switch_os::{
@@ -158,6 +167,8 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             RosterEntry,
             SessionRoster,
             SessionParticipantsResponse,
+            AttachmentRole,
+            SessionAttachment,
             DowngradeParticipantRequest,
             SessionParticipantEvent,
             ContextInjectionTag,
@@ -166,6 +177,9 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionEndOutcome,
             SessionStartedEvent,
             SessionAwaitingInputEvent,
+            SessionAwaitingInputKindEvent,
+            SessionActivityObservationEvent,
+            AwaitingInputKind,
             SessionResumedEvent,
             SessionEndedEvent,
             SessionProxyCredentialRotatedEvent,
@@ -181,6 +195,10 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionAgentQuestionEvent,
             SessionLoginRequiredEvent,
             SessionPriorityChangedEvent,
+            SessionLlmTrafficEvent,
+            SessionLlmTrafficCapReachedEvent,
+            SessionProxySilenceEvent,
+            SessionInvestigationVerdictEvent,
             ah_domain_types::SessionPriority,
             UpdateSessionRequest,
             CacheWarmthState,
@@ -388,6 +406,16 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             KeepSignedInCapability,
             IssuedTokenCapability,
             LoginCapabilitiesResponse,
+            OnboardingMethodKind,
+            OnboardingCredentialKind,
+            OnboardingCustody,
+            OnboardingField,
+            OnboardingMethod,
+            LoginProviderSummary,
+            LoginProvidersResponse,
+            CreateAccountRequest,
+            AccountProbeView,
+            CreateAccountResponse,
             // Fleet shape types
             FleetMode,
             OsRequirement,
@@ -600,6 +628,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             llm_proxy::LlmProxyRegistration,
             llm_proxy::LlmProxyHeldAccount,
             llm_proxy::LlmProxyHeldState,
+            llm_proxy::LlmProxyCustodianHealth,
             // Account limits dashboard (specs/Account-Limits-Dashboard.md) — /api/v1/account-limits/*
             account_limits::AccountLimitsSort,
             account_limits::AccountLimitsQuery,
@@ -637,7 +666,28 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             account_limits::AccountLimitsRefreshFinished,
             account_limits::AccountRefreshAttempt,
             account_limits::AccountLastRefresh,
-            account_limits::AccountLimitsRefreshRecorded
+            account_limits::AccountVaultCredential,
+            account_limits::AccountVaultCredentialHolder,
+            account_limits::AccountVaultCredentialState,
+            account_limits::AccountLimitsRefreshRecorded,
+            account_limits::AccountResetCredits,
+            account_limits::AccountPacing,
+            account_limits::AccountLimitEtas,
+            account_limits::AccountLimitEta,
+            account_limits::AccountFiveHourLimit,
+            account_limits::AccountFiveHourEvidence,
+            account_limits::AccountPlan,
+            account_limits::AccountCredentialFactsUpload,
+            account_limits::AccountLimitsRoster,
+            account_limits::AccountLimitsRosterAccount,
+            account_limits::AccountLimitsDeviceStatus,
+            account_limits::AccountLimitsDeviceCollector,
+            account_limits::AccountLimitsDeviceRefreshing,
+            account_limits::AccountLimitsDeviceRefreshRecord,
+            account_limits::AccountLimitsDeviceStatusUpdated,
+            account_limits::AccountLimitsView,
+            account_limits::AccountLimitsViewQuery,
+            account_limits::AccountLimitsRefreshPushed
         ))
     )]
     struct ApiDoc;

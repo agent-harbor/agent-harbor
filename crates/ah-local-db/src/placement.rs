@@ -247,6 +247,28 @@ const OWNER_SCOPE_PREDICATE: &str = r#"
                            )
 "#;
 
+/// Executor-Enrollment §3.1.1: an executor that holds a live session-scoped
+/// issuance is a per-session VM, never a placement candidate. The enrollment
+/// service never lets one executor id hold live issuances of both scopes, so
+/// this excludes exactly the session VMs. It expects one binding, the org.
+const NOT_A_SESSION_VM_PREDICATE: &str = r#"
+                    AND NOT EXISTS (
+                        SELECT 1 FROM issued_svids x
+                         WHERE x.vm_id = ef.executor_id
+                           AND x.tenant = ?
+                           AND x.revoked_at IS NULL
+                           AND x.scope = 'session'
+                    )
+"#;
+
+/// The candidate side of every scoped enumeration: an executor qualifies for
+/// placement only through an issuance of its organization's fleet, never
+/// through a per-session VM's session-scoped one (Executor-Enrollment
+/// §3.1.1). Appended inside an `issued_svids s` predicate; no bindings.
+const FLEET_SCOPE_PREDICATE: &str = r#"
+                           AND s.scope = 'executor'
+"#;
+
 /// Whether the Fleet Connect M1 (§2.4.5) owner predicate admits `executor_id`
 /// for `requesting_user_id` in `org_id`: the executor has no live
 /// owner-scoped issuance, or one owned by the requesting user, or one widened
@@ -257,7 +279,9 @@ const OWNER_SCOPE_PREDICATE: &str = r#"
 ///
 /// `requesting_user_id = None` admits only executors with no live owner-scoped
 /// issuance: a caller that cannot name a principal cannot borrow someone's
-/// laptop. Runs on `conn`, normally the organization's signed transaction.
+/// laptop. A per-session VM (a live session-scoped issuance) is never
+/// admitted, for anyone (Executor-Enrollment §3.1.1). Runs on `conn`, normally
+/// the organization's signed transaction.
 pub async fn owner_admits_executor_on(
     conn: &mut sqlx::AnyConnection,
     org_id: &str,
@@ -269,6 +293,13 @@ pub async fn owner_admits_executor_on(
         &format!(
             r#"
             SELECT CAST(CASE
+                     WHEN EXISTS (
+                         SELECT 1 FROM issued_svids s
+                          WHERE s.vm_id = ef.executor_id
+                            AND s.tenant = ?
+                            AND s.revoked_at IS NULL
+                            AND s.scope = 'session'
+                     ) THEN 0
                      WHEN NOT EXISTS (
                          SELECT 1 FROM issued_svids s
                           WHERE s.vm_id = ef.executor_id
@@ -292,6 +323,7 @@ pub async fn owner_admits_executor_on(
     let admitted: i64 = sqlx::query(&sql)
         .bind(org_id)
         .bind(org_id)
+        .bind(org_id)
         .bind(requesting_user_id)
         .bind(requesting_user_id)
         .bind(executor_id)
@@ -299,6 +331,128 @@ pub async fn owner_admits_executor_on(
         .await?
         .try_get("admitted")?;
     Ok(admitted == 1)
+}
+
+/// How the managed-host rules of Executor-Enrollment §3.1.1 (K2, decisions
+/// D4 and D6) answer for one executor and one principal
+/// ([`managed_host_admission_on`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedHostAdmission {
+    /// The executor holds no managed-class issuance: a personal, BYO or
+    /// operator executor, placed by the standard rules alone.
+    NotManaged,
+    /// A managed host that may take this principal's work.
+    Admitted,
+    /// A managed host bound to another principal: not a candidate, and not a
+    /// refusal worth reporting (it is someone else's host, like a teammate's
+    /// self-enrolled laptop).
+    OtherPrincipal,
+    /// A managed host that takes nobody's work as it stands.
+    Refused(ManagedHostRefusal),
+}
+
+/// Why a managed host takes no hosted work ([`ManagedHostAdmission::Refused`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ManagedHostRefusal {
+    /// D6: a Windows managed host takes hosted work only while bound to a
+    /// single principal, until the Windows guest runtime exists (K4).
+    WindowsHostNotSinglePrincipal,
+    /// A multi-principal managed host whose session account can become root
+    /// (or may: `unknown`) runs its sessions on the host itself, where any of
+    /// them could read the host's identity and receive another principal's
+    /// work. It must run each session in a guest of its own (D2, K2c).
+    SessionsNotIsolated,
+}
+
+impl ManagedHostRefusal {
+    /// The stable, machine-readable code of the `409` a refused placement
+    /// answers with.
+    pub fn code(self) -> &'static str {
+        match self {
+            ManagedHostRefusal::WindowsHostNotSinglePrincipal => {
+                "managed_windows_host_not_single_principal"
+            }
+            ManagedHostRefusal::SessionsNotIsolated => "managed_host_sessions_not_isolated",
+        }
+    }
+
+    /// One sentence for the refusal's detail.
+    pub fn detail(self) -> &'static str {
+        match self {
+            ManagedHostRefusal::WindowsHostNotSinglePrincipal => {
+                "a Windows managed executor takes hosted work only while it is bound to a single \
+                 principal"
+            }
+            ManagedHostRefusal::SessionsNotIsolated => {
+                "a managed executor that serves more than one principal takes hosted work only \
+                 when each session runs in a guest of its own or its session account cannot \
+                 become root"
+            }
+        }
+    }
+}
+
+/// The managed-host rules of Executor-Enrollment §3.1.1 (K2, decisions D4 and
+/// D6) for `executor_id` of `org_id` and the principal `requesting_user_id`.
+///
+/// They apply only to an executor whose live executor-scoped issuance is
+/// managed-class: the class the platform mints into a managed host's
+/// enrollment token, which no executor can claim and no renewal adds
+/// ([`crate::ManagedExecutorClass`]). Every other executor is
+/// [`ManagedHostAdmission::NotManaged`], placed exactly as before (owner
+/// decision of 2026-10-26: personal, BYO and operator hosts are unaffected).
+/// For a managed host:
+///
+/// - bound to a single principal: that principal's work only (no team
+///   widening applies); anyone else's is [`ManagedHostAdmission::OtherPrincipal`];
+/// - otherwise (multi-principal), on Windows: refused (D6);
+/// - otherwise admitted only when its `Hello` says each session runs in a
+///   guest of its own (`session.shape = guest`) or its session account cannot
+///   become root (`session.root_access = no`). The `Hello` is trusted here
+///   because the issuance is managed-class (D4).
+///
+/// Runs on `conn`, normally the organization's signed transaction.
+pub async fn managed_host_admission_on(
+    conn: &mut sqlx::AnyConnection,
+    org_id: &str,
+    executor_id: &str,
+    requesting_user_id: Option<&str>,
+) -> Result<ManagedHostAdmission> {
+    use ah_domain_types::executor_features::{
+        session_root::{SessionRootAccess, SessionRootReport},
+        session_shape::SessionShape,
+    };
+
+    let Some((class, owner)) =
+        crate::IssuedSvidStore::live_managed_class_on(conn, org_id, executor_id).await?
+    else {
+        return Ok(ManagedHostAdmission::NotManaged);
+    };
+    if class.single_principal {
+        let bound_here = matches!(
+            (owner.as_deref(), requesting_user_id),
+            (Some(owner), Some(user)) if owner == user
+        );
+        return Ok(if bound_here {
+            ManagedHostAdmission::Admitted
+        } else {
+            ManagedHostAdmission::OtherPrincipal
+        });
+    }
+    if class.os == crate::ManagedHostOs::Windows {
+        return Ok(ManagedHostAdmission::Refused(
+            ManagedHostRefusal::WindowsHostNotSinglePrincipal,
+        ));
+    }
+    let features =
+        ExecutorFeaturesStore::list_for_executor_of_org_on(conn, executor_id, org_id).await?;
+    let isolated = SessionShape::from_features(&features) == SessionShape::Guest
+        || SessionRootReport::from_features(&features).access == SessionRootAccess::No;
+    Ok(if isolated {
+        ManagedHostAdmission::Admitted
+    } else {
+        ManagedHostAdmission::Refused(ManagedHostRefusal::SessionsNotIsolated)
+    })
 }
 
 /// Which of the two candidate-enumeration filters a [`PlacementScope`] is being
@@ -667,7 +821,42 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
             std::collections::HashSet::new();
         let mut unmet: Vec<UnmetFeatureReason> = Vec::new();
 
+        // Executor-Enrollment §3.1.1, K2 (D4, D6): a scoped placement names its
+        // organization and principal, and the managed-host rules apply to a
+        // managed-class executor among the candidates.
+        let managed_scope = self.scope.as_ref().map(|scope| match scope {
+            ScopeFilter::Enrollment(scope) | ScopeFilter::OwnerOnly(scope) => scope,
+        });
+
         for executor_id in executor_ids {
+            if let Some(scope) = managed_scope {
+                match managed_host_admission_on(
+                    conn,
+                    &scope.org_id,
+                    &executor_id,
+                    scope.requesting_user_id.as_deref(),
+                )
+                .await?
+                {
+                    ManagedHostAdmission::NotManaged | ManagedHostAdmission::Admitted => {}
+                    ManagedHostAdmission::OtherPrincipal => continue,
+                    ManagedHostAdmission::Refused(refusal) => {
+                        let reason = UnmetFeatureReason {
+                            name: FeatureName::new(
+                                ah_domain_types::executor_features::session_shape::FEATURE,
+                            )
+                            .expect("`session.shape` is a well-formed feature name"),
+                            reason: format!("{}: {}", refusal.code(), refusal.detail()),
+                        };
+                        if unmet_seen
+                            .insert((reason.name.as_str().to_string(), reason.reason.clone()))
+                        {
+                            unmet.push(reason);
+                        }
+                        continue;
+                    }
+                }
+            }
             let advertised =
                 ExecutorFeaturesStore::list_for_executor_on(conn, &executor_id).await?;
             let mut rejected = false;
@@ -833,7 +1022,7 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
                         r#"
                     SELECT DISTINCT ef.executor_id
                     FROM executor_features ef
-                    WHERE NOT EXISTS (
+                    WHERE (NOT EXISTS (
                         SELECT 1 FROM issued_svids s
                          WHERE s.vm_id = ef.executor_id
                            AND s.tenant = ?
@@ -846,7 +1035,8 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
                            AND s.tenant = ?
                            AND s.revoked_at IS NULL
                            {OWNER_SCOPE_PREDICATE}
-                    )
+                    ))
+                    {NOT_A_SESSION_VM_PREDICATE}
                     ORDER BY ef.executor_id ASC
                     "#
                     ),
@@ -856,6 +1046,7 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
                     .bind(org_id)
                     .bind(requesting_user_id.as_deref())
                     .bind(requesting_user_id.as_deref())
+                    .bind(org_id)
                     .fetch_all(&mut *conn)
                     .await?
             }
@@ -877,6 +1068,7 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
                          WHERE s.vm_id = ef.executor_id
                            AND s.tenant = ?
                            AND s.revoked_at IS NULL
+                           {FLEET_SCOPE_PREDICATE}
                            {OWNER_SCOPE_PREDICATE}
                     )
                     ORDER BY ef.executor_id ASC
@@ -909,6 +1101,7 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
                          WHERE s.vm_id = ef.executor_id
                            AND s.tenant = ?
                            AND s.revoked_at IS NULL
+                           {FLEET_SCOPE_PREDICATE}
                            AND (
                                 s.team_id IS NULL
                              OR s.team_id = ?

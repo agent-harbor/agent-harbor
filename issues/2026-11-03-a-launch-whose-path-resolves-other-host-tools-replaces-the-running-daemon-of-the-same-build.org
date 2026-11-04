@@ -1,0 +1,127 @@
+#+TITLE: An ah launch whose PATH resolves other host tools replaces the running daemon of the same build, with no upgrade involved
+
+* Issue
+  :PROPERTIES:
+  :status: open (fix planned: Live-Upgrades LU-M2, deliverable "OD-18 ... strict clients accept runtime-tool drift from the current daemon")
+  :recorded: 2026-11-03
+  :observed_in: the =ah= of m4's Home Manager profile, /nix/store/rz07dyfq3rgxdkrvllyxywscmzkzwib5-agent-harbor-cli-0.6.16 (=ah 0.6.16-dev (channel release)=, dotfiles pin agent-harbor 7611e7b66); the code path is unchanged on agents @ 920d89043
+  :area: crates/ah-cli/src/daemon/mod.rs (payload_version_for_executable, daemon_runtime_tool_fingerprint), crates/ah-cli/src/rest_cli.rs (local_daemon_ensure_options, LocalDaemonEnsureMode::Strict), crates/ah-server/src/client.rs (ensure_daemon_running_after_lock, payload_version_matches)
+  :related: [[file:2026-11-03-first-launch-after-a-hot-upgrade-replaces-the-upgraded-daemon.org][2026-11-03-first-launch-after-a-hot-upgrade-replaces-the-upgraded-daemon]] (its "Remaining gap"), [[file:2026-10-31-a-daemon-restart-marks-a-running-interactive-session-stopped.org][2026-10-31-a-daemon-restart-marks-a-running-interactive-session-stopped]]
+  :END:
+
+* Observed
+
+  On m4 (macOS) the per-user daemon, pid 89162, had run since 12:13:49
+  local. At 21:52:40 local (19:52:40Z) an =ah claude= launch from another
+  agent session's shell (session =34f76fbe-21c8-43e3-bf42-f144b04efdae=,
+  working directory =/Users/zahary/fc11-work=) terminated it and started
+  pid 34607. Both are the *same* executable: same store path, device, inode,
+  size and mtime in the identity. The only difference in the two payload
+  identities is one host tool on =PATH=:
+
+  #+begin_example
+  pid_version      = 0.6.16-dev|bin:/nix/store/rz07dyfq…-agent-harbor-cli-0.6.16/bin/.ah-wrapped:16777232:326164773:182748112:1:0|runtime-tools:…,devcontainer=…,docker=/Applications/Docker.app/Contents/Resources/bin/docker,genisoimage=<missing>,…
+  expected_version = 0.6.16-dev|bin:/nix/store/rz07dyfq…-agent-harbor-cli-0.6.16/bin/.ah-wrapped:16777232:326164773:182748112:1:0|runtime-tools:…,devcontainer=…,docker=<missing>,genisoimage=<missing>,…
+  #+end_example
+
+  =~/Library/Logs/agent-harbor.log=:
+
+  #+begin_example
+  2026-11-03T19:52:40.327415Z  INFO ah_cli::live_anti_halting: … session_id="34f76fbe-21c8-43e3-bf42-f144b04efdae" …
+  2026-11-03T19:52:40.352377Z  WARN ah_server::client: live daemon PID file belongs to a different payload version; terminating and respawning daemon pid=89162 pid_version=<above> expected_version=<above> path=/Users/zahary/Library/Application Support/agent-harbor/server.pid
+  2026-11-03T19:52:40.367771Z  WARN ah_tui::recorder_control_link: recorder control link lost; reconnecting session_id=a3c4c41f-da31-4391-80e2-c2997c035c6f
+  2026-11-03T19:52:41.072956Z  INFO ah_tui::recorder_control_link: recorder control link re-established session_id=a3c4c41f-da31-4391-80e2-c2997c035c6f
+  #+end_example
+
+  =~/Library/Logs/daemon.log= (the old daemon's shutdown and the new one's
+  startup):
+
+  #+begin_example
+  2026-11-03T19:52:40.353625Z  INFO ah_cli::daemon::runtime: received shutdown signal; exiting daemon signal="SIGTERM"
+  2026-11-03T19:52:40.362942Z  INFO ah_cli::daemon::shutdown: daemon shutdown sequence complete; tearing the runtime down elapsed_ms=9
+  2026-11-03T19:52:40.472591Z  INFO ah_cli::daemon::runtime: marked stale persisted running sessions as stopped before publishing daemon REST endpoint stopped_sessions=1
+  2026-11-03T19:52:40.722829Z  INFO ah_cli::daemon::runtime: daemon PID file written path=/Users/zahary/Library/Application Support/agent-harbor/server.pid pid=34607
+  #+end_example
+
+  Effect on running work: the live recorder of session =a3c4c41f= (pid
+  55879, an =ah claude= running since 2026-11-02 17:35 local) lost its
+  control link to the daemon for 0.7 s and reconnected. The one session the
+  new daemon marked =stopped= was =bb13f30c-cb95-4108-8078-f14dcfc013ad=
+  (=ended_at 2026-11-03T19:52:40.448Z= in =daemon.sqlite=); no recorder for
+  it was running afterwards, so it was probably already gone (inferred from
+  the process list, not measured at 19:52). Every client connected to the
+  daemon was cut off, and the daemon's in-memory state (account-limits
+  scheduler, fleet pool, upstream reverse stream) was rebuilt from scratch.
+
+  The new daemon is stamped with the *launching shell's* identity
+  (=AH_DAEMON_PAYLOAD_VERSION=, computed by the client) and inherits its
+  =PATH=. So the next strict launch from a shell that does find Docker
+  replaces it again: two kinds of shell on one host churn the shared daemon
+  on every alternation.
+
+** Cause
+
+  =payload_version_for_executable= appends =daemon_runtime_tool_fingerprint=:
+  =which= of qemu, docker, podman, ssh, tart, limactl, … resolved on the
+  *client's* =PATH=. Every =ah <agent>= launch ensures the daemon through
+  =local_daemon_ensure_options(LocalDaemonEnsureMode::Strict)=, i.e.
+  =PayloadVersionMatch::Exact=, so =ensure_daemon_running_after_lock=
+  terminates any live daemon whose =version= differs in any byte, including
+  only the tool list. =PayloadVersionMatch::AllowRuntimeToolDrift= exists in
+  =client.rs= but no production caller uses it. Agent sessions routinely run
+  with a different =PATH= from the person's login shell (a sandbox or
+  supervised command tree, a dev shell, a tmux pane started before Docker
+  Desktop installed its CLI link), so this is reached in ordinary use, not
+  only after an upgrade.
+
+* Expected
+
+  - specs/Live-Upgrades.md § Daemon identity (LU-M1) and OD-18 (decided
+    2026-11-03, option (c)): "a strict client accepts runtime-tool drift
+    (=PayloadVersionMatch::AllowRuntimeToolDrift=) from a daemon that is the
+    current activation … and logs the drift instead of replacing the daemon."
+  - specs/Live-Upgrades.md § Daemon replacement (LU-M2): "A client never
+    replaces the current daemon."
+  - specs/Daemon-Hot-Upgrades.md § Goals: the daemon changes while sessions
+    continue. A launch of the very same build must not restart it at all.
+
+  The existing issue
+  =2026-11-03-first-launch-after-a-hot-upgrade-replaces-the-upgraded-daemon=
+  records the PATH part as a "Remaining gap" only for a hand-over successor
+  started by an activation hook. This occurrence shows the gap needs no
+  upgrade: any two shells with different tools on =PATH= trigger it.
+
+* Evidence
+
+  - m4, =~/Library/Logs/agent-harbor.log= lines at 2026-11-03T19:52:40Z
+    (quoted above; =grep 'different payload version'= lists earlier
+    replacements on the same host, of which 2026-11-02T15:35:30Z and
+    2026-11-03T10:13:48Z were real binary changes).
+  - m4, =~/Library/Logs/daemon.log= 2026-11-03T19:52:40Z (quoted above).
+  - =ps -o pid,lstart,command -p 34607=: started =Tue Nov 3 21:52:40 2026=,
+    =/nix/store/rz07dyfq…/bin/.ah-wrapped --log-file …/daemon.log server start --acp-uds …/acp.sock --no-access-point-loop=
+    (the =rest_cli= spawn recipe).
+  - =sqlite3 -readonly daemon.sqlite "select id,status,started_at,ended_at from sessions where ended_at like '2026-11-03T19:52%'"=.
+  - Reproduction (not run here, to avoid disturbing m4's sessions): start the
+    daemon from a shell whose =PATH= finds =docker=, then run any
+    =ah <agent>= from =env PATH=<the same PATH without Docker's directory>=;
+    the daemon pid changes.
+
+* Suggested direction
+
+  The decided OD-18 fix covers it: strict clients use
+  =AllowRuntimeToolDrift= against the current daemon and log the drift.
+  Its LU-M2 regression test =strict_client_tolerates_tool_drift_from_the_current_daemon=
+  should cover the no-upgrade case too: same executable, a daemon started
+  with one =PATH=, a strict launch with another, and the same daemon pid
+  afterwards. The trade-off: a daemon whose =PATH= truly lacks a tool a launch
+  needs (e.g. QEMU for a VM session) is then kept; that launch should fail
+  naming the missing tool rather than silently replacing the daemon.
+
+* Related
+
+  Recorded under the operator's rule that every disruption of running
+  sessions is an issue (dotfiles docs/main-manager.md C8, "Smooth upgrades").
+  It was noticed during BPP-M3 review
+  (milestones/2026-11-02-Background-Process-Packaging.milestones.org); that
+  work ran no =ah= command.

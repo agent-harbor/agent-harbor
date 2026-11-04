@@ -76,7 +76,7 @@ Local Mode persists metadata in an embedded SQLite database (`state.db`) located
   - `tasks`: Task definitions, status, targets, and spend ceilings.
   - `sessions`: Session instances, execution handles, and liveness states (`Live`, `Dormant`, `Resuming`).
   - `recordings_index`: Catalog of session recording files, event counts, byte sizes, and timestamps.
-  - `chat_sessions`, `chat_blind_index`, `chat_fts_snapshots`, `chat_backfill_cursors`, `chat_history_meta`: Unified encrypted session & chat history store (`zstd` + key-committing AEAD payloads and HMAC-SHA-256 blind token/trigram index) covering both coding sessions (`session_kind = 'coding'`) and interactive/backfilled chat sessions (`session_kind = 'chat'`; see [`Encrypted-Chat-History-Database.md`](Encrypted-Chat-History-Database.md)).
+  - `history.sqlite` (`conversations` with its `conversations_words`/`conversations_subs` FTS5 indexes, `history_sync_cursors`): the unified encrypted session & chat history store, a separate SQLCipher page-encrypted database beside `daemon.sqlite` (SDS3). Every page, including the FTS5 shadow tables and the WAL, is encrypted; payloads stay `zstd`-compressed. SQLite FTS5 (`unicode61` words, `trigram` substrings, `bm25()` with a title weight) replaces the former `chat_blind_index` and in-memory BM25 snapshot. It covers both coding sessions (`session_kind = 'coding'`) and interactive/backfilled chat sessions (`session_kind = 'chat'`; see [`Encrypted-Chat-History-Database.md`](Encrypted-Chat-History-Database.md)). `daemon.sqlite` itself is SQLCipher-encrypted with a separate daemon key.
   - `credentials`: Local encrypted credentials and API tokens.
   - `suggestions`: Pending and resolved agent suggestions and human answers.
 

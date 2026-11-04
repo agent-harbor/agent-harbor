@@ -838,6 +838,23 @@ fn validate_custody(request: &LlmProxyRegistrationRequest) -> ServerResult<()> {
             return bad("vault_fingerprint must be 64 lowercase hexadecimal characters");
         }
     }
+    // Decisions Q75 and Q86: states from fixed lists, nothing else.
+    if let Some(custodian) = &request.custodian {
+        if !["fresh", "stale", "missing"].contains(&custodian.limit_view.as_str()) {
+            return bad("custodian.limit_view must be fresh, stale or missing");
+        }
+        if !["ok", "stale", "failing", "never"].contains(&custodian.custodian_sync.as_str()) {
+            return bad("custodian.custodian_sync must be ok, stale, failing or never");
+        }
+        if custodian.limit_view_note.as_deref().is_some_and(|note| {
+            !["written", "no_sync_server", "sync_server_unreachable"].contains(&note)
+        }) {
+            return bad(
+                "custodian.limit_view_note must be written, no_sync_server or \
+                 sync_server_unreachable",
+            );
+        }
+    }
     if request.held_accounts.is_empty() {
         return Ok(());
     }
@@ -873,12 +890,15 @@ struct StoredCustody {
     vault_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     held_accounts: Vec<LlmProxyHeldAccount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    custodian: Option<ah_rest_api_contract::LlmProxyCustodianHealth>,
 }
 
 fn custody_json(request: &LlmProxyRegistrationRequest) -> ServerResult<Option<String>> {
     if request.vault_device.is_none()
         && request.vault_fingerprint.is_none()
         && request.held_accounts.is_empty()
+        && request.custodian.is_none()
     {
         return Ok(None);
     }
@@ -886,6 +906,7 @@ fn custody_json(request: &LlmProxyRegistrationRequest) -> ServerResult<Option<St
         vault_device: request.vault_device.clone(),
         vault_fingerprint: request.vault_fingerprint.clone(),
         held_accounts: request.held_accounts.clone(),
+        custodian: request.custodian.clone(),
     })
     .map(Some)
     .map_err(|error| ServerError::Internal(format!("serialize registration custody: {error}")))
@@ -929,6 +950,7 @@ fn registration_of(row: ProxyRegistrationRow) -> ServerResult<LlmProxyRegistrati
         vault_device: custody.vault_device,
         vault_fingerprint: custody.vault_fingerprint,
         held_accounts: custody.held_accounts,
+        custodian: custody.custodian,
     })
 }
 
@@ -1143,6 +1165,7 @@ mod tests {
             vault_device: None,
             vault_fingerprint: None,
             held_accounts: Vec::new(),
+            custodian: None,
         }
     }
 
@@ -1220,6 +1243,48 @@ mod tests {
             .map(|index| held("codex", &format!("a{index}"), device))
             .collect();
         assert!(validate_registration(&too_many).is_err());
+    }
+
+    /// Decisions Q75 and Q86: the custodian's health is stored and read
+    /// back; a state outside its list is refused.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn custodian_health_is_validated_and_stored() {
+        let sha = "a".repeat(64);
+        let health = |view: &str, sync: &str, note: Option<&str>| {
+            let mut request = registration("https://proxy.example.com", &sha, &["chatgpt.com"]);
+            request.vault_device = Some("0a1b2c3d4e5f60718293a4b5c6d7e8f9".into());
+            request.vault_fingerprint = Some("b".repeat(64));
+            request.custodian = Some(ah_rest_api_contract::LlmProxyCustodianHealth {
+                limit_view: view.into(),
+                limit_view_written_at: Some(Utc::now()),
+                limit_view_note: note.map(str::to_string),
+                custodian_sync: sync.into(),
+                custodian_sync_succeeded_at: None,
+            });
+            request
+        };
+        let good = health("stale", "failing", Some("sync_server_unreachable"));
+        assert!(validate_registration(&good).is_ok());
+        let row = ProxyRegistrationRow {
+            org_id: "org".into(),
+            url: good.url.clone(),
+            ca_sha256: sha.clone(),
+            not_after: rfc3339(&good.not_after),
+            rotated_at: rfc3339(&good.rotated_at),
+            name_constraints: serde_json::to_string(&good.name_constraints).unwrap(),
+            service_token_id: "svc".into(),
+            updated_at: 0,
+            custody: custody_json(&good).unwrap(),
+        };
+        assert_eq!(registration_of(row).unwrap().custodian, good.custodian);
+        for bad in [
+            health("old", "ok", None),
+            health("fresh", "fine", None),
+            health("fresh", "ok", Some("anything")),
+        ] {
+            assert!(validate_registration(&bad).is_err(), "{:?}", bad.custodian);
+        }
     }
 
     #[test]
