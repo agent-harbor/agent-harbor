@@ -322,11 +322,13 @@
 
 ** M9: Electron Health page with fix buttons (HLTH-AREQ3)
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: GA8
    :END:
 
-   Proposed, unclaimed (recommended owner: the GUI/Electron owner). Design, data
+   Proposed, unclaimed (recommended owner: the GUI/Electron owner). Work in
+   progress on branch =credential-acquisition= (uncommitted until reviewed; not
+   pushed; =origin/agents= not merged). Design, data
    source decision, fix states and accessibility:
    [[file:../specs/Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]] § "Health Page"; the check registry and fix actions it calls
    are [[file:../specs/CLI/repo.md][CLI/repo.md]] § "Check registry and issues" (milestones GA8 and GA7 in
@@ -334,25 +336,37 @@
    [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]] § "Health Page (Electron only)".
 
 *** Deliverables
-    - [ ] A local renderer window (not a WebUI route) with its own preload, opened from the application menu and the tray.
-    - [ ] Main process: runs =ah health --checks all --json= through an injectable command runner, validates =schemaVersion: 1=, drops unknown fields, caps strings, sends the renderer only the allow-listed fields.
-    - [ ] Fix buttons by issue id; the main process resolves the argv from its own last validated reply and allows only =fix-accessibility=, =fix-screen-recording=, =fix-proxy-trust=, =fix-daemon=; runs with =--json --yes=; 120 s timeout and kill.
-    - [ ] States idle, running, succeeded, needs-user-action, failed; re-check of the issue's check after a fix, on focus and on demand; the synthetic issue when =ah= cannot be run.
-    - [ ] Accessibility: landmark, real list, accessible names, one polite live region, focus management, keyboard operation, AA contrast in both themes, reduced motion.
+    - [ ] A local renderer window (not a WebUI route) with its own preload, opened from the application menu and the tray. Window, preload and the menu item are in; the tray entry is NOT (see gaps).
+    - [X] Main process: runs =ah health --checks all --json= through an injectable command runner, validates =schemaVersion: 1=, drops unknown fields, caps strings, sends the renderer only the allow-listed fields.
+    - [X] Fix buttons by issue id; the main process resolves the argv from its own last validated reply and allows only =fix-accessibility=, =fix-screen-recording=, =fix-proxy-trust=, =fix-daemon=; runs with =--json --yes=; 120 s timeout and kill.
+    - [X] States idle, running, succeeded, needs-user-action, failed; re-check of the issue's check after a fix, on focus and on demand; the synthetic issue when =ah= cannot be run.
+    - [ ] Accessibility: landmark, real list, accessible names, one polite live region, focus management, keyboard operation, reduced motion are in place; AA contrast in both themes is reasoned, not measured, and the keyboard and axe checks are NEEDS-LIVE.
+
+*** Review gaps (2026-11-04, review of the uncommitted work)
+    - Tray entry missing: =createTray= (=src/main/tray.ts=) is not called from this app's main process, so the page is reachable from the menu only. Spec asks for both.
+    - Copy command: shown only for a remedy that quotes an =ah= command in backticks. Spec asks for it on every issue with no fix.
+    - Open System Settings: shown only for the Accessibility and Screen Recording fixes.
+    - =fix-daemon= stops a running daemon and runs with =--yes= on the click alone (spec: the click is the confirmation). Confirm that is intended before this ships.
+    - Issue ids are checked against a pattern but not redacted. A secret-shaped id would reach the renderer's data attributes. Registry ids do not carry secrets today.
+    - The IPC sender check (only the Health window may call the three handlers) has no unit test; it needs the e2e spec, which has not run.
+    - The menu item has no unit test; the e2e spec opens it.
+    - The Solid component (=health-page.tsx=) has no unit test; the renderer tests cover the view model only.
+    - Contrast reasoned, not measured.
+    - Unrelated: =background-process-problems.test.ts= "a script that aborts itself records SIGABRT" failed once in three repeats on this branch. That file is not changed here.
 
 *** Verification
     - test_name: health page renders every fix state
-      file: electron-app/src/renderer/health/__tests__/health-page.test.tsx
-      description: Planned. Component tests with a fake bridge (justified in the header: the real bridge needs a spawned ah) over idle, running, succeeded, needs-user-action, failed and the empty state.
-      status: pending
+      file: electron-app/src/renderer/health/__tests__/health-page.test.ts
+      description: Done (21 pass). View-model tests (health-view.ts) over idle, running, succeeded, needs-user-action, failed and the empty state, the accessible names and the single live region. Not component (.tsx) tests: the Solid component is exercised only by the e2e spec below.
+      status: done
     - test_name: health main process contract
       file: electron-app/src/main/__tests__/health.test.ts
-      description: Planned. Injected command runner: action allow-list, field filtering, timeout and kill, invalid JSON, missing binary, hostile fixture with secret-shaped values never reaching the renderer.
-      status: pending
+      description: Done (32 pass). Injected command runner: action allow-list, argv must name the issue's own action, field filtering, timeout and kill, invalid JSON, missing binary, hostile fixture with secret-shaped values never reaching the renderer, short paths redacted. Plus health-command-runner.test.ts (4 pass): a real child process for the stdout cap, stderr discard, SIGKILL and spawn errors.
+      status: done
     - test_name: health page works without a daemon
       file: electron-app/tests/health-page.spec.ts
-      description: Planned. Playwright against a fake ah script printing fixtures (daemon stopped, daemon of another build, grant missing, daemon-not-eligible); axe pass and a keyboard-only run.
-      status: pending
+      description: Written, not run (needs a display and built bundles). Three tests: daemon mismatch and unreachable list their issues with a fix button; a keyboard fix with a polite announcement; an axe pass. The IPC sender check is not covered by any test yet.
+      status: needs-live
     - NEEDS-LIVE: the packaged app on a Mac raises the real prompt through the fix button and the entry listed is "Agent Harbor".
 
 *** Key Source Files
