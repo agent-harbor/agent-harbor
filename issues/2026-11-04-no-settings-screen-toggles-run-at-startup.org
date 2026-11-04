@@ -1,0 +1,65 @@
+#+TITLE: No settings screen can change "run at startup" after onboarding; only the CLI can
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-04
+  :observed_in: agent-harbor @ autostart-knob (on agents 856566ebe); code read, not reproduced in a running GUI
+  :area: electron-app/src/renderer, webui/app, crates/ah-tui, crates/ah-rest-server/src/handlers/onboard.rs
+  :labels: code-read
+  :END:
+
+* Observed
+
+  The run-at-startup setting (=daemon.autostart=) can be changed after
+  onboarding only with =ah server autostart enable|disable=. No settings
+  screen in the Electron app, the WebUI or the TUI offers it:
+
+  - In =electron-app/src/renderer= the only screen that switches it is the
+    onboarding wizard's =onboarding/run-modes-screen.tsx=. The other
+    renderer page is =health/health-page.tsx=, which has no mode controls.
+  - No source under =webui/= calls =/api/onboard/modes= or mentions the
+    resident modes.
+  - =crates/ah-tui/src= has no reference to =autostart= or =ResidentMode=.
+    The TUI switches it only in the =ah onboard= wizard
+    (=crates/ah-cli/src/onboard/wizard.rs=).
+
+  The backend a settings screen would call exists:
+  =POST /api/onboard/modes= (=crates/ah-rest-server/src/handlers/onboard.rs=)
+  and =CliOnboardingBackend::set_mode=, which runs the same code as
+  =ah server autostart=.
+
+* Expected
+
+  The product owner's decision of 2026-11-04 says the user can enable the
+  run-at-startup option "from the config screens or from the command line",
+  and can change it at any time. specs/Auto-Daemonization.md § "Toggling
+  afterwards" says both modes are switchable at any time "from the GUI
+  settings, the TUI, or the CLI — the CLI being the contract the other two
+  call". specs/User-Onboarding.md § "Step 3: How Agent Harbor Runs on This
+  Computer" promises, in the wizard's own footer, "You can change both of
+  these later in Settings."
+
+* Evidence
+
+  Inferred from code reading. The checks were =grep -rliE
+  "autostart|run at startup|onboard/modes" electron-app/src webui=, which
+  matched only the onboarding-wizard files and the unrelated
+  =webui.autoStart= key, and =grep -rliE "autostart|ResidentMode"
+  crates/ah-tui/src=, which matched nothing. No GUI build was run.
+
+* Suggested direction
+
+  Add a "Run at startup" toggle (and its sibling "Let me start tasks on this
+  computer from anywhere") to the GUI settings and to the TUI. Each should
+  call =POST /api/onboard/modes= or =ah server autostart=. Each should render
+  =mode_status= as onboarding does: disabled with its reason when
+  unavailable, and showing the installer from =managed_by= when the unit is
+  not AH's. An end-to-end test should switch it from the settings screen and
+  assert =daemon.autostart= and =ah server autostart status=.
+
+* Related
+
+  - specs/Auto-Daemonization.md § "Toggling afterwards"
+  - specs/User-Onboarding.md § "Step 3: How Agent Harbor Runs on This Computer"
+  - specs/CLI/server.md § "ah server autostart / ah server remote-tasks"
