@@ -4377,7 +4377,8 @@ left a choice open, it was made so:
   applied to connection establishment only
   ([Self-Hosted-Fleet.md §3.10](Self-Hosted-Fleet.md#oq-sf1)). Both are the
   defaults AL49 already takes, and the connect-only reading is the one
-  described here, so nothing changes.
+  described here, so nothing changes. The cap applies to multi-address
+  entries only (see "Known limits" below).
 - **What moves on.** A transport failure (connection refused, connect
   timeout, TLS, a connection broken before the answer) and a `421` move on to
   the next address. An attempt that runs into the deadline ends the walk
@@ -4469,9 +4470,9 @@ left a choice open, it was made so:
     for OQ-SF2, which the operator decided on 2026-11-04 as the cap on
     connection establishment only. A single-address entry keeps the connect
     bound it had before AL49 (5 s, within the deadline). Self-Hosted-Fleet
-    §3.10 now reads the decided cap as bounding a single-address entry's one
-    connection too; the two disagree for a single-address hub (1 s against
-    AL49's 5 s), and reconciling them is open, not decided by this spec.
+    §3.10 scopes the cap to multi-address entries. Decided (operator,
+    2026-11-04): a single-address entry keeps its 5 s connect timeout, which
+    is what AL49 built, so no code changes.
   - A stored `ah login` session is renewed at the server it was issued by,
     the entry's `url`. While `url` is down, an expired session cannot be
     renewed and the reader reports `refused`. The catalog entry's API key,

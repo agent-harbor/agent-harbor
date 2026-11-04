@@ -2574,10 +2574,9 @@
       the resolver's defaults, so either answer changes =ah-config-types= alone.
       *Decided (operator, 2026-11-04):* OQ-SF1 60 s and OQ-SF2 1000 ms, applied to connection
       establishment only: the resolver's defaults and AL49's connect-only reading, so nothing
-      changes. One scope difference stays open: Self-Hosted-Fleet §3.10 now reads the cap as
-      bounding a single-address entry's one connection too, while AL49 keeps that entry's 5 s
-      connect bound (AL40's); reconciling the two is recorded in spec § "As implemented (AL49)",
-      "Known limits", and is not decided here.
+      changes. The cap applies to multi-address entries only. Decided (operator, 2026-11-04):
+      a single-address entry (no =fallback_urls=) keeps its 5 s connect timeout (AL40's), which
+      is what AL49 built, so no code changes.
 
     The integration design, as specified:
     - *Deadline.* Each read's =hub-timeout= is the deadline the resolver walks under. The

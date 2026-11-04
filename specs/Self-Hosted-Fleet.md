@@ -1043,7 +1043,7 @@ proxy and the home hub, because it travels off the home network. Its entry lists
   1000 ms is ample for a connection on a LAN or a NetBird tunnel; it bounds
   how long a dropped route costs each walk.
   Scope: the cap applies to multi-address entries only. A single-address entry
-  (no `fallback_urls`) keeps its existing connect timeout; the 1000 ms cap is not
+  (no `fallback_urls`) keeps its existing 5 s connect timeout; the 1000 ms cap is not
   applied to it. Decided by the operator on 2026-11-04.
 - <a id="oq-sf3"></a>**OQ-SF3 (operator):** the daemon pool's connect deadline,
   default 3 s, the budget of one walk over a catalog entry's addresses. The
