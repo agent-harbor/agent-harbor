@@ -37,6 +37,7 @@ import { registerGlobalShortcuts, unregisterGlobalShortcuts } from './shortcuts'
 import {
   parseAgentHarborUrl,
   getWebuiRoute,
+  isPortalLink,
   ACCOUNT_LIMITS_ROUTE,
   PROTOCOL_SCHEME,
   type TaskUrlAction,
@@ -729,8 +730,15 @@ function handleDeepLink(url: string): void {
   const result = parseAgentHarborUrl(url);
   if (!result.success) {
     // Unknown and malformed links open nothing (Handling-AH-URL-Scheme.md
-    // "Reject unknown hosts/components"); the window keeps its view.
-    console.error(`[main] Invalid deep link URL: ${result.error}`);
+    // "Reject unknown hosts/components"); the window keeps its view. A refused
+    // portal link tells the user why (AUL-AREQ1); the notice text is fixed, so
+    // it never echoes the link's own text.
+    console.error(`[main] Invalid deep link URL (${result.code}): ${result.error}`);
+    if (isPortalLink(url)) {
+      showLinkNotice(
+        'Agent Harbor did not open that link. Portal links name one page, for example portal/account-limits.',
+      );
+    }
     return;
   }
 
@@ -739,9 +747,24 @@ function handleDeepLink(url: string): void {
     console.log('[main] TUI launch requested (not yet implemented)');
   }
 
+  // A link that asked for the TUI opens in the app with a notice (AUL-AREQ2,
+  // fail-soft). The notice is shown, never dropped.
+  if (result.notice) {
+    console.log(`[main] Deep link opened in ${result.surface} instead: ${result.notice.message}`);
+    showLinkNotice(result.notice.message);
+  }
+
   const route = getWebuiRoute(result.action);
   console.log(`[main] Parsed deep link -> route: ${route}`);
   navigateToRoute(route);
+}
+
+/** Tell the user about a link event (a fallback or a refusal). */
+function showLinkNotice(body: string): void {
+  const outcome = showNotification({ title: 'Agent Harbor', body });
+  if (!outcome.success) {
+    console.warn(`[main] Could not show link notice: ${outcome.error}`);
+  }
 }
 
 // Test native addon functionality on startup (skip verbose logging in automation mode)
