@@ -2043,9 +2043,13 @@ and it is unrelated to `/portal/usage` (Agent Harbor's own billing usage).
   the server's clock, re-based on every list and SSE event. The bar is colored by
   status (ok, warning, limited, unknown) and the percentage is always written
   beside it. A **held** window reads "limited until 14:05 (in 22m)". A
-  **rolled-over** window shows "reset 14:05 — not observed since" with a dashed,
-  empty bar and "0% (presumed)"; the page applies that transition itself when a
-  reset passes while it is open. A **credits** window shows its balance
+  **rolled-over** window (its reset passed since it was last read) shows its
+  reset only: the dense table's cell reads "reset at 14:05" (named "5h limit
+  reset at 14:05; not read since"), with no bar, marker, share or ETA, and the
+  row detail "reset 14:05 — not observed since" with no share and no meter
+  (Account-Limits-Dashboard.md § Staleness and presumed resets, AL51); the page
+  applies that transition itself when a reset passes while it is open. The
+  account's availability and the orders still read the window as freshly reset. A **credits** window shows its balance
   (`50.00 credits`, `12.50 USD`, `unlimited`), never a percentage.
 - **Availability badge.** "Available now", "Available now (stale)",
   "Available in 22m", or "Unknown (signed out / no observations yet / …)".
