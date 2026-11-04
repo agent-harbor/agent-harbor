@@ -1,0 +1,64 @@
+#+TITLE: An =ah <agent>= launcher's main thread spins a whole core for days while its agent sits idle at its prompt
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-04
+  :observed_in: agent-harbor @ ah 0.6.16-dev (channel release, /nix/store/rzz4gqzpvbc2s8wx6sgf55i5fn7w3zfq-agent-harbor-cli-0.6.16)
+  :area: crates/ah-cli (direct launchers), crates/ah-tui/src/record.rs (live recorder event loop)
+  :END:
+
+* Observed
+  On nixos-ci-bare-003 (32 cores, load average 211-261 on 2026-11-04), five
+  =ah claude --no-sandbox --working-copy in-place --fs-snapshots disable
+  --home-isolation host= processes started by =ai --ah-lite= each used
+  91-95 % of a core continuously. All five were started on 2026-11-02
+  between 08:55 and 08:58 and had accumulated over two days of CPU time each
+  (=ps= TIME 2-00:54:00 to 2-02:48:29 after 53.5 h). Their agents were idle
+  at the Claude Code prompt: the tmux windows (=ro-anywhere@main-manager=,
+  =fleet-creds-proxy@agent-upgrades=, =fleet-creds-holder@agent-upgrades=,
+  =rpi2-infra@rpi2-addon-mgr=, =m-workspace@main-manager=) showed a finished
+  turn ("✻ Worked for 28s · done 9:00 AM") and an empty input box.
+
+  In one of them (pid 3632380) the load is a single thread:
+
+  #+begin_example
+    PID     S  %CPU  TIME+    COMMAND
+  3632382   R  88.8  50,25    ah-main
+  3633501   S   4.9  20:11.28 ah-main
+  Threads: 76
+  voluntary_ctxt_switches: 23 (unchanged over 2 s)
+  #+end_example
+
+  The thread stays runnable without blocking. That is consistent with a busy
+  loop rather than work. This is an inference: no profile was taken.
+
+  It is not plain session age. Other launchers on the same host, 6 to 43.5 h
+  old, used 0-18 % (a 43.5 h one 3.2 %, a 16.1 h one 17.2 %).
+
+* Expected
+  Not specified as a numeric budget. Proposed: a launcher whose agent is idle
+  at its prompt, with no terminal output and no input, should block on its
+  event sources and use no measurable CPU. A launcher that cannot make
+  progress should report a fault (specs/Agent-Session-Supervision.md),
+  not spin.
+
+* Evidence
+  #+begin_src sh
+  ssh nixos-ci-bare-003 'ps -eo pid,etimes,time,%cpu,args | grep "[/]bin/ah claude --no-sandbox"'
+  ssh nixos-ci-bare-003 'top -b -n1 -H -p 3632380 | sed -n 7,10p; grep ctxt /proc/3632380/status'
+  #+end_src
+
+  The processes were left running for diagnosis. They belong to other managers'
+  sessions.
+
+* Suggested direction
+  Take a profile (=perf top -p <pid>= or =gdb -p <pid> -batch -ex "thread apply all bt"=)
+  of a spinning launcher before restarting it, to find the loop. The five
+  started within three minutes of each other, so whatever happened on the host
+  or the hub at 2026-11-02 08:55-08:58 (a daemon restart, a hub reconnect, a
+  PTY or socket that closed) is the first thing to check.
+
+* Related
+  - issues/2026-11-01-a-live-recorder-stops-forwarding-output-and-input-while-its-agent-keeps-working.org
+    (also a live-recorder fault with the agent unaffected; may share a cause)
