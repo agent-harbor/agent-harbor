@@ -622,3 +622,58 @@ fn activate(env: &Env, launcher: &Path, root: &Path) -> Result<DaemonPidFile> {
     }
     read_pid_file_opt(&env.pid_file)?.context("no PID file after the activation")
 }
+
+/// A daemon asked to stop exits even when one of its exit handlers never
+/// returns. The shutdown watchdog fires at its deadline, and it must end the
+/// process without running exit handlers again: a second `exit` blocks on the
+/// lock the wedged one holds, and the daemon would live on with its PID file
+/// and instance lock released.
+#[test]
+fn a_daemon_whose_exit_handler_hangs_still_exits() -> Result<()> {
+    let env = Env::new()?;
+    let mut cmd = env.command(&env.ah_bin);
+    cmd.env("AH_DAEMON_TEST_HANG_IN_EXIT_HANDLER", "1")
+        .env("AH_DAEMON_SHUTDOWN_DEADLINE_SECS", "3");
+    let mut daemon = spawn_daemon_with(&env, cmd)?;
+    let pid_file = wait_for_pid_file(&env, Duration::from_secs(60))?;
+    let pid = daemon.0.id();
+    assert_eq!(pid_file.pid, pid, "{}", env.hint());
+    Command::new("kill").args(["-TERM", &pid.to_string()]).status()?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut exited = None;
+    while Instant::now() < deadline {
+        if let Some(status) = daemon.0.try_wait()? {
+            exited = Some(status);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        exited.is_some(),
+        "the daemon did not exit within 30 s of SIGTERM with a hanging exit handler \
+         (watchdog deadline 3 s); {}",
+        env.hint()
+    );
+    // The watchdog ended it (not a crash), with the status of a shutdown the
+    // daemon was asked for, and the hook really was armed.
+    assert_eq!(
+        exited.and_then(|status| status.code()),
+        Some(0),
+        "{}",
+        env.hint()
+    );
+    let stderr = std::fs::read_to_string(env.root.join("daemon.stderr.log")).unwrap_or_default();
+    assert!(
+        stderr.contains("exceeded its drain deadline"),
+        "the watchdog did not fire; {}",
+        env.hint()
+    );
+    let log = std::fs::read_to_string(env.root.join("daemon.log")).unwrap_or_default();
+    assert!(
+        log.contains("registering an exit handler that never returns"),
+        "the test hook was not armed, so the test proves nothing; {}",
+        env.hint()
+    );
+    env.passed();
+    Ok(())
+}

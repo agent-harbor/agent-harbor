@@ -1,0 +1,52 @@
+#+TITLE: Replaced primary daemons keep running for hours after another daemon takes over their PID file
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-04
+  :observed_in: nixos-ci-bare-001, 2026-11-04 (reported by the fleet manager), fleet pin rzz4gqzp…/fn7w3zfq (agent-harbor 7611e7b6)
+  :area: crates/ah-server/src/pidfile.rs (daemon_instance_running), crates/ah-server/src/client.rs (replacement, cleanup_stale), crates/ah-cli/src/daemon/shutdown.rs (watchdog)
+  :related: [[file:2026-11-04-a-daemon-with-its-own-pid-file-binds-the-primary-daemons-socket-paths.org][2026-11-04-a-daemon-with-its-own-pid-file-binds-the-primary-daemons-socket-paths]]
+  :END:
+
+* Observed
+
+  At ~08:40 on nixos-ci-bare-001 the primary daemon (pid 2600284, started
+  08:00 by the hand-over, holding the PID file and the sockets) ran beside
+  three older primaries of the previous build, each started with the
+  primary's =--acp-uds /run/user/1004/agentharbor/acp.sock=: pids 635672
+  (since 02:24), 839059 (02:29) and 1101508 (06:52). They had no children
+  and, per the manager's reading of =ss=, only self-paired Unix sockets. A
+  SIGTERM ended each within 20 s. A fourth (2008435) turned out to be a lab
+  daemon and is covered by the related issue.
+
+* What it is not, and what is still open
+
+  - Not a daemon stuck in its own shutdown. A daemon releases its PID file
+    and lock only in its shutdown sequence, which first arms a watchdog that
+    exits after 15 s (850beef7f, in this build). Had one wedged in an exit
+    handler, the watchdog's second =exit()= would block on glibc's exit lock
+    (reproduced), but such a process also keeps its SIGTERM handler and
+    ignores later SIGTERMs (reproduced against glibc 2.42), and these exited
+    on SIGTERM. The watchdog now ends the process with =_exit=, which closes
+    that failure mode anyway, but it is not this leak.
+  - Consistent with every observation: the old daemons never shut down.
+    Their PID file (and lock file) was taken over while they ran, and they
+    went on, unreachable, until their first SIGTERM. One known way:
+    =daemon_instance_running= reports no daemon when the lock *file* is
+    missing, even while a live process holds the lock on the unlinked inode,
+    after which a client's =cleanup_stale= and spawn replace the PID file and
+    socket files of a daemon that is still running.
+  - Discriminating evidence, from that host's =agent-harbor.log= (the old
+    daemons logged there with =--log-file=): around each replacement time,
+    either a "daemon shutdown started" line (then they did shut down) or none
+    (then they were displaced), and any "shutdown exceeded its drain
+    deadline" line. Also wanted: who replaced them at 02:24, 02:29, 05:05 and
+    06:52 (an "ah_server::client" replacement warning, or a hand-over).
+
+* Expected
+
+  specs/Auto-Daemonization.md: one per-user daemon. specs/Live-Upgrades.md
+  LU-AREQ1, § Daemon replacement: a daemon of another build is replaced only
+  by stopping it (hand-over or SIGTERM), never by taking over its coordinates
+  while it runs.
