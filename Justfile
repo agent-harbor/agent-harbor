@@ -4629,6 +4629,12 @@ test-devops-modules-ci-contract:
 test-private-submodule-checkout-contract:
     @bash "{{root-dir}}/tests/private-submodule-checkout-contract-test"
 
+# Validate that no workflow passes repro a REPROBUILD_* path with a `..`
+# segment, which repro v0.2.10+ refuses, and that release.yml's Windows x64
+# job exports REPROBUILD_REPO_ROOT before its first repro step.
+test-workflow-reprobuild-paths-contract:
+    @bash "{{root-dir}}/tests/workflow-reprobuild-paths-contract-test"
+
 # Validate that the manual release publisher keeps least-privilege tokens,
 # env-only inputs and a fail-closed expected artifact set.
 test-publish-release-workflow-contract:
