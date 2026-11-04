@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-04
+  :resolved: 2026-11-04
   :observed_in: agent-harbor agents @ 529b4afca (platform pin 74819eedc71), platform checked out at the pin; platform agents @ b569015
   :area: the =platform= gitlink (moved by aca15a9bd); =cargo-lock-is-locked= (=scripts/hooks/check-cargo-lock.py=)
   :END:
@@ -60,3 +61,20 @@
   =tests/ah_migrate_reproducibility_contract.py=,
   =tests/nix_flake_output_contract.py= and =milestones/Org-Team.milestones.org=),
   as =aca15a9bd= did.
+
+* Resolved
+
+  Fixed by moving the product's pin past the refresh rather than by changing
+  either lock. The pin is now platform =b5690151b03f8a616d4fdd68b1bc07e18a2737b1=
+  (product =346f9d66349=), and =05cc42e= — the commit adding exactly the two
+  =ah-migrate-hosted= lines — is an ancestor of it; the reverse direction is not,
+  which is the control. Measured at that pin, with =platform/= checked out at it,
+  =cargo metadata --locked --manifest-path platform/Cargo.toml= exits 0 and
+  resolves the complete graph (3,392,858 bytes of output), where at =74819ee= it
+  failed with =cannot update the lock file ... because --locked was passed=.
+
+  Note what this does NOT fix: the hook still reads the checked-out =platform=
+  rather than the pinned one, so the sibling defect recorded in
+  =issues/2026-11-02-the-cargo-lock-hook-checks-against-the-checked-out-platform-not-its-pin.org=
+  is untouched and stays open. A checkout away from the pin can still mask or
+  invent this class of failure.
