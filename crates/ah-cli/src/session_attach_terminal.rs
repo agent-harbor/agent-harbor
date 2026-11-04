@@ -417,6 +417,11 @@ async fn palette_session(mut rest: Vec<u8>, stdin: &mut tokio::io::Stdin) -> Opt
 async fn run_tui(state: &ViewerState) {
     state.suspended.store(true, std::sync::atomic::Ordering::SeqCst);
     paint(b"\x1b[r\x1b[2J\x1b[H").await;
+    // The viewer holds raw mode from `RawModeGuard::engage`. The TUI is a child
+    // that expects a terminal it can configure, so the viewer lets go of raw
+    // mode for the child's run; crossterm keeps the saved state, so re-entering
+    // raw mode is only meaningful after this explicit disable.
+    let _ = crossterm::terminal::disable_raw_mode();
     let program = std::env::var_os(TUI_COMMAND_ENV);
     let status =
         tokio::task::spawn_blocking(move || -> std::io::Result<std::process::ExitStatus> {
