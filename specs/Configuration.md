@@ -972,7 +972,7 @@ product-owner = { monthly-usd = 500 }
 
 The grant vocabulary is the fixed `RequestCategory` set (`task.create`,
 `task.steer`, `feedback.answer`, `product.decision`, `requirements.change`,
-`publication.approve`, `spend.approve`, `org.change`; `"*"` = all). See
+`publication.approve`, `spend.approve`, `legal.approve`, `org.change`; `"*"` = all). See
 [Organizational-Context.md](Organizational-Context.md).
 
 #### Authority is governed by pins, not by scope allow-lists

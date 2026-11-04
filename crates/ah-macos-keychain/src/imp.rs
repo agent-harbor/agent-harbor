@@ -919,6 +919,17 @@ mod tests {
     /// the device CA key is read by `ah`, which creates it, and handed to
     /// `llm-api-proxy` rather than read by both.
     #[test]
+    #[ignore = "macOS 26.5.1 allows this read: the assertion gets \
+                Ok(Some([107])) rather than NotAuthorized, identically in CI \
+                (three consecutive aarch64-darwin runs) and on a developer \
+                Mac (3/3). `security add-generic-password -T <binary>` leaves \
+                the named binary able to read, and `set-key-partition-list` \
+                is key-only (\"Set the partition list of a key\"), so the CLI \
+                cannot build the case this test wants for a generic password. \
+                Q108 is a security decision, so the assertion is left as the \
+                decision states it rather than rewritten to match what was \
+                observed; see issues/\
+                2026-11-03-q108s-partition-premise-does-not-hold-on-macos-26.org"]
     fn a_binary_on_the_access_list_is_refused_outside_the_items_partition() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("partition.keychain-db");

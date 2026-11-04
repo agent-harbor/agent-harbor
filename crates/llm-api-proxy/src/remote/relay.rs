@@ -74,9 +74,9 @@ use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
 use super::ca::{self, PublicName};
-use super::relay_dial::{DialError, Dialer, Route};
 #[cfg(windows)]
 pub use super::credential_pipe::{create_credential_pipe, read_credential_pipe};
+use super::relay_dial::{DialError, Dialer, Route};
 use super::relay_log::{TunnelEvent, TunnelLog, TunnelRoute};
 
 /// The largest credential payload accepted on the credential pipe.
@@ -1066,11 +1066,13 @@ async fn dial_remote(
             Ok(tls)
         }
         Ok(Err(error)) => Err(RemoteDialError::Tls(error)),
-        Err(_) => Err(RemoteDialError::Unreachable(DialError::handshake_timed_out(
-            &inner.dialer.route_display(),
-            dialed.addr,
-            STEP_TIMEOUT,
-        ))),
+        Err(_) => Err(RemoteDialError::Unreachable(
+            DialError::handshake_timed_out(
+                &inner.dialer.route_display(),
+                dialed.addr,
+                STEP_TIMEOUT,
+            ),
+        )),
     }
 }
 
@@ -1694,7 +1696,9 @@ mod tests {
         let lookup: super::super::relay_dial::Lookup = Arc::new(move |_host, _port| {
             let answer = script.lock().expect("script").pop_front().flatten();
             Box::pin(async move {
-                answer.map(|addr| vec![addr]).ok_or_else(|| std::io::Error::from_raw_os_error(16))
+                answer
+                    .map(|addr| vec![addr])
+                    .ok_or_else(|| std::io::Error::from_raw_os_error(16))
             })
         });
         Arc::get_mut(&mut relay.inner).expect("sole owner").dialer = Dialer::with(
@@ -1712,9 +1716,16 @@ mod tests {
             matches!(dial_remote(&inner).await, Err(RemoteDialError::Tls(_))),
             "the impostor's certificate is refused"
         );
-        assert_eq!(inner.dialer.remembered(), None, "the impostor is not remembered");
+        assert_eq!(
+            inner.dialer.remembered(),
+            None,
+            "the impostor is not remembered"
+        );
 
-        assert!(dial_remote(&inner).await.is_ok(), "the verified proxy is reached");
+        assert!(
+            dial_remote(&inner).await.is_ok(),
+            "the verified proxy is reached"
+        );
         assert_eq!(inner.dialer.remembered(), Some(proxy), "and remembered");
 
         assert!(

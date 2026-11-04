@@ -134,7 +134,9 @@ impl Failure {
         match self {
             // A lookup has no reliable "permanent" answer: a busy mDNS
             // responder can answer "no such name" (decision Q103).
-            Self::Lookup { error, fallback, .. } => match fallback {
+            Self::Lookup {
+                error, fallback, ..
+            } => match fallback {
                 // A lookup that timed out has already made the agent wait
                 // [`LOOKUP_TIMEOUT`].
                 None => !matches!(
@@ -288,8 +290,7 @@ impl Dialer {
     /// CA. A fixed route has nothing to remember.
     pub fn remember(&self, addr: SocketAddr) {
         if matches!(self.route, Route::Name { .. }) {
-            *self.remembered.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some(addr);
+            *self.remembered.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(addr);
         }
     }
 
@@ -357,9 +358,7 @@ impl Dialer {
         let lookup = tokio::time::timeout(self.lookup_timeout, (self.lookup)(host.clone(), port));
         let error = match lookup.await {
             Ok(Ok(addrs)) if !addrs.is_empty() => return self.connect_any(&addrs).await,
-            Ok(Ok(_)) => {
-                io::Error::new(io::ErrorKind::NotFound, "the name resolved to no address")
-            }
+            Ok(Ok(_)) => io::Error::new(io::ErrorKind::NotFound, "the name resolved to no address"),
             Ok(Err(error)) => error,
             Err(_) => io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -418,9 +417,7 @@ impl Dialer {
 /// on that address again; otherwise the last failure. `failures` is never
 /// empty (a fixed address, a non-empty lookup, or the remembered address).
 fn decisive(failures: Vec<Failure>) -> Failure {
-    let timed_out = failures
-        .iter()
-        .position(|failure| matches!(failure, Failure::TimedOut { .. }));
+    let timed_out = failures.iter().position(|failure| matches!(failure, Failure::TimedOut { .. }));
     let mut failures = failures;
     match timed_out {
         Some(index) => failures.swap_remove(index),
@@ -494,13 +491,21 @@ mod tests {
         let dialer = named(lookup, vec![]);
         let first = dialer.dial().await.expect("the lookup works");
         assert_eq!(first.addr, addr);
-        assert_eq!(dialer.remembered(), None, "nothing until a handshake completes");
+        assert_eq!(
+            dialer.remembered(),
+            None,
+            "nothing until a handshake completes"
+        );
         dialer.remember(first.addr);
         // The resolver fails now, with no retries left: only the remembered
         // address can serve the dial.
         let second = dialer.dial().await.expect("the remembered address serves it");
         assert_eq!(second.addr, addr);
-        assert_eq!(calls.load(Ordering::SeqCst), 2, "the name was looked up both times");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "the name was looked up both times"
+        );
     }
 
     /// The persistent case (decision Q112): after one failed exchange with
@@ -540,10 +545,20 @@ mod tests {
             }
         })
         .await;
-        assert!(outage.is_ok(), "no dial waited for a retry during the outage");
-        assert_eq!(calls.load(Ordering::SeqCst), 151, "one lookup per dial, no retries");
+        assert!(
+            outage.is_ok(),
+            "no dial waited for a retry during the outage"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            151,
+            "one lookup per dial, no retries"
+        );
         let after = dialer.dial().await.expect("the name resolves again");
-        assert_eq!(after.addr, new_addr, "the dial follows the name once it resolves");
+        assert_eq!(
+            after.addr, new_addr,
+            "the dial follows the name once it resolves"
+        );
         acceptor.abort();
     }
 
@@ -559,7 +574,10 @@ mod tests {
         let dialer = named(lookup, vec![]);
         dialer.remember(old_addr);
         let dialed = dialer.dial().await.expect("dial");
-        assert_eq!(dialed.addr, new_addr, "the proxy moved, and the lookup says so");
+        assert_eq!(
+            dialed.addr, new_addr,
+            "the proxy moved, and the lookup says so"
+        );
         dialer.remember(dialed.addr);
         assert_eq!(dialer.remembered(), Some(new_addr));
     }
@@ -569,14 +587,20 @@ mod tests {
         let (lookup, calls) = scripted(vec![None]);
         let dialer = named(lookup, vec![ms(1), ms(2)]);
         let error = dialer.dial().await.err().expect("never resolves");
-        assert_eq!(calls.load(Ordering::SeqCst), 3, "one attempt plus one per delay");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "one attempt plus one per delay"
+        );
         assert_eq!(error.code(), LOOKUP_FAILED_CODE);
         assert!(
             error.detail().starts_with("name lookup of proxy.local failed: "),
             "{error}"
         );
         assert!(
-            error.detail().ends_with(" (retried 2 times over 0.00 s as a transient connection failure)"),
+            error
+                .detail()
+                .ends_with(" (retried 2 times over 0.00 s as a transient connection failure)"),
             "{error}"
         );
     }
@@ -630,7 +654,10 @@ mod tests {
         );
         let dialed = dialer.dial().await.expect("the listener came back");
         assert_eq!(dialed.addr, addr);
-        assert!(accepted.await.expect("join"), "the listener accepted the dial");
+        assert!(
+            accepted.await.expect("join"),
+            "the listener accepted the dial"
+        );
     }
 
     #[tokio::test]
@@ -682,9 +709,16 @@ mod tests {
             .expect("bounded by the lookup timeout")
             .err()
             .expect("nothing to dial");
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "a timed-out lookup is not repeated");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "a timed-out lookup is not repeated"
+        );
         assert_eq!(error.code(), LOOKUP_FAILED_CODE);
-        assert!(error.detail().contains("the lookup timed out after 50 ms"), "{error}");
+        assert!(
+            error.detail().contains("the lookup timed out after 50 ms"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -699,7 +733,11 @@ mod tests {
             Box::pin(async move { Ok(vec![first_addr, second_addr]) })
         });
         let dialer = named(lookup, vec![]);
-        assert_eq!(dialer.dial().await.expect("dial").addr, first_addr, "lookup order");
+        assert_eq!(
+            dialer.dial().await.expect("dial").addr,
+            first_addr,
+            "lookup order"
+        );
         dialer.remember(second_addr);
         assert_eq!(
             dialer.dial().await.expect("dial").addr,
@@ -754,7 +792,11 @@ mod tests {
             "{}",
             failure.describe("macbook-2012.local:18443")
         );
-        assert!(failure.describe("10.100.0.19:18443").starts_with("no connection to 10.100.0.19:18443: "));
+        assert!(
+            failure
+                .describe("10.100.0.19:18443")
+                .starts_with("no connection to 10.100.0.19:18443: ")
+        );
     }
 
     #[test]

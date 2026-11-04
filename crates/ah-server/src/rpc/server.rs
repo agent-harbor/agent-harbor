@@ -776,13 +776,19 @@ async fn answer_desktop(request: &DesktopRequest, control_peer: &ControlPeer) ->
     };
     let facts = crate::desktop_input::PeerFacts::of_peer(&control_peer.peer, control_peer.attested);
     match service.handle(&facts, &session, &capability, op).await {
-        Ok(message) => DesktopResponse {
+        Ok(output) => DesktopResponse {
             request_id: request.request_id,
             ok: true,
             code: Vec::new(),
             grant: Vec::new(),
-            message: message.into_bytes(),
-            result_json: Vec::new(),
+            message: output.message.into_bytes(),
+            // The data of a read travels as JSON in its own field. An encoding
+            // failure of a value that was decoded from JSON cannot happen, and
+            // an empty field is what a verb without data sends anyway.
+            result_json: output
+                .data
+                .map(|data| serde_json::to_vec(&data).unwrap_or_default())
+                .unwrap_or_default(),
         },
         Err(refusal) => {
             let grant = refusal

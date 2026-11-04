@@ -49,6 +49,9 @@ members = [
   # Production logical-item and plugin protocol types are intentionally deferred
   # to the Active Proxy M2/M4 milestones.
   "crates/ah-active-proxy-bench",
+  # Screen Activity Archive layer 1: change detection and pixel-only window
+  # detection through GuiAssert's vision verbs (specs/Screen-Activity-Archive.md).
+  "crates/ah-agent-activity",
   # Agent abstraction layer (monolith + facades)
   "crates/ah-agents",
   # AMPA Adapter Manifest parser (Phase E.1 of AMPA v1.1)
@@ -298,8 +301,6 @@ members = [
   "crates/ah-scheduled-tasks-runtime",
   # Manager-agent tool surface (Phase S.7 of Scheduled Tasks)
   "crates/ah-scheduled-tasks-tools",
-  # Screen Activity Archive layer 1: change detection and pixel-only window
-  # detection through GuiAssert's vision verbs (specs/Screen-Activity-Archive.md).
   "crates/ah-screen-activity",
   # Screen Activity Archive layer 3: the screen-activity data-source kind, the
   # per-trust-mode sealed-chunk archive store, and ingest into a page-encrypted
@@ -496,6 +497,7 @@ ah-acp-bridge = { path = "./crates/ah-acp-bridge" }
 ah-activation-store = { path = "./crates/ah-activation-store" }
 ah-active-proxy = { path = "./crates/ah-active-proxy" }
 ah-active-proxy-bench = { path = "./crates/ah-active-proxy-bench" }
+ah-agent-activity = { path = "./crates/ah-agent-activity" }
 ah-agents = { path = "./crates/ah-agents" }
 ah-ampa-manifest = { path = "./crates/ah-ampa-manifest" }
 ah-ampa-placement = { path = "./crates/ah-ampa-placement" }

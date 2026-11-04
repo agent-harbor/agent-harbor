@@ -157,9 +157,13 @@ pub fn daemon_autostart_spec() -> Result<AutostartSpec> {
                 .map_err(|bad| anyhow::anyhow!("daemon spawn argument is not valid UTF-8: {bad:?}"))
         })
         .collect::<Result<Vec<_>>>()?;
+    // Started at login beside a daemon that is already running, the unit's
+    // daemon exits with DAEMON_ALREADY_RUNNING_EXIT_STATUS: that daemon is
+    // serving, so the unit must not restart in a loop beside it.
     Ok(AutostartSpec::new(DAEMON_APP, program)
         .with_args(args)
-        .with_environment(daemon_identity_environment()))
+        .with_environment(daemon_identity_environment())
+        .with_success_exit_statuses([super::runtime::DAEMON_ALREADY_RUNNING_EXIT_STATUS]))
 }
 
 pub(crate) fn run_autostart(verb: ModeVerb) -> Result<AutostartReport> {

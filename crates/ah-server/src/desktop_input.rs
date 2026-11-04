@@ -37,9 +37,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ah_core::desktop_input::{
-    CAPABILITY_INPUT, CAPABILITY_READ, CODE_BACKEND_UNAVAILABLE, CODE_BAD_REQUEST,
-    CODE_GRANT_MISSING, CODE_INTERNAL, CODE_KILL_SWITCH, CODE_NOT_AUTHORIZED, CODE_RATE_LIMITED,
-    DesktopOp, Grant, GrantSnapshot, GrantState, grant_missing_message,
+    CAPABILITY_VERBS, CODE_BACKEND_UNAVAILABLE, CODE_BAD_REQUEST, CODE_GRANT_MISSING,
+    CODE_INTERNAL, CODE_KILL_SWITCH, CODE_NOT_AUTHORIZED, CODE_RATE_LIMITED, DesktopClass,
+    DesktopOp, DesktopOutput, Grant, GrantSnapshot, GrantState, capability_admits,
+    grant_missing_message,
 };
 use ah_ipc::{CodeSignatureAttestation, PeerProcess, SandboxAttestation};
 use async_trait::async_trait;
@@ -200,17 +201,23 @@ pub trait DesktopBackend: Send + Sync {
     /// so a grant revoked while the daemon runs is seen by the next request.
     fn grants(&self) -> GrantSnapshot;
 
-    /// Perform one input verb and return its human-readable result.
-    async fn act(&self, op: &DesktopOp) -> Result<String, DesktopBackendError>;
+    /// Perform one desktop verb and return its result: the line the CLI prints
+    /// and, for the verbs that read, the data.
+    async fn act(&self, op: &DesktopOp) -> Result<DesktopOutput, DesktopBackendError>;
 }
 
-/// The grant an input verb needs.
+/// The grant a verb needs.
 ///
-/// Every input verb needs the Accessibility grant (`CGEventPost` requires it).
-/// The screen-recording grant is for capture, which is not routed through the
-/// daemon yet.
-fn grant_for(_op: &DesktopOp) -> Grant {
-    Grant::Accessibility
+/// Capture reads pixels, which needs Screen Recording. Every other desktop verb
+/// goes through the accessibility API or `CGEventPost`, which need
+/// Accessibility.
+fn grant_for(op: &DesktopOp) -> Grant {
+    match op.class() {
+        DesktopClass::Capture => Grant::ScreenRecording,
+        DesktopClass::Observe | DesktopClass::Input | DesktopClass::KillSwitch => {
+            Grant::Accessibility
+        }
+    }
 }
 
 /// The test seam: a backend with scripted grants that records what it
@@ -225,6 +232,9 @@ pub struct FakeBackend {
     accessibility: Mutex<GrantState>,
     screen_recording: Mutex<GrantState>,
     calls: Mutex<Vec<FakeCall>>,
+    /// The data a verb answers with, keyed by the verb's name. A verb with no
+    /// entry answers with its line and no data.
+    outputs: Mutex<HashMap<&'static str, serde_json::Value>>,
 }
 
 /// One action the fake performed: the process that performed it, and the verb.
@@ -246,7 +256,14 @@ impl FakeBackend {
             accessibility: Mutex::new(accessibility),
             screen_recording: Mutex::new(screen_recording),
             calls: Mutex::new(Vec::new()),
+            outputs: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Script the data the verb named `verb` (its `DesktopOp::verb()` name)
+    /// answers with, as the native backend's read would return it.
+    pub fn set_output(&self, verb: &'static str, data: serde_json::Value) {
+        lock(&self.outputs).insert(verb, data);
     }
 
     /// Change one grant, as a user revoking it while the daemon runs would.
@@ -275,7 +292,7 @@ impl DesktopBackend for FakeBackend {
         }
     }
 
-    async fn act(&self, op: &DesktopOp) -> Result<String, DesktopBackendError> {
+    async fn act(&self, op: &DesktopOp) -> Result<DesktopOutput, DesktopBackendError> {
         let grant = grant_for(op);
         let state = match grant {
             Grant::Accessibility => *lock(&self.accessibility),
@@ -288,12 +305,17 @@ impl DesktopBackend for FakeBackend {
             caller_pid: std::process::id(),
             op: op.clone(),
         });
-        Ok(fake_message(op))
+        let message = fake_message(op);
+        Ok(match lock(&self.outputs).get(op.verb()) {
+            Some(data) => DesktopOutput::with_data(message, data.clone()),
+            None => DesktopOutput::message(message),
+        })
     }
 }
 
-/// The result text the fake and the native backend share, so the CLI prints
-/// the same line on every backend.
+/// The result line the fake and the native backend share, so the CLI prints
+/// the same line on every backend. It names the verb and never the content it
+/// read or typed.
 pub fn fake_message(op: &DesktopOp) -> String {
     match op {
         DesktopOp::Click { x, y, button, .. } => format!("clicked {button} at ({x}, {y})"),
@@ -310,6 +332,18 @@ pub fn fake_message(op: &DesktopOp) -> String {
                 from.0, from.1, to.0, to.1
             )
         }
+        DesktopOp::Action { action, .. } => format!("performed {action}"),
+        DesktopOp::Focus { .. } => "focused the element".to_string(),
+        DesktopOp::Tree { verb, .. } => {
+            format!("read the accessibility tree for `{}`", verb.name())
+        }
+        DesktopOp::Windows { .. } => "listed windows".to_string(),
+        DesktopOp::ListApps => "listed running applications".to_string(),
+        DesktopOp::Screenshot { .. } => "captured the screen".to_string(),
+        DesktopOp::Record { duration_secs, .. } => {
+            format!("recorded the screen for {duration_secs} s")
+        }
+        DesktopOp::Ocr { .. } => "read the screen with OCR".to_string(),
         DesktopOp::StopAll => "desktop automation stopped".to_string(),
         DesktopOp::Resume => "desktop automation resumed".to_string(),
     }
@@ -611,15 +645,14 @@ struct Capability {
 }
 
 impl Capability {
+    /// Whether this capability admits `op`: its class is one the verbs name
+    /// (`capability_admits`), and its application scope, if any, names the
+    /// application the operation targets.
     fn allows(&self, op: &DesktopOp) -> bool {
-        let verb_ok = if op.is_input() {
-            self.verbs.iter().any(|v| v == CAPABILITY_INPUT)
-        } else {
-            self.verbs.iter().any(|v| v == CAPABILITY_READ || v == CAPABILITY_INPUT)
-        };
+        let class_ok = capability_admits(&self.verbs, op.class());
         let app_ok = self.apps.is_empty()
             || op.app().is_some_and(|app| self.apps.iter().any(|allowed| allowed == app));
-        verb_ok && app_ok
+        class_ok && app_ok
     }
 }
 
@@ -737,10 +770,8 @@ impl DesktopService {
         if spec.verbs.is_empty() {
             return Err("a capability allows at least one verb".to_string());
         }
-        if let Some(unknown) = spec
-            .verbs
-            .iter()
-            .find(|verb| verb.as_str() != CAPABILITY_READ && verb.as_str() != CAPABILITY_INPUT)
+        if let Some(unknown) =
+            spec.verbs.iter().find(|verb| !CAPABILITY_VERBS.contains(&verb.as_str()))
         {
             return Err(format!("unknown capability verb `{unknown}`"));
         }
@@ -775,14 +806,14 @@ impl DesktopService {
 
     /// Serve one desktop request from a caller with `facts`, for `session_id`,
     /// presenting `capability` (empty for the user's own client). On success
-    /// the result text; on refusal the code, the grant and the message.
+    /// the result; on refusal the code, the grant and the message.
     pub async fn handle(
         &self,
         facts: &PeerFacts,
         session_id: &str,
         capability: &str,
         op: DesktopOp,
-    ) -> Result<String, DesktopRefusal> {
+    ) -> Result<DesktopOutput, DesktopRefusal> {
         let caller = match classify(facts) {
             Ok(caller) => caller,
             Err(refusal) => {
@@ -809,7 +840,7 @@ impl DesktopService {
             }
             let message = self.set_killed(matches!(op, DesktopOp::StopAll));
             self.audit(session_id, caller.label(), &op, Ok(None), facts.pid);
-            return Ok(message);
+            return Ok(DesktopOutput::message(message));
         }
 
         if lock(&self.state).killed {
@@ -833,7 +864,7 @@ impl DesktopService {
         }
 
         match self.backend.act(&op).await {
-            Ok(message) => {
+            Ok(output) => {
                 self.audit(
                     session_id,
                     caller.label(),
@@ -841,7 +872,7 @@ impl DesktopService {
                     Ok(op.text_len()),
                     facts.pid,
                 );
-                Ok(message)
+                Ok(output)
             }
             Err(error) => {
                 let refusal = match error {
@@ -933,8 +964,8 @@ impl DesktopService {
 
     /// The last check before the backend, then the rate limit and the
     /// indicator. It runs under one lock so that a `stop-all` between the
-    /// earlier checks and the backend call is seen here. Only input spends the
-    /// budget.
+    /// earlier checks and the backend call is seen here. Every verb except the
+    /// kill switch spends the budget; the indicator is raised by input only.
     fn commit(
         &self,
         caller: Caller,
@@ -956,9 +987,11 @@ impl DesktopService {
                 ));
             }
         }
-        if !op.is_input() {
+        if op.class() == DesktopClass::KillSwitch {
             return Ok(());
         }
+        // Every desktop verb spends the session's budget, so an agent cannot
+        // pass its input limit by reading the screen instead.
         let bucket = state
             .buckets
             .entry(session_id.to_string())
@@ -966,8 +999,13 @@ impl DesktopService {
         if !bucket.take(self.rate, now) {
             return Err(DesktopRefusal::new(
                 CODE_RATE_LIMITED,
-                "too many desktop input events for this session; wait a moment and retry",
+                "too many desktop requests for this session; wait a moment and retry",
             ));
+        }
+        // The visible indicator is for input only: a pointer that moves or text
+        // that is typed. Reads and captures do not raise it.
+        if op.class() != DesktopClass::Input {
+            return Ok(());
         }
         let idle = match state.last_input.get(session_id) {
             Some(last) => now.saturating_duration_since(*last) >= IDLE_BEFORE_INDICATOR,
@@ -1084,6 +1122,7 @@ mod tests {
     //! only an in-process prompt can do.
 
     use super::*;
+    use ah_core::desktop_input::CAPABILITY_INPUT;
     use std::sync::Weak;
 
     /// A consent prompt that stops desktop automation while the question is

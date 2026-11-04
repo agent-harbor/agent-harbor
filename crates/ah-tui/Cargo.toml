@@ -164,3 +164,9 @@ tokio-test = "0.4"
 tui-testing = { workspace = true }
 url = { workspace = true }
 which = { workspace = true }
+
+# `tests/dashboard_switch_reaping.rs` asks which spawned pids are still
+# children of the test process (`ah_test_process_tree::children`), and writes
+# its tmux stand-in without the `ETXTBSY` race.
+[target.'cfg(unix)'.dev-dependencies]
+ah-test-process-tree = { workspace = true }

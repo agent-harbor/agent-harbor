@@ -10,8 +10,9 @@
 //! Every session that registers on the daemon's `task_manager_sock` — a
 //! direct launch such as `ah claude …` included — becomes **owed** to each
 //! enabled `[servers.<name>]` entry of the daemon's upstream connection pool
-//! ([`crate::server_pool`]). For each server a worker pays what is owed, over
-//! that server's pooled connection, whenever the connection is live:
+//! ([`crate::server_pool`]), an entry added while the session runs included.
+//! For each server a worker pays what is owed, over that server's pooled
+//! connection, whenever the connection is live:
 //!
 //! 1. it registers the session (`PUT /api/v1/sessions/{id}/direct`, naming
 //!    this machine's device id) once per connection and again whenever its
@@ -508,11 +509,15 @@ impl DirectUpstream {
     /// A session registered on the daemon: it is owed to every server the
     /// pool holds (connected or not). Never blocks on a server.
     pub fn session_started(&self, session_id: &str) {
-        lock(&self.inner.live).insert(session_id.to_string());
         let mut servers: Vec<String> =
             self.inner.pool.status().into_iter().map(|status| status.name).collect();
         servers.sort();
         let configured = !servers.is_empty();
+        // The session becomes live and its outboxes are written under one
+        // hold of `live`, so a server's worker never sees it live without the
+        // outbox this writes for that server (see `owed_outbox`).
+        let mut live = lock(&self.inner.live);
+        live.insert(session_id.to_string());
         // Only a server whose outbox was written is owed the session.
         servers.retain(|server| {
             match ensure_outbox(&self.inner.recordings_dir, session_id, server) {
@@ -529,8 +534,10 @@ impl DirectUpstream {
                 }
             }
         });
-        // Where this session will be sent, decided now and only now (a server
-        // that joins later is not sent it: see `upstream_session_not_owed`).
+        drop(live);
+        // Where this session will be sent, as the pool stands now. A server
+        // that joins while the session runs is owed it too, from then on: its
+        // worker logs `upstream_session_owed_late`.
         if !configured {
             info!(
                 event = "upstream_session_owed",
@@ -878,10 +885,110 @@ fn is_refusal(err: &RestClientError) -> bool {
     })
 }
 
+/// Why a tracked session has no readable outbox for a server.
+enum Unowed {
+    /// The outbox exists and cannot be read.
+    Unreadable,
+    /// The session is not live: it ended before this server joined the pool.
+    Ended,
+    /// The session is live, but its outbox for this server cannot be written.
+    Unwritable(std::io::Error),
+}
+
+/// The outbox of `session_id` for `server`, created when the session is live
+/// and has none: a server that joined the pool while the session runs is owed
+/// it from then on, as one listed at [`DirectUpstream::session_started`] is
+/// (issues/2026-11-03-a-server-added-while-a-session-runs-is-never-sent-that-session.org).
+/// The second value says whether this call created it.
+///
+/// Whether a session that ended before the server joined is owed to it is
+/// not decided yet (the same issue); it is not.
+fn owed_outbox(
+    inner: &Inner,
+    session_id: &str,
+    server: &str,
+) -> Result<(OutboxState, bool), Unowed> {
+    if let Some(outbox) = read_outbox(&inner.recordings_dir, session_id, server) {
+        return Ok((outbox, false));
+    }
+    // Held while deciding and writing: `session_disconnected` cannot end the
+    // session in between (an outbox is never created for an ended session),
+    // and `session_started` writes its outboxes under the same hold.
+    let live = lock(&inner.live);
+    // `session_started` may have written it since the read above.
+    if let Some(outbox) = read_outbox(&inner.recordings_dir, session_id, server) {
+        return Ok((outbox, false));
+    }
+    // Never replaced: one that exists, settled or not, is this server's.
+    if outbox_path(&inner.recordings_dir, session_id, server).exists() {
+        return Err(Unowed::Unreadable);
+    }
+    if !live.contains(session_id) {
+        return Err(Unowed::Ended);
+    }
+    let outbox = OutboxState::default();
+    match write_outbox(&inner.recordings_dir, session_id, server, &outbox) {
+        Ok(()) => Ok((outbox, true)),
+        Err(err) => Err(Unowed::Unwritable(err)),
+    }
+}
+
+/// [`owed_outbox`], logged: a server's claim on a live session once, as
+/// `upstream_session_owed_late`, and why a tracked session is not sent to the
+/// server once per session and server (`reported` holds those already
+/// reported). `None` when nothing is sent.
+fn outbox_of(
+    inner: &Inner,
+    session_id: &str,
+    server: &str,
+    reported: &mut HashSet<String>,
+) -> Option<OutboxState> {
+    let unowed = match owed_outbox(inner, session_id, server) {
+        Ok((outbox, false)) => return Some(outbox),
+        Ok((outbox, true)) => {
+            // Logged once: from now on the outbox exists.
+            info!(
+                event = "upstream_session_owed_late",
+                session_id = %session_id,
+                server = %server,
+                "the session is owed to this server from now on: the server joined, or the outbox became writable, while the session runs"
+            );
+            return Some(outbox);
+        }
+        Err(unowed) => unowed,
+    };
+    if !reported.insert(session_id.to_string()) {
+        return None;
+    }
+    match unowed {
+        Unowed::Unreadable => warn!(
+            event = "upstream_session_outbox_unreadable",
+            session_id = %session_id,
+            server = %server,
+            "the session is not sent to this server: its upload state cannot be read"
+        ),
+        Unowed::Ended => warn!(
+            event = "upstream_session_not_owed",
+            session_id = %session_id,
+            server = %server,
+            "the session is not sent to this server: it had ended when the server joined"
+        ),
+        Unowed::Unwritable(err) => warn!(
+            event = "upstream_session_outbox_unwritable",
+            session_id = %session_id,
+            server = %server,
+            error = %err,
+            "cannot record that the session is owed to the server, so it is not sent there"
+        ),
+    }
+    None
+}
+
 async fn run_upload_worker(weak: std::sync::Weak<Inner>, server: String) {
     let mut connects_seen: Option<u64> = None;
     let mut sent: HashMap<String, Sent> = HashMap::new();
-    // Live sessions this server is not owed, already reported (once each).
+    // Tracked sessions this server holds no readable outbox for, already
+    // reported (once each).
     let mut reported_not_owed: HashSet<String> = HashSet::new();
     let mut backoff = Duration::ZERO;
     loop {
@@ -896,6 +1003,17 @@ async fn run_upload_worker(weak: std::sync::Weak<Inner>, server: String) {
         }
         let status = inner.pool.status_of(&server);
         let Some(status) = status else { return };
+        let tracked: BTreeSet<String> = lock(&inner.tracked).clone();
+        reported_not_owed.retain(|session_id| tracked.contains(session_id));
+        // Every live session is claimed for this server first, on every pass:
+        // a server that joined while a session runs is owed it from then on,
+        // whether the server is down (AD-AREQ2: the session is sent when it
+        // is back, though it may have ended by then) or a pass below stops at
+        // an earlier session's retried upload before reaching it.
+        let live = lock(&inner.live).clone();
+        for session_id in tracked.iter().filter(|session_id| live.contains(*session_id)) {
+            outbox_of(&inner, session_id, &server, &mut reported_not_owed);
+        }
         if status.state != ConnectionState::Online {
             forget_connection(&mut sent);
             continue;
@@ -909,34 +1027,10 @@ async fn run_upload_worker(weak: std::sync::Weak<Inner>, server: String) {
         let Some(client) = inner.pool.client(&server) else {
             continue;
         };
-        let tracked: Vec<String> = lock(&inner.tracked).iter().cloned().collect();
-        let live = lock(&inner.live).clone();
-        reported_not_owed.retain(|session_id| live.contains(session_id));
         let mut failed = false;
         for session_id in tracked {
-            let Some(outbox) = read_outbox(&inner.recordings_dir, &session_id, &server) else {
-                // A live session this server is owed nothing for: either it
-                // started before this server joined the pool, so it is never
-                // sent here
-                // (issues/2026-11-03-a-server-added-while-a-session-runs-is-never-sent-that-session.org),
-                // or its outbox exists and cannot be read. Reported once each.
-                if live.contains(&session_id) && reported_not_owed.insert(session_id.clone()) {
-                    if outbox_path(&inner.recordings_dir, &session_id, &server).exists() {
-                        warn!(
-                            event = "upstream_session_outbox_unreadable",
-                            session_id = %session_id,
-                            server = %server,
-                            "the session is not sent to this server: its upload state cannot be read"
-                        );
-                    } else {
-                        warn!(
-                            event = "upstream_session_not_owed",
-                            session_id = %session_id,
-                            server = %server,
-                            "the session is not sent to this server: the server joined after the session started"
-                        );
-                    }
-                }
+            let Some(outbox) = outbox_of(&inner, &session_id, &server, &mut reported_not_owed)
+            else {
                 continue;
             };
             if outbox.settled() {
@@ -1026,6 +1120,49 @@ fn give_up(inner: &Inner, server: &str, session_id: &str, mut outbox: OutboxStat
     if let Err(err) = write_outbox(&inner.recordings_dir, session_id, server, &outbox) {
         warn!(session_id = %session_id, server = %server, error = %err, "cannot persist the upload state");
     }
+}
+
+/// The server answered an append or a finalize `404`: it lost the session.
+/// Register it again and resend every record (the server's high-water mark
+/// drops any it still has), at most
+/// [`DirectUpstreamConfig::max_reregistrations`] times for the outbox, counted
+/// across both requests; past that, give the upload up.
+///
+/// Each re-registration is logged at INFO: the bound keeps them few.
+fn server_lost_session(
+    inner: &Inner,
+    server: &str,
+    session_id: &str,
+    mut outbox: OutboxState,
+    sent: &mut Sent,
+) -> Pass {
+    outbox.reregistrations += 1;
+    if outbox.reregistrations > inner.config.max_reregistrations {
+        give_up(
+            inner,
+            server,
+            session_id,
+            outbox,
+            "the server kept losing the session".to_string(),
+        );
+        return Pass::Done;
+    }
+    info!(
+        event = "upstream_session_reregistering",
+        session_id = %session_id,
+        server = %server,
+        reregistrations = outbox.reregistrations,
+        "the server does not know the session; registering it again"
+    );
+    // With `acked` back at 0 the next pass reads the recording again:
+    // `pay_session`'s `unchanged` holds only while `acked` covers every
+    // record last read.
+    outbox.acked = 0;
+    if let Err(err) = write_outbox(&inner.recordings_dir, session_id, server, &outbox) {
+        warn!(session_id = %session_id, server = %server, error = %err, "cannot persist the upload state");
+    }
+    sent.registration = None;
+    Pass::Done
 }
 
 /// Pay what `session_id` owes `server`, as far as possible now.
@@ -1182,30 +1319,7 @@ async fn pay_session(
                 }
             }
             Err(err) if status_of(&err) == Some(reqwest::StatusCode::NOT_FOUND) => {
-                // The server lost the session: register it again and resend
-                // everything (its high-water mark drops what it still has).
-                outbox.reregistrations += 1;
-                if outbox.reregistrations > inner.config.max_reregistrations {
-                    give_up(
-                        inner,
-                        server,
-                        session_id,
-                        outbox,
-                        "the server kept losing the session".to_string(),
-                    );
-                    return Pass::Done;
-                }
-                info!(
-                    event = "upstream_session_reregistering",
-                    session_id = %session_id,
-                    server = %server,
-                    reregistrations = outbox.reregistrations,
-                    "the server does not know the session; registering it again"
-                );
-                outbox.acked = 0;
-                let _ = write_outbox(&inner.recordings_dir, session_id, server, &outbox);
-                sent.registration = None;
-                return Pass::Done;
+                return server_lost_session(inner, server, session_id, outbox, sent);
             }
             Err(err) if status_of(&err) == Some(reqwest::StatusCode::CONFLICT) => {
                 // Finalized there already (an earlier daemon finished it).
@@ -1276,28 +1390,10 @@ async fn pay_session(
                 );
             }
             Err(err) if status_of(&err) == Some(reqwest::StatusCode::NOT_FOUND) => {
-                // Unbounded, unlike the append's re-registration: a server
-                // that keeps losing the session is asked again on every pass
-                // (issues/2026-11-03-a-finalize-the-server-answers-404-is-retried-forever.org),
-                // so this is logged once per streak, not once per pass.
-                if std::mem::replace(&mut sent.upload_failing, true) {
-                    debug!(
-                        event = "upstream_session_reregistering",
-                        session_id = %session_id,
-                        server = %server,
-                        reregistrations = outbox.reregistrations,
-                        "the server still does not know the session it is asked to finalize"
-                    );
-                } else {
-                    info!(
-                        event = "upstream_session_reregistering",
-                        session_id = %session_id,
-                        server = %server,
-                        reregistrations = outbox.reregistrations,
-                        "the server does not know the session it is asked to finalize; registering it again"
-                    );
-                }
-                sent.registration = None;
+                // The server lost the session after acknowledging all of it
+                // (a `404` cannot follow a finalize that succeeded: that one
+                // settled the outbox). It holds none of the recording now.
+                return server_lost_session(inner, server, session_id, outbox, sent);
             }
             Err(err) if is_refusal(&err) => {
                 give_up(

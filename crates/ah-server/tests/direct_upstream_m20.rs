@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -181,6 +181,16 @@ struct Counts {
 /// sends anything, registrations accepted, and every append answered
 /// `append_status`.
 async fn start_server(append_status: StatusCode, counts: Arc<Counts>) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    start_server_on(listener, append_status, counts)
+}
+
+/// [`start_server`] on `listener`.
+fn start_server_on(
+    listener: tokio::net::TcpListener,
+    append_status: StatusCode,
+    counts: Arc<Counts>,
+) -> String {
     let registrations = counts.clone();
     let appends = counts;
     let app = Router::new()
@@ -213,7 +223,6 @@ async fn start_server(append_status: StatusCode, counts: Arc<Counts>) -> String 
                 }
             }),
         );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -1143,13 +1152,13 @@ async fn a_session_start_logs_the_servers_it_is_owed_to() {
     local_pool.shutdown();
 }
 
-/// A server that joins the pool after a session started holds no outbox for
-/// it, so it is never sent that session (see the ignored test below). Until
-/// that is fixed the skip is at least visible: one WARN per session and
-/// server, `upstream_session_not_owed`.
+/// A server that joins the pool while a session runs is owed that session
+/// from then on: its upload worker creates the outbox `session_started` would
+/// have, and logs that once per session and server,
+/// `upstream_session_owed_late`. The session is not reported as not owed.
 #[tokio::test(flavor = "current_thread")]
-async fn a_live_session_a_later_server_is_not_owed_is_reported_once() {
-    let log = TestLog::new("session-not-owed");
+async fn a_live_session_a_later_server_is_owed_is_reported_once() {
+    let log = TestLog::new("session-owed-late");
     let tmp = tempfile::tempdir().unwrap();
     let counts = Arc::new(Counts::default());
     let url = start_server(StatusCode::OK, counts).await;
@@ -1165,27 +1174,32 @@ async fn a_live_session_a_later_server_is_not_owed_is_reported_once() {
     pool.reconcile(&catalog_of(&[("late", url.as_str())], None));
     assert!(
         wait_until(Duration::from_secs(20), || {
-            !log.lines_with(&["upstream_session_not_owed", "session_id=s-early"]).is_empty()
+            !log.lines_with(&["upstream_session_owed_late", "session_id=s-early"]).is_empty()
         })
         .await,
-        "the skip is reported"
+        "the late server's claim on the session is reported"
     );
     tokio::time::sleep(Duration::from_millis(600)).await;
-    let reported = log.lines_with(&["upstream_session_not_owed", "session_id=s-early"]);
+    let reported = log.lines_with(&["upstream_session_owed_late", "session_id=s-early"]);
     assert_eq!(reported.len(), 1, "reported once: {reported:#?}");
-    assert!(reported[0].contains(" WARN "), "{}", reported[0]);
+    assert!(reported[0].contains(" INFO "), "{}", reported[0]);
     assert!(reported[0].contains("server=late"), "{}", reported[0]);
+    let not_owed = log.lines_with(&["upstream_session_not_owed", "session_id=s-early"]);
+    assert!(not_owed.is_empty(), "{not_owed:#?}");
+    let outbox = read_outbox(tmp.path(), "s-early", "late");
+    assert!(
+        outbox.as_ref().is_some_and(|o| !o.finalized && o.abandoned.is_none()),
+        "{outbox:?}"
+    );
     upstream.shutdown();
     pool.shutdown();
 }
 
 /// AD-AREQ1 and AD-AREQ5: every session that runs on this machine is made
-/// known to each server it is connected to. A server added to the catalog
-/// while a session runs is not sent it. Ignored until
-/// `issues/2026-11-03-a-server-added-while-a-session-runs-is-never-sent-that-session.org`
-/// is fixed; run with `--run-ignored only` to see it fail.
+/// known to each server it is connected to, including a server added to the
+/// catalog while the session runs
+/// (`issues/2026-11-03-a-server-added-while-a-session-runs-is-never-sent-that-session.org`).
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "issues/2026-11-03-a-server-added-while-a-session-runs-is-never-sent-that-session.org"]
 async fn a_server_added_while_a_session_runs_is_sent_that_session() {
     let _log = TestLog::new("late-server-gets-session");
     let tmp = tempfile::tempdir().unwrap();
@@ -1210,6 +1224,207 @@ async fn a_server_added_while_a_session_runs_is_sent_that_session() {
         .await,
         "the running session is registered with the server added after it started"
     );
+    upstream.shutdown();
+    pool.shutdown();
+}
+
+/// AD-AREQ2 for a server added while a session runs: the server is owed the
+/// session from when it joins, even while it is down, so it is sent the
+/// session when it comes up although the session ended in the meantime.
+#[tokio::test(flavor = "current_thread")]
+async fn a_server_added_while_a_session_runs_and_down_until_it_ended_is_sent_that_session() {
+    let _log = TestLog::new("late-server-down");
+    let tmp = tempfile::tempdir().unwrap();
+    let counts = Arc::new(Counts::default());
+    // Reserve a port nothing listens on until the server comes up.
+    let reserved = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = reserved.local_addr().unwrap();
+    drop(reserved);
+    let url = format!("http://{addr}");
+    let pool = empty_pool();
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        tmp.path().to_path_buf(),
+        "device-a".to_string(),
+        Arc::new(RunningSessions),
+        fast_config(),
+    );
+    write_events(tmp.path(), "s-early", 2);
+    upstream.session_started("s-early");
+    pool.reconcile(&catalog_of(&[("late", url.as_str())], None));
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            read_outbox(tmp.path(), "s-early", "late").is_some()
+        })
+        .await,
+        "the server is owed the running session while it is down"
+    );
+    upstream.session_disconnected("s-early");
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    start_server_on(listener, StatusCode::OK, counts.clone());
+    assert!(
+        wait_until(Duration::from_secs(30), || counts
+            .registrations
+            .load(Ordering::SeqCst)
+            >= 1)
+        .await,
+        "the session is registered with the server once it is up"
+    );
+    upstream.shutdown();
+    pool.shutdown();
+}
+
+/// A live session a server holds no outbox for is claimed by that server's
+/// worker on every pass, not only when the pass reaches it: a pass stops at
+/// the first session whose upload is retried, so a later session would wait
+/// unclaimed and, ending meanwhile, never be sent there. Here the later
+/// session's outbox could not be written when it started (as for one that
+/// started before the server joined, the server's worker is the only one
+/// left to write it) while the earlier session's uploads keep failing.
+#[tokio::test(flavor = "current_thread")]
+async fn a_live_session_is_claimed_though_an_earlier_sessions_upload_keeps_failing() {
+    let log = TestLog::new("claim-behind-failing-session");
+    let tmp = tempfile::tempdir().unwrap();
+    let counts = Arc::new(Counts::default());
+    let url = start_server(StatusCode::INTERNAL_SERVER_ERROR, counts.clone()).await;
+    let pool = pool_with_servers(&[("hub", url.as_str())]);
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            pool.status_of("hub").is_some_and(|status| {
+                status.state == ah_server::server_pool::ConnectionState::Online
+            })
+        })
+        .await,
+        "the server comes online"
+    );
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        tmp.path().to_path_buf(),
+        "device-a".to_string(),
+        Arc::new(RunningSessions),
+        fast_config(),
+    );
+    write_events(tmp.path(), "s-a-failing", 2);
+    write_events(tmp.path(), "s-b-later", 2);
+    // A file where the outbox directory goes: the outbox cannot be written.
+    let blocker = outbox_path(tmp.path(), "s-b-later", "hub").parent().unwrap().to_path_buf();
+    std::fs::write(&blocker, b"").unwrap();
+    upstream.session_started("s-a-failing");
+    upstream.session_started("s-b-later");
+    assert_eq!(read_outbox(tmp.path(), "s-b-later", "hub"), None);
+    assert!(
+        wait_until(Duration::from_secs(20), || counts
+            .appends
+            .load(Ordering::SeqCst)
+            >= 2)
+        .await,
+        "the earlier session's upload is retried"
+    );
+    std::fs::remove_file(&blocker).unwrap();
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            read_outbox(tmp.path(), "s-b-later", "hub").is_some()
+        })
+        .await,
+        "the later session is claimed while the earlier one keeps failing"
+    );
+    let claimed = log.lines_with(&["upstream_session_owed_late", "session_id=s-b-later"]);
+    assert_eq!(claimed.len(), 1, "{claimed:#?}");
+    upstream.shutdown();
+    pool.shutdown();
+}
+
+/// A server removed from the catalog and added again while a session runs
+/// keeps the outbox it had: a settled one is not reset to owe the session
+/// again, and the session is not sent there again.
+#[tokio::test(flavor = "current_thread")]
+async fn a_server_added_again_keeps_the_settled_outbox_it_had() {
+    let log = TestLog::new("late-server-settled");
+    let tmp = tempfile::tempdir().unwrap();
+    let counts = Arc::new(Counts::default());
+    let url = start_server(StatusCode::OK, counts.clone()).await;
+    let pool = empty_pool();
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        tmp.path().to_path_buf(),
+        "device-a".to_string(),
+        Arc::new(RunningSessions),
+        fast_config(),
+    );
+    write_events(tmp.path(), "s-settled", 2);
+    let path = outbox_path(tmp.path(), "s-settled", "late");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let settled = br#"{"acked":2,"finalized":false,"abandoned":"refused","reregistrations":0}"#;
+    std::fs::write(&path, settled).unwrap();
+    upstream.session_started("s-settled");
+    pool.reconcile(&catalog_of(&[("late", url.as_str())], None));
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            pool.status_of("late").is_some_and(|status| {
+                status.state == ah_server::server_pool::ConnectionState::Online
+            })
+        })
+        .await,
+        "the server comes online"
+    );
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(std::fs::read(&path).unwrap(), settled.to_vec());
+    assert_eq!(counts.registrations.load(Ordering::SeqCst), 0);
+    let late = log.lines_with(&["upstream_session_owed_late"]);
+    assert!(late.is_empty(), "{late:#?}");
+    upstream.shutdown();
+    pool.shutdown();
+}
+
+/// A URL nothing listens on: a server that stays offline.
+async fn closed_url() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    format!("http://{}", listener.local_addr().unwrap())
+}
+
+/// Whether a session that ended before a server joined is sent to it is an
+/// open product decision (the issue above): today it is not, and the skip is
+/// reported once per session and server, `upstream_session_not_owed`. The
+/// session stays tracked here because the offline `hub` is still owed it.
+#[tokio::test(flavor = "current_thread")]
+async fn an_ended_session_is_not_sent_to_a_server_added_after_it_ended() {
+    let log = TestLog::new("session-not-owed");
+    let tmp = tempfile::tempdir().unwrap();
+    let counts = Arc::new(Counts::default());
+    let url = start_server(StatusCode::OK, counts.clone()).await;
+    let offline = closed_url().await;
+    let pool = pool_with_servers(&[("hub", offline.as_str())]);
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        tmp.path().to_path_buf(),
+        "device-a".to_string(),
+        Arc::new(RunningSessions),
+        fast_config(),
+    );
+    assert!(wait_until(Duration::from_secs(10), || pool.status().len() == 1).await);
+    write_events(tmp.path(), "s-ended", 2);
+    upstream.session_started("s-ended");
+    upstream.session_disconnected("s-ended");
+    pool.reconcile(&catalog_of(
+        &[("hub", offline.as_str()), ("late", url.as_str())],
+        None,
+    ));
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            !log.lines_with(&["upstream_session_not_owed", "session_id=s-ended"]).is_empty()
+        })
+        .await,
+        "the skip is reported"
+    );
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let reported = log.lines_with(&["upstream_session_not_owed", "session_id=s-ended"]);
+    assert_eq!(reported.len(), 1, "reported once: {reported:#?}");
+    assert!(reported[0].contains(" WARN "), "{}", reported[0]);
+    assert!(reported[0].contains("server=late"), "{}", reported[0]);
+    let late = log.lines_with(&["upstream_session_owed_late"]);
+    assert!(late.is_empty(), "{late:#?}");
+    assert_eq!(read_outbox(tmp.path(), "s-ended", "late"), None);
+    assert_eq!(counts.registrations.load(Ordering::SeqCst), 0);
     upstream.shutdown();
     pool.shutdown();
 }
@@ -1615,6 +1830,285 @@ async fn a_session_whose_recorder_never_returns_is_finalized_after_the_adoption_
         "nothing more is owed"
     );
     assert_eq!(ledger.last_status().as_deref(), Some("stopped"));
+    upstream.shutdown();
+    pool.shutdown();
+}
+
+/// What a stand-in hub that loses a session on finalize was sent.
+#[derive(Default)]
+struct LosingHub {
+    registrations: AtomicUsize,
+    appends: AtomicUsize,
+    /// The last record of the session the hub holds; it drops to 0 when the
+    /// hub loses the session.
+    held: AtomicU64,
+    /// How many of the next finalizes find the session lost (`404`).
+    losses_left: AtomicUsize,
+    /// Finalizes answered `404`.
+    lost_finalizes: AtomicUsize,
+    /// Finalizes accepted, and what the hub held when it accepted the last.
+    finalizes: AtomicUsize,
+    sealed_holding: AtomicU64,
+}
+
+impl LosingHub {
+    fn losing(times: usize) -> Arc<Self> {
+        let hub = Self::default();
+        hub.losses_left.store(times, Ordering::SeqCst);
+        Arc::new(hub)
+    }
+
+    /// Every request the daemon made of the hub for the session.
+    fn requests(&self) -> usize {
+        self.registrations.load(Ordering::SeqCst)
+            + self.appends.load(Ordering::SeqCst)
+            + self.lost_finalizes.load(Ordering::SeqCst)
+            + self.finalizes.load(Ordering::SeqCst)
+    }
+}
+
+/// A stand-in hub that keeps a session's records by their sequence number,
+/// as a hub's high-water mark does, and answers the next
+/// [`LosingHub::losses_left`] finalizes `404`, forgetting what it held, as a
+/// hub whose database was reset does.
+async fn start_losing_hub(hub: Arc<LosingHub>) -> String {
+    let (registrations, appends, finalizes) = (hub.clone(), hub.clone(), hub);
+    let app = Router::new()
+        .route(
+            "/api/v1/healthz",
+            get(|| async { axum::Json(serde_json::json!({"status": "ok"})) }),
+        )
+        .route("/api/v1/metrics/tokens", get(idle_sse))
+        .route("/api/v1/daemon-channel", get(idle_sse))
+        .route(
+            "/api/v1/sessions/:id/direct",
+            put(move || {
+                let hub = registrations.clone();
+                async move {
+                    hub.registrations.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::OK,
+                        axum::Json(serde_json::json!({"sessionId": "s", "origin": "o"})),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/api/v1/sessions/:id/recording/append",
+            post(move |headers: axum::http::HeaderMap| {
+                let hub = appends.clone();
+                async move {
+                    hub.appends.fetch_add(1, Ordering::SeqCst);
+                    let last = headers
+                        .get("x-ah-last-event-seq")
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .unwrap_or_default();
+                    let held = hub.held.fetch_max(last, Ordering::SeqCst).max(last);
+                    axum::Json(ah_rest_api_contract::RecordingAppendResponse {
+                        acknowledged_seq: held,
+                    })
+                    .into_response()
+                }
+            }),
+        )
+        .route(
+            "/api/v1/sessions/:id/recording/finalize",
+            post(move || {
+                let hub = finalizes.clone();
+                async move {
+                    let lost = hub
+                        .losses_left
+                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                            left.checked_sub(1)
+                        })
+                        .is_ok();
+                    if lost {
+                        hub.lost_finalizes.fetch_add(1, Ordering::SeqCst);
+                        hub.held.store(0, Ordering::SeqCst);
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    hub.finalizes.fetch_add(1, Ordering::SeqCst);
+                    hub.sealed_holding.store(hub.held.load(Ordering::SeqCst), Ordering::SeqCst);
+                    axum::Json(ah_rest_api_contract::RecordingFinalizeResponse {
+                        finalized_at: "2026-11-03T06:08:39Z".to_string(),
+                    })
+                    .into_response()
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    url
+}
+
+/// The records of a session that ran and completed, and its outbox for the
+/// hub: an ended session a previous daemon still owed the hub. Returns how
+/// many records it holds.
+fn write_ended_session(recordings: &Path, session_id: &str) -> u64 {
+    let registry = ah_rest_server::ahr_events::AhrEventWriterRegistry::new(
+        recordings.to_path_buf(),
+        ah_core::EventStoragePolicy::AhrOnly,
+    );
+    let started = chrono::Utc::now().timestamp_millis() as u64 - 60_000;
+    let events = [
+        SessionEvent::status(SessionStatus::Running, started),
+        SessionEvent::log(
+            ah_rest_api_contract::SessionLogLevel::Info,
+            "line 0".to_string(),
+            None,
+            started + 1,
+        ),
+        SessionEvent::log(
+            ah_rest_api_contract::SessionLogLevel::Info,
+            "line 1".to_string(),
+            None,
+            started + 2,
+        ),
+        SessionEvent::status(SessionStatus::Completed, started + 3),
+    ];
+    for (i, event) in (0u32..).zip(&events) {
+        registry.write_event(session_id, event, i).unwrap();
+    }
+    registry.finalize_session(session_id);
+    let outbox = outbox_path(recordings, session_id, "hub");
+    std::fs::create_dir_all(outbox.parent().unwrap()).unwrap();
+    std::fs::write(
+        &outbox,
+        serde_json::to_vec(&ah_server::direct_upstream::OutboxState::default()).unwrap(),
+    )
+    .unwrap();
+    events.len() as u64
+}
+
+/// A daemon starting over `recordings` with its upstream to the hub at `url`.
+async fn upstream_to(recordings: &Path, url: &str) -> (DirectUpstream, ServerConnectionPool) {
+    let pool = pool_for(Some(url));
+    assert!(wait_until(Duration::from_secs(10), || !pool.status().is_empty()).await);
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        recordings.to_path_buf(),
+        "device-a".to_string(),
+        Arc::new(RecordedSessions {
+            recordings: recordings.to_path_buf(),
+        }),
+        fast_config(),
+    );
+    (upstream, pool)
+}
+
+/// A hub that lost an ended session by the time it is asked to finalize its
+/// recording (`404`) is sent the session again: registered, every record
+/// appended again, and then finalized, so the hub's copy equals the local one
+/// (AD-AREQ3; issue 2026-11-03-a-finalize-the-server-answers-404-is-retried-forever).
+#[tokio::test(flavor = "current_thread")]
+async fn a_session_the_server_lost_before_its_finalize_is_sent_again_and_finalized() {
+    let log = TestLog::new("finalize-lost-once");
+    let tmp = tempfile::tempdir().unwrap();
+    let session_id = "s-lost-at-finalize";
+    let records = write_ended_session(tmp.path(), session_id);
+    let hub = LosingHub::losing(1);
+    let url = start_losing_hub(hub.clone()).await;
+    let (upstream, pool) = upstream_to(tmp.path(), &url).await;
+
+    assert!(
+        wait_until(Duration::from_secs(60), || {
+            read_outbox(tmp.path(), session_id, "hub").is_some_and(|outbox| outbox.finalized)
+        })
+        .await,
+        "the recording is finalized after the hub lost it: outbox {:?}, \
+         {} registrations, {} appends, {} lost finalizes, {} finalizes",
+        read_outbox(tmp.path(), session_id, "hub"),
+        hub.registrations.load(Ordering::SeqCst),
+        hub.appends.load(Ordering::SeqCst),
+        hub.lost_finalizes.load(Ordering::SeqCst),
+        hub.finalizes.load(Ordering::SeqCst),
+    );
+    assert_eq!(hub.lost_finalizes.load(Ordering::SeqCst), 1);
+    assert_eq!(hub.finalizes.load(Ordering::SeqCst), 1);
+    // At least: a reconnect of the pool (a probe that times out on a loaded
+    // host) registers the session once more.
+    assert!(
+        hub.registrations.load(Ordering::SeqCst) >= 2,
+        "the session is registered again after the hub lost it"
+    );
+    assert!(
+        hub.appends.load(Ordering::SeqCst) >= 2,
+        "the records are appended again"
+    );
+    assert_eq!(
+        hub.sealed_holding.load(Ordering::SeqCst),
+        records,
+        "the hub holds every record when it seals the recording"
+    );
+    let outbox = read_outbox(tmp.path(), session_id, "hub").unwrap();
+    assert_eq!(outbox.reregistrations, 1);
+    assert_eq!(outbox.acked, records);
+    assert_eq!(
+        log.lines_with(&["upstream_session_reregistering", session_id]).len(),
+        1,
+        "the re-registration is logged once"
+    );
+    upstream.shutdown();
+    pool.shutdown();
+}
+
+/// A hub that loses the session on every finalize is sent it again at most
+/// `max_reregistrations` times, the same bound as an append's `404`; then the
+/// session's upload is given up and nothing more is sent.
+#[tokio::test(flavor = "current_thread")]
+async fn a_session_the_server_keeps_losing_at_finalize_is_given_up_after_the_bound() {
+    let log = TestLog::new("finalize-lost-always");
+    let tmp = tempfile::tempdir().unwrap();
+    let session_id = "s-always-lost-at-finalize";
+    let records = write_ended_session(tmp.path(), session_id);
+    let hub = LosingHub::losing(usize::MAX);
+    let url = start_losing_hub(hub.clone()).await;
+    let (upstream, pool) = upstream_to(tmp.path(), &url).await;
+
+    let max = DirectUpstreamConfig::default().max_reregistrations as usize;
+    assert!(
+        wait_until(Duration::from_secs(60), || {
+            read_outbox(tmp.path(), session_id, "hub").is_some_and(|o| o.abandoned.is_some())
+        })
+        .await,
+        "the upload is given up after the bound: outbox {:?}, \
+         {} registrations, {} appends, {} lost finalizes",
+        read_outbox(tmp.path(), session_id, "hub"),
+        hub.registrations.load(Ordering::SeqCst),
+        hub.appends.load(Ordering::SeqCst),
+        hub.lost_finalizes.load(Ordering::SeqCst),
+    );
+    assert_eq!(
+        hub.lost_finalizes.load(Ordering::SeqCst),
+        max + 1,
+        "the first finalize and {max} more"
+    );
+    // At least, as above: a reconnect registers the session once more.
+    assert!(
+        hub.registrations.load(Ordering::SeqCst) > max,
+        "the first registration and {max} more"
+    );
+    assert_eq!(
+        hub.appends.load(Ordering::SeqCst),
+        max + 1,
+        "the records are resent after each loss"
+    );
+    assert_eq!(hub.finalizes.load(Ordering::SeqCst), 0);
+    let outbox = read_outbox(tmp.path(), session_id, "hub").unwrap();
+    assert!(!outbox.finalized);
+    assert!(outbox.acked <= records);
+    assert_eq!(
+        log.lines_with(&["upstream_session_abandoned", session_id]).len(),
+        1
+    );
+    // Nothing more is sent for it.
+    let requests = hub.requests();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(hub.requests(), requests);
     upstream.shutdown();
     pool.shutdown();
 }

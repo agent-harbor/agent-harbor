@@ -121,10 +121,67 @@ async fn exchange_api_key_for_session(
                  `api_key_file` entry (HTTP 401)"
             );
         }
+        if let Some(message) = known_exchange_failure(server, &body) {
+            bail!("{message} (HTTP {status})");
+        }
         bail!(
             "API-key session exchange against {server} failed: HTTP {status}: {}",
             crate::login::oauth_error_summary(&body)
         );
     }
     serde_json::from_slice(&body).context("decode the API-key session response")
+}
+
+/// Fixed CLI text for the session exchange's own error codes, or `None` for any
+/// other body.
+///
+/// The server's `message` is free-form prose, so the CLI never echoes it: each
+/// code the exchange returns (`api_key_session.rs`) maps to a message written
+/// here. Otherwise the operator sees only the error code, and cannot tell that
+/// the fix is a flag on the hub. Unknown codes and bodies return `None`, so the
+/// caller keeps the redacted [`crate::login::oauth_error_summary`] for them.
+fn known_exchange_failure(server: &str, body: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    match value.get("error")?.as_str()? {
+        "session_signing_unavailable" => Some(format!(
+            "the server at {server} cannot issue sessions: it has no session signing key. \
+             Start it with `--server-token-key <path>` (or set `AH_JWT_SECRET`)"
+        )),
+        "session_mint_failed" => Some(format!(
+            "the server at {server} could not sign the session tokens; check the server's log"
+        )),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::known_exchange_failure;
+
+    const SERVER: &str = "https://hub.example:39030";
+
+    #[test]
+    fn session_signing_unavailable_names_the_hub_side_remedy() {
+        // The body the server returns for a hub with no session signing key;
+        // its prose is deliberately not what the CLI prints.
+        let body = br#"{"error":"session_signing_unavailable","message":"this server has no session signing key configured (set AH_JWT_SECRET or start the server with --server-token-key <PATH>); the API-key session exchange is unavailable"}"#;
+        let Some(message) = known_exchange_failure(SERVER, body) else {
+            panic!("session_signing_unavailable must map to a fixed message");
+        };
+        assert!(
+            message.starts_with("the server at https://hub.example:39030 cannot issue sessions"),
+            "{message}"
+        );
+        assert!(message.contains("--server-token-key <path>"), "{message}");
+        assert!(message.contains("AH_JWT_SECRET"), "{message}");
+        assert!(!message.contains("this server has no session"), "{message}");
+    }
+
+    #[test]
+    fn unknown_codes_and_bodies_are_not_echoed() {
+        let unknown = br#"{"error":"brand_new_code","message":"attacker-controlled text"}"#;
+        assert!(known_exchange_failure(SERVER, unknown).is_none());
+        assert!(known_exchange_failure(SERVER, b"<html>proxy error</html>").is_none());
+        assert!(known_exchange_failure(SERVER, b"{}").is_none());
+    }
 }

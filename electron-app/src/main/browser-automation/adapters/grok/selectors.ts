@@ -362,3 +362,40 @@ export const grokFeatureSelectors = {
    */
   realtimeDataToggle: '[data-testid="realtime-data-toggle"]',
 };
+
+/**
+ * Voice mode controls (the browser voice-dialogue backend, voice/).
+ *
+ * VERIFIED on a signed-in grok.com on 2026-11-03 (VMP-M7; the managed
+ * profile `ah ask` uses, headless Chromium 1228): the composer's "Enter voice
+ * mode (⌘⇧O)" button starts a spoken conversation in the page, which opens
+ * the microphone, plays a short chime, answers aloud through Web Audio and
+ * shows both sides as `[data-message-role]` messages; "Exit voice mode" ends
+ * it. While voice is on, the composer ("Ask Grok anything") is replaced by a
+ * text box labelled "How can Grok help?" (`composer`). The adapter's older
+ * `voiceModeButton` (the exact label without the shortcut) no longer matches
+ * and is kept only as a fallback.
+ */
+export const grokVoiceModeSelectors = {
+  /** Candidates for the button that starts voice mode, tried in order. */
+  start: [
+    // Observed 2026-11-03: the label carries the shortcut, "Enter voice mode (⌘⇧O)".
+    'button[aria-label^="Enter voice mode"]',
+    grokFeatureSelectors.voiceModeButton,
+    // Not *="voice mode": that also matches the "Exit voice mode" button.
+    'button[aria-label*="enter voice mode" i]',
+  ],
+  /** Candidates for the control that ends it. */
+  stop: ['button[aria-label="Exit voice mode"]', 'button[aria-label="End voice mode"]'],
+  /**
+   * Overlays observed on grok.com 2026-11-03 that cover the composer: the
+   * cookie notice (its "Reject All", which keeps optional cookies off) and the
+   * feature-email prompt ("No, thank you").
+   */
+  dismiss: ['button:has-text("Reject All")', 'button:has-text("No, thank you")'],
+  /**
+   * The text box voice mode shows in place of the composer (observed
+   * 2026-11-03; the composer "Ask Grok anything" is hidden while voice is on).
+   */
+  composer: ['textarea[aria-label="How can Grok help?"]'],
+};

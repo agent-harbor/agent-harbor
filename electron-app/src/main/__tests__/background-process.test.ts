@@ -38,7 +38,19 @@ async function withModule<T>(
 ): Promise<T> {
   const dir = await mkdtemp(join(tmpdir(), 'background-process-test-'));
   const electronStub = join(dir, 'electron-stub.mjs');
-  await writeFile(electronStub, 'export const app = { isPackaged: false };\n');
+  // The status module (packaged apps only) also imports these; nothing here
+  // reaches them, because these cases pass no status.
+  await writeFile(
+    electronStub,
+    [
+      'export const app = { isPackaged: false };',
+      'export const Notification = {};',
+      'export const BrowserWindow = {};',
+      'export const clipboard = {};',
+      'export const dialog = {};',
+      'export const shell = {};',
+    ].join('\n'),
+  );
   const bundlePath = join(dir, 'background-process.mjs');
   await build({
     entryPoints: [join(process.cwd(), 'src/main/background-process.ts')],

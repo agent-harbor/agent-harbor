@@ -3014,6 +3014,17 @@ describe('account-limits view model words every view origin (AL41)', () => {
         "Hub hub-a does not serve account limits since 11:00; showing this device's local copy " +
           'as of 10:00',
       ],
+      // AL49: a hub named by several addresses.
+      [
+        'all_addresses_unreachable',
+        "Hub hub-a unreachable at every address since 11:00; showing this device's local copy " +
+          'as of 10:00',
+      ],
+      [
+        'all_addresses_timeout',
+        "Hub hub-a not answering at any address since 11:00; showing this device's local copy " +
+          'as of 10:00',
+      ],
       // A reason a later daemon may add is never guessed at.
       [
         'some_new_reason',

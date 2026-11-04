@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed (live sessions); ended sessions need a product decision
   :recorded: 2026-11-03
   :observed_in: agent-harbor @ 2abe089055 (agents)
   :area: crates/ah-server/src/direct_upstream.rs (=DirectUpstream::session_started=, =run_upload_worker=), crates/ah-server/src/server_pool.rs (=ServerConnectionPool::reconcile=), specs/Auto-Daemonization.md AD-AREQ1, AD-AREQ5
@@ -65,3 +65,48 @@
     (the feature this path implements).
   - =specs/Fleet-Observability.md= (the =upstream_session_owed= and
     =upstream_session_not_owed= events).
+
+* Resolution
+
+  Fixed for live sessions by cb956baf6a (fix(direct-sessions): send a
+  running session to a server added while it runs).
+
+  - Each server's upload worker claims, at the top of every pass, every
+    live session it holds no outbox for, before it checks the server is
+    online and before it pays any session. It creates the outbox
+    =session_started= would have written, under the same =live= lock, and
+    never replaces one that exists, settled or not. It logs INFO
+    =upstream_session_owed_late= once per session and server. An outbox
+    that could not be written at the session's start is retried the same
+    way.
+  - A server that is down when it is added still claims the running
+    sessions, so it is sent them when it comes up, even if they have ended
+    by then. specs/Auto-Daemonization.md step 0 now says a server added
+    while the session runs is owed it from then on.
+  - =a_server_added_while_a_session_runs_is_sent_that_session= is no longer
+    ignored. The tests in =crates/ah-server/tests/direct_upstream_m20.rs=
+    also cover:
+    - the claim being logged once;
+    - a server that is down until the session ended;
+    - a claim while an earlier session's uploads keep failing;
+    - a server removed and added again keeping its settled outbox;
+    - an ended session not being sent.
+
+  Left open:
+  - *Product decision (not made here):* should a server added after a
+    session ended be sent that session? Today it is not. It is D16 in
+    specs/Fleet-Observability.md § 7, with its options. While the
+    session is still tracked (it still owes another server), the worker
+    logs WARN =upstream_session_not_owed= for it once. A session already
+    settled everywhere is skipped without a log.
+  - The "ended" call is made at the new server's worker's first pass,
+    about 1.5 s after it joins. A session that ends inside that window
+    counts as ended before the server joined.
+  - After a daemon restart, sessions that =scan_owed= recovers are not live
+    until their recorder reconnects. A server added across the restart
+    logs =upstream_session_not_owed= for them meanwhile, and then
+    =session_started= makes them owed and sends them. Nothing is lost, but
+    that WARN is wrong.
+  - Outbox creation is now blocking file I/O under the =live= lock, and
+    each pass reads one outbox per live session per server, including
+    while the server is down.

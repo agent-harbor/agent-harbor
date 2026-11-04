@@ -1,0 +1,481 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Live-Upgrades LU-M2: a daemon restart or a client of another build never
+//! downgrades the host's current daemon, and a daemon started from inside an
+//! agent session outlives that session (`specs/Live-Upgrades.md` § Daemon
+//! replacement (LU-M2), § Who starts the runner, OD-6).
+//!
+//! Every daemon, recorder and supervisor here is the real `ah` binary; nothing
+//! is mocked. The "older build" is the same binary behind a wrapper script,
+//! which gives it another payload identity exactly as a Nix wrapper of
+//! another store path does (`AH_BIN` names the wrapper). Each test runs in its
+//! own short `/tmp` root with `HOME`, `AH_HOME` and every XDG directory
+//! redirected into it, and prints that root on failure. Only processes the
+//! test started, or that its own daemon PID file names, are signalled.
+
+#![cfg(unix)]
+
+use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use ah_activation_store::ActivationStore;
+use ah_cli::daemon::{DaemonPidFile, read_pid_file_opt};
+use anyhow::{Context, Result, bail};
+
+struct Env {
+    root: PathBuf,
+    pid_file: PathBuf,
+    control_sock: PathBuf,
+    task_manager_sock: PathBuf,
+    activation_store: PathBuf,
+    ah_bin: PathBuf,
+    /// Set by [`Self::passed`]; until then the root is kept as evidence.
+    passed: std::cell::Cell<bool>,
+}
+
+impl Env {
+    fn new() -> Result<Self> {
+        let root = PathBuf::from("/tmp").join(format!(
+            "ahm2-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        for dir in [
+            "home",
+            "ah-home",
+            "run",
+            "recordings",
+            "xdg-state",
+            "xdg-data",
+            "xdg-config",
+            "xdg-cache",
+        ] {
+            std::fs::create_dir_all(root.join(dir))?;
+        }
+        Ok(Self {
+            pid_file: root.join("ah-home").join("server.pid"),
+            control_sock: root.join("run").join("ctl.sock"),
+            task_manager_sock: root.join("run").join("tm.sock"),
+            activation_store: root.join("activation-store"),
+            ah_bin: assert_cmd::cargo::cargo_bin!("ah").to_path_buf(),
+            passed: std::cell::Cell::new(false),
+            root,
+        })
+    }
+
+    /// The isolated environment, as `(key, value)` pairs, so the in-process
+    /// client of [`older_client_does_not_downgrade_the_current_daemon`] can
+    /// apply the same one.
+    fn vars(&self) -> Vec<(&'static str, PathBuf)> {
+        vec![
+            ("HOME", self.root.join("home")),
+            ("AH_HOME", self.root.join("ah-home")),
+            ("XDG_STATE_HOME", self.root.join("xdg-state")),
+            ("XDG_DATA_HOME", self.root.join("xdg-data")),
+            ("XDG_CONFIG_HOME", self.root.join("xdg-config")),
+            ("XDG_CACHE_HOME", self.root.join("xdg-cache")),
+            ("XDG_RUNTIME_DIR", self.root.join("run")),
+            ("AH_SOCKET_DIR", self.root.join("run")),
+            ("AH_RECORDINGS_DIR", self.root.join("recordings")),
+            (
+                "AH_DAEMON_DB_PATH",
+                self.root.join("ah-home").join("daemon.sqlite"),
+            ),
+            ("AH_DAEMON_PID_FILE", self.pid_file.clone()),
+            ("AH_DAEMON_CONTROL_SOCK", self.control_sock.clone()),
+            ("AH_TASK_MANAGER_SOCKET", self.task_manager_sock.clone()),
+            ("AH_ACTIVATION_STORE", self.activation_store.clone()),
+            ("AH_LOG_FILE", self.root.join("daemon.log")),
+        ]
+    }
+
+    /// Variables a developer's own session or host would leak into the test:
+    /// its `ah` (Home Manager's `AH_BIN`), and its recorder's daemon route.
+    const SCRUBBED: [&'static str; 6] = [
+        "AH_BIN",
+        "AH_DAEMON_PAYLOAD_VERSION",
+        "AH_DAEMON_SPAWN_SOCKET",
+        "AH_DAEMON_SPAWN_OWNER_PID",
+        "AH_DAEMON_SPAWN_PID_FILE",
+        "AH_RECORDER_IPC_SOCKET",
+    ];
+
+    fn command(&self, program: &Path) -> Command {
+        let mut cmd = Command::new(program);
+        for (key, value) in self.vars() {
+            cmd.env(key, value);
+        }
+        for key in Self::SCRUBBED {
+            cmd.env_remove(key);
+        }
+        cmd.env("AH_FS_RECONCILE_ENABLED", "0")
+            .env("AH_LEAK_GC_ENABLED", "0")
+            .env("RUST_LOG", "info")
+            .env_remove("TMUX")
+            .stdin(Stdio::null());
+        cmd
+    }
+
+    /// The test passed: its root may be removed.
+    fn passed(&self) {
+        self.passed.set(true);
+    }
+
+    fn hint(&self) -> String {
+        format!("evidence dir: {}", self.root.display())
+    }
+
+    /// A wrapper script that runs this build under another identity, the way
+    /// a Nix wrapper of an older store path does.
+    fn older_build(&self) -> Result<PathBuf> {
+        self.wrapper_in(&self.root.join("older"))
+    }
+
+    /// The current runtime root: `<root>/bin/ah` is a wrapper of this build,
+    /// as a Nix package's `bin/ah` is.
+    fn current_root(&self) -> PathBuf {
+        self.root.join("current-root")
+    }
+
+    /// `<runtime_root>/bin/ah`: a wrapper that execs this build and, like the
+    /// Nix wrapper, names itself in `AH_BIN` unless one is inherited.
+    fn wrapper_in(&self, runtime_root: &Path) -> Result<PathBuf> {
+        let dir = runtime_root.join("bin");
+        std::fs::create_dir_all(&dir)?;
+        let wrapper = dir.join("ah");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nexport AH_BIN=\"${{AH_BIN:-$0}}\"\nexec '{}' \"$@\"\n",
+                self.ah_bin.display()
+            ),
+        )?;
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))?;
+        Ok(wrapper)
+    }
+
+    /// Make [`Self::current_root`] the activation store's current runtime
+    /// root, for the daemon of this test's PID file. Returns its launcher.
+    fn activate_current_root(&self) -> Result<PathBuf> {
+        let launcher = self.wrapper_in(&self.current_root())?;
+        let store = ActivationStore::open(&self.activation_store)?;
+        let root = self.current_root();
+        let mut metadata = BTreeMap::new();
+        metadata.insert(
+            ah_server::current_build::PID_FILE_METADATA_KEY.to_string(),
+            self.pid_file.to_string_lossy().into_owned(),
+        );
+        store.activate_immutable_package_root("test", root, metadata)?;
+        Ok(launcher)
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        // Evidence stays for a failing test; a passing one cleans up.
+        if self.passed.get() {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+}
+
+/// A process the test started, killed when it is dropped.
+struct Owned(Child);
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A daemon the test did not start itself but whose PID its own PID file
+/// names; terminated when dropped.
+struct DaemonPid(u32);
+
+impl Drop for DaemonPid {
+    fn drop(&mut self) {
+        if pid_running(self.0) {
+            let _ = Command::new("kill").arg(self.0.to_string()).status();
+        }
+    }
+}
+
+fn pid_running(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn wait_for_pid_file(env: &Env, timeout: Duration) -> Result<DaemonPidFile> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(Some(pid_file)) = read_pid_file_opt(&env.pid_file) {
+            if pid_running(pid_file.pid) {
+                return Ok(pid_file);
+            }
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "no live daemon published {} within {timeout:?}; {}",
+                env.pid_file.display(),
+                env.hint()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn spawn_daemon(env: &Env, program: &Path) -> Result<Owned> {
+    let mut cmd = env.command(program);
+    cmd.args([
+        "server",
+        "start",
+        "--no-access-point-loop",
+        "--daemon-child",
+        "--idle-timeout",
+        "600",
+        "--rest-port",
+        "0",
+        "--pid-file",
+    ])
+    .arg(&env.pid_file)
+    .arg("--control-sock")
+    .arg(&env.control_sock)
+    .arg("--task-manager-sock")
+    .arg(&env.task_manager_sock)
+    .arg("--recordings-dir")
+    .arg(env.root.join("recordings"))
+    .stdout(std::fs::File::create(env.root.join("daemon.stdout.log"))?)
+    .stderr(std::fs::File::create(env.root.join("daemon.stderr.log"))?);
+    Ok(Owned(cmd.spawn().context("spawning ah server start")?))
+}
+
+/// The in-process strict client of another build: the discovery an `ah
+/// <agent>` launch of that build runs, with its spawn recipe and identity.
+fn strict_options_of(env: &Env, executable: &Path) -> ah_server::client::EnsureDaemonOptions {
+    let mut opts =
+        ah_server::client::EnsureDaemonOptions::new(env.pid_file.clone(), env.control_sock.clone());
+    opts.spawn_args = vec![
+        executable.into(),
+        "server".into(),
+        "start".into(),
+        "--no-access-point-loop".into(),
+    ];
+    opts.spawn_env = env
+        .vars()
+        .into_iter()
+        .map(|(key, value)| (key.into(), value.into_os_string()))
+        .chain([("AH_BIN".into(), executable.as_os_str().to_os_string())])
+        .collect();
+    opts.expected_version = Some(ah_cli::daemon::payload_version_for_executable(executable));
+    opts.overall_timeout = Duration::from_secs(30);
+    opts
+}
+
+/// A launch of an older build (its own payload identity, not under the
+/// current runtime root) finds the current daemon running. It must use it,
+/// not replace it with its own build: the downgrade observed on the fleet
+/// (`issues/2026-11-02-an-agent-session-keeps-calling-the-ah-it-was-launched-with-after-the-host-upgrades.org`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(daemon_live_upgrade_m2_env)]
+async fn older_client_does_not_downgrade_the_current_daemon() -> Result<()> {
+    let env = Env::new()?;
+    let launcher = env.activate_current_root()?;
+    let _daemon = spawn_daemon(&env, &launcher)?;
+    let before = wait_for_pid_file(&env, Duration::from_secs(60))?;
+
+    // The client runs in this process: give it the test's environment.
+    for (key, value) in env.vars() {
+        std::env::set_var(key, value);
+    }
+    for key in Env::SCRUBBED {
+        std::env::remove_var(key);
+    }
+    // An older build: this binary run directly, not the current root's.
+    let opts = strict_options_of(&env, &env.ah_bin);
+    assert_ne!(
+        opts.expected_version.as_deref(),
+        Some(before.version.as_str()),
+        "the older build must have another identity for this test to mean anything"
+    );
+    let result = ah_server::client::ensure_daemon_running(opts).await;
+    let after = read_pid_file_opt(&env.pid_file)?;
+    let _cleanup = after.as_ref().filter(|pf| pf.pid != before.pid).map(|pf| DaemonPid(pf.pid));
+
+    result.with_context(|| format!("the older client could not reach a daemon; {}", env.hint()))?;
+    let after = after.context("no PID file after the older client ran")?;
+    assert_eq!(
+        (after.pid, after.version.as_str()),
+        (before.pid, before.version.as_str()),
+        "an older client replaced the current daemon; {}",
+        env.hint()
+    );
+    assert!(
+        pid_running(before.pid),
+        "the current daemon is gone; {}",
+        env.hint()
+    );
+    env.passed();
+    Ok(())
+}
+
+/// A daemon of an older build is still replaced, and the replacement is the
+/// current build, started from its launcher with none of the spawning
+/// build's runtime environment, even when the client itself is older still.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(daemon_live_upgrade_m2_env)]
+async fn current_client_replaces_an_older_daemon() -> Result<()> {
+    let env = Env::new()?;
+    let launcher = env.activate_current_root()?;
+    let older = env.older_build()?;
+    let _daemon = spawn_daemon(&env, &older)?;
+    let before = wait_for_pid_file(&env, Duration::from_secs(60))?;
+
+    for (key, value) in env.vars() {
+        std::env::set_var(key, value);
+    }
+    for key in Env::SCRUBBED {
+        std::env::remove_var(key);
+    }
+    // A client of yet another build, with that build's runtime environment.
+    let mut opts = strict_options_of(&env, &env.ah_bin);
+    opts.spawn_env.extend([
+        ("AH_DAEMON_PAYLOAD_VERSION".into(), "a-stale-stamp".into()),
+        (
+            "AH_RUNTIME_GC_ROOT".into(),
+            env.root.join("gc-of-the-old-build").into_os_string(),
+        ),
+        (
+            "AH_LIB_DIR".into(),
+            env.root.join("old-ah-lib").into_os_string(),
+        ),
+    ]);
+    let result = ah_server::client::ensure_daemon_running(opts).await;
+    let after = read_pid_file_opt(&env.pid_file)?;
+    let _cleanup = after.as_ref().filter(|pf| pf.pid != before.pid).map(|pf| DaemonPid(pf.pid));
+    result.with_context(|| {
+        format!(
+            "the current client could not reach a daemon; {}",
+            env.hint()
+        )
+    })?;
+    let after = after.context("no PID file after the current client ran")?;
+    assert_ne!(
+        after.pid,
+        before.pid,
+        "the older daemon was kept; {}",
+        env.hint()
+    );
+    assert_eq!(
+        ah_server::current_build::payload_identity_executable(&after.version)
+            .map(|path| path.canonicalize().unwrap_or(path)),
+        Some(launcher.canonicalize()?),
+        "the replacement is not the current build's launcher; {}",
+        env.hint()
+    );
+    #[cfg(target_os = "linux")]
+    {
+        let environ = std::fs::read(format!("/proc/{}/environ", after.pid))?;
+        let environ: Vec<String> = environ
+            .split(|byte| *byte == 0)
+            .map(|entry| String::from_utf8_lossy(entry).into_owned())
+            .collect();
+        for stale in ["AH_RUNTIME_GC_ROOT=", "AH_LIB_DIR="] {
+            assert!(
+                !environ.iter().any(|entry| entry.starts_with(stale) && entry.contains("old")),
+                "the current build's daemon inherited {stale} of the old build: {environ:?}; {}",
+                env.hint()
+            );
+        }
+        let root = format!(
+            "AH_RUNTIME_ROOT={}",
+            env.current_root().canonicalize()?.display()
+        );
+        assert!(
+            environ.contains(&root),
+            "{root} missing: {environ:?}; {}",
+            env.hint()
+        );
+    }
+    env.passed();
+    Ok(())
+}
+
+/// An `ah` command inside an agent's supervised command tree starts the
+/// daemon (none is running). The daemon must survive the end of that tree:
+/// the session's recorder, outside it, starts the daemon on the command's
+/// behalf (OD-6). Before, the tree's subreaper adopted the daemon and retired
+/// it with the session
+/// (`issues/2026-11-03-a-daemon-auto-spawned-inside-an-agent-session-dies-when-that-session-ends.org`).
+#[test]
+fn daemon_spawned_in_an_agent_tree_outlives_the_session() -> Result<()> {
+    let env = Env::new()?;
+    let session_id = "lum2-tree";
+    // The recorder must not start a daemon of its own first: only the
+    // command inside the tree may, so the test exercises its spawn.
+    let script = format!(
+        "unset AH_DAEMON_CLIENT_NO_AUTOSPAWN; '{ah}' session list >'{out}' 2>&1; echo rc=$? >>'{out}'",
+        ah = env.ah_bin.display(),
+        out = env.root.join("inner.log").display()
+    );
+    let mut cmd = env.command(&env.ah_bin);
+    cmd.env("AH_DAEMON_CLIENT_NO_AUTOSPAWN", "1")
+        .args([
+            "agent",
+            "record",
+            "--headless",
+            "--passthrough",
+            "--session-id",
+            session_id,
+        ])
+        .arg("--task-manager-socket")
+        .arg(&env.task_manager_sock)
+        .arg("--session-socket")
+        .arg(env.root.join("run").join("session.sock"))
+        .arg("--runner-manifest")
+        .arg(env.root.join("runner.json"))
+        .arg("--")
+        .arg(&env.ah_bin)
+        .args(["__ah-supervise-command-tree", "sh", "-c", &script])
+        .stdout(std::fs::File::create(env.root.join("recorder.stdout.log"))?)
+        .stderr(std::fs::File::create(env.root.join("recorder.stderr.log"))?);
+    let mut recorder = Owned(cmd.spawn().context("spawning ah agent record")?);
+
+    let daemon = wait_for_pid_file(&env, Duration::from_secs(90))?;
+    let _cleanup = DaemonPid(daemon.pid);
+
+    // The supervised command ends, its subreaper retires what it remembered
+    // (graceful signal, then SIGKILL after 2 s), and the recorder exits.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while matches!(recorder.0.try_wait(), Ok(None)) {
+        if Instant::now() >= deadline {
+            bail!("the recorder did not exit; {}", env.hint());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_secs(4));
+    let inner = std::fs::read_to_string(env.root.join("inner.log")).unwrap_or_default();
+    assert!(
+        inner.contains("rc=0"),
+        "the command inside the tree did not reach a daemon: {inner:?}; {}",
+        env.hint()
+    );
+    assert!(
+        pid_running(daemon.pid),
+        "the daemon started from inside the agent tree died with the session; inner: {:?}; {}",
+        std::fs::read_to_string(env.root.join("inner.log")).unwrap_or_default(),
+        env.hint()
+    );
+    env.passed();
+    Ok(())
+}

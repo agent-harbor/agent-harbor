@@ -535,6 +535,7 @@ mod tests {
                     probe_rtt_ms: None,
                     consecutive_failures: 3,
                     next_retry_ms: Some(4000),
+                    address_index: 0,
                     connects: 1,
                     last_failure: None,
                     last_error: Some("connection failed".to_string()),

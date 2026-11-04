@@ -1,0 +1,68 @@
+#+TITLE: The Terraform plan summary reports zero imports for a plan importing five objects
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-03
+  :observed_in: agent-harbor/infra @ 001822e
+  :area: .github/workflows/terraform.yml
+  :END:
+
+* Observed
+
+  The credentialed governance plan comment on infra PR 578 reports
+  =Import/read | 0= in its summary table, while the full OpenTofu output in
+  the same comment reports:
+
+  #+begin_example
+  Plan: 5 to import, 2 to add, 1 to change, 0 to destroy.
+  #+end_example
+
+  The five import action blocks name the new oq repository, default branch,
+  Actions permissions, vulnerability alerts, and security-updates setting.
+  The Add, Change, and Destroy table cells agree with the full output; the
+  import count does not. The credentialed-plan job succeeded, and the full
+  plan remains reviewable, so this display mismatch does not block PR 578.
+
+* Expected
+
+  Not specified. Proposed: the plan summary should count the five imported
+  objects and distinguish imports from provider reads if it displays both.
+  Its counts should agree with the complete plan presented immediately below
+  it. =metacraft-dev-guidelines/policies/how-to-create-new-repositories.md=,
+  section 5.6, already warns that the table can report zero for an importing
+  plan and directs reviewers to the full output; that is the current review
+  procedure rather than a correction of the misleading table.
+
+* Evidence
+
+  - Plan comment: https://github.com/agent-harbor/infra/pull/578#issuecomment-6610683468
+  - Credentialed job: https://github.com/agent-harbor/infra/actions/runs/41680077923/job/126076604185
+  - Tested merge commit: =7b3b79d2d1ef1d56976715c922a18da21f522c39=,
+    whose parents are live =b2367a0= and PR head =001822e=.
+
+  The table contains these exact rows:
+
+  #+begin_example
+  | Add | 2 |
+  | Change | 1 |
+  | Destroy | 0 |
+  | Import/read | 0 |
+  #+end_example
+
+  The caller is =.github/workflows/terraform.yml=; the location of the
+  incorrect count extraction inside its shared workflow has not been isolated.
+  This is a direct comparison of the posted table and plan, not an inferred
+  provider failure. Reproduce the comparison with:
+
+  #+begin_src sh
+  gh api repos/agent-harbor/infra/issues/578/comments --paginate \
+    --jq '.[] | select(.body | contains("mcl-terraform-plan:terraform/github/agent-harbor-governance-prod")) | .body'
+  #+end_src
+
+* Related
+
+  - =metacraft-dev-guidelines/policies/how-to-create-new-repositories.md=,
+    section 5.6: read the full plan and its action blocks before merging.
+  - =milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org=, FM1:
+    the oq repository adoption exposed this summary mismatch.

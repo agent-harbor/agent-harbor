@@ -13,6 +13,11 @@ Doubles, and why each is justified:
   replays the message shapes of a recorded exchange, including binary frames
   as Gemini sends them. The live endpoint is exercised by test_live_cloud.py
   when GEMINI_API_KEY is set.
+- The same scripted server records the WebSocket handshake request (its path
+  and x-goog-api-key header) as Google's endpoint would receive it, to check
+  that a key goes only in the header and never in the URL (VMP-M8), and that
+  no header is sent without a key. Only the handshake is under test there, so
+  no recorded exchange is needed; the key is a fixed non-secret string.
 """
 
 import asyncio
@@ -121,5 +126,53 @@ async def test_note_injection_and_interruption():
     # The audio sent after the interruption is dropped, and "interrupted" does not end a second response.
     assert sum(e.kind == "audio" for e in seen) == 1
     assert talker.queue.empty()
+    await talker.close()
+    server.close()
+
+
+async def test_api_key_goes_in_the_header_not_the_url():
+    """VMP-M8: the key is supplied at run time and must never reach a URL,
+    which handshake errors and logs repeat. The mock records the handshake
+    request as Google's endpoint would receive it."""
+    key = "test-key-not-a-secret"
+
+    async def script(ws, received):
+        received.append({"path": ws.request.path, "key": ws.request.headers.get("x-goog-api-key")})
+        received.append(json.loads(await ws.recv()))
+        await ws.send(json.dumps({"setupComplete": {}}))
+        await ws.wait_closed()
+
+    server, url, received = await mock_server(script)
+    talker = GeminiTalker(instructions="x", url=url + "/ws/live", api_key=key)
+    await talker.connect()
+    handshake = received[0]
+    assert handshake["key"] == key
+    assert key not in handshake["path"]
+    assert "key=" not in handshake["path"]
+    assert "setup" in received[1]
+    await talker.close()
+    server.close()
+
+
+async def test_no_key_sends_no_key_header(monkeypatch):
+    """Without a key (none given, none in the environment) the handshake
+    carries no x-goog-api-key header at all: the adapter must not send an
+    empty or placeholder key. The negative control for the test above."""
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+
+    async def script(ws, received):
+        received.append({"path": ws.request.path, "key": ws.request.headers.get("x-goog-api-key")})
+        received.append(json.loads(await ws.recv()))
+        await ws.send(json.dumps({"setupComplete": {}}))
+        await ws.wait_closed()
+
+    server, url, received = await mock_server(script)
+    talker = GeminiTalker(instructions="x", url=url + "/ws/live")
+    assert talker.api_key is None
+    await talker.connect()
+    assert received[0]["key"] is None
+    assert "key=" not in received[0]["path"]
+    assert "setup" in received[1]
     await talker.close()
     server.close()
