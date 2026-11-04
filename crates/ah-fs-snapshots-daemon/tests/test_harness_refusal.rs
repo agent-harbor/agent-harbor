@@ -1,8 +1,8 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! S3 of
-//! `issues/2026-10-31-a-launch-with-fs-snapshots-disable-snapshots-the-whole-home-dataset-on-every-tool-call.org`:
+//! S3 of the host-home snapshot leak (milestone HSL1,
+//! `milestones/2026-11-02-Host-Home-Snapshot-Leak.milestones.org`):
 //! a process under the test harness never reaches a real dataset.
 //!
 //! The client refuses, **before connecting**, a ZFS mutation of a dataset

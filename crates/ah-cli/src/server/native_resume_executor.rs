@@ -111,6 +111,17 @@ pub(crate) async fn resume_native_here(
                 .to_string(),
         ));
     }
+    // The hub never recorded this session, so it holds no assembled prompt
+    // for it (Enabled-Practices EP2): one here is not something this path
+    // can deliver as the source ran with it, and running without it would
+    // drop instructions silently.
+    if request.prompt_snapshot.is_some() {
+        return Err(PullRpcError::prompt_snapshot_refused(
+            "resume_agent: a native session the hub never recorded has no assembled prompt to \
+             resume with; the request carries one"
+                .to_string(),
+        ));
+    }
     let agent = resumable_agent(&request.agent, executor)?;
     let subject = format!("native session {}:{native_session_id}", agent.as_str());
     require_agent_binary(agent, executor, &subject)?;

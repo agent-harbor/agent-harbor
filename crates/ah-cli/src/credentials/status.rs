@@ -2015,6 +2015,18 @@ fn no_refresh_source(account: Option<&AccountLimits>) -> &'static str {
     }
 }
 
+/// The windows a successful refresh recorded, in words: "3 windows", or "no
+/// subscription windows" for a read that recorded none (milestone AL50: an
+/// Anthropic usage body with an empty `limits[]` is a successful read that
+/// writes no row, and the account's earlier rows stay).
+fn window_count(windows: u32) -> String {
+    if windows == 0 {
+        "no subscription windows".to_string()
+    } else {
+        format!("{windows} windows")
+    }
+}
+
 /// How one account's refresh went.
 fn refresh_phrase(account: Option<&AccountLimits>, result: &RefreshResult, now_ms: i64) -> String {
     use ah_rest_api_contract::refresh_reason as reason;
@@ -2047,21 +2059,31 @@ fn refresh_phrase(account: Option<&AccountLimits>, result: &RefreshResult, now_m
     match outcome {
         // Milestone AL19: the rank-3 fallback read the agent's own screen.
         reason::OK if collector == Some("agent_screen") => {
-            format!("refreshed from the agent's own usage screen ({windows} windows)")
+            format!(
+                "refreshed from the agent's own usage screen ({})",
+                window_count(windows)
+            )
         }
         // Milestone AL13: the rank-4 fallback read the provider's page in the
         // account's Agent Harbor browser profile.
         reason::OK if collector == Some("browser_page") => {
             format!(
-                "refreshed from the provider's usage page in the account's browser profile ({windows} windows)"
+                "refreshed from the provider's usage page in the account's browser profile ({})",
+                window_count(windows)
             )
         }
         // Milestone AL25: the setup-token probe, one minimal inference
         // request whose limit headers were recorded.
         reason::OK if collector == Some("anthropic.unified_probe") => {
-            format!("refreshed by a one-token probe of the Messages API ({windows} windows)")
+            format!(
+                "refreshed by a one-token probe of the Messages API ({})",
+                window_count(windows)
+            )
         }
-        reason::OK => format!("refreshed from the provider API ({windows} windows)"),
+        reason::OK => format!(
+            "refreshed from the provider API ({})",
+            window_count(windows)
+        ),
         reason::NO_COLLECTOR if detail == Some("probe_excluded") => "not refreshed: probes are \
              turned off for this account (credentials.account-limits.probe.exclude-accounts)"
             .to_string(),
@@ -3823,6 +3845,35 @@ mod tests {
         assert_eq!(
             phrase,
             "refreshed from the provider's usage page in the account's browser profile (3 windows)"
+        );
+    }
+
+    /// Milestone AL50: a successful refresh that recorded no window (an
+    /// Anthropic usage body with an empty `limits[]`) says "no subscription
+    /// windows", never "0 windows"; a refresh with windows counts them.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_al50_a_refresh_with_no_window_says_no_subscription_windows() {
+        let account = bare("claude", "work-a", "anthropic");
+        let ok = |windows, collector: Option<&str>| RefreshResult::Ended {
+            outcome: "ok".into(),
+            until_ms: None,
+            detail: None,
+            windows,
+            collector: collector.map(str::to_string),
+        };
+        assert_eq!(
+            refresh_phrase(Some(&account), &ok(0, None), 0),
+            "refreshed from the provider API (no subscription windows)"
+        );
+        assert_eq!(
+            refresh_phrase(Some(&account), &ok(0, Some("browser_page")), 0),
+            "refreshed from the provider's usage page in the account's browser profile \
+             (no subscription windows)"
+        );
+        assert_eq!(
+            refresh_phrase(Some(&account), &ok(4, None), 0),
+            "refreshed from the provider API (4 windows)"
         );
     }
 

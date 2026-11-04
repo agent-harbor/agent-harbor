@@ -285,7 +285,7 @@ specified once in
 [WebUI-PRD.md § Portal navigation from the home screen](WebUI-PRD.md#portal-navigation-from-the-home-screen),
 built from the single nav registry the portal sidebar uses
 (Account-Limits-Dashboard AL47; done in that campaign at the operator's
-request, and open to reassignment). The application menu and the tray keep
+request, and kept there by the operator's decision of 2026-11-04). The application menu and the tray keep
 their single "Account limits" entry (AL21) and are not required to list
 every portal page: the main process does not know the deployment's
 capabilities, and a menu entry it cannot gate could be a dead link.

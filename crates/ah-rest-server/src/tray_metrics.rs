@@ -547,7 +547,11 @@ pub(crate) fn event_tokens(event: &SessionEvent) -> u64 {
         | SessionEvent::ProxySilence(_)
         | SessionEvent::InvestigationVerdict(_)
         | SessionEvent::SessionAwaitingInputKind(_)
-        | SessionEvent::SessionActivityObservation(_) => 0,
+        | SessionEvent::SessionActivityObservation(_)
+        | SessionEvent::SessionGitCommitAttributed(_)
+        | SessionEvent::SessionPullRequestAttributed(_)
+        | SessionEvent::SessionRepoInventorySample(_)
+        | SessionEvent::SessionDeepResearchCompleted(_) => 0,
     }
 }
 

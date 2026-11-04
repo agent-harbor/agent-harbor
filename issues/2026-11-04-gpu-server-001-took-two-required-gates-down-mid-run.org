@@ -225,3 +225,91 @@
   | 4180258196 | darwin shard      | runner missing its fs-snapshots daemon     |
 
   Each one appears on the checks page as a failing test.
+
+* A sixth: the runner filled its disk (run 41886276407)
+
+  =lint= failed at =Verify the release shell carries the package extractors=,
+  and its =Post Setup Nix=, =Post Checkout=, =Post Generate token= and
+  =Complete runner= steps failed with it. The log says why:
+
+  #+begin_example
+  ##[warning]You are running out of disk space. The runner will stop working
+            when the machine runs out of disk space. Free space left: 0 MB
+  release shell tools regression failed: could not evaluate the release shell
+  error: Recipe `test-release-shell-tools` failed on line 4592 with exit code 1
+  ##[error]No space left on device : '.../_temp/_github_workflow/event.json'
+  #+end_example
+
+  Zero megabytes. The step could not evaluate a Nix expression, and the
+  runner could not write its own event file afterwards -- which is why four
+  post-steps failed too, a signature worth knowing on its own: a job whose
+  *cleanup* fails has usually lost the machine under it, not the check.
+
+  Runner =agent-harbor-001= (the Linux slot on gpu-server-001).
+
+* The ledger, six shapes
+
+  | run        | gate              | shape                                      |
+  |------------+-------------------+--------------------------------------------|
+  | 4174204517 | lint              | host stopped mid-step                      |
+  | 4174204517 | Postgres          | same host, same minute                     |
+  | 4177287744 | Sandbox isolation | runner stopped mid-step                    |
+  | 4180258196 | lint              | store GC deleted the step's own derivation |
+  | 4180258196 | darwin shard      | runner missing its fs-snapshots daemon     |
+  | 4188627640 | lint              | runner filled its disk (0 MB free)         |
+
+  Six failures of required gates across five consecutive runs, none of them
+  about the tree, every one of them rendered on the checks page as a failing
+  test. Three different hosts and four distinct causes. The campaign's own
+  fixes are visible underneath: =lint='s last real hook failure was a
+  milestone status, fixed in the same run this disk exhaustion masked.
+
+  For the operator: this is the same disk pressure the workstation has been
+  under all day (m3 reached eleven free file descriptors of 491520, and its
+  own disk twice went under 20 GB), now reaching the CI runners. It is one
+  condition, not six incidents.
+
+* A seventh, and the darwin shard's last word (run 41886276407)
+
+  The =aarch64-darwin= shard's only failing step was =Run gosti binding gate=,
+  and it failed with exit *78* (=EX_CONFIG=) before running anything: the
+  suite's own disk-floor guard refused the host. The log prints the guard's
+  advice -- =just free-disk-space=, and =AH_TEST_MIN_FREE_DISK_GB=none= "to
+  proceed anyway (the suite may still fail opaquely)".
+
+  That guard is right, and worth praising in a file otherwise full of gates
+  that said nothing useful: it declined to run rather than produce a failure
+  nobody could read, and it named both the remedy and the override. Exit 78 is
+  the correct exit for an unconfigured host.
+
+  Everything else on that shard passed:
+
+  | step                                    | outcome |
+  |-----------------------------------------+---------|
+  | Run complete Extras package tests       | success |
+  | Run complete plugin-host package tests  | success |
+  | Run library-unit tests (shard 1/1)      | success |
+  | Post steps, Complete runner             | success |
+
+  =Run library-unit tests= passing is two of this campaign's fixes confirmed
+  at once: the three =ah-extensions= template tests that a stale
+  =ah-lib-loader= was failing (=e9a8a0203e=), and the snapshot fixture that
+  timed out 22 ms past a 60-second bound (=9d9876bd8f=). The shard has no
+  failing test left. It has a full disk.
+
+* The ledger, closed at seven
+
+  | run        | gate              | shape                                      |
+  |------------+-------------------+--------------------------------------------|
+  | 4174204517 | lint              | host stopped mid-step                      |
+  | 4174204517 | Postgres          | same host, same minute                     |
+  | 4177287744 | Sandbox isolation | runner stopped mid-step                    |
+  | 4180258196 | lint              | store GC deleted the step's own derivation |
+  | 4180258196 | darwin shard      | runner missing its fs-snapshots daemon     |
+  | 4188627640 | lint              | runner filled its disk (0 MB free)         |
+  | 4188627640 | darwin shard      | disk-floor guard refused the host          |
+
+  Seven failures of required gates across five runs, on three hosts, from four
+  distinct resource faults. None about the tree. Six of the seven rendered as
+  a failing test on the checks page; only the seventh, the guard, said what
+  was actually wrong -- which is the difference this campaign has been about.

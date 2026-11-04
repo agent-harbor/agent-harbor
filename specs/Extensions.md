@@ -1587,12 +1587,13 @@ specified in
 exactly one of `path` and `program` is set. A plain `path` and a `program` are
 payload files, captured with the Extension's content address and checked at
 install (a fragment file must be UTF-8 and carry no include marker); `ah-lib://`
-and `ah-db://` paths are resolved at assembly. The REST server's spawn paths
-read an `ah-db://` fragment from the virtual-files store at the session's
-scope, and the session's snapshot records the content it read. Not yet
-implemented: reading an `ah-db://` fragment on a local CLI launch, which has no
-organization context to read one with; until then it refuses the launch naming
-the server route (`--server`) (see
+and `ah-db://` paths are resolved at assembly. An `ah-db://` fragment is read
+from the virtual-files store at the session's scope: the REST server's spawn
+paths read the organization's `config_files`, and a local CLI launch with no
+server configured reads the local deployment's (tenant zero's) in this
+machine's database; the session's snapshot records the content it read. A local
+launch configured to use a remote server refuses the fragment, naming the
+server route (`--server`) (see
 [Enabled Practices → Prompt assembly](Enabled-Practices.md#prompt-assembly)). A missing virtual
 file fails assembly.
 `${options.<key>}` interpolates into fragment file text, and an option a

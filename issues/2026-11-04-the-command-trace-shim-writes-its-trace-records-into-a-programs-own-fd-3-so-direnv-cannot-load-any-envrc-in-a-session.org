@@ -1,0 +1,99 @@
+#+TITLE: The command-trace shim writes its trace records into a program's own fd 3, so direnv cannot load any =.envrc= inside an =ah= session
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-04
+  :observed_in: installed agent-harbor-cli 0.6.16 (/nix/store/cwz4pa7ygmv5mdlgzv25qc2w4m6i5f2r-agent-harbor-cli-0.6.16/lib/libah_command_trace_shim.so, preloaded by the session) on gpu-server-001 (NixOS, Linux 6.18.55, x86_64); source inspected at agent-harbor =origin/agents= 2701725a7
+  :area: crates/ah-command-trace-shim (src/hook_safe_io.rs socket creation, src/posix.rs dup/dup2/dup3 hooks)
+  :END:
+
+* Observed
+
+  Inside an agent session (=LD_PRELOAD=…/libah_command_trace_shim.so= and
+  =AH_CMDTRACE_SOCKET= both set), every =direnv exec= and =direnv allow=d
+  directory fails to load, even for a one-line =.envrc=:
+
+  #+begin_example
+  $ echo 'export FOO=1' > .envrc && direnv allow . && direnv exec . sh -c 'echo $FOO'
+  direnv: loading …/.envrc
+  direnv: error invalid character '\x19' looking for beginning of value
+  #+end_example
+
+  It fails on every run, not intermittently. It passes with
+  =env -u LD_PRELOAD=, and with =env -i HOME=… PATH=…= plus =LD_PRELOAD=
+  alone. It fails again as soon as =AH_CMDTRACE_SOCKET= is added to that
+  clean environment, i.e. whenever the shim is actually connected.
+
+  The mechanism, reproduced without direnv:
+
+  #+begin_example
+  $ bash -c 'exec 3>f3; bash -c "ls -l /proc/self/fd/3; echo hi >&3"'
+  … /proc/self/fd/3 -> socket:[47286876]
+  $ od -c f3 | head -1
+  0000000 031   3 317 251   -  …          # shim trace records, not "hi"
+  $ env -u LD_PRELOAD bash -c 'exec 3>f3; bash -c "echo hi >&3"'; od -c f3
+  0000000   h   i  \n
+  #+end_example
+
+  In every process the shim's trace socket sits at fd 3. When the program
+  makes fd 3 its own (=exec 3>file=, i.e. =dup2(file, 3)=), the child that
+  inherits it is handed the shim's socket instead, and the shim's binary
+  records (first byte =0x19=) are written into the program's file. direnv's
+  stdlib returns the loaded environment as JSON on fd 3, so direnv parses
+  the shim's bytes as its JSON and stops at the first one, =\x19=.
+
+* Expected
+
+  The shim is meant to observe commands without changing what they do (the
+  contract every interposition under =crates/stackable-hooks= assumes, and
+  the one the 2026-11-04 heap-corruption issue cites). A descriptor the
+  program opens, duplicates or inherits must carry the program's data only.
+  The shim must neither occupy a descriptor number the program then
+  addresses explicitly, nor write to a number the program has repointed.
+
+* Evidence in the source (=origin/agents= 2701725a7)
+
+  - =src/hook_safe_io.rs= =connect= creates the socket with plain
+    =libc::socket(AF_UNIX, SOCK_STREAM, 0)=: the lowest free number (3 in a
+    fresh process, after stdin/stdout/stderr), without =SOCK_CLOEXEC=, and
+    it is never moved to a high, reserved number.
+  - =src/posix.rs= =my_dup2= / =my_dup3= only update the shim's fd mapping
+    after the call. Neither notices that =newfd= is the shim's own socket,
+    so the program's =dup2(file, 3)= silently takes it over, or the shim
+    keeps writing to the number afterwards.
+
+  Whether 0.6.16 and =origin/agents= behave identically was inferred from
+  the source, not measured: no shim was built from =origin/agents= for this
+  record.
+
+* Impact
+
+  Any tool that uses fd 3 (or another low number) by convention breaks
+  inside a session: direnv in every workspace. In this workspace the root
+  =AGENTS.md= names direnv as the way into each project's dev shell, so an
+  agent has to fall back to =nix develop= and loses the sibling flake
+  overrides that =.envrc= applies. Output the program meant for that
+  descriptor goes into the shim's socket and is lost.
+
+* Suggested direction
+
+  Open the trace socket with =SOCK_CLOEXEC= and move it at once to a high
+  number (=fcntl(F_DUPFD_CLOEXEC, <high base>)=, then close the low one),
+  as tracers that live in their host's descriptor table usually do. In the
+  =dup2=/=dup3=/=fcntl(F_DUPFD*)= hooks, when the target is the shim's
+  number, move the socket elsewhere before letting the call through. Add a
+  regression test that runs =bash -c 'exec 3>f; bash -c "echo hi >&3"'=
+  under the preloaded shim, connected to a real socket, and asserts the
+  file holds exactly =hi\n=.
+
+* Related
+
+  - =2026-11-04-bash-under-the-0-6-16-command-trace-shim-aborts-with-heap-corruption-in-its-environment-code.org=
+    has the same shim but a different mechanism: intermittent allocator
+    aborts. This failure is deterministic and involves no abort.
+  - =2026-11-04-the-command-trace-shim-replaces-a-childs-ld-preload-dropping-every-other-preloaded-library.org=
+    is a different way the shim changes what its host does.
+  - Found while fixing codetracer-pm
+    =issues/2026-11-04-declared-arms-loses-prototype-named-members-and-numeric-key-order.md=,
+    where =direnv exec . just build= in =codetracer-js-recorder= failed this way.

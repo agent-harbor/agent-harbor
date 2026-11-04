@@ -382,6 +382,12 @@ The token is presented as `Authorization: Bearer <token>`, or as
 headers, another scheme, or an empty, over-long or non-printable token are
 refused `401`. A file that does not load is a start failure, never a disabled
 or open surface; tokens are compared by SHA-256 digest and never logged.
+A refusal is logged with the device id the presented credential resolved to,
+or, for a credential the proxy does not know, the first 8 hex characters of
+its SHA-256 digest, so repeated attempts with one credential can be grouped
+(operator decision of 2026-11-04,
+[Fleet-Observability.md](Fleet-Observability.md) FOBS-AREQ13; ☐ planned). The
+status documents and the metrics still carry neither.
 
 `--admin-listen <ADDR:PORT>` (`server.admin_listen` in the proxy
 configuration) adds a plain-HTTP socket serving the admin routes, in both

@@ -11,7 +11,9 @@
 
 use ah_passthrough_protocol::attach::AttachMode;
 use ah_passthrough_protocol::attach_authz::{AttachDecision, AttachDenial, AttachTarget, decide};
-use ah_rest_server::handlers::sessions::attach_grants_for_role_for_test;
+use ah_rest_server::handlers::sessions::{
+    AUTO_READ_ONLY_REASON, attach_grants_for_role_for_test, resolve_auto_mode_for_role_for_test,
+};
 
 fn live_local_session(org: &str) -> AttachTarget {
     AttachTarget {
@@ -157,5 +159,35 @@ async fn test_ws_terminal_rejects_an_ended_session_with_conflict() {
     assert!(
         text.contains("409"),
         "an ended session must be refused as a conflict, not a 501 or a 500; got {text}"
+    );
+}
+
+/// `mode=auto` (the WebUI panel) types for a role that may type and watches,
+/// saying why, for one that may only watch — never a refusal for a viewer.
+#[test]
+fn auto_mode_types_when_permitted_and_watches_otherwise() {
+    for role in ["owner", "operator"] {
+        assert_eq!(
+            resolve_auto_mode_for_role_for_test(Some(role)),
+            (AttachMode::ReadWrite, None),
+            "{role}"
+        );
+    }
+    assert_eq!(
+        resolve_auto_mode_for_role_for_test(Some("viewer")),
+        (AttachMode::ReadOnly, Some(AUTO_READ_ONLY_REASON))
+    );
+    // And the mode it settles on is one the gate then allows.
+    assert!(matches!(
+        decide_for(
+            Some("viewer"),
+            resolve_auto_mode_for_role_for_test(Some("viewer")).0
+        ),
+        AttachDecision::Allow { .. }
+    ));
+    // A role that may not even watch is not upgraded by `auto`.
+    assert_eq!(
+        resolve_auto_mode_for_role_for_test(Some("billing_admin")).0,
+        AttachMode::ReadOnly
     );
 }

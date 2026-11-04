@@ -71,8 +71,9 @@ Unlike ephemeral temp-file logs, users expect both their coding and chat history
 At the same time, Agent Harbor strictly separates **coding sessions**, **human-typed chat conversations**, and **agent-performed `ah ask` consultations**:
 
 - Every indexed session carries `session_kind: SessionKind` (`Coding` vs `Chat`), enabling instant filtering via `SessionKindFilter` (`All`, `Coding`, `Chat`) in the WebUI, Slint UI, TUI, and CLI.
-- When an agent runs `ah ask` inside `IN_AGENT_SHELL`, `AskArgs::resolve_incognito_with_env` (`crates/ah-cli/src/ask.rs`) defaults to `--incognito=true` so the query runs in an ephemeral/temporary provider session and does not pollute the user's web chat sidebar; its full transcript is already captured in the enclosing agent session's `.ahr` recording (`events.ahr`).
-- Even when an agent explicitly overrides `--incognito=no` inside `IN_AGENT_SHELL`, that conversation is tagged with `origin = "agent_ask"` (`in_agent_shell = true`) so default human-facing chat history views and background backfill never conflate autonomous agent tool calls with human conversations.
+- **Flag renamed (operator decision, 2026-11-04).** `ah ask --incognito` is now `ah ask --private`, so it no longer clashes with the session launch flag `--incognito` of [Fleet-Monitoring.md](Fleet-Monitoring.md); the old spelling and `--no-incognito` are retired. The code still ships the old spelling (`AskArgs` in `crates/ah-cli/src/ask.rs`, with the `incognito` field, `resolve_incognito_with_env` and the `incognito` column), so the rename is a pending code change. No spec promises compatibility, so no alias is specified.
+- When an agent runs `ah ask` inside `IN_AGENT_SHELL`, `AskArgs::resolve_incognito_with_env` (`crates/ah-cli/src/ask.rs`) defaults to `--private=true` so the query runs in an ephemeral/temporary provider session and does not pollute the user's web chat sidebar; its full transcript is already captured in the enclosing agent session's `.ahr` recording (`events.ahr`).
+- Even when an agent explicitly overrides `--private=no` inside `IN_AGENT_SHELL`, that conversation is tagged with `origin = "agent_ask"` (`in_agent_shell = true`) so default human-facing chat history views and background backfill never conflate autonomous agent tool calls with human conversations.
 
 ---
 
@@ -700,7 +701,7 @@ pub enum ChatOrigin {
     AgentAsk {
         /// True when `IN_AGENT_SHELL` was active during the `ah ask` invocation.
         in_agent_shell: bool,
-        /// Whether `--incognito` was enabled (defaults to `true` inside `IN_AGENT_SHELL`).
+        /// Whether `--private` was enabled (defaults to `true` inside `IN_AGENT_SHELL`).
         incognito: bool,
         /// Optional ID of the enclosing Agent Harbor session that ran `ah ask`.
         ahr_session_id: Option<String>,
@@ -721,15 +722,15 @@ pub enum ChatSurface {
 }
 ```
 
-### 5.2 Coupling with `IN_AGENT_SHELL`, `--incognito`, and `.ahr` Recordings
+### 5.2 Coupling with `IN_AGENT_SHELL`, `--private`, and `.ahr` Recordings
 
 1. **Default Ephemeral Behavior Inside `IN_AGENT_SHELL` (`crates/ah-cli/src/ask.rs`):**
-   - `AskArgs::resolve_incognito_with_env` inspects `IN_AGENT_SHELL`. When an agent invokes `ah ask` inside an Agent Harbor shell without `--no-incognito` / `--incognito=false`, `incognito` resolves to `true`.
+   - `AskArgs::resolve_incognito_with_env` inspects `IN_AGENT_SHELL`. When an agent invokes `ah ask` inside an Agent Harbor shell without `--no-private` / `--private=false`, `incognito` resolves to `true`.
    - Under `incognito = true`, the browser adapter uses an ephemeral/temporary chat mode (e.g., `https://chatgpt.com/?temporary-chat=true` or fresh incognito context), so no persistent thread is created in the user's cloud sidebar.
    - The consultation is already recorded as part of the enclosing session's `.ahr` archive (`specs/ah-agent-record.md`). If also indexed in `chat_sessions` for cross-session auditability, it is stored with `origin_kind = 'agent_ask'`, `in_agent_shell = 1`, `incognito = 1`, and linked via `ahr_session_id` / `ahr_path`.
 
-2. **Explicit `--incognito=no` Override Inside `IN_AGENT_SHELL`:**
-   - If an agent or tool explicitly passes `ah ask --incognito=false` (or `--no-incognito`) inside `IN_AGENT_SHELL`, the cloud provider creates a remote thread with a `provider_conversation_id`.
+2. **Explicit `--private=no` Override Inside `IN_AGENT_SHELL`:**
+   - If an agent or tool explicitly passes `ah ask --private=false` (or `--no-private`) inside `IN_AGENT_SHELL`, the cloud provider creates a remote thread with a `provider_conversation_id`.
    - Immediately upon completion of `ah ask`, the CLI records `(provider, profile_name, provider_conversation_id)` in `chat_sessions` with **`origin_kind = 'agent_ask'`** and `in_agent_shell = 1`.
 
 3. **Backfill Deduplication & Origin Preservation Rule (Monotonic `agent_ask` Precedence):**

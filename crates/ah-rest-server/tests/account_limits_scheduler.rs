@@ -37,6 +37,12 @@
 //!   agent runs the same exercise in
 //!   `crates/ah-cli/tests/account_limits_agent_screen.rs`.
 //!
+//! * `RecordingOutbox` (milestone AL50's test) stands in for the daemon's
+//!   BI5b breakage outbox behind an open gate: the test asserts what the
+//!   scheduler hands to breakage reporting, and the real outbox would send
+//!   it off the host. A drifted answer in the same test is its positive
+//!   control.
+//!
 //! Account names and tokens are invented (`work-a`, marker strings).
 
 use std::collections::{BTreeMap, HashMap};
@@ -3911,4 +3917,171 @@ async fn test_fallback_exercise_disagreement_log_names_no_value_or_account() {
     for unwanted in ["work-a", "claude:", "62", "80", "55"] {
         assert!(!line.contains(unwanted), "{unwanted} in {line}");
     }
+}
+
+/// The daemon outbox behind an open gate (module docs, "Mocks").
+#[derive(Default)]
+struct RecordingOutbox(Mutex<Vec<ah_breakage_report::BreakageEvent>>);
+
+impl ah_rest_server::account_limits::breakage::BreakageOutbox for RecordingOutbox {
+    fn reporting(&self) -> Option<ah_breakage_report::client::SubsystemFilter> {
+        Some(ah_breakage_report::client::SubsystemFilter::All)
+    }
+    fn record(
+        &self,
+        event: &ah_breakage_report::BreakageEvent,
+        _subsystems: &ah_breakage_report::client::SubsystemFilter,
+    ) {
+        self.0.lock().unwrap().push(event.clone());
+    }
+}
+
+/// Milestone AL50 through the scheduler: a manual refresh with the
+/// production Anthropic usage collector against the invented usage server
+/// answering a body with only `limits[]` (variant `v2`) records its four
+/// windows and the `present` 5-hour-limit marker. Answering an empty
+/// `limits[]`, the refresh ends `ok` with no window ("no subscription
+/// windows"), the earlier rows stay exactly as they were, and nothing is
+/// handed to breakage reporting. Positive control: a drifted answer is
+/// handed to it.
+#[tokio::test]
+async fn e2e_al50_the_provider_api_collector_reads_a_limits_only_usage_body() {
+    use ah_cred_test_server::usage::{
+        UsageReply, anthropic_usage_body_limits_empty, anthropic_usage_body_limits_only,
+    };
+    let harness = Harness::new().await;
+    let (registry, _) = seed_registry(harness.dir.path()).await;
+    let provider = UsageProvider::start().await;
+    provider.reply(UsageReply::json(anthropic_usage_body_limits_only()));
+    let outbox = Arc::new(RecordingOutbox::default());
+    let scheduler = harness
+        .scheduler(
+            enabled(),
+            Arc::new(RegistryAccountSource::new(registry)),
+            vec![Arc::new(AnthropicOauthUsageCollector::with_base_url(
+                &provider.url,
+            ))],
+        )
+        .with_breakage(outbox.clone());
+    let breakage = scheduler.breakage().expect("installed");
+    let collector = "anthropic.oauth_usage";
+
+    assert_eq!(
+        scheduler.refresh_account(ACCOUNT).await,
+        ManualRefreshOutcome::Called {
+            collector,
+            outcome: CollectorOutcome::Ok,
+            windows: 4,
+        }
+    );
+    let latest = || async {
+        let mut rows: Vec<_> = harness
+            .store()
+            .latest_windows(DEFAULT_TENANT_ID, Some(ACCOUNT))
+            .await
+            .expect("latest windows")
+            .into_iter()
+            .map(|row| row.values)
+            .collect();
+        rows.sort_by(|a, b| {
+            (a.window_kind.as_str(), &a.scope).cmp(&(b.window_kind.as_str(), &b.scope))
+        });
+        rows
+    };
+    let first = latest().await;
+    let summary: Vec<_> = first
+        .iter()
+        .map(|values| {
+            (
+                values.window_kind,
+                values.scope.clone(),
+                values.used_percent,
+                values.label.clone(),
+                values.source,
+            )
+        })
+        .collect();
+    let row = |kind, scope: &str, used: Option<f64>, label: Option<&str>| {
+        (
+            kind,
+            scope.to_string(),
+            used,
+            label.map(str::to_string),
+            LimitSource::ProviderApi,
+        )
+    };
+    assert_eq!(
+        summary,
+        vec![
+            row(
+                WindowKind::Other,
+                ah_account_limits::FIVE_HOUR_LIMIT_API_SCOPE,
+                None,
+                Some("present")
+            ),
+            row(WindowKind::Rolling5h, "", Some(31.0), Some("session")),
+            row(WindowKind::Weekly, "", Some(58.0), Some("weekly")),
+            row(
+                WindowKind::Weekly,
+                "opus",
+                Some(12.0),
+                Some("seven_day_opus")
+            ),
+            row(
+                WindowKind::Weekly,
+                "sonnet",
+                Some(44.0),
+                Some("seven_day_sonnet")
+            ),
+        ]
+    );
+    let state = harness.state(ACCOUNT, collector).await;
+    assert_eq!(state.last_variant.as_deref(), Some("v2"));
+    breakage.idle().await;
+    assert!(
+        outbox.0.lock().unwrap().is_empty(),
+        "a v2 body is no breakage"
+    );
+
+    // An empty `limits[]`: a successful read with no window.
+    harness.advance(HOUR);
+    provider.reply(UsageReply::json(anthropic_usage_body_limits_empty()));
+    assert_eq!(
+        scheduler.refresh_account(ACCOUNT).await,
+        ManualRefreshOutcome::Called {
+            collector,
+            outcome: CollectorOutcome::Ok,
+            windows: 0,
+        }
+    );
+    // The script's counter starts again with each reply: one call made.
+    assert_eq!(provider.calls(), 1);
+    assert_eq!(latest().await, first, "the earlier rows are unchanged");
+    let state = harness.state(ACCOUNT, collector).await;
+    assert_eq!(state.last_outcome, Some(CollectorOutcome::Ok));
+    assert_eq!(state.last_error_code, None);
+    assert_eq!(state.last_variant.as_deref(), Some("v2"));
+    assert_eq!(state.backoff_until_ms, None);
+    breakage.idle().await;
+    assert!(
+        outbox.0.lock().unwrap().is_empty(),
+        "no subscription windows is no breakage"
+    );
+
+    // Positive control: a drifted answer is handed to breakage reporting.
+    harness.advance(HOUR);
+    provider.reply(UsageReply::drifted());
+    let outcome = scheduler.refresh_account(ACCOUNT).await;
+    assert!(
+        matches!(
+            outcome,
+            ManualRefreshOutcome::Called {
+                outcome: CollectorOutcome::Drift,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    breakage.idle().await;
+    assert_eq!(outbox.0.lock().unwrap().len(), 1, "the drift is reported");
 }

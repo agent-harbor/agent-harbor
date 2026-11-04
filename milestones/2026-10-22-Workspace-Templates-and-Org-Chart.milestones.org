@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M3: ah workspace init --template, templates list|show, --set/--with/--dry-run and the idempotent materializer. It must map the zero-human option contract (question_automation_mode, min_review_vendors, daily/monthly spend caps) and treat practice ids that Enabled-Practices.md does not define as reported setup hints (see issues/2026-11-04-workspace-templates-name-practices-the-standard-practice-set-does-not-define.org)
+  :next_steps: Implement M4 (zero-human governance). Read the zero-human option contract from the workspace file ah workspace init writes - extensions.<template>.options.{min_review_vendors,daily_spend_cap_usd,monthly_spend_cap_usd}, question_automation.mode and org.spend.<role>.monthly-usd - and define the consumer for question_automation.mode (no config schema or reader exists yet; Agent Question Automation uses --auto-answer). Before M5, decide where the Org-Chart reads a role's department tag (OrgRole has no department field; M3 stores only the role title as its description). Open: the practice names the templates use are still not defined by Enabled-Practices.md (see issues/2026-11-04-workspace-templates-name-practices-the-standard-practice-set-does-not-define.org), so no practice is enabled by ah workspace init until that is aligned.
   :last_updated: 2026-11-04
-  :current_milestone: M3
+  :current_milestone: M4
   :executive_summary: Workspace Templates (ah workspace init --template) with 4 Department-Owner and 2 Zero-Human built-in templates in ah-lib, parameter overrides, dry-run preview, and the WebUI Org-Chart & Heartbeat view rendered from [org.roles], [org.escalation], [org.spend], and scheduled tasks.
   :status: active
   :END:
@@ -279,48 +279,206 @@
 
 ** M3: CLI Workspace Init, Template Listing, Overrides, and Dry-Run Materializer
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1, M2
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] Add `WorkspaceCommands::Init(InitArgs)` and `WorkspaceCommands::Templates(TemplatesArgs)` (`list` and `show`) to `crates/ah-cli/src/workspace_cmd.rs`.
-    - [ ] Support `--template <NAME>`, `--list-templates`, `--dry-run`, `--set <KEY=VALUE>`, `--with <CONNECTOR>`, and `--name <NAME>` on `ah workspace init`.
-    - [ ] Implement `WorkspaceTemplatePlan` computation and idempotent materialization: write/preserve `.ah-workspace`, merge template configuration into `.agents/workspace.toml` (`Scope::WorkspaceFile`), create missing `[[workspace_template.directories]]` and starter `README.md` files without overwriting existing files, and emit missing connector credential setup hints.
-    - [ ] Add `ah repo init --template <NAME>` alias forwarding in `crates/ah-cli/src/repo.rs` for single-repo workspaces.
+    - [X] Add `WorkspaceCommands::Init(InitArgs)` and `WorkspaceCommands::Templates(TemplatesArgs)` (`list` and `show`) to `crates/ah-cli/src/workspace_cmd.rs`.
+    - [X] Support `--template <NAME>`, `--list-templates`, `--dry-run`, `--set <KEY=VALUE>`, `--with <CONNECTOR>`, and `--name <NAME>` on `ah workspace init`.
+    - [X] Implement `WorkspaceTemplatePlan` computation and idempotent materialization: write/preserve `.ah-workspace`, merge template configuration into `.agents/workspace.toml` (`Scope::WorkspaceFile`), create missing `[[workspace_template.directories]]` and starter `README.md` files without overwriting existing files, and emit missing connector credential setup hints.
+    - [X] Add `ah repo init --template <NAME>` alias forwarding in `crates/ah-cli/src/repo.rs` for single-repo workspaces.
 
 *** Verification
     - test_name: test_workspace_init_template_scaffolds_directories_and_workspace_toml
       file: crates/ah-cli/src/workspace_cmd.rs
       description: Verifies that ah workspace init --template solo-full-company writes .ah-workspace, .agents/workspace.toml with enabled practices and org roles, and creates starter README.md files in specs/, milestones/, issues/, and departments/*
-      status: pending
+      status: passed
 
     - test_name: test_workspace_init_dry_run_leaves_disk_untouched
       file: crates/ah-cli/src/workspace_cmd.rs
       description: Verifies that ah workspace init --template finance-and-legal --dry-run prints the planned configuration keys, roles, schedules, and directories while creating no files on disk
-      status: pending
+      status: passed
 
     - test_name: test_workspace_init_is_idempotent_and_preserves_existing_readmes
       file: crates/ah-cli/src/workspace_cmd.rs
       description: Verifies that re-running ah workspace init --template marketing-and-docs on an existing workspace preserves its ws_<ULID> identity and never overwrites user-modified README.md files
-      status: pending
+      status: passed
 
     - test_name: test_workspace_init_set_override_validates_and_interpolates
       file: crates/ah-cli/src/workspace_cmd.rs
       description: Verifies that --set promote_target=main and --set monthly_spend_cap_usd=1000 override template defaults in .agents/workspace.toml, while an unknown --set key fails closed
-      status: pending
+      status: passed
+
+    - test_name: test_workspace_init_maps_the_zero_human_option_contract
+      file: crates/ah-cli/src/workspace_cmd.rs
+      description: Added in M3. Verifies that a zero-human template writes question_automation.mode, types min_review_vendors and the daily/monthly spend caps as template options, maps the monthly cap to the autonomous role's [org.spend] envelope, and writes the maintainer's trigger and sweep schedule
+      status: passed
+
+    - test_name: test_workspace_init_enables_resolvable_practices_and_types_their_options
+      file: crates/ah-cli/src/workspace_cmd.rs
+      description: Added in M3. Verifies that a practice whose Extension is installed is enabled with options typed by its own schema (string promote_target, int min_vendors from "${options.min_review_vendors}"), that a nested --set is validated by that schema, and that only the uninstalled practices appear in the setup hint
+      status: passed
+
+    - test_name: test_workspace_init_with_connector_reports_credential_setup_hints
+      file: crates/ah-cli/src/workspace_cmd.rs
+      description: Added in M3. Verifies that --with enables an installed connector and reports its vault credential as an ah credentials add hint without failing, records an uninstalled recommended connector, and rejects an unknown name with nothing written
+      status: passed
+
+    - test_name: test_workspace_init_refuses_an_invalid_merged_organization
+      file: crates/ah-cli/src/workspace_cmd.rs
+      description: Added in M3. Verifies that a workspace file whose merged [org] sections do not validate is refused before anything is written
+      status: passed
+
+    - test_name: test_workspace_init_refuses_pinned_keys
+      file: crates/ah-cli/src/workspace_cmd.rs
+      description: Added in M3. Verifies that a key pinned below the workspace-file scope is refused by the dry run and the real run, with nothing written
+      status: passed
+
+    - test_name: test_workspace_init_refuses_a_directory_symlinked_out_of_the_workspace
+      file: crates/ah-cli/src/workspace_cmd.rs
+      description: Added in M3. Verifies that a template directory that is a symlink leaving the workspace is refused and nothing is written through it
+      status: passed
+
+    - test_name: test_workspace_init_refuses_managed_paths_symlinked_out_of_the_workspace
+      file: crates/ah-cli/src/workspace_cmd.rs
+      description: Added in M3 follow-up. Verifies that .agents, .agents/workspace.toml and .ah-workspace (a symlink leaving the workspace, and a dangling .ah-workspace) are refused by the dry run and the real run before any write, leaving the workspace and the link target untouched
+      status: passed
+
+    - test_name: test_workspace_init_accepts_a_managed_path_symlinked_inside_the_workspace
+      file: crates/ah-cli/src/workspace_cmd.rs
+      description: Added in M3 follow-up. Verifies that a .agents symlink that stays inside the workspace is accepted, matching the template-directory rule
+      status: passed
+
+    - test_name: test_workspace_init_without_template_creates_only_the_marker
+      file: crates/ah-cli/src/workspace_cmd.rs
+      description: Added in M3. Verifies that ah workspace init without --template creates only .ah-workspace, once, and keeps an existing one
+      status: passed
+
+    - test_name: test_workspace_templates_list_and_show
+      file: crates/ah-cli/src/workspace_cmd.rs
+      description: Added in M3. Verifies ah workspace templates list and show (text and JSON) over the six built-ins, that --list-templates is the same listing, and that an unknown name lists the available templates
+      status: passed
+
+    - test_name: test_workspace_init_arguments_parse_and_conflict_as_specified
+      file: crates/ah-cli/src/workspace_cmd.rs
+      description: Added in M3. Verifies that the init and templates flags parse as specified, that --set and --with require --template, that --list-templates conflicts with it, and that clap's argument definitions are consistent
+      status: passed
+
+    - test_name: repo_init_template_alias_forwards_to_workspace_init
+      file: crates/ah-cli/src/repo.rs
+      description: Added in M3. Verifies that ah repo init --template forwards path, --set and --dry-run to workspace init and that the forwarded invocation scaffolds the repository
+      status: passed
+
+    - test_name: repo_init_template_flag_conflicts_with_the_agent_flow
+      file: crates/ah-cli/src/repo.rs
+      description: Added in M3. Verifies that --template conflicts with the project description and --agent, that --set and --with require it, and that the agent flow still parses
+      status: passed
 
 *** Implementation Details
-    Implement `run_workspace_init` and `run_workspace_templates` in
-    `crates/ah-cli/src/workspace_cmd.rs`. Use `config_core::workspace_file` to
-    read/merge `.agents/workspace.toml` cleanly so existing workspace keys are
-    preserved while template-managed keys are updated deterministically.
+    =crates/ah-cli/src/workspace_template.rs= (new) holds the library:
+    =list_templates=, =find_template=, =plan_workspace_template= (reads the
+    disk, writes nothing), =apply_plan=, =render_plan= and the
+    =CredentialProbe= seam (=VaultCredentialProbe= lists sealed vault object ids
+    without unlocking the vault). =workspace_cmd.rs= holds the clap types and
+    =run_workspace_init= / =run_workspace_templates= (thin wrappers that resolve
+    this machine's store and vault) over =init_with= / =templates_with=, which
+    take every input explicitly and write to a =Write=, so the tests drive the
+    real code over real tempdirs. =ah repo init --template= builds the same
+    =InitArgs= (=RepoInitArgs::workspace_init_args=) and calls
+    =run_workspace_init=.
+
+    The workspace file is merged as a format-preserving patch through
+    =config_core::writer::commit_patch_cas= (comments, ordering and every key
+    the template does not manage survive; an edit made in the race window is
+    kept). The merged text must still load as a workspace-file layer and its
+    =[org]= sections must pass =OrgContext::from_config=, both checked while
+    planning, so a dry run reports the same refusal the real run would. A key
+    pinned below the workspace-file scope is refused as =ah config set= refuses
+    it. =ah-extensions= gained =LayeredExtensionStore::manifest= and
+    =InstalledWithBuiltins::layered= so a practice or connector is resolved by
+    name without materializing an embedded built-in to disk. The existing
+    =test_layered_store_filters_workspace_template_category= (M1, same file)
+    was extended to cover =manifest= (installed copy shadows the built-in, a
+    built-in answers alone, an unknown name is =None=, an unreadable installed
+    manifest is an error); the package run =just test-rust-package
+    ah-extensions= passed (182 tests).
+
+    Verification runs (command-trace shim variables =LD_PRELOAD= and
+    =AH_CMDTRACE_*= unset): the 15 M3 tests above pass
+    (=binary_id(ah-cli) & (test(workspace_init_) | test(workspace_templates_list) | test(repo_init_template))=),
+    and =just test-rust-package ah-extensions= passes (182 tests).
+    A full =cargo nextest run -p ah-cli= (5804 tests, 354 binaries) with the
+    change failed 110 tests (93 failed, 17 timed out). Each was re-run on the
+    unmodified tree (the M3 patch reverted) and fails there too, except three
+    flaky ones that do not exercise code M3 touches:
+    =oss_session_commands_m5::test_cli_renews_oss_session_with_refresh_token=
+    (passed on one of four runs with the change and on the unmodified tree),
+    =live_upgrades_m3::foreground_launch_exit_status_is_the_agents= (passed on
+    a serial re-run with the change) and
+    =daemon_rest::session_list_reconciles_running_recordings_after_daemon_restart=
+    (fails alone on the unmodified tree as well). The failures are
+    host-environment ones (a ZFS home that rejects non-UTF-8 names, no
+    fs-snapshots daemon, no real agent CLIs or network for the live agent
+    matrices, the ambient Agent Harbor session variables) plus the
+    =cli_doc_flag_parity= failures about =ah health fix-*= and
+    =ah session attach --launched=, already recorded in
+    =issues/2026-10-31-the-cli-specs-document-commands-and-flags-the-ah-binary-lacks-so-both-cli-doc-flag-parity-tests-fail.org=.
+    Neither parity test reports anything about =ah workspace init=,
+    =ah workspace templates= or =ah repo init=. The CLI help snapshots and
+    the WA1/WA2 workspace end-to-end binaries pass.
+    =cargo clippy -p ah-cli -p ah-extensions --tests -- -D warnings= is clean,
+    the changed files are =rustfmt=-clean, and =ah lint --check-tests= reports
+    no error for M3 (its two remaining errors are the not-yet-written M6
+    =org-chart.test.tsx= files).
+
+    Because no practice named by the six templates exists as an Extension yet
+    (see =issues/2026-11-04-workspace-templates-name-practices-the-standard-practice-set-does-not-define.org=),
+    =extensions.<practice>.enabled= is written only for a practice that
+    resolves; the rest are recorded in =workspace_template.enabled_practices=
+    and reported as one setup hint, so re-running the command after the
+    practice exists enables it. Writing the key for a missing Extension would
+    make every launch in the workspace refuse. The issue stays open: aligning
+    the names is still a human decision.
+
+    Deviations and notes for later milestones: (1) =[[org.roles]]= has no
+    =title= or =department= field; the role title becomes its description and
+    the department tag is not written to the workspace file (M5 reads it from
+    the template manifest named by =workspace_template.name=, or =OrgRole=
+    gains the field). (2) =question_automation.mode= is written as the spec
+    says, but no configuration schema or consumer for that key exists yet
+    (Agent Question Automation uses =--auto-answer=); M4 owns the consumer.
+    (3) =[schedules.<id>]= / =[triggers.<id>]= keyed tables are a shape this
+    milestone chose (Workspace-Templates.md only said =[schedules]=); the
+    server-side reconciliation of these into scheduled tasks and trigger
+    bindings, and of the persistent agents, is not part of M3 (the CLI writes
+    configuration only). (4) The daily spend ceiling is carried as the
+    =extensions.<template>.options.daily_spend_cap_usd= option until
+    =[org.spend]= gains a daily key, as the spec already said.
+
+*** Spec Changes
+    - spec: specs/Workspace-Templates.md
+      sections: CLI Surface and Materialization Semantics (=ah repo init --template= bullet; new "Materialization Details")
+      summary: Records what the materializer writes and decides where the spec was silent - the configuration keys and their sources, merge-by-id semantics and pin refusal, that an unresolved practice or connector is recorded and reported as a setup hint but not enabled, =--set= and =--with= resolution rules, =.ah-workspace= created without an identity or kept untouched, README =create_new= semantics, and symlink refusal (template directories, =.agents=, =.agents/workspace.toml= and =.ah-workspace=).
+      approval: pending human review (agent-proposed amendment; report lists it)
+
+    - spec: specs/CLI/workspace.md
+      sections: ah workspace init; ah workspace templates
+      summary: Documents the new commands in the CLI reference.
+      approval: pending human review (agent-proposed amendment; report lists it)
+
+    - spec: specs/CLI/repo.md
+      sections: ah repo init
+      summary: Documents =--template=, =--set= and =--with=, the alias for =ah workspace init --template= that runs no agent.
+      approval: pending human review (agent-proposed amendment; report lists it)
 
 *** Key Source Files
-    - crates/ah-cli/src/workspace_cmd.rs - `ah workspace init` and `ah workspace templates` implementation
-    - crates/ah-cli/src/repo.rs - `ah repo init` integration with workspace templates
-    - crates/config-core/src/workspace_file.rs - `.agents/workspace.toml` read/write helpers
+    - crates/ah-cli/src/workspace_template.rs - Plan, merge, materialization and rendering library
+    - crates/ah-cli/src/workspace_cmd.rs - =ah workspace init= and =ah workspace templates= implementation and their tests
+    - crates/ah-cli/src/repo.rs - =ah repo init --template= alias forwarding
+    - crates/ah-extensions/src/builtin.rs - =LayeredExtensionStore::manifest= and =InstalledWithBuiltins::layered=
+    - crates/config-core/src/workspace_file.rs - =.agents/workspace.toml= path constant (the merge itself uses =config_core::writer=)
 
 ** M4: Zero-Human Governance, Oracle Question Consensus, and Spend Circuit-Breakers
    :PROPERTIES:

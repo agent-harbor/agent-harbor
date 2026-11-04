@@ -169,6 +169,26 @@ pub trait LocalSessions: Send + Sync {
         String,
     >;
 
+    /// [`Self::subscribe_pty`], with the backlog replaced by a screen snapshot
+    /// of the session (`specs/REST-Service/API.md` § "Attach Session
+    /// Terminal", backlog `screen`), and the count of `PtyData` bytes at the
+    /// front of the live stream the snapshot already holds (output a
+    /// reconnecting recorder is resending). The default has no terminal
+    /// model and serves the retained frames.
+    async fn subscribe_screen(
+        &self,
+        session_id: &str,
+    ) -> Result<
+        (
+            Vec<TaskManagerMessage>,
+            tokio::sync::broadcast::Receiver<TaskManagerMessage>,
+            u64,
+        ),
+        String,
+    > {
+        self.subscribe_pty(session_id).await.map(|(backlog, live)| (backlog, live, 0))
+    }
+
     /// Type into the session's terminal.
     async fn inject_bytes(&self, session_id: &str, bytes: &[u8]);
 
@@ -219,6 +239,10 @@ pub struct DirectUpstreamConfig {
     /// again on the server. A finalized recording is complete
     /// (`recording/finalize`): the server takes no more of it.
     pub adoption_window: Duration,
+    /// The daemon every registration names (`specs/Fleet-Observability.md`
+    /// D6): its version, commit and instance. The runtime fills it in;
+    /// [`Default`] names nothing.
+    pub daemon: ah_rest_api_contract::DirectSessionDaemon,
 }
 
 impl Default for DirectUpstreamConfig {
@@ -232,6 +256,7 @@ impl Default for DirectUpstreamConfig {
             max_backoff: Duration::from_secs(30),
             reverse_stream: true,
             adoption_window: DEFAULT_ADOPTION_WINDOW,
+            daemon: ah_rest_api_contract::DirectSessionDaemon::default(),
         }
     }
 }
@@ -809,6 +834,12 @@ fn log_registered(
         .agent_version
         .as_deref()
         .map_or_else(|| NOT_REPORTED.to_string(), |version| scrubbed(&version));
+    // Validated by `sanitized` (ASCII letters, digits and `.`, `+`, `-` or
+    // `_`; a commit only hexadecimal digits), so none forges a field.
+    let daemon = &registration.daemon;
+    let daemon_version = daemon.version.as_deref().unwrap_or(NOT_REPORTED);
+    let daemon_commit = daemon.commit.as_deref().unwrap_or(NOT_REPORTED);
+    let daemon_instance = daemon.instance.as_deref().unwrap_or(NOT_REPORTED);
     let status = &registration.status;
     let ended = registration.ended_at.is_some();
     if local_record {
@@ -821,6 +852,9 @@ fn log_registered(
             host = %host,
             agent = %agent,
             agent_version = %agent_version,
+            daemon_version = %daemon_version,
+            daemon_commit = %daemon_commit,
+            daemon_instance = %daemon_instance,
             local_record,
             recovered,
             "the server accepted the session's registration"
@@ -835,6 +869,9 @@ fn log_registered(
             host = %host,
             agent = %agent,
             agent_version = %agent_version,
+            daemon_version = %daemon_version,
+            daemon_commit = %daemon_commit,
+            daemon_instance = %daemon_instance,
             local_record,
             recovered,
             "the server accepted the session's registration, but this daemon has no record of \
@@ -1203,9 +1240,12 @@ async fn pay_session(
     // bare: no host, agent or description. `local_record` says which.
     let described = inner.local.describe(session_id).await;
     let local_record = described.is_some();
-    let mut registration = described
-        .unwrap_or_else(|| DirectSessionRegistration::bare(SessionStatus::Running))
-        .sanitized();
+    // Either way it names this daemon (Fleet-Observability.md D6).
+    let mut registration = DirectSessionRegistration {
+        daemon: inner.config.daemon.clone(),
+        ..described.unwrap_or_else(|| DirectSessionRegistration::bare(SessionStatus::Running))
+    }
+    .sanitized();
     // Its recorder is gone and the daemon has not caught up yet: the
     // session's own events say how it ended.
     if !live && !registration.status.is_terminal() {
@@ -1732,8 +1772,15 @@ async fn serve_attach(
     // know is not permission to type.
     let read_write = matches!(attach.mode.as_str(), "rw" | "readwrite");
     let (out_tx, out_rx) = mpsc::channel::<Result<Vec<u8>, std::io::Error>>(64);
-    let subscription = local.subscribe_pty(session_id).await;
-    let (backlog, mut live) = match subscription {
+    // The screen snapshot unless the attach asked for no backlog or a byte
+    // count (which the retained frames serve).
+    let snapshot = matches!(attach.backlog.as_deref(), None | Some("") | Some("screen"));
+    let subscription = if snapshot {
+        local.subscribe_screen(session_id).await
+    } else {
+        local.subscribe_pty(session_id).await.map(|(backlog, live)| (backlog, live, 0))
+    };
+    let (backlog, mut live, skip) = match subscription {
         Ok(subscription) => subscription,
         Err(reason) => {
             let refusal = ControlMessage::AttachErr(AttachErr {
@@ -1773,6 +1820,8 @@ async fn serve_attach(
         })
     };
     let skip_backlog = attach.backlog.as_deref() == Some("none");
+    // What the snapshot already painted is not sent again.
+    let mut resent = ah_rest_server::task_socket::ResentFilter::new(skip);
     let downstream = async {
         if out_tx.send(Ok(frame_attach_answer(&ok))).await.is_err() {
             return;
@@ -1787,6 +1836,9 @@ async fn serve_attach(
         loop {
             match live.recv().await {
                 Ok(frame) => {
+                    let Some(frame) = resent.admit(frame) else {
+                        continue;
+                    };
                     let exit = matches!(frame, TaskManagerMessage::PtyExit(_));
                     if out_tx.send(Ok(frame.to_length_prefixed_bytes())).await.is_err() || exit {
                         return;
@@ -1982,6 +2034,8 @@ pub fn registration_of(
         status: session.status.clone(),
         started_at: session.started_at.or(Some(session.created_at)),
         ended_at: session.ended_at,
+        // The daemon is not the session's: the upload names it.
+        daemon: ah_rest_api_contract::DirectSessionDaemon::default(),
     }
     .sanitized()
 }
@@ -2157,6 +2211,39 @@ impl LocalSessions for AppStateLocalSessions {
             .as_ref()
             .ok_or_else(|| "this daemon serves no terminals".to_string())?;
         controller.subscribe_pty(session_id).await.map_err(|err| format!("{err:#}"))
+    }
+
+    async fn subscribe_screen(
+        &self,
+        session_id: &str,
+    ) -> Result<
+        (
+            Vec<TaskManagerMessage>,
+            tokio::sync::broadcast::Receiver<TaskManagerMessage>,
+            u64,
+        ),
+        String,
+    > {
+        let controller = self
+            .state
+            .task_controller
+            .as_ref()
+            .ok_or_else(|| "this daemon serves no terminals".to_string())?;
+        let recording = match self.state.config.recordings_dir.as_ref() {
+            Some(dir) => {
+                ah_rest_server::handlers::recording_rpc::held_recording_path(dir, session_id)
+                    .map_err(|err| err.to_string())?
+            }
+            None => None,
+        };
+        let painted = ah_rest_server::terminal_snapshot::subscribe_screen(
+            controller.as_ref(),
+            session_id,
+            recording,
+        )
+        .await
+        .map_err(|err| format!("{err:#}"))?;
+        Ok((painted.backlog, painted.receiver, painted.skip))
     }
 
     async fn inject_bytes(&self, session_id: &str, bytes: &[u8]) {

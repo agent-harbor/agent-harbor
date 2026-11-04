@@ -212,17 +212,23 @@ impl AgentStartArgs {
             &origin,
             &BTreeMap::new(),
         )?;
-        let task_versions = load_extensions(
+        let task_extensions = load_extensions(
             &task_set,
             &store,
             &config.resolved_json,
             &per_task,
             &origin,
             &BTreeMap::new(),
-        )?
-        .iter()
-        .map(ah_prompt_assembly::AssemblyExtension::version)
-        .collect();
+        )?;
+        let task_versions = task_extensions
+            .iter()
+            .map(ah_prompt_assembly::AssemblyExtension::version)
+            .collect();
+        let virtual_files = local_virtual_files(
+            &config,
+            extensions.iter().chain(task_extensions.iter()),
+            &self.ah_lib,
+        )?;
 
         let config_origin = |key: &str| key_origin(&config.provenance, &describe_scope, key);
         let runtime = PromptProgramRuntime::of_current_process();
@@ -240,9 +246,10 @@ impl AgentStartArgs {
             config_origin: &config_origin,
             ah_lib: &self.ah_lib,
             runtime: &runtime,
-            // A local launch has no organization context: an `ah-db://`
-            // fragment refuses it, naming the server route that resolves one.
-            virtual_files: None,
+            // `None` only for a launch whose virtual files live on a remote
+            // server (`local_virtual_files`): an `ah-db://` fragment then
+            // refuses it, naming the server route that resolves one.
+            virtual_files: virtual_files.as_ref(),
         })
     }
 
@@ -266,6 +273,99 @@ impl AgentStartArgs {
         }
         Ok((additions, removals))
     }
+}
+
+/// The admin `ah-db://` virtual files the fragments of `extensions` name, as
+/// a local launch reads them (`specs/Configuration.md` § "File references and
+/// virtual files"; `specs/Enabled-Practices.md` § "Prompt assembly").
+///
+/// Virtual files live in the `config_files` table of the database that holds
+/// the organization's configuration. A launch with no server configured runs
+/// in the local, single-user deployment, whose organization is tenant zero and
+/// whose database this machine's local server shares — the same database the
+/// DB workspace layer of the launch's configuration is read from
+/// (`crate::workspace_db_layer`, "No server configured"). There `$org`
+/// resolves to tenant zero's organization scope and `$workspace` to the
+/// enrolled workspace the configuration's DB workspace layer is keyed by; the
+/// launch has no team or catalog repository, so a `$team` or `$repo` file is
+/// absent and assembly refuses the fragment that names it. A machine without
+/// a local database has no virtual files at all, and reading never creates
+/// one.
+///
+/// A launch that names a remote server (`AH_REMOTE_SERVER`, a configured
+/// `remote-server`, `AH_API_BASE_URL`) answers `None`: that server holds the
+/// organization's virtual files and no client route reads them, so a fragment
+/// that names one refuses the launch, naming `--server`, the route through
+/// which that server assembles the prompt itself.
+///
+/// # Errors
+///
+/// When the local database cannot be opened or read.
+fn local_virtual_files<'a>(
+    config: &crate::config::ConfigResult,
+    extensions: impl IntoIterator<Item = &'a ah_prompt_assembly::AssemblyExtension>,
+    ah_lib: &ah_lib_loader::AhLib,
+) -> anyhow::Result<Option<BTreeMap<String, String>>> {
+    let extensions: Vec<&ah_prompt_assembly::AssemblyExtension> = extensions.into_iter().collect();
+    if ah_prompt_assembly::virtual_files::virtual_fragment_references(extensions.iter().copied())
+        .is_empty()
+    {
+        return Ok(Some(BTreeMap::new()));
+    }
+    let target = crate::rest_cli::RestTargetArgs::default();
+    if !matches!(
+        crate::rest_cli::resolve_target_endpoint(&target, &config.config),
+        crate::rest_cli::TargetEndpoint::LocalDaemon
+    ) {
+        return Ok(None);
+    }
+    let path = ah_local_db::Database::default_daemon_path()
+        .context("locating the local database the admin virtual files are read from")?;
+    if !path.is_file() {
+        return Ok(Some(BTreeMap::new()));
+    }
+    let workspace_key = config.db_workspace.as_ref().and_then(|layer| {
+        matches!(
+            layer.source,
+            crate::workspace_db_layer::DbLayerSource::LocalDatabase(_)
+        )
+        .then(|| layer.workspace_id.clone())
+    });
+    let scope = ah_prompt_assembly::virtual_files::ScopeContext {
+        org_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
+        team_key: None,
+        workspace_key,
+        repo_key: None,
+    };
+    // Argument validation is synchronous and may itself run inside a runtime,
+    // so the read runs on a short-lived thread with a runtime of its own, as
+    // the DB workspace layer's read does.
+    let files = std::thread::scope(|threads| {
+        threads
+            .spawn(|| -> anyhow::Result<BTreeMap<String, String>> {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .context("building a runtime to read the admin virtual files")?;
+                runtime.block_on(async {
+                    let db = ah_local_db::Database::open_sqlite_path(&path, &Default::default())
+                        .await
+                        .with_context(|| {
+                            format!("opening the local database {}", path.display())
+                        })?;
+                    ah_prompt_assembly::resolve_virtual_fragments(
+                        extensions.iter().copied(),
+                        &db,
+                        scope,
+                        ah_lib,
+                    )
+                    .await
+                })
+            })
+            .join()
+            .map_err(|_| anyhow::anyhow!("the admin virtual-file reader panicked"))
+    })??;
+    Ok(Some(files))
 }
 
 /// Read and verify a snapshot file.
