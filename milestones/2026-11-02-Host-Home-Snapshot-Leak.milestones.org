@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :next_steps: None in this file: HSL1 is delivered. Fleet hosts keep leaking until they run a build that contains 2307a385f0; older ah binaries and dev snapshot daemons built from older worktrees still snapshot.
-  :last_updated: 2026-11-02
+  :last_updated: 2026-11-04
   :current_milestone: HSL1
   :executive_summary: A launch that did not opt into continuous snapshots — `ai --ah-lite`'s `--fs-snapshots disable` above all — takes no filesystem snapshot from any hook and writes nothing next to the checkout; a retained ZFS snapshot captures only a dataset the session owns; retained snapshots of dead owners are collected without a per-user daemon; tests cannot reach a host dataset.
   :END:
@@ -116,16 +116,29 @@
       status: passing
       file: crates/ah-cli/src/agent/start_tests.rs
       falsifying_mutation: Handing every launch a snapshot command, or dropping =activity_cmd=, in =start.rs= fails it.
-    - test_name: continuous_snapshots_are_off_unless_a_provider_is_named, the_snapshot_command_needs_an_opt_in_signal, the_flags_layers_auto_does_not_mask_a_configured_provider
-      description: The launch and snapshot-command decisions, and the opt-in selector across configuration layers, as pure functions.
+    - test_name: continuous_snapshots_are_off_unless_a_provider_is_named
+      description: The launch decision as a pure function: no flag and no configuration means off, =auto= does not opt in, a named provider does, =disable= always wins.
       status: passing
       file: crates/ah-cli/src/continuous_snapshots.rs
+    - test_name: the_snapshot_command_needs_an_opt_in_signal
+      description: The =ah agent fs snapshot= decision as a pure function: its own flag, then =AH_CONTINUOUS_SNAPSHOTS=, then a provider context or configured provider; nothing said means skip.
+      status: passing
+      file: crates/ah-cli/src/continuous_snapshots.rs
+    - test_name: the_flags_layers_auto_does_not_mask_a_configured_provider
+      description: The opt-in selector across configuration layers: the flags layer's =auto= does not mask a configured or environment provider; a provider or =disable= on the flag still wins.
+      status: passing
+      file: crates/ah-cli/src/continuous_snapshots.rs
+      falsifying_mutation: Dropping the flags-layer =auto= filter in =opt_in_selector_from_layers= fails it.
     - test_name: the_post_tool_use_snapshot_hook_exists_only_when_snapshots_are_on
       description: Claude Code's hook settings carry a =PostToolUse= hook only with a snapshot command; the activity hooks without one.
       status: passing
       file: crates/ah-agents/src/claude.rs
-    - test_name: a_test_process_cannot_snapshot_a_dataset_outside_the_test_pool, a_test_process_cannot_mutate_through_the_machine_wide_daemon
-      description: A process under the test harness is refused before any request is sent.
+    - test_name: a_test_process_cannot_snapshot_a_dataset_outside_the_test_pool
+      description: A process under the test harness is refused a ZFS mutation outside the test pool before any request is sent.
+      status: passing
+      file: crates/ah-fs-snapshots-daemon/tests/test_harness_refusal.rs
+    - test_name: a_test_process_cannot_mutate_through_the_machine_wide_daemon
+      description: A process under the test harness is refused any mutation through the machine-wide snapshots daemon before any request is sent.
       status: passing
       file: crates/ah-fs-snapshots-daemon/tests/test_harness_refusal.rs
     - test_name: the_machine_wide_socket_is_refused_and_a_pinned_one_is_not
