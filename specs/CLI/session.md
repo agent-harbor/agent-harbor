@@ -328,6 +328,7 @@ ah session attach <SESSION_ID> [--read-only] [--server <NAME|URL>]
 ah session attach --running [--executor <ID>] [--server <NAME|URL>]
                             [--split <MODE>] [--multiplexer <MULTIPLEXER>]
                             [--read-only] [--backlog <screen|N|none>]
+ah session attach --launched <SESSION_ID>
 
 OPTIONS
   --read-only            Watch without typing. Enforced on the machine running
@@ -339,6 +340,11 @@ OPTIONS
   --backlog <screen|N|none>
                          How much of the current screen to repaint before live
                          output resumes. Default `screen`.
+  --launched <SESSION_ID>
+                         Internal: the viewer a launch replaces itself with, so
+                         the terminal it ran in shows the run from now on.
+                         Conflicts with --running, --split and --title. Attaching
+                         does not restart the session's own process.
   --token <TOKEN>        Capability token, when the id names a session shared
                          from outside your fleet. Alias: `--st`. Not accepted
                          with --split or --running (see PLACEMENT).
