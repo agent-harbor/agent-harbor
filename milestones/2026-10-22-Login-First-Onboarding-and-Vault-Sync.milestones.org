@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M1: Persist [onboarding].completed metadata and auto-trigger onboarding on first interactive ah / ah tui / ah webui use
-  :last_updated: 2026-10-22
+  :next_steps: Implement M1: Persist [onboarding].completed metadata and auto-trigger onboarding on first interactive ah / ah tui / ah webui use M6 (ah enroll folded into ah login, decided 2026-11-04) can start independently.
+  :last_updated: 2026-11-04
   :current_milestone: M1
   :executive_summary: Automatic first-use onboarding trigger for CLI and Desktop App, login-first onboarding wizard step order (Connect & Vault Sync -> Run Modes -> Multiplexer/System Setup -> Agents -> Browser Migration), immediate E2E credential vault pull and materialization after sign-in, and smart-skipping of coding-agent credentials and browser sessions already imported and synced in the user's account.
   :status: active
@@ -255,3 +255,48 @@
     - webui/app/src/routes/onboarding.tsx - WebUI onboarding route shell
     - webui/app/src/routes/__tests__/onboarding.test.tsx - Onboarding unit tests
     - webui/e2e-tests/tests/onboarding-flow.spec.ts - Playwright E2E onboarding test suite
+
+** M6: `ah enroll` folded into `ah login`
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :complexity: large
+   :END:
+
+   Operator decision of 2026-11-04: `ah enroll` is retired and every
+   capability it has moves to `ah login` (CLI/login.md § Planned Changes),
+   so one command connects a machine to a server, interactively or
+   unattended.
+
+*** Deliverables
+    - [ ] ah login takes the unattended forms: --bootstrap-token[-file], the identity-provider options, --fleet-url, --unless-enrolled, and promoting an automatic enrollment to one that outlives the sign-in.
+    - [ ] ah login list, status, pause, resume, set-default, reload and share --team manage enrollments; ah logout removes one and wipes its identity; ah login service controls the enrollment service unit, gated by the ah-enroll-admin group.
+    - [ ] ah login status reports each enrollment's dialed address, connection attempt and identity expiry, and answers automatic enrollments from the daemon that owns them.
+    - [ ] The NixOS ah-enrollment-daemon module and its fleet test use ah login.
+    - [ ] Remove ah enroll; update CLI/login.md, CLI/server.md, Executor-Enrollment.md and every spec, doc and test that names it (about 111 occurrences in 16 specs).
+
+*** Spec Changes
+    - spec: specs/CLI/login.md
+      sections: Planned Changes
+      summary: Every ah enroll capability moves to ah login, with a mapping from each old form to its new one.
+      commits: ef995810a6
+      approval: approved 2026-11-04 by operator (decision given in session; the new names are a proposal)
+
+*** Verification
+    - test_name: test_login_m6_an_unattended_bootstrap_token_enrolls_the_host
+      description: ah login --bootstrap-token-file enrolls a host with no interactive sign-in, and a second run with --unless-enrolled changes nothing.
+      status: pending
+    - test_name: test_login_m6_an_enrollment_outlives_the_sign_in
+      description: A persistent enrollment stays connected after ah logout of the user's session.
+      status: pending
+    - test_name: test_login_m6_ah_enroll_is_unknown
+      description: ah enroll is an unknown command, and ah --help names ah login for enrollment.
+      status: pending
+    - test_name: just test-nixos-fleet-hub
+      description: The NixOS fleet hub test enrolls its executors through ah login.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - crates/ah-cli/src/enroll/mod.rs - EnrollCommands and DaemonCommands, the capabilities to move
+    - specs/Executor-Enrollment.md - § 2.3 operator enrollment, § 2.4 automatic enrollment
+    - nix/nixos-modules/ah-enrollment-daemon.nix - the declarative enrollments that use --unless-enrolled

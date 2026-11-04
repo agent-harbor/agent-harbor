@@ -21,8 +21,16 @@ ah_setup_env_is_blocked_name() {
   esac
 }
 
+# Export the validated KEY=VALUE lines of $1 into the current shell.
+#
+# $2 (optional) — a file to which every accepted assignment is also appended
+# as a shell-quoted `export` statement. Claude Code cloud sessions use this to
+# persist the task's @agents-setup variables into $CLAUDE_ENV_FILE, which
+# Claude Code sources before each Bash command it runs
+# (https://code.claude.com/docs/en/hooks#persist-environment-variables).
 ah_export_setup_env() {
   local setup_env="${1:-}"
+  local persist_file="${2:-}"
   local line name
 
   if [ -z "$setup_env" ]; then
@@ -53,5 +61,10 @@ ah_export_setup_env() {
     fi
 
     export "$line"
+    if [ -n "$persist_file" ]; then
+      # %q quoting keeps arbitrary values (spaces, quotes, `$`) inert when
+      # the file is later sourced.
+      printf 'export %s=%q\n' "$name" "${line#*=}" >>"$persist_file"
+    fi
   done <<<"$setup_env"
 }
