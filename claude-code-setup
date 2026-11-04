@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# claude-code-setup — Agent Harbor bootstrap for Claude Code cloud sessions
+# (claude.ai/code, `claude --cloud`, the Claude apps, cloud scheduled tasks).
+#
+# This is the Claude Code counterpart of `codex-setup` / `jules-setup` /
+# `copilot-setup`. Paste the following into the cloud environment's
+# "Setup script" box (claude.ai/code → environment menu → Edit):
+#
+#   #!/bin/bash
+#   git clone --depth 1 https://github.com/agent-harbor/agent-harbor /opt/agent-harbor
+#   /opt/agent-harbor/claude-code-setup
+#
+# Why the work is split in two
+# ----------------------------
+# The legacy providers run a single setup script per task with the task's
+# environment variables available. Claude Code cloud environments differ in
+# three ways (https://code.claude.com/docs/en/cloud-environments#setup-scripts):
+#
+#   1. The setup script runs as root *before* Claude Code launches and the
+#      environment's variables are NOT set yet.
+#   2. Its filesystem result is snapshotted and reused by later sessions for
+#      ~7 days, so it must stay task-agnostic (no task branch, no task URLs).
+#   3. A non-zero exit fails the session start.
+#
+# So this script does only the task-agnostic, cacheable provisioning:
+#   * optional EXTRAS (nix, direnv, ...) — set them inline above the call,
+#     e.g. `EXTRAS=nix /opt/agent-harbor/claude-code-setup`;
+#   * install `get-task` / `start-work` on PATH;
+#   * write the "go" / start-work protocol into ~/.claude/CLAUDE.md (the
+#     Claude Code equivalent of the AGENTS.md that `codex-setup` writes);
+#   * register `claude-code-session-start` as a user-level SessionStart hook.
+#
+# Everything that needs the environment's variables or the checked-out task
+# branch (@agents-setup env, internet resources, .agents/* project hooks,
+# Extras bundle, non-GitHub credentials) happens in `claude-code-session-start`.
+#
+# Unlike `common-post-setup`, the checkout is NOT moved to a temp directory:
+# /opt is already outside the workspace the agent explores, and the snapshot
+# must keep the files for the hook to run in later sessions.
+#
+# Tunables (set inline before the call; the environment's variables are not
+# visible here):
+#   EXTRAS / NIX=1          components to pre-install (see specs/Cloud-Setup-Mixins.md)
+#   AH_AUTOPUSH=0           make "go" run plain `get-task` instead of `get-task --autopush`
+#   AH_BIN_DIR              where to link the helpers (default /usr/local/bin)
+#   AH_STATE_DIR            persistent state/log dir (default /var/lib/agent-harbor)
+#   CLAUDE_CONFIG_DIR       Claude Code config dir (default ~/.claude)
+
+set -uo pipefail
+
+AH_DIR="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)"
+AH_BIN_DIR="${AH_BIN_DIR:-/usr/local/bin}"
+AH_STATE_DIR="${AH_STATE_DIR:-/var/lib/agent-harbor}"
+CLAUDE_HOME="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+
+# Markers delimiting the block we own inside ~/.claude/CLAUDE.md, so re-runs
+# replace it in place and never clobber instructions written by someone else.
+AH_CLAUDE_MD_BEGIN='<!-- agent-harbor:begin -->'
+AH_CLAUDE_MD_END='<!-- agent-harbor:end -->'
+
+. "$AH_DIR/common-agent-instructions"
+
+ah_log() { echo "[agent-harbor] $*"; }
+ah_warn() { echo "[agent-harbor] WARNING: $*" >&2; }
+
+# Run a command as root, using sudo only when we are not root already
+# (Anthropic-hosted setup scripts run as root; self-hosted runners may not).
+ah_as_root() {
+  if [ "$(id -u)" -eq 0 ]; then
+    "$@"
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo "$@"
+  else
+    "$@"
+  fi
+}
+
+# Optional cacheable extras. install-extras writes a post-install script with
+# the environment changes it made (e.g. nix profile PATH). We keep it at a
+# stable path so every later session can re-source it via $CLAUDE_ENV_FILE —
+# sourcing it here alone would not outlive this process.
+ah_install_extras() {
+  if [ -z "${EXTRAS:-}" ] && [ "${NIX:-}" != "1" ]; then
+    return 0
+  fi
+  ah_log "Installing extras: ${EXTRAS:-nix}"
+  local post_install="$AH_STATE_DIR/post-install-env.sh"
+  "$AH_DIR/bin/install-extras" --out-post-install-script="$post_install" ||
+    ah_warn "install-extras failed; continuing without some extras"
+  if [ -f "$post_install" ]; then
+    # shellcheck disable=SC1090
+    . "$post_install"
+  fi
+}
+
+ah_link_helpers() {
+  ah_as_root mkdir -p "$AH_BIN_DIR" || return 1
+  local tool
+  for tool in get-task start-work; do
+    ah_as_root ln -sf "$AH_DIR/bin/$tool" "$AH_BIN_DIR/$tool" || return 1
+    ah_log "$tool installed to $AH_BIN_DIR/$tool"
+  done
+}
+
+# Replace (or append) our marked block in CLAUDE.md, keeping any other content.
+ah_write_claude_md() {
+  local claude_md="$CLAUDE_HOME/CLAUDE.md"
+  local get_task_cmd="get-task --autopush"
+  # The GitHub proxy authenticates pushes from the VM, so autopush works out
+  # of the box (no ~/.netrc needed, unlike codex-setup).
+  if [ "${AH_AUTOPUSH:-1}" = "0" ]; then
+    get_task_cmd="get-task"
+  fi
+
+  mkdir -p "$CLAUDE_HOME" || return 1
+  local tmp
+  tmp="$(mktemp)" || return 1
+  if [ -f "$claude_md" ]; then
+    awk -v b="$AH_CLAUDE_MD_BEGIN" -v e="$AH_CLAUDE_MD_END" '
+      $0 == b { skip = 1; next }
+      $0 == e { skip = 0; next }
+      !skip { print }
+    ' "$claude_md" >"$tmp" || {
+      rm -f "$tmp"
+      return 1
+    }
+  fi
+  {
+    echo "$AH_CLAUDE_MD_BEGIN"
+    echo "# Agent Harbor"
+    echo
+    ah_render_agent_instructions "$get_task_cmd"
+    echo "$AH_CLAUDE_MD_END"
+  } >>"$tmp"
+  mv "$tmp" "$claude_md" || return 1
+  ah_log "Agent instructions written to $claude_md"
+}
+
+# Register the SessionStart hook in the user settings, idempotently.
+# Ruby is used for the JSON merge because the helpers already depend on it
+# and it ships in the Claude Code cloud image (jq may be absent elsewhere).
+# Hook schema: https://code.claude.com/docs/en/hooks#sessionstart
+ah_register_session_start_hook() {
+  local settings="$CLAUDE_HOME/settings.json"
+  local hook_cmd="$AH_DIR/claude-code-session-start"
+  mkdir -p "$CLAUDE_HOME" || return 1
+  ruby -rjson -e '
+    path, cmd = ARGV
+    settings = File.exist?(path) && !File.read(path).strip.empty? ? JSON.parse(File.read(path)) : {}
+    raise "settings.json is not a JSON object" unless settings.is_a?(Hash)
+    hooks = (settings["hooks"] ||= {})
+    groups = (hooks["SessionStart"] ||= [])
+    already = groups.any? { |g| (g["hooks"] || []).any? { |h| h["command"] == cmd } }
+    unless already
+      groups << {
+        "matcher" => "startup|resume|clear|compact",
+        "hooks" => [{ "type" => "command", "command" => cmd, "timeout" => 600 }]
+      }
+    end
+    tmp = "#{path}.tmp"
+    File.write(tmp, JSON.pretty_generate(settings) + "\n")
+    File.rename(tmp, path)
+  ' "$settings" "$hook_cmd" || return 1
+  ah_log "SessionStart hook registered in $settings"
+}
+
+main() {
+  local status=0
+
+  ah_as_root mkdir -p "$AH_STATE_DIR" || ah_warn "cannot create $AH_STATE_DIR"
+  ah_as_root chmod 0755 "$AH_STATE_DIR" 2>/dev/null || true
+
+  ah_install_extras
+
+  # Without the helpers the "go" protocol cannot work, so this is the one
+  # step whose failure is reported through the exit status.
+  if ! ah_link_helpers; then
+    ah_warn "failed to install get-task/start-work into $AH_BIN_DIR"
+    status=1
+  fi
+
+  ah_write_claude_md || ah_warn "failed to write $CLAUDE_HOME/CLAUDE.md"
+  ah_register_session_start_hook ||
+    ah_warn "failed to register the SessionStart hook; add it to the repository's .claude/settings.json (see docs/Claude-Code-Cloud-Setup.md)"
+
+  return "$status"
+}
+
+# Allow sourcing for tests without running main.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  main "$@"
+fi
