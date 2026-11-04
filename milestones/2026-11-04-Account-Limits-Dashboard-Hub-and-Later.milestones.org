@@ -3006,7 +3006,7 @@
 
 *** Deliverables
     - [ ] Spec: the sections above (done with this plan, 2026-11-04), and the three surface specs when the code lands.
-    - [ ] View model: a rolled-over =LimitBarModel= is a reset-only cell (=kind= =reset=, the reset's friendly time, no =percent=, no =percentLabel=, no =eta=); =windowUsedPercentAt= and =windowStatusAt= keep the presumed 0 for =availabilityOf=, =pacingOf= and =compareAccounts=.
+    - [ ] View model: a rolled-over =LimitBarModel= is a reset-only cell (=kind= =reset=, the reset's friendly time, no =percent=, no =percentLabel=, no =eta=); =windowUsedPercentAt= and =windowStatusAt= keep the presumed 0 for =availabilityAt=, =pacingOf= and =compareAccounts=.
     - [ ] Component: =LimitBar= in =webui/app/src/components/portal/AccountLimitsDashboard.tsx= renders the reset-only cell (no =role="meter"=, no dashed track) with its accessible name; the detail drops the presumed share.
     - [ ] Terminal surfaces: =dense::bar_of= (=crates/ah-account-limits-hub/src/dense.rs=) gives a reset-only =BarCell=; the TUI (=crates/ah-tui=) and =ah account-limits= draw it; =ah credentials status= (=crates/ah-cli/src/credentials/status.rs=) prints =reset at HH:MM= in the 5H and WEEKLY cells.
     - [ ] Golden frames: =account_limits_page__al51_rolled_over_100.snap= (new); the AL43 frames change only where a vector's window has rolled over (each change named in Status).
@@ -3166,7 +3166,7 @@
       status: pending
       falsifying_mutation: =readings_of= and the score reading the superseded row: red.
     - test_name: e2e_al52_accounts_rotate_prints_no_5h_cap
-      file: crates/ah-cli/tests/accounts_rotate.rs
+      file: crates/ah-cli/tests/accounts_rotate.rs (new)
       description: =ah accounts rotate --dry-run= over an invented registry and a real daemon database with an absent marker prints =no 5h cap= for the verified account, in text and =--json= (=fiveHour= null, =fiveHourLimit= absent).
       status: pending
       falsifying_mutation: the output printing the superseded share: red.
