@@ -1411,8 +1411,24 @@ slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 # restarts hubs and daemons mid-session. They take 50-60 s on a quiet host,
 # right at the default profile's 60 s termination, and wait on bounded polls
 # (180 s each) of their own.
+#
+# Each launch also runs `ah claude --detach` on a real pseudo-terminal
+# (`native_pty_system`), so the binary shares the PTY pool.
 filter = 'package(ah-cli) & binary(direct_sessions_reach_hub_m20)'
+test-group = 'host-interactive-e2e'
 slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# The modified-migration launch reproductions run `ah` on a pseudo-terminal of
+# their own (`run_in_pty`, `openpty`), so they share the PTY pool.
+filter = 'package(ah-cli) & binary(modified_migration_launch)'
+test-group = 'host-interactive-e2e'
+
+[[profile.default.overrides]]
+# The recorder relay e2e runs the recorder on a real pseudo-terminal
+# (`native_pty_system`), so it shares the PTY pool.
+filter = 'package(ah-cli) & binary(recorder_relay_e2e)'
+test-group = 'host-interactive-e2e'
 
 # The one heavy outlier in the AgentHarborFS sandbox family:
 # `e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises`

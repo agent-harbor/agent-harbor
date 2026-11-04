@@ -559,6 +559,21 @@ struct CoveredPtySource {
 
 const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
     CoveredPtySource {
+        // `ah claude --detach` on a real pseudo-terminal (`native_pty_system`).
+        path: "crates/ah-cli/tests/direct_sessions_reach_hub_m20.rs",
+        filter_fragments: &["package(ah-cli) & binary(direct_sessions_reach_hub_m20)"],
+    },
+    CoveredPtySource {
+        // `run_in_pty` launches `ah` on its own `openpty` pair.
+        path: "crates/ah-cli/tests/modified_migration_launch.rs",
+        filter_fragments: &["package(ah-cli) & binary(modified_migration_launch)"],
+    },
+    CoveredPtySource {
+        // The recorder runs on a real pseudo-terminal (`native_pty_system`).
+        path: "crates/ah-cli/tests/recorder_relay_e2e.rs",
+        filter_fragments: &["package(ah-cli) & binary(recorder_relay_e2e)"],
+    },
+    CoveredPtySource {
         path: "crates/ah-command-trace-e2e-tests/tests/passthrough_recorder.rs",
         filter_fragments: &["package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)"],
     },
