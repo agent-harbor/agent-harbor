@@ -364,6 +364,19 @@ pub fn run_activate_installed_version(args: ActivationRequest) -> Result<()> {
         return Ok(());
     }
 
+    // The daemon already runs this installed version: `home-switch` activates
+    // on every switch, also when the pin did not change, and a hand-over here
+    // would restart the daemon for nothing. Only the pointer is published.
+    if daemon_runs_installed_version(&existing, &installed_version_dir) {
+        publication.publish(&store)?;
+        info!(
+            pid = existing.pid,
+            installed_version_dir = %installed_version_dir.display(),
+            "activated installed version; the running daemon already runs it, so it is kept"
+        );
+        return Ok(());
+    }
+
     // Published as soon as the successor commits (the predecessor is then
     // shutting down and the activation is the successor's), so a coordinator
     // that stops waiting cannot leave the running daemon and the pointer naming
@@ -545,6 +558,18 @@ fn storage_mode_name(mode: InstalledVersionStorageMode) -> &'static str {
         InstalledVersionStorageMode::Managed => "managed",
         InstalledVersionStorageMode::ExternalImmutable => "external-immutable",
     }
+}
+
+/// Whether the daemon `existing` describes runs the installed version at
+/// `installed_version_dir`: the identity executable its payload version names
+/// lies under that directory (`ah_server::current_build`).
+fn daemon_runs_installed_version(existing: &DaemonPidFile, installed_version_dir: &Path) -> bool {
+    let Some(installed) = ah_server::current_build::CurrentBuild::from_root(installed_version_dir)
+    else {
+        return false;
+    };
+    ah_server::current_build::payload_identity_executable(&existing.version)
+        .is_some_and(|executable| installed.contains(&executable))
 }
 
 fn validate_installed_version_dir(installed_version_dir: &Path) -> Result<()> {

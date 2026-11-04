@@ -1,0 +1,35 @@
+#+TITLE: Every home-switch restarts the per-user daemon, even when the pin did not change
+
+* Issue
+  :PROPERTIES:
+  :status: fixed
+  :recorded: 2026-11-04
+  :observed_in: agents 10426c5af (code reading, raised by the fleet manager's reviewer of the dotfiles activation change)
+  :area: crates/ah-cli/src/daemon/activate.rs (run_activate_installed_version), nix/home-manager-module.nix
+  :END:
+
+* Observed
+
+  The Home Manager module runs =ah server activate-installed-version= on
+  every switch. =run_activate_installed_version= hands over to a successor
+  whenever a live daemon holds the PID file; it never checks whether that
+  daemon already runs the installed version it is asked to activate. A
+  switch that did not move the agent-harbor pin therefore replaces a healthy
+  daemon of the same build with a copy of itself: every recorder reconnects
+  and a hand-over's risks are taken for nothing, on every switch.
+
+* Expected
+
+  specs/Live-Upgrades.md § Fleet Procedure: the switch hands the daemon over
+  to a *new* build. specs/Daemon-Hot-Upgrades.md: a hand-over replaces a daemon
+  with another version.
+
+* Resolution
+
+  =run_activate_installed_version= keeps a running daemon whose identity
+  executable lies under the installed-version directory it is asked to
+  activate, and only publishes the current pointer
+  (=daemon_runs_installed_version=, crates/ah-cli/src/daemon/activate.rs).
+  Test: =activating_the_version_the_daemon_runs_keeps_the_daemon=
+  (crates/ah-cli/tests/daemon_live_upgrade_m2.rs), which fails with the check
+  disabled.

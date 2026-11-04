@@ -479,3 +479,63 @@ fn daemon_spawned_in_an_agent_tree_outlives_the_session() -> Result<()> {
     env.passed();
     Ok(())
 }
+
+/// `home-switch` runs the activation on every switch, also when the pin did not
+/// change. Activating the installed version the running daemon already runs
+/// must leave that daemon alone: a hand-over there restarts the daemon for
+/// nothing, on every switch.
+#[test]
+fn activating_the_version_the_daemon_runs_keeps_the_daemon() -> Result<()> {
+    let env = Env::new()?;
+    let launcher = env.wrapper_in(&env.current_root())?;
+    let _daemon = spawn_daemon(&env, &launcher)?;
+    let before = wait_for_pid_file(&env, Duration::from_secs(60))?;
+
+    let output = env
+        .command(&launcher)
+        .args([
+            "server",
+            "activate-installed-version",
+            "--storage-mode",
+            "external-immutable",
+        ])
+        .arg("--installed-version-dir")
+        .arg(env.current_root())
+        .args(["--runtime-channel", "test", "--activation-store"])
+        .arg(&env.activation_store)
+        .arg("--pid-file")
+        .arg(&env.pid_file)
+        .output()
+        .context("running activate-installed-version")?;
+    std::fs::write(env.root.join("activation.stderr.log"), &output.stderr)?;
+    assert!(
+        output.status.success(),
+        "activation failed: {}; {}",
+        String::from_utf8_lossy(&output.stderr),
+        env.hint()
+    );
+    let after = read_pid_file_opt(&env.pid_file)?.context("no PID file after the activation")?;
+    let _cleanup = (after.pid != before.pid).then(|| DaemonPid(after.pid));
+    assert_eq!(
+        after.pid,
+        before.pid,
+        "activating the version the daemon already runs replaced the daemon; {}",
+        env.hint()
+    );
+    assert!(
+        pid_running(before.pid),
+        "the daemon is gone; {}",
+        env.hint()
+    );
+    let current = ah_server::current_build::CurrentBuild::read_store(&env.activation_store)
+        .map_err(anyhow::Error::msg)?
+        .context("the activation published no current pointer")?;
+    assert_eq!(
+        current.root(),
+        env.current_root().canonicalize()?,
+        "{}",
+        env.hint()
+    );
+    env.passed();
+    Ok(())
+}
