@@ -46,6 +46,4 @@
 
 * Cause
 
-  Not verified. The candidate is a lost wakeup in =cargo= when its clippy
-  children exit while it is waiting on a jobserver token. Confirm with a
-  user-space stack before filing this upstream.
+  Not verified. What the measurement shows: =cargo-clippy= runs a nested =cargo check= on the same target directory by design, and only the nested process takes =debug/.cargo-lock=, so a nested check alone does not deadlock. The stall needs a lock holder whose child processes have exited. Confirm the owner of the lock on a stalled node before filing this upstream.
