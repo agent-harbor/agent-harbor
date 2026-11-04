@@ -3473,6 +3473,35 @@ Endpoints for querying registered executor hosts and fleet availability.
   names no repository, no `workspace_path` and no starting point runs in a
   scratch workspace created for it.
 
+- **Fleet sessions on the local daemon (Self-Hosted-Fleet M15).** On a
+  single-user server with connected servers — the workstation's resident
+  daemon — the session endpoints the local WebUI reads also answer the
+  sessions of those servers, from the daemon's lifecycle index. A session the
+  daemon holds itself is always answered locally first.
+  - `GET /api/v1/sessions` merges them into the list (sorted and paged with
+    the local sessions, counted in `total`, filtered by `status` and `agent`;
+    a list scoped by `task_id` or `project_id` has none). A fleet session's
+    origin is its task labels `agentHarbor.server` (the catalog name) and
+    `agentHarbor.executorId` (the enrolled executor, when it runs on one);
+    the index carries no prompt.
+  - `GET /api/v1/sessions/{id}` answers the connected server's own view of
+    the session, read over the daemon's connection, with the origin labels
+    added (the index's view while the server cannot be asked).
+  - `GET /api/v1/sessions/{id}/events` streams the session's `status` (a
+    `session` event now and on every change the index records) until it
+    leaves the index; it does not raise the session.
+  - `GET /api/v1/sessions/{id}/pty` relays the server's PTY stream of the
+    session, the session raised to its full stream while it is open; it ends
+    when the server's does (for an ended session, after its replay).
+  - `WS /api/v1/sessions/{id}/terminal` is bridged to the session's terminal
+    on its server, which the daemon opens with the catalog entry's credential
+    (the transport `ah session attach` uses through the daemon); the session
+    is raised to its full event and PTY stream while the socket is open.
+    `mode=observer` is passed on and enforced by the daemon too. Both
+    framings are served (the JSON envelope the WebUI panel reads, and
+    `framing=binary`). A failure to open is answered before the upgrade
+    (`503` while the server is unreachable, else the server's refusal).
+
   Response `200 OK`:
 
   ```json

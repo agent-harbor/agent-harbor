@@ -586,6 +586,20 @@ export interface SessionOrigin {
 }
 
 /**
+ * Where a listed session runs, when it runs on one of the local daemon's
+ * connected servers (Self-Hosted-Fleet M15): the daemon lists a fleet
+ * session with its origin as the {@link TASK_SERVER_LABEL} and
+ * {@link TASK_EXECUTOR_LABEL} labels. `undefined` for a session of this
+ * machine (no server label).
+ */
+export function sessionOrigin(session: Pick<Session, 'id' | 'labels'>): SessionOrigin | undefined {
+  const server = session.labels?.[TASK_SERVER_LABEL]?.trim();
+  if (!server) return undefined;
+  const executorId = session.labels?.[TASK_EXECUTOR_LABEL]?.trim();
+  return { sessionId: session.id, server, ...(executorId ? { executorId } : {}) };
+}
+
+/**
  * Task status values.
  */
 export type TaskStatus = 'pending' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled';
