@@ -9824,11 +9824,10 @@ fn pgcrypto_resolution_metadata(root: &Path) -> &'static PgcryptoResolutionMetad
 
         // The ONE build in this test: every mutation target's binary, listed in a
         // single cargo invocation, so the package-cache lock is taken once.
-        // Deliberately NO `CARGO_INCREMENTAL` override: changing it changes the
-        // rustc fingerprint, so a value that differs from the ambient build would
-        // force a full recompile of these targets instead of reusing the
-        // artifacts the surrounding suite has already produced — the opposite of
-        // what this memoization is for.
+        // Deliberately NO `CARGO_INCREMENTAL` override, so recompiles keep
+        // the ambient incremental setting. (Cargo leaves `-C incremental` out
+        // of its fingerprints, so the override never split the build; the
+        // package selection does, see `nested_cargo_selection`.)
         let list_output = nested_cargo(root)
             .args([
                 "nextest",
@@ -9845,7 +9844,7 @@ fn pgcrypto_resolution_metadata(root: &Path) -> &'static PgcryptoResolutionMetad
             // `--cargo-metadata`, and the command already runs in the workspace
             // root, so the manifest resolves from the working directory.
             .arg(&cargo_metadata)
-            .args(union_pgcrypto_cargo_args())
+            .args(nested_cargo_selection(&union_pgcrypto_cargo_args()))
             .output()
             .unwrap_or_else(|error| {
                 panic!("failed to execute cargo nextest list for the shared authority: {error}")
@@ -10013,6 +10012,32 @@ fn nested_cargo(root: &Path) -> Command {
     command
 }
 
+/// The cargo package and target selection for a nested `cargo nextest` call.
+///
+/// Inside a full `just test-rust` the outer run has already built every test
+/// binary for its own selection (`--workspace --exclude agentharborfs-fuse-host`
+/// on Linux) and publishes it as `AH_TEST_OUTER_CARGO_SELECTION`. A nested call
+/// that selects the same packages resolves the same features, so cargo finds
+/// those artifacts fresh; `narrow` (`-p ah-cli --lib`, ...) resolves 53-76
+/// packages differently (`cargo tree`, 2026-10-31: `test-support` /
+/// `test-doubles` features other members' dev-dependencies enable, and
+/// registry features such as crossterm's `event-stream` or nix's `ptrace`),
+/// and used to compile a second copy of the whole ah-* stack. Every selector
+/// these checks pass with `-E` names its package and binary, so the wider
+/// selection lists the same tests.
+///
+/// Without the variable (a `cargo nextest run -p cargo-test-catalog`) nothing
+/// has been built, and `narrow` keeps the nested build to the targets the
+/// check needs.
+fn nested_cargo_selection(narrow: &[&str]) -> Vec<String> {
+    match std::env::var("AH_TEST_OUTER_CARGO_SELECTION") {
+        Ok(outer) if !outer.trim().is_empty() => {
+            outer.split_whitespace().map(str::to_owned).collect()
+        }
+        _ => narrow.iter().map(|arg| (*arg).to_owned()).collect(),
+    }
+}
+
 /// Not a check: the body of the `prebuild-nested-cargo-catalog-targets` nextest
 /// setup script (`scripts/prebuild-nested-cargo-catalog-targets-for-tests.sh`).
 /// It runs, once and before any test starts, exactly the nested cargo
@@ -10072,13 +10097,8 @@ fn run_nextest_list_for_layer4_budget_test(root: &Path) -> io::Result<Output> {
             "--manifest-path",
         ])
         .arg(root.join("Cargo.toml"))
-        .args([
-            "-p",
-            "ah-cli",
-            "--lib",
-            "-E",
-            PRODUCTION_LAYER4_BUDGET_SELECTOR,
-        ])
+        .args(nested_cargo_selection(&["-p", "ah-cli", "--lib"]))
+        .args(["-E", PRODUCTION_LAYER4_BUDGET_SELECTOR])
         .output()
 }
 
@@ -10092,14 +10112,13 @@ fn run_nextest_list_for_production_nix_evaluation_family(root: &Path) -> io::Res
             "--manifest-path",
         ])
         .arg(root.join("Cargo.toml"))
-        .args([
+        .args(nested_cargo_selection(&[
             "-p",
             "ah-vm-recipe",
             "--test",
             "agent_harbor_recipe",
-            "-E",
-            PRODUCTION_NIX_EVALUATION_SELECTOR,
-        ])
+        ]))
+        .args(["-E", PRODUCTION_NIX_EVALUATION_SELECTOR])
         .output()
 }
 
@@ -10122,11 +10141,11 @@ fn run_nextest_test_group_semantics_check(
     // assertions below still validate the live nextest config because
     // show-config reads `.config/nextest.toml` independent of build state.
     //
-    // No `CARGO_INCREMENTAL` override, for the reason given at
-    // `pgcrypto_resolution_metadata`: a value other than the ambient one is a
-    // different profile, so this call kept a private, non-incremental copy of
-    // every crate it builds and rebuilt it from scratch after any change below
-    // `ah-command-trace-e2e-tests`.
+    // No `CARGO_INCREMENTAL` override: it took this call's recompiles of the
+    // workspace crates off incremental compilation. It does not split the build
+    // (Cargo leaves `-C incremental` out of its fingerprints; see the
+    // CARGO_DEBUG_ENV comment in the Justfile); what does is the package
+    // selection, see `nested_cargo_selection`.
     nested_cargo(root)
         .args([
             "nextest",
@@ -10140,16 +10159,14 @@ fn run_nextest_test_group_semantics_check(
             "--manifest-path",
         ])
         .arg(&manifest_path)
-        .args([
-            "-P",
-            profile,
+        .args(["-P", profile])
+        .args(nested_cargo_selection(&[
             "-p",
             package,
             "--test",
             test_target,
-            "-E",
-            selector,
-        ])
+        ]))
+        .args(["-E", selector])
         .output()
 }
 
