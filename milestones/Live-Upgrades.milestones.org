@@ -164,8 +164,8 @@
 
 ** LU-M3: `ah <agent>` runs its agent under a headless runner and becomes its viewer
    :PROPERTIES:
-   :status: planned
-   :implementer: a new worker session (parallel)
+   :status: in_progress
+   :implementer: worker session nixos-ci-bare-001:lu-m3
    :reviewer: a separate adversarial reviewer session
    :parallel: yes
    :depends_on:
@@ -176,24 +176,33 @@
    viewer still owes the person who launched it; OD-1 (decided).
 
 *** Deliverables
-    - [ ] The foreground launch starts the runner exactly as =--detach= does
-      and execs =ah session attach --launched <id>= in the same terminal.
+    - [X] The foreground launch starts the runner detached and execs
+      =ah session attach --launched <id>= in the same terminal (03e88e29f).
     - [ ] The runner serves a session socket whose snapshot carries the
       cursor and terminal modes.
-    - [ ] Exit status, Ctrl-C, resize and the close command (=Ctrl+^= leader,
-      then =F10=) behave as today; closing the pane leaves the session
-      running detached (OD-1).
+    - [X] The launch's exit status is the agent's (03e88e29f).
+    - [X] Closing the pane leaves the session running detached (OD-1,
+      03e88e29f).
+    - [ ] Ctrl-C, resize and the close command (=Ctrl+^= leader, then =F10=)
+      behave as today.
     - [ ] The parenting model of § Who starts the runner (a systemd transient
       service, or the daemon's =SpawnRunner=), shared with the daemon spawn of LU-M2.
-    - [ ] The pane marker (=@ah_attach_session=, =@ah_agent_pid=), and
+    - [X] The pane marker (=@ah_attach_session=, =@ah_agent_pid=), and
       dotfiles =ai-restore-sessions= reading it instead of walking
-      =pane_pid='s tree.
+      =pane_pid='s tree (03e88e29f; dotfiles main 90de5b2). Deviation:
+      =@ah_agent_pid= holds the runner's main pid, not the agent's.
     - [ ] The attach viewer offers every command of today's in-process viewer
       (overlay, Agent Activity view, leader commands).
 
 *** Verification
-    - =foreground_launch_survives_pane_kill=,
-      =foreground_launch_exit_status_is_the_agents=.
+    - test_name: foreground_launch_exit_status_is_the_agents
+      file: crates/ah-cli/tests/live_upgrades_m3.rs
+      description: The viewer of a foreground launch exits with the agent's exit status.
+      status: passing (2026-11-03, reported by lu-m3)
+    - test_name: foreground_launch_survives_pane_kill
+      file: crates/ah-cli/tests/live_upgrades_m3.rs
+      description: Killing the pane of a foreground launch leaves the agent running and its session attachable.
+      status: passing (2026-11-03, reported by lu-m3)
 
 ** LU-M4: Viewers upgrade in place behind an "upgrading" placeholder
    :PROPERTIES:

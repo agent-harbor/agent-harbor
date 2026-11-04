@@ -369,7 +369,10 @@ person expects the pane to behave as if the agent ran in it:
   `@ah_agent_pid`, so crash respawn (§ Viewer Upgrades) and
   `ai-restore-sessions`, which today walks `pane_pid`'s process tree to find
   the agent, can find the session without the agent being the pane's
-  descendant.
+  descendant. _Amended in LU-M3:_ `@ah_agent_pid` holds the pid of the
+  runner's main process, whose descendant the agent is, not the agent's
+  own pid: the runner is what a restore or a respawn has to find, and the
+  agent's pid changes at every agent restart (§ Stop and resume).
 - **Environment.** The agent's environment is the launcher's, captured
   before the runner forks, so a launch behaves exactly as today.
 
