@@ -235,6 +235,15 @@ learns. A field the server does not know is shown as not reported or
 withheld, never as a placeholder value. With no `--description`, the session
 has no label on the server: none is derived from the working directory.
 
+Decision of the operator, 2026-11-04
+([Fleet-Observability.md D6](Fleet-Observability.md#d6-the-daemons-version-in-a-registration)):
+the record also names the daemon that registers the session. That is its
+version and, when the build embeds one, its commit. It is also its instance:
+`primary`, `isolated` (another daemon of the machine), or the `<dirname>-<hash>` suffix of a daemon a dev shell
+started for an agent-harbor checkout, never the checkout's path. A server can
+then tell a session recorded by an old or isolated daemon from one recorded by
+the primary daemon.
+
 - _Rationale:_ with several sessions running, a manager on another machine
   must tell them apart without opening each one's logs, and the working
   directory, prompt and repository stay on this machine (§ Daemon as local

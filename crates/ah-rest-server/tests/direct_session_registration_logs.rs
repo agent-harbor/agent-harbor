@@ -25,7 +25,8 @@ use std::sync::Mutex;
 
 use ah_local_db::TenantContext;
 use ah_rest_api_contract::{
-    DIRECT_SESSION_ORIGIN_HEADER, DirectSessionRegistration, SessionStatus,
+    DIRECT_SESSION_ORIGIN_HEADER, DirectSessionDaemon, DirectSessionOrigin,
+    DirectSessionRegistration, SessionStatus, SessionView,
 };
 use ah_rest_server::ServerConfig;
 use ah_rest_server::dependencies::DefaultServerDependencies;
@@ -451,5 +452,261 @@ async fn the_registration_log_never_carries_a_credential_or_the_description() {
     assert!(
         !contents.contains("ahps_"),
         "an ahps_ token reached the log"
+    );
+}
+
+fn daemon(version: &str, commit: Option<&str>, instance: &str) -> DirectSessionDaemon {
+    DirectSessionDaemon {
+        version: Some(version.to_string()),
+        commit: commit.map(str::to_string),
+        instance: Some(instance.to_string()),
+    }
+}
+
+/// The session as `GET /api/v1/sessions/{id}` answers it.
+async fn view_of(state: &AppState, session_id: &str) -> SessionView {
+    ah_rest_server::handlers::sessions::get_session(
+        Extension(TenantContext::default()),
+        State(state.clone()),
+        Path(session_id.to_string()),
+    )
+    .await
+    .expect("the session reads back")
+    .0
+}
+
+/// The hub logs which daemon registered a session and shows it in the
+/// session's `origin` (Fleet-Observability.md D6, operator decision of
+/// 2026-11-04), so a session a stale worktree daemon records is visible from
+/// the hub.
+#[tokio::test]
+async fn a_registration_logs_and_shows_the_daemon_that_sent_it() {
+    let log = TestLog::new("daemon-registered");
+    let dir = tempfile::tempdir().unwrap();
+    let state = empty_state(dir.path()).await;
+    let sent = daemon(
+        "0.6.16-dev+3c6591578f",
+        Some("3c6591578f8a0e2b9d1c4f7a6e5b3d2c1a0f9e8d"),
+        "agent-harbor-db613607",
+    );
+    let status = register(
+        &state,
+        "s-daemon",
+        from_origin("origin-a"),
+        DirectSessionRegistration {
+            daemon: sent.clone(),
+            ..registration(SessionStatus::Running, Some("build-07"))
+        },
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let lines = log.lines_with(&["direct_session_registered", "session_id=s-daemon"]);
+    assert_eq!(lines.len(), 1, "{lines:#?}");
+    for field in [
+        "daemon_version=0.6.16-dev+3c6591578f",
+        "daemon_commit=3c6591578f8a0e2b9d1c4f7a6e5b3d2c1a0f9e8d",
+        "daemon_instance=agent-harbor-db613607",
+    ] {
+        assert!(lines[0].contains(field), "missing {field}: {}", lines[0]);
+    }
+    let view = view_of(&state, "s-daemon").await;
+    assert_eq!(
+        view.origin,
+        Some(DirectSessionOrigin { daemon: sent }),
+        "the hub shows the daemon"
+    );
+    let json = serde_json::to_value(&view).expect("serialize the view");
+    assert_eq!(
+        json["origin"]["daemonInstance"], "agent-harbor-db613607",
+        "{json}"
+    );
+}
+
+/// A session handed to another daemon of the machine — the primary daemon
+/// after an upgrade replaced a worktree one — is logged at INFO with the
+/// daemon it replaced, and the hub shows the new one.
+#[tokio::test]
+async fn a_change_of_daemon_is_logged_with_the_daemon_it_replaced() {
+    let log = TestLog::new("daemon-changed");
+    let dir = tempfile::tempdir().unwrap();
+    let state = empty_state(dir.path()).await;
+    for sent in [
+        daemon("0.6.15", None, "agent-harbor-db613607"),
+        daemon("0.6.15", None, "agent-harbor-db613607"),
+        daemon("0.6.16", None, "primary"),
+    ] {
+        let answer = register(
+            &state,
+            "s-handover",
+            from_origin("origin-a"),
+            DirectSessionRegistration {
+                daemon: sent,
+                ..registration(SessionStatus::Running, Some("build-07"))
+            },
+        )
+        .await;
+        assert!(answer.is_success(), "{answer}");
+    }
+    let updated: Vec<String> = log
+        .lines_with(&["direct_session_updated", "session_id=s-handover"])
+        .into_iter()
+        .filter(|line| line.contains(" INFO "))
+        .collect();
+    assert_eq!(updated.len(), 1, "only the change of daemon: {updated:#?}");
+    for field in [
+        "daemon_version=0.6.16",
+        "previous_daemon_version=0.6.15",
+        "daemon_instance=primary",
+        "previous_daemon_instance=agent-harbor-db613607",
+    ] {
+        assert!(
+            updated[0].contains(field),
+            "missing {field}: {}",
+            updated[0]
+        );
+    }
+    let view = view_of(&state, "s-handover").await;
+    assert_eq!(
+        view.origin.map(|origin| origin.daemon),
+        Some(daemon("0.6.16", None, "primary"))
+    );
+}
+
+/// A daemon from before D6 names no daemon: the hub logs that as not
+/// reported and still shows an `origin`, empty, so the session reads as
+/// recorded by an older daemon.
+#[tokio::test]
+async fn a_daemon_that_names_nothing_is_shown_as_not_reported() {
+    let log = TestLog::new("daemon-not-reported");
+    let dir = tempfile::tempdir().unwrap();
+    let state = empty_state(dir.path()).await;
+    let status = register(
+        &state,
+        "s-old-daemon",
+        from_origin("origin-a"),
+        registration(SessionStatus::Running, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let line = log
+        .lines_with(&["direct_session_registered", "session_id=s-old-daemon"])
+        .remove(0);
+    for field in [
+        "daemon_version=not reported",
+        "daemon_commit=not reported",
+        "daemon_instance=not reported",
+    ] {
+        assert!(line.contains(field), "missing {field}: {line}");
+    }
+    let view = view_of(&state, "s-old-daemon").await;
+    assert_eq!(view.origin, Some(DirectSessionOrigin::default()));
+}
+
+/// A daemon field that breaks its rule is refused like any other: `400`,
+/// logged with the rule it broke and never the value sent, so a path a
+/// daemon might send is not written to the hub's log either.
+#[tokio::test]
+async fn an_invalid_daemon_field_is_refused_without_echoing_it() {
+    let log = TestLog::new("daemon-refused");
+    let dir = tempfile::tempdir().unwrap();
+    let state = empty_state(dir.path()).await;
+    let status = register(
+        &state,
+        "s-bad-daemon",
+        from_origin("origin-a"),
+        DirectSessionRegistration {
+            daemon: daemon("0.6.16", None, "/home/someone/agent-harbor"),
+            ..registration(SessionStatus::Running, Some("build-07"))
+        },
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let refused = log.lines_with(&["session_id=s-bad-daemon", "reason=invalid_registration"]);
+    assert_eq!(refused.len(), 1, "{refused:#?}");
+    assert!(
+        refused[0].contains("detail=daemonInstance must be"),
+        "{}",
+        refused[0]
+    );
+    assert!(
+        !log.contents().contains("/home/someone"),
+        "the value is not echoed"
+    );
+}
+
+/// A daemon whose commit alone changed (a release build of another commit
+/// with the same version) is logged at INFO with both commits, so the line
+/// shows what changed.
+#[tokio::test]
+async fn a_change_of_commit_alone_is_logged_with_both_commits() {
+    let log = TestLog::new("daemon-commit-changed");
+    let dir = tempfile::tempdir().unwrap();
+    let state = empty_state(dir.path()).await;
+    for commit in ["1111111111aa", "2222222222bb"] {
+        let answer = register(
+            &state,
+            "s-commit",
+            from_origin("origin-a"),
+            DirectSessionRegistration {
+                daemon: daemon("0.6.16", Some(commit), "primary"),
+                ..registration(SessionStatus::Running, Some("build-07"))
+            },
+        )
+        .await;
+        assert!(answer.is_success(), "{answer}");
+    }
+    let updated: Vec<String> = log
+        .lines_with(&["direct_session_updated", "session_id=s-commit"])
+        .into_iter()
+        .filter(|line| line.contains(" INFO "))
+        .collect();
+    assert_eq!(updated.len(), 1, "{updated:#?}");
+    assert!(
+        updated[0].contains("daemon_commit=2222222222bb"),
+        "{}",
+        updated[0]
+    );
+    assert!(
+        updated[0].contains("previous_daemon_commit=1111111111aa"),
+        "{}",
+        updated[0]
+    );
+}
+
+/// A session the hub recorded before it kept the registering daemon has no
+/// `origin` until its daemon registers it again, and that re-registration is
+/// not logged as a change of daemon: nothing says the daemon changed, so a
+/// hub upgrade does not log every live session at INFO.
+#[tokio::test]
+async fn a_record_from_before_the_hub_kept_the_daemon_is_not_a_change() {
+    let log = TestLog::new("daemon-hub-upgrade");
+    let dir = tempfile::tempdir().unwrap();
+    let state = empty_state(dir.path()).await;
+    let sent = DirectSessionRegistration {
+        daemon: daemon("0.6.16", None, "primary"),
+        ..registration(SessionStatus::Running, Some("build-07"))
+    };
+    let first = register(&state, "s-upgrade", from_origin("origin-a"), sent.clone()).await;
+    assert_eq!(first, StatusCode::CREATED);
+    // The record as a hub from before D6 wrote it: no `origin` key.
+    let tenant = TenantContext::default();
+    let store = ah_local_db::SessionStore::for_database(&state.db, &tenant);
+    let record = store.get("s-upgrade").await.unwrap().expect("the record");
+    let mut config: serde_json::Value =
+        serde_json::from_str(record.runtime_config.as_deref().unwrap()).unwrap();
+    config.as_object_mut().unwrap().remove("origin");
+    store.update_runtime_config("s-upgrade", &config.to_string()).await.unwrap();
+    assert_eq!(view_of(&state, "s-upgrade").await.origin, None);
+    let again = register(&state, "s-upgrade", from_origin("origin-a"), sent).await;
+    assert!(again.is_success(), "{again}");
+    let info: Vec<String> = log
+        .lines_with(&["direct_session_updated", "session_id=s-upgrade"])
+        .into_iter()
+        .filter(|line| line.contains(" INFO "))
+        .collect();
+    assert!(info.is_empty(), "not a change: {info:#?}");
+    assert_eq!(
+        view_of(&state, "s-upgrade").await.origin.map(|origin| origin.daemon),
+        Some(daemon("0.6.16", None, "primary"))
     );
 }
