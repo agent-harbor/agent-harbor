@@ -153,7 +153,7 @@ agent-harbor/
 ├─ spack/                        # Spack package definitions (experimental reprobuild integration)
 ├─ PoC/                          # Proofs-of-concept (agent-limits, dydl-insert-libraries)
 ├─ legacy/ruby/                  # Original Ruby implementation (frozen during the Rust migration)
-├─ codex-setup, copilot-setup, jules-setup, goose-setup # Cloud-agent provider helper scripts
+├─ codex-setup, copilot-setup, jules-setup, goose-setup, claude-code-setup # Cloud-agent provider helper scripts
 └─ README.md, AGENTS.md, AH-GLOSSARY.md   # AGENTS.md is the agent instructions file; no CLAUDE.md (it would shadow AGENTS.md)
 ```
 
@@ -559,6 +559,7 @@ The following helper scripts remain at the repository root for backwards compati
 - `copilot-setup`
 - `jules-setup`
 - `goose-setup`
+- `claude-code-setup` (+ `claude-code-session-start`, its SessionStart hook; see [docs/Claude-Code-Cloud-Setup.md](../docs/Claude-Code-Cloud-Setup.md))
 
 They are external helpers and may call into Rust binaries as migration proceeds. New provider scripts should also live at the repository root for consistency.
 
