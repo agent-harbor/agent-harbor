@@ -1287,6 +1287,48 @@ LU-M2 closes that gap in two ways ([OD-18](#od-18-the-path-part-of-the-daemon-id
 - a strict client never replaces a daemon of the current build (§ Daemon
   replacement), whatever its host tools, and logs the difference instead.
 
+**One package, whichever side of the wrapper.** The identity names a path,
+so a wrapper and the binary it execs publish two identities for one package:
+a daemon started through `<pkg>/bin/ah` names the wrapper, and a client that
+identifies by its own running executable (`ah review`, which spawns from
+`current_exe`, or any client without `AH_BIN`) names `.ah-wrapped`. On Linux,
+when no build is current (§ Daemon replacement), a strict client keeps a
+daemon of the package it would start and logs why (`KeepSamePackage`). That
+is a daemon for which all of these hold:
+
+- a daemon holds the instance lock;
+- the PID file's process runs the client's own binary file:
+  `/proc/<pid>/exe` has the same device and inode as the client's;
+- it runs under the runtime root the client's spawn would pass:
+  `AH_RUNTIME_ROOT` in its `/proc/<pid>/environ` names the same directory
+  as the one in the client's spawn environment (compared by canonical
+  parent and final name);
+- the two identities agree apart from the `bin:` part. That is the release
+  version, and the host tools unless the client's policy lets them drift.
+
+The binary alone does not name the package. Two packages may wrap one
+unchanged binary with different libraries and sandbox tools, and the
+runtime root tells them apart. A client whose spawn environment names no
+runtime root never matches; one that inherited a root (a session's
+environment, Home Manager's session variables) is compared by it. A rebuilt binary is a new file, so a stale
+development daemon is still replaced. When a build is current, the
+current-build rules decide alone. Other platforms keep the identity and
+current-build rules unchanged.
+
+_Amended in LU-M2 (2026-11-04): on nixos-ci-bare-001 such a client replaced
+the activation's hand-over successor with a daemon of the very same package,
+ending its sessions. The successor was the current build, which a client
+that reads the activation store keeps, so that client cannot have read the
+store (its environment named none, or the store did not govern its PID file)
+and the identity rule applied. Two alternatives were rejected:_
+
+- _Mapping `.<name>-wrapped` to a sibling wrapper in the identity. The
+  installed package nests several wrappers in different store paths, so no
+  sibling names the package's `bin/ah`, and the mapping would fingerprint a
+  script instead of the binary._
+- _Matching the binary file alone. It would keep a daemon of an older
+  package that shares the binary._
+
 ### Daemon replacement (LU-M2)
 
 Serves: LU-AREQ1, LU-AREQ7.
