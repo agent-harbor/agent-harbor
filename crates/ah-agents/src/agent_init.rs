@@ -1009,15 +1009,14 @@ mod agent_launch_command_tests {
     #[test]
     #[serial_test::parallel(env)]
     fn an_env_shebang_acp_agent_that_loads_the_shim_starts_through_its_interpreter() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().expect("tempdir");
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).expect("bin");
         let interpreter = bin.join("ah-test-node");
         std::fs::copy(std::env::current_exe().expect("exe"), &interpreter).expect("copy");
         let script = dir.path().join("acp-agent");
-        std::fs::write(&script, "#!/usr/bin/env ah-test-node\n").expect("write");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        ah_test_process_tree::write_executable(&script, "#!/usr/bin/env ah-test-node\n")
+            .expect("write");
         let command = AcpLaunchCommand {
             binary: script.clone(),
             args: vec!["--acp".to_string()],

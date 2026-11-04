@@ -121,10 +121,9 @@ mod tests {
 
     #[cfg(unix)]
     fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write script");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        ah_test_process_tree::write_executable(&path, format!("#!/bin/sh\n{body}\n"))
+            .expect("write script");
         path
     }
 

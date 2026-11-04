@@ -37,6 +37,9 @@ use ah_fs_snapshots::{
 /// (DNS resolver chain via `/etc/resolv.conf`) stay reachable inside
 /// the sandbox.
 pub const SANDBOX_CONTEXT_PATH: &str = "/run/ah/sandbox-context";
+
+#[cfg(unix)]
+pub mod leak_gc_pass;
 use ah_recorder::IpcClient;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -248,6 +251,9 @@ pub async fn delete_snapshot(workspace: &Path, snapshot: &SnapshotRef) -> Result
                 .delete_retained_snapshot_after_intent(&store, snapshot)
                 .await
                 .context("delete retained ZFS snapshot after durable intent")?;
+            if let Some(branch) = snapshot.meta.get("resource_branch_id") {
+                ah_fs_snapshots::leak_gc::forget_branch(branch);
+            }
             return Ok(());
         }
         #[cfg(not(all(feature = "zfs", unix)))]
@@ -288,10 +294,30 @@ async fn take_durable_zfs_snapshot(
         .context("open resource-intent ledger for retained ZFS snapshot")?;
     let store = ah_local_db::ResourceIntentStore::new(db.pool());
     let provider = ah_fs_snapshots::ZfsProvider::new();
+    // Register the snapshot in the per-user owner registry *before* it exists,
+    // so the leak GC can bound its retention even if this process dies right
+    // after allocating it (`specs/Task-Resource-Management.md` § "Owner death
+    // and the leak GC"). Best effort: a snapshot without a record is never
+    // reclaimed automatically, only reported by `ah health`.
+    if let Err(error) =
+        ah_fs_snapshots::leak_gc::register_retained_snapshot(plan.branch_id(), plan.planned_name())
+    {
+        tracing::warn!(error = %error, "could not register the retained snapshot for the leak GC");
+    }
+    // A failed allocation keeps the record on purpose: the snapshot may exist
+    // anyway (an uncertain daemon response), and a record whose snapshot does
+    // not exist is pruned by the next sweep once this process is gone.
     let (snapshot, _intent) = provider
         .allocate_retained_snapshot_after_intent(&store, &plan)
         .await
         .context("allocate retained ZFS snapshot after durable intent")?;
+
+    // Collect what the bounds allow, here and not only in the `ah` daemon:
+    // the processes that take retained snapshots are often hooks of launches
+    // that never start one. Rate-limited per user, and it never fails this
+    // snapshot (`specs/Task-Resource-Management.md` § "Owner death and the
+    // leak GC").
+    leak_gc_pass::opportunistic_retention_pass(&db).await;
 
     let usage_provider = provider.clone();
     let usage_snapshot = snapshot.clone();

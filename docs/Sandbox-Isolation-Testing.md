@@ -3,7 +3,7 @@
 How agent-harbor proves that its local sandbox isolates a workload, which
 parts run in blocking CI, and what is still missing per OS. This is the
 evidence behind the AH4 gate `t_ah_sandbox_isolation_confirmed` of the
-Sovereign CI Fleet campaign: a CI job run through `ah agent sandbox` (or the
+Sovereign CI Fleet campaign: a CI job run through `ah sandbox` (or the
 REST `local-sandbox` substrate) must not be able to reach the host or another
 job.
 
@@ -47,7 +47,7 @@ run locally or by a hand-dispatched CI run:
 
 | Suite                                                         | Drives                                                        | Covers                                                                                 |
 | ------------------------------------------------------------- | ------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
-| `crates/ah-cli/tests/sandbox_isolation_linux.rs`              | the real `ah agent sandbox --mode static --no-escape`         | invariants 1–5, workspace under `/tmp`, nested-userns unseal attempt, host session IPC |
+| `crates/ah-cli/tests/sandbox_isolation_linux.rs`              | the real `ah sandbox --mode static --no-escape`               | invariants 1–5, workspace under `/tmp`, nested-userns unseal attempt, host session IPC |
 | `tests/sandbox-integration` (Linux tests)                     | `sandbox-core` in-process, plus the three orchestrators below | fresh namespaces, static sealing, overlays, read-only paths, init files                |
 | `tests/network-enforcement` (`network_test_orchestrator`)     | `sbx-helper`                                                  | host loopback unreachable, same-port TCP+UDP, no egress route                          |
 | `tests/overlay-enforcement` (`overlay_test_orchestrator`)     | `sbx-helper --static-mode`                                    | blacklist, ephemeral overlays, sealing without an overlay                              |
@@ -171,7 +171,7 @@ reruns the suites.
   slirp4netns) and `namespaces::NamespaceManager`, which only the host-side
   `Sandbox::start()` uses.
 - **Judged by:** the in-process suites of `sandbox-fs`, `sandbox-core` and
-  `sandbox-integration`. The orchestrator E2Es and the `ah agent sandbox`
+  `sandbox-integration`. The orchestrator E2Es and the `ah sandbox`
   suite are excluded because they need separately built binaries.
 - **Gate:** `scripts/check-mutation-score.py` computes
   `(caught + timeout) / (caught + timeout + missed)`; unviable mutants do not

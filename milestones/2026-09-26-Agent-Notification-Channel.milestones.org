@@ -1384,7 +1384,7 @@
       description: Every working role's system prompt at both tiers (after expansion through `RoleSelection::load`) and the sub-session reporting fragment name the Notifications guide and the `--with-request` compaction trigger, and the guide — loaded through the shipped ah-lib — states the trigger
       status: passing
       falsifying_mutation: Dropping the guide pointer from `ah-lib/roles/fragments/session-capabilities-lite.md`: "roles/auditor/lite-prompt.md does not direct its reader to the Notifications guide (ah-lib/skills/agentic-development/Notifications.md)"
-      file: crates/ah-cli/src/role_prompt.rs
+      file: crates/ah-prompt-assembly/src/role.rs
 
 * References
 

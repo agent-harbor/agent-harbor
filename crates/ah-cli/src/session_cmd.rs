@@ -10,6 +10,9 @@ use std::time::Duration;
 use ah_domain_types::AgentSoftware;
 use ah_rest_api_contract::SessionLogsResponse;
 use ah_rest_api_contract::{
+    AttachmentRole, ListSessionFsSnapshotsResponse, SessionParticipantsResponse,
+};
+use ah_rest_api_contract::{
     CreateSessionFsSnapshotRequest, CreateSessionMomentRequest, FilterQuery, ListSessionFilesQuery,
     ListSessionFilesResponse, ListSessionFsSnapshotsQuery, Session, SessionBranchFromMomentRequest,
     SessionBranchRequest, SessionDiffResponse, SessionFileDiffQuery, SessionFileDiffResponse,
@@ -321,6 +324,13 @@ pub struct SessionShowArgs {
     #[command(flatten)]
     pub rest: RestTargetArgs,
     pub session_id: String,
+    /// Show the turns of the session around the turns that match this text,
+    /// from the server's session index, instead of the session itself.
+    #[arg(long, value_name = "QUERY")]
+    pub around: Option<String>,
+    /// With `--around`: turns shown on each side of a match (default 2).
+    #[arg(long, value_name = "N", requires = "around")]
+    pub context: Option<usize>,
 }
 
 /// Args for `ah session children` and `ah session tree` (milestone M2).
@@ -371,46 +381,66 @@ pub struct SessionPriorityArgs {
 pub struct SessionResumeArgs {
     #[command(flatten)]
     pub rest: RestTargetArgs,
-    pub session_id: String,
+    /// The session on the server (not with --native, which names an
+    /// agent-native session instead).
+    #[arg(required_unless_present = "native", conflicts_with = "native")]
+    pub session_id: Option<String>,
     /// Optional message to send after resuming. Planned server-side behavior:
     /// the current endpoint only resumes; use `ah session prompt` for a message.
-    /// With --agent, the first turn the resumed agent takes.
+    /// With --agent or --native, the first turn the resumed agent takes.
     #[arg(long)]
     pub message: Option<String>,
     /// Resume the session's archived recording (imported or recorded) in this
-    /// agent, on this machine: download its AHR from the server, install a
-    /// native session in the agent's own store, run the agent's resume under
-    /// `ah agent record`, and register the run on the server as a new session
-    /// that continues this one (`continues_from`). Without --agent the server
-    /// resumes the session itself.
-    #[arg(long, value_parser = crate::session_resume_archived::ARCHIVED_RESUME_AGENTS)]
+    /// agent, on this machine or the executor --executor names: download its
+    /// AHR from the server, install a native session in the agent's own store,
+    /// run the agent's resume under `ah agent record`, and register the run on
+    /// the server as a new session that continues this one (`continues_from`).
+    /// Without --agent the server resumes the session itself.
+    #[arg(
+        long,
+        group = "resume_from",
+        value_parser = crate::session_resume_archived::ARCHIVED_RESUME_AGENTS
+    )]
     pub agent: Option<String>,
-    /// The executor that resumes the session. Only `local` (this machine, the
-    /// default) is implemented so far; asking another enrolled executor to
-    /// resume it is not built yet, so run the command on that executor.
-    #[arg(long, value_name = "EXECUTOR", requires = "agent")]
+    /// Resume an agent-native session that Agent Harbor never recorded, in
+    /// place, on the enrolled executor --executor names, whose store holds it
+    /// (claude-code:<session-id> or codex:<thread-id>): the server asks that
+    /// executor to run one non-interactive turn of the agent's own resume in
+    /// the session's recorded working directory under `ah agent record`; the
+    /// executor refuses a session a live process owns.
+    #[arg(long, value_name = "AGENT:NATIVE_ID", group = "resume_from")]
+    pub native: Option<String>,
+    /// The executor that resumes the session: `local` (this machine, the
+    /// default) or an enrolled executor's id, which the server asks over the
+    /// enrollment control channel to run one non-interactive turn there (needs
+    /// --non-interactive and --message). --native needs an enrolled executor.
+    #[arg(long, value_name = "EXECUTOR", requires = "resume_from")]
     pub executor: Option<String>,
     /// Working directory to resume in. Defaults to the one the recording
-    /// names, which must exist on this machine.
-    #[arg(long, value_name = "DIR", requires = "agent")]
+    /// names, which must exist on the executor.
+    #[arg(long, value_name = "DIR", requires = "resume_from")]
     pub cwd: Option<PathBuf>,
     /// Accept a working directory that does not exist.
-    #[arg(long = "allow-missing-cwd", requires = "agent")]
+    #[arg(long = "allow-missing-cwd", requires = "resume_from")]
     pub allow_missing_cwd: bool,
     /// Agent version to stamp in the native session. Defaults to the
     /// installed agent's (`claude --version`, `codex --version`).
-    #[arg(long = "target-version", value_name = "VERSION", requires = "agent")]
+    #[arg(
+        long = "target-version",
+        value_name = "VERSION",
+        requires = "resume_from"
+    )]
     pub target_version: Option<String>,
     /// Install the native session and print its resume command without
     /// launching the agent or registering a continuation.
-    #[arg(long = "no-launch", requires = "agent")]
+    #[arg(long = "no-launch", requires = "resume_from")]
     pub no_launch: bool,
     /// Run the resumed agent for one non-interactive turn (`claude -p`,
     /// `codex exec resume`); needs --message.
-    #[arg(long = "non-interactive", requires = "agent")]
+    #[arg(long = "non-interactive", requires = "resume_from")]
     pub non_interactive: bool,
     /// Arguments passed to the agent after its resume subcommand (after `--`).
-    #[arg(last = true, requires = "agent")]
+    #[arg(last = true, requires = "resume_from")]
     pub agent_args: Vec<String>,
 }
 
@@ -571,9 +601,26 @@ pub struct SessionJoinArgs {
 pub struct SessionAttachArgs {
     #[command(flatten)]
     pub rest: RestTargetArgs,
-    /// The session to attach to (omitted with `--running`).
-    #[arg(required_unless_present = "running", conflicts_with = "running")]
+    /// The session to attach to (omitted with `--running` or `--launched`).
+    #[arg(
+        required_unless_present_any = ["running", "launched"],
+        conflicts_with_all = ["running", "launched"]
+    )]
     pub session_id: Option<String>,
+    /// The viewer of a launch whose run was started detached: `ah <agent>` in a
+    /// terminal execs this (`specs/Live-Upgrades.md` § What the foreground
+    /// viewer still owes the person who launched it).
+    ///
+    /// The viewer attaches like `ah session attach <ID>`, through this machine's
+    /// daemon when the runner has no socket of its own, and when the session
+    /// ends it exits with the agent's exit status. Closing the viewer leaves the
+    /// session running.
+    #[arg(
+        long = "launched",
+        value_name = "SESSION_ID",
+        conflicts_with_all = ["running", "split", "title"]
+    )]
+    pub launched: Option<String>,
     /// Watch without typing.
     ///
     /// Enforced on the machine running the session, not merely in this client
@@ -980,14 +1027,46 @@ pub struct ExportArgs {
 
 #[derive(Args)]
 pub struct ImportArgs {
-    /// Path to the native session file to import.
-    pub session_file: PathBuf,
+    /// Path to the native session file to import. Required unless
+    /// `--upload`, which discovers this host's stores without it.
+    #[arg(required_unless_present = "upload")]
+    pub session_file: Option<PathBuf>,
     /// Agent type (auto-detected if omitted).
     #[arg(long)]
     pub agent: Option<String>,
     /// Output AHR file path.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "upload")]
     pub output: Option<PathBuf>,
+    /// Upload to a central server what it lacks: every native session of
+    /// this host (or the session file given), converted and registered as
+    /// an imported session (Fleet-Session-Archive.md §3). A re-run uploads
+    /// only grown or rewritten sessions.
+    #[arg(long)]
+    pub upload: bool,
+    /// The server to upload to: a `[servers.<name>]` name or an http(s) URL.
+    /// Default: `[import] server`, else the default enrollment's server.
+    #[arg(long, value_name = "NAME|URL", requires = "upload")]
+    pub server: Option<String>,
+    /// Consider every session, not only those changed since the last
+    /// completed upload run.
+    #[arg(long, requires = "upload", conflicts_with = "since")]
+    pub all: bool,
+    /// Consider only sessions changed at or after this time (RFC 3339, or
+    /// YYYY-MM-DD for midnight UTC).
+    #[arg(long, value_name = "DATE", requires = "upload", value_parser = crate::session_import_upload::parse_since)]
+    pub since: Option<chrono::DateTime<chrono::Utc>>,
+    /// Only these agent formats (comma-separated or repeated). Default:
+    /// every format.
+    #[arg(
+        long = "agents",
+        value_enum,
+        value_delimiter = ',',
+        requires = "upload"
+    )]
+    pub agents: Vec<SessionFileAgent>,
+    /// Report what would be uploaded; contact no server and write nothing.
+    #[arg(long, requires = "upload")]
+    pub dry_run: bool,
 }
 
 pub async fn handle_session_command(
@@ -1012,7 +1091,7 @@ pub async fn handle_session_command(
                 let merged = crate::config::load_config(repo_path, cli_config, None)?;
                 args.common.model = configured_session_model(agent, &merged.resolved_json);
             }
-            crate::agent_launchers::AgentLaunch {
+            let launch = crate::agent_launchers::AgentLaunch {
                 agent,
                 prompt: args.prompt,
                 prompt_file: args.prompt_file,
@@ -1023,9 +1102,12 @@ pub async fn handle_session_command(
                 // `--no-record` goes after `new` and not between `session` and
                 // `new`.
                 subcommand_words: 2,
-            }
-            .run(json)
-            .await
+            };
+            // Boxed, like `ah agent start`'s launch: inline, the launch future
+            // set the debug-build frame of this dispatch within reach of the
+            // 16 MiB entrypoint stack (`ah_core::async_entrypoint`), and the
+            // detached `ah session new` child overflowed it.
+            Box::pin(launch.run(json)).await
         }
         SessionCommands::List(args) => {
             let filters = session_list_filters(&args);
@@ -1034,11 +1116,31 @@ pub async fn handle_session_command(
             if json {
                 print_json(&response)
             } else {
-                for session in response.items {
-                    write_stdout_line(format_session_list_row(&session))?;
+                for line in session_list_lines(&response.items) {
+                    write_stdout_line(line)?;
+                }
+                if response.items.is_empty() {
+                    crate::rest_cli::write_stderr_line(empty_session_list_note(
+                        !args.rest.has_configured_base_url(config),
+                        target.base_url().as_str(),
+                        &args,
+                        response.total,
+                    ))?;
                 }
                 Ok(())
             }
+        }
+        SessionCommands::Show(args) | SessionCommands::Get(args) if args.around.is_some() => {
+            let around = args.around.as_deref().unwrap_or_default();
+            crate::session_search_cmd::run_session_excerpt(
+                &args.rest,
+                config,
+                &args.session_id,
+                around,
+                args.context.unwrap_or(2),
+                json,
+            )
+            .await
         }
         SessionCommands::Show(args) | SessionCommands::Get(args) => {
             let target = args.rest.client_or_observe_local_daemon(config).await?;
@@ -1121,7 +1223,7 @@ pub async fn handle_session_command(
         }
         // Reads the report the run assembled on the caller's side, so it
         // answers after every worker workspace is gone.
-        SessionCommands::Report(args) => crate::session_report::run(args, json),
+        SessionCommands::Report(args) => crate::session_report::run(args, json).await,
         SessionCommands::Cost(args) => crate::session_cost::run(args, json).await,
         SessionCommands::Watch(args) => crate::session_watch::run(args),
         SessionCommands::Logs(args) | SessionCommands::Tail(args) => {
@@ -1129,24 +1231,43 @@ pub async fn handle_session_command(
                 follow_session_logs(config, json, args).await
             } else {
                 let response = fetch_session_logs(config, &args, args.tail, None).await?;
+                if !json && response.items.is_empty() {
+                    crate::rest_cli::write_stderr_line(empty_session_logs_note(&args.session_id))?;
+                }
                 print_session_logs_response(json, response)
             }
         }
         SessionCommands::Prompt(args) => {
-            let target = args.rest.client_or_observe_local_daemon(config).await?;
             let prompt = read_prompt(args.message_text(), args.message_file.as_ref())?;
             let from = prompt_from_args(args.as_kind.as_deref(), args.on_behalf_of.as_deref());
-            let response = target
-                .rest_client()
-                .prompt_session(
-                    &args.session_id,
-                    &SessionPromptRequest {
-                        prompt,
-                        from,
-                        operation_id: args.operation_id,
-                    },
-                )
-                .await?;
+            let request = SessionPromptRequest {
+                prompt,
+                from,
+                operation_id: args.operation_id,
+            };
+            // Federated-Remote-Daemon M3: a session on a connected server is
+            // prompted through the local daemon's pooled connection.
+            let brokered = Box::pin(crate::session_broker::broker_session_operation(
+                config,
+                &args.rest,
+                &args.session_id,
+                ah_server::session_router::SessionOperation::Prompt(request.clone()),
+            ))
+            .await?;
+            let response: SessionPromptResponse = match brokered {
+                crate::session_broker::Brokered::Remote { server, body } => {
+                    crate::session_broker::decode_body(&server, body)?
+                }
+                crate::session_broker::Brokered::UsualPath { unknown } => {
+                    let usual = async {
+                        let target = args.rest.client_or_observe_local_daemon(config).await?;
+                        anyhow::Ok(
+                            target.rest_client().prompt_session(&args.session_id, &request).await?,
+                        )
+                    };
+                    crate::session_broker::with_unknown_note(Box::pin(usual).await, unknown)?
+                }
+            };
             if json {
                 print_json(&response)?;
             } else if response.accepted {
@@ -1160,21 +1281,38 @@ pub async fn handle_session_command(
             if json {
                 print_json(&response)
             } else {
-                for entry in &response.participants {
-                    write_stdout_line(format!(
-                        "{}\t{:?}\t{:?}\t{}",
-                        entry.participant.participant_id,
-                        entry.participant.kind,
-                        entry.state,
-                        entry.participant.display_name,
-                    ))?;
+                if response.attachments.is_empty() {
+                    crate::rest_cli::write_stderr_line(NO_ATTACHMENTS_NOTE)?;
                 }
-                Ok(())
+                write_stdout(format_session_participants(&response))
             }
         }
         SessionCommands::Share(args) => handle_session_share(config, json, args).await,
         SessionCommands::Pause(args) => post_session_control(config, json, args, "pause").await,
-        SessionCommands::Stop(args) => post_session_control(config, json, args, "stop").await,
+        SessionCommands::Stop(args) => {
+            // Federated-Remote-Daemon M3: a session on a connected server is
+            // stopped through the local daemon's pooled connection.
+            let brokered = Box::pin(crate::session_broker::broker_session_operation(
+                config,
+                &args.rest,
+                &args.session_id,
+                ah_server::session_router::SessionOperation::Stop {
+                    reason: args.reason.clone(),
+                },
+            ))
+            .await?;
+            match brokered {
+                crate::session_broker::Brokered::Remote { body, .. } => {
+                    print_session_control(json, "stop", &args.session_id, body)
+                }
+                crate::session_broker::Brokered::UsualPath { unknown } => {
+                    crate::session_broker::with_unknown_note(
+                        Box::pin(post_session_control(config, json, args, "stop")).await,
+                        unknown,
+                    )
+                }
+            }
+        }
         SessionCommands::Cancel(args) => {
             let target = args.rest.client_or_observe_local_daemon(config).await?;
             let response =
@@ -1212,7 +1350,9 @@ pub async fn handle_session_command(
             crate::session_resume_archived::resume_archived_session(
                 &target,
                 crate::session_resume_archived::ArchivedResumeRequest {
-                    session_id: args.session_id,
+                    session_id: args
+                        .session_id
+                        .context("--agent resumes the SESSION_ID of a session on the server")?,
                     agent,
                     executor: args.executor,
                     identity: ah_agents::session_identity::IdentityOverrides {
@@ -1232,14 +1372,43 @@ pub async fn handle_session_command(
             )
             .await
         }
+        SessionCommands::Resume(args) if args.native.is_some() => {
+            // Fleet-Session-Archive FSA7b: resume a native session in place on
+            // the enrolled executor whose store holds it.
+            let native = crate::session_resume_archived::NativeSessionRef::parse(
+                args.native.as_deref().unwrap_or_default(),
+            )?;
+            let target = args.rest.client_or_observe_local_daemon(config).await?;
+            crate::session_resume_archived::resume_native_session(
+                &target,
+                crate::session_resume_archived::NativeResumeRequest {
+                    native,
+                    executor: args.executor,
+                    cwd: args.cwd,
+                    allow_missing_cwd: args.allow_missing_cwd,
+                    target_version: args.target_version,
+                    no_launch: args.no_launch,
+                    launch: crate::session_resume_archived::LaunchOptions {
+                        prompt: args.message,
+                        non_interactive: args.non_interactive,
+                        agent_args: args.agent_args,
+                    },
+                },
+                json,
+            )
+            .await
+        }
         SessionCommands::Resume(args) => {
             // Session-Lifecycle M2: `/resume` now runs the production resume
             // continuation (SessionForker + import_session + resume flags),
             // materializing a fresh live process from the canonical history.
+            let session_id = args
+                .session_id
+                .clone()
+                .context("ah session resume needs the SESSION_ID of a session on the server")?;
             let target = args.rest.client_or_observe_local_daemon(config).await?;
-            let response = target
-                .post_empty(&format!("/api/v1/sessions/{}/resume", args.session_id))
-                .await?;
+            let response =
+                target.post_empty(&format!("/api/v1/sessions/{session_id}/resume")).await?;
             // If a message was supplied, deliver it into the (now resumed)
             // session through the unified delivery route so the continued
             // process consumes it as the next turn.
@@ -1247,7 +1416,7 @@ pub async fn handle_session_command(
                 target
                     .rest_client()
                     .prompt_session(
-                        &args.session_id,
+                        &session_id,
                         &SessionPromptRequest {
                             prompt: message.clone(),
                             from: None,
@@ -1259,7 +1428,7 @@ pub async fn handle_session_command(
             if json {
                 print_json_value(response)
             } else {
-                write_stdout_line(format!("resumed {}", args.session_id))
+                write_stdout_line(format!("resumed {session_id}"))
             }
         }
         SessionCommands::Files(args) => {
@@ -1289,15 +1458,55 @@ pub async fn handle_session_command(
             }
         }
         SessionCommands::Diff(args) => {
+            // Federated-Remote-Daemon M3: a session on a connected server is
+            // diffed through the local daemon's pooled connection.
+            let brokered = Box::pin(crate::session_broker::broker_session_operation(
+                config,
+                &args.rest,
+                &args.session_id,
+                ah_server::session_router::SessionOperation::Diff {
+                    path: args.path.clone(),
+                    query: session_file_diff_query(&args),
+                },
+            ))
+            .await?;
+            let unknown = match brokered {
+                crate::session_broker::Brokered::Remote { server, body } => {
+                    return if args.path.is_some() {
+                        let response: SessionFileDiffResponse =
+                            crate::session_broker::decode_body(&server, body)?;
+                        if json {
+                            print_json(&response)
+                        } else {
+                            write_stdout(response.diff)
+                        }
+                    } else {
+                        let response: SessionDiffResponse =
+                            crate::session_broker::decode_body(&server, body)?;
+                        if json {
+                            print_json(&response)
+                        } else {
+                            write_stdout(response.diff)
+                        }
+                    };
+                }
+                crate::session_broker::Brokered::UsualPath { unknown } => unknown,
+            };
             if args.path.is_some() {
-                let response = fetch_session_file_diff(config, &args).await?;
+                let response = crate::session_broker::with_unknown_note(
+                    Box::pin(fetch_session_file_diff(config, &args)).await,
+                    unknown,
+                )?;
                 if json {
                     print_json(&response)
                 } else {
                     write_stdout(response.diff)
                 }
             } else {
-                let response = fetch_session_diff(config, &args).await?;
+                let response = crate::session_broker::with_unknown_note(
+                    Box::pin(fetch_session_diff(config, &args)).await,
+                    unknown,
+                )?;
                 if json {
                     print_json(&response)
                 } else {
@@ -1306,8 +1515,28 @@ pub async fn handle_session_command(
             }
         }
         SessionCommands::Timeline(args) => {
-            let target = args.rest.client_or_observe_local_daemon(config).await?;
-            let response = target.rest_client().get_session_timeline(&args.session_id).await?;
+            // Federated-Remote-Daemon M3: brokered like `diff`.
+            let brokered = Box::pin(crate::session_broker::broker_session_operation(
+                config,
+                &args.rest,
+                &args.session_id,
+                ah_server::session_router::SessionOperation::Timeline,
+            ))
+            .await?;
+            let response: SessionTimelineResponse = match brokered {
+                crate::session_broker::Brokered::Remote { server, body } => {
+                    crate::session_broker::decode_body(&server, body)?
+                }
+                crate::session_broker::Brokered::UsualPath { unknown } => {
+                    let usual = async {
+                        let target = args.rest.client_or_observe_local_daemon(config).await?;
+                        anyhow::Ok(
+                            target.rest_client().get_session_timeline(&args.session_id).await?,
+                        )
+                    };
+                    crate::session_broker::with_unknown_note(Box::pin(usual).await, unknown)?
+                }
+            };
             if json {
                 print_json(&response)
             } else {
@@ -1361,6 +1590,9 @@ pub async fn handle_session_command(
             if json {
                 print_json(&response)
             } else {
+                if let Some(note) = empty_snapshots_note(&response, args.branchable) {
+                    crate::rest_cli::write_stderr_line(note)?;
+                }
                 for snapshot in response.snapshots {
                     write_stdout_line(format!("{}\t{}", snapshot.id, snapshot.label))?;
                 }
@@ -1570,7 +1802,6 @@ pub async fn handle_session_command(
         }
         SessionCommands::Migrate(args) => args.run(json).await,
         SessionCommands::Import(args) => {
-            tracing::info!("Importing {}", args.session_file.display());
             let agent = if let Some(agent) = &args.agent {
                 tracing::info!("Agent type: {}", agent);
                 Some(SessionFileAgent::from_export_format(agent)?)
@@ -1578,12 +1809,27 @@ pub async fn handle_session_command(
                 tracing::info!("Agent type: auto-detect");
                 None
             };
-            let result = import_native_session_file_to_ahr(
-                &args.session_file,
-                agent,
-                args.output.as_deref(),
-            )
-            .await?;
+            if args.upload {
+                return crate::session_import_upload::run(
+                    crate::session_import_upload::UploadArgs {
+                        session_file: args.session_file,
+                        agent,
+                        server: args.server,
+                        all: args.all,
+                        since: args.since,
+                        agents: args.agents,
+                        dry_run: args.dry_run,
+                    },
+                    json,
+                )
+                .await;
+            }
+            let session_file =
+                args.session_file.context("a session file is required without --upload")?;
+            tracing::info!("Importing {}", session_file.display());
+            let result =
+                import_native_session_file_to_ahr(&session_file, agent, args.output.as_deref())
+                    .await?;
             if json {
                 print_json(&result)
             } else {
@@ -1687,11 +1933,16 @@ fn session_id_slots(
             slots.push(same(&a.rest, &mut a.session_id));
         }
         SessionCommands::Report(a) => slots.push((RestTargetArgs::default(), Report, &mut a.id)),
-        // Each pane runs `ah session logs --follow <id>`; resolving here means
-        // an ambiguity is reported once, up front, instead of in every pane.
+        // Each pane runs `ah session logs --follow [--server <s>] <id>`;
+        // resolving here means an ambiguity is reported once, up front, instead
+        // of in every pane, and on the server the panes will ask.
         SessionCommands::Watch(a) => {
+            let target = RestTargetArgs {
+                server: a.server.clone(),
+                ..RestTargetArgs::default()
+            };
             for id in &mut a.session_ids {
-                slots.push((RestTargetArgs::default(), Rest { spawn: false }, id));
+                slots.push((target.clone(), Rest { spawn: false }, id));
             }
         }
         SessionCommands::Logs(a) | SessionCommands::Tail(a) => {
@@ -1718,7 +1969,12 @@ fn session_id_slots(
         SessionCommands::Pause(a) | SessionCommands::Stop(a) | SessionCommands::Cancel(a) => {
             slots.push(same(&a.rest, &mut a.session_id));
         }
-        SessionCommands::Resume(a) => slots.push(same(&a.rest, &mut a.session_id)),
+        // `--native` names an agent-native session, not one of the server.
+        SessionCommands::Resume(a) => {
+            if let Some(id) = a.session_id.as_mut() {
+                slots.push(same(&a.rest, id));
+            }
+        }
         SessionCommands::Priority(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::Files(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::File(a) => slots.push(same(&a.rest, &mut a.session_id)),
@@ -1800,7 +2056,7 @@ async fn resolve_rest_slot(
     let resolved = expand_unless_resolvable(id, probe_rest_target(&target, id), async {
         let mut candidates = list_rest_target(&target).await;
         if local {
-            candidates.extend(report_store_ids());
+            candidates.ids.extend(report_store_ids());
         }
         candidates
     })
@@ -1818,6 +2074,7 @@ async fn resolve_rest_slot(
 async fn resolve_session_id_prefixes(cmd: &mut SessionCommands, config: &Config) -> Result<()> {
     use crate::session_id_resolve::{
         OriginalLookup, is_full_session_id, list_rest_target, match_session_id, probe_report_store,
+        resolve_against,
     };
     for (rest, slot, id) in session_id_slots(cmd) {
         if is_full_session_id(id.trim()) {
@@ -1848,11 +2105,7 @@ async fn resolve_session_id_prefixes(cmd: &mut SessionCommands, config: &Config)
                     // full name. Never starts a daemon, and bounded by the
                     // lookup timeout.
                     None => match slot_rest_target(&rest, config, false).await {
-                        Some(target) => {
-                            let listed = list_rest_target(&target).await;
-                            match_session_id(id, listed.iter().map(String::as_str))?
-                                .unwrap_or_else(|| id.clone())
-                        }
+                        Some(target) => resolve_against(id, &list_rest_target(&target).await)?,
                         None => id.clone(),
                     },
                 }
@@ -1893,7 +2146,7 @@ async fn handle_session_share(config: &Config, json: bool, args: SessionShareArg
 #[allow(clippy::disallowed_methods)]
 async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Result<()> {
     use crate::session_attach_resolve::{AttachRoute, ResolutionInputs, resolve_attach};
-    use crate::session_attach_terminal::{AttachExit, run_attached_terminal};
+    use crate::session_attach_terminal::run_attached_terminal;
 
     // Self-Hosted-Fleet M6: `--running` and `--split` place the attachment in
     // the user's multiplexer instead of running it in this terminal. The
@@ -1905,15 +2158,19 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
     if let Some(split) = args.split {
         return crate::session_attach_placement::attach_placed(config, &args, split.into()).await;
     }
+    let launched = args.launched.is_some();
     let session_id = args
-        .session_id
+        .launched
         .clone()
+        .or_else(|| args.session_id.clone())
         .context("a session id is required unless --running is given")?;
 
     let server = attach_server_choice(config, &args.rest);
 
     // Local first, and answered without any network call: an explicit socket,
-    // or one discoverable under this machine's session-socket directory.
+    // or one discoverable under this machine's session-socket directory. A
+    // detached run has none (its viewers attach through the daemon), so a miss
+    // falls through to the daemon route, as for any other attach.
     let local_socket = discover_session_socket(&session_id, None).ok();
 
     // The fleet is asked ONLY when local missed. `resolve_attach` guarantees
@@ -1942,6 +2199,11 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
         args.connect_timeout
             .unwrap_or(crate::session_attach::DEFAULT_FIRST_CONNECT_DEADLINE),
     );
+    // Self-Hosted-Fleet M13: with no server named, a session this machine's
+    // daemon does not hold may run on one of its connected servers; the
+    // daemon then attaches it there and hands this command the terminal.
+    let mut brokered: Option<(String, ah_ipc::BoxedIpcStream)> = None;
+    let mut unknown_note: Option<String> = None;
     let (server, fleet_has_it) = if local_socket.is_some() {
         (
             server.map(|value| resolve_server_origin(config, &value).unwrap_or(value)),
@@ -1963,10 +2225,61 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
                     via_local_daemon = true;
                     (Some(origin), true)
                 }
-                None => (None, false),
+                None => {
+                    let (cols, rows) = crate::session_attach_terminal::current_viewport();
+                    let options = ah_server::upstream::TerminalAttachOptions {
+                        read_only: args.read_only,
+                        backlog: args.backlog.clone(),
+                        cols,
+                        rows,
+                    };
+                    match Box::pin(crate::session_broker::broker_terminal_attach(
+                        config,
+                        &args.rest,
+                        &session_id,
+                        &options,
+                    ))
+                    .await?
+                    {
+                        crate::session_broker::BrokeredAttach::Attached { server, stream } => {
+                            brokered = Some((server, stream));
+                        }
+                        crate::session_broker::BrokeredAttach::UsualPath { unknown } => {
+                            unknown_note = unknown;
+                        }
+                    }
+                    (None, false)
+                }
             },
         }
     };
+
+    // Prediction is left on its default policy rather than exposed as a flag:
+    // the spec's flag set is deliberately small, and `auto` already does the
+    // right thing on both sides of the split (off locally, on across a
+    // network, decided by a measured round trip rather than a guess).
+    let prediction_mode = crate::show_execution::PredictionMode::Auto;
+    let prediction_threshold = std::time::Duration::from_millis(15);
+
+    if let Some((server, stream)) = brokered {
+        tracing::info!(
+            session_id = %session_id,
+            server = %server,
+            "attached through the local daemon to a session on a connected server"
+        );
+        let exit = run_attached_terminal(
+            stream,
+            args.read_only,
+            prediction_mode,
+            prediction_threshold,
+            // The terminal crosses the network behind the daemon.
+            crate::show_execution::PredictionTransport::RemoteViaDaemon,
+            Some(stop_on_close(&session_id)),
+        )
+        .await?;
+        report_attach_exit(&session_id, exit);
+        return Ok(());
+    }
 
     let inputs = ResolutionInputs {
         local_session_ids: local_socket
@@ -1978,15 +2291,11 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
         base_url: None,
     };
 
-    let route = resolve_attach(&session_id, &inputs, |_| fleet_has_it)
-        .map_err(|e| anyhow::anyhow!("{}", e.message()))?;
-
-    // Prediction is left on its default policy rather than exposed as a flag:
-    // the spec's flag set is deliberately small, and `auto` already does the
-    // right thing on both sides of the split (off locally, on across a
-    // network, decided by a measured round trip rather than a guess).
-    let prediction_mode = crate::show_execution::PredictionMode::Auto;
-    let prediction_threshold = std::time::Duration::from_millis(15);
+    let route = crate::session_broker::with_unknown_note(
+        resolve_attach(&session_id, &inputs, |_| fleet_has_it)
+            .map_err(|e| anyhow::anyhow!("{}", e.message())),
+        unknown_note,
+    )?;
 
     let exit = match route {
         AttachRoute::Local { .. } => {
@@ -1998,10 +2307,12 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
                 prediction_mode,
                 prediction_threshold,
                 crate::show_execution::PredictionTransport::Local,
+                Some(stop_on_close(&session_id)),
             )
             .await?
         }
         AttachRoute::Fleet { session_id, server } => {
+            let close_target = session_id.clone();
             let (cols, rows) = crate::session_attach_terminal::current_viewport();
             let stream = crate::session_attach::connect_within(
                 crate::session_attach::AttachRequest {
@@ -2029,6 +2340,7 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
                 } else {
                     crate::show_execution::PredictionTransport::RemoteViaDaemon
                 },
+                Some(stop_on_close(&close_target)),
             )
             .await?
         }
@@ -2055,9 +2367,74 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
         }
     };
 
-    // Say which of the two things happened. "Detached" and "the session
-    // ended" leave the user in completely different situations, and a silent
-    // exit makes them look identical.
+    // A session that ended without a status the recorder reported exits 1: it
+    // must not look like the agent succeeded. A detach keeps the command's own 0.
+    let status = match &exit {
+        crate::session_attach_terminal::AttachExit::SessionEnded { status } => {
+            Some(status.unwrap_or(UNREPORTED_STATUS_EXIT))
+        }
+        crate::session_attach_terminal::AttachExit::Detached => None,
+    };
+    report_attach_exit(&session_id, exit);
+    if launched {
+        exit_as_the_agent_did(status);
+    }
+    Ok(())
+}
+
+/// What the viewer's close command does: stop the session through the same
+/// `ah session stop` the command line runs, in the background, so the viewer
+/// keeps showing the session until it ends (`specs/CLI/session.md`).
+///
+/// The stop runs as a child process rather than through this process's own
+/// session handler, so it takes the same route a person's `ah session stop`
+/// takes, including the daemon and any server the session lives on.
+fn stop_on_close(session_id: &str) -> crate::session_attach_terminal::OnClose {
+    let session_id = session_id.to_string();
+    std::sync::Arc::new(move || {
+        let Ok(program) = std::env::current_exe() else {
+            return;
+        };
+        let session_id = session_id.clone();
+        std::thread::spawn(move || {
+            let _ = std::process::Command::new(program)
+                .args(["session", "stop"])
+                .arg(&session_id)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        });
+    })
+}
+
+/// The exit status of a launched viewer whose session ended with no status the
+/// recorder reported: a failure, never a success the agent did not show.
+const UNREPORTED_STATUS_EXIT: u32 = 1;
+
+/// Exit with the agent's status, so a launch behaves in its pane as the agent
+/// ran in it (`specs/Live-Upgrades.md` § What the foreground viewer still owes).
+///
+/// Exits the process rather than returning: the viewer is the whole of this
+/// process, and the status must reach the shell that ran `ah <agent>`. The
+/// terminal guard has already been dropped by the time the attach returned.
+/// Without a status (the viewer detached) this returns and the command exits 0,
+/// as an ordinary attach does.
+fn exit_as_the_agent_did(status: Option<u32>) {
+    if let Some(code) = status {
+        // Shell exit statuses are a byte; a larger recorded value has no
+        // faithful form in one, so it is truncated as the shell would.
+        std::process::exit((code & 0xff) as i32);
+    }
+}
+
+/// Say which of the two things happened. "Detached" and "the session ended"
+/// leave the user in completely different situations, and a silent exit makes
+/// them look identical. The outcome is the command's output, which
+/// `specs/Logging-Guidelines.md` reserves stdout for.
+#[allow(clippy::disallowed_methods)]
+fn report_attach_exit(session_id: &str, exit: crate::session_attach_terminal::AttachExit) {
+    use crate::session_attach_terminal::AttachExit;
     match exit {
         AttachExit::Detached => {
             println!(
@@ -2065,11 +2442,10 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
                 session_id
             );
         }
-        AttachExit::SessionEnded => {
+        AttachExit::SessionEnded { .. } => {
             println!("Session {session_id} ended.");
         }
     }
-    Ok(())
 }
 
 /// Ask the configured server whether it knows this session.
@@ -2683,6 +3059,44 @@ fn describe_share_error(err: &ah_rest_client::RestClientError) -> anyhow::Error 
 /// `ah daemon`'s control socket; otherwise a direct session-socket UDS is used
 /// (explicit `--session-socket` or discovered under `ah-sess/<short-id>/`).
 async fn handle_session_view(config: &Config, args: SessionViewArgs) -> Result<()> {
+    // Federated-Remote-Daemon M3: local-first as before — an explicit
+    // transport or a session socket on this machine is used with no network
+    // call. Otherwise the local daemon is asked where the session runs; a
+    // session on a connected server is viewed through the daemon's elevated
+    // stream of it (one more stream on its pooled connection).
+    if args.session_socket.is_none()
+        && !args.remote_via_daemon
+        && discover_session_socket(&args.session_id, args.id.as_deref()).is_err()
+    {
+        let brokered = Box::pin(crate::session_broker::broker_session_operation(
+            config,
+            &args.rest,
+            &args.session_id,
+            ah_server::session_router::SessionOperation::Get,
+        ))
+        .await?;
+        match brokered {
+            crate::session_broker::Brokered::Remote { server, .. } => {
+                return Box::pin(crate::session_broker::view_remote_session(
+                    &args.session_id,
+                    &server,
+                ))
+                .await;
+            }
+            crate::session_broker::Brokered::UsualPath { unknown } => {
+                return crate::session_broker::with_unknown_note(
+                    Box::pin(handle_session_view_usual(config, args)).await,
+                    unknown,
+                );
+            }
+        }
+    }
+    Box::pin(handle_session_view_usual(config, args)).await
+}
+
+/// `ah session view` over a session socket, the daemon tunnel, or the REST
+/// target's terminal WebSocket (the pre-M3 path, unchanged).
+async fn handle_session_view_usual(config: &Config, args: SessionViewArgs) -> Result<()> {
     use std::sync::Arc;
 
     let target = args.rest.client_or_observe_local_daemon(config).await?;
@@ -2822,7 +3236,20 @@ async fn handle_session_view(config: &Config, args: SessionViewArgs) -> Result<(
         }
     }
 
-    let deps = ah_tui::agent_session_loop::build_follower_session_view_deps(
+    // The Agent Activity view's sources (`specs/ah-agent-record.md` §6.0.2):
+    // the session's agent, from its record, and its structured events, caught
+    // up from history and then followed live. Both come from the REST server
+    // the follower already talks to, and both are best effort — the terminal
+    // view does not depend on them.
+    let agent_display_name = session_agent_display_name(&client, &args.session_id).await;
+    let (event_tx, event_rx) = crossbeam_channel::unbounded::<ah_core::SessionEvent>();
+    let event_feed = tokio::spawn(feed_session_view_events(
+        client.as_ref().clone(),
+        args.session_id.clone(),
+        event_tx,
+    ));
+
+    let mut deps = ah_tui::agent_session_loop::build_follower_session_view_deps(
         client,
         args.session_id.clone(),
         pty_rx,
@@ -2831,11 +3258,66 @@ async fn handle_session_view(config: &Config, args: SessionViewArgs) -> Result<(
         recording_seek_rpc,
         backlog_floor_rx,
     );
+    deps.agent_display_name = agent_display_name;
+    deps.live_session_event_rx = Some(event_rx);
     let result = ah_tui::agent_session_loop::run_session_viewer(deps).await;
+    // The event stream follows a live session indefinitely; the viewer is gone.
+    event_feed.abort();
     // The follower thread exits when its stdio pipes close (viewer dropped) or the
     // remote session ends; join best-effort so we don't leak it.
     join_bridge(bridge).await;
     result
+}
+
+/// The concise display name of `session_id`'s agent (e.g. `Claude`), from the
+/// session record — the form the recorder's own viewer names it in
+/// (`AgentSoftware::short_display_name`). `None` when the server cannot say.
+async fn session_agent_display_name(
+    client: &ah_rest_client::RestClient,
+    session_id: &str,
+) -> Option<String> {
+    match client.get_session(session_id).await {
+        Ok(session) => Some(session.agent.agent.software.short_display_name().to_string()),
+        Err(error) => {
+            tracing::debug!(%error, "session view: the session record names no agent");
+            None
+        }
+    }
+}
+
+/// Feed `ah session view`'s Agent Activity view: the session's event stream
+/// (`GET /api/v1/sessions/{id}/events` from cursor 0), which replays the
+/// recorded history and then follows live — the catch-up path the WebUI and
+/// `ah session join` take — converted to the viewer's `ah_core` events. Ends
+/// when the stream does or the viewer is gone; a server that cannot stream the
+/// session leaves the Activity view empty, never the terminal view.
+pub async fn feed_session_view_events(
+    client: ah_rest_client::RestClient,
+    session_id: String,
+    events: crossbeam_channel::Sender<ah_core::SessionEvent>,
+) {
+    use futures_util::StreamExt;
+
+    let mut stream = match client.stream_session_events_after(&session_id, Some(0)).await {
+        Ok(stream) => stream,
+        Err(error) => {
+            tracing::warn!(%error, "session view: cannot stream the session's events");
+            return;
+        }
+    };
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(event) => {
+                if events.send(ah_core::session_event_from_contract(event)).is_err() {
+                    return;
+                }
+            }
+            Err(error) => {
+                tracing::debug!(%error, "session view: the session's event stream ended");
+                return;
+            }
+        }
+    }
 }
 
 /// Resolve the transport stream to the recorder session socket and drive the
@@ -3534,6 +4016,56 @@ async fn owner_rest_target_after_failure(
     }
 }
 
+/// The server's `503 inspection_in_progress` (`specs/CLI/session.md` §
+/// "ah session files/file/diff"): the session's changes are still being
+/// captured. The server's sentence is the whole error, and asking the
+/// session's owner instead would only ask the same busy machine again. `ah
+/// session files|file|diff` do not retry on their own: the server already
+/// waited as long as its answer deadline allows.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct InspectionInProgress(String);
+
+/// [`InspectionInProgress`] when `status` and `details` are that refusal.
+fn inspection_in_progress_problem(
+    status: reqwest::StatusCode,
+    details: &ah_rest_api_contract::ProblemDetails,
+) -> Option<anyhow::Error> {
+    (status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+        && details.problem_type.ends_with("/errors/inspection-in-progress"))
+    .then(|| InspectionInProgress(details.detail.clone()).into())
+}
+
+/// [`InspectionInProgress`] when a REST client `error` is that refusal.
+fn inspection_in_progress(error: &anyhow::Error) -> Option<anyhow::Error> {
+    match error.downcast_ref::<ah_rest_client::RestClientError>()? {
+        ah_rest_client::RestClientError::ServerError { status, details } => {
+            inspection_in_progress_problem(*status, details)
+        }
+        _ => None,
+    }
+}
+
+/// [`RestTarget::get_raw`], except that the server's `503
+/// inspection_in_progress` is an [`InspectionInProgress`].
+async fn get_session_raw(target: &RestTarget, path: &str) -> Result<RawDocument> {
+    let document = target.get_raw_with_status(path).await?;
+    if document.status.is_success() {
+        return Ok(document);
+    }
+    let text = String::from_utf8_lossy(&document.bytes);
+    if let Some(busy) = serde_json::from_str(&text)
+        .ok()
+        .and_then(|details| inspection_in_progress_problem(document.status, &details))
+    {
+        return Err(busy);
+    }
+    bail!(
+        "{}",
+        crate::rest_cli::describe_refusal(document.status, &text)
+    )
+}
+
 async fn fetch_session_files(
     config: &Config,
     args: &SessionFilesArgs,
@@ -3544,6 +4076,9 @@ async fn fetch_session_files(
         Ok(response) => Ok(response),
         Err(err) => {
             let original_error: anyhow::Error = err.into();
+            if let Some(busy) = inspection_in_progress(&original_error) {
+                return Err(busy);
+            }
             let Some(owner) = owner_rest_target_after_failure(
                 config,
                 &args.rest,
@@ -3575,9 +4110,12 @@ async fn fetch_session_file_content(
 ) -> Result<RawDocument> {
     let target = args.rest.client_or_observe_local_daemon(config).await?;
     let path = session_file_content_path(&args.session_id, &args.path, args.snapshot_id.as_deref());
-    match target.get_raw(&path).await {
+    match get_session_raw(&target, &path).await {
         Ok(response) => Ok(response),
         Err(err) => {
+            if err.is::<InspectionInProgress>() {
+                return Err(err);
+            }
             let Some(owner) = owner_rest_target_after_failure(
                 config,
                 &args.rest,
@@ -3608,6 +4146,9 @@ async fn fetch_session_diff(
         Ok(response) => Ok(response),
         Err(err) => {
             let original_error: anyhow::Error = err.into();
+            if let Some(busy) = inspection_in_progress(&original_error) {
+                return Err(busy);
+            }
             let Some(owner) = owner_rest_target_after_failure(
                 config,
                 &args.rest,
@@ -3644,6 +4185,9 @@ async fn fetch_session_file_diff(
         Ok(response) => Ok(response),
         Err(err) => {
             let original_error: anyhow::Error = err.into();
+            if let Some(busy) = inspection_in_progress(&original_error) {
+                return Err(busy);
+            }
             let Some(owner) = owner_rest_target_after_failure(
                 config,
                 &args.rest,
@@ -3692,6 +4236,67 @@ async fn fetch_session_logs(
         .map_err(Into::into)
 }
 
+/// What `ah session logs` says on stderr when the session has no log output:
+/// an empty stdout alone reads as a failure to fetch them.
+fn empty_session_logs_note(session_id: &str) -> String {
+    format!("Session {session_id} has no log output yet.")
+}
+
+/// What `ah session participants` says on stderr when no terminal is
+/// attached.
+const NO_ATTACHMENTS_NOTE: &str = "no terminal is attached to this session";
+
+/// `ah session participants`: one line per roster participant, then one per
+/// live attachment (`specs/CLI/session.md` § ah session list/show/logs/prompt).
+fn format_session_participants(response: &SessionParticipantsResponse) -> String {
+    let mut out = String::new();
+    for entry in &response.participants {
+        out.push_str(&format!(
+            "{}\t{:?}\t{:?}\t{}\n",
+            entry.participant.participant_id,
+            entry.participant.kind,
+            entry.state,
+            entry.participant.display_name,
+        ));
+    }
+    for attachment in &response.attachments {
+        let role = match attachment.role {
+            AttachmentRole::Viewer => "viewer",
+            AttachmentRole::Driver => "driver",
+        };
+        let place = if attachment.launch_terminal {
+            "launch-terminal"
+        } else if attachment.relayed {
+            "through-server"
+        } else {
+            "local"
+        };
+        out.push_str(&format!(
+            "attachment\t{}\t{role}\t{place}\tsince {}\n",
+            attachment.attachment_id,
+            attachment.connected_at.to_rfc3339(),
+        ));
+    }
+    out
+}
+
+/// What `ah session snapshots` says on stderr when it lists none, and why:
+/// the server says whether the session takes snapshots at all.
+fn empty_snapshots_note(
+    response: &ListSessionFsSnapshotsResponse,
+    branchable: Option<bool>,
+) -> Option<&'static str> {
+    if !response.snapshots.is_empty() {
+        None
+    } else if response.snapshots_disabled {
+        Some("no snapshots: filesystem snapshots are disabled for this session")
+    } else if branchable == Some(true) {
+        Some("no branchable snapshots recorded yet")
+    } else {
+        Some("no snapshots recorded yet")
+    }
+}
+
 fn print_session_logs_response(json: bool, response: SessionLogsResponse) -> Result<()> {
     if json {
         print_json(&response)
@@ -3701,29 +4306,56 @@ fn print_session_logs_response(json: bool, response: SessionLogsResponse) -> Res
 }
 
 async fn follow_session_logs(config: &Config, json: bool, args: SessionLogsArgs) -> Result<()> {
-    if json {
-        bail!("--json cannot be combined with ah session logs --follow");
-    }
-
     let mut seen = BTreeSet::new();
     let mut since = None;
     loop {
         let response =
             fetch_session_logs(config, &args, args.tail.filter(|_| since.is_none()), since).await?;
-        for entry in response.items {
-            let key = format!(
-                "{}|{}|{}",
-                entry.ts.to_rfc3339(),
-                entry.level,
-                entry.message
-            );
-            since = Some(since.map_or(entry.ts, |current| current.max(entry.ts)));
-            if seen.insert(key) {
-                write_stdout_line(format_log_entry(&entry))?;
-            }
-        }
+        write_followed_log_entries(
+            &mut std::io::stdout().lock(),
+            json,
+            response.items,
+            &mut seen,
+            &mut since,
+        )?;
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
+}
+
+/// Print the entries of one `--follow` poll that have not been printed yet,
+/// one per line, advancing the follower's `seen` set and `since` cursor.
+///
+/// Without `--json` each line is `format_log_entry`'s text. With `--json` each
+/// line is one `LogEntry` object (NDJSON) — the record the non-follow `--json`
+/// lists under `items` — encoded with `to_string`, which emits no raw newline,
+/// so one entry is exactly one line. Flushed per line, so a reader sees each
+/// record as it arrives rather than when a buffer fills.
+fn write_followed_log_entries(
+    out: &mut impl std::io::Write,
+    json: bool,
+    items: Vec<ah_rest_api_contract::LogEntry>,
+    seen: &mut BTreeSet<String>,
+    since: &mut Option<DateTime<Utc>>,
+) -> Result<()> {
+    for entry in items {
+        let key = format!(
+            "{}|{}|{}",
+            entry.ts.to_rfc3339(),
+            entry.level,
+            entry.message
+        );
+        *since = Some(since.map_or(entry.ts, |current| current.max(entry.ts)));
+        if seen.insert(key) {
+            let line = if json {
+                serde_json::to_string(&entry).context("failed to encode a log entry")?
+            } else {
+                format_log_entry(&entry)
+            };
+            writeln!(out, "{line}").context("failed to write stdout")?;
+            out.flush().context("failed to flush stdout")?;
+        }
+    }
+    Ok(())
 }
 
 async fn post_session_control(
@@ -3746,10 +4378,22 @@ async fn post_session_control(
     } else {
         target.post_empty(&path).await?
     };
+    print_session_control(json, operation, &args.session_id, response)
+}
+
+/// Print a session control command's outcome: the server's answer under
+/// `--json`, `<operation> <id>` otherwise. One function for the local and the
+/// daemon-brokered path, so both print the same.
+fn print_session_control(
+    json: bool,
+    operation: &str,
+    session_id: &str,
+    response: serde_json::Value,
+) -> Result<()> {
     if json {
         print_json_value(response)
     } else {
-        write_stdout_line(format!("{operation} {}", args.session_id))
+        write_stdout_line(format!("{operation} {session_id}"))
     }
 }
 
@@ -4517,6 +5161,58 @@ fn session_list_filters(args: &SessionListArgs) -> FilterQuery {
     }
 }
 
+/// What `ah session list` says on stderr when it lists no rows
+/// (`specs/CLI/session.md` § "ah session list").
+///
+/// An empty stdout alone reads the same as "asked the wrong daemon or server"
+/// and as "a filter or page excluded everything", so the note names where it
+/// looked (`local_daemon` and `base_url`: the target the request went to), the
+/// filters given, and — when the server reports matches that the page did not
+/// reach — the page. The flags are spelled as typed, so the note can be
+/// re-run with one of them dropped.
+fn empty_session_list_note(
+    local_daemon: bool,
+    base_url: &str,
+    args: &SessionListArgs,
+    total: Option<u32>,
+) -> String {
+    let place = if local_daemon {
+        format!("the local daemon at {base_url}")
+    } else {
+        format!("the server at {base_url}")
+    };
+    let filters: Vec<String> = [
+        ("--status", &args.status),
+        ("--agent", &args.agent),
+        ("--project-id", &args.project_id),
+        ("--tenant-id", &args.org_id),
+        ("--task", &args.task_id),
+    ]
+    .into_iter()
+    .filter_map(|(flag, value)| value.as_ref().map(|value| format!("{flag} {value}")))
+    .collect();
+    let mut subject = format!("sessions on {place}");
+    if !filters.is_empty() {
+        subject.push_str(" that match ");
+        subject.push_str(&filters.join(" "));
+    }
+    // `--all` and `--per-page 0` ask for one unbounded page (the server ignores
+    // `--page` then), and the first page cannot be past the end, so only a
+    // later page of a bounded listing is ever the reason a list is empty.
+    let paged_past_end = !args.all && args.per_page != 0 && args.page > 1;
+    match total {
+        Some(total) if total > 0 && paged_past_end => format!(
+            "Page {} of the {subject} is empty: {total} in all, {} per page.",
+            args.page, args.per_page
+        ),
+        None if paged_past_end => format!(
+            "No {subject} on page {} ({} per page).",
+            args.page, args.per_page
+        ),
+        _ => format!("No {subject}."),
+    }
+}
+
 fn session_file_content_path(session_id: &str, path: &str, snapshot_id: Option<&str>) -> String {
     let mut url = format!(
         "/api/v1/sessions/{}/files/content/{}",
@@ -4530,16 +5226,91 @@ fn session_file_content_path(session_id: &str, path: &str, snapshot_id: Option<&
     url
 }
 
+/// The text lines of an `ah session list` page: each session's
+/// [`format_session_list_row`] in [`fold_session_list`]'s order, behind two
+/// spaces per level of its depth. The row itself is unchanged, so a reader
+/// that splits on whitespace reads the same fields at any depth.
+fn session_list_lines(sessions: &[Session]) -> Vec<String> {
+    // The ids of the whole page, so each row's short id is unambiguous among
+    // the rows the user sees.
+    let listed: Vec<&str> = sessions.iter().map(|session| session.id.as_str()).collect();
+    fold_session_list(sessions)
+        .into_iter()
+        .map(|(depth, session)| {
+            format!(
+                "{}{}",
+                "  ".repeat(depth),
+                format_session_list_row(session, &listed)
+            )
+        })
+        .collect()
+}
+
+/// The sessions of an `ah session list` page in print order, each with its
+/// depth under the listed session it is folded under (`specs/CLI/session.md`
+/// § "ah session list", "Sub-sessions fold under their parent").
+///
+/// A session whose `parent_session_ids` names a listed session other than
+/// itself follows the first such parent, one level deeper; any other session is
+/// at depth 0 at its own place. Siblings keep the page's order. Every session
+/// is returned exactly once: a parentage cycle, which no root reaches, is
+/// entered at its first session in the page's order, printed at depth 0.
+fn fold_session_list(sessions: &[Session]) -> Vec<(usize, &Session)> {
+    let position: std::collections::HashMap<&str, usize> = sessions
+        .iter()
+        .enumerate()
+        .map(|(index, session)| (session.id.as_str(), index))
+        .collect();
+    let mut children = vec![Vec::new(); sessions.len()];
+    let mut roots = Vec::new();
+    for (index, session) in sessions.iter().enumerate() {
+        let parent = session
+            .parent_session_ids
+            .iter()
+            .filter_map(|parent| position.get(parent.as_str()).copied())
+            .find(|&parent| parent != index);
+        match parent {
+            Some(parent) => children[parent].push(index),
+            None => roots.push(index),
+        }
+    }
+    let mut printed = vec![false; sessions.len()];
+    let mut rows = Vec::with_capacity(sessions.len());
+    let starts = roots.into_iter().chain(0..sessions.len());
+    for start in starts {
+        let mut stack = vec![(start, 0)];
+        while let Some((index, depth)) = stack.pop() {
+            if std::mem::replace(&mut printed[index], true) {
+                continue;
+            }
+            rows.push((depth, &sessions[index]));
+            stack.extend(children[index].iter().rev().map(|&child| (child, depth + 1)));
+        }
+    }
+    rows
+}
+
 /// One `ah session list` row: id, status, the agent's reported `outcome:`
 /// once its report states one, and whether it awaits input.
+///
+/// The status is the `Display` word (`running`, not `Running`): the one
+/// `ah session show` prints, the JSON `status` field carries and
+/// `--status <STATUS>` accepts (`specs/CLI/session.md` § "ah session list":
+/// `ah session list --status running`), so a listed status feeds straight
+/// back as a filter.
 ///
 /// The outcome is there so a coordinator can triage twenty sessions from this
 /// list without opening twenty reports (`specs/Sub-Session-Reporting.md` §
 /// "How the result reaches the parent").
-fn format_session_list_row(session: &Session) -> String {
+///
+/// The id column is the short form of the id ([`listed_session_id`]) so what
+/// the list prints can be typed back into any `ah session` verb; `listed` is
+/// the ids of the same listing, which keeps that short form unambiguous among
+/// the rows shown. `--json` carries the full id.
+fn format_session_list_row(session: &Session, listed: &[&str]) -> String {
     format!(
-        "{}\t{:?}{}{}",
-        session.id,
+        "{}\t{}{}{}{}",
+        listed_session_id(&session.id, listed),
         session.status,
         session
             .activity
@@ -4547,20 +5318,168 @@ fn format_session_list_row(session: &Session) -> String {
             .as_deref()
             .map(|outcome| format!("\toutcome: {}", crate::session_report::inert_text(outcome)))
             .unwrap_or_default(),
-        if session.activity.awaiting_input
-            && session
-                .activity
-                .awaiting_input_source
-                .as_deref()
-                .is_some_and(|source| source.starts_with("settle-heuristic:"))
-        {
-            "\tawaiting input (estimated)"
-        } else if session.activity.awaiting_input {
-            "\tawaiting input"
-        } else {
-            ""
-        }
+        format_awaiting_input(session)
+            .map(|phrase| format!("\t{phrase}"))
+            .unwrap_or_default(),
+        format_session_identity_columns(session),
     )
+}
+
+/// The trailing `ah session list` columns that tell sessions apart: the host
+/// the session runs on (`host: <name>`) when the server names one, then the
+/// operator's `--description`. Both are text another machine supplied, so
+/// they are printed inert.
+fn format_session_identity_columns(session: &Session) -> String {
+    let mut columns = String::new();
+    if let Some(host) = session.workspace.host.as_deref().filter(|host| !host.is_empty()) {
+        columns.push_str(&format!(
+            "\thost: {}",
+            crate::session_report::inert_text(host)
+        ));
+    }
+    if let Some(description) = session.description.as_deref() {
+        columns.push_str(&format!(
+            "\t{}",
+            crate::session_report::inert_text(description)
+        ));
+    }
+    columns
+}
+
+/// `value` as `show` prints an agent version or model: `not reported` when
+/// the session's record has none (empty, or the `unknown` a server wrote
+/// before its machine reported one), rather than an empty or invented value.
+fn shown_agent_detail(value: &str) -> &str {
+    let value = value.trim();
+    if value.is_empty() || value.eq_ignore_ascii_case("unknown") {
+        "not reported"
+    } else {
+        value
+    }
+}
+
+/// `show`'s `Agent:` line value: the agent, its version and its model, each
+/// unreported one said to be so.
+fn format_session_agent(session: &Session) -> String {
+    let version = shown_agent_detail(&session.agent.agent.version);
+    let software = &session.agent.agent.software;
+    let agent = if version == "not reported" {
+        format!("{software}, version not reported")
+    } else {
+        format!("{software} {version}")
+    };
+    format!(
+        "{agent} (model: {}, count: {})",
+        shown_agent_detail(&session.agent.model),
+        session.agent.count
+    )
+}
+
+/// `show`'s `Workspace:` line value. A working directory the session's
+/// machine withholds is said to be withheld, with the host it runs on,
+/// instead of a path; the provider is printed only when known.
+fn format_session_workspace(session: &Session) -> String {
+    let provider = Some(session.workspace.snapshot_provider.trim()).filter(|p| !p.is_empty());
+    if session.withholds(ah_rest_api_contract::SESSION_WITHHELD_WORKSPACE) {
+        let mut details = Vec::new();
+        if let Some(host) = session.workspace.host.as_deref().filter(|host| !host.is_empty()) {
+            details.push(format!(
+                "runs on {}",
+                crate::session_report::inert_text(host)
+            ));
+        }
+        if let Some(provider) = provider {
+            details.push(format!("provider: {provider}"));
+        }
+        let mut line = "not disclosed by its host".to_string();
+        if !details.is_empty() {
+            line.push_str(&format!(" ({})", details.join(", ")));
+        }
+        return line;
+    }
+    match provider {
+        // An unrecorded provider is not a confirmed in-place run.
+        Some(ah_rest_api_contract::WorkspaceInfo::UNRECORDED_PROVIDER) => format!(
+            "{} (provider: unrecorded; not a confirmed in-place run)",
+            session.workspace.mount_path
+        ),
+        Some(provider) => format!("{} (provider: {provider})", session.workspace.mount_path),
+        None => session.workspace.mount_path.clone(),
+    }
+}
+
+/// The id `ah session list` prints for `id` when the listing holds `listed`:
+/// the shortest head of a UUID-shaped id, at least as long as the eight
+/// characters the WebUI shows (`specs/CLI/session.md` § "Session id
+/// prefixes"), that the prefix resolver turns back into exactly `id` against
+/// the listed ids. A child id (`<uuid>.<suffix>`) keeps its whole suffix after
+/// the shortened parent, which is the segment-wise form the resolver accepts.
+///
+/// An id of any other shape (`ses_1`, a branch name) is printed in full: the
+/// eight-character short form is a convention for UUIDs, and nothing says a
+/// head of a branch name means anything to the reader.
+///
+/// The resolver itself ([`match_session_id`]) is the oracle, so the printed id
+/// round-trips by construction: every `ah session` verb resolves it to this
+/// session as long as the candidates it consults are these. The id's own
+/// presence among the candidates is guaranteed here, so a caller need not
+/// include it in `listed`. A prefix is never cut after a `-`, and the full id
+/// is the fallback (an exact match always wins), so the loop terminates.
+fn listed_session_id(id: &str, listed: &[&str]) -> String {
+    use crate::session_id_resolve::{is_full_session_id, match_session_id, short_session_id};
+
+    if !is_full_session_id(id) {
+        return id.to_string();
+    }
+    // `is_full_session_id` guarantees an ASCII head, so byte offsets are
+    // character offsets.
+    let (head, suffix) = match id.split_once('.') {
+        Some((head, suffix)) => (head, Some(suffix)),
+        None => (id, None),
+    };
+    let candidates = || listed.iter().copied().chain(std::iter::once(id));
+    let mut end = short_session_id(head).len();
+    while end < head.len() {
+        let abbreviated = match suffix {
+            Some(suffix) => format!("{}.{suffix}", &head[..end]),
+            None => head[..end].to_string(),
+        };
+        if !head[..end].ends_with('-')
+            && match_session_id(&abbreviated, candidates()).ok().flatten().as_deref() == Some(id)
+        {
+            return abbreviated;
+        }
+        end += 1;
+    }
+    id.to_string()
+}
+
+/// The words for a session that awaits input, or `None` when it does not:
+/// the one phrase `ah session list` appends as a column and `ah session show`
+/// prints as its `Input:` line, so the two cannot drift.
+///
+/// The wire carries the wait's source as a label (`awaiting_input_source`:
+/// "explicit hook/request identity or a clearly labelled heuristic", per
+/// `specs/Session-Analytics.md` § "Native CLI turn boundaries" — a Claude
+/// wait is the `claude-stop-hook`, a Codex one `codex-task-complete`). A
+/// `settle-heuristic:` label is a recorder's estimate rather than evidence
+/// that the turn ended, so it reads `awaiting input (estimated)`. The label
+/// is an implementation detail: it stays on `--json` and on `show`'s
+/// secondary `signal:` line, and this is the only place that interprets it.
+fn format_awaiting_input(session: &Session) -> Option<&'static str> {
+    if !session.activity.awaiting_input {
+        return None;
+    }
+    let estimated = session
+        .activity
+        .awaiting_input_source
+        .as_deref()
+        .is_some_and(|source| source.starts_with("settle-heuristic:"));
+    Some(if estimated {
+        "awaiting input (estimated)"
+    } else {
+        "awaiting input"
+    })
 }
 
 /// Render a session detail block for `ah session show`.
@@ -4576,12 +5495,18 @@ fn format_session_detail(session: &Session) -> String {
     // The user-set priority (`specs/Inbox-Prioritization.md`), shown for every
     // level so `ah session show` answers what `ah session priority` changed.
     out.push_str(&format!("Priority:  {}\n", session.priority));
-    out.push_str(&format!(
-        "Awaiting input: {}\n",
-        session.activity.awaiting_input
-    ));
+    // The awaiting-input state in the words `ah session list` uses. The raw
+    // label behind it used to be the only thing shown (`Input signal:
+    // settle-heuristic:codex`); it is kept for debugging on a secondary line
+    // under the phrase, never as the state itself.
+    if let Some(phrase) = format_awaiting_input(session) {
+        out.push_str(&format!("Input:     {phrase}\n"));
+    }
     if let Some(source) = &session.activity.awaiting_input_source {
-        out.push_str(&format!("Input signal: {source}\n"));
+        out.push_str(&format!(
+            "           signal: {}\n",
+            crate::session_report::inert_text(source)
+        ));
     }
     if let Some(reason) = &session.activity.failure_reason {
         out.push_str(&format!("Failure:   {reason}\n"));
@@ -4614,20 +5539,34 @@ fn format_session_detail(session: &Session) -> String {
     if let Some(project) = &session.project_id {
         out.push_str(&format!("Project:   {}\n", project));
     }
-    out.push_str(&format!(
-        "Agent:     {} {} (model: {}, count: {})\n",
-        session.agent.agent.software,
-        session.agent.agent.version,
-        session.agent.model,
-        session.agent.count,
-    ));
+    if let Some(description) = &session.description {
+        out.push_str(&format!(
+            "Description: {}\n",
+            crate::session_report::inert_text(description)
+        ));
+    }
+    out.push_str(&format!("Agent:     {}\n", format_session_agent(session)));
     out.push_str(&format!("Runtime:   {:?}\n", session.runtime.runtime_type));
+    // Render an unrecorded provider distinctly from a confirmed in-place run,
+    // and surface a bound home clone, so a safe isolated run (a snapshot clone
+    // mounted over the canonical path) is not read as one editing the host
+    // checkout. See specs/CLI/session.md and
+    // issues/2026-11-01-ah-session-show-labels-an-isolated-mount-over-clone-as-provider-in-place.org.
     out.push_str(&format!(
-        "Workspace: {} (provider: {})\n",
-        session.workspace.mount_path, session.workspace.snapshot_provider,
+        "Workspace: {}\n",
+        format_session_workspace(session)
     ));
+    if let Some(clone) = &session.workspace.bound_clone {
+        out.push_str(&format!(
+            "Isolated:  {} clone {} at {}, bound over the workspace path\n",
+            session.workspace.snapshot_provider, clone.dataset, clone.clone_path,
+        ));
+    }
     if let Some(host) = &session.workspace.host {
-        out.push_str(&format!("Host:      {}\n", host));
+        out.push_str(&format!(
+            "Host:      {}\n",
+            crate::session_report::inert_text(host)
+        ));
     }
     if let Some(repo) = &session.vcs.repo_url {
         out.push_str(&format!("Repo:      {}\n", repo));
@@ -4638,7 +5577,11 @@ fn format_session_detail(session: &Session) -> String {
     if let Some(commit) = &session.vcs.commit {
         out.push_str(&format!("Commit:    {}\n", commit));
     }
-    if !session.task.prompt.is_empty() {
+    if session.withholds(ah_rest_api_contract::SESSION_WITHHELD_PROMPT)
+        && session.task.prompt.is_empty()
+    {
+        out.push_str("Prompt:    not disclosed by its host\n");
+    } else if !session.task.prompt.is_empty() {
         out.push_str(&format!("Prompt:    {}\n", session.task.prompt));
     }
     // `createdAt`/`updatedAt` are part of the standard session object per the
@@ -4765,6 +5708,38 @@ fn format_session_timeline(response: &SessionTimelineResponse) -> String {
     out
 }
 
+/// issues/2026-11-02-ah-session-watch-does-not-accept-server.org: short ids are
+/// resolved on the server `ah session watch --server` names, the one its
+/// panes will follow them on.
+#[cfg(test)]
+mod watch_server_slot_tests {
+    use super::*;
+
+    #[test]
+    fn watch_resolves_its_session_ids_on_the_server_it_was_given() {
+        let mut cmd = SessionCommands::Watch(crate::session_watch::SessionWatchArgs {
+            session_ids: vec!["a1b2".to_string(), "c3d4".to_string()],
+            title: "ah-sessions".to_string(),
+            multiplexer: None,
+            server: Some("lab".to_string()),
+        });
+        let slots = session_id_slots(&mut cmd);
+        assert_eq!(slots.len(), 2);
+        for (rest, _, _) in &slots {
+            assert_eq!(rest.server.as_deref(), Some("lab"));
+        }
+
+        let mut cmd = SessionCommands::Watch(crate::session_watch::SessionWatchArgs {
+            session_ids: vec!["a1b2".to_string()],
+            title: "ah-sessions".to_string(),
+            multiplexer: None,
+            server: None,
+        });
+        let slots = session_id_slots(&mut cmd);
+        assert_eq!(slots[0].0.server, None);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! Unit tests for the human-readable session formatters.
@@ -4789,6 +5764,40 @@ mod tests {
     };
     use chrono::TimeZone;
     use clap::FromArgMatches as _;
+
+    /// The capture-in-progress refusal is printed as the server's sentence;
+    /// any other refusal, even a 503, keeps its usual rendering.
+    #[test]
+    fn a_capture_in_progress_prints_the_servers_sentence() {
+        let problem = |problem_type: &str| ah_rest_api_contract::ProblemDetails {
+            problem_type: problem_type.to_string(),
+            title: "Inspection In Progress".to_string(),
+            status: Some(503),
+            detail: "the session's changes are still being captured; retry shortly".to_string(),
+            errors: Default::default(),
+        };
+        let refusal: anyhow::Error = ah_rest_client::RestClientError::ServerError {
+            status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            details: Box::new(problem(
+                "https://docs.example.com/errors/inspection-in-progress",
+            )),
+        }
+        .into();
+        let busy = inspection_in_progress(&refusal).expect("recognised");
+        assert!(busy.is::<InspectionInProgress>());
+        assert_eq!(
+            format!("{busy:#}"),
+            "the session's changes are still being captured; retry shortly"
+        );
+        let other: anyhow::Error = ah_rest_client::RestClientError::ServerError {
+            status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            details: Box::new(problem(
+                "https://docs.example.com/errors/service-unavailable",
+            )),
+        }
+        .into();
+        assert!(inspection_in_progress(&other).is_none());
+    }
 
     #[test]
     #[serial_test::parallel(env)]
@@ -5185,6 +6194,75 @@ mod tests {
         assert_eq!(filters.per_page, Some(0));
     }
 
+    fn unfiltered_list_args() -> SessionListArgs {
+        SessionListArgs {
+            status: None,
+            agent: None,
+            project_id: None,
+            org_id: None,
+            task_id: None,
+            ..sample_list_args()
+        }
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn empty_session_list_note_names_the_local_daemon_it_asked() {
+        assert_eq!(
+            empty_session_list_note(
+                true,
+                "http://127.0.0.1:4545/",
+                &unfiltered_list_args(),
+                Some(0)
+            ),
+            "No sessions on the local daemon at http://127.0.0.1:4545/."
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn empty_session_list_note_names_a_remote_server_and_every_filter() {
+        assert_eq!(
+            empty_session_list_note(false, "https://ah.example/", &sample_list_args(), None),
+            "No sessions on the server at https://ah.example/ that match --status running \
+             --agent codex --project-id project-1 --tenant-id tenant-1 --task task-1."
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn empty_session_list_note_says_a_page_past_the_end_is_the_cause() {
+        let mut args = unfiltered_list_args();
+        args.status = Some("failed".to_string());
+        args.page = 3;
+        assert_eq!(
+            empty_session_list_note(true, "http://127.0.0.1:4545/", &args, Some(12)),
+            "Page 3 of the sessions on the local daemon at http://127.0.0.1:4545/ that match \
+             --status failed is empty: 12 in all, 50 per page."
+        );
+        // Without a total, the page is still named, since it may be the cause.
+        assert_eq!(
+            empty_session_list_note(true, "http://127.0.0.1:4545/", &args, None),
+            "No sessions on the local daemon at http://127.0.0.1:4545/ that match \
+             --status failed on page 3 (50 per page)."
+        );
+        // `--all` has no page, so none is named.
+        args.all = true;
+        assert_eq!(
+            empty_session_list_note(true, "http://127.0.0.1:4545/", &args, Some(0)),
+            "No sessions on the local daemon at http://127.0.0.1:4545/ that match \
+             --status failed."
+        );
+        // Nor has `--per-page 0`, which the server also serves as one page.
+        args.all = false;
+        args.per_page = 0;
+        assert_eq!(
+            empty_session_list_note(true, "http://127.0.0.1:4545/", &args, None),
+            "No sessions on the local daemon at http://127.0.0.1:4545/ that match \
+             --status failed."
+        );
+    }
+
     fn sample_session() -> Session {
         Session {
             id: "demo-repo/feature".to_string(),
@@ -5218,6 +6296,8 @@ mod tests {
                 mount_path: "/var/ah/workspaces/demo".to_string(),
                 host: Some("executor-7".to_string()),
                 devcontainer_details: None,
+
+                bound_clone: None,
             },
             vcs: VcsInfo {
                 repo_url: Some("https://github.com/demo/repo".to_string()),
@@ -5240,12 +6320,15 @@ mod tests {
             starting_point_fallback_reason: None,
             head_snapshot: None,
             activity: Default::default(),
+            description: None,
+            withheld: Vec::new(),
             links: SessionLinks {
                 self_link: "/api/v1/sessions/demo-repo/feature".to_string(),
                 events: "/api/v1/sessions/demo-repo/feature/events".to_string(),
                 logs: "/api/v1/sessions/demo-repo/feature/logs".to_string(),
             },
             priority: Default::default(),
+            allowed_tools: None,
         }
     }
 
@@ -5258,16 +6341,293 @@ mod tests {
     fn session_list_rows_carry_the_reported_outcome() {
         let mut session = sample_session();
         assert!(
-            !format_session_list_row(&session).contains("outcome"),
+            !format_session_list_row(&session, &[]).contains("outcome"),
             "{}",
-            format_session_list_row(&session)
+            format_session_list_row(&session, &[])
         );
         session.activity.reported_outcome = Some("partial".to_string());
         assert_eq!(
-            format_session_list_row(&session),
-            format!("demo-repo/feature\t{:?}\toutcome: partial", session.status)
+            format_session_list_row(&session, &[]),
+            "demo-repo/feature\trunning\toutcome: partial\thost: executor-7"
         );
         assert!(format_session_detail(&session).contains("Reported:  outcome partial"));
+    }
+
+    /// A session another machine registered with the server (its working
+    /// directory, prompt and repository withheld) is shown and listed by its
+    /// host and description, with the withheld fields said to be withheld and
+    /// an unreported model said to be unreported — never a placeholder
+    /// (`specs/CLI/session.md` § "ah session list/show/logs/prompt").
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_withheld_session_is_shown_by_host_and_description_without_placeholders() {
+        fn write_session_test_log(name: &str, contents: &str) -> std::path::PathBuf {
+            let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/test-logs/ah-cli-session-cmd");
+            std::fs::create_dir_all(&dir).expect("create the test log directory");
+            let path = dir.join(format!("{name}-{}.log", uuid::Uuid::new_v4()));
+            std::fs::write(&path, contents).expect("write the test log");
+            path
+        }
+        fn log_hint(path: &std::path::Path) -> String {
+            let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+            format!("test log: {} ({size} bytes)", path.display())
+        }
+        let log = write_session_test_log(
+            "withheld-session-show",
+            "verifies show/list of a direct session registered by another machine\n",
+        );
+        let mut session = sample_session();
+        session.task.prompt = String::new();
+        session.workspace.mount_path = String::new();
+        session.workspace.snapshot_provider = String::new();
+        session.workspace.host = Some("build-07".to_string());
+        session.vcs = VcsInfo {
+            repo_url: None,
+            branch: None,
+            commit: None,
+        };
+        session.agent.agent.version = "1.2.3".to_string();
+        session.agent.model = String::new();
+        session.description = Some("nightly flaky-test triage".to_string());
+        session.withheld = vec![
+            ah_rest_api_contract::SESSION_WITHHELD_WORKSPACE.to_string(),
+            ah_rest_api_contract::SESSION_WITHHELD_PROMPT.to_string(),
+            ah_rest_api_contract::SESSION_WITHHELD_VCS.to_string(),
+        ];
+        let detail = format_session_detail(&session);
+        for line in [
+            "Description: nightly flaky-test triage\n",
+            "Agent:     claude 1.2.3 (model: not reported, count: 1)\n",
+            "Workspace: not disclosed by its host (runs on build-07)\n",
+            "Host:      build-07\n",
+            "Prompt:    not disclosed by its host\n",
+        ] {
+            assert!(
+                detail.contains(line),
+                "{line:?} in:\n{detail}\n{}",
+                log_hint(&log)
+            );
+        }
+        assert!(!detail.contains("Repo:"), "{detail}\n{}", log_hint(&log));
+        assert_eq!(
+            format_session_list_row(&session, &[]),
+            "demo-repo/feature\trunning\thost: build-07\tnightly flaky-test triage",
+            "{}",
+            log_hint(&log)
+        );
+        // The provider is printed once the session's own metadata names it,
+        // and a version nobody reported is said to be unreported.
+        session.workspace.snapshot_provider = "git_worktree".to_string();
+        session.agent.agent.version = "unknown".to_string();
+        let detail = format_session_detail(&session);
+        assert!(
+            detail.contains(
+                "Workspace: not disclosed by its host (runs on build-07, provider: git_worktree)\n"
+            ) && detail.contains("Agent:     claude, version not reported (model: not reported"),
+            "{detail}\n{}",
+            log_hint(&log)
+        );
+        // A session this machine runs shows its own path and prompt.
+        let local = sample_session();
+        let detail = format_session_detail(&local);
+        assert!(
+            detail.contains("Workspace: /var/ah/workspaces/demo (provider: agentharborfs)\n")
+                && detail.contains("Prompt:    refactor the parser\n")
+                && !detail.contains("Description:"),
+            "{detail}\n{}",
+            log_hint(&log)
+        );
+    }
+
+    /// `ah session list` prints an id a reader can type back: the eight
+    /// characters the WebUI shows (`specs/CLI/session.md` § "Session id
+    /// prefixes"), extended only as far as the listing itself needs to keep
+    /// it unambiguous, with a child's suffix kept whole. Each printed id is a
+    /// prefix of its full id, resolves to exactly that session against the
+    /// listing, and the full id stays on the `--json` path and in
+    /// `ah session show`. An id that is not a UUID is printed in full.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn session_list_prints_short_ids_that_round_trip_within_the_listing() {
+        use crate::session_id_resolve::match_session_id;
+
+        let ids = [
+            "a7342e21-62c3-45fc-9459-c1ae60dcfe47",
+            // Shares its first eight characters with the one above.
+            "a7342e21-ffff-4000-8000-000000000000",
+            "a7342e21-62c3-45fc-9459-c1ae60dcfe47.corner-cases",
+            "a7342e21-62c3-45fc-9459-c1ae60dcfe47.correctness",
+            "22996810-0b1c-4d2e-8f3a-5b6c7d8e9f00",
+            "demo-repo/feature",
+        ];
+        let sessions: Vec<Session> = ids
+            .iter()
+            .map(|id| {
+                let mut session = sample_session();
+                session.id = id.to_string();
+                session
+            })
+            .collect();
+        let listed: Vec<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
+        let printed: Vec<String> = sessions
+            .iter()
+            .map(|session| {
+                let row = format_session_list_row(session, &listed);
+                row.split('\t').next().expect("the row has an id column").to_string()
+            })
+            .collect();
+
+        assert_eq!(
+            printed,
+            [
+                "a7342e21-6",
+                "a7342e21-f",
+                "a7342e21.corner-cases",
+                "a7342e21.correctness",
+                "22996810",
+                "demo-repo/feature",
+            ]
+        );
+        for (short, full) in printed.iter().zip(ids) {
+            assert!(
+                full.starts_with(short.split('.').next().unwrap()),
+                "{short} / {full}"
+            );
+            assert_eq!(
+                match_session_id(short, listed.iter().copied()),
+                Ok(Some(full.to_string())),
+                "{short} must resolve to {full} against the listing"
+            );
+        }
+        let mut unique = printed.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(
+            unique.len(),
+            printed.len(),
+            "short ids collide: {printed:?}"
+        );
+
+        // The machine path is untouched: `--json` serialises the response as
+        // the server sent it, full ids included.
+        let response = ah_rest_api_contract::SessionListResponse {
+            items: sessions,
+            next_page: None,
+            total: None,
+        };
+        let json = serde_json::to_value(&response).unwrap();
+        let json_ids: Vec<&str> = json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(json_ids, ids);
+        assert!(
+            format_session_detail(&response.items[0]).contains(&format!("ID:        {}\n", ids[0]))
+        );
+    }
+
+    /// `ah session list` and `ah session show` print one status vocabulary:
+    /// the `Display` word, which is also the JSON `status` value and what
+    /// `--status <STATUS>` takes (`specs/CLI/session.md` § "ah session list":
+    /// `ah session list --status running`). `list` used to render the status
+    /// with `{:?}` (`Running`) while `show` rendered it with `Display`
+    /// (`running`), so the same state read as two words.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn session_list_and_show_render_a_status_with_one_vocabulary() {
+        use SessionStatus::*;
+        for status in [
+            Queued,
+            Provisioning,
+            Running,
+            Pausing,
+            Paused,
+            Resuming,
+            Stopping,
+            Stopped,
+            Completed,
+            Failed,
+            Cancelled,
+            Finished,
+            Reclaimed,
+        ] {
+            let mut session = sample_session();
+            session.status = status.clone();
+            let row = format_session_list_row(&session, &[]);
+            let listed = row.split('\t').nth(1).expect("the row has a status column");
+            let detail = format_session_detail(&session);
+            let shown = detail
+                .lines()
+                .find_map(|line| line.strip_prefix("Status:"))
+                .map(str::trim)
+                .expect("the detail has a Status: line");
+            assert_eq!(listed, shown, "list and show disagree:\n{row}\n{detail}");
+            assert_eq!(
+                serde_json::to_value(&status).unwrap(),
+                serde_json::Value::String(listed.to_string()),
+                "the listed word is not the wire/--status word"
+            );
+        }
+    }
+
+    /// `ah session list` and `ah session show` say that a session awaits
+    /// input in one human phrase, and a recorder's estimate (a
+    /// `settle-heuristic:` source) is marked `(estimated)` in both. `show`
+    /// used to print `Awaiting input: true` and then the raw label as the
+    /// state (`Input signal: settle-heuristic:codex`); the label now follows
+    /// the phrase on a secondary `signal:` line, and `--json` still carries
+    /// it verbatim.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn session_list_and_show_render_awaiting_input_with_one_phrase() {
+        for (source, phrase) in [
+            ("claude-stop-hook", "awaiting input"),
+            ("codex-task-complete", "awaiting input"),
+            ("settle-heuristic:codex", "awaiting input (estimated)"),
+        ] {
+            let mut session = sample_session();
+            session.activity.awaiting_input = true;
+            session.activity.awaiting_input_source = Some(source.to_string());
+
+            let row = format_session_list_row(&session, &[]);
+            let listed = row.split('\t').nth(2).expect("the row has an awaiting-input column");
+            assert_eq!(listed, phrase, "{row}");
+
+            let detail = format_session_detail(&session);
+            let shown = detail
+                .lines()
+                .find_map(|line| line.strip_prefix("Input:"))
+                .map(str::trim)
+                .expect("the detail has an Input: line");
+            assert_eq!(listed, shown, "list and show disagree:\n{row}\n{detail}");
+
+            // The raw label is secondary: it never stands as the state, it
+            // follows the phrase, and the line carrying it is labelled.
+            assert!(!detail.contains("Input signal:"), "{detail}");
+            assert!(!detail.contains("Awaiting input: true"), "{detail}");
+            let phrase_at = detail.find(phrase).unwrap();
+            let source_at = detail.find(source).expect("show keeps the source for debugging");
+            assert!(phrase_at < source_at, "{detail}");
+            let source_line = detail.lines().find(|line| line.contains(source)).unwrap();
+            assert!(
+                source_line.trim_start().starts_with("signal:"),
+                "{source_line:?}"
+            );
+            assert_eq!(
+                serde_json::to_value(&session.activity).unwrap()["awaiting_input_source"],
+                serde_json::Value::String(source.to_string()),
+                "the wire keeps the raw label"
+            );
+        }
+
+        // A session that does not await input says nothing about it in either.
+        let session = sample_session();
+        assert!(!format_session_list_row(&session, &[]).contains("awaiting input"));
+        assert!(!format_session_detail(&session).contains("awaiting input"));
+        assert!(!format_session_detail(&session).contains("Awaiting input:"));
     }
 
     /// `ah session show` surfaces a restore by prompt replay with its
@@ -5327,6 +6687,66 @@ mod tests {
         assert!(
             rendered.contains("2023-11-14"),
             "started_at should render as rfc3339: {rendered}"
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn format_session_detail_tells_isolated_from_in_place_from_unrecorded() {
+        // An isolated run: a ZFS clone bound over the workspace path. It must
+        // render its provider AND the clone's dataset, distinctly from a true
+        // in-place run. (The defect:
+        // issues/2026-11-01-ah-session-show-labels-an-isolated-mount-over-clone-as-provider-in-place.org.)
+        let mut isolated = sample_session();
+        isolated.workspace.snapshot_provider = "zfs".to_string();
+        isolated.workspace.mount_path = "/home/op/agent-harbor".to_string();
+        isolated.workspace.bound_clone = Some(ah_rest_api_contract::BoundClone {
+            clone_path: "/home/op/agent-harbor".to_string(),
+            dataset: "zfs_root/root/home-ah_branch_branch-2055a31f".to_string(),
+        });
+        let rendered = format_session_detail(&isolated);
+        assert!(
+            rendered.contains("(provider: zfs)"),
+            "isolated run shows its resolved provider: {rendered}"
+        );
+        assert!(
+            rendered.contains("Isolated:")
+                && rendered.contains("zfs_root/root/home-ah_branch_branch-2055a31f"),
+            "isolated run surfaces the bound clone's dataset: {rendered}"
+        );
+        assert!(
+            !rendered.contains("provider: in_place"),
+            "an isolated run must never read as confirmed in-place: {rendered}"
+        );
+
+        // A true in-place run: `(provider: in_place)`, and no `Isolated:` line.
+        let mut in_place = sample_session();
+        in_place.workspace.snapshot_provider = "in_place".to_string();
+        in_place.workspace.bound_clone = None;
+        let rendered = format_session_detail(&in_place);
+        assert!(
+            rendered.contains("(provider: in_place)"),
+            "a confirmed in-place run still reads as in_place: {rendered}"
+        );
+        assert!(
+            !rendered.contains("Isolated:"),
+            "an in-place run has no bound clone to surface: {rendered}"
+        );
+
+        // An unrecorded provider must read distinctly from a confirmed
+        // in-place run — this is the whole point of the fix.
+        let mut unrecorded = sample_session();
+        unrecorded.workspace.snapshot_provider =
+            ah_rest_api_contract::WorkspaceInfo::UNRECORDED_PROVIDER.to_string();
+        unrecorded.workspace.bound_clone = None;
+        let rendered = format_session_detail(&unrecorded);
+        assert!(
+            rendered.contains("unrecorded; not a confirmed in-place run"),
+            "an unrecorded provider is labelled as such: {rendered}"
+        );
+        assert!(
+            !rendered.contains("(provider: in_place)"),
+            "an unrecorded provider must not be shown as confirmed in-place: {rendered}"
         );
     }
 
@@ -5430,6 +6850,146 @@ mod tests {
             next_page: None,
         };
         assert!(format_session_logs(&response).is_empty());
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn format_session_participants_lists_the_roster_then_each_attachment() {
+        let attachment =
+            |id: &str, role, relayed, launch_terminal| ah_rest_api_contract::SessionAttachment {
+                attachment_id: id.to_string(),
+                role,
+                relayed,
+                launch_terminal,
+                connected_at: chrono::Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
+            };
+        let response = SessionParticipantsResponse {
+            session_id: "s".to_string(),
+            participants: ah_rest_api_contract::SessionRoster::default().with_owner().participants,
+            attachments: vec![
+                attachment("launch-terminal", AttachmentRole::Driver, false, true),
+                attachment("a1", AttachmentRole::Viewer, true, false),
+                attachment("a2", AttachmentRole::Driver, false, false),
+            ],
+        };
+        assert_eq!(
+            format_session_participants(&response),
+            "owner\tOwner\tActive\tOwner\n\
+             attachment\tlaunch-terminal\tdriver\tlaunch-terminal\tsince 2023-11-14T22:13:20+00:00\n\
+             attachment\ta1\tviewer\tthrough-server\tsince 2023-11-14T22:13:20+00:00\n\
+             attachment\ta2\tdriver\tlocal\tsince 2023-11-14T22:13:20+00:00\n"
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn an_empty_snapshot_list_says_why_it_is_empty() {
+        let mut response = ListSessionFsSnapshotsResponse {
+            snapshots: Vec::new(),
+            total: 0,
+            footprint: Default::default(),
+            snapshots_disabled: true,
+        };
+        assert_eq!(
+            empty_snapshots_note(&response, None),
+            Some("no snapshots: filesystem snapshots are disabled for this session")
+        );
+        response.snapshots_disabled = false;
+        assert_eq!(
+            empty_snapshots_note(&response, None),
+            Some("no snapshots recorded yet")
+        );
+        assert_eq!(
+            empty_snapshots_note(&response, Some(true)),
+            Some("no branchable snapshots recorded yet")
+        );
+    }
+
+    /// `ah session logs --follow --json` is accepted and streams NDJSON: one
+    /// `LogEntry` object per line — the record the non-follow `--json` lists
+    /// under `items` — with the follower's de-duplication and `since` cursor
+    /// behaving as they do for text.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn follow_session_logs_json_streams_one_items_record_per_line() {
+        let entries = vec![
+            LogEntry {
+                level: LogLevel::Info,
+                message: "boot complete".to_string(),
+                ts: chrono::Utc.timestamp_opt(1_700_000_001, 0).unwrap(),
+            },
+            LogEntry {
+                level: LogLevel::Warn,
+                // A newline and quotes inside the message must not break the
+                // one-object-per-line framing.
+                message: "model \"retry\"\nsecond line".to_string(),
+                ts: chrono::Utc.timestamp_opt(1_700_000_002, 0).unwrap(),
+            },
+            LogEntry {
+                level: LogLevel::Error,
+                message: "gave up".to_string(),
+                ts: chrono::Utc.timestamp_opt(1_700_000_003, 0).unwrap(),
+            },
+        ];
+        let mut seen = BTreeSet::new();
+        let mut since = None;
+        let mut out = Vec::new();
+        // Two polls whose pages overlap on the second entry, as `since`-based
+        // polling produces: the overlap prints once.
+        write_followed_log_entries(&mut out, true, entries[..2].to_vec(), &mut seen, &mut since)
+            .unwrap();
+        write_followed_log_entries(&mut out, true, entries[1..].to_vec(), &mut seen, &mut since)
+            .unwrap();
+
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), entries.len(), "one line per entry:\n{text}");
+        let batch = serde_json::to_value(SessionLogsResponse {
+            items: entries.clone(),
+            next_page: None,
+        })
+        .unwrap();
+        for (line, item) in lines.iter().zip(batch["items"].as_array().unwrap()) {
+            let record: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("not one JSON object: {line}: {e}"));
+            assert_eq!(&record, item);
+        }
+        assert_eq!(since, Some(entries[2].ts));
+    }
+
+    /// Without `--json`, `--follow` prints exactly the lines `ah session logs`
+    /// prints for the same entries.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn follow_session_logs_text_prints_the_batch_lines() {
+        let response = SessionLogsResponse {
+            items: vec![
+                LogEntry {
+                    level: LogLevel::Info,
+                    message: "boot complete".to_string(),
+                    ts: chrono::Utc.timestamp_opt(1_700_000_001, 0).unwrap(),
+                },
+                LogEntry {
+                    level: LogLevel::Warn,
+                    message: "model retry".to_string(),
+                    ts: chrono::Utc.timestamp_opt(1_700_000_002, 0).unwrap(),
+                },
+            ],
+            next_page: None,
+        };
+        let mut out = Vec::new();
+        write_followed_log_entries(
+            &mut out,
+            false,
+            response.items.clone(),
+            &mut BTreeSet::new(),
+            &mut None,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format_session_logs(&response)
+        );
     }
 
     #[test]
@@ -5562,6 +7122,14 @@ mod tests {
             // "running" appears; the serde value matches, so the omit-list
             // only documents that fact.
             ("/status", "asserted via lower-case 'running'"),
+            // The flag renders as the shared awaiting-input phrase when true
+            // (`Input:     awaiting input`) and as no line at all when
+            // false, exactly as `ah session list` prints no column; the
+            // literal `false` is not user-facing text.
+            (
+                "/awaiting_input",
+                "false renders as the absence of the Input: line",
+            ),
         ];
 
         let mut missing = Vec::new();
@@ -5661,6 +7229,73 @@ mod tests {
             parent_session_ids: parents.iter().map(|parent| parent.to_string()).collect(),
             ..sample_session()
         }
+    }
+
+    /// `ah session list` folds a sub-session under its listed parent
+    /// (`specs/CLI/session.md` § "ah session list"): children follow their
+    /// parent in the page's order, a grandchild one level deeper, a merge node
+    /// under its first listed parent, and a session whose parent is not on the
+    /// page at its own place at top level. A cycle is entered once, and no
+    /// session is dropped or printed twice. The printed row is the unchanged
+    /// row behind two spaces per level.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn session_list_folds_sub_sessions_under_their_listed_parent() {
+        use SessionStatus::Completed;
+        let page = [
+            child_of("late-child", &["root"], Completed),
+            child_of("root", &[], Completed),
+            child_of("orphan", &["not-on-this-page"], Completed),
+            child_of("grandchild", &["early-child"], Completed),
+            child_of("early-child", &["root"], Completed),
+            child_of(
+                "merge",
+                &["not-on-this-page", "other-root", "root"],
+                Completed,
+            ),
+            child_of("other-root", &[], Completed),
+            child_of("self", &["self"], Completed),
+            child_of("cycle-a", &["cycle-b"], Completed),
+            child_of("cycle-b", &["cycle-a"], Completed),
+        ];
+        let folded: Vec<(usize, &str)> = fold_session_list(&page)
+            .into_iter()
+            .map(|(depth, session)| (depth, session.id.as_str()))
+            .collect();
+        assert_eq!(
+            folded,
+            [
+                (0, "root"),
+                (1, "late-child"),
+                (1, "early-child"),
+                (2, "grandchild"),
+                (0, "orphan"),
+                (0, "other-root"),
+                (1, "merge"),
+                (0, "self"),
+                (0, "cycle-a"),
+                (1, "cycle-b"),
+            ]
+        );
+        assert!(fold_session_list(&[]).is_empty());
+
+        // The printed lines: the unchanged row behind two spaces per level, so
+        // whitespace splitting reads the same fields at any depth.
+        let listed: Vec<&str> = page.iter().map(|session| session.id.as_str()).collect();
+        let lines = session_list_lines(&page);
+        assert_eq!(lines.len(), page.len(), "{lines:#?}");
+        let row = format_session_list_row(&page[3], &listed);
+        assert_eq!(
+            lines[3],
+            format!("    {row}"),
+            "the grandchild, two levels deep"
+        );
+        assert_eq!(lines[0], format_session_list_row(&page[1], &listed));
+        assert_eq!(
+            lines[3].split_whitespace().collect::<Vec<_>>(),
+            row.split_whitespace().collect::<Vec<_>>()
+        );
+        assert_eq!(lines[3].trim_start().split('\t').next(), Some("grandchild"));
     }
 
     /// A session that is a *branch* of `parent` — the other DAG — and no child

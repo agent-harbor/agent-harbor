@@ -2108,7 +2108,9 @@ controlling TTY is available for tmux.",
     }
 
     fn tmux_client_version() -> Option<String> {
-        let output = std::process::Command::new("tmux").arg("-V").output().ok()?;
+        let mut probe = std::process::Command::new("tmux");
+        probe.arg("-V");
+        let output = crate::tool_probe::probe_tool(probe)?;
         if !output.status.success() {
             return None;
         }
@@ -2214,7 +2216,9 @@ controlling TTY is available for tmux.",
     }
 
     fn tmux_binary_version_for_path(tmux_bin: &Path) -> Option<String> {
-        let output = std::process::Command::new(tmux_bin).arg("-V").output().ok()?;
+        let mut probe = std::process::Command::new(tmux_bin);
+        probe.arg("-V");
+        let output = crate::tool_probe::probe_tool(probe)?;
         if !output.status.success() {
             return None;
         }
@@ -2599,6 +2603,7 @@ controlling TTY is available for tmux.",
                 current_repository,
                 experimental_features,
                 terminal_config: None,
+                account_limits: account_limits_source(),
             })
         } else {
             // Local mode
@@ -2788,6 +2793,7 @@ controlling TTY is available for tmux.",
                 current_repository,
                 experimental_features,
                 terminal_config: None,
+                account_limits: account_limits_source(),
             })
         };
         deps
@@ -2884,6 +2890,8 @@ controlling TTY is available for tmux.",
             current_repository,
             experimental_features,
             terminal_config: None,
+            // Headless recording shows no dashboard.
+            account_limits: None,
         })
     }
 
@@ -2913,6 +2921,34 @@ controlling TTY is available for tmux.",
         )
         .await
     }
+}
+
+/// The dashboard's account limits source (milestone AL43;
+/// `specs/Account-Limits-Dashboard.md` § "TUI limits page"): the hub-view
+/// reader `ah account-limits` reads through
+/// ([`crate::credentials::hub_view::display_reader`]), the sort order kept
+/// in `tui-state.toml`. `None` (no "Limits" button) only when the
+/// configuration cannot be read, which is logged.
+fn account_limits_source() -> Option<ah_tui::account_limits::page::AccountLimitsSource> {
+    let reader = crate::config::load_config(None, None, None)
+        .and_then(|config| crate::credentials::commands::credentials_config_for(&config))
+        .and_then(|credentials| crate::credentials::hub_view::display_reader(&credentials));
+    let reader = match reader {
+        Ok(reader) => reader,
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "account limits: the limits page has no source");
+            return None;
+        }
+    };
+    let prefs: Arc<dyn ah_tui::account_limits::prefs::OrderPreference> =
+        match ah_tui::account_limits::prefs::TuiStateFile::for_user() {
+            Some(file) => Arc::new(file),
+            None => Arc::new(ah_tui::account_limits::prefs::MemoryOrder::default()),
+        };
+    Some(ah_tui::account_limits::page::AccountLimitsSource::new(
+        Arc::new(ah_tui::account_limits::HubAccountLimitsApi::new(reader)),
+        prefs,
+    ))
 }
 
 #[cfg(test)]
@@ -3031,8 +3067,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
-    #[cfg(unix)]
     use std::os::unix::io::FromRawFd;
 
     #[cfg(unix)]
@@ -3121,14 +3155,8 @@ if [[ " $* " == *" display-message "* ]]; then
   exit 0
 fi
 "#;
-        std::fs::write(&fake_tmux_bin, fake_tmux_script).expect("write fake tmux script");
-        #[cfg(unix)]
-        {
-            let mut perms =
-                std::fs::metadata(&fake_tmux_bin).expect("fake tmux metadata").permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&fake_tmux_bin, perms).expect("set fake tmux permissions");
-        }
+        ah_test_process_tree::write_executable(&fake_tmux_bin, fake_tmux_script)
+            .expect("write fake tmux script");
 
         let path_with_fake_tmux = match std::env::var("PATH") {
             Ok(existing_path) => format!("{}:{}", fake_tmux_dir.display(), existing_path),
@@ -3226,11 +3254,8 @@ fi
 exit 0
 "#
         );
-        std::fs::write(&tmux_path, script).expect("write fake tmux version script");
-        let mut perms =
-            std::fs::metadata(&tmux_path).expect("fake tmux version metadata").permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&tmux_path, perms).expect("set fake tmux version permissions");
+        ah_test_process_tree::write_executable(&tmux_path, script)
+            .expect("write fake tmux version script");
         tmux_path
     }
 

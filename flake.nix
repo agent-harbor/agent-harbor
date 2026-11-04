@@ -69,6 +69,7 @@
         ./nix/vm-recipes
         ./nix/devshell.nix
         ./nix/editor-plugins.nix
+        ./nix/git-hook-install-checks.nix
         ./nix/nixos-modules.nix
         ./nix/sc27-base-images.nix
         ./nix/sc28-devcontainer-images.nix

@@ -1463,6 +1463,7 @@ mod tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            allowed_tools: None,
         };
 
         let session_ids = store.create_session(&request).await.unwrap();

@@ -41,15 +41,17 @@
 //! pointer to who found it. Whose *queue* the event lands in is a separate
 //! question, answered by `crate::session_progress::resolve_recipient_session`
 //! exactly as it is for `session.finished`: an enclosing session wins, named by
-//! `AH_SUPERVISOR_SESSION_ID` when a launcher displaced it and by
-//! `AH_SESSION_ID` otherwise.
+//! `AH_NOTIFY_SESSION_ID` (deprecated alias `AH_SUPERVISOR_SESSION_ID`) when a
+//! launcher displaced it and by `AH_SESSION_ID` otherwise. It is never the
+//! launch's direct parent (`AH_PARENT_SESSION_ID`), which for a reviewer is a
+//! review-run node no monitor reads.
 //!
 //! In the ordinary single-level case (an agent in its own session files an
 //! issue and its own monitor is attached) the two coincide, which is why
 //! `--session` defaults to `AH_SESSION_ID`. Inside a launched sub-session they
 //! separate exactly as they should: `AH_SESSION_ID` is the recording id of the
 //! sub-session that found the defect, so it is the right **confirming**
-//! session, while `AH_SUPERVISOR_SESSION_ID` is the agent waiting on it, so it
+//! session, while `AH_NOTIFY_SESSION_ID` is the agent waiting on it, so it
 //! is the right **recipient**. Neither has to be supplied by hand.
 //!
 //! ## Two routes to the supervisor, and which one is live
@@ -99,7 +101,7 @@ use anyhow::{Context, Result, bail};
 use clap::{ArgGroup, Args, Subcommand};
 
 use crate::session_progress::{
-    ENV_SESSION_ID, ENV_SUPERVISOR_DAEMON_DB_PATH, ENV_SUPERVISOR_SESSION_ID, ProgressChannel,
+    ENV_NOTIFY_SESSION_ID, ENV_SESSION_ID, ENV_SUPERVISOR_DAEMON_DB_PATH, ProgressChannel,
 };
 use crate::supervisor_notify::ENV_SUPERVISOR_NOTIFY_SOCKET;
 
@@ -349,7 +351,7 @@ impl ConfirmedArgs {
                 "confirmed {} at {} — but nothing was published: no notification queue was \
                  reachable. Either route will do: an append-only endpoint \
                  ({ENV_SUPERVISOR_NOTIFY_SOCKET}, which is what a sandboxed sub-session gets), \
-                 or a recipient session ({ENV_SUPERVISOR_SESSION_ID}, else {ENV_SESSION_ID}, \
+                 or a recipient session ({ENV_NOTIFY_SESSION_ID}, else {ENV_SESSION_ID}, \
                  else a session this command registered) AND the daemon database holding it \
                  ({ENV_SUPERVISOR_DAEMON_DB_PATH}, else this machine's); the session_progress \
                  log line names the one that was missing",
@@ -453,7 +455,7 @@ impl WithdrawnArgs {
                 "nothing to withdraw: no notification queue was reachable, so none holds the \
                  confirmation. Either route will do: an append-only endpoint \
                  ({ENV_SUPERVISOR_NOTIFY_SOCKET}, which is what a sandboxed sub-session gets), \
-                 or a recipient session ({ENV_SUPERVISOR_SESSION_ID}, else {ENV_SESSION_ID}, \
+                 or a recipient session ({ENV_NOTIFY_SESSION_ID}, else {ENV_SESSION_ID}, \
                  else a session this command registered) AND the daemon database holding it \
                  ({ENV_SUPERVISOR_DAEMON_DB_PATH}, else this machine's); the session_progress \
                  log line names the one that was missing"

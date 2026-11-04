@@ -607,6 +607,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn wsl_image_inventory_and_probe_propagate_path_errors() {
         use std::io::Write as _;
 
@@ -654,6 +655,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_wsl_list_quiet_strips_nulls() {
         let raw = b"U\0b\0u\0n\0t\0u\0\n\0r\0e\0p\0r\0o\0-\0a\0\n\0";
         let names = parse_wsl_list_quiet(raw);
@@ -661,12 +663,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_wsl_list_quiet_empty() {
         assert!(parse_wsl_list_quiet(b"").is_empty());
         assert!(parse_wsl_list_quiet(b"\n\n").is_empty());
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_host_path_to_wsl_path_drive() {
         assert_eq!(
             host_path_to_wsl_path(Path::new("D:\\metacraft\\repo")),
@@ -679,17 +683,20 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_host_path_to_wsl_path_relative() {
         assert_eq!(host_path_to_wsl_path(Path::new("foo\\bar")), "foo/bar");
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_guest_posix_script_embedded() {
         assert!(GUEST_POSIX_SCRIPT.starts_with("#!/bin/sh"));
         assert!(GUEST_POSIX_SCRIPT.contains("install-trace-shim"));
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_wsl_orchestrator_constructs_on_any_host() {
         // The Nim backend compiles cleanly anywhere; methods raise on a
         // non-Windows host. The Rust backend mirrors this — `new()` always
@@ -701,12 +708,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_wsl_orchestrator_is_send_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<WslOrchestrator>();
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(not(target_os = "windows"))]
     fn test_wsl_methods_return_not_available_off_windows() {
         let o = WslOrchestrator::new();
@@ -732,6 +741,7 @@ mod tests {
 
     /// M30: verify the snapshot dir layout is rooted under the install root.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_wsl_snapshot_dir_layout() {
         let d = wsl_snapshot_dir("D:\\metacraft\\wsl-m69-posix-state", "ah-vm-wsl-123");
         let s = d.to_string_lossy().replace('/', "\\");
@@ -742,6 +752,7 @@ mod tests {
     /// M30: off-Windows the snapshot/restore methods short-circuit to
     /// NotAvailable rather than attempting wsl.exe.
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(not(target_os = "windows"))]
     fn test_wsl_snapshot_off_windows_not_available() {
         let o = WslOrchestrator::new();

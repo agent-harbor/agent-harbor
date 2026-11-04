@@ -879,11 +879,7 @@ mod tests {
         #[cfg(unix)]
         {
             let binary_path = dir.join(name);
-            std::fs::write(&binary_path, script_body).unwrap();
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&binary_path).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&binary_path, perms).unwrap();
+            ah_test_process_tree::write_executable(&binary_path, script_body).unwrap();
             binary_path
         }
         #[cfg(windows)]
@@ -1199,14 +1195,10 @@ mod tests {
         let binary_path = temp.path().join("fake-acp-agent-model");
 
         // Lightweight script returning version string
-        std::fs::write(&binary_path, "#!/bin/sh\necho 0.1.0\n").unwrap();
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&binary_path).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&binary_path, perms).unwrap();
-        }
+        ah_test_process_tree::write_executable(&binary_path, "#!/bin/sh\necho 0.1.0\n").unwrap();
+        #[cfg(not(unix))]
+        std::fs::write(&binary_path, "#!/bin/sh\necho 0.1.0\n").unwrap();
 
         let agent = AcpAgent::with_binary(&binary_path);
         let config = AgentLaunchConfig::new(temp.path())

@@ -1,0 +1,78 @@
+{
+  "definition": {
+    "body": {
+      "id": "s",
+      "kind": "sequence",
+      "steps": [
+        {
+          "extension": "acme.x",
+          "id": "e",
+          "kind": "extension",
+          "version": "1"
+        }
+      ]
+    },
+    "id": "w",
+    "schemaVersion": 1
+  },
+  "description": "A layout may name only the definition's nodes and collapse only nodes with a body.",
+  "expect": {
+    "canonical": "{\"body\":{\"id\":\"s\",\"kind\":\"sequence\",\"steps\":[{\"extension\":\"acme.x\",\"id\":\"e\",\"kind\":\"extension\",\"payload\":null,\"version\":\"1\"}]},\"id\":\"w\",\"policies\":{\"resources\":{}},\"schemaVersion\":1}",
+    "diagnostics": [],
+    "digest": "sha256:bba7ca82135fb090c6d0e960cab4a9aae7fee7598feaf8fd52be75ff534dbbab",
+    "layoutDiagnostics": [
+      {
+        "code": "layout_invalid",
+        "field": "nodes.ghost"
+      },
+      {
+        "code": "malformed",
+        "field": "nodes.e.x"
+      },
+      {
+        "code": "malformed",
+        "field": "nodes.e.z"
+      },
+      {
+        "code": "layout_invalid",
+        "field": "collapsed[0]"
+      },
+      {
+        "code": "layout_invalid",
+        "field": "collapsed[1]"
+      },
+      {
+        "code": "malformed",
+        "field": "collapsed[3]"
+      },
+      {
+        "code": "malformed",
+        "field": "zoom"
+      }
+    ]
+  },
+  "layout": {
+    "collapsed": [
+      "e",
+      "nobody",
+      "s",
+      "s"
+    ],
+    "nodes": {
+      "e": {
+        "x": "left",
+        "y": 0,
+        "z": 1
+      },
+      "ghost": {
+        "x": 0,
+        "y": 0
+      },
+      "s": {
+        "x": 1,
+        "y": 2
+      }
+    },
+    "zoom": 2
+  }
+}

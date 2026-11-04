@@ -458,6 +458,7 @@ mod tests {
 
     /// Test that CgroupCapabilities default is all false.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_cgroup_capabilities_default() {
         let caps = CgroupCapabilities::default();
         assert!(!caps.cgroup_v2_available);
@@ -471,6 +472,7 @@ mod tests {
 
     /// Test has_full_containment requires all critical features.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_cgroup_capabilities_full_containment() {
         let caps = CgroupCapabilities {
             cgroup_v2_available: true,
@@ -496,6 +498,7 @@ mod tests {
 
     /// Test has_partial_containment requirements.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_cgroup_capabilities_partial_containment() {
         let caps = CgroupCapabilities {
             cgroup_v2_available: true,
@@ -521,6 +524,7 @@ mod tests {
 
     /// Test cgroup_v2_available with non-existent path.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_cgroup_v2_available_nonexistent() {
         let path = Path::new("/nonexistent/cgroup/path");
         assert!(!cgroup_v2_available(path));
@@ -528,6 +532,7 @@ mod tests {
 
     /// Test cgroup_v2_writable with non-existent path.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_cgroup_v2_writable_nonexistent() {
         let root = Path::new("/nonexistent/cgroup/path");
         let test = Path::new("/nonexistent/cgroup/path/test");
@@ -536,6 +541,7 @@ mod tests {
 
     /// Test freeze detection on non-existent path.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_cgroup_freeze_available_nonexistent() {
         let path = Path::new("/nonexistent/cgroup/path");
         assert!(!cgroup_freeze_available(path));
@@ -543,6 +549,7 @@ mod tests {
 
     /// Test kill detection on non-existent path.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_cgroup_kill_available_nonexistent() {
         let path = Path::new("/nonexistent/cgroup/path");
         assert!(!cgroup_kill_available(path));
@@ -551,6 +558,7 @@ mod tests {
     /// Integration test for cgroup v2 detection.
     /// This test is ignored by default as it requires actual cgroup v2 support.
     #[test]
+    #[serial_test::parallel(process_state)]
     #[ignore]
     fn test_cgroup_v2_detection_integration() {
         let root = Path::new(CGROUP_ROOT);
@@ -570,6 +578,7 @@ mod tests {
     /// This test is ignored by default as it requires actual cgroup v2 support
     /// and typically root privileges.
     #[test]
+    #[serial_test::parallel(process_state)]
     #[ignore]
     fn test_detect_capabilities_integration() {
         let root = Path::new(CGROUP_ROOT);
@@ -595,6 +604,7 @@ mod tests {
     /// a test process, and the duplicate then ran the rest of that test and
     /// removed the temporary directory the original was still using.)
     #[test]
+    #[serial_test::parallel(process_state)]
     fn the_clone3_probe_does_not_fork_its_caller() {
         use std::io::Write as _;
 

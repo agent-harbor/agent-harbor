@@ -31,6 +31,20 @@ ureq = { workspace = true }
 which = { workspace = true }
 
 [dev-dependencies]
+# The resumed-session cell's cleanup guard destroys a resume branch the server
+# did not remove through the snapshots daemon's exact-identity delete, the call
+# the server's own resume cleanup makes.
+ah-fs-snapshots = { workspace = true, features = ["zfs"] }
+# The private daemon reaches this checkout's snapshots daemon through the socket
+# the test process resolves (the hermetic HOME hides the default one).
+ah-fs-snapshots-daemon = { workspace = true }
 ah-scenario-format = { workspace = true }
+# The resumed-session cell runs its session in a workspace on the shared ZFS test
+# dataset: resuming forks the session's workspace copy-on-write, which the git
+# provider of an ordinary directory does not do.
+fs-snapshots-test-harness = { workspace = true, features = ["zfs"] }
+# Enabled-Practices EP2 reads the prompt snapshot each session recorded in the
+# private daemon's own SQLite database (`session_prompt_snapshots`).
+rusqlite = { workspace = true }
 sysinfo = { workspace = true }
 uuid = { workspace = true }

@@ -1,0 +1,118 @@
+#+TITLE: No command renders a live session's own screen, so no investigation can see one
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-30
+  :observed_in: agent-harbor @ 1e502076b
+  :area: crates/ah-background-proc/src/control.rs, crates/ah-cli/src/agent/background.rs, crates/ah-tui/src/replay.rs, specs/Halt-Discovery.md
+  :END:
+
+* Observed
+
+  There is no command, flag or endpoint that renders the screen of a **running**
+  Agent Harbor session.
+
+  `ah agent pty-snapshot` is the command whose name suggests it. It does not: it
+  takes a =COMMAND_ID= — "the command id the `[AH-ANTI-HALT]` block printed, or
+  a unique prefix of it" (`ControlOp::PtySnapshot` in
+  `crates/ah-background-proc/src/control.rs`) — and resolves it against the
+  recorder's `BackgroundProcessManager`, which owns the session's **backgrounded
+  commands**. What it returns is the terminal of one taken-over command, and a
+  session that has backgrounded nothing has no id to pass it. The CLI argument
+  is that positional =COMMAND_ID= (`crates/ah-cli/src/agent/background.rs`), and
+  `specs/Agent-Anti-Halting.md` § "Process Timeout Delivery and Periodic
+  Backoff" uses the command-scoped spelling throughout, beside
+  `ah agent send-keys <id>` and `ah agent kill <id>`. That is the command
+  working as specified; it is simply not a session-screen command.
+
+  The nearest thing is `ah agent replay <file.ahr> --fast`
+  (`crates/ah-tui/src/replay.rs`, `fast_replay`), which folds a recording's PTY
+  `Data` and `Resize` events into an `ah_recorder::TerminalState` and prints the
+  resulting screen. It renders the screen **as of the recording on disk**, not
+  as of now.
+
+  How this was found, and what is already fixed: `specs/Halt-Discovery.md`
+  § "Investigation of silent sessions" → "What it can see" used to name
+  `ah agent pty-snapshot` for "a snapshot of its terminal screen", which that
+  command cannot produce. H4 (`1e502076b`) replaced that parenthetical with the
+  replay path and implemented the investigation against it, so the spec and the
+  code now agree and the mismatch itself is closed. What survives is the gap the
+  mismatch was pointing at, recorded here so it is not lost with the wording:
+  **the capability the spec originally asked for does not exist.**
+
+* Expected
+
+  A reader — an investigating agent, or a person at the dashboard — should be
+  able to ask what a running session is sitting on right now.
+
+  The replay path answers a *weaker* question, and for the silence investigation
+  that is the right trade rather than a shortfall: the recording is a file the
+  investigator may read, while the live session's recorder is a process it must
+  not reach. `specs/Halt-Discovery.md` § "Investigation of silent sessions" is
+  explicit — "It cannot send input to the stalled session, resume it or end it"
+  — and the control-plane and background-process gates this same commit adds
+  enforce it. So the investigation is not blocked on this.
+
+  What the gap costs is freshness, and it is bounded by a second fact: the
+  recorder flushes PTY output to the AHR as it arrives, so for a session that has
+  been silent for the detector's threshold (15 minutes by default) the replayed
+  screen *is* the current screen. The gap bites for a session that is still
+  producing output, which is exactly the session nobody is investigating.
+
+* Evidence
+
+  `ControlOp` is the recorder control endpoint's whole vocabulary — four
+  operations, and the only screen among them is a command's:
+
+  #+begin_src rust
+  /// The current screen of one of them (`ah agent pty-snapshot`).
+  PtySnapshot {
+      /// The command id the `[AH-ANTI-HALT]` block printed, or a unique
+      /// prefix of it.
+      id: String,
+      /// The most lines of screen to return.
+      max_lines: usize,
+  },
+  #+end_src
+
+  and the module header above it: "the **recorder control endpoint**: how
+  `ah agent pty-snapshot|send-keys|kill|list-background` … reach the
+  `BackgroundProcessManager` that owns a session's taken-over commands."
+
+  Measured at `1e502076b`: `rg -n 'pty.?snapshot' --type rust` finds no caller
+  that resolves a session id rather than a command id, and
+  `ah_background_proc::control::ControlOp::name` enumerates exactly
+  `list-background`, `pty-snapshot`, `send-keys` and `kill`.
+
+  The spec no longer asks for the missing capability:
+  `specs/Halt-Discovery.md` § "Investigation of silent sessions" now names
+  `ah agent replay <ahr> --fast` and says the screen is rendered from the
+  session's recording.
+
+* Suggested direction
+
+  Not a fix to H4, and not urgent: the silence investigation is served by the
+  replay path, and the reasoning above says why that is the better boundary for
+  *it*.
+
+  If a live session screen is wanted — the plausible caller is the dashboard,
+  not an investigation — it is a new operation on the recorder control endpoint
+  (the recorder already holds the session's `TerminalState`), and it must be
+  classified against `ControlOp::steers` when it is added. That classification
+  is now a compile-time obligation rather than a review one: `steers` is an
+  exhaustive `match`, so a new operation does not build until someone decides
+  whether a sandboxed peer may have it. A screen read should be readable, by the
+  same argument that keeps `pty-snapshot` and `list-background` answerable.
+
+  Whoever adds it should also reconsider the command's name: two operations
+  called "snapshot" differing only in what they are scoped to is how this issue
+  started.
+
+* Related
+
+  `specs/Halt-Discovery.md` § "Investigation of silent sessions";
+  `milestones/2026-10-23-Halt-Discovery.milestones.org` H4;
+  `specs/Agent-Anti-Halting.md` § "Interactive Process Background Management",
+  which is where `pty-snapshot` is specified and where it does mean what it
+  says.

@@ -69,3 +69,38 @@ fn test_ansi_frame_clipped_to_box() {
         "the composited box should contain some of the frame content"
     );
 }
+
+/// Each text attribute a frame draws with (bold, dim, italic, underline,
+/// reverse) lands on its own cells, and plain text carries none of them
+/// (issues/2026-11-03-the-session-viewer-drops-the-dim-attribute-so-claude-codes-suggestions-look-typed.org).
+#[test]
+fn test_ansi_frame_keeps_each_text_attribute() {
+    use ah_plugin_protocol::compositor::composite_ansi_into_rect;
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    use ratatui::style::{Color, Modifier};
+
+    let ansi = b"\x1b[1mB\x1b[0m\x1b[2mD\x1b[0m\x1b[3mI\x1b[0m\x1b[4mU\x1b[0m\x1b[7mR\x1b[0mP";
+    let area = Rect::new(0, 0, 8, 1);
+    let mut buf = Buffer::empty(area);
+    composite_ansi_into_rect(ansi, area, &mut buf, Color::Reset);
+
+    let all = Modifier::BOLD
+        | Modifier::DIM
+        | Modifier::ITALIC
+        | Modifier::UNDERLINED
+        | Modifier::REVERSED;
+    let expected = [
+        ("B", Modifier::BOLD),
+        ("D", Modifier::DIM),
+        ("I", Modifier::ITALIC),
+        ("U", Modifier::UNDERLINED),
+        ("R", Modifier::REVERSED),
+        ("P", Modifier::empty()),
+    ];
+    for (col, (symbol, modifier)) in expected.into_iter().enumerate() {
+        let cell = &buf[(col as u16, 0)];
+        assert_eq!(cell.symbol(), symbol, "col {col}");
+        assert_eq!(cell.modifier & all, modifier, "attributes of {symbol:?}");
+    }
+}

@@ -17,8 +17,9 @@ use ah_macos_keychain::{ItemAccess, Keychain, KeychainError};
 use zeroize::Zeroizing;
 
 use crate::{
-    CA_KEY_LABEL, CA_KEY_SERVICE, CaKeyStore, CaKeyStoreError, CustodyPlatform,
-    FIX_PROXY_TRUST_COMMAND, KeyAccess, KeystoreInteraction, bounded, confirm_read_back,
+    BuildPartition, CA_KEY_LABEL, CA_KEY_SERVICE, CaKeyStore, CaKeyStoreError, CustodyPlatform,
+    FIX_PROXY_TRUST_COMMAND, KeyAccess, KeystoreInteraction, ListedApplication, bounded,
+    confirm_read_back,
 };
 
 /// A [`CaKeyStore`] in the login keychain, or (tests) in a keychain file.
@@ -63,52 +64,104 @@ impl MacKeychainCaKeyStore {
         }
     }
 
+    /// The key of `fingerprint`: its item, or the staged copy that an
+    /// interrupted [`Self::put_now`] left as the only one.
     fn get_now(&self, fingerprint: &str) -> Result<Option<Zeroizing<String>>, CaKeyStoreError> {
-        let secret = self
-            .keychain()?
-            .find_generic_password(CA_KEY_SERVICE, fingerprint)
-            .map_err(|error| map_error(&error))?;
-        secret
-            .map(|bytes| {
-                std::str::from_utf8(&bytes)
-                    .map(|text| Zeroizing::new(text.to_string()))
-                    .map_err(|_| CaKeyStoreError::Failed {
-                        store: STORE,
-                        reason: "the stored proxy CA key is not PEM text".to_string(),
-                    })
-            })
-            .transpose()
+        let keychain = self.keychain()?;
+        match read_account(&keychain, fingerprint)? {
+            Some(key) => Ok(Some(key)),
+            None => read_account(&keychain, &staged_account(fingerprint)),
+        }
     }
 
+    /// Store `key_pem` as `fingerprint`'s item, with this store's access
+    /// list, replacing any item there.
+    ///
+    /// The Keychain has no atomic replace: an update keeps the old access
+    /// list, and the point of storing is a correct one, so the item is
+    /// deleted and added again. A copy is staged first, under a second
+    /// account with the same access list ([`crate::STAGED_ACCOUNT_SUFFIX`]),
+    /// so an interruption between the delete and the add leaves a readable
+    /// key ([`Self::get_now`] falls back to it) instead of none. The staged
+    /// copy is removed once the item reads back, and kept if the item may be
+    /// gone. Only this store's binaries are on either item's access list, so
+    /// staging widens nobody's access (RLP-AREQ3).
     fn put_now(&self, fingerprint: &str, key_pem: &str) -> Result<(), CaKeyStoreError> {
         let keychain = self.keychain()?;
-        // Replace rather than update: an update keeps the old access list,
-        // and the point of storing is a correct one.
+        let staged = staged_account(fingerprint);
+        // A staged copy left by an earlier interrupted call: replaced.
         keychain
-            .delete_generic_password(CA_KEY_SERVICE, fingerprint)
+            .delete_generic_password(CA_KEY_SERVICE, &staged)
             .map_err(|error| map_error(&error))?;
         keychain
             .add_generic_password(
                 CA_KEY_SERVICE,
-                fingerprint,
+                &staged,
                 CA_KEY_LABEL,
                 key_pem.as_bytes(),
                 &self.trusted_apps,
             )
             .map_err(|error| map_error(&error))?;
-        confirm_read_back(STORE, self.get_now(fingerprint)?, key_pem)
+        confirm_read_back(STORE, read_account(&keychain, &staged)?, key_pem)?;
+        let replaced = keychain
+            .delete_generic_password(CA_KEY_SERVICE, fingerprint)
+            .map_err(|error| map_error(&error))
+            .and_then(|_| {
+                keychain
+                    .add_generic_password(
+                        CA_KEY_SERVICE,
+                        fingerprint,
+                        CA_KEY_LABEL,
+                        key_pem.as_bytes(),
+                        &self.trusted_apps,
+                    )
+                    .map_err(|error| map_error(&error))
+            })
+            .and_then(|()| {
+                confirm_read_back(STORE, read_account(&keychain, fingerprint)?, key_pem)
+            });
+        // The staged copy goes once the item is known to be there (replaced,
+        // or never deleted because the delete was refused); otherwise it may
+        // be the only copy of the key, and stays.
+        let item_there = replaced.is_ok()
+            || matches!(
+                keychain.generic_password_access(CA_KEY_SERVICE, fingerprint, &[]),
+                Ok(Some(_))
+            );
+        if item_there {
+            let _ = keychain.delete_generic_password(CA_KEY_SERVICE, &staged);
+        }
+        replaced
     }
 
     fn remove_now(&self, fingerprint: &str) -> Result<bool, CaKeyStoreError> {
-        self.keychain()?
+        let keychain = self.keychain()?;
+        let removed = keychain
             .delete_generic_password(CA_KEY_SERVICE, fingerprint)
-            .map_err(|error| map_error(&error))
+            .map_err(|error| map_error(&error))?;
+        let staged = keychain
+            .delete_generic_password(CA_KEY_SERVICE, &staged_account(fingerprint))
+            .map_err(|error| map_error(&error))?;
+        Ok(removed || staged)
     }
 
+    /// The access list of `fingerprint`'s item, or of its staged copy when
+    /// only that is left.
     fn access_now(&self, fingerprint: &str) -> Result<Option<ItemAccess>, CaKeyStoreError> {
-        self.keychain()?
-            .generic_password_access(CA_KEY_SERVICE, fingerprint)
-            .map_err(|error| map_error(&error))
+        let keychain = self.keychain()?;
+        match keychain
+            .generic_password_access(CA_KEY_SERVICE, fingerprint, &self.trusted_apps)
+            .map_err(|error| map_error(&error))?
+        {
+            Some(access) => Ok(Some(access)),
+            None => keychain
+                .generic_password_access(
+                    CA_KEY_SERVICE,
+                    &staged_account(fingerprint),
+                    &self.trusted_apps,
+                )
+                .map_err(|error| map_error(&error)),
+        }
     }
 
     fn run<T, F>(&self, call: F) -> Result<T, CaKeyStoreError>
@@ -119,6 +172,31 @@ impl MacKeychainCaKeyStore {
         let this = self.clone();
         bounded(STORE, self.interaction, move || call(this))
     }
+}
+
+/// The account of `fingerprint`'s staged copy ([`MacKeychainCaKeyStore::put_now`]).
+fn staged_account(fingerprint: &str) -> String {
+    format!("{fingerprint}{}", crate::STAGED_ACCOUNT_SUFFIX)
+}
+
+/// The secret of the CA key item under `account`, as PEM text.
+fn read_account(
+    keychain: &Keychain,
+    account: &str,
+) -> Result<Option<Zeroizing<String>>, CaKeyStoreError> {
+    let secret = keychain
+        .find_generic_password(CA_KEY_SERVICE, account)
+        .map_err(|error| map_error(&error))?;
+    secret
+        .map(|bytes| {
+            std::str::from_utf8(&bytes)
+                .map(|text| Zeroizing::new(text.to_string()))
+                .map_err(|_| CaKeyStoreError::Failed {
+                    store: STORE,
+                    reason: "the stored proxy CA key is not PEM text".to_string(),
+                })
+        })
+        .transpose()
 }
 
 const STORE: &str = CustodyPlatform::MacOs.store_name();
@@ -179,8 +257,26 @@ impl CaKeyStore for MacKeychainCaKeyStore {
             None => Ok(KeyAccess::Restricted),
             Some(ItemAccess::AnyApplication) => Ok(KeyAccess::AnyApplication),
             Some(ItemAccess::TrustedApplications(listed)) => {
-                Ok(KeyAccess::compare(&expected, &listed))
+                // Matched as the Keychain matches: by path, or by the
+                // entry's code requirement (a team-signed build's entry
+                // admits the team's later builds at their new paths).
+                let listed: Vec<ListedApplication> = listed
+                    .into_iter()
+                    .map(|app| ListedApplication {
+                        path: app.path,
+                        admits: app.admits,
+                    })
+                    .collect();
+                Ok(KeyAccess::compare_listed(&expected, &listed))
             }
+        }
+    }
+
+    fn build_partition(&self) -> BuildPartition {
+        match ah_macos_keychain::own_keychain_team() {
+            Ok(Some(team)) => BuildPartition::Team(team),
+            Ok(None) => BuildPartition::ThisBuildOnly,
+            Err(error) => BuildPartition::Unknown(error.to_string()),
         }
     }
 }
@@ -247,6 +343,50 @@ mod tests {
         assert_eq!(
             store.get(&fingerprint).expect("get").expect("present").as_str(),
             "second"
+        );
+        assert!(store.remove(&fingerprint).expect("remove"));
+        assert!(!store.contains(&fingerprint).expect("contains"));
+    }
+
+    /// A replace interrupted between deleting the item and adding it again
+    /// leaves only the staged copy: the key is still read, and the next
+    /// `put` finishes and removes the copy.
+    #[test]
+    fn an_interrupted_replace_leaves_the_key_readable_from_its_staged_copy() {
+        let temp = TempKeychain::new();
+        let store = MacKeychainCaKeyStore::at_path(
+            temp.path.clone(),
+            vec![this_binary()],
+            KeystoreInteraction::NotAllowed,
+        );
+        let fingerprint = "cd".repeat(32);
+        let keychain = temp.keychain.as_ref().expect("keychain");
+        // The state an interruption leaves: the staged copy alone.
+        keychain
+            .add_generic_password(
+                CA_KEY_SERVICE,
+                &staged_account(&fingerprint),
+                CA_KEY_LABEL,
+                b"KEY",
+                &[this_binary()],
+            )
+            .expect("add the staged copy");
+        assert!(store.contains(&fingerprint).expect("contains"));
+        assert_eq!(
+            store.get(&fingerprint).expect("get").expect("present").as_str(),
+            "KEY"
+        );
+        store.put(&fingerprint, "KEY").expect("finish the replace");
+        assert!(
+            keychain
+                .generic_password_access(CA_KEY_SERVICE, &staged_account(&fingerprint), &[])
+                .expect("access")
+                .is_none(),
+            "the staged copy is removed"
+        );
+        assert_eq!(
+            store.get(&fingerprint).expect("get").expect("present").as_str(),
+            "KEY"
         );
         assert!(store.remove(&fingerprint).expect("remove"));
         assert!(!store.contains(&fingerprint).expect("contains"));

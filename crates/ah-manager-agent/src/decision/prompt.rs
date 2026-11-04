@@ -232,6 +232,7 @@ impl PromptAssembler {
                 "SPEC_ROOT",
                 shared.spec_root.clone().unwrap_or_else(|| empty.clone()),
             ),
+            ("MANAGER_JOURNAL_DIR", ".ah/manager-journal".to_string()),
         ];
 
         let mut out = template.to_string();
@@ -325,6 +326,24 @@ impl PromptAssembler {
             (
                 "SPEC_ROOT",
                 context.spec_root.clone().unwrap_or_else(|| empty.clone()),
+            ),
+            (
+                "MANAGER_JOURNAL_DIR",
+                context
+                    .manager_journal_dir
+                    .clone()
+                    .unwrap_or_else(|| ".ah/manager-journal".to_string()),
+            ),
+            (
+                "OPERATOR_RESPONSE_LATENCY",
+                context
+                    .operator_response_latency
+                    .clone()
+                    .unwrap_or_else(|| "(not measured)".to_string()),
+            ),
+            (
+                "CONCURRENT_USER_SESSIONS",
+                context.concurrent_user_sessions.unwrap_or(1).to_string(),
             ),
             (
                 "PROJECT_SUMMARY",

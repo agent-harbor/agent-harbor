@@ -199,8 +199,18 @@ pub enum DestroyOutcome {
 pub enum ProviderHealth {
     /// The substrate control plane is healthy.
     Ok,
-    /// The control plane is impaired (e.g. FSKit descriptor exhaustion).
+    /// The control plane is installed but impaired (e.g. FSKit descriptor
+    /// exhaustion, a ZFS probe that fails for lack of permission).
     Degraded(String),
+    /// The substrate's control plane is not installed on this host at all
+    /// (e.g. no `zfs` executable on `PATH`); the reason says what is missing.
+    ///
+    /// Distinct from [`Self::Degraded`] because an absent substrate is the
+    /// normal state of most hosts for most providers: the reaper skips such a
+    /// provider quietly while the ledger holds no active intent for it, and
+    /// handles it exactly as `Degraded` once it does
+    /// (`specs/Task-Resource-Management.md` §5).
+    Unavailable(String),
 }
 
 /// The outcome of a [`ResourceProvider::recover`] escalation.
@@ -329,6 +339,18 @@ pub trait CommandRunner: Send + Sync {
     fn async_command(&self, _program: &str, _args: &[&str]) -> Option<tokio::process::Command> {
         None
     }
+
+    /// Whether `program` can be run at all on this host, i.e. whether
+    /// [`Self::run`] would find it rather than fail to spawn it.
+    ///
+    /// A provider's `health()` asks this before probing its control plane, so
+    /// it can tell a substrate that is not installed
+    /// ([`ProviderHealth::Unavailable`]) from one that is installed but
+    /// failing ([`ProviderHealth::Degraded`]). `true` (the default) suits an
+    /// in-memory fake, which answers every program it is given.
+    fn program_available(&self, _program: &str) -> bool {
+        true
+    }
 }
 
 /// The captured outcome of a [`CommandRunner::run`] call.
@@ -381,6 +403,13 @@ impl CommandRunner for SystemCommandRunner {
         let mut command = tokio::process::Command::new(program);
         command.args(args);
         Some(command)
+    }
+
+    /// Resolves `program` the way [`std::process::Command`] does for a bare
+    /// name: a search of `PATH` for an executable file
+    /// (<https://docs.rs/which/latest/which/fn.which.html>).
+    fn program_available(&self, program: &str) -> bool {
+        which::which(program).is_ok()
     }
 }
 
@@ -713,6 +742,15 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The production runner resolves programs on `PATH`: a name nothing
+    /// provides is unavailable, one every Unix host has is available.
+    #[test]
+    fn system_runner_program_available_follows_path() {
+        assert!(!SystemCommandRunner.program_available("ah-no-such-program-0f3c9d"));
+        #[cfg(unix)]
+        assert!(SystemCommandRunner.program_available("sh"));
     }
 
     fn test_log(name: &str) -> std::path::PathBuf {

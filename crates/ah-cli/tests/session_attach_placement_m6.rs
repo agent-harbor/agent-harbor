@@ -64,6 +64,8 @@
 mod attach_quic_harness;
 #[path = "common/fleet_connect_harness.rs"]
 mod fleet_connect_harness;
+#[path = "common/private_tmux.rs"]
+mod private_tmux;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -454,7 +456,8 @@ struct TmuxPane {
 }
 
 /// A tmux server on its own socket under its own `TMUX_TMPDIR`, started with
-/// the user's environment. Killed on drop; nothing else is ever addressed.
+/// the user's environment. Killed on drop, or by its owner watchdog when the
+/// test process dies; nothing else is ever addressed.
 struct TmuxServer {
     socket: String,
     tmpdir: PathBuf,
@@ -479,7 +482,10 @@ impl TmuxServer {
     ) -> Result<Self> {
         let tmpdir = root.join("tmux");
         std::fs::create_dir_all(&tmpdir)?;
-        let socket = format!("ah-m6-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        // A test socket name with the owner watchdog (`common/private_tmux.rs`):
+        // a killed test runs no `Drop`, and the daemonized server would
+        // outlive it.
+        let socket = private_tmux::test_socket_name("m6");
         let mut command = ah_mux::tmux::new_tmux_command();
         apply_env(&mut command, &user_env(user));
         command
@@ -489,6 +495,7 @@ impl TmuxServer {
             .args(["-L", &socket, "-f", "/dev/null"])
             .args(["new-session", "-d", "-s", "main", "-x", "200", "-y", "60"])
             .args(program)
+            .args(private_tmux::owner_watchdog_args())
             .stdin(Stdio::null());
         let output = command.output().context("start the private tmux server")?;
         log.record(format!(
@@ -1497,7 +1504,7 @@ fn zellij_answering_late(dir: &Path) -> Result<PathBuf> {
     // Flips on each listing: present means the next listing is answered empty.
     let empty_next = shell_words::quote(&dir.join("empty-next").to_string_lossy()).into_owned();
     let wrapper = dir.join("zellij");
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &wrapper,
         format!(
             "#!/bin/sh\n\
@@ -1514,11 +1521,6 @@ fn zellij_answering_late(dir: &Path) -> Result<PathBuf> {
         ),
     )
     .context("write the zellij wrapper")?;
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
-            .context("make the zellij wrapper executable")?;
-    }
     Ok(dir.to_path_buf())
 }
 

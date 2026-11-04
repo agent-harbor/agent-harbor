@@ -176,6 +176,10 @@ struct LaunchOptions {
     /// [`SLIRP_HOST_ADDR`]; empty (the default) keeps the host's loopback
     /// out of reach (see [`ProcessManager::with_host_loopback_ports`]).
     host_loopback_ports: Vec<u16>,
+    /// Destinations the workload may reach at these TCP ports only (see
+    /// [`ProcessManager::with_egress_port_restrictions`]); empty (the
+    /// default) narrows nothing.
+    egress_port_restrictions: Vec<std::net::SocketAddr>,
     /// The directory of the Agent Harbor daemon this launch belongs to (see
     /// [`ProcessManager::with_agent_harbor_daemon_dir`]); `None` resolves it
     /// from this process's environment.
@@ -633,6 +637,33 @@ fn build_host_loopback_nft_ruleset(ports: &[u16]) -> String {
     format!(
         "table inet ah_host_loopback {{\n  chain output {{\n    type filter hook output priority -10; policy accept;\n    ip daddr {SLIRP_HOST_ADDR} tcp dport {{ {ports} }} accept\n    ip daddr {SLIRP_HOST_ADDR} drop\n  }}\n}}\n"
     )
+}
+
+/// The nftables ruleset that narrows each address of `allowed` to the TCP
+/// ports listed with it: any other packet to that address (another port,
+/// UDP, ICMP) is dropped. Like [`build_host_loopback_nft_ruleset`], an
+/// `output` base chain of its own: it admits nothing by itself (its policy is
+/// `accept`, so the egress allowlist's chain still decides whether the
+/// address is reachable at all), it only removes the other ports of an
+/// address that chain admits whole.
+fn build_egress_port_restriction_nft_ruleset(allowed: &[std::net::SocketAddr]) -> String {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut ports: BTreeMap<std::net::IpAddr, BTreeSet<u16>> = BTreeMap::new();
+    for address in allowed {
+        ports.entry(address.ip()).or_default().insert(address.port());
+    }
+    let mut rules = String::from(
+        "table inet ah_egress_ports {\n  chain output {\n    type filter hook output priority -10; policy accept;\n",
+    );
+    for (ip, ports) in ports {
+        let family = if ip.is_ipv4() { "ip" } else { "ip6" };
+        let ports = ports.iter().map(u16::to_string).collect::<Vec<_>>().join(", ");
+        rules.push_str(&format!(
+            "    {family} daddr {ip} tcp dport {{ {ports} }} accept\n    {family} daddr {ip} drop\n"
+        ));
+    }
+    rules.push_str("  }\n}\n");
+    rules
 }
 
 /// Build the nftables ruleset that enforces a per-host egress allowlist inside
@@ -1280,6 +1311,19 @@ impl ProcessManager {
         self
     }
 
+    /// Let the workload reach each of these addresses at the TCP ports listed
+    /// with it, and at no other port. The egress allowlist admits an address
+    /// whole ([`ProcessConfig::egress_allowlist_ips`]); this narrows an
+    /// address it admits to one service, so admitting, say, a remote LLM
+    /// proxy does not open every other service of the machine it runs on.
+    /// It admits nothing by itself. Only meaningful with
+    /// [`ProcessConfig::allow_internet`]; installing the narrowing firewall
+    /// fails the launch closed.
+    pub fn with_egress_port_restrictions(mut self, allowed: Vec<std::net::SocketAddr>) -> Self {
+        self.launch_options.egress_port_restrictions = allowed;
+        self
+    }
+
     /// Name the directory of the Agent Harbor daemon this launch belongs to:
     /// the one holding its database and its step-up factor file, whose
     /// sensitive entries the sandbox hides and whose factor file it protects
@@ -1329,6 +1373,22 @@ impl ProcessManager {
     pub fn with_launcher_lifecycle(mut self) -> Self {
         self.launch_options.die_with_parent = true;
         self.launch_options.forward_termination_signals = true;
+        self
+    }
+
+    /// Only the death half of [`Self::with_launcher_lifecycle`]: the setup
+    /// helper and the PID-namespace init get `PR_SET_PDEATHSIG(SIGKILL)`, so
+    /// the death of this process (even by `SIGKILL`) kills the init, and the
+    /// kernel then kills every process in the namespace — including ones that
+    /// left the init's session or process group. Termination signals are not
+    /// forwarded; the caller handles its own.
+    ///
+    /// `PR_SET_PDEATHSIG` fires when the *thread* that forked exits
+    /// (<https://man7.org/linux/man-pages/man2/pr_set_pdeathsig.2const.html>);
+    /// the launch forks and then waits on the same thread, which therefore
+    /// lives exactly as long as the sandbox does.
+    pub fn dying_with_parent(mut self) -> Self {
+        self.launch_options.die_with_parent = true;
         self
     }
 
@@ -3718,6 +3778,20 @@ impl ProcessManager {
         self.load_nft_ruleset(&build_host_loopback_nft_ruleset(ports))
     }
 
+    /// Narrow each address of [`ProcessManager::with_egress_port_restrictions`]
+    /// to its ports. Nothing to do when none are named.
+    fn setup_egress_port_restriction_firewall(&self) -> Result<()> {
+        let allowed = &self.launch_options.egress_port_restrictions;
+        if allowed.is_empty() {
+            return Ok(());
+        }
+        info!(
+            ?allowed,
+            "Narrowing admitted egress addresses to their allowed ports"
+        );
+        self.load_nft_ruleset(&build_egress_port_restriction_nft_ruleset(allowed))
+    }
+
     /// Load an nftables ruleset via `nft -f -`, mapping a non-zero exit to a
     /// fail-closed error. Shared by the static (EX8) and dynamic (EX8b) paths.
     fn load_nft_ruleset(&self, ruleset: &str) -> Result<()> {
@@ -4008,20 +4082,45 @@ impl ProcessManager {
 
         debug!("Starting slirp4netns with args: {:?}", args);
 
-        let child = StdCommand::new("slirp4netns")
+        let mut command = StdCommand::new("slirp4netns");
+        command
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
-                error!("Failed to spawn slirp4netns: {}", e);
-                Error::Execution(format!(
-                    "Failed to spawn slirp4netns for internet access: {}. \
+            .stderr(Stdio::piped());
+        if self.launch_options.die_with_parent {
+            // slirp4netns is this launcher's child, not the namespace's, so the
+            // init's death does not end it, and only `reap` stops it on the
+            // normal path. A launcher that is killed would leave it running
+            // (found by `agent_start_owner_death_linux`): it dies with the
+            // launcher like the rest of the sandbox. The forking thread is the
+            // one that waits for the sandbox, so it lives as long as needed.
+            use std::os::unix::process::CommandExt as _;
+            // SAFETY: `getpid` is async-signal-safe.
+            let parent = unsafe { nix::libc::getpid() };
+            // SAFETY: only async-signal-safe calls between fork and exec.
+            unsafe {
+                command.pre_exec(move || {
+                    if nix::libc::prctl(nix::libc::PR_SET_PDEATHSIG, nix::libc::SIGKILL, 0, 0, 0)
+                        != 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if nix::libc::getppid() != parent {
+                        nix::libc::raise(nix::libc::SIGKILL);
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let child = command.spawn().map_err(|e| {
+            error!("Failed to spawn slirp4netns: {}", e);
+            Error::Execution(format!(
+                "Failed to spawn slirp4netns for internet access: {}. \
                      Make sure slirp4netns is installed (e.g., 'apt install slirp4netns')",
-                    e
-                ))
-            })?;
+                e
+            ))
+        })?;
 
         info!("slirp4netns started with PID {}", child.id());
         Ok(child)
@@ -4677,5 +4776,27 @@ mod network_preflight_tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("ip"), "not executable").unwrap();
         assert!(preflight_network_helpers(true, false, Some(dir.path().as_os_str())).is_err());
+    }
+}
+
+/// Decision Q93 of `specs/Remote-LLM-Proxy.md`: an address admitted for one
+/// service is narrowed to that service's ports, per address, in a chain of
+/// its own that admits nothing else.
+#[cfg(test)]
+mod egress_port_restriction_tests {
+    use super::build_egress_port_restriction_nft_ruleset;
+
+    #[test]
+    fn each_address_is_narrowed_to_its_own_ports() {
+        let ruleset = build_egress_port_restriction_nft_ruleset(&[
+            "192.0.2.10:18443".parse().expect("addr"),
+            "[2001:db8::10]:443".parse().expect("addr"),
+            "192.0.2.10:18444".parse().expect("addr"),
+            "198.51.100.7:443".parse().expect("addr"),
+        ]);
+        assert_eq!(
+            ruleset,
+            "table inet ah_egress_ports {\n  chain output {\n    type filter hook output priority -10; policy accept;\n    ip daddr 192.0.2.10 tcp dport { 18443, 18444 } accept\n    ip daddr 192.0.2.10 drop\n    ip daddr 198.51.100.7 tcp dport { 443 } accept\n    ip daddr 198.51.100.7 drop\n    ip6 daddr 2001:db8::10 tcp dport { 443 } accept\n    ip6 daddr 2001:db8::10 drop\n  }\n}\n"
+        );
     }
 }

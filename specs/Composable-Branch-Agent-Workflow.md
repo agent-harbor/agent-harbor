@@ -85,7 +85,9 @@ ah claude "prompt" --no-sandbox         # disable sandbox
 - AHR file is created automatically in the standard recordings directory
 - Session socket is set up for follower terminals
 - Command-trace shim is injected via LD_PRELOAD/DYLD_INSERT_LIBRARIES
-- PostToolUse hooks are installed for Claude Code (for snapshot triggers)
+- Turn-boundary hooks are installed for Claude Code (recorder notifications);
+  the PostToolUse snapshot hook only when continuous snapshots are opted into
+  ([FS-Snapshots-Overview.md § Continuous snapshots are opt-in](FS-Snapshots/FS-Snapshots-Overview.md#continuous-snapshots-are-opt-in))
 - The session viewer overlay is shown by default (toggle with F2) when there is
   a terminal to draw it on. A detached launch (`--detach`) never has one, and a
   launch with no terminal on stdin and no openable `/dev/tty` (cron, a service)
@@ -93,10 +95,12 @@ ah claude "prompt" --no-sandbox         # disable sandbox
 
 **Snapshot behavior:**
 
-- If `AH_SNAPSHOT_PROVIDER` is set (inside a branch), that provider is used
-- If not in a branch, auto-detection runs (`ah_fs_snapshots::provider_for`)
-- `--no-snapshots` disables snapshot creation entirely
-- `--fs-snapshots <PROVIDER>` overrides the provider
+- Continuous snapshots (one per file-changing tool call) are off unless the
+  launch names a provider with `--fs-snapshots <PROVIDER>` or the
+  `fs-snapshots` configuration key names one; `auto` and no flag mean off
+- When on, if `AH_SNAPSHOT_PROVIDER` is set (inside a branch), that provider is used
+- If not in a branch, the named provider is used
+- `--no-snapshots` and `--fs-snapshots disable` disable snapshot creation entirely
 
 ### `ah branch exec` — Execute in Branch
 
@@ -253,7 +257,11 @@ be accidentally deleted) but works for git-based workflows:
 
 ### Discovery Priority
 
-`ah agent fs snapshot` discovers its provider through this priority chain:
+`ah agent fs snapshot` first decides whether to take a snapshot at all
+(continuous snapshots are opt-in: its own `--fs-snapshots`, then the launch's
+`AH_CONTINUOUS_SNAPSHOTS`, then a provider context or configured provider; see
+[FS-Snapshots-Overview.md § Continuous snapshots are opt-in](FS-Snapshots/FS-Snapshots-Overview.md#continuous-snapshots-are-opt-in)),
+then discovers its provider through this priority chain:
 
 1. `--fs-snapshots <PROVIDER>` CLI flag (explicit override)
 2. `/.agentharborfs/context` virtual file (AgentHarborFS branch)

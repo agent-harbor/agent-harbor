@@ -557,6 +557,76 @@ impl AgentStatusArgs {
                     String::from_utf8_lossy(&e.by)
                 );
             }
+            SessionEvent::LlmTraffic(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] LLM_TRAFFIC: {} {} chunk {}/{}",
+                    timestamp,
+                    String::from_utf8_lossy(&e.exchange_id),
+                    String::from_utf8_lossy(&e.part),
+                    e.chunk_index + 1,
+                    e.chunk_count
+                );
+            }
+            SessionEvent::LlmTrafficCapReached(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] LLM_TRAFFIC_CAP_REACHED: {} of {} bytes captured",
+                    timestamp, e.captured_bytes, e.max_bytes
+                );
+            }
+            SessionEvent::ProxySilence(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] PROXY_SILENCE {}: {} after {} ms ({})",
+                    timestamp,
+                    String::from_utf8_lossy(&e.state),
+                    String::from_utf8_lossy(&e.class),
+                    e.silent_ms,
+                    String::from_utf8_lossy(&e.detail)
+                );
+            }
+            SessionEvent::SessionAwaitingInputKind(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!("[{}] AWAITING INPUT KIND: {:?}", timestamp, e.kind);
+            }
+            SessionEvent::SessionActivityObservation(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] {}: {}",
+                    timestamp,
+                    String::from_utf8_lossy(&e.name),
+                    String::from_utf8_lossy(&e.payload)
+                );
+            }
+            SessionEvent::InvestigationVerdict(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                let verdict = String::from_utf8_lossy(&e.verdict);
+                let mechanism = String::from_utf8_lossy(&e.mechanism);
+                let detector = String::from_utf8_lossy(&e.detector);
+                let missing = String::from_utf8_lossy(&e.missing_evidence);
+                let issue = String::from_utf8_lossy(&e.issue);
+                // Only the fields that carry something are printed: a
+                // `novel` verdict has no mechanism, and a verdict that filed
+                // nothing has no issue. Every one of them is from a closed
+                // vocabulary or a validated file name, so none needs
+                // `inert_text` framing.
+                let mut line = format!("[{timestamp}] INVESTIGATION_VERDICT {verdict}");
+                if !mechanism.is_empty() {
+                    line.push_str(&format!(":{mechanism}"));
+                }
+                if !detector.is_empty() {
+                    line.push_str(&format!(" (detector: {detector})"));
+                }
+                if !missing.is_empty() {
+                    line.push_str(&format!(" (missing: {missing})"));
+                }
+                if !issue.is_empty() {
+                    line.push_str(&format!(" (issue: {issue})"));
+                }
+                line.push_str(&format!(" after {} ms", e.duration_ms));
+                println!("{line}");
+            }
         }
     }
 }

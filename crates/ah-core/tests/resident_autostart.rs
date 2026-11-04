@@ -1071,3 +1071,73 @@ fn rendered_systemd_unit_documents_a_live_repository() {
         );
     }
 }
+
+/// The unit carries the spec's success exit statuses as one `SuccessExitStatus=`
+/// line in `[Service]`, and none when there are none; a unit written without
+/// the statuses the build declares reads stale, so the daemon's self-heal
+/// rewrites it.
+///
+/// The daemon's unit lists the status of a daemon start that found a running
+/// daemon; a unit without it restarts in a loop beside that daemon
+/// (Auto-Daemonization.md § "Toggling afterwards"). systemd.service(5)
+/// `SuccessExitStatus=`: a space-separated list, read by `Restart=on-failure`.
+#[test]
+fn test_systemd_unit_success_exit_statuses_render_and_count_for_staleness() {
+    use ah_core::resident::autostart::{
+        parse_linux_unit_success_exit_statuses, render_linux_systemd_unit,
+    };
+
+    let mut log =
+        TestLog::create("test_systemd_unit_success_exit_statuses_render_and_count_for_staleness");
+    let fixture = Fixture::new();
+    let plain = fixture.spec();
+    let with_statuses = fixture.spec().with_success_exit_statuses([3, 75]);
+
+    let unit = render_linux_systemd_unit(&plain).expect("render unit");
+    log.record(format!("--- without statuses ---\n{unit}"));
+    assert!(
+        !unit.contains("SuccessExitStatus="),
+        "a spec without success statuses writes no SuccessExitStatus= line; {}",
+        log.hint()
+    );
+
+    let unit = render_linux_systemd_unit(&with_statuses).expect("render unit");
+    log.record(format!("--- with statuses ---\n{unit}"));
+    let service = unit
+        .split("[Service]\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n[").next())
+        .expect("the unit has a [Service] section");
+    assert!(
+        service.lines().any(|line| line == "SuccessExitStatus=3 75"),
+        "the statuses are one space-separated SuccessExitStatus= line in [Service]; {}",
+        log.hint()
+    );
+    assert_eq!(parse_linux_unit_success_exit_statuses(&unit), vec![3, 75]);
+
+    // Staleness: a unit an earlier build wrote without the statuses.
+    let runner = FakeSupervisor::default().with_linger(false);
+    let engine = AutostartEngine::new(
+        AutostartPlatform::Linux,
+        fixture.paths.clone(),
+        DAEMON_APP,
+        &runner,
+    )
+    .with_uid(501);
+    engine.enable(&plain).expect("enable the earlier unit");
+    let status = engine.status(&with_statuses);
+    log.record(format!("status of the earlier unit: {status:?}"));
+    assert!(
+        status.stale,
+        "a unit without the declared success statuses must read stale; {}",
+        log.hint()
+    );
+    engine.enable(&with_statuses).expect("rewrite the unit");
+    let status = engine.status(&with_statuses);
+    log.record(format!("status after the rewrite: {status:?}"));
+    assert!(
+        !status.stale,
+        "the rewritten unit matches the spec; {}",
+        log.hint()
+    );
+}

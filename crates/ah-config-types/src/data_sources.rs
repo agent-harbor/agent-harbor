@@ -30,7 +30,7 @@
 //! ```
 //!
 //! **Sources.** A source is a history kind (`llm-chat-history`,
-//! `session-history`, `messages`, `email`), optionally partitioned by account
+//! `session-history`, `messages`, `email`, `forums`), optionally partitioned by account
 //! (`<kind>:<partition>`), a directory (`directory:<name>`), or an
 //! authenticated endpoint (`endpoint:<name>`, SDS10; see [`endpoints`]). An
 //! unknown kind or key is an error, so a policy is never silently ignored.
@@ -52,6 +52,7 @@
 //! from any layer.
 
 pub mod endpoints;
+pub mod history_accounts;
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -76,22 +77,47 @@ use crate::policy_floor::{
 pub const LLM_CHAT_HISTORY_SOURCE: &str = "llm-chat-history";
 /// The data source of coding-session transcripts and recordings.
 pub const SESSION_HISTORY_SOURCE: &str = "session-history";
-/// Messages received or sent through the chat adapters (SDS9).
+/// Team chat and personal messaging, written by the history adapters (SDS9).
 pub const MESSAGES_SOURCE: &str = "messages";
-/// Messages through the e-mail adapter (SDS9).
+/// Mailboxes, written by the e-mail history adapters (SDS9).
 pub const EMAIL_SOURCE: &str = "email";
+/// Forum, issue-tracker and code-review threads, written by the history
+/// adapters (SDS9).
+pub const FORUMS_SOURCE: &str = "forums";
+/// Screen activity archives (SDS16), partitioned by trust mode
+/// (`screen-activity:personal`, `screen-activity:agent-session`,
+/// `screen-activity:org-monitored`). The archive is a sensitive data source
+/// read through the daemon (SAA-AREQ6), so it is governed exactly like a
+/// history kind.
+pub const SCREEN_ACTIVITY_SOURCE: &str = "screen-activity";
+/// The trust modes a `screen-activity` source may be partitioned by. A
+/// partition that is not one of these is rejected, so a typo cannot silently
+/// resolve to a governed-but-nonexistent archive.
+pub const SCREEN_ACTIVITY_TRUST_MODES: &[&str] = &["personal", "agent-session", "org-monitored"];
 /// The kind prefix of a directory source (`directory:<name>`).
 pub const DIRECTORY_KIND: &str = "directory";
 /// The kind prefix of an authenticated endpoint (`endpoint:<name>`, SDS10).
 pub const ENDPOINT_KIND: &str = "endpoint";
-/// The sources the daemon serves today (the history endpoints).
-pub const KNOWN_SOURCES: &[&str] = &[LLM_CHAT_HISTORY_SOURCE, SESSION_HISTORY_SOURCE];
-/// The history kinds, each of which may be partitioned by account.
+/// The sources the daemon serves through its history endpoints: Agent
+/// Harbor's own two (SDS8), the adapters' three (SDS9), and the screen
+/// activity archive (SDS16).
+pub const KNOWN_SOURCES: &[&str] = &[
+    LLM_CHAT_HISTORY_SOURCE,
+    SESSION_HISTORY_SOURCE,
+    MESSAGES_SOURCE,
+    EMAIL_SOURCE,
+    FORUMS_SOURCE,
+    SCREEN_ACTIVITY_SOURCE,
+];
+/// The history-style kinds, each of which may be partitioned: the five history
+/// kinds by account, and `screen-activity` by trust mode (SDS16).
 pub const HISTORY_KINDS: &[&str] = &[
     LLM_CHAT_HISTORY_SOURCE,
     SESSION_HISTORY_SOURCE,
     MESSAGES_SOURCE,
     EMAIL_SOURCE,
+    FORUMS_SOURCE,
+    SCREEN_ACTIVITY_SOURCE,
 ];
 /// The longest accepted source name, so a hostile configuration cannot make
 /// every audit record and token carry an unbounded string.
@@ -205,6 +231,17 @@ impl DataSourceName {
                 partition: None,
             }),
             Some("") => Err(format!("data source {raw:?} has an empty partition")),
+            // A `screen-activity` partition is a trust mode (SDS16), a closed
+            // set — reject a typo rather than govern a nonexistent archive.
+            Some(partition)
+                if kind == SCREEN_ACTIVITY_SOURCE
+                    && !SCREEN_ACTIVITY_TRUST_MODES.contains(&partition) =>
+            {
+                Err(format!(
+                    "screen-activity source {raw:?} must be partitioned by a trust mode ({})",
+                    SCREEN_ACTIVITY_TRUST_MODES.join(", ")
+                ))
+            }
             Some(partition) => Ok(Self::History {
                 kind,
                 partition: Some(partition.to_string()),
@@ -926,6 +963,8 @@ pub struct DataAccessPolicy {
     agents: BTreeMap<String, SourceAgentPolicy>,
     directories: BTreeMap<String, DirectorySource>,
     endpoints: BTreeMap<String, EndpointSource>,
+    /// SDS9: the accounts the daemon's history adapters read.
+    history_accounts: history_accounts::HistoryAccounts,
     step_up: StepUpPolicy,
     /// Relaxations a narrow-only layer attempted and that were ignored, as
     /// `"<scope tag>: <key> …"`, for the daemon to log.
@@ -1012,6 +1051,18 @@ impl DataAccessPolicy {
     /// The endpoint sources with a complete definition, by name.
     pub fn endpoints(&self) -> impl Iterator<Item = &EndpointSource> {
         self.endpoints.values()
+    }
+
+    /// SDS9: the accounts the daemon's history adapters read
+    /// (`[history-accounts.<name>]`).
+    pub fn history_accounts(&self) -> &history_accounts::HistoryAccounts {
+        &self.history_accounts
+    }
+
+    /// Replace the history accounts (tests and embedders).
+    pub fn with_history_accounts(mut self, accounts: history_accounts::HistoryAccounts) -> Self {
+        self.history_accounts = accounts;
+        self
     }
 
     /// One endpoint source.
@@ -1105,10 +1156,14 @@ impl DataAccessPolicy {
     ) -> Result<Self, String> {
         // Parse every layer first, so a malformed later layer fails the whole
         // resolution rather than leaving a half-applied policy.
+        let layers: Vec<(&str, ConfigScopeTier, &Value)> = layers.into_iter().collect();
         let mut parsed: Vec<ParsedLayer> = Vec::new();
-        for (tag, tier, document) in layers {
+        for (tag, tier, document) in layers.iter().copied() {
             parsed.push(ParsedLayer::parse(tag, tier, document)?);
         }
+        // SDS9: the history adapters' accounts, defined only by layers that
+        // may widen (`history_accounts`).
+        let history_accounts = history_accounts::HistoryAccounts::from_layers(layers)?;
 
         let mut ignored = Vec::new();
         let mut values: BTreeMap<String, SourceValues> = BTreeMap::new();
@@ -1185,6 +1240,8 @@ impl DataAccessPolicy {
             }
         }
         policy.step_up = step_up.resolve();
+        policy.ignored.extend(history_accounts.ignored().iter().cloned());
+        policy.history_accounts = history_accounts;
         Ok(policy)
     }
 }

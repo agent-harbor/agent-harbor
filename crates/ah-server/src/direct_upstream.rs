@@ -1,0 +1,2406 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The local daemon's sessions, registered with and streamed to every
+//! connected server over the daemon's one connection per server
+//! (`specs/Auto-Daemonization.md` § Authoritative Requirements AD-AREQ1 to
+//! AD-AREQ5, § Daemon as local proxy items 1, 5 and 6, § AHR streaming
+//! upstream; milestone M20 of the Self-Hosted-Fleet milestones).
+//!
+//! Every session that registers on the daemon's `task_manager_sock` — a
+//! direct launch such as `ah claude …` included — becomes **owed** to each
+//! enabled `[servers.<name>]` entry of the daemon's upstream connection pool
+//! ([`crate::server_pool`]), an entry added while the session runs included.
+//! For each server a worker pays what is owed, over that server's pooled
+//! connection, whenever the connection is live:
+//!
+//! 1. it registers the session (`PUT /api/v1/sessions/{id}/direct`, naming
+//!    this machine's device id) once per connection and again whenever its
+//!    status changes — the agent, the times and the status, nothing else;
+//! 2. it uploads the session's local `events.ahr`, record by record, from the
+//!    server's last acknowledged record (`recording/append`): the record's
+//!    ordinal is its sequence number, so the server keeps every record exactly
+//!    once and in order however often a batch is resent;
+//! 3. once the session has ended and every record is acknowledged, it
+//!    finalizes the recording.
+//!
+//! What is owed is persisted beside the recording
+//! (`<recordings>/<id>/upstream/<server>.json`: the acknowledged record count
+//! and whether the recording was finalized or given up), so a daemon restart
+//! resumes where it stopped, and a session that started or ended while a
+//! server was down is paid when it is back (AD-AREQ2, AD-AREQ3).
+//!
+//! The local write never waits for any of this: the aggregator only marks a
+//! session as owed and wakes the workers (AD-AREQ4). Each server has its own
+//! worker, so one server's outage delays nothing that goes to another
+//! (AD-AREQ5).
+//!
+//! An answer that the server does not know the session (`404`) — it lost the
+//! registration — re-registers it and re-uploads from the first record, at
+//! most [`DirectUpstreamConfig::max_reregistrations`] times; any other refusal
+//! (`400`, `403`, `409`: the id is a session the server did not get from this
+//! machine) ends that session's upload to that server. Transport failures and
+//! `5xx` are retried.
+//!
+//! The same workers also hold each server's **reverse stream**
+//! (`GET /api/v1/daemon-channel`): the server sends attach, diff, logs and
+//! file requests for this machine's sessions down it, and the daemon serves
+//! them from its own copy of the session ([`LocalSessions`]), enforcing
+//! read-only itself.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use ah_connectivity::control_messages::{AttachErr, AttachOk, ControlMessage};
+use ah_core::task_manager_wire::TaskManagerMessage;
+use ah_recorder::format::Record;
+
+use crate::session_adoption::RecordedLifecycle;
+use ah_rest_api_contract::{
+    DAEMON_ATTACH_STREAM_CONTENT_TYPE, DAEMON_CHANNEL_PATH, DAEMON_CHANNEL_REQUEST_EVENT,
+    DAEMON_FILE_CONTENT_MAX_BYTES, DIRECT_SESSION_ORIGIN_HEADER, DaemonDiffAnswer,
+    DaemonFileContent, DirectSessionRegistration, ListSessionFilesQuery,
+    ListSessionFsSnapshotsQuery, LogQuery, RecordingAppendRequest, RecordingFinalizeRequest,
+    SessionFileDiffQuery, SessionFileQuery, SessionStatus,
+};
+use ah_rest_client::event_stream::SseItem;
+use ah_rest_client::{RestClient, RestClientError};
+use ah_rest_server::daemon_channel::{DaemonChannelRequest, frame_attach_answer};
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Notify, mpsc};
+use tokio::task::JoinHandle;
+use tracing::{debug, info, warn};
+
+use crate::server_pool::{ConnectionState, ServerConnectionPool};
+
+/// What the daemon knows about one of its sessions, and how it reaches the
+/// session's terminal and workspace. Implemented over the daemon's own REST
+/// state ([`AppStateLocalSessions`]); tests substitute their own.
+#[async_trait::async_trait]
+pub trait LocalSessions: Send + Sync {
+    /// The session's identity (agent, version, model, this machine's name,
+    /// description), status and times, as this machine sees them. `None` when
+    /// the daemon does not know the session. What is sent is this through
+    /// [`DirectSessionRegistration::sanitized`].
+    async fn describe(&self, session_id: &str) -> Option<DirectSessionRegistration>;
+
+    /// The session's diff: the status and body this machine's own
+    /// `GET /api/v1/sessions/{id}/diff` answers.
+    async fn diff(&self, session_id: &str) -> DaemonDiffAnswer;
+
+    /// The session's logs for `query`: the status and body this machine's own
+    /// `GET /api/v1/sessions/{id}/logs` answers — its terminal output, for an
+    /// interactive agent. Asked for, never uploaded.
+    async fn logs(&self, session_id: &str, query: &LogQuery) -> DaemonDiffAnswer;
+
+    /// The session's roster and live attachments: the status and body this
+    /// machine's own `GET /api/v1/sessions/{id}/participants` answers. The
+    /// default serves none.
+    async fn participants(&self, _session_id: &str) -> DaemonDiffAnswer {
+        not_served()
+    }
+
+    /// The session's filesystem snapshots for `query`: the status and body this
+    /// machine's own `GET /api/v1/sessions/{id}/fs-snapshots` answers. The
+    /// default serves none.
+    async fn fs_snapshots(
+        &self,
+        _session_id: &str,
+        _query: &ListSessionFsSnapshotsQuery,
+    ) -> DaemonDiffAnswer {
+        not_served()
+    }
+
+    /// List an attachment a server relays among the session's attachments,
+    /// for as long as the returned guard lives. The default lists nothing.
+    fn relayed_attachment(
+        &self,
+        _session_id: &str,
+        _read_write: bool,
+    ) -> Option<ah_rest_server::session_presence::AttachmentGuard> {
+        None
+    }
+
+    /// The session's changed files for `query`: the status and body this
+    /// machine's own `GET /api/v1/sessions/{id}/files` answers. Like the diff,
+    /// measured from the launch baseline only this machine holds.
+    async fn files(&self, session_id: &str, query: &ListSessionFilesQuery) -> DaemonDiffAnswer;
+
+    /// One changed file's metadata: what `GET /api/v1/sessions/{id}/files/{path}`
+    /// answers here.
+    async fn file_metadata(
+        &self,
+        session_id: &str,
+        path: &str,
+        query: &SessionFileQuery,
+    ) -> DaemonDiffAnswer;
+
+    /// One file's raw content: what `GET
+    /// /api/v1/sessions/{id}/files/content/{path}` serves here, as a
+    /// [`DaemonFileContent`] (base64) when it succeeds.
+    async fn file_content(
+        &self,
+        session_id: &str,
+        path: &str,
+        query: &SessionFileQuery,
+    ) -> DaemonDiffAnswer;
+
+    /// One file's diff: what `GET /api/v1/sessions/{id}/diff/{path}` answers
+    /// here.
+    async fn file_diff(
+        &self,
+        session_id: &str,
+        path: &str,
+        query: &SessionFileDiffQuery,
+    ) -> DaemonDiffAnswer;
+
+    /// The session's terminal: its backlog and its live frames.
+    async fn subscribe_pty(
+        &self,
+        session_id: &str,
+    ) -> Result<
+        (
+            Vec<TaskManagerMessage>,
+            tokio::sync::broadcast::Receiver<TaskManagerMessage>,
+        ),
+        String,
+    >;
+
+    /// Type into the session's terminal.
+    async fn inject_bytes(&self, session_id: &str, bytes: &[u8]);
+
+    /// Resize the session's terminal.
+    async fn inject_resize(&self, session_id: &str, cols: u16, rows: u16);
+}
+
+/// The answer of a [`LocalSessions`] that does not serve a request.
+fn not_served() -> DaemonDiffAnswer {
+    DaemonDiffAnswer {
+        status: 404,
+        body: serde_json::Value::Null,
+    }
+}
+
+/// [`DirectUpstreamConfig::adoption_window`] in production. A live recorder's
+/// control link is back within seconds of a daemon restart, before the start
+/// stops anything; this is for an idle session whose event producer is the
+/// only link back (it reconnects with its next event), and it bounds how long
+/// a session whose recorder died with the previous daemon waits for its
+/// recording to be finalized.
+pub const DEFAULT_ADOPTION_WINDOW: Duration = Duration::from_secs(10 * 60);
+
+/// Tuning; [`Default`] is the production setting.
+#[derive(Debug, Clone)]
+pub struct DirectUpstreamConfig {
+    /// How often a worker looks for owed work when nothing woke it.
+    pub poll_interval: Duration,
+    /// The most records one append carries.
+    pub batch_records: usize,
+    /// How many times a session the server lost is registered again.
+    pub max_reregistrations: u32,
+    /// The longest one request to a server may take.
+    pub request_timeout: Duration,
+    /// The longest the reverse stream may stay silent (the server sends a
+    /// keep-alive every 15 s) before it is reopened.
+    pub channel_idle_timeout: Duration,
+    /// The longest the delay between failed passes grows to.
+    pub max_backoff: Duration,
+    /// Whether this daemon holds the machine's reverse stream on each server.
+    /// A server keeps one reverse stream per device, a newer one replacing the
+    /// older, so only the machine's primary daemon may hold it (see the
+    /// runtime's `holds_reverse_stream`).
+    pub reverse_stream: bool,
+    /// How long after a daemon's start stopped a session its recorder had not
+    /// reconnected to (`crate::session_adoption`) the recording stays
+    /// unfinalized, so the recorder can still return and the session run
+    /// again on the server. A finalized recording is complete
+    /// (`recording/finalize`): the server takes no more of it.
+    pub adoption_window: Duration,
+}
+
+impl Default for DirectUpstreamConfig {
+    fn default() -> Self {
+        Self {
+            poll_interval: Duration::from_millis(500),
+            batch_records: 256,
+            max_reregistrations: 3,
+            request_timeout: Duration::from_secs(30),
+            channel_idle_timeout: Duration::from_secs(45),
+            max_backoff: Duration::from_secs(30),
+            reverse_stream: true,
+            adoption_window: DEFAULT_ADOPTION_WINDOW,
+        }
+    }
+}
+
+/// What one session owes one server, as persisted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutboxState {
+    /// Records of the local `events.ahr` the server has acknowledged.
+    pub acked: u64,
+    /// The recording is finalized on the server: nothing more is owed.
+    pub finalized: bool,
+    /// Why the upload to this server was given up, if it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abandoned: Option<String>,
+    /// How many times the session was registered again after the server
+    /// answered that it did not know it.
+    #[serde(default)]
+    pub reregistrations: u32,
+}
+
+impl OutboxState {
+    fn settled(&self) -> bool {
+        self.finalized || self.abandoned.is_some()
+    }
+}
+
+fn encode_server_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn decode_server_name(encoded: &str) -> Option<String> {
+    let bytes = encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = encoded.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// The persisted outbox of one session for one server.
+pub fn outbox_path(recordings_dir: &Path, session_id: &str, server: &str) -> PathBuf {
+    recordings_dir
+        .join(session_id)
+        .join("upstream")
+        .join(format!("{}.json", encode_server_name(server)))
+}
+
+/// Read a session's outbox for `server`; `None` when nothing is owed to it.
+pub fn read_outbox(recordings_dir: &Path, session_id: &str, server: &str) -> Option<OutboxState> {
+    let raw = std::fs::read(outbox_path(recordings_dir, session_id, server)).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+fn write_outbox(
+    recordings_dir: &Path,
+    session_id: &str,
+    server: &str,
+    state: &OutboxState,
+) -> std::io::Result<()> {
+    let path = outbox_path(recordings_dir, session_id, server);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(
+        &tmp,
+        serde_json::to_vec(state).map_err(std::io::Error::other)?,
+    )?;
+    std::fs::rename(&tmp, &path)
+}
+
+/// Create an empty outbox unless one exists. Returns whether one was created.
+fn ensure_outbox(recordings_dir: &Path, session_id: &str, server: &str) -> std::io::Result<bool> {
+    if outbox_path(recordings_dir, session_id, server).exists() {
+        return Ok(false);
+    }
+    write_outbox(recordings_dir, session_id, server, &OutboxState::default())?;
+    Ok(true)
+}
+
+/// Every `(session, server)` with an outbox under `recordings_dir` that still
+/// owes something.
+fn scan_owed(recordings_dir: &Path) -> Vec<(String, String)> {
+    let mut owed = Vec::new();
+    let Ok(sessions) = std::fs::read_dir(recordings_dir) else {
+        return owed;
+    };
+    for session in sessions.flatten() {
+        let Some(session_id) = session.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let Ok(outboxes) = std::fs::read_dir(session.path().join("upstream")) else {
+            continue;
+        };
+        for outbox in outboxes.flatten() {
+            let name = outbox.file_name();
+            let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(".json")) else {
+                continue;
+            };
+            let Some(server) = decode_server_name(stem) else {
+                continue;
+            };
+            if read_outbox(recordings_dir, &session_id, &server).is_some_and(|s| !s.settled()) {
+                owed.push((session_id.clone(), server));
+            }
+        }
+    }
+    owed
+}
+
+struct Inner {
+    pool: ServerConnectionPool,
+    recordings_dir: PathBuf,
+    /// This machine's device id, the origin of its sessions; set once
+    /// resolved. Nothing is sent before it is.
+    device_id: std::sync::OnceLock<String>,
+    local: Arc<dyn LocalSessions>,
+    config: DirectUpstreamConfig,
+    wake: Notify,
+    /// Sessions that may owe something to some server.
+    tracked: Mutex<BTreeSet<String>>,
+    /// Sessions whose recorder is connected now.
+    live: Mutex<HashSet<String>>,
+    /// One upload worker per catalog name.
+    workers: Mutex<BTreeMap<String, JoinHandle<()>>>,
+    /// One reverse-stream worker per server, held by the server's first name
+    /// (see [`reverse_stream_names`]).
+    channels: Mutex<BTreeMap<String, JoinHandle<()>>>,
+    supervisor: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        let workers = self.workers.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (_, handle) in std::mem::take(workers) {
+            handle.abort();
+        }
+        let channels = self.channels.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (_, handle) in std::mem::take(channels) {
+            handle.abort();
+        }
+        if let Some(handle) = self
+            .supervisor
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            handle.abort();
+        }
+    }
+}
+
+/// The daemon's sessions upstream (see the module docs). Cheap to clone.
+#[derive(Clone)]
+pub struct DirectUpstream {
+    inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for DirectUpstream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectUpstream").finish_non_exhaustive()
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl DirectUpstream {
+    /// Start paying what the daemon's sessions owe every server of `pool`,
+    /// beginning with what a previous daemon left owed under `recordings_dir`.
+    ///
+    /// Must be called within a Tokio runtime.
+    pub fn start(
+        pool: ServerConnectionPool,
+        recordings_dir: PathBuf,
+        device_id: String,
+        local: Arc<dyn LocalSessions>,
+        config: DirectUpstreamConfig,
+    ) -> Self {
+        let this = Self::new(pool, recordings_dir, local, config);
+        let _ = this.inner.device_id.set(device_id);
+        this
+    }
+
+    /// [`Self::start`] with the device id resolved by `resolve` on a blocking
+    /// thread, so resolving it (it reads the configuration and the host's
+    /// device identity) never delays the daemon's start. Until it is resolved
+    /// nothing is sent; a resolution that fails is logged and nothing is ever
+    /// sent.
+    pub fn start_resolving_device_id(
+        pool: ServerConnectionPool,
+        recordings_dir: PathBuf,
+        resolve: impl FnOnce() -> Result<String, String> + Send + 'static,
+        local: Arc<dyn LocalSessions>,
+        config: DirectUpstreamConfig,
+    ) -> Self {
+        let this = Self::new(pool, recordings_dir, local, config);
+        let weak = Arc::downgrade(&this.inner);
+        tokio::spawn(async move {
+            match tokio::task::spawn_blocking(resolve).await {
+                Ok(Ok(device_id)) => {
+                    if let Some(inner) = weak.upgrade() {
+                        let _ = inner.device_id.set(device_id);
+                        inner.wake.notify_waiters();
+                    }
+                }
+                Ok(Err(err)) => warn!(
+                    error = %err,
+                    "no device id for this machine; its sessions are not registered with connected servers"
+                ),
+                Err(err) => warn!(error = %err, "resolving this machine's device id failed"),
+            }
+        });
+        this
+    }
+
+    fn new(
+        pool: ServerConnectionPool,
+        recordings_dir: PathBuf,
+        local: Arc<dyn LocalSessions>,
+        config: DirectUpstreamConfig,
+    ) -> Self {
+        let this = Self {
+            inner: Arc::new(Inner {
+                pool,
+                recordings_dir,
+                device_id: std::sync::OnceLock::new(),
+                local,
+                config,
+                wake: Notify::new(),
+                tracked: Mutex::new(BTreeSet::new()),
+                live: Mutex::new(HashSet::new()),
+                workers: Mutex::new(BTreeMap::new()),
+                channels: Mutex::new(BTreeMap::new()),
+                supervisor: Mutex::new(None),
+            }),
+        };
+        // What a previous daemon left owed, read off the startup path.
+        let weak = Arc::downgrade(&this.inner);
+        let recordings_dir = this.inner.recordings_dir.clone();
+        tokio::spawn(async move {
+            let Ok(owed) = tokio::task::spawn_blocking(move || scan_owed(&recordings_dir)).await
+            else {
+                return;
+            };
+            if let Some(inner) = weak.upgrade() {
+                lock(&inner.tracked).extend(owed.into_iter().map(|(session_id, _)| session_id));
+                inner.wake.notify_waiters();
+            }
+        });
+        let weak = Arc::downgrade(&this.inner);
+        let supervisor = tokio::spawn(supervise(weak));
+        *lock(&this.inner.supervisor) = Some(supervisor);
+        this
+    }
+
+    /// A session registered on the daemon: it is owed to every server the
+    /// pool holds (connected or not). Never blocks on a server.
+    pub fn session_started(&self, session_id: &str) {
+        let mut servers: Vec<String> =
+            self.inner.pool.status().into_iter().map(|status| status.name).collect();
+        servers.sort();
+        let configured = !servers.is_empty();
+        // The session becomes live and its outboxes are written under one
+        // hold of `live`, so a server's worker never sees it live without the
+        // outbox this writes for that server (see `owed_outbox`).
+        let mut live = lock(&self.inner.live);
+        live.insert(session_id.to_string());
+        // Only a server whose outbox was written is owed the session.
+        servers.retain(|server| {
+            match ensure_outbox(&self.inner.recordings_dir, session_id, server) {
+                Ok(_) => true,
+                Err(err) => {
+                    warn!(
+                        event = "upstream_session_outbox_unwritable",
+                        session_id = %session_id,
+                        server = %server,
+                        error = %err,
+                        "cannot record that the session is owed to the server, so it is not sent there"
+                    );
+                    false
+                }
+            }
+        });
+        drop(live);
+        // Where this session will be sent, as the pool stands now. A server
+        // that joins while the session runs is owed it too, from then on: its
+        // worker logs `upstream_session_owed_late`.
+        if !configured {
+            info!(
+                event = "upstream_session_owed",
+                session_id = %session_id,
+                servers = %"",
+                "the session stays on this machine: no server is configured"
+            );
+        } else {
+            info!(
+                event = "upstream_session_owed",
+                session_id = %session_id,
+                servers = %servers.join(","),
+                "the session is owed to these servers"
+            );
+        }
+        lock(&self.inner.tracked).insert(session_id.to_string());
+        self.inner.wake.notify_waiters();
+    }
+
+    /// The session's recording grew.
+    pub fn events_written(&self, _session_id: &str) {
+        self.inner.wake.notify_waiters();
+    }
+
+    /// The session's recorder disconnected.
+    pub fn session_disconnected(&self, session_id: &str) {
+        lock(&self.inner.live).remove(session_id);
+        self.inner.wake.notify_waiters();
+    }
+
+    /// Stop every worker.
+    pub fn shutdown(&self) {
+        for (_, handle) in std::mem::take(&mut *lock(&self.inner.workers)) {
+            handle.abort();
+        }
+        for (_, handle) in std::mem::take(&mut *lock(&self.inner.channels)) {
+            handle.abort();
+        }
+        if let Some(handle) = lock(&self.inner.supervisor).take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Keep one upload worker per catalog name, and one reverse-stream worker per
+/// distinct server, of the pool, in step with its catalog.
+async fn supervise(weak: std::sync::Weak<Inner>) {
+    loop {
+        let Some(inner) = weak.upgrade() else { return };
+        let mut statuses = inner.pool.status();
+        statuses.sort_by(|a, b| a.name.cmp(&b.name));
+        let names: BTreeSet<String> = statuses.iter().map(|status| status.name.clone()).collect();
+        let channel_names = if inner.config.reverse_stream {
+            reverse_stream_names(
+                statuses.iter().map(|status| (status.name.as_str(), status.url.as_str())),
+            )
+        } else {
+            BTreeSet::new()
+        };
+        {
+            let mut workers = lock(&inner.workers);
+            workers.retain(|name, handle| {
+                let keep = names.contains(name);
+                if !keep {
+                    handle.abort();
+                }
+                keep
+            });
+            for name in &names {
+                if !workers.contains_key(name) {
+                    let upload =
+                        tokio::spawn(run_upload_worker(Arc::downgrade(&inner), name.clone()));
+                    workers.insert(name.clone(), upload);
+                }
+            }
+        }
+        {
+            let mut channels = lock(&inner.channels);
+            channels.retain(|name, handle| {
+                let keep = channel_names.contains(name);
+                if !keep {
+                    handle.abort();
+                }
+                keep
+            });
+            for name in &channel_names {
+                if !channels.contains_key(name) {
+                    let channel =
+                        tokio::spawn(run_channel_worker(Arc::downgrade(&inner), name.clone()));
+                    channels.insert(name.clone(), channel);
+                }
+            }
+        }
+        let interval = inner.config.poll_interval.max(Duration::from_millis(100)) * 2;
+        drop(inner);
+        tokio::time::sleep(interval).await;
+    }
+}
+
+/// The catalog names that hold a reverse stream: the first name of each
+/// distinct server. Two entries that name one server share its single stream;
+/// were both to hold one, each would replace the other's.
+///
+/// `servers` are the `(name, url)` pairs of the catalog, in name order.
+fn reverse_stream_names<'a>(
+    servers: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> BTreeSet<String> {
+    let mut first_name_of_server = BTreeMap::new();
+    for (name, url) in servers {
+        first_name_of_server
+            .entry(canonical_server_url(url))
+            .or_insert_with(|| name.to_string());
+    }
+    first_name_of_server.into_values().collect()
+}
+
+/// The key two catalog URLs share when they name the same server: the parsed
+/// form, with the scheme and host lower-cased, the default port dropped and
+/// `/` for an empty path. A URL that does not parse is its own key.
+///
+/// Two URLs that reach one server by different addresses (a LAN and a VPN name,
+/// say) have different keys: the server reports no identity to compare.
+fn canonical_server_url(url: &str) -> String {
+    url::Url::parse(url).map_or_else(|_| url.to_string(), |parsed| parsed.to_string())
+}
+
+/// The wait after the next failed or rapidly ended reverse stream: the poll
+/// interval (at least 100 ms) at first, doubling, up to `max_backoff`.
+fn next_channel_backoff(current: Duration, config: &DirectUpstreamConfig) -> Duration {
+    let first = config.poll_interval.max(Duration::from_millis(100));
+    (current * 2).max(first).min(config.max_backoff)
+}
+
+/// How one pass of a worker for one session ended.
+enum Pass {
+    /// Nothing more to do now.
+    Done,
+    /// The server could not be reached (or answered `5xx`): try later.
+    Retry,
+}
+
+/// What the worker remembers of a session within one connection.
+#[derive(Default)]
+struct Sent {
+    /// What the registration last accepted on this connection said: its
+    /// status, whether it was ended, and the session's identity.
+    registration: Option<RegistrationKey>,
+    /// The length of the local `events.ahr` and its record count when it
+    /// was last read: a live session whose file has not grown is not read
+    /// again.
+    seen: Option<(u64, u64)>,
+    /// A registration of this session failed and is being retried: the
+    /// first failure of the streak was logged at WARN, the repeats are DEBUG,
+    /// and the next success says it recovered (`specs/Fleet-Observability.md`
+    /// § 3.1).
+    registration_failing: bool,
+    /// The same for its appends and its finalize, a streak of its own: a
+    /// registration that succeeds does not end it, the next accepted append
+    /// does.
+    upload_failing: bool,
+    /// What the recording said of the session when it was last read.
+    recorded: Option<RecordedLifecycle>,
+}
+
+/// Forget what was sent on a connection that ended or was replaced, so
+/// every session is registered again on the next one; but keep each
+/// session's failure streaks, so the request that finally succeeds after an
+/// outage still says it recovered.
+fn forget_connection(sent: &mut HashMap<String, Sent>) {
+    for entry in sent.values_mut() {
+        entry.registration = None;
+        entry.seen = None;
+    }
+}
+
+/// How a value the daemon does not know is logged
+/// (`specs/Fleet-Observability.md` § 3.1, AD-AREQ6).
+const NOT_REPORTED: &str = "not reported";
+
+/// `err` as it may be logged or persisted: an error a server answered may
+/// echo whatever it was sent, so its text passes the shared secret scrubber
+/// (`specs/Logging-Guidelines.md` § Sensitive Data Handling).
+fn scrubbed(err: &impl std::fmt::Display) -> String {
+    ah_rest_api_contract::redaction::redact_secrets(&format!("{err:#}"))
+}
+
+/// [`scrubbed`] for an error with causes: its whole `source()` chain
+/// (`specs/Logging-Guidelines.md` § Error Logging; `{:#}` renders the chain
+/// only for `anyhow`, not for a `thiserror` type such as
+/// [`RestClientError`], whose `Http` variant would otherwise drop the
+/// `connection refused` beneath it). A cause whose text an outer message
+/// already contains is not repeated.
+fn scrubbed_error(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = err.to_string();
+    let mut cause = err.source();
+    while let Some(inner) = cause {
+        let inner_text = inner.to_string();
+        if !inner_text.is_empty() && !text.contains(&inner_text) {
+            text.push_str(": ");
+            text.push_str(&inner_text);
+        }
+        cause = inner.source();
+    }
+    scrubbed(&text)
+}
+
+/// Log a failure that will be retried: WARN on the first of a streak, DEBUG
+/// on every repeat, so a server that stays down for an hour costs one
+/// warning per session, not one per pass.
+fn retried_failure(
+    streak: &mut bool,
+    event: &'static str,
+    session_id: &str,
+    server: &str,
+    acked: u64,
+    err: &RestClientError,
+) {
+    let error = scrubbed_error(err);
+    if std::mem::replace(streak, true) {
+        debug!(
+            event,
+            session_id = %session_id,
+            server = %server,
+            acked,
+            error = %error,
+            "a request to the server failed again; retrying"
+        );
+    } else {
+        warn!(
+            event,
+            session_id = %session_id,
+            server = %server,
+            acked,
+            error = %error,
+            "a request to the server failed; retrying"
+        );
+    }
+}
+
+/// An append or finalize the server accepted: if it ends an upload failure
+/// streak, say the upload recovered.
+fn end_upload_streak(sent: &mut Sent, session_id: &str, server: &str, acked: u64) {
+    if std::mem::take(&mut sent.upload_failing) {
+        info!(
+            event = "upstream_session_upload_recovered",
+            session_id = %session_id,
+            server = %server,
+            acked,
+            "the session's upload to the server works again"
+        );
+    }
+}
+
+/// Log a registration the server accepted, with what it was told. A session
+/// the daemon has no record of (`local_record == false`) was registered with
+/// no host, agent or description, which leaves it unidentifiable on the
+/// server: that loss is a WARN.
+fn log_registered(
+    session_id: &str,
+    server: &str,
+    registration: &DirectSessionRegistration,
+    local_record: bool,
+    recovered: bool,
+) {
+    let host = registration.host.as_deref().unwrap_or(NOT_REPORTED);
+    let agent = registration.agent.as_deref().unwrap_or(NOT_REPORTED);
+    // Free text a machine reported (printable ASCII): scrubbed like any other.
+    let agent_version = registration
+        .agent_version
+        .as_deref()
+        .map_or_else(|| NOT_REPORTED.to_string(), |version| scrubbed(&version));
+    let status = &registration.status;
+    let ended = registration.ended_at.is_some();
+    if local_record {
+        info!(
+            event = "upstream_session_registered",
+            session_id = %session_id,
+            server = %server,
+            status = %status,
+            ended,
+            host = %host,
+            agent = %agent,
+            agent_version = %agent_version,
+            local_record,
+            recovered,
+            "the server accepted the session's registration"
+        );
+    } else {
+        warn!(
+            event = "upstream_session_registered",
+            session_id = %session_id,
+            server = %server,
+            status = %status,
+            ended,
+            host = %host,
+            agent = %agent,
+            agent_version = %agent_version,
+            local_record,
+            recovered,
+            "the server accepted the session's registration, but this daemon has no record of \
+             the session, so it was registered without its host, agent or description"
+        );
+    }
+}
+
+/// What a registration is compared by: a session is registered again when its
+/// status, its having ended, or its identity changes — a model the agent
+/// selected after launch, or a version the recorder reported after the first
+/// registration (`specs/Auto-Daemonization.md` § AHR streaming upstream,
+/// step 0). The times are not part of it: an ended session's end time is
+/// filled in on every pass until its machine records one.
+type RegistrationKey = (
+    SessionStatus,
+    bool,
+    ah_rest_api_contract::DirectSessionIdentity,
+);
+
+fn registration_key(registration: &DirectSessionRegistration) -> RegistrationKey {
+    (
+        registration.status.clone(),
+        registration.ended_at.is_some(),
+        registration.identity(),
+    )
+}
+
+fn origin_headers(device_id: &str) -> reqwest::header::HeaderMap {
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Ok(value) = reqwest::header::HeaderValue::from_str(device_id) {
+        headers.insert(DIRECT_SESSION_ORIGIN_HEADER, value);
+    }
+    headers
+}
+
+fn status_of(err: &RestClientError) -> Option<reqwest::StatusCode> {
+    match err {
+        RestClientError::ServerError { status, .. } => Some(*status),
+        _ => None,
+    }
+}
+
+/// Retrying cannot change these answers.
+fn is_refusal(err: &RestClientError) -> bool {
+    status_of(err).is_some_and(|status| {
+        status.is_client_error() && status != reqwest::StatusCode::UNAUTHORIZED
+    })
+}
+
+/// Why a tracked session has no readable outbox for a server.
+enum Unowed {
+    /// The outbox exists and cannot be read.
+    Unreadable,
+    /// The session is not live: it ended before this server joined the pool.
+    Ended,
+    /// The session is live, but its outbox for this server cannot be written.
+    Unwritable(std::io::Error),
+}
+
+/// The outbox of `session_id` for `server`, created when the session is live
+/// and has none: a server that joined the pool while the session runs is owed
+/// it from then on, as one listed at [`DirectUpstream::session_started`] is
+/// (issues/2026-11-03-a-server-added-while-a-session-runs-is-never-sent-that-session.org).
+/// The second value says whether this call created it.
+///
+/// Whether a session that ended before the server joined is owed to it is
+/// not decided yet (the same issue); it is not.
+fn owed_outbox(
+    inner: &Inner,
+    session_id: &str,
+    server: &str,
+) -> Result<(OutboxState, bool), Unowed> {
+    if let Some(outbox) = read_outbox(&inner.recordings_dir, session_id, server) {
+        return Ok((outbox, false));
+    }
+    // Held while deciding and writing: `session_disconnected` cannot end the
+    // session in between (an outbox is never created for an ended session),
+    // and `session_started` writes its outboxes under the same hold.
+    let live = lock(&inner.live);
+    // `session_started` may have written it since the read above.
+    if let Some(outbox) = read_outbox(&inner.recordings_dir, session_id, server) {
+        return Ok((outbox, false));
+    }
+    // Never replaced: one that exists, settled or not, is this server's.
+    if outbox_path(&inner.recordings_dir, session_id, server).exists() {
+        return Err(Unowed::Unreadable);
+    }
+    if !live.contains(session_id) {
+        return Err(Unowed::Ended);
+    }
+    let outbox = OutboxState::default();
+    match write_outbox(&inner.recordings_dir, session_id, server, &outbox) {
+        Ok(()) => Ok((outbox, true)),
+        Err(err) => Err(Unowed::Unwritable(err)),
+    }
+}
+
+/// [`owed_outbox`], logged: a server's claim on a live session once, as
+/// `upstream_session_owed_late`, and why a tracked session is not sent to the
+/// server once per session and server (`reported` holds those already
+/// reported). `None` when nothing is sent.
+fn outbox_of(
+    inner: &Inner,
+    session_id: &str,
+    server: &str,
+    reported: &mut HashSet<String>,
+) -> Option<OutboxState> {
+    let unowed = match owed_outbox(inner, session_id, server) {
+        Ok((outbox, false)) => return Some(outbox),
+        Ok((outbox, true)) => {
+            // Logged once: from now on the outbox exists.
+            info!(
+                event = "upstream_session_owed_late",
+                session_id = %session_id,
+                server = %server,
+                "the session is owed to this server from now on: the server joined, or the outbox became writable, while the session runs"
+            );
+            return Some(outbox);
+        }
+        Err(unowed) => unowed,
+    };
+    if !reported.insert(session_id.to_string()) {
+        return None;
+    }
+    match unowed {
+        Unowed::Unreadable => warn!(
+            event = "upstream_session_outbox_unreadable",
+            session_id = %session_id,
+            server = %server,
+            "the session is not sent to this server: its upload state cannot be read"
+        ),
+        Unowed::Ended => warn!(
+            event = "upstream_session_not_owed",
+            session_id = %session_id,
+            server = %server,
+            "the session is not sent to this server: it had ended when the server joined"
+        ),
+        Unowed::Unwritable(err) => warn!(
+            event = "upstream_session_outbox_unwritable",
+            session_id = %session_id,
+            server = %server,
+            error = %err,
+            "cannot record that the session is owed to the server, so it is not sent there"
+        ),
+    }
+    None
+}
+
+async fn run_upload_worker(weak: std::sync::Weak<Inner>, server: String) {
+    let mut connects_seen: Option<u64> = None;
+    let mut sent: HashMap<String, Sent> = HashMap::new();
+    // Tracked sessions this server holds no readable outbox for, already
+    // reported (once each).
+    let mut reported_not_owed: HashSet<String> = HashSet::new();
+    let mut backoff = Duration::ZERO;
+    loop {
+        let Some(inner) = weak.upgrade() else { return };
+        let wait = inner.config.poll_interval + backoff;
+        {
+            let notified = inner.wake.notified();
+            tokio::select! {
+                _ = notified => {}
+                _ = tokio::time::sleep(wait) => {}
+            }
+        }
+        let status = inner.pool.status_of(&server);
+        let Some(status) = status else { return };
+        let tracked: BTreeSet<String> = lock(&inner.tracked).clone();
+        reported_not_owed.retain(|session_id| tracked.contains(session_id));
+        // Every live session is claimed for this server first, on every pass:
+        // a server that joined while a session runs is owed it from then on,
+        // whether the server is down (AD-AREQ2: the session is sent when it
+        // is back, though it may have ended by then) or a pass below stops at
+        // an earlier session's retried upload before reaching it.
+        let live = lock(&inner.live).clone();
+        for session_id in tracked.iter().filter(|session_id| live.contains(*session_id)) {
+            outbox_of(&inner, session_id, &server, &mut reported_not_owed);
+        }
+        if status.state != ConnectionState::Online {
+            forget_connection(&mut sent);
+            continue;
+        }
+        // A new connection: the server may have restarted, so every session
+        // is registered again on it before it uploads more.
+        if connects_seen != Some(status.connects) {
+            connects_seen = Some(status.connects);
+            forget_connection(&mut sent);
+        }
+        let Some(client) = inner.pool.client(&server) else {
+            continue;
+        };
+        let mut failed = false;
+        for session_id in tracked {
+            let Some(outbox) = outbox_of(&inner, &session_id, &server, &mut reported_not_owed)
+            else {
+                continue;
+            };
+            if outbox.settled() {
+                continue;
+            }
+            let entry = sent.entry(session_id.clone()).or_default();
+            match pay_session(&inner, &client, &server, &session_id, outbox, entry).await {
+                Pass::Done => {}
+                Pass::Retry => {
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        backoff = if failed {
+            (backoff * 2).max(Duration::from_millis(500)).min(inner.config.max_backoff)
+        } else {
+            Duration::ZERO
+        };
+        untrack_settled(&inner);
+    }
+}
+
+/// Forget sessions that owe nothing to any server any more.
+fn untrack_settled(inner: &Inner) {
+    let names: Vec<String> = inner.pool.status().into_iter().map(|status| status.name).collect();
+    let live = lock(&inner.live).clone();
+    lock(&inner.tracked).retain(|session_id| {
+        live.contains(session_id)
+            || names.iter().any(|server| {
+                read_outbox(&inner.recordings_dir, session_id, server).is_some_and(|s| !s.settled())
+            })
+    });
+}
+
+/// Read the records of a session's local `events.ahr`. A record still being
+/// written makes the read fail; the next pass reads it whole.
+fn read_records(path: &Path) -> Result<Vec<Record>, String> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    ah_recorder::AhrReader::new(path)
+        .and_then(|mut reader| reader.read_all_records())
+        .map_err(|err| format!("read {}: {err}", path.display()))
+}
+
+/// What a session's own events say of how it stands.
+fn recorded_lifecycle(records: &[Record]) -> RecordedLifecycle {
+    let events: Vec<ah_rest_api_contract::SessionEvent> = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::AgentEvent(event) => serde_json::from_slice(&event.payload).ok(),
+            _ => None,
+        })
+        .collect();
+    RecordedLifecycle::from_events(&events)
+}
+
+/// The daemon's start stopped the session less than `window` ago and its
+/// recorder may still return: its recording is not finalized yet.
+fn awaits_adoption(recorded: &RecordedLifecycle, window: Duration) -> bool {
+    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    recorded
+        .stopped_by_startup_reconciliation_at
+        .is_some_and(|stopped_at| now_ms < stopped_at.saturating_add(window.as_millis() as u64))
+}
+
+async fn with_timeout<T>(
+    inner: &Inner,
+    fut: impl std::future::Future<Output = Result<T, RestClientError>>,
+) -> Result<T, RestClientError> {
+    match tokio::time::timeout(inner.config.request_timeout, fut).await {
+        Ok(result) => result,
+        Err(_) => Err(RestClientError::Timeout),
+    }
+}
+
+fn give_up(inner: &Inner, server: &str, session_id: &str, mut outbox: OutboxState, reason: String) {
+    warn!(
+        event = "upstream_session_abandoned",
+        session_id = %session_id,
+        server = %server,
+        reason = %reason,
+        "this session's upload to the server was given up"
+    );
+    outbox.abandoned = Some(reason);
+    if let Err(err) = write_outbox(&inner.recordings_dir, session_id, server, &outbox) {
+        warn!(session_id = %session_id, server = %server, error = %err, "cannot persist the upload state");
+    }
+}
+
+/// The server answered an append or a finalize `404`: it lost the session.
+/// Register it again and resend every record (the server's high-water mark
+/// drops any it still has), at most
+/// [`DirectUpstreamConfig::max_reregistrations`] times for the outbox, counted
+/// across both requests; past that, give the upload up.
+///
+/// Each re-registration is logged at INFO: the bound keeps them few.
+fn server_lost_session(
+    inner: &Inner,
+    server: &str,
+    session_id: &str,
+    mut outbox: OutboxState,
+    sent: &mut Sent,
+) -> Pass {
+    outbox.reregistrations += 1;
+    if outbox.reregistrations > inner.config.max_reregistrations {
+        give_up(
+            inner,
+            server,
+            session_id,
+            outbox,
+            "the server kept losing the session".to_string(),
+        );
+        return Pass::Done;
+    }
+    info!(
+        event = "upstream_session_reregistering",
+        session_id = %session_id,
+        server = %server,
+        reregistrations = outbox.reregistrations,
+        "the server does not know the session; registering it again"
+    );
+    // With `acked` back at 0 the next pass reads the recording again:
+    // `pay_session`'s `unchanged` holds only while `acked` covers every
+    // record last read.
+    outbox.acked = 0;
+    if let Err(err) = write_outbox(&inner.recordings_dir, session_id, server, &outbox) {
+        warn!(session_id = %session_id, server = %server, error = %err, "cannot persist the upload state");
+    }
+    sent.registration = None;
+    Pass::Done
+}
+
+/// Pay what `session_id` owes `server`, as far as possible now.
+async fn pay_session(
+    inner: &Inner,
+    client: &RestClient,
+    server: &str,
+    session_id: &str,
+    mut outbox: OutboxState,
+    sent: &mut Sent,
+) -> Pass {
+    let events = ah_rest_server::ahr_events::events_ahr_path(&inner.recordings_dir, session_id);
+    let live = lock(&inner.live).contains(session_id);
+    let len = std::fs::metadata(&events).map(|meta| meta.len()).unwrap_or(0);
+    // Nothing new to upload: a session whose recording has not grown since
+    // everything in it was acknowledged needs no read this pass (an ended one
+    // uses what the last read said of it).
+    let unchanged = (live || sent.recorded.is_some())
+        && sent.seen.is_some_and(|(seen_len, seen_records)| {
+            seen_len == len && outbox.acked >= seen_records
+        });
+    let records = if unchanged {
+        Vec::new()
+    } else {
+        match read_records(&events) {
+            Ok(records) => {
+                sent.seen = Some((len, records.len() as u64));
+                sent.recorded = Some(recorded_lifecycle(&records));
+                records
+            }
+            Err(err) => {
+                debug!(session_id = %session_id, error = %err, "the recording is not readable yet");
+                return Pass::Done;
+            }
+        }
+    };
+    // A session the daemon cannot describe is still registered (AD-AREQ1),
+    // bare: no host, agent or description. `local_record` says which.
+    let described = inner.local.describe(session_id).await;
+    let local_record = described.is_some();
+    let mut registration = described
+        .unwrap_or_else(|| DirectSessionRegistration::bare(SessionStatus::Running))
+        .sanitized();
+    // Its recorder is gone and the daemon has not caught up yet: the
+    // session's own events say how it ended.
+    if !live && !registration.status.is_terminal() {
+        if let Some(status) = sent
+            .recorded
+            .as_ref()
+            .and_then(|recorded| recorded.latest_status.clone())
+            .filter(SessionStatus::is_terminal)
+        {
+            registration.status = status;
+        }
+    }
+    if registration.status.is_terminal() && registration.ended_at.is_none() {
+        registration.ended_at = Some(chrono::Utc::now());
+    }
+    let Some(device_id) = inner.device_id.get() else {
+        return Pass::Retry;
+    };
+    let headers = origin_headers(device_id);
+
+    // Step 0: register (once per connection, and whenever the status or the
+    // session's identity changes).
+    let wanted = registration_key(&registration);
+    if sent.registration.as_ref() != Some(&wanted) {
+        let path = format!("/api/v1/sessions/{session_id}/direct");
+        let result: Result<serde_json::Value, RestClientError> = with_timeout(
+            inner,
+            client.request_json_with_headers(
+                reqwest::Method::PUT,
+                &path,
+                headers.clone(),
+                Some(&registration),
+            ),
+        )
+        .await;
+        match result {
+            Ok(_) => {
+                sent.registration = Some(wanted);
+                let recovered = std::mem::take(&mut sent.registration_failing);
+                log_registered(session_id, server, &registration, local_record, recovered);
+            }
+            Err(err) if is_refusal(&err) => {
+                give_up(
+                    inner,
+                    server,
+                    session_id,
+                    outbox,
+                    format!("registration refused: {}", scrubbed_error(&err)),
+                );
+                return Pass::Done;
+            }
+            Err(err) => {
+                retried_failure(
+                    &mut sent.registration_failing,
+                    "upstream_session_registration_failed",
+                    session_id,
+                    server,
+                    outbox.acked,
+                    &err,
+                );
+                return Pass::Retry;
+            }
+        }
+    }
+
+    // Step 1: upload the records past the server's acknowledgement.
+    let total = if unchanged {
+        outbox.acked
+    } else {
+        records.len() as u64
+    };
+    while outbox.acked < total {
+        let start = outbox.acked as usize;
+        let end = (start + inner.config.batch_records).min(records.len());
+        let mut frames = Vec::new();
+        for (offset, record) in records[start..end].iter().enumerate() {
+            // A record's sequence number on the server is its ordinal in the
+            // session's recording (1-based), and the server checks that an
+            // agent event carries it. The local `event_idx` is the daemon's own
+            // counter across all its sessions, so it is renumbered; the event
+            // itself is sent unchanged.
+            let mut record = upstream_record(record);
+            if let Record::AgentEvent(event) = &mut record {
+                event.event_idx = u32::try_from(start + offset + 1).unwrap_or(u32::MAX);
+            }
+            let mut bytes = Vec::new();
+            if let Err(err) = record.write_to(&mut bytes) {
+                warn!(session_id = %session_id, error = %err, "cannot encode a record");
+                return Pass::Done;
+            }
+            frames.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            frames.extend_from_slice(&bytes);
+        }
+        let body = RecordingAppendRequest {
+            frames,
+            last_event_seq: end as u64,
+        };
+        let result = with_timeout(
+            inner,
+            client.recording_append_with_headers(session_id, &body, headers.clone()),
+        )
+        .await;
+        match result {
+            Ok(answer) => {
+                // The server holds every record up to `end` (ones it had are
+                // dropped by its high-water mark).
+                outbox.acked = answer.acknowledged_seq.max(end as u64).min(total);
+                end_upload_streak(sent, session_id, server, outbox.acked);
+                if let Err(err) = write_outbox(&inner.recordings_dir, session_id, server, &outbox) {
+                    warn!(session_id = %session_id, server = %server, error = %err, "cannot persist the upload state");
+                }
+            }
+            Err(err) if status_of(&err) == Some(reqwest::StatusCode::NOT_FOUND) => {
+                return server_lost_session(inner, server, session_id, outbox, sent);
+            }
+            Err(err) if status_of(&err) == Some(reqwest::StatusCode::CONFLICT) => {
+                // Finalized there already (an earlier daemon finished it).
+                end_upload_streak(sent, session_id, server, total);
+                info!(
+                    event = "upstream_session_already_finalized",
+                    session_id = %session_id,
+                    server = %server,
+                    "the server already holds the session's finished recording"
+                );
+                outbox.acked = total;
+                outbox.finalized = true;
+                let _ = write_outbox(&inner.recordings_dir, session_id, server, &outbox);
+                return Pass::Done;
+            }
+            Err(err) if is_refusal(&err) => {
+                give_up(
+                    inner,
+                    server,
+                    session_id,
+                    outbox,
+                    format!("upload refused: {}", scrubbed_error(&err)),
+                );
+                return Pass::Done;
+            }
+            Err(err) => {
+                retried_failure(
+                    &mut sent.upload_failing,
+                    "upstream_session_upload_failed",
+                    session_id,
+                    server,
+                    outbox.acked,
+                    &err,
+                );
+                return Pass::Retry;
+            }
+        }
+    }
+
+    // Step 3: finalize once the session ended and everything is acknowledged —
+    // unless only the daemon's start stopped it, and its recorder may still
+    // reconnect and make it run again (`crate::session_adoption`): until the
+    // adoption window has passed, the server keeps taking its records.
+    let held_for_adoption = sent
+        .recorded
+        .as_ref()
+        .is_some_and(|recorded| awaits_adoption(recorded, inner.config.adoption_window));
+    if !live && registration.status.is_terminal() && outbox.acked >= total && !held_for_adoption {
+        let body = RecordingFinalizeRequest {
+            final_event_seq: total,
+        };
+        match with_timeout(
+            inner,
+            client.recording_finalize_with_headers(session_id, &body, headers),
+        )
+        .await
+        {
+            Ok(_) => {
+                end_upload_streak(sent, session_id, server, total);
+                outbox.finalized = true;
+                let _ = write_outbox(&inner.recordings_dir, session_id, server, &outbox);
+                info!(
+                    event = "upstream_session_finalized",
+                    session_id = %session_id,
+                    server = %server,
+                    records = total,
+                    "the session's recording is on the server"
+                );
+            }
+            Err(err) if status_of(&err) == Some(reqwest::StatusCode::NOT_FOUND) => {
+                // The server lost the session after acknowledging all of it
+                // (a `404` cannot follow a finalize that succeeded: that one
+                // settled the outbox). It holds none of the recording now.
+                return server_lost_session(inner, server, session_id, outbox, sent);
+            }
+            Err(err) if is_refusal(&err) => {
+                give_up(
+                    inner,
+                    server,
+                    session_id,
+                    outbox,
+                    format!("finalize refused: {}", scrubbed_error(&err)),
+                );
+            }
+            Err(err) => {
+                retried_failure(
+                    &mut sent.upload_failing,
+                    "upstream_session_upload_failed",
+                    session_id,
+                    server,
+                    outbox.acked,
+                    &err,
+                );
+                return Pass::Retry;
+            }
+        }
+    }
+    Pass::Done
+}
+
+// ---------------------------------------------------------------------------
+// What a server learns
+// ---------------------------------------------------------------------------
+
+/// The keys of a recorder's `session_metadata` event a server is sent: the
+/// agent and the kind of workspace. Everything else it carries — the launch's
+/// working directory and prompt, its repository starting point, its LLM
+/// proxy — stays on this machine (`specs/Auto-Daemonization.md` § Daemon as
+/// local proxy, item 6: the server learns the agent with its version and
+/// model, the machine's name, the operator's description, the times, the
+/// status and the events, never the working directory or the prompt).
+const UPSTREAM_SESSION_METADATA_KEYS: &[&str] = &["agent", "workspace_provider"];
+
+/// A session event as a server is sent it: [`UPSTREAM_SESSION_METADATA_KEYS`]
+/// of a `session_metadata` event, every other event unchanged.
+pub fn upstream_event(
+    event: ah_rest_api_contract::SessionEvent,
+) -> ah_rest_api_contract::SessionEvent {
+    let ah_rest_api_contract::SessionEvent::Orchestration(mut orchestration) = event else {
+        return event;
+    };
+    if orchestration.kind.as_slice() == b"session_metadata" {
+        orchestration.payload = orchestration.payload.as_deref().map(|payload| {
+            let kept = match serde_json::from_slice::<serde_json::Value>(payload) {
+                Ok(serde_json::Value::Object(map)) => map
+                    .into_iter()
+                    .filter(|(key, _)| UPSTREAM_SESSION_METADATA_KEYS.contains(&key.as_str()))
+                    .collect(),
+                _ => serde_json::Map::new(),
+            };
+            serde_json::to_vec(&serde_json::Value::Object(kept)).unwrap_or_else(|_| b"{}".to_vec())
+        });
+    }
+    ah_rest_api_contract::SessionEvent::Orchestration(orchestration)
+}
+
+/// A record of the local recording as a server is sent it: an agent event
+/// through [`upstream_event`] (re-encoded only when that changed it), any
+/// other record unchanged.
+pub fn upstream_record(record: &Record) -> Record {
+    let Record::AgentEvent(agent_event) = record else {
+        return record.clone();
+    };
+    let Ok(event) =
+        serde_json::from_slice::<ah_rest_api_contract::SessionEvent>(&agent_event.payload)
+    else {
+        return record.clone();
+    };
+    let sent = upstream_event(event.clone());
+    if sent == event {
+        return record.clone();
+    }
+    let mut changed = agent_event.clone();
+    changed.payload = serde_json::to_vec(&sent).unwrap_or_else(|_| agent_event.payload.clone());
+    Record::AgentEvent(changed)
+}
+
+// ---------------------------------------------------------------------------
+// The reverse stream
+// ---------------------------------------------------------------------------
+
+type AttachInputs = Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Vec<u8>>>>>;
+
+async fn run_channel_worker(weak: std::sync::Weak<Inner>, server: String) {
+    // The wait before the next attempt. It grows while the server refuses the
+    // stream or ends it soon after opening, so a stream that keeps being
+    // replaced is not reopened at wire speed.
+    let mut backoff = Duration::ZERO;
+    // Whether the next open is news: the first one, or one after a healthy
+    // stream ended or an open failed. Any other reopening is routine: debug.
+    let mut announce = true;
+    loop {
+        let Some(inner) = weak.upgrade() else { return };
+        let Some(status) = inner.pool.status_of(&server) else {
+            return;
+        };
+        let client = (status.state == ConnectionState::Online)
+            .then(|| inner.pool.client(&server))
+            .flatten();
+        let Some(client) = client else {
+            let wait = inner.config.poll_interval;
+            drop(inner);
+            tokio::time::sleep(wait).await;
+            continue;
+        };
+        let Some(device_id) = inner.device_id.get().cloned() else {
+            let wait = inner.config.poll_interval;
+            drop(inner);
+            tokio::time::sleep(wait).await;
+            continue;
+        };
+        let headers = origin_headers(&device_id);
+        let opened = with_timeout(
+            &inner,
+            client
+                .open_event_stream_with_headers(&format!("/api/v1{DAEMON_CHANNEL_PATH}"), headers),
+        )
+        .await;
+        let mut stream = match opened {
+            Ok(stream) => stream,
+            Err(err) => {
+                debug!(server = %server, error = %scrubbed_error(&err), "cannot open the reverse stream; retrying");
+                backoff = next_channel_backoff(backoff, &inner.config);
+                announce = true;
+                let wait = backoff;
+                drop(inner);
+                tokio::time::sleep(wait).await;
+                continue;
+            }
+        };
+        if announce {
+            info!(server = %server, "reverse stream open");
+        } else {
+            debug!(server = %server, "reverse stream reopened");
+        }
+        announce = false;
+        let opened_at = Instant::now();
+        let config = inner.config.clone();
+        let inputs: AttachInputs = Arc::default();
+        let local = inner.local.clone();
+        drop(inner);
+        loop {
+            let item = match tokio::time::timeout(config.channel_idle_timeout, stream.next()).await
+            {
+                Ok(Some(Ok(item))) => item,
+                Ok(Some(Err(_))) | Ok(None) | Err(_) => break,
+            };
+            let SseItem::Event(event) = item else {
+                continue;
+            };
+            if event.event.as_deref() != Some(DAEMON_CHANNEL_REQUEST_EVENT) {
+                continue;
+            }
+            let Ok(request) = serde_json::from_str::<DaemonChannelRequest>(&event.data) else {
+                warn!(server = %server, "an unreadable reverse-stream request");
+                continue;
+            };
+            handle_request(request, &client, &device_id, &local, &inputs);
+        }
+        // Every attachment of this stream ends with it.
+        lock(&inputs).clear();
+        // A stream that lived a third of the idle timeout (one keep-alive
+        // interval, 15 s, by default) was healthy: reopen it at once. One that
+        // ended sooner is retried after a growing backoff.
+        if opened_at.elapsed() >= config.channel_idle_timeout / 3 {
+            backoff = Duration::ZERO;
+            announce = true;
+            debug!(server = %server, "reverse stream closed; reopening");
+        } else {
+            backoff = next_channel_backoff(backoff, &config);
+            debug!(
+                server = %server,
+                backoff = ?backoff,
+                "reverse stream closed soon after opening; reopening after a backoff"
+            );
+            tokio::time::sleep(backoff).await;
+        }
+    }
+}
+
+fn handle_request(
+    request: DaemonChannelRequest,
+    client: &RestClient,
+    device_id: &str,
+    local: &Arc<dyn LocalSessions>,
+    inputs: &AttachInputs,
+) {
+    match request {
+        DaemonChannelRequest::Diff { id, session_id } => {
+            let local = local.clone();
+            answer_json(client, device_id, id, "diff", async move {
+                local.diff(&session_id).await
+            });
+        }
+        DaemonChannelRequest::Logs {
+            id,
+            session_id,
+            query,
+        } => {
+            let local = local.clone();
+            answer_json(client, device_id, id, "logs", async move {
+                local.logs(&session_id, &query).await
+            });
+        }
+        DaemonChannelRequest::Participants { id, session_id } => {
+            let local = local.clone();
+            answer_json(client, device_id, id, "participants", async move {
+                local.participants(&session_id).await
+            });
+        }
+        DaemonChannelRequest::FsSnapshots {
+            id,
+            session_id,
+            query,
+        } => {
+            let local = local.clone();
+            answer_json(client, device_id, id, "snapshots", async move {
+                local.fs_snapshots(&session_id, &query).await
+            });
+        }
+        DaemonChannelRequest::Files {
+            id,
+            session_id,
+            query,
+        } => {
+            let local = local.clone();
+            answer_json(client, device_id, id, "files", async move {
+                local.files(&session_id, &query).await
+            });
+        }
+        DaemonChannelRequest::FileMetadata {
+            id,
+            session_id,
+            path,
+            query,
+        } => {
+            let local = local.clone();
+            answer_json(client, device_id, id, "file metadata", async move {
+                local.file_metadata(&session_id, &path, &query).await
+            });
+        }
+        DaemonChannelRequest::FileContent {
+            id,
+            session_id,
+            path,
+            query,
+        } => {
+            let local = local.clone();
+            answer_json(client, device_id, id, "file content", async move {
+                local.file_content(&session_id, &path, &query).await
+            });
+        }
+        DaemonChannelRequest::FileDiff {
+            id,
+            session_id,
+            path,
+            query,
+        } => {
+            let local = local.clone();
+            answer_json(client, device_id, id, "file diff", async move {
+                local.file_diff(&session_id, &path, &query).await
+            });
+        }
+        DaemonChannelRequest::Attach {
+            id,
+            session_id,
+            attach,
+        } => {
+            let (input_tx, input_rx) = mpsc::unbounded_channel();
+            lock(inputs).insert(id.clone(), input_tx);
+            let client = client.clone();
+            let local = local.clone();
+            let headers = origin_headers(device_id);
+            let inputs = inputs.clone();
+            tokio::spawn(async move {
+                serve_attach(&client, headers, &local, &id, &session_id, attach, input_rx).await;
+                lock(&inputs).remove(&id);
+            });
+        }
+        DaemonChannelRequest::AttachInput { id, data } => {
+            use base64::Engine as _;
+            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else {
+                return;
+            };
+            if let Some(tx) = lock(inputs).get(&id) {
+                let _ = tx.send(bytes);
+            }
+        }
+        DaemonChannelRequest::AttachClose { id } => {
+            lock(inputs).remove(&id);
+        }
+    }
+}
+
+/// Compute a request's one JSON answer and post it back for request `id`.
+fn answer_json(
+    client: &RestClient,
+    device_id: &str,
+    id: String,
+    what: &'static str,
+    answer: impl std::future::Future<Output = DaemonDiffAnswer> + Send + 'static,
+) {
+    let client = client.clone();
+    let headers = origin_headers(device_id);
+    tokio::spawn(async move {
+        let answer = answer.await;
+        let path = format!("/api/v1{DAEMON_CHANNEL_PATH}/{id}");
+        let result: Result<serde_json::Value, RestClientError> = client
+            .request_json_with_headers(reqwest::Method::POST, &path, headers, Some(&answer))
+            .await;
+        if let Err(err) = result {
+            // Only worth a debug line: the requester times out.
+            debug!(error = %err, "could not deliver a {what} answer");
+        }
+    });
+}
+
+/// Serve one attachment: answer, then stream the session's terminal to the
+/// server while its input comes back down the reverse stream.
+async fn serve_attach(
+    client: &RestClient,
+    headers: reqwest::header::HeaderMap,
+    local: &Arc<dyn LocalSessions>,
+    id: &str,
+    session_id: &str,
+    attach: ah_connectivity::control_messages::AttachSessionTerminal,
+    mut input: mpsc::UnboundedReceiver<Vec<u8>>,
+) {
+    // Anything unrecognised is read-only: a mode string this build does not
+    // know is not permission to type.
+    let read_write = matches!(attach.mode.as_str(), "rw" | "readwrite");
+    let (out_tx, out_rx) = mpsc::channel::<Result<Vec<u8>, std::io::Error>>(64);
+    let subscription = local.subscribe_pty(session_id).await;
+    let (backlog, mut live) = match subscription {
+        Ok(subscription) => subscription,
+        Err(reason) => {
+            let refusal = ControlMessage::AttachErr(AttachErr {
+                code: "no_live_execution".to_string(),
+                message: Some(reason),
+            });
+            let _ = out_tx.send(Ok(frame_attach_answer(&refusal))).await;
+            drop(out_tx);
+            let body = tokio_stream_from(out_rx);
+            let _ = client
+                .post_byte_stream(
+                    &format!("/api/v1{DAEMON_CHANNEL_PATH}/{id}"),
+                    headers,
+                    DAEMON_ATTACH_STREAM_CONTENT_TYPE,
+                    body,
+                )
+                .await;
+            return;
+        }
+    };
+    // Listed among the session's attachments until the attachment ends.
+    let _presence = local.relayed_attachment(session_id, read_write);
+    let ok = ControlMessage::AttachOk(AttachOk {
+        execution_id: session_id.to_string(),
+        cols: attach.cols,
+        rows: attach.rows,
+        connection_epoch: attach.connection_epoch,
+    });
+    let path = format!("/api/v1{DAEMON_CHANNEL_PATH}/{id}");
+    let post = {
+        let client = client.clone();
+        let body = tokio_stream_from(out_rx);
+        tokio::spawn(async move {
+            client
+                .post_byte_stream(&path, headers, DAEMON_ATTACH_STREAM_CONTENT_TYPE, body)
+                .await
+        })
+    };
+    let skip_backlog = attach.backlog.as_deref() == Some("none");
+    let downstream = async {
+        if out_tx.send(Ok(frame_attach_answer(&ok))).await.is_err() {
+            return;
+        }
+        if !skip_backlog {
+            for frame in backlog {
+                if out_tx.send(Ok(frame.to_length_prefixed_bytes())).await.is_err() {
+                    return;
+                }
+            }
+        }
+        loop {
+            match live.recv().await {
+                Ok(frame) => {
+                    let exit = matches!(frame, TaskManagerMessage::PtyExit(_));
+                    if out_tx.send(Ok(frame.to_length_prefixed_bytes())).await.is_err() || exit {
+                        return;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    };
+    let upstream = async {
+        let mut carried: Vec<u8> = Vec::new();
+        while let Some(bytes) = input.recv().await {
+            carried.extend_from_slice(&bytes);
+            while carried.len() >= 4 {
+                let len =
+                    u32::from_le_bytes(carried[0..4].try_into().expect("four bytes")) as usize;
+                if len > 1024 * 1024 {
+                    carried.clear();
+                    break;
+                }
+                if carried.len() < 4 + len {
+                    break;
+                }
+                let frame: Vec<u8> = carried.drain(..4 + len).collect();
+                let mut reader = frame.as_slice();
+                let Ok(message) = TaskManagerMessage::read_from(&mut reader).await else {
+                    continue;
+                };
+                match message {
+                    // Read-only is enforced here, on the machine running the
+                    // session, whatever the server let through.
+                    TaskManagerMessage::InjectInput(data) if read_write => {
+                        local.inject_bytes(session_id, &data).await;
+                    }
+                    TaskManagerMessage::PtyResize((cols, rows)) => {
+                        local.inject_resize(session_id, cols, rows).await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    };
+    tokio::select! {
+        _ = downstream => {}
+        _ = upstream => {}
+    }
+    drop(out_tx);
+    post.abort();
+}
+
+fn tokio_stream_from(
+    mut rx: mpsc::Receiver<Result<Vec<u8>, std::io::Error>>,
+) -> impl futures_util::Stream<Item = Result<Vec<u8>, std::io::Error>> + Send + 'static {
+    futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx))
+}
+
+// ---------------------------------------------------------------------------
+// The daemon's own sessions, from its REST state
+// ---------------------------------------------------------------------------
+
+/// The status and JSON body of one of the daemon's own REST answers.
+async fn json_answer(
+    response: Result<axum::response::Response, ah_rest_server::error::ServerError>,
+) -> DaemonDiffAnswer {
+    use axum::response::IntoResponse as _;
+    let response = response.unwrap_or_else(|err| err.into_response());
+    let status = response.status().as_u16();
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024 * 1024)
+        .await
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(serde_json::Value::Null);
+    DaemonDiffAnswer { status, body }
+}
+
+/// The daemon's own raw file answer as a `fileContent` answer: the bytes,
+/// base64-encoded so they survive the JSON answer, beside the content type,
+/// snapshot and path it served them with ([`DaemonFileContent`]). A refusal is
+/// relayed as [`json_answer`] relays it. A file larger than
+/// [`DAEMON_FILE_CONTENT_MAX_BYTES`] is answered `413
+/// file_too_large_for_relay` rather than as an answer the server would refuse
+/// for its size, which would leave the client waiting for the server's
+/// timeout.
+async fn file_content_answer(
+    response: Result<axum::response::Response, ah_rest_server::error::ServerError>,
+) -> DaemonDiffAnswer {
+    use axum::response::IntoResponse as _;
+    use base64::Engine as _;
+    let response = response.unwrap_or_else(|err| err.into_response());
+    if !response.status().is_success() {
+        return json_answer(Ok(response)).await;
+    }
+    let (parts, body) = response.into_parts();
+    let header = |name: &str| {
+        parts
+            .headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let content_type = header("content-type");
+    let snapshot_id = header("x-ah-snapshot-id");
+    let path = header("x-ah-file-path");
+    let Ok(bytes) = axum::body::to_bytes(body, DAEMON_FILE_CONTENT_MAX_BYTES).await else {
+        return DaemonDiffAnswer {
+            status: 413,
+            body: serde_json::json!({
+                "code": "file_too_large_for_relay",
+                "message": format!(
+                    "the file is larger than the {} MiB this machine relays through a server",
+                    DAEMON_FILE_CONTENT_MAX_BYTES / (1024 * 1024)
+                ),
+            }),
+        };
+    };
+    let content = DaemonFileContent {
+        path,
+        snapshot_id,
+        content_type,
+        bytes_b64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+    };
+    DaemonDiffAnswer {
+        status: 200,
+        body: serde_json::to_value(content).unwrap_or(serde_json::Value::Null),
+    }
+}
+
+/// [`LocalSessions`] over the daemon's own REST state: the same answers its
+/// `GET /api/v1/sessions/{id}`, `GET /api/v1/sessions/{id}/diff`,
+/// `GET /api/v1/sessions/{id}/logs`, file and per-file diff endpoints and
+/// terminal WebSocket give a local client.
+pub struct AppStateLocalSessions {
+    state: ah_rest_server::state::AppState,
+    /// This machine's name, as every registration names it.
+    host: Option<String>,
+}
+
+impl AppStateLocalSessions {
+    /// Over `state`, naming this machine by its device name
+    /// ([`ah_device_id::reported_device_name`]: `AH_DEVICE_NAME`, else the
+    /// host name), resolved once.
+    pub fn new(state: ah_rest_server::state::AppState) -> Self {
+        let host = ah_device_id::reported_device_name();
+        if let Some(reason) = device_name_problem(host.as_deref()) {
+            warn!(
+                event = "upstream_device_name_missing",
+                reason,
+                "this machine has no usable device name, so its sessions are registered with \
+                 connected servers without a host; set AH_DEVICE_NAME"
+            );
+        }
+        Self { state, host }
+    }
+}
+
+/// Why `name` cannot name this machine's sessions on a server, if it
+/// cannot: `unset` (no `AH_DEVICE_NAME` and no host name) or `invalid` (a
+/// name the server would refuse, which a registration therefore drops).
+fn device_name_problem(name: Option<&str>) -> Option<&'static str> {
+    let Some(name) = name else {
+        return Some("unset");
+    };
+    let kept = DirectSessionRegistration {
+        host: Some(name.to_string()),
+        ..DirectSessionRegistration::bare(SessionStatus::Running)
+    }
+    .sanitized()
+    .host;
+    kept.is_none().then_some("invalid")
+}
+
+/// The registration of the session `session` describes, as this machine
+/// knows it. A launch-time stand-in for the version or model (`latest`,
+/// `default`) is not a value and is left out ([`reported_agent_detail`]); so
+/// is an agent name the server could not accept.
+///
+/// [`reported_agent_detail`]: ah_rest_api_contract::reported_agent_detail
+pub fn registration_of(
+    session: &ah_rest_api_contract::Session,
+    host: Option<&str>,
+) -> DirectSessionRegistration {
+    let detail =
+        |value: &str| ah_rest_api_contract::reported_agent_detail(value).map(str::to_string);
+    DirectSessionRegistration {
+        agent: Some(session.agent.agent.software.to_string())
+            .filter(|agent| ah_rest_api_contract::valid_direct_agent_name(agent)),
+        agent_version: detail(&session.agent.agent.version),
+        model: detail(&session.agent.model),
+        host: host.map(str::to_string),
+        description: session.description.clone(),
+        status: session.status.clone(),
+        started_at: session.started_at.or(Some(session.created_at)),
+        ended_at: session.ended_at,
+    }
+    .sanitized()
+}
+
+#[async_trait::async_trait]
+impl LocalSessions for AppStateLocalSessions {
+    async fn describe(&self, session_id: &str) -> Option<DirectSessionRegistration> {
+        let view = ah_rest_server::handlers::sessions::get_session(
+            axum::Extension(ah_local_db::TenantContext::default()),
+            axum::extract::State(self.state.clone()),
+            axum::extract::Path(session_id.to_string()),
+        )
+        .await
+        .ok()?
+        .0;
+        Some(registration_of(&view.session, self.host.as_deref()))
+    }
+
+    async fn diff(&self, session_id: &str) -> DaemonDiffAnswer {
+        json_answer(
+            ah_rest_server::handlers::sessions::get_session_diff(
+                axum::Extension(ah_local_db::TenantContext::default()),
+                axum::extract::State(self.state.clone()),
+                axum::extract::Path(session_id.to_string()),
+                axum::extract::Query(Default::default()),
+            )
+            .await,
+        )
+        .await
+    }
+
+    async fn logs(&self, session_id: &str, query: &LogQuery) -> DaemonDiffAnswer {
+        json_answer(
+            ah_rest_server::handlers::sessions::get_session_logs(
+                axum::Extension(ah_local_db::TenantContext::default()),
+                axum::extract::State(self.state.clone()),
+                axum::extract::Path(session_id.to_string()),
+                axum::extract::Query(query.clone()),
+            )
+            .await,
+        )
+        .await
+    }
+
+    async fn participants(&self, session_id: &str) -> DaemonDiffAnswer {
+        json_answer(
+            ah_rest_server::handlers::sessions::get_session_participants(
+                axum::Extension(ah_local_db::TenantContext::default()),
+                axum::extract::State(self.state.clone()),
+                axum::extract::Path(session_id.to_string()),
+            )
+            .await
+            .map(axum::response::IntoResponse::into_response),
+        )
+        .await
+    }
+
+    async fn fs_snapshots(
+        &self,
+        session_id: &str,
+        query: &ListSessionFsSnapshotsQuery,
+    ) -> DaemonDiffAnswer {
+        json_answer(
+            ah_rest_server::handlers::sessions::list_session_fs_snapshots(
+                axum::Extension(ah_local_db::TenantContext::default()),
+                axum::extract::State(self.state.clone()),
+                axum::extract::Path(session_id.to_string()),
+                axum::extract::Query(query.clone()),
+            )
+            .await,
+        )
+        .await
+    }
+
+    fn relayed_attachment(
+        &self,
+        session_id: &str,
+        read_write: bool,
+    ) -> Option<ah_rest_server::session_presence::AttachmentGuard> {
+        let role = if read_write {
+            ah_rest_api_contract::AttachmentRole::Driver
+        } else {
+            ah_rest_api_contract::AttachmentRole::Viewer
+        };
+        Some(self.state.session_presence.attach(session_id, role, true))
+    }
+
+    async fn files(&self, session_id: &str, query: &ListSessionFilesQuery) -> DaemonDiffAnswer {
+        json_answer(
+            ah_rest_server::handlers::sessions::list_session_files(
+                axum::Extension(ah_local_db::TenantContext::default()),
+                axum::extract::State(self.state.clone()),
+                axum::extract::Path(session_id.to_string()),
+                axum::extract::Query(query.clone()),
+                axum::extract::Query(Default::default()),
+            )
+            .await,
+        )
+        .await
+    }
+
+    async fn file_metadata(
+        &self,
+        session_id: &str,
+        path: &str,
+        query: &SessionFileQuery,
+    ) -> DaemonDiffAnswer {
+        json_answer(
+            ah_rest_server::handlers::sessions::get_session_file_metadata(
+                axum::Extension(ah_local_db::TenantContext::default()),
+                axum::extract::State(self.state.clone()),
+                axum::extract::Path((session_id.to_string(), path.to_string())),
+                axum::extract::Query(query.clone()),
+            )
+            .await,
+        )
+        .await
+    }
+
+    async fn file_content(
+        &self,
+        session_id: &str,
+        path: &str,
+        query: &SessionFileQuery,
+    ) -> DaemonDiffAnswer {
+        // The whole file, with no `Range`: the server serves ranges itself.
+        file_content_answer(
+            ah_rest_server::handlers::sessions::read_session_file_content(
+                axum::Extension(ah_local_db::TenantContext::default()),
+                axum::extract::State(self.state.clone()),
+                axum::extract::Path((session_id.to_string(), path.to_string())),
+                axum::extract::Query(query.clone()),
+                axum::extract::Query(Default::default()),
+                axum::http::HeaderMap::new(),
+            )
+            .await,
+        )
+        .await
+    }
+
+    async fn file_diff(
+        &self,
+        session_id: &str,
+        path: &str,
+        query: &SessionFileDiffQuery,
+    ) -> DaemonDiffAnswer {
+        json_answer(
+            ah_rest_server::handlers::sessions::get_session_file_diff(
+                axum::Extension(ah_local_db::TenantContext::default()),
+                axum::extract::State(self.state.clone()),
+                axum::extract::Path((session_id.to_string(), path.to_string())),
+                axum::extract::Query(query.clone()),
+                axum::extract::Query(Default::default()),
+            )
+            .await,
+        )
+        .await
+    }
+
+    async fn subscribe_pty(
+        &self,
+        session_id: &str,
+    ) -> Result<
+        (
+            Vec<TaskManagerMessage>,
+            tokio::sync::broadcast::Receiver<TaskManagerMessage>,
+        ),
+        String,
+    > {
+        let controller = self
+            .state
+            .task_controller
+            .as_ref()
+            .ok_or_else(|| "this daemon serves no terminals".to_string())?;
+        controller.subscribe_pty(session_id).await.map_err(|err| format!("{err:#}"))
+    }
+
+    async fn inject_bytes(&self, session_id: &str, bytes: &[u8]) {
+        if let Some(controller) = self.state.task_controller.as_ref() {
+            let _ = controller.inject_bytes(session_id, bytes).await;
+        }
+    }
+
+    async fn inject_resize(&self, session_id: &str, cols: u16, rows: u16) {
+        if let Some(controller) = self.state.task_controller.as_ref() {
+            let _ = controller.inject_resize(session_id, cols, rows).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_server_is_sent_no_working_directory_or_prompt() {
+        let payload = serde_json::json!({
+            "agent": {"agent": {"software": "claude", "version": "1"}, "model": "", "count": 1},
+            "task_prompt": "the launch prompt",
+            "workspace_path": "/home/someone/work",
+            "workspace_provider": "in_place",
+            "llm_proxy": {"url": "http://proxy.invalid"},
+        });
+        let event = ah_rest_api_contract::SessionEvent::Orchestration(
+            ah_rest_api_contract::types::SessionOrchestrationEvent {
+                kind: b"session_metadata".to_vec(),
+                target_session_id: None,
+                description: None,
+                payload: serde_json::to_vec(&payload).ok(),
+                timestamp: 1,
+            },
+        );
+        let record = Record::AgentEvent(ah_recorder::format::RecAgentEvent::new(
+            1,
+            7,
+            ah_recorder::format::EVENT_TAG_AGENT_MESSAGE,
+            serde_json::to_vec(&event).unwrap(),
+        ));
+        let Record::AgentEvent(sent) = upstream_record(&record) else {
+            panic!("an agent event stays one");
+        };
+        let text = String::from_utf8_lossy(&sent.payload).into_owned();
+        let decoded: ah_rest_api_contract::SessionEvent =
+            serde_json::from_slice(&sent.payload).unwrap();
+        let ah_rest_api_contract::SessionEvent::Orchestration(orchestration) = decoded else {
+            panic!("still the metadata event");
+        };
+        let kept: serde_json::Value =
+            serde_json::from_slice(orchestration.payload.as_deref().unwrap()).unwrap();
+        assert_eq!(kept["workspace_provider"], "in_place");
+        assert!(kept["agent"].is_object());
+        for secret in ["the launch prompt", "/home/someone/work", "proxy.invalid"] {
+            assert!(
+                !text.contains(secret),
+                "{secret} reached the server: {text}"
+            );
+        }
+        // Any other event is sent byte for byte.
+        let log = ah_rest_api_contract::SessionEvent::log(
+            ah_rest_api_contract::SessionLogLevel::Info,
+            "/home/someone/work is fine in a log".to_string(),
+            None,
+            2,
+        );
+        let other = Record::AgentEvent(ah_recorder::format::RecAgentEvent::new(
+            2,
+            8,
+            ah_recorder::format::EVENT_TAG_AGENT_MESSAGE,
+            serde_json::to_vec(&log).unwrap(),
+        ));
+        assert_eq!(upstream_record(&other), other);
+    }
+
+    /// The startup warning names why a machine's sessions will carry no
+    /// host: no name at all, or one a server would refuse.
+    #[test]
+    fn a_missing_or_unusable_device_name_is_named() {
+        assert_eq!(device_name_problem(None), Some("unset"));
+        assert_eq!(device_name_problem(Some("build-07")), None);
+        assert_eq!(device_name_problem(Some("bad host/name")), Some("invalid"));
+        assert_eq!(
+            device_name_problem(Some(&"h".repeat(10_000))),
+            Some("invalid")
+        );
+    }
+
+    /// A secret an error carries never reaches what is logged or persisted.
+    #[test]
+    fn an_error_is_scrubbed_before_it_is_logged() {
+        let text = scrubbed(&"refused: key ahpx_canary0123456789 is revoked");
+        assert!(!text.contains("ahpx_"), "{text}");
+        assert!(text.starts_with("refused: key "), "{text}");
+    }
+
+    #[test]
+    fn server_names_round_trip_through_the_outbox_file_name() {
+        for name in ["hub", "my hub/2", "ünï", "a.b"] {
+            let encoded = encode_server_name(name);
+            assert!(encoded.chars().all(|c| c.is_ascii_alphanumeric() || "-_%".contains(c)));
+            assert_eq!(decode_server_name(&encoded).as_deref(), Some(name));
+        }
+    }
+
+    #[test]
+    fn two_urls_for_one_server_in_different_spellings_share_one_key() {
+        assert_eq!(
+            canonical_server_url("HTTPS://Hub.Example:443"),
+            canonical_server_url("https://hub.example/")
+        );
+        assert_ne!(
+            canonical_server_url("http://hub.example"),
+            canonical_server_url("https://hub.example")
+        );
+        // A URL that does not parse is its own key, and matches only itself.
+        assert_eq!(canonical_server_url("not a url"), "not a url");
+    }
+
+    #[test]
+    fn the_first_name_of_each_server_holds_its_reverse_stream() {
+        let names = reverse_stream_names([
+            ("hub", "https://hub.example"),
+            ("hub-alias", "https://HUB.example:443/"),
+            ("lan", "http://10.0.0.5:8080"),
+        ]);
+        assert_eq!(
+            names,
+            BTreeSet::from(["hub".to_string(), "lan".to_string()])
+        );
+        assert!(reverse_stream_names(std::iter::empty()).is_empty());
+    }
+
+    #[test]
+    fn the_backoff_starts_at_the_poll_interval_doubles_and_stops_at_the_maximum() {
+        let config = DirectUpstreamConfig {
+            poll_interval: Duration::from_millis(500),
+            max_backoff: Duration::from_secs(2),
+            ..DirectUpstreamConfig::default()
+        };
+        let mut backoff = Duration::ZERO;
+        let mut steps = Vec::new();
+        for _ in 0..5 {
+            backoff = next_channel_backoff(backoff, &config);
+            steps.push(backoff);
+        }
+        assert_eq!(
+            steps,
+            [500, 1000, 2000, 2000, 2000].map(Duration::from_millis)
+        );
+        // A poll interval of zero still backs off: the first step is 100 ms.
+        let zero = DirectUpstreamConfig {
+            poll_interval: Duration::ZERO,
+            ..config
+        };
+        assert_eq!(
+            next_channel_backoff(Duration::ZERO, &zero),
+            Duration::from_millis(100)
+        );
+    }
+
+    #[test]
+    fn an_outbox_persists_and_only_unsettled_ones_are_owed() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(ensure_outbox(dir.path(), "s-1", "hub").unwrap());
+        assert!(!ensure_outbox(dir.path(), "s-1", "hub").unwrap());
+        assert!(ensure_outbox(dir.path(), "s-2", "hub").unwrap());
+        write_outbox(
+            dir.path(),
+            "s-2",
+            "hub",
+            &OutboxState {
+                acked: 3,
+                finalized: true,
+                ..OutboxState::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            scan_owed(dir.path()),
+            vec![("s-1".to_string(), "hub".to_string())]
+        );
+        assert_eq!(read_outbox(dir.path(), "s-2", "hub").unwrap().acked, 3);
+    }
+
+    /// A raw file served by the daemon's own handler, as `raw_file_response`
+    /// shapes it.
+    fn raw_file(bytes: Vec<u8>) -> axum::response::Response {
+        axum::response::Response::builder()
+            .status(200)
+            .header("content-type", "application/octet-stream")
+            .header("x-ah-snapshot-id", "head")
+            .header("x-ah-file-path", "blob.bin")
+            .body(axum::body::Body::from(bytes))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_file_answer_carries_binary_bytes_base64_encoded() {
+        use base64::Engine as _;
+        let bytes = b"\x00\xff\xfe\x80not-utf8\xc3\x28".to_vec();
+        let answer = file_content_answer(Ok(raw_file(bytes.clone()))).await;
+        assert_eq!(answer.status, 200);
+        let content: DaemonFileContent = serde_json::from_value(answer.body).unwrap();
+        assert_eq!(
+            (
+                content.path.as_str(),
+                content.snapshot_id.as_str(),
+                content.content_type.as_str()
+            ),
+            ("blob.bin", "head", "application/octet-stream")
+        );
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD.decode(content.bytes_b64).unwrap(),
+            bytes
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_file_is_relayed_as_its_refusal() {
+        let answer = file_content_answer(Err(ah_rest_server::error::ServerError::NotFound(
+            "not modified".to_string(),
+        )))
+        .await;
+        assert_eq!(answer.status, 404);
+        assert!(answer.body.to_string().contains("not modified"));
+    }
+
+    #[tokio::test]
+    async fn a_file_too_large_to_relay_is_answered_413() {
+        let answer =
+            file_content_answer(Ok(raw_file(vec![b'x'; DAEMON_FILE_CONTENT_MAX_BYTES + 1]))).await;
+        assert_eq!(answer.status, 413);
+        assert_eq!(answer.body["code"], "file_too_large_for_relay");
+        // The largest file that is relayed fits the answer a server accepts.
+        let answer =
+            file_content_answer(Ok(raw_file(vec![0xff; DAEMON_FILE_CONTENT_MAX_BYTES]))).await;
+        assert_eq!(answer.status, 200);
+        assert!(
+            serde_json::to_vec(&answer).unwrap().len()
+                < ah_rest_api_contract::DAEMON_ANSWER_MAX_BYTES
+        );
+    }
+}

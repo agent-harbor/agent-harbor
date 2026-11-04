@@ -153,12 +153,28 @@ pub(crate) fn options() -> Result<HostOptions, String> {
     })
 }
 
+/// The name libtest gives unit test `name` of module `module` (its
+/// `module_path!()`): the module path without the crate name.
+fn test_path(module: &str, name: &str) -> String {
+    let path = module.split_once("::").map_or(module, |(_, rest)| rest);
+    format!("{path}::{name}")
+}
+
+/// `Ok` when `output`, a [`rerun`] of test `name` of module `module`, shows
+/// that exactly that test ran and passed and nothing else did
+/// ([`crate::test_log::exactly_one_passed`]). The exit status alone cannot
+/// say so: libtest also exits successfully when `--exact` selects nothing.
+pub(crate) fn ran_exactly_once(output: &str, module: &str, name: &str) -> Result<(), String> {
+    crate::test_log::exactly_one_passed(output, &test_path(module, name))
+}
+
 /// Run the unit test `name` of module `module` (its `module_path!()`) again,
 /// alone, in a child process of this binary with `env` added: for tests that
 /// must change process-wide state (resource limits, signal dispositions) or
 /// run inside namespaces, which must not leak into other tests sharing this
 /// process. Waits at most `timeout` (then kills it: status `None`) and
-/// returns the exit status and everything the child printed.
+/// returns the exit status and everything the child printed; judge the
+/// output with [`ran_exactly_once`] as well as the status.
 pub(crate) fn rerun(
     module: &str,
     name: &str,
@@ -166,8 +182,7 @@ pub(crate) fn rerun(
     timeout: Duration,
 ) -> Result<(Option<ExitStatus>, String), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let path = module.split_once("::").map_or(module, |(_, rest)| rest);
-    let test = format!("{path}::{name}");
+    let test = test_path(module, name);
     let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
     let output = scratch.path().join("output");
     let file = std::fs::File::create(&output).map_err(|e| e.to_string())?;

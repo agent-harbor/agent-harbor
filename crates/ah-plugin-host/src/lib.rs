@@ -23,6 +23,8 @@
 //!   maximum crashes, restart budget, stable recovery, handshake, deadlines,
 //!   shutdown, stderr, line/nesting limits, queues and memory. Manifest
 //!   requests may only tighten it ([`PluginHostPolicy::tighten`]).
+//!   [`config::effective_policy`] loads it from an owner's layered
+//!   configuration, from trusted scopes only.
 //! * [`RuntimeAdapter`] — the provider-neutral seam: handshake, cancellation
 //!   notification and graceful-shutdown request. Payload types stay in the
 //!   adapter's crate.
@@ -54,6 +56,7 @@
 
 pub mod adapter;
 pub mod codec;
+pub mod config;
 pub mod correlation;
 pub mod health;
 pub mod host;

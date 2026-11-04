@@ -41,7 +41,6 @@ use crate::{
     settings::Settings,
     terminal::TerminalConfig,
     theme::Theme,
-    view_model::session_viewer_model::GutterConfig,
     viewer::ViewerConfig,
 };
 use ah_core::agent_paths::ACP_AGENT_FORBIDDEN_ENV_KEYS;
@@ -726,18 +725,12 @@ async fn start_session_and_configure_model(
 ) -> anyhow::Result<()> {
     session.start().await?;
 
+    // Only an explicit request selects a model; otherwise the bridge keeps the
+    // agent's own default (specs/Model-Selection.md).
     let model = config
         .model_id
         .clone()
-        .filter(|model| !model.trim().is_empty() && model != "default")
-        .or_else(|| {
-            let agent = ah_domain_types::model_defaults::acp_agent(&config.acp_command)?;
-            let home = config.session_home.clone().or_else(ah_core::resolve_real_user_home)?;
-            ah_agents::native_policy_model(
-                agent,
-                &ah_agents::AgentLaunchConfig::new(home).copy_credentials(false),
-            )
-        });
+        .filter(|model| !model.trim().is_empty() && model != "default");
     if let Some(model_id) = model {
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(15),
@@ -745,18 +738,7 @@ async fn start_session_and_configure_model(
         )
         .await
         .context("ACP model selection timed out")?;
-        if let Err(error) = result {
-            let implicit = config
-                .model_id
-                .as_deref()
-                .is_none_or(|value| value.trim().is_empty() || value == "default");
-            if implicit && format!("{error:#}").contains("-32601") {
-                tracing::warn!(%error, "ACP bridge has no model selection method; retaining native selection");
-            } else {
-                return Err(error)
-                    .with_context(|| format!("ACP model selection failed for {model_id}"));
-            }
-        }
+        result.with_context(|| format!("ACP model selection failed for {model_id}"))?;
     }
 
     Ok(())
@@ -2545,7 +2527,14 @@ async fn spawn_send_prompt_socket_reader(
             return;
         }
     };
-    run_send_prompt_socket_reader(stream, session_id, prompt_tx, replay_cache).await;
+    run_send_prompt_socket_reader(
+        stream,
+        session_id,
+        prompt_tx,
+        replay_cache,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
 }
 
 async fn connect_send_prompt_socket(
@@ -2583,11 +2572,17 @@ async fn connect_send_prompt_socket(
     }
 }
 
+/// Serve stable prompt operations from `stream` until it ends or `stop` is
+/// cancelled. `stop` only ends the wait for the NEXT frame: an operation
+/// already read is carried through to its acknowledgement, so a prompt the
+/// dispatch loop delivered is acknowledged as delivered even when the session
+/// ends right after it (see [`close_prompt_socket_reader`]).
 async fn run_send_prompt_socket_reader(
     mut stream: ah_core::task_manager_ipc::BoxedIpcStream,
     session_id: String,
     prompt_tx: tokio::sync::mpsc::Sender<SocketPrompt>,
     replay_cache: ah_core::structured_prompt::PromptOperationReplayCache,
+    stop: tokio_util::sync::CancellationToken,
 ) {
     use ah_core::structured_prompt::{PromptOperationReplay, PromptWriteOutcome};
     use ah_core::task_manager_wire::{PromptDeliveryAckPayload, TaskManagerMessage};
@@ -2598,12 +2593,18 @@ async fn run_send_prompt_socket_reader(
     );
 
     loop {
-        match tokio::time::timeout(
-            PROMPT_SOCKET_IO_TIMEOUT,
-            TaskManagerMessage::read_from(&mut stream),
-        )
-        .await
-        {
+        let next = tokio::select! {
+            biased;
+            () = stop.cancelled() => {
+                tracing::debug!(%session_id, "send-prompt reader: closed by the dispatch loop");
+                break;
+            }
+            next = tokio::time::timeout(
+                PROMPT_SOCKET_IO_TIMEOUT,
+                TaskManagerMessage::read_from(&mut stream),
+            ) => next,
+        };
+        match next {
             Ok(Ok(TaskManagerMessage::SendPromptOperation(operation))) => {
                 let operation_id = match String::from_utf8(operation.operation_id) {
                     Ok(id) if !id.is_empty() => id,
@@ -2747,6 +2748,47 @@ async fn wait_for_prompt_socket_reader_exit(
     match reader.as_mut() {
         Some(reader) => reader.await,
         None => std::future::pending().await,
+    }
+}
+
+/// How long closing the reverse prompt source waits for an acknowledgement
+/// already in flight before it gives up and aborts the reader.
+const PROMPT_SOCKET_READER_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Close the reverse prompt source: stop reading new prompt operations, let
+/// the reader acknowledge the ones it already took, then end it.
+///
+/// Aborting the reader instead lost acknowledgements: a turn that fails
+/// straight after its prompt is dispatched ends the dispatch loop, which used
+/// to abort the reader in the window between the dispatch completing and its
+/// `PromptDeliveryAck` being written, so the sender read an early EOF and
+/// reported a delivered prompt as `delivery_uncertain`. Dropping
+/// `socket_prompt_rx` first resolves any operation still queued and never
+/// dispatched to an ambiguous acknowledgement instead of a wait for the
+/// dispatch timeout. A reader that does not end within
+/// [`PROMPT_SOCKET_READER_CLOSE_TIMEOUT`] is aborted.
+async fn close_prompt_socket_reader(
+    reader: Option<tokio::task::JoinHandle<()>>,
+    stop: &tokio_util::sync::CancellationToken,
+    socket_prompt_rx: tokio::sync::mpsc::Receiver<SocketPrompt>,
+) {
+    stop.cancel();
+    drop(socket_prompt_rx);
+    let Some(mut reader) = reader else {
+        return;
+    };
+    match tokio::time::timeout(PROMPT_SOCKET_READER_CLOSE_TIMEOUT, &mut reader).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            if !error.is_cancelled() {
+                tracing::warn!(%error, "Structured-prompt socket reader task failed");
+            }
+        }
+        Err(_) => {
+            tracing::warn!("Structured-prompt socket reader did not close in time; aborting it");
+            reader.abort();
+            let _ = reader.await;
+        }
     }
 }
 
@@ -3203,7 +3245,6 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
                 terminal_cols: 120,
                 terminal_rows: 40,
                 scrollback: 1_000_000,
-                gutter: GutterConfig::default(),
                 is_replay_mode: true,
             },
             task_manager: NullTaskManager::new(),
@@ -3379,6 +3420,7 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
     // Establish readiness before sending the first prompt. Registration is
     // what changes a headless launch from one-shot to repromptable, and must be
     // known before the agent can publish its first EndTurn.
+    let prompt_socket_stop = tokio_util::sync::CancellationToken::new();
     let mut prompt_socket_reader = if let Some(socket_path) =
         structured_prompt_socket_path(config.task_manager_socket.as_deref(), one_turn)
     {
@@ -3387,12 +3429,14 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
                 let session_id = socket_session_id.clone();
                 let replay_cache =
                     ah_core::structured_prompt::PromptOperationReplayCache::default();
+                let stop = prompt_socket_stop.clone();
                 Some(tokio::spawn(async move {
                     run_send_prompt_socket_reader(
                         stream,
                         session_id,
                         socket_prompt_tx,
                         replay_cache,
+                        stop,
                     )
                     .await;
                 }))
@@ -3416,10 +3460,12 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
         prompt_socket_reader.is_some(),
     ));
     if let Err(error) = send_initial_prompt(&mut session, &config, is_non_interactive).await {
-        if let Some(reader) = prompt_socket_reader.take() {
-            reader.abort();
-            let _ = reader.await;
-        }
+        close_prompt_socket_reader(
+            prompt_socket_reader.take(),
+            &prompt_socket_stop,
+            socket_prompt_rx,
+        )
+        .await;
         let stop_result = session.stop().await;
         if let Some(bridge) = command_trace_bridge {
             bridge.shutdown().await;
@@ -3623,15 +3669,10 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
     // The reverse channel is a readiness lease. Close it as soon as this
     // dispatch loop stops accepting prompts; dropping a detached JoinHandle
     // would leave the socket registered long enough for a later prompt write
-    // to be falsely acknowledged after the ACP session had ended.
-    if let Some(prompt_socket_reader) = prompt_socket_reader {
-        prompt_socket_reader.abort();
-        if let Err(error) = prompt_socket_reader.await {
-            if !error.is_cancelled() {
-                tracing::warn!(%error, "Structured-prompt socket reader task failed");
-            }
-        }
-    }
+    // to be falsely acknowledged after the ACP session had ended. Closing
+    // stops it reading new prompts but lets it acknowledge the one it just
+    // dispatched (`close_prompt_socket_reader`).
+    close_prompt_socket_reader(prompt_socket_reader, &prompt_socket_stop, socket_prompt_rx).await;
 
     // Grace period: drain late-arriving events from background terminal monitoring tasks.
     // Terminal execution tasks (spawned during terminal/create interception) may emit
@@ -4036,6 +4077,149 @@ mod tests {
             .await
             .expect("prompt subscriber shutdown deadline")
             .expect("prompt subscriber task");
+    }
+
+    /// The dispatch loop ends right after it dispatched a prompt (a turn that
+    /// fails at once ends a headless session), and closing the reverse prompt
+    /// source must still let the reader acknowledge that prompt as delivered.
+    /// Aborting the reader there made the sender read an early EOF and report
+    /// the delivered prompt as `delivery_uncertain`
+    /// (`direct_session_activity::acp_model_error_finishes_session_and_publishes_report_and_monitor_event`).
+    /// The single-threaded test runtime does not poll the reader between the
+    /// dispatch completing and the close, which is the window the abort fell
+    /// into. A prompt still queued when the loop ends is acknowledged as
+    /// ambiguous, not left to an EOF.
+    #[tokio::test]
+    async fn closing_the_prompt_source_keeps_the_acknowledgement_of_a_dispatched_prompt() {
+        let socket_dir = tempfile::tempdir().expect("prompt socket directory");
+        let socket_path = socket_dir.path().join("task-manager.sock");
+        let mut listener = ah_core::task_manager_ipc::IpcListener::bind(&socket_path)
+            .expect("bind task-manager listener");
+        let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::channel(PROMPT_SOCKET_QUEUE_CAPACITY);
+        let socket = socket_path.to_string_lossy().to_string();
+        let (stream, server) = tokio::join!(
+            connect_send_prompt_socket(&socket, "closing-session"),
+            async {
+                let mut server = listener.accept().await.expect("accept prompt subscriber");
+                TaskManagerMessage::read_from(&mut server).await.expect("read registration");
+                TaskManagerMessage::PromptSubscriberReady(1)
+                    .write_to(&mut server)
+                    .await
+                    .expect("write readiness acknowledgement");
+                server
+            }
+        );
+        let mut server = server;
+        let stop = tokio_util::sync::CancellationToken::new();
+        let reader = tokio::spawn(run_send_prompt_socket_reader(
+            stream.expect("register the prompt subscriber"),
+            "closing-session".to_string(),
+            prompt_tx,
+            ah_core::structured_prompt::PromptOperationReplayCache::default(),
+            stop.clone(),
+        ));
+        let operation = |id: &[u8]| {
+            TaskManagerMessage::SendPromptOperation(
+                ah_core::task_manager_wire::PromptOperationPayload {
+                    operation_id: id.to_vec(),
+                    prompt: b"the prompt".to_vec(),
+                },
+            )
+        };
+        operation(b"dispatched").write_to(&mut server).await.expect("write the prompt");
+        let dispatched = tokio::time::timeout(Duration::from_secs(2), prompt_rx.recv())
+            .await
+            .expect("prompt dispatch deadline")
+            .expect("prompt channel remains open");
+        // Dispatched, and the session ends before the reader runs again.
+        dispatched.completed.send(Ok(())).expect("complete the dispatch");
+        close_prompt_socket_reader(Some(reader), &stop, prompt_rx).await;
+
+        let acknowledgement = tokio::time::timeout(
+            Duration::from_secs(2),
+            TaskManagerMessage::read_from(&mut server),
+        )
+        .await
+        .expect("acknowledgement deadline")
+        .expect("the reader acknowledges before it closes");
+        assert_eq!(
+            acknowledgement,
+            TaskManagerMessage::PromptDeliveryAck(
+                ah_core::task_manager_wire::PromptDeliveryAckPayload {
+                    operation_id: b"dispatched".to_vec(),
+                    accepted: 1,
+                    detail: Vec::new(),
+                }
+            )
+        );
+        // Closed: nothing reads the socket any more, so a later prompt is
+        // never acknowledged as delivered.
+        let after_close = TaskManagerMessage::read_from(&mut server).await;
+        assert!(
+            after_close.is_err(),
+            "the source is closed: {after_close:?}"
+        );
+    }
+
+    /// A prompt the reader queued but the dispatch loop never took is
+    /// acknowledged as ambiguous when the source closes, promptly, instead of
+    /// waiting out the dispatch timeout or ending in an EOF.
+    #[tokio::test]
+    async fn closing_the_prompt_source_resolves_a_queued_prompt_as_ambiguous() {
+        let socket_dir = tempfile::tempdir().expect("prompt socket directory");
+        let socket_path = socket_dir.path().join("task-manager.sock");
+        let mut listener = ah_core::task_manager_ipc::IpcListener::bind(&socket_path)
+            .expect("bind task-manager listener");
+        let (prompt_tx, prompt_rx) = tokio::sync::mpsc::channel(PROMPT_SOCKET_QUEUE_CAPACITY);
+        let socket = socket_path.to_string_lossy().to_string();
+        let (stream, server) = tokio::join!(
+            connect_send_prompt_socket(&socket, "queued-session"),
+            async {
+                let mut server = listener.accept().await.expect("accept prompt subscriber");
+                TaskManagerMessage::read_from(&mut server).await.expect("read registration");
+                TaskManagerMessage::PromptSubscriberReady(1)
+                    .write_to(&mut server)
+                    .await
+                    .expect("write readiness acknowledgement");
+                server
+            }
+        );
+        let mut server = server;
+        let stop = tokio_util::sync::CancellationToken::new();
+        let reader = tokio::spawn(run_send_prompt_socket_reader(
+            stream.expect("register the prompt subscriber"),
+            "queued-session".to_string(),
+            prompt_tx,
+            ah_core::structured_prompt::PromptOperationReplayCache::default(),
+            stop.clone(),
+        ));
+        TaskManagerMessage::SendPromptOperation(
+            ah_core::task_manager_wire::PromptOperationPayload {
+                operation_id: b"queued".to_vec(),
+                prompt: b"the prompt".to_vec(),
+            },
+        )
+        .write_to(&mut server)
+        .await
+        .expect("write the prompt");
+        // Let the reader queue it.
+        while prompt_rx.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let started = std::time::Instant::now();
+        close_prompt_socket_reader(Some(reader), &stop, prompt_rx).await;
+        assert!(started.elapsed() < ACP_PROMPT_DISPATCH_TIMEOUT);
+        let acknowledgement = TaskManagerMessage::read_from(&mut server)
+            .await
+            .expect("the queued prompt is acknowledged");
+        let TaskManagerMessage::PromptDeliveryAck(ack) = acknowledgement else {
+            panic!("expected an acknowledgement, got {acknowledgement:?}");
+        };
+        assert_eq!(ack.operation_id, b"queued");
+        assert_eq!(
+            ack.accepted, 2,
+            "never dispatched, so not reported delivered"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -5483,14 +5667,14 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn claude_acp_selects_explicit_default_before_first_prompt() {
+    async fn claude_acp_selects_no_model_unless_requested() {
         let log_path = std::env::temp_dir().join(format!(
-            "claude_acp_selects_explicit_default_before_first_prompt-{}.log",
+            "claude_acp_selects_no_model_unless_requested-{}.log",
             uuid::Uuid::new_v4()
         ));
         std::fs::write(
             &log_path,
-            "Running claude_acp_selects_explicit_default_before_first_prompt\n",
+            "Running claude_acp_selects_no_model_unless_requested\n",
         )
         .unwrap();
         let home = tempfile::tempdir().unwrap();
@@ -5512,14 +5696,8 @@ mod tests {
 
         assert_eq!(
             session.calls,
-            vec![
-                "start".to_string(),
-                format!(
-                    "set_model:{}",
-                    ah_domain_types::model_defaults::provider_model("claude")
-                ),
-                "prompt:hello".to_string()
-            ]
+            vec!["start".to_string(), "prompt:hello".to_string()],
+            "no model was requested, so none is selected: {log_path:?}"
         );
         std::fs::create_dir(home.path().join(".claude")).unwrap();
         std::fs::write(

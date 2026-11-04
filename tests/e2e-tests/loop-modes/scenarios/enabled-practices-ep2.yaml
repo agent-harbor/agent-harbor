@@ -1,0 +1,106 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Enabled-Practices EP2 (`tests/enabled_practices_ep2.rs`): sessions whose
+# prompts Agent Harbor assembles, each answering once. What is under test is
+# the request each real agent SENDS — its system text and first user turn — so
+# the answers are minimal.
+#
+# Every session's task text carries one bracketed marker, and the bracket's
+# content is captured, so one role definition serves as many sessions as a cell
+# launches, each with its own playback cursor:
+#
+# - `EP2-TASK[<id>]` — answer once;
+# - `EP2-HOLD[<id>]` — run a command that waits until the file the prompt names
+#   after "release file" exists, then answer: a session that is still RUNNING
+#   when the cell changes the configuration;
+# - `EP2-RESUME[<id>]` — the turn a resumed session takes;
+# - the architecture reviewer `ah review` spawns, which writes its report to the
+#   path its prompt names, as `review-isolated.yaml`'s does.
+
+name: enabled-practices-ep2
+description: sessions with assembled prompts, each answering once
+
+server:
+  mode: mock
+  roles:
+    task:
+      promptContains: 'EP2-TASK[${match:task}]'
+      promptExcludes:
+        - 'EP2-RESUME['
+    held:
+      promptContains: 'EP2-HOLD[${match:task}]'
+      promptExcludes:
+        - 'EP2-RESUME['
+    resumed:
+      promptContains: 'EP2-RESUME[${match:task}]'
+    architecture_reviewer:
+      promptContains:
+        - 'TOPIC: ARCHITECTURE / LAYERING / MODULE BOUNDARIES'
+        - '# REVIEW INVOCATION CONTEXT'
+
+timeline:
+  - role: task
+    userInputs:
+      - relativeTime: 0
+        input: 'EP2-TASK['
+  - role: task
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'EP2 task ${match:task} is done.'
+
+  - role: held
+    userInputs:
+      - relativeTime: 0
+        input: 'EP2-HOLD['
+  - role: held
+    agentToolUse:
+      toolName: runCmd
+      toolCallId: ep2-hold-wait
+      args:
+        command: >-
+          release='${prompt_between:release file `|`}' &&
+          until [ -f "$release" ]; do sleep 0.2; done &&
+          echo "EP2 hold released"
+        description: 'Wait for the release file'
+        timeout: 600000
+      result: 'EP2 hold released'
+      status: ok
+  - role: held
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'EP2 held task ${match:task} is done.'
+
+  - role: resumed
+    userInputs:
+      - relativeTime: 0
+        input: 'EP2-RESUME['
+  - role: resumed
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'EP2 resumed task ${match:task} is done.'
+
+  - role: architecture_reviewer
+    userInputs:
+      - relativeTime: 0
+        input: 'TOPIC: ARCHITECTURE / LAYERING / MODULE BOUNDARIES'
+  - role: architecture_reviewer
+    agentToolUse:
+      toolName: runCmd
+      toolCallId: ep2-architecture-report
+      args:
+        command: >-
+          report=$(printf '%s' '${prompt_between:the prompt variable `|`.}' | tr '\\' '/') &&
+          mkdir -p "$(dirname "$report")" &&
+          printf '%s\n' '{"summary": "No architecture findings.", "fixes_applied": [], "blocking_issues": [], "warnings": [], "verdict": "pass"}' > "$report"
+        description: 'Write the review report'
+      result: 'written'
+      status: ok
+  - role: architecture_reviewer
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'Wrote the architecture report.'

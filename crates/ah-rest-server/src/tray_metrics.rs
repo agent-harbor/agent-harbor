@@ -541,7 +541,13 @@ pub(crate) fn event_tokens(event: &SessionEvent) -> u64 {
         | SessionEvent::SessionWaitingForRateLimitReset(_)
         | SessionEvent::SessionRateLimitWaitCompleted(_)
         | SessionEvent::SessionAccountSwitched(_)
-        | SessionEvent::PriorityChanged(_) => 0,
+        | SessionEvent::PriorityChanged(_)
+        | SessionEvent::LlmTraffic(_)
+        | SessionEvent::LlmTrafficCapReached(_)
+        | SessionEvent::ProxySilence(_)
+        | SessionEvent::InvestigationVerdict(_)
+        | SessionEvent::SessionAwaitingInputKind(_)
+        | SessionEvent::SessionActivityObservation(_) => 0,
     }
 }
 
@@ -1322,6 +1328,7 @@ mod multi_server_tests {
         let origin_task = tokio::spawn(async move { axum::serve(listener, origin).await.unwrap() });
 
         let entry = ServerEntry {
+            fallback_urls: Vec::new(),
             url: url.clone(),
             auth_mode: ServerAuthMode::ApiKey,
             api_key: Some("fixture-key".to_string()),
@@ -1538,6 +1545,7 @@ mod multi_server_tests {
                 axum::serve(listener, origin).await.unwrap();
             }));
             let entry = ServerEntry {
+                fallback_urls: Vec::new(),
                 url: origin_url.clone(),
                 auth_mode: ServerAuthMode::ApiKey,
                 api_key: Some(key.to_string()),
@@ -1589,6 +1597,7 @@ mod multi_server_tests {
                 (
                     name.to_string(),
                     ServerEntry {
+                        fallback_urls: Vec::new(),
                         url: url.to_string(),
                         auth_mode: ServerAuthMode::Header,
                         api_key: None,

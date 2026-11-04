@@ -276,7 +276,9 @@ Amp calls OpenAI from its own servers.
    to ChatGPT and confirms the code. Automating that confirmation in a signed-in profile (CM3)
    needs a contract that types the user code, which CM3 does not do today. Codex treats a `404`
    from `deviceauth/usercode` as "device code login is not enabled", so the browser flow stays
-   the fallback.
+   the fallback. ☐ Proposed as `ah credentials mint --device-code`, the way a device without a
+   browser mints its own credential in an existing account
+   ([Vault-Account-Credentials-Operations.md § Q85](Vault-Account-Credentials-Operations.md#minting-a-credential-in-an-existing-account-q85)).
 
 ### Syncing Existing Browser Profiles and Batch Multi-Account Onboarding
 

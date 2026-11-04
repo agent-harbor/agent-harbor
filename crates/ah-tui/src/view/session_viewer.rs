@@ -12,12 +12,14 @@ use crate::view::draft_card::render_draft_card;
 use crate::view::{HitTestRegistry, Theme};
 use crate::view_model::TaskEntryViewModel;
 use crate::view_model::session_viewer_model::{
-    GutterConfig, GutterPosition, SearchState, SessionViewerFocusState, SessionViewerMode,
-    SessionViewerMouseAction, SessionViewerViewModel, TerminalOutputSpan,
+    SearchState, SessionViewerFocusState, SessionViewerMode, SessionViewerMouseAction,
+    SessionViewerViewModel, TerminalOutputSpan,
 };
+use ah_mux_ah::cursor::{CursorShape, FrameCursor, OverlayCursor, PaneCursor, PaneViewport};
+use ah_plugin_protocol::compositor::cell_modifiers;
 use ah_recorder::{LineIndex, ScreenLineIndex, TerminalState};
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
@@ -63,6 +65,14 @@ fn ansi_content_to_spans(content: &str, default_bg: Color) -> Vec<Span<'static>>
     let (_rows, cols) = screen.size();
     for col in 0..cols {
         if let Some(cell) = screen.cell(0, col) {
+            // The second cell of a wide character (CJK, most emoji) holds
+            // nothing: the character drawn in the first cell covers it, as
+            // ratatui's buffer does. Drawing a space for it would push every
+            // later cell of the line one column right of the agent's grid,
+            // and of its cursor (`specs/ah-agent-record.md` §6.0.6).
+            if cell.is_wide_continuation() {
+                continue;
+            }
             let ch = match cell.contents().chars().next() {
                 Some(c) if !c.is_control() => c,
                 _ => ' ',
@@ -81,19 +91,10 @@ fn ansi_content_to_spans(content: &str, default_bg: Color) -> Vec<Span<'static>>
             let bg = cell.bgcolor();
             cell_style = cell_style.bg(map_vt100_bg_color(bg, default_bg));
 
-            // Text modifiers
-            if cell.bold() {
-                cell_style = cell_style.add_modifier(Modifier::BOLD);
-            }
-            if cell.italic() {
-                cell_style = cell_style.add_modifier(Modifier::ITALIC);
-            }
-            if cell.underline() {
-                cell_style = cell_style.add_modifier(Modifier::UNDERLINED);
-            }
-            if cell.inverse() {
-                cell_style = cell_style.add_modifier(Modifier::REVERSED);
-            }
+            // Text attributes, dim included: Claude Code draws its prompt
+            // placeholder and post-turn suggestion dim, and without it they
+            // read as text the user typed.
+            cell_style = cell_style.add_modifier(cell_modifiers(cell));
 
             // If style changed, flush current text as a span
             if cell_style != current_style && !current_text.is_empty() {
@@ -103,13 +104,6 @@ fn ansi_content_to_spans(content: &str, default_bg: Color) -> Vec<Span<'static>>
 
             current_style = cell_style;
             current_text.push(ch);
-
-            // Handle wide characters
-            let (_rows, cols) = screen.size();
-            if cell.is_wide() && col + 1 < cols {
-                // Skip the next cell as it's part of this wide character
-                // The VT100 parser should handle this properly
-            }
         }
     }
 
@@ -151,13 +145,45 @@ fn map_vt100_bg_color(c: vt100::Color, default_bg: Color) -> Color {
     }
 }
 
-/// Render the session viewer interface
+/// Render the session viewer interface, with the hardware cursor where
+/// [`render_session_viewer_frame`] puts it.
 pub fn render_session_viewer(
     frame: &mut Frame<'_>,
     view_model: &mut SessionViewerViewModel,
     hit_registry: &mut HitTestRegistry<SessionViewerMouseAction>,
     theme: &Theme,
 ) {
+    let cursor = render_session_viewer_frame(frame, view_model, hit_registry, theme);
+    apply_frame_cursor(frame, cursor);
+}
+
+/// Show the frame's hardware cursor where `cursor` puts it, when it is
+/// visible. ratatui hides the cursor of a frame that sets no position; moving
+/// a hidden cursor to its cell ([`FrameCursor::hidden_placement`]) is left to
+/// the caller that writes the frame to the terminal.
+pub fn apply_frame_cursor(frame: &mut Frame<'_>, cursor: FrameCursor) {
+    if let Some(position) = cursor.shown_at() {
+        frame.set_cursor_position(position);
+    }
+}
+
+/// Render the session viewer interface and decide its hardware cursor
+/// (`specs/ah-agent-record.md` §6.0.6): the agent's cursor while its terminal
+/// has the focus, translated to the screen (CUR-AREQ2, CUR-AREQ4), unless an
+/// overlay of the viewer's own owns it (CUR-AREQ3). The caller applies it
+/// ([`apply_frame_cursor`]) once it has drawn anything of its own over the
+/// frame, and mirrors its shape onto the terminal.
+pub fn render_session_viewer_frame(
+    frame: &mut Frame<'_>,
+    view_model: &mut SessionViewerViewModel,
+    hit_registry: &mut HitTestRegistry<SessionViewerMouseAction>,
+    theme: &Theme,
+) -> FrameCursor {
+    // The topmost overlay of the viewer's own that takes the keys owns the
+    // cursor: each one considered below is drawn above the ones before it.
+    let mut overlay_cursor: Option<OverlayCursor> = None;
+    let task_entry_focused = view_model.task_entry_visible
+        && view_model.focus_element == SessionViewerFocusState::TaskEntry;
     let area = frame.area();
     // Paint the full viewport with the app background so no terminal pixels bleed through.
     frame.render_widget(Block::default().style(Style::default().bg(theme.bg)), area);
@@ -168,7 +194,7 @@ pub fn render_session_viewer(
     let inline_task_entry =
         view_model.task_entry_visible && view_model.current_snapshot_index.is_some();
 
-    if inline_task_entry {
+    let pane_cursor = if inline_task_entry {
         // Inline positioning: task entry is inserted between terminal lines
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -177,13 +203,14 @@ pub fn render_session_viewer(
 
         let (terminal_area, status_area) = (chunks[0], chunks[1]);
 
-        render_terminal_content(frame, terminal_area, view_model, hit_registry, theme);
-
-        if let Some(search) = &view_model.search_state {
-            render_search_overlay(frame, search, theme);
+        let content =
+            render_terminal_content(frame, terminal_area, view_model, hit_registry, theme);
+        if task_entry_focused {
+            overlay_cursor = content.task_entry_cursor.map(OverlayCursor::at);
         }
 
         render_status_bar(frame, status_area, view_model, hit_registry, theme);
+        content.pane_cursor
     } else {
         // Bottom positioning: task entry at bottom (legacy behavior or replay mode)
         let overlay_height = if view_model.task_entry_visible {
@@ -215,25 +242,34 @@ pub fn render_session_viewer(
             (chunks[0], None, chunks[1])
         };
 
-        render_terminal_content(frame, terminal_area, view_model, hit_registry, theme);
+        let content =
+            render_terminal_content(frame, terminal_area, view_model, hit_registry, theme);
 
         if let Some(task_entry_area) = draft_card_area {
             if view_model.task_entry_visible {
                 frame.render_widget(Clear, task_entry_area);
-                render_instruction_entry(frame, task_entry_area, &view_model.task_entry, theme);
+                let entry_cursor =
+                    render_instruction_entry(frame, task_entry_area, &view_model.task_entry, theme);
+                if task_entry_focused {
+                    overlay_cursor = Some(OverlayCursor::at(entry_cursor));
+                }
             }
         }
 
-        if let Some(search) = &view_model.search_state {
-            render_search_overlay(frame, search, theme);
-        }
-
         render_status_bar(frame, status_area, view_model, hit_registry, theme);
+        content.pane_cursor
+    };
+
+    // The incremental search field is drawn over the status row, so it is
+    // drawn after it (drawn before it, the status bar hid it).
+    if let Some(search) = &view_model.search_state {
+        overlay_cursor = Some(render_search_overlay(frame, search, theme));
     }
 
     // The recorded-changes management modal renders on top of everything.
     if let Some(modal) = &view_model.changes_modal {
         render_changes_modal(frame, area, modal, theme);
+        overlay_cursor = Some(OverlayCursor::hidden());
     }
 
     // The `?` keyboard-shortcut help modal (shared with the Agent Activity view)
@@ -244,6 +280,12 @@ pub fn render_session_viewer(
         let settings = crate::settings::Settings::default();
         let entries = crate::view::dialogs::build_session_viewer_shortcuts(&settings);
         crate::view::dialogs::render_shortcut_help_entries(frame, area, &entries, theme);
+        overlay_cursor = Some(OverlayCursor::hidden());
+    }
+
+    match overlay_cursor {
+        Some(overlay) => FrameCursor::resolve(Some(overlay), None),
+        None => pane_cursor,
     }
 }
 
@@ -341,12 +383,13 @@ fn render_changes_modal(
     );
 }
 
+/// Draw the instruction entry and return where its text cursor is.
 fn render_instruction_entry(
     frame: &mut Frame<'_>,
     area: Rect,
     task_entry: &TaskEntryViewModel,
     theme: &Theme,
-) {
+) -> Position {
     let layout = render_draft_card(frame, area, task_entry, theme, true);
 
     // Position cursor in the textarea
@@ -358,40 +401,25 @@ fn render_instruction_entry(
         .unwrap_or(layout.textarea);
     let cursor_x = inner_rect.x + cursor_col as u16;
     let cursor_y = inner_rect.y + cursor_row as u16;
-    frame.set_cursor_position((cursor_x, cursor_y));
+    Position::new(cursor_x, cursor_y)
 }
 
-/// Helper function to render a span of terminal lines with optional snapshot suppression
-/// Renders all lines within the given TerminalOutputSpan, handling both gutter and terminal content
-/// If suppress_snapshot_line is provided, the snapshot indicator will be suppressed for that line
-/// If focus_element is Terminal, positions the cursor on the line where the terminal cursor is located
-#[allow(clippy::too_many_arguments)] // High-arity kept: rendering needs parallel data slices & context objects; future refactor may introduce a struct param.
-fn render_terminal_lines_span_with_snapshot_suppression(
+/// Render a span of terminal lines, one per row, starting at `start_row` of
+/// `terminal_area`, and return the row after the last one drawn.
+///
+/// The line at `selected_snapshot_line` (the moment the user navigated to) is
+/// replaced by the branch indicator, and the lines after it are dimmed.
+fn render_terminal_lines_span(
     frame: &mut Frame<'_>,
     span: &TerminalOutputSpan,
     terminal_area: Rect,
-    gutter_area: Option<Rect>,
     start_row: u16,
-    gutter_config: &GutterConfig,
     recording_state: &TerminalState,
-    suppress_snapshot_line: Option<LineIndex>,
-    focus_element: SessionViewerFocusState,
     selected_snapshot_line: Option<LineIndex>,
     theme: &Theme,
 ) -> u16 {
     let mut current_row = start_row;
     let mut current_line_idx = span.first_line.as_usize();
-    let parser = recording_state.parser();
-    let screen = parser.screen();
-    let (cursor_row, cursor_col) = screen.cursor_position();
-    // Only compute cursor position if the agent hasn't hidden the cursor.
-    // TUI agents (Codex, Claude Code) hide the cursor during full-screen redraws
-    // via CSI ?25l (DECTCEM reset) and show it again at their prompt.
-    let cursor_line_index = if screen.hide_cursor() {
-        None
-    } else {
-        Some(recording_state.get_visible_line_absolute_index(ScreenLineIndex(cursor_row as usize)))
-    };
 
     for _ in 0..span.len() {
         // Calculate terminal chunk for this line
@@ -402,14 +430,6 @@ fn render_terminal_lines_span_with_snapshot_suppression(
             height: 1,
         };
 
-        // Calculate gutter chunk for this line
-        let gutter_chunk = gutter_area.map(|area| Rect {
-            x: area.x,
-            y: area.y + current_row,
-            width: area.width,
-            height: 1,
-        });
-
         // Determine if this line is at or after the selected snapshot (branch point)
         let is_selected_snapshot_line = selected_snapshot_line
             .map(|line_idx| line_idx == LineIndex(current_line_idx))
@@ -418,40 +438,11 @@ fn render_terminal_lines_span_with_snapshot_suppression(
             .map(|line_idx| LineIndex(current_line_idx) > line_idx)
             .unwrap_or(false);
 
-        // Render gutter entry
-        if let Some(gutter_chunk) = gutter_chunk {
-            let suppress_snapshot = suppress_snapshot_line
-                .map(|line_idx| line_idx == LineIndex(current_line_idx))
-                .unwrap_or(false);
-
-            render_gutter_item_for_line_with_suppression(
-                frame,
-                gutter_chunk,
-                LineIndex(current_line_idx),
-                gutter_config,
-                recording_state,
-                suppress_snapshot,
-                is_selected_snapshot_line,
-                theme,
-            );
-        }
-
         // Render branch indicator line at the selected snapshot position
         if is_selected_snapshot_line {
             // Render the branch indicator across the full terminal width
             render_branch_indicator_line(frame, terminal_chunk, theme);
         } else {
-            // Check if we should position the cursor on this line (only when terminal is focused
-            // and the agent hasn't hidden the cursor via DECTCEM)
-            if matches!(focus_element, SessionViewerFocusState::Terminal)
-                && cursor_line_index == Some(LineIndex(current_line_idx))
-            {
-                // Cursor is on this line - position it
-                let cursor_x = terminal_chunk.x + cursor_col;
-                let cursor_y = terminal_chunk.y;
-                frame.set_cursor_position((cursor_x, cursor_y));
-            }
-
             // Render terminal content
             let line_content_formatted = recording_state
                 .line_content_by_line_index_formatted(LineIndex(current_line_idx))
@@ -477,13 +468,80 @@ fn render_terminal_lines_span_with_snapshot_suppression(
     current_row
 }
 
+/// The cursors [`render_terminal_content`] found while drawing.
+#[derive(Debug, Default)]
+struct TerminalContentCursors {
+    /// The agent's cursor translated to the screen
+    /// (`specs/ah-agent-record.md` §6.0.6 CUR-AREQ2, CUR-AREQ4), when the
+    /// agent's terminal has the focus; hidden otherwise.
+    pane_cursor: FrameCursor,
+    /// The text cursor of the inline instruction entry, when it is drawn.
+    task_entry_cursor: Option<Position>,
+}
+
+/// The agent's cursor, as its program last set it.
+fn agent_pane_cursor(recording_state: &TerminalState) -> PaneCursor {
+    let program = recording_state.program_cursor();
+    PaneCursor {
+        row: program.row,
+        col: program.col,
+        visible: program.visible,
+        shape: CursorShape::from_decscusr(program.shape).unwrap_or_default(),
+    }
+}
+
+/// Where the agent's cursor is on screen, given the spans of terminal lines
+/// drawn (each with the screen row it starts on): each span is a viewport
+/// onto the agent's grid, whose top row is the absolute line
+/// `grid_top_line`. The cursor is not placed on the branch indicator that
+/// replaces the line of a selected moment.
+fn place_agent_cursor(
+    cursor: PaneCursor,
+    grid_top_line: LineIndex,
+    terminal_area: Rect,
+    spans: &[(&TerminalOutputSpan, u16)],
+    selected_snapshot_line: Option<LineIndex>,
+) -> FrameCursor {
+    if selected_snapshot_line == Some(LineIndex(grid_top_line.as_usize() + cursor.row as usize)) {
+        return FrameCursor {
+            shape: cursor.shape,
+            ..FrameCursor::default()
+        };
+    }
+    let mut placed = FrameCursor {
+        shape: cursor.shape,
+        ..FrameCursor::default()
+    };
+    for (span, start_row) in spans {
+        if span.is_empty() {
+            continue;
+        }
+        let viewport = PaneViewport {
+            area: Rect {
+                x: terminal_area.x,
+                y: terminal_area.y + start_row,
+                width: terminal_area.width,
+                height: (span.len() as u16).min(terminal_area.height.saturating_sub(*start_row)),
+            },
+            top_grid_row: span.first_line.as_usize() as i64 - grid_top_line.as_usize() as i64,
+        };
+        let candidate = FrameCursor::resolve(None, Some((cursor, viewport)));
+        if candidate.position.is_some() {
+            placed = candidate;
+            break;
+        }
+    }
+    placed
+}
+
 fn render_terminal_content(
     frame: &mut Frame<'_>,
     area: Rect,
     view_model: &mut SessionViewerViewModel,
     hit_registry: &mut HitTestRegistry<SessionViewerMouseAction>,
     theme: &Theme,
-) {
+) -> TerminalContentCursors {
+    let mut cursors = TerminalContentCursors::default();
     // Session-Sharing M14: when scrubbing landed on a moment older than the
     // follower's buffered passthrough window, the viewer is showing recorded
     // history fetched via the M13 seek RPC rather than the live grid. Render the
@@ -508,19 +566,20 @@ fn render_terminal_content(
             .style(Style::default().bg(theme.bg))
             .wrap(Wrap { trim: false });
         frame.render_widget(paragraph, area);
-        return;
+        return cursors;
     }
 
     let recorded_cols = view_model.display_cols();
     let recorded_rows = view_model.display_rows();
-    let gutter_width = view_model.gutter_config.width();
 
+    // A review of a recording whose terminal does not fill this area keeps the
+    // recorded grid inside a frame (§6 "Terminal viewport preservation"); a
+    // terminal that fills it is drawn edge to edge, with nothing beside it.
     let show_frame = matches!(view_model.session_mode, SessionViewerMode::SessionReview)
-        && (recorded_cols != area.width.saturating_sub(2 + gutter_width as u16)
-            || recorded_rows != area.height.saturating_sub(2));
+        && (recorded_cols != area.width || recorded_rows != area.height);
 
     // Apply frame around entire terminal area if needed
-    let content_area = if show_frame {
+    let terminal_area = if show_frame {
         let block = Block::default()
             .borders(Borders::ALL)
             .title(format!("Terminal ({}x{})", recorded_cols, recorded_rows));
@@ -534,54 +593,13 @@ fn render_terminal_content(
     // Get display structure from view model (includes scrolling logic)
     let display_structure = view_model.get_display_structure();
 
-    // A terminal narrower than the gutter (a just-opened pty can report 0x0)
-    // gets a clipped gutter and an empty terminal area, not an underflow panic.
-    let gutter_width = (gutter_width as u16).min(content_area.width);
-    let (gutter_area, terminal_area) = match view_model.gutter_config.position {
-        GutterPosition::Left => {
-            let gutter_rect = Rect {
-                x: content_area.x,
-                y: content_area.y,
-                width: gutter_width,
-                height: content_area.height,
-            };
-            let terminal_rect = Rect {
-                x: content_area.x + gutter_width,
-                y: content_area.y,
-                width: content_area.width - gutter_width,
-                height: content_area.height,
-            };
-            (Some(gutter_rect), terminal_rect)
-        }
-        GutterPosition::Right => {
-            let terminal_rect = Rect {
-                x: content_area.x,
-                y: content_area.y,
-                width: content_area.width - gutter_width,
-                height: content_area.height,
-            };
-            let gutter_rect = Rect {
-                x: content_area.x + content_area.width - gutter_width,
-                y: content_area.y,
-                width: gutter_width,
-                height: content_area.height,
-            };
-            (Some(gutter_rect), terminal_rect)
-        }
-        GutterPosition::None => (None, content_area),
-    };
-
-    // Snap snapshot indicators to tool-marker boundaries so the `▶` gutter
-    // symbol appears on a clean blank line rather than mid-output. This is
-    // idempotent and skips work when already computed.
+    // Snap each snapshot's line to its tool-marker boundary, so the branch
+    // indicator of a selected moment lands on a clean line rather than
+    // mid-output. This is idempotent and skips work when already computed.
     view_model.recording_terminal_state.borrow_mut().compute_indicator_lines();
 
     // Render content starting from row 0.
-    // Use the view model's actual focus state so the cursor is drawn on terminal
-    // lines whenever the terminal is focused, regardless of whether the inline
-    // task entry is also visible.
     let mut current_row = 0;
-    let actual_focus = view_model.focus_element;
 
     // Compute the selected snapshot line index for branch indicator rendering.
     // When a snapshot is selected, lines at the snapshot get a branch indicator
@@ -591,16 +609,13 @@ fn render_terminal_content(
         .map(|idx| view_model.recording_terminal_state.borrow().snapshot_line_index(idx));
 
     // Render before_task_entry lines
-    current_row = render_terminal_lines_span_with_snapshot_suppression(
+    let before_start_row = current_row;
+    current_row = render_terminal_lines_span(
         frame,
         &display_structure.before_task_entry,
         terminal_area,
-        gutter_area,
         current_row,
-        &view_model.gutter_config,
         &view_model.recording_terminal_state.borrow(),
-        None, // No snapshot suppression for before_task_entry
-        actual_focus,
         selected_snapshot_line,
         theme,
     );
@@ -617,57 +632,47 @@ fn render_terminal_content(
             height: task_entry_height,
         };
 
-        // Calculate gutter chunk for task entry
-        let gutter_chunk = gutter_area.map(|area| Rect {
-            x: area.x,
-            y: area.y + current_row,
-            width: area.width,
-            height: task_entry_height,
-        });
-
-        // Render gutter entry for task entry
-        if let Some(gutter_chunk) = gutter_chunk {
-            // Get the line index for the task entry if it's positioned at a snapshot
-            let task_entry_line_idx = view_model
-                .current_snapshot_index
-                .map(|idx| view_model.recording_terminal_state.borrow().snapshot_line_index(idx));
-
-            render_gutter_item_for_task_entry(
-                frame,
-                gutter_chunk,
-                &view_model.gutter_config,
-                &view_model.recording_terminal_state.borrow(),
-                task_entry_line_idx,
-                theme,
-            );
-        }
-
         // Render task entry
         frame.render_widget(Clear, terminal_chunk);
-        render_instruction_entry(frame, terminal_chunk, &view_model.task_entry, theme);
+        cursors.task_entry_cursor = Some(render_instruction_entry(
+            frame,
+            terminal_chunk,
+            &view_model.task_entry,
+            theme,
+        ));
 
         current_row += task_entry_height;
     }
 
     // Render after_task_entry lines
-    // Suppress snapshot indicator on the first line after task entry since it's shown on the task entry itself
-    let suppress_snapshot_line = view_model
-        .current_snapshot_index
-        .map(|idx| view_model.recording_terminal_state.borrow().snapshot_line_index(idx));
-
-    let _ = render_terminal_lines_span_with_snapshot_suppression(
+    let after_start_row = current_row;
+    let _ = render_terminal_lines_span(
         frame,
         &display_structure.after_task_entry,
         terminal_area,
-        gutter_area,
         current_row,
-        &view_model.gutter_config,
         &view_model.recording_terminal_state.borrow(),
-        suppress_snapshot_line,
-        actual_focus,
         selected_snapshot_line,
         theme,
     );
+
+    // The agent's cursor is the frame's while its terminal has the focus,
+    // on the row that shows its grid row (§6.0.6 CUR-AREQ2): the spans are
+    // the viewports, so the scroll position and the inline instruction entry
+    // between them are accounted for, and a cursor scrolled off is hidden.
+    if view_model.focus_element == SessionViewerFocusState::Terminal {
+        let state = view_model.recording_terminal_state.borrow();
+        cursors.pane_cursor = place_agent_cursor(
+            agent_pane_cursor(&state),
+            state.get_visible_line_absolute_index(ScreenLineIndex(0)),
+            terminal_area,
+            &[
+                (&display_structure.before_task_entry, before_start_row),
+                (&display_structure.after_task_entry, after_start_row),
+            ],
+            selected_snapshot_line,
+        );
+    }
 
     // M5 click-to-open: record the terminal geometry so a mouse cell can be
     // mapped back to an absolute vt100 line/column, then draw the clickable
@@ -691,6 +696,7 @@ fn render_terminal_content(
             theme,
         );
     }
+    cursors
 }
 
 /// Draw the click-to-open file-path overlay (M5) and register hit zones.
@@ -750,66 +756,6 @@ fn register_link_overlay(
     }
 }
 
-/// Render gutter content for a terminal line with optional snapshot suppression
-///
-/// The gutter displays snapshot indicators for each terminal line. We query the terminal
-/// state by absolute line number to determine if a gutter indicator (like snapshot marker)
-/// should be displayed at a particular line. This ensures snapshot positioning remains consistent
-/// and meaningful regardless of scrolling.
-#[allow(clippy::too_many_arguments)]
-fn render_gutter_item_for_line_with_suppression(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    line_idx: LineIndex,
-    _gutter_config: &GutterConfig,
-    recording_state: &TerminalState,
-    suppress_snapshot: bool,
-    is_selected_snapshot: bool,
-    theme: &Theme,
-) {
-    let has_snapshot = recording_state.has_snapshot_at_line(line_idx) && !suppress_snapshot;
-
-    // If this is the selected snapshot line, use the warning background for the entire gutter
-    if is_selected_snapshot {
-        let mut spans = Vec::new();
-        let snapshot_char = if has_snapshot { "▶" } else { " " };
-        spans.push(Span::styled(
-            snapshot_char,
-            Style::default().fg(theme.surface).bg(theme.warning),
-        ));
-        spans.push(Span::styled(" ", Style::default().bg(theme.warning)));
-
-        let line = Line::from(spans);
-        let gutter_widget = Paragraph::new(line)
-            .style(Style::default().bg(theme.warning))
-            .wrap(Wrap { trim: false });
-
-        frame.render_widget(gutter_widget, area);
-        return;
-    }
-
-    let mut spans = Vec::new();
-
-    // Left space or snapshot indicator
-    let snapshot_char = if has_snapshot { "▶" } else { " " };
-    let style = if has_snapshot {
-        Style::default().fg(theme.warning)
-    } else {
-        Style::default()
-    };
-    spans.push(Span::styled(snapshot_char, style));
-
-    // Right space
-    spans.push(Span::raw(" "));
-
-    let line = Line::from(spans);
-    let gutter_widget = Paragraph::new(line)
-        .style(Style::default().bg(theme.surface))
-        .wrap(Wrap { trim: false });
-
-    frame.render_widget(gutter_widget, area);
-}
-
 /// Render the branch indicator line at the active snapshot position.
 ///
 /// This renders a full-width highlighted line with the message
@@ -833,81 +779,31 @@ fn render_branch_indicator_line(frame: &mut Frame<'_>, area: Rect, theme: &Theme
     frame.render_widget(widget, area);
 }
 
-/// Render gutter content for a terminal line
-///
-/// The gutter displays snapshot indicators for each terminal line. We query the terminal
-/// state by absolute line number to determine if a gutter indicator (like snapshot marker)
-/// should be displayed at a particular line. This ensures snapshot positioning remains consistent
-/// and meaningful regardless of scrolling.
-#[allow(dead_code)] // Simple wrapper retained for potential gutter customization without suppression flag.
-fn render_gutter_item_for_line(
+/// Draw the incremental search field over the status row and return its
+/// cursor, after the typed query (§6.0.6 CUR-AREQ3).
+fn render_search_overlay(
     frame: &mut Frame<'_>,
-    area: Rect,
-    line_idx: LineIndex,
-    _gutter_config: &GutterConfig,
-    recording_state: &TerminalState,
+    search: &SearchState,
     theme: &Theme,
-) {
-    render_gutter_item_for_line_with_suppression(
-        frame,
-        area,
-        line_idx,
-        _gutter_config,
-        recording_state,
-        false,
-        false,
-        theme,
-    );
-}
-
-/// Render gutter content for the task entry
-fn render_gutter_item_for_task_entry(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    _gutter_config: &GutterConfig,
-    recording_state: &TerminalState,
-    task_entry_line_idx: Option<LineIndex>,
-    theme: &Theme,
-) {
-    let has_snapshot = task_entry_line_idx
-        .map(|line_idx| recording_state.has_snapshot_at_line(line_idx))
-        .unwrap_or(false);
-    let mut spans = Vec::new();
-
-    // Left space or snapshot indicator
-    let snapshot_char = if has_snapshot { "▶" } else { " " };
-    let style = if has_snapshot {
-        Style::default().fg(theme.warning)
-    } else {
-        Style::default()
-    };
-    spans.push(Span::styled(snapshot_char, style));
-
-    // Right space
-    spans.push(Span::raw(" "));
-
-    let line = Line::from(spans);
-    let gutter_widget = Paragraph::new(line)
-        .style(Style::default().bg(theme.surface))
-        .wrap(Wrap { trim: false });
-
-    frame.render_widget(gutter_widget, area);
-}
-
-fn render_search_overlay(frame: &mut Frame<'_>, search: &SearchState, theme: &Theme) {
+) -> OverlayCursor {
     let area = frame.area();
     let overlay_area = Rect {
-        x: 0,
-        y: area.height - 1,
+        x: area.x,
+        y: area.y + area.height.saturating_sub(1),
         width: area.width,
         height: 1,
     };
 
     let search_text = format!("/{}", search.query);
+    let typed_width = ratatui::text::Line::from(search_text.as_str()).width() as u16;
     let search_widget =
         Paragraph::new(search_text).style(Style::default().bg(theme.primary).fg(theme.bg));
 
+    // The field replaces the status row it is drawn over.
+    frame.render_widget(Clear, overlay_area);
     frame.render_widget(search_widget, overlay_area);
+    let cursor_x = overlay_area.x + typed_width.min(overlay_area.width.saturating_sub(1));
+    OverlayCursor::at(Position::new(cursor_x, overlay_area.y))
 }
 
 fn render_status_bar(
@@ -927,33 +823,209 @@ fn render_status_bar(
         return;
     }
 
-    // Runtime UI-switch affordance (Session-Viewer-UI-Extensions M2): a clickable
-    // "<key> Switch to AH TUI" segment docked at the far-right edge of the status
-    // bar. Native sessions never carry a passive ACP label, so the slot is only
-    // ever the interactive switch affordance.
-    let (slot_label, slot_clickable): (&str, bool) = if view_model.show_switch_affordance {
-        (view_model.switch_affordance_label.as_str(), true)
-    } else {
-        ("", false)
-    };
+    // The live recorder's leader-mode row replaces the whole status row with
+    // the followers (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ5).
+    if let Some(followers) = view_model
+        .live_status
+        .as_ref()
+        .and_then(|live| live.leader_followers.as_deref())
+    {
+        render_leader_followers(frame, area, followers, theme);
+        return;
+    }
 
-    let slot_rect = crate::view::status_bar::render_unified_status_bar(
+    // The live recorder's relay notice, while its relay is degraded, takes
+    // the left edge (`specs/ah-agent-record.md` § "Relay guarantees"), and so
+    // does the dropped-moment notice after a jump landed on the oldest held
+    // line (§7.7). When both are up they are joined with ` · `, as the relay
+    // joins its own two notices.
+    let notices: Vec<&str> = [
+        view_model.relay_notice.as_deref(),
+        view_model.moment_notice(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let mut area = area;
+    if !notices.is_empty() {
+        let notice = notices.join(" \u{b7} ");
+        area = crate::view::status_bar::render_relay_notice(frame, area, &notice, theme);
+    }
+
+    // Runtime UI-switch affordance (Session-Viewer-UI-Extensions M2): a clickable
+    // switch segment docked at the right of the status bar (left of the live
+    // recorder's segments). Native sessions never carry a passive ACP label, so
+    // the slot is only ever the interactive switch affordance.
+    let slot_label = if view_model.show_switch_affordance {
+        view_model.switch_affordance_label.as_str()
+    } else {
+        ""
+    };
+    let slot_hit = view_model.show_switch_affordance.then_some(SessionViewerMouseAction::SwitchUi);
+
+    // The inbox segment's count, ` N ` (LRK-AREQ7).
+    let inbox_label = view_model
+        .live_status
+        .as_ref()
+        .and_then(|live| live.inbox_count)
+        .map(|count| format!(" {count} "));
+    let dock = match &view_model.live_status {
+        Some(live) => live_status_dock(live, slot_label, slot_hit, inbox_label.as_deref(), theme),
+        None => crate::view::status_bar::RightDock {
+            forms: vec![
+                crate::view::status_bar::DockedSegment::affordance_slot(
+                    slot_label, theme, slot_hit,
+                )
+                .into_iter()
+                .collect(),
+            ],
+            fallbacks: Vec::new(),
+        },
+    };
+    let hits = crate::view::status_bar::render_docked_status_bar(
         frame,
         area,
         theme,
         &indicators,
         view_model.footer_context_percent(),
-        slot_label,
-        slot_clickable,
+        &dock,
     );
-
-    if let Some(rect) = slot_rect {
-        hit_registry.register(rect, SessionViewerMouseAction::SwitchUi);
+    for (action, rect) in hits {
+        hit_registry.register(rect, action);
     }
+}
+
+/// The live recorder's right dock (`specs/ah-agent-record.md` §6.0.5): the
+/// switch affordance `slot_label`, the inbox segment `‹ N ›` (`inbox_label`
+/// is its ` N `) while an inbox source is attached (LRK-AREQ7) and, at the
+/// right edge, the leader caption (LRK-AREQ5), whose click enters leader mode.
+///
+/// When the row is too narrow for them beside every indicator, the caption
+/// takes its short form `<leader> AH commands`, then the affordance its short
+/// form `AH TUI`, and only then do the indicators degrade (LRK-AREQ5,
+/// `specs/Agent-Activity-TUI-PRD.md` § Footer, "When the row is too narrow").
+/// A row too narrow for the short forms with no indicator at all gives the
+/// segments up in this order: the switch affordance (the leader still reaches
+/// it), the inbox segment (its keys need no leader), then the caption.
+fn live_status_dock<'a>(
+    live: &'a crate::view_model::session_viewer_model::LiveStatusRow,
+    slot_label: &'a str,
+    slot_hit: Option<SessionViewerMouseAction>,
+    inbox_label: Option<&'a str>,
+    theme: &Theme,
+) -> crate::view::status_bar::RightDock<'a, SessionViewerMouseAction> {
+    use crate::view::status_bar::{DockedSegment, FOOTER_MARGIN_X, RightDock};
+
+    let text = Style::default().fg(theme.text);
+    let caption_segment = |caption: Option<&'a str>| {
+        caption.map(|caption| DockedSegment {
+            text: caption,
+            style: Style::default().fg(theme.accent),
+            gap: FOOTER_MARGIN_X,
+            hit: Some(SessionViewerMouseAction::EnterLeader),
+        })
+    };
+    // `‹`, the count and `›`, with two columns before the caption.
+    let inbox: Vec<DockedSegment<'a, SessionViewerMouseAction>> = inbox_label
+        .map(|count| {
+            vec![
+                DockedSegment {
+                    text: "\u{2039}",
+                    style: text,
+                    gap: 0,
+                    hit: Some(SessionViewerMouseAction::InboxPrev),
+                },
+                DockedSegment {
+                    text: count,
+                    style: text,
+                    gap: 0,
+                    hit: None,
+                },
+                DockedSegment {
+                    text: "\u{203a}",
+                    style: text,
+                    gap: 2,
+                    hit: Some(SessionViewerMouseAction::InboxNext),
+                },
+            ]
+        })
+        .unwrap_or_default();
+
+    let full_caption = live.leader_caption.as_deref();
+    let short_caption = live.leader_caption_short.as_deref().or(full_caption);
+    let short_slot = if slot_label.is_empty() {
+        slot_label
+    } else {
+        live.switch_affordance_short.as_deref().unwrap_or(slot_label)
+    };
+    let form = |slot: &'a str, with_inbox: bool, caption: Option<&'a str>| {
+        let mut segments: Vec<_> = DockedSegment::affordance_slot(slot, theme, slot_hit.clone())
+            .into_iter()
+            .collect();
+        if with_inbox {
+            segments.extend(inbox.iter().cloned());
+        }
+        segments.extend(caption_segment(caption));
+        segments
+    };
+    RightDock {
+        forms: vec![
+            form(slot_label, true, full_caption),
+            form(slot_label, true, short_caption),
+            form(short_slot, true, short_caption),
+        ],
+        fallbacks: vec![
+            form("", true, short_caption),
+            form("", false, short_caption),
+        ],
+    }
+}
+
+/// The live recorder's leader-mode status row: the followers in order,
+/// truncated from the right at whole items to fit the row
+/// (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ5).
+fn render_leader_followers(frame: &mut Frame<'_>, area: Rect, followers: &[String], theme: &Theme) {
+    let margin = crate::view::status_bar::FOOTER_MARGIN_X as usize;
+    let separator = "   ";
+    let room = (area.width as usize).saturating_sub(2 * margin);
+    let mut spans = vec![Span::raw(" ".repeat(margin))];
+    let mut used = 0;
+    for (index, item) in followers.iter().enumerate() {
+        let sep = if index == 0 { "" } else { separator };
+        let width = unicode_width::UnicodeWidthStr::width(sep)
+            + unicode_width::UnicodeWidthStr::width(item.as_str());
+        if used + width > room {
+            break;
+        }
+        used += width;
+        spans.push(Span::styled(
+            sep.to_string(),
+            Style::default().fg(theme.border),
+        ));
+        // The key is accented, its label plain.
+        let (key, label) = item.split_once(' ').unwrap_or((item.as_str(), ""));
+        spans.push(Span::styled(
+            key.to_string(),
+            Style::default().fg(theme.accent),
+        ));
+        spans.push(Span::styled(
+            format!(" {label}"),
+            Style::default().fg(theme.text),
+        ));
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.bg)),
+        area,
+    );
 }
 
 /// Render the exit-confirmation footer special state: the session-health
 /// indicators followed by the "Press ESC again to exit" prompt in error color.
+///
+/// The prompt has priority: on a narrow row the health group degrades by whole
+/// segments to leave it room (`specs/Agent-Activity-TUI-PRD.md` § Footer, "When
+/// the row is too narrow"), and only a row narrower than the prompt itself
+/// clips it.
 fn render_exit_confirmation_footer(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -962,23 +1034,25 @@ fn render_exit_confirmation_footer(
     theme: &Theme,
 ) {
     let margin = crate::view::status_bar::FOOTER_MARGIN_X as usize;
-    let halts_color = if indicators.halts_prevented > 0 {
-        theme.success
-    } else {
-        theme.muted
-    };
     let msg = view_model
         .status_bar
         .exit_confirmation_message
         .as_deref()
         .unwrap_or("Press ESC again to exit");
-    let spans = vec![
-        Span::raw(" ".repeat(margin)),
-        Span::styled(indicators.halts_label(), Style::default().fg(halts_color)),
-        Span::styled(" • ".to_string(), Style::default().fg(theme.border)),
-        Span::styled(indicators.changes_label(), Style::default().fg(theme.text)),
-        Span::styled(format!(" • {msg}"), Style::default().fg(theme.error)),
-    ];
+    let prompt = format!(" \u{2022} {msg}");
+    // Both gutters and the prompt (with its separator) come off the row first.
+    let health_budget = (area.width as usize)
+        .saturating_sub(2 * margin + unicode_width::UnicodeWidthStr::width(prompt.as_str()));
+    let health = crate::view::status_bar::fitted_health_spans(indicators, theme, health_budget);
+    // Without a health group the prompt needs no leading separator.
+    let prompt = if health.is_empty() {
+        msg.to_string()
+    } else {
+        prompt
+    };
+    let mut spans = vec![Span::raw(" ".repeat(margin))];
+    spans.extend(health);
+    spans.push(Span::styled(prompt, Style::default().fg(theme.error)));
     frame.render_widget(
         Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.bg)),
         area,

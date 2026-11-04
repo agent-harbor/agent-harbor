@@ -1,0 +1,188 @@
+#+TITLE: A dormant session's wake-up panicked the server on a Btrfs host, and could not resume on Btrfs or Git
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-10-30
+  :observed_in: agent-harbor @ 347e25503b
+  :area: crates/ah-rest-server/src/resume_machinery.rs (starting_snapshot_ref, build_forker), crates/ah-fs-snapshots/src/btrfs.rs (branch_from_snapshot)
+  :END:
+
+* Observed
+
+  A real =ah server start= ran a task with Claude Code. The provider log
+  showed that its session's workspace was a git worktree, under the agent
+  home's =.cache/ah/git-worktrees/=. The host's home directory is on Btrfs.
+
+  The server was stopped (SIGTERM) while the session was running. The
+  restarted server marked the session =stopped=, which is Dormant. A new turn,
+  =POST /api/v1/sessions/{id}/prompt=, was then sent to it. The server
+  process died before it answered:
+
+  #+begin_example
+  thread 'tokio-rt-worker' panicked at crates/ah-fs-snapshots/src/btrfs.rs:583:56:
+  called `Option::unwrap()` on a `None` value
+  #+end_example
+
+  The session was left =resuming=. A rate-limit wake-up resumes a parked
+  session through the same continuation path, so it goes the same way.
+
+* Why
+
+  =ProductionResumeMachinery::resume_reserved_with_restore= forks the resumed
+  session from =starting_snapshot_ref(ctx)=. That reference has provider
+  =AgentHarborFs= and empty metadata. =build_forker= picks the snapshot
+  provider with =ah_fs_snapshots::provider_for(ctx.workspace_path)=. The
+  session record's =workspace_path= was the task's source checkout, not the
+  worktree the agent ran in, and on this host that path resolves to the Btrfs
+  provider.
+
+  The Btrfs provider's =branch_from_snapshot= unwrapped the reference's
+  =snapshot_path=, and the reference has none. The Git provider refuses the
+  same reference with "Missing shadow_repo in snapshot metadata". So outside
+  ZFS, which has its own brancher, and AgentHarborFs, no dormant session can
+  be resumed: the reference names no snapshot that any of these providers can
+  branch from.
+
+* Fixed so far
+
+  =BtrfsProvider::branch_from_snapshot= now refuses a reference without
+  =snapshot_path= (and a non-UTF-8 branch path) with an error, instead of
+  panicking. The wake-up then fails with "session fork failed ... Btrfs
+  snapshot missing path metadata", and the server keeps serving its other
+  sessions. Test: =branch_reference_tests::a_reference_without_its_snapshot_path_is_refused_not_a_panic=.
+
+* Expected
+
+  A Dormant session wakes on the host it ran on (=specs/REST-Service/API.md=,
+  the continuation of a Dormant session). The fork should branch from the
+  workspace the session actually ran in, described by its provider's own
+  metadata, and not from an empty reference resolved against the source
+  checkout.
+
+* Found by
+
+  codetracer-ci =scripts/homeostate/t_autopsy_mcp_allow_list_is_enforced_live.py=
+  (Self-Healing-Pipeline HS-M4 unit U3). Its relaunch arm parks nothing: it
+  stops the server under a live session and wakes the session with a new
+  turn.
+
+* Resolution
+
+  Fixed in =crates/ah-rest-server/src/resume_machinery.rs=.
+
+  - *Which provider.* The resume now resolves the snapshot provider by the
+    kind the session's workspace was made with, when its recorded
+    working-copy mode names one (=workspace_provider_for_mode=: =git_worktree=
+    is the Git provider's, as =provision_workspace= passes =--fs-snapshots
+    git= for it). Other modes keep path detection.
+    =ResumeContext::workspace_provider= carries the kind, and
+    =ProductionResumeMachinery::for_controller= resolves it through
+    =production_kind_provider_factory= (=ah_fs_snapshots::provider_for_kind=).
+  - *What it branches from.* On the Git and Btrfs providers the forker gets
+    =own_workspace_brancher=. It snapshots the dormant session's own
+    workspace with that provider, which records what the provider needs
+    (=shadow_repo=, =snapshot_path=). It then branches the resumed workspace
+    from that snapshot: a Git worktree for Git, a copy-on-write clone for
+    Btrfs. It never branches from the source checkout or from an empty
+    reference.
+  - *What is refused.* A workspace that is gone, or that the provider cannot
+    snapshot, refuses the resume with the provider's reason. The session stays
+    parked and due, and the server keeps running.
+  - *The panic.* =BtrfsProvider::branch_from_snapshot= refuses a reference
+    without a path instead of panicking.
+
+  Tests:
+  - =crates/ah-rest-server/tests/rate_limit_wake_resumes_own_workspace.rs=
+    drives the real park (=park_session_for_rate_limit=), the real wake
+    worker, =deliver_to_session=, =RestSessionResumer= and the production
+    machinery with the production provider factories. Only the process spawn
+    is replaced: a controller records the resumed launch.
+    - On a Git worktree (=a_parked_session_on_a_git_worktree_resumes_from_its_own_worktree=)
+      the resumed workspace is a new worktree that carries the agent's
+      uncommitted edit, and the source checkout is untouched.
+    - On a Btrfs subvolume, via the privileged snapshot daemon
+      (=a_parked_session_on_a_btrfs_subvolume_resumes_from_its_own_subvolume=),
+      it is a clone of the session's subvolume.
+    - A workspace that is gone
+      (=a_parked_session_whose_workspace_is_gone_is_refused_with_the_reason=)
+      is refused, and the session is not reported live.
+  - =btrfs::branch_reference_tests= covers the provider's refusal.
+  - codetracer-ci =t_autopsy_mcp_allow_list_is_enforced_live= wakes a real
+    =ah server= session after a server restart. The resume branches a new
+    worktree from the session's own and relaunches it with the Extension's
+    =--mcp-config=, the allow-list and the sandbox.
+
+  Found while fixing it: the relaunch did not carry the task's LLM provider,
+  so an agent with no stored login of its own refused to start ("No Claude
+  authentication found for non-interactive run"). The relaunch now applies the
+  provider exactly as the first launch does
+  (=TaskExecutor::apply_session_llm_provider=, shared by both), and runs the
+  first launch's model. Tests: =a_relaunch_carries_the_sessions_llm_provider=
+  and =a_relaunch_without_its_llm_credential_is_refused=.
+
+* Resolution of the credential (decided 2026-10-30: the vault)
+
+  A server restart lost the task's LLM credential: the session record never
+  held it, by design. The record now keeps the provider's endpoint, API style
+  and model, never a configured key (=persisted_llm_provider_json=,
+  =a_stored_llm_provider_keeps_its_endpoint_and_never_its_credential=). The key
+  is kept where Agent Harbor keeps credentials at rest, the device vault.
+
+  - =ah-vault=: a *session credential* namespace (=session/<id>/llm=,
+    =Vault::seal_session_credential=, =open_session_credential=,
+    =remove_session_credential=). It uses the same envelope as every object,
+    is local to the device and never recorded in the sync ledger.
+    =tests/session_credential.rs=.
+  - =ah-rest-server=: =session_credentials.rs= (=VaultSessionCredentials=,
+    unlocked with =AH_VAULT_PASSPHRASE= or the OS keystore, as the endpoint
+    brokers unlock it). =DatabaseSessionStore= seals the key when it creates the
+    session. It removes it when the session completes, fails or is cancelled,
+    and when it is deleted, at one point every status write passes: an
+    observer of the session lifecycle journal (=forget_on_lifecycle_event=),
+    so the status the session's recorder publishes reaches it as well as a
+    REST update (a first version removed it in =update_session= only and
+    missed the recorder's path, found in review). At start-up the store also
+    forgets the entries of sessions that are gone or ended
+    (=sweep_session_credentials=). A session's end reaches its event log
+    (and the REST API) 0.6 to 1.1 s before its row; a server stopped in
+    between left the row =running=, and start-up then marked it =stopped=
+    (Dormant), keeping the entry of a session that had finished (measured,
+    three of three). Start-up now first settles such a row to the end its
+    latest status event names (=startup_reconciliation.rs=,
+    =settle_running_sessions_whose_events_ended=, called by the daemon
+    before =mark_running_sessions_stopped=), so the sweep removes the entry.
+    The relaunch
+    (=resumed_launch_inputs=) opens it when it has no key in memory. A vault
+    that does not unlock, or holds no entry, refuses the relaunch with the
+    reason; there is no fallback.
+  - Tests (=executor::tests=):
+    - =a_relaunch_after_a_restart_takes_its_llm_credential_from_the_vault=:
+      the key comes from the vault, and no file of the database directory
+      holds it.
+    - =a_relaunch_the_vault_cannot_serve_is_refused=: a wrong passphrase, then
+      a missing entry.
+    - =the_kept_llm_credential_goes_when_the_session_ends_for_good=:
+      completed, failed, cancelled, deleted and refused before start each
+      remove it; stopped and paused keep it.
+    - =a_session_the_recorder_ends_forgets_its_llm_credential=: Completed and
+      Failed published by the recorder each remove it.
+    - =the_start_up_sweep_forgets_the_credentials_of_ended_sessions=: a
+      completed session's and a gone session's entries removed, a Dormant
+      session's kept.
+  - Specs: =specs/Credential-Threat-Model.md= control 14 and the asset row,
+    =specs/Session-Lifecycle.md=.
+  - Found by the live run once the key was there: the relaunched Claude Code
+    answered "No conversation found with session ID ...". The launcher carried
+    the seeded session to the =CLAUDE_CONFIG_DIR= it had inherited from the
+    server (=resumed_session::child_env= falls back to the process
+    environment). The isolated, sandboxed agent never gets that variable and
+    reads =<home>/.claude=. Now =resumed_session::claude_config_dir= takes the
+    launch's own =CLAUDE_CONFIG_DIR=, else =<home>/.claude= for an isolated
+    home, else the inherited one. The isolated-home launch also removes an
+    inherited =CLAUDE_CONFIG_DIR= from the agent, so its configuration is the
+    managed home's on every path. Test:
+    =resumed_session::tests::a_resumed_claude_session_goes_to_the_config_dir_the_agent_reads=.
+  - Measured live by codetracer-ci =t_autopsy_mcp_allow_list_is_enforced_live=:
+    the woken session is relaunched with its key from the vault, and no file
+    of the server's or the agent's home holds the key.

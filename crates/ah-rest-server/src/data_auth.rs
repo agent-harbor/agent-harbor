@@ -6,9 +6,11 @@
 //! A *data endpoint* serves the content of a sensitive data source: today
 //! `/api/v1/chat-history/*`, which serves the `llm-chat-history` and
 //! `session-history` sources, `/api/v1/account-limits/*`, which serves the
-//! `account-limits` source, and the reads (`GET`, `HEAD`) of
+//! `account-limits` source, the reads (`GET`, `HEAD`) of
 //! `/api/v1/credentials/*`, which serve the same source (the credential
-//! registry's accounts). On a single-user daemon every other REST route
+//! registry's accounts), and the reads of the session search
+//! (`/api/v1/search/sessions`, `/api/v1/sessions/{id}/excerpt`), which serve
+//! the `session-history` source. On a single-user daemon every other REST route
 //! still takes the unauthenticated tenant-zero path when no REST credential is
 //! configured; data endpoints never do (SDS-AREQ5). They accept:
 //!
@@ -58,6 +60,9 @@ pub const SESSION_HISTORY_SOURCE: &str = "session-history";
 /// windows and credential expiry (`specs/Account-Limits-Dashboard.md` § REST
 /// API). Account names, aliases and plan tiers are the operator's private data.
 pub const ACCOUNT_LIMITS_SOURCE: &str = "account-limits";
+/// The screen-activity archive data source (SDS16/SDS17), served on its own
+/// route under the history tree.
+pub const SCREEN_ACTIVITY_SOURCE: &str = "screen-activity";
 
 /// `Authorization` scheme of a session capability token.
 pub const SESSION_TOKEN_SCHEME: &str = "AhSessionToken";
@@ -93,6 +98,43 @@ pub const MAX_OUTSTANDING_UI_SECRETS: usize = 4096;
 
 const BOTH_HISTORY_SOURCES: &[&str] = &[LLM_CHAT_HISTORY_SOURCE, SESSION_HISTORY_SOURCE];
 const ACCOUNT_LIMITS_SOURCES: &[&str] = &[ACCOUNT_LIMITS_SOURCE];
+const SESSION_HISTORY_SOURCES: &[&str] = &[SESSION_HISTORY_SOURCE];
+/// The screen-activity search route serves only the `screen-activity` source
+/// (SDS17); a session token must list it (at least one of the required set).
+const SCREEN_ACTIVITY_SOURCES: &[&str] = &[SCREEN_ACTIVITY_SOURCE];
+/// The screen-activity read tree, under the history path so a session token
+/// needs only to list one of its sources ([`requires_every_source`]).
+pub const SCREEN_ACTIVITY_PATH: &str = "/api/v1/history/screen-activity";
+
+/// The session search (Fleet-Session-Archive FSA5,
+/// `specs/Fleet-Session-Archive.md` §4): ranked hits with matched snippets
+/// from the session index, the coding-session entries of the chat history
+/// store.
+pub const SESSION_SEARCH_PATH: &str = "/api/v1/search/sessions";
+
+/// The last segment of a session's excerpt route,
+/// `/api/v1/sessions/{id}/excerpt` (`ah session show --around`).
+pub const SESSION_EXCERPT_SEGMENT: &str = "excerpt";
+
+/// Whether `path` is exactly `/api/v1/sessions/{id}/excerpt` for one non-empty
+/// `{id}` segment, as the router matches it. Every other route under
+/// `/api/v1/sessions/` keeps its own model, so this never matches a prefix.
+pub fn is_session_excerpt_route(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1/sessions/") else {
+        return false;
+    };
+    let mut segments = rest.split('/');
+    let session = segments.next().unwrap_or_default();
+    !session.is_empty()
+        && segments.next() == Some(SESSION_EXCERPT_SEGMENT)
+        && segments.next().is_none()
+}
+
+/// Whether `path` is one of the session search's two read routes, which
+/// serve the `session-history` source (see [`data_endpoint_sources`]).
+pub fn is_session_search_route(path: &str) -> bool {
+    path == SESSION_SEARCH_PATH || is_session_excerpt_route(path)
+}
 
 /// The history tree of the conversation model (SDS8): `ah history`, `ah mcp
 /// history` and every per-source history read.
@@ -233,6 +275,14 @@ pub enum IngestCaller {
 /// M12 actions, which keep the tenant middleware's owner model (the daemon's
 /// registry-backed provider refuses them all), so they are not data endpoints.
 ///
+/// The session search's reads (`GET`, `HEAD` of [`SESSION_SEARCH_PATH`] and of
+/// `/api/v1/sessions/{id}/excerpt`, [`is_session_search_route`]) serve the
+/// `session-history` source: the full text of every recorded session, through
+/// the session index, which before FSA5 a client read through
+/// `/api/v1/chat-history/sessions?kind=coding`. Only those two exact routes
+/// are classified; the other `/api/v1/sessions/…` routes are not data
+/// endpoints.
+///
 /// Future source endpoints register here.
 pub fn data_endpoint_sources(method: &Method, path: &str) -> Option<&'static [&'static str]> {
     /// Trees that are data endpoints for every method.
@@ -257,6 +307,15 @@ pub fn data_endpoint_sources(method: &Method, path: &str) -> Option<&'static [&'
         return Some(&[]);
     }
     let read = matches!(*method, Method::GET | Method::HEAD);
+    if read && is_session_search_route(path) {
+        return Some(SESSION_HISTORY_SOURCES);
+    }
+    // The screen-activity read tree lives under the history path but serves its
+    // own source, so it is matched before the generic history tree (which would
+    // otherwise require one of the conversation-model sources). SDS17.
+    if under(SCREEN_ACTIVITY_PATH) {
+        return Some(SCREEN_ACTIVITY_SOURCES);
+    }
     TREES
         .iter()
         .chain(READ_ONLY_TREES.iter().filter(|_| read))
@@ -283,7 +342,12 @@ pub fn is_human_ui_route(path: &str) -> bool {
         path.strip_prefix(prefix)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     });
-    prefixed || is_endpoint_approval_route(path)
+    // Enrolling a passkey is a sign-in factor, so only a human UI credential may
+    // add one. An API key or a login code would otherwise mint a passkey that
+    // signs in to the WebUI without the password (Self-Hosted-Fleet §3.9).
+    let passkey_enrolment = path == crate::webui_passkey::PASSKEY_REGISTRATION_OPTIONS_PATH
+        || path == crate::webui_passkey::PASSKEY_REGISTRATION_PATH;
+    prefixed || is_endpoint_approval_route(path) || passkey_enrolment
 }
 
 /// Whether `path` is under `/api/v1/sessions/{id}/endpoint-approvals`.
@@ -351,7 +415,13 @@ pub enum UiCredentialKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SecretKind {
     LoginCode,
+    /// A `ui-login` session, or the Electron GUI's token.
     UiSession,
+    /// A WebUI session that a correct password sign-in set
+    /// ([`crate::webui_password`]). A kind of its own, not a `UiSession`, so
+    /// that it can reach more routes than a `ui-login` session without widening
+    /// the `ui-login` session.
+    PasswordSession,
 }
 
 struct Outstanding {
@@ -368,6 +438,14 @@ struct Outstanding {
 /// attests the peer; no HTTP route mints.
 pub struct UiAuth {
     secrets: Mutex<HashMap<[u8; 32], Outstanding>>,
+    /// The WebUI password sign-in (`crate::webui_password`): the password's
+    /// hash store and the throttle that guards its endpoint. It mints its
+    /// sessions into `secrets` above.
+    password_sign_in: crate::webui_password::WebuiPasswordSignIn,
+    /// The WebUI passkey sign-in (`crate::webui_passkey`): the sign-in mode, the
+    /// relying party, the enrolled passkeys and the single-use challenges. It
+    /// mints its sessions into `secrets` above.
+    passkey_sign_in: crate::webui_passkey::WebuiPasskeySignIn,
 }
 
 impl std::fmt::Debug for UiAuth {
@@ -385,9 +463,41 @@ impl Default for UiAuth {
 
 impl UiAuth {
     pub fn new() -> Self {
+        Self::with_password_file(None)
+    }
+
+    /// A credential store whose WebUI password is the hash in `password_file`
+    /// (`None`: no password can be set, so password sign-in is refused). The
+    /// daemon builds its store this way; tests that need no password use
+    /// [`Self::new`].
+    pub fn with_password_file(password_file: Option<std::path::PathBuf>) -> Self {
+        Self::with_sign_in(
+            password_file,
+            crate::webui_passkey::WebuiSignInConfig::default(),
+        )
+    }
+
+    /// A credential store whose WebUI sign-in is `sign_in`: its mode, its
+    /// relying party and its passkey file, beside the password in `password_file`.
+    pub fn with_sign_in(
+        password_file: Option<std::path::PathBuf>,
+        sign_in: crate::webui_passkey::WebuiSignInConfig,
+    ) -> Self {
         Self {
             secrets: Mutex::new(HashMap::new()),
+            password_sign_in: crate::webui_password::WebuiPasswordSignIn::new(password_file),
+            passkey_sign_in: crate::webui_passkey::WebuiPasskeySignIn::new(sign_in),
         }
+    }
+
+    /// The WebUI passkey sign-in: its mode, relying party, passkeys and challenges.
+    pub fn passkey_sign_in(&self) -> &crate::webui_passkey::WebuiPasskeySignIn {
+        &self.passkey_sign_in
+    }
+
+    /// The WebUI password sign-in: its store and its throttle.
+    pub fn password_sign_in(&self) -> &crate::webui_password::WebuiPasswordSignIn {
+        &self.password_sign_in
     }
 
     /// Mint a credential of `kind`. The returned string is the only copy of
@@ -398,6 +508,12 @@ impl UiAuth {
             UiCredentialKind::GuiToken => (SecretKind::UiSession, UI_SESSION_TTL),
         };
         self.insert(kind, ttl)
+    }
+
+    /// Mint a password session for a correct password sign-in
+    /// ([`crate::webui_password`]). It lives as long as a `ui-login` session.
+    pub fn open_password_session(&self) -> Result<String, ServerError> {
+        self.insert(SecretKind::PasswordSession, UI_SESSION_TTL)
     }
 
     /// Redeem a login code: it is consumed whether or not it is still valid,
@@ -453,15 +569,39 @@ impl UiAuth {
         self.authenticate_credential(secret).is_some()
     }
 
-    /// The identity of `secret` when it is a live WebUI session or GUI token.
+    /// The identity of `secret` when it is a live `ui-login` session or GUI
+    /// token. A password session is not a GUI token, so the `AhUiToken` scheme
+    /// refuses it.
     pub fn authenticate_credential(&self, secret: &str) -> Option<UiCredentialId> {
+        self.live_secret_of(secret, &[SecretKind::UiSession])
+    }
+
+    /// The identity of `secret` when it is a live WebUI cookie of either kind:
+    /// a `ui-login` session or a password session. Both authenticate the data
+    /// endpoints, which is what the WebUI cookie has always been for.
+    pub fn authenticate_web_session(&self, secret: &str) -> Option<UiCredentialId> {
+        self.live_secret_of(
+            secret,
+            &[SecretKind::UiSession, SecretKind::PasswordSession],
+        )
+    }
+
+    /// Whether `secret` is a live password session. The tenant middleware
+    /// admits only these to the routes beyond the data endpoints
+    /// ([`password_session_admits`]).
+    pub fn authenticate_password_session(&self, secret: &str) -> bool {
+        self.live_secret_of(secret, &[SecretKind::PasswordSession]).is_some()
+    }
+
+    /// The identity of `secret` when it is a live secret of one of `kinds`.
+    fn live_secret_of(&self, secret: &str, kinds: &[SecretKind]) -> Option<UiCredentialId> {
         let mut secrets = self.lock().ok()?;
         let now = Instant::now();
         purge_expired(&mut secrets, now);
         let digest = digest(secret);
         secrets
             .get(&digest)
-            .is_some_and(|entry| entry.kind == SecretKind::UiSession)
+            .is_some_and(|entry| kinds.contains(&entry.kind))
             .then_some(UiCredentialId(digest))
     }
 
@@ -570,6 +710,43 @@ fn ui_session_cookie(headers: &HeaderMap) -> Option<&str> {
             (name == UI_SESSION_COOKIE && !value.is_empty()).then_some(value)
         })
     })
+}
+
+/// The `Set-Cookie` value that hands a WebUI session secret to the browser:
+/// `HttpOnly` (no script reads it), `SameSite=Strict` (no cross-site request
+/// carries it), and the session's lifetime.
+pub(crate) fn web_session_set_cookie(secret: &str) -> Result<HeaderValue, ServerError> {
+    let cookie = format!(
+        "{UI_SESSION_COOKIE}={secret}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
+        UI_SESSION_TTL.as_secs()
+    );
+    HeaderValue::from_str(&cookie)
+        .map_err(|_| ServerError::Internal("the session cookie is not a header value".into()))
+}
+
+/// Whether a request that carries **no** `Authorization` header may reach a
+/// route beyond the data endpoints, on the strength of its WebUI cookie. Only
+/// a password session qualifies ([`UiAuth::authenticate_password_session`]),
+/// and only for a request the WebUI made itself: the same Fetch Metadata check
+/// the data endpoints apply ([`cookie_request_is_same_origin`]), and a request
+/// that changes state must prove `Sec-Fetch-Site: same-origin`, as
+/// [`ui_cookie_principal`] requires. With those two checks a cross-site page
+/// cannot use the cookie to change anything, which stands in for a CSRF token.
+pub(crate) fn password_session_admits(
+    ui_auth: &UiAuth,
+    headers: &HeaderMap,
+    method: &Method,
+) -> bool {
+    let Some(secret) = ui_session_cookie(headers) else {
+        return false;
+    };
+    if !cookie_request_is_same_origin(headers) {
+        return false;
+    }
+    let safe_method = matches!(*method, Method::GET | Method::HEAD);
+    let proven_same_origin =
+        headers.get("sec-fetch-site").and_then(|value| value.to_str().ok()) == Some("same-origin");
+    (safe_method || proven_same_origin) && ui_auth.authenticate_password_session(secret)
 }
 
 /// Whether a cookie-carrying request came from the daemon's own origin.
@@ -752,7 +929,7 @@ fn ui_cookie_principal(
     }
     state
         .ui_auth
-        .authenticate_credential(secret)
+        .authenticate_web_session(secret)
         .map(|credential| DataPrincipal::HumanUi { credential })
         .ok_or_else(|| {
             ServerError::DataAuthRequired(
@@ -1325,21 +1502,12 @@ pub async fn ui_login(
     };
     let mut response = match session {
         Ok(Some(secret)) => {
-            let cookie = format!(
-                "{UI_SESSION_COOKIE}={secret}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
-                UI_SESSION_TTL.as_secs()
-            );
             let mut response = (StatusCode::SEE_OTHER, [(header::LOCATION, "/")]).into_response();
-            match HeaderValue::from_str(&cookie) {
+            match web_session_set_cookie(&secret) {
                 Ok(value) => {
                     response.headers_mut().insert(header::SET_COOKIE, value);
                 }
-                Err(_) => {
-                    return ServerError::Internal(
-                        "the session cookie is not a header value".into(),
-                    )
-                    .into_response();
-                }
+                Err(error) => return error.into_response(),
             }
             tracing::info!(target: "ah_audit", event = "ui_login", "a WebUI signed in");
             response
@@ -1725,6 +1893,63 @@ mod tests {
             "/api/v1/credential",
             "/credentials",
             "/api/v2/credentials",
+        ] {
+            assert_eq!(data_endpoint_sources(&Method::GET, path), None, "{path}");
+        }
+    }
+
+    /// Fleet-Session-Archive FSA5: the session search and a session's
+    /// excerpt are data endpoints of the `session-history` source for their
+    /// reads, matched exactly, so no other `/api/v1/sessions/…` route is.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_session_search_reads_are_data_endpoints_of_the_session_history_source() {
+        let reads = [
+            "/api/v1/search/sessions",
+            "/api/v1/sessions/6c1e0000-0000-4000-8000-000000000001/excerpt",
+            "/api/v1/sessions/coding-fixture/excerpt",
+        ];
+        for method in [Method::GET, Method::HEAD] {
+            for path in reads {
+                assert_eq!(
+                    data_endpoint_sources(&method, path),
+                    Some(SESSION_HISTORY_SOURCES),
+                    "{method} {path}"
+                );
+                assert!(requires_every_source(path), "{path}");
+            }
+        }
+        assert_eq!(SESSION_HISTORY_SOURCES, [SESSION_HISTORY_SOURCE]);
+        for method in [Method::POST, Method::DELETE, Method::PUT, Method::PATCH] {
+            for path in reads {
+                assert_eq!(
+                    data_endpoint_sources(&method, path),
+                    None,
+                    "{method} {path}"
+                );
+            }
+        }
+        for path in [
+            "/api/v1/sessions",
+            "/api/v1/sessions/",
+            "/api/v1/sessions//excerpt",
+            "/api/v1/sessions/s1",
+            "/api/v1/sessions/s1/events",
+            "/api/v1/sessions/s1/conversation",
+            "/api/v1/sessions/s1/recording",
+            "/api/v1/sessions/s1/info",
+            "/api/v1/sessions/s1/excerpt/",
+            "/api/v1/sessions/s1/excerpt/x",
+            "/api/v1/sessions/s1/excerpts",
+            "/api/v1/sessions/s1/x/excerpt",
+            "/api/v1/sessions/import",
+            "/api/v1/sessions/excerpt",
+            "/api/v1/search/sessionsx",
+            "/api/v1/search/sessions/",
+            "/api/v1/search",
+            "/api/v2/search/sessions",
+            "/search/sessions",
+            "/api/v2/sessions/s1/excerpt",
         ] {
             assert_eq!(data_endpoint_sources(&Method::GET, path), None, "{path}");
         }

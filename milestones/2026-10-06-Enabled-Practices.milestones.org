@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: EP1, EP8, EP10, EP14, EP16 and EP17 are complete (live legs opt-in and not yet run: EP8 needs AH_FORGE_LIVE_REPO/AH_FORGE_LIVE_TOKEN; EP10 live_agent_fork_cache_read needs AH_LIVE_AGENT_FORK=1; EP14 live_cost_predicted_hit_billed_as_hit needs AH_LIVE_COST=1 and a provider key). Next are EP2 (prompt assembly) and EP5 (owned schedules), both unblocked by EP1, then EP3, EP4, EP6 and EP7; EP11 (persistent-agent type) then waits on EP1, EP5, EP10 and Agent-Session-Supervision M1 and M5; EP12 (the Coordinator) then needs EP11 besides EP14, EP16 and EP17; EP15 can start once EP11 lands. The sweep plans with the built-in plain Git materializer; the Reprobuild adapter's tracked branches reach it once WA2b makes the server plan through the materializer a workspace names. A multi-tenant sweep fetches public repositories only, without the server's Git credentials; private ones need the scoped repository credentials WA5 releases. Review Enabled-Practices.md, Persistent-Agents.md, Coordinator-Agent.md and Spec-Index-Agent.md.
-  :last_updated: 2026-10-18
+  :next_steps: EP2 is partially completed: prompt assembly (once per launch), prompt fragments (including server-resolved =ah-db://= ones), prompt programs and per-session snapshots are in place on the local CLI and open-server launch paths and its verification tests pass; SDK spawns placed on a hosted deployment's organization executors and =ah acp client= launches still get no assembled prompt, and a local CLI launch refuses an =ah-db://= fragment (EP2 Outstanding Tasks). EP1, EP8, EP10, EP14, EP16 and EP17 are complete (live legs opt-in and not yet run: EP8 needs AH_FORGE_LIVE_REPO/AH_FORGE_LIVE_TOKEN; EP10 live_agent_fork_cache_read needs AH_LIVE_AGENT_FORK=1; EP14 live_cost_predicted_hit_billed_as_hit needs AH_LIVE_COST=1 and a provider key). Next are EP5 (owned schedules) and EP3 (standard practice content, on EP2's assembly), then, EP4, EP6 and EP7; EP11 (persistent-agent type) then waits on EP1, EP5, EP10 and Agent-Session-Supervision M1 and M5; EP12 (the Coordinator) is superseded by the fleet manager (specs/Manager-Agent.md), which consumes the EP17 feed; EP15 can start once EP11 lands. The sweep plans with the built-in plain Git materializer; the Reprobuild adapter's tracked branches reach it once WA2b makes the server plan through the materializer a workspace names. A multi-tenant sweep fetches public repositories only, without the server's Git credentials; private ones need the scoped repository credentials WA5 releases. Review Enabled-Practices.md, Persistent-Agents.md, Coordinator-Agent.md and Spec-Index-Agent.md.
+  :last_updated: 2026-10-28
   :current_milestone: EP2
-  :executive_summary: EP1, EP8, EP10, EP14, EP16 and EP17 done: practices are Extensions with categories, exclusive slots, depends_on/conflicts checks explained by origin, duration options, default-enabled built-ins and per-scope enable/disable over the renamed extensions fragment; the workspace event feed (log, checkpoints, producers) is swept by the server over each enrolled workspace's tracked branches; prompt assembly (EP2) next.
+  :executive_summary: EP1, EP8, EP10, EP14, EP16 and EP17 done: practices are Extensions with categories, exclusive slots, depends_on/conflicts checks explained by origin, duration options, default-enabled built-ins and per-scope enable/disable over the renamed extensions fragment; the workspace event feed (log, checkpoints, producers) is swept by the server over each enrolled workspace's tracked branches. EP2 (prompt assembly) is partially completed: assembly, fragments, prompt programs and per-session snapshots work on the local CLI and open-server launch paths; hosted organization-executor spawns, =ah acp client= launches and local =ah-db://= fragments remain.
   :END:
 
 * Introduction
@@ -147,64 +147,129 @@
 
 ** EP2: Shared prompt assembly and prompt fragments
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: EP1
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] Add the =prompts.base-lite-prompt= and =prompts.base-full-prompt= keys (defaults =ah-lib://AH-lite-system-prompt.md= and =ah-lib://AH-full-system-prompt.md=) and load the tier's base prompt before the role prompt, expanding include markers in it; no launch path loads the base prompts today. =prompts.lite-prompt= and =prompts.full-prompt= keep their current meaning, the role-prompt fallback in =resolve_role=. A missing or empty base refuses the launch, and no Extension can set the base keys.
-    - [ ] Add the =[[prompt_fragments]]= part (file and program forms; target, roles, tiers, order) with install-time validation. Assemble base, =target = "base"= fragments, role prompt, =target = "role"= fragments into the system text, and put =target = "task"= fragments in the task turn. Reject a fragment file containing an =<!-- ah-lib:include= marker, which stays an =ah-lib= asset mechanism (=expand_includes=).
-    - [ ] Extend =ExtraManifest::affects_sessions()= (=crates/ah-extensions/src/schema.rs=) to derive =true= for an Extension with a fragment, and reject a declared =affects_sessions = false= beside one, so a fragment-only Extension is selectable per role.
-    - [ ] Build the system text from resolved configuration, Extension set and asset versions only; the assembly API takes no task input for it. Milestone status, diffs and progress stay in the task turn.
-    - [ ] Implement prompt programs on the workflow-command contract: overlay-chain resolution, JSON on stdin, no =@agents-setup=. Run them in an empty temporary directory with only =PATH=, =LANG= (=C.UTF-8=) and =TZ= (=UTC=) in the environment.
-    - [ ] Move role-prompt resolution and assembly out of =ah-cli= into a library crate the CLI and the REST server both depend on; =ah-rest-server= takes =ah-cli= only as a dev-dependency, so the server's spawn paths cannot call =role_prompt.rs= today.
+    - [X] Add the =prompts.base-lite-prompt= and =prompts.base-full-prompt= keys (defaults =ah-lib://AH-lite-system-prompt.md= and =ah-lib://AH-full-system-prompt.md=) and load the tier's base prompt before the role prompt, expanding include markers in it; no launch path loads the base prompts today. =prompts.lite-prompt= and =prompts.full-prompt= keep their current meaning, the role-prompt fallback in =resolve_role=. A missing or empty base refuses the launch, and no Extension can set the base keys.
+    - [X] Add the =[[prompt_fragments]]= part (file and program forms; target, roles, tiers, order) with install-time validation. Assemble base, =target = "base"= fragments, role prompt, =target = "role"= fragments into the system text, and put =target = "task"= fragments in the task turn. Reject a fragment file containing an =<!-- ah-lib:include= marker, which stays an =ah-lib= asset mechanism (=expand_includes=).
+    - [X] Extend =ExtraManifest::affects_sessions()= (=crates/ah-extensions/src/schema.rs=) to derive =true= for an Extension with a fragment, and reject a declared =affects_sessions = false= beside one, so a fragment-only Extension is selectable per role.
+    - [X] Build the system text from resolved configuration, Extension set and asset versions only; the assembly API takes no task input for it. Milestone status, diffs and progress stay in the task turn.
+    - [X] Implement prompt programs on the workflow-command contract: overlay-chain resolution, JSON on stdin, no =@agents-setup=. Run them in an empty temporary directory with only =PATH=, =LANG= (=C.UTF-8=) and =TZ= (=UTC=) in the environment.
+    - [X] Move role-prompt resolution and assembly out of =ah-cli= into a library crate the CLI and the REST server both depend on; =ah-rest-server= takes =ah-cli= only as a dev-dependency, so the server's spawn paths cannot call =role_prompt.rs= today.
     - [ ] Route every launch path through one assembly function: role launchers, SDK/workflow spawns and sub-sessions, and =ah review= and milestone-loop reviewers, which are SDK spawns whose prompt =composeReviewerPrompt= builds in TypeScript today. Delegated Agent Layer sessions are not a launch path for practices: =SystemPromptAssembler= keeps its locked template and gets no base, role or fragment text.
-    - [ ] Snapshot the expanded prompt (or a content-addressed reference), Extension versions and origins per session. Resume and fork reuse the expanded prompt. A sub-session inherits the parent's configuration snapshot, task Extension set and versions, and assembles its own role's prompt from them.
+    - [X] Snapshot the expanded prompt (or a content-addressed reference), Extension versions and origins per session. Resume and fork reuse the expanded prompt. A sub-session inherits the parent's configuration snapshot, task Extension set and versions, and assembles its own role's prompt from them.
 
 *** Verification
     - test_name: e2e_practices_prompt_golden_per_combination
+      file: crates/ah-cli/tests/enabled_practices_ep2.rs
       description: Golden files of the assembled full and lite prompts for each role and representative Extension sets; any drift shows in review.
-      status: pending
+      status: passing
     - test_name: e2e_practices_prompt_reaches_agent_per_launch_path
+      file: tests/e2e-tests/loop-modes/tests/enabled_practices_ep2.rs
       description: For each launch path, a real agent run against the scenario LLM mock sends the assembled prompt, read from the proxy request log.
-      status: pending
+      status: passing
     - test_name: e2e_practices_disabled_practice_absent_from_new_sessions
+      file: tests/e2e-tests/loop-modes/tests/enabled_practices_ep2.rs
       description: Disabling a practice removes its text from new sessions while a running and a resumed session keep their snapshot.
-      status: pending
+      status: passing
     - test_name: e2e_practices_prompt_program_is_pure
+      file: crates/ah-cli/tests/enabled_practices_ep2.rs
       description: A fixture prompt program that prints its stdin, environment and working-directory listing gives identical output under a varied clock, working directory and parent environment, so the runner passes no time-, cwd- or environment-derived input; each built-in practice's programs give byte-identical output across two runs.
-      status: pending
+      status: passing
     - test_name: e2e_practices_base_prompt_mandatory
+      file: crates/ah-cli/tests/enabled_practices_ep2.rs
       description: For every built-in role and tier, with all built-ins enabled and with all disabled, the assembled system text starts with the resolved base prompt and keeps the milestone closure-gate rule; a missing or empty =prompts.base-lite-prompt= asset refuses the launch; a role prompt set through =prompts.lite-prompt= still follows the base rather than replacing it.
-      status: pending
+      status: passing
     - test_name: e2e_practices_system_prefix_excludes_task_context
+      file: tests/e2e-tests/loop-modes/tests/enabled_practices_ep2.rs
       description: Two sessions with the same role and Extension set but different milestones and task text send byte-identical system text in the proxy request log; a =target = "task"= fragment appears only in the first user turn.
-      status: pending
+      status: passing
     - test_name: e2e_practices_fragment_extension_selectable_per_role
-      description: A fragment-only Extension is accepted in a role's =with= set and its fragment reaches only that role's sessions; a manifest with a fragment and =affects_sessions = false=, and a fragment file containing an include marker, are rejected at install.
-      status: pending
+      file: tests/e2e-tests/loop-modes/tests/enabled_practices_ep2.rs
+      description: A fragment-only Extension is accepted in a role's =with= set and its fragment reaches only that role's sessions; a manifest with a fragment and =affects_sessions = false=, and a fragment file containing an include marker, are rejected at install. Both surfaces: =[roles.reviewer]= on local launches, and a REST task request's =extras.roles= on server sessions (the task's own reviewer and implementation sessions, and SDK reviewer and implementation sub-sessions of the latter): =roles.reviewer.with= adds the fragment-only Extension and overrides a task option for the reviewer only, and =roles.implementation.without= removes a task-level fragment Extension from implementation sessions only, each read from the agent's request to the mock provider.
+      status: passing
     - test_name: e2e_practices_sub_session_inherits_parent_snapshot
-      description: A session spawns an SDK sub-session of another role after a practice is disabled; the sub-session's prompt carries that practice's fragment for its own role and records the parent's Extension versions.
-      status: pending
+      file: tests/e2e-tests/loop-modes/tests/enabled_practices_ep2.rs
+      description: A session spawns an SDK sub-session of another role after a practice is disabled; the sub-session's prompt carries that practice's fragment for its own role and records the parent's Extension versions. A per-task option override the parent was started with reaches the sub-session's fragment text.
+      status: passing
     - test_name: e2e_practices_delegated_agent_prompt_unaffected
+      file: crates/ah-delegated-agent-session/tests/enabled_practices_ep2.rs
       description: A Delegated Agent Layer session bootstrapped with every built-in practice enabled records the same =system_hash= as with none, and its prompt contains no base, role or fragment text.
-      status: pending
+      status: passing
     - test_name: e2e_practices_prompt_assembly_refuses_missing_assets
+      file: crates/ah-cli/tests/enabled_practices_ep2.rs
       description: A missing fragment file, failing program or unresolved option fails assembly before launch.
-      status: pending
+      status: passing
+    - test_name: e2e_practices_db_fragment_resolved_by_server
+      file: tests/e2e-tests/loop-modes/tests/enabled_practices_ep2.rs
+      description: A fragment naming an admin =ah-db://= virtual file installs, reaches a server session's prompt from the organization's =config_files=, and is recorded in its snapshot; after the file is edited a sub-session keeps its parent's content and a new session reads the edit; a local launch refuses the fragment naming =--server=.
+      status: passing
+    - test_name: test_ah_db_fragments_resolve_at_the_session_scope_and_refuse_without_one
+      file: crates/ah-prompt-assembly/tests/virtual_file_fragments.rs
+      description: Org and team virtual files are read at the session's scope from a real SQLite virtual-files store and assembled in fragment order; no organization context, and a scope holding no such file, refuse assembly naming the file.
+      status: passing
+    - test_name: test_prompt_program_deadline_kills_a_backgrounded_grandchild_holding_stdout
+      file: crates/ah-workflows/src/prompt_program.rs
+      description: A program that exits but leaves =sleep 600= holding its stdout fails as timed out within the deadline and the grandchild does not survive; a backgrounded process that does not hold the output is killed after a successful run.
+      status: passing
+
+*** Implementation Details
+    - The assembly function is =ah_prompt_assembly::assemble= (new library crate =crates/ah-prompt-assembly=): role resolution and include expansion moved there from =ah-cli= (=role.rs=, =includes.rs=; =crates/ah-cli/src/role_prompt.rs= is gone, and the registry's verification cells moved with the code, so the other milestone files point at =role.rs= and =includes.rs=), the base-prompt keys (=base.rs=), Extension loading and per-role sets (=extensions.rs=), configuration origins and the "no Extension sets the base keys" guard (=origins.rs=), and the snapshot (=snapshot.rs=). =AssemblyRequest= has no task field. The system text is base, =target = "base"= fragments, role prompt, =target = "role"= fragments, each trimmed and joined by one blank line; =target = "task"= fragments form =task_text=, put in front of the first user turn.
+    - =[[prompt_fragments]]=: =PromptFragment= (=id=, =target=, =roles=, =tiers=, =order=, =path= | =program=) in =crates/ah-extensions/src/schema.rs=; payload capture (=payload.rs=) captures fragment files and programs into the content address, refuses a non-UTF-8 fragment file and one carrying an =<!-- ah-lib:include= marker, and records programs as executables. =affects_sessions()= derives =true= for a fragment and a declared =false= beside one is refused. A =program=-form fragment makes the Extension privileged (code the launching host runs). Fragment file text interpolates =${options.<key>}=; an unresolved option, a missing or empty fragment and an include marker in a program's output fail assembly. An admin =ah-db://= fragment is read by the launch path that has the organization's virtual files (=ah_prompt_assembly::resolve_virtual_fragments=, through the shared =ah-file-ref= resolver at the session's organization, team, workspace and repository scope) and handed to =assemble=, which touches no database; a missing virtual file fails assembly, and a launch path with none to give (a local CLI launch) refuses the fragment naming =--server=.
+    - Prompt programs: =ah_workflows::prompt_program::run_prompt_program= starts the program by the workflow-command rule (=ah_workflows::script=, now shared with task workflow scripts), with stdin =JSON {options, slots, role, tier}=, an empty temporary working directory, =env_clear()= plus =PATH= (the running Agent Harbor process's), =LANG=C.UTF-8=, =TZ=UTC=, a 30 s deadline and a 1 MiB output limit; a non-zero exit fails assembly with the program's stderr. On Unix the program leads its own process group, the group is killed at the deadline and after every run, and the output is received against the same deadline rather than joined, so a backgrounded process holding the output pipe fails the run as timed out instead of hanging it (on Windows only the program itself is killed; the deadline still bounds the run).
+    - CLI: =AgentStartArgs::resolve_prompt_snapshot= (=crates/ah-cli/src/agent/prompt_assembly.rs=) assembles a =--role= launch from the launch's configuration, task set (=resolve_effective_extras=) and the role's set (=[roles.<role>]=, =[[review_agents]]=, =--role-with/--role-without=), once per launch: =validate_args= resolves it before any side effect and keeps the result (=ResolvedPrompt=, an =#[arg(skip)]= field), and delivery (=build_agent_config=), an empty start's first follow-up and the local snapshot record read that one resolution. A relaunch of the same launch (the delegated cgroup scope, the branch view) receives it through the private =AH_PRIVATE_PROMPT_SNAPSHOT_HANDOFF= file, which the re-run consumes before it starts anything. The hidden =--prompt-snapshot <PATH>= flag (on =ah agent start= and every launcher) delivers a server-assembled snapshot verbatim. A continuation (=--resume-session-file=) re-applies only the system text. A Direct API launch (=--api-base-url=/=--server=) sends the role as the task's =role= label and the remote server assembles.
+    - Server: =crate::session_prompt::session_prompt_snapshot= (=crates/ah-rest-server/src/session_prompt.rs=), called by the task executor's =start_task_inner= after Extension consumption, assembles for every session whose labels name a role the registry knows (=sdk.role=, else =role=): task sessions, SDK and workflow sub-sessions, =ah review= and milestone-loop reviewers. A recorded snapshot is reused (relaunch); a fork (=forked_from=) copies its parent's snapshot byte for byte; a sub-session inherits from the first parent in =parent_session_ids= with a snapshot (its configuration sections, task Extension set, and Extension versions pinned by content hash) and assembles its own role; otherwise the session's own database layers and task set (=extras_consume::resolve_prompt_task_set=, sharing =resolve_session_set= with materialization). A task request's per-role selections (=extras.roles.<role>.with/without=, EX14) apply on top of the configuration's =[roles.<role>]= and =[[review_agents]]=, with the role's =with= options layered over the task's by =RoleSelection::options_over= — the same selection (=extras_consume::role_selection=) and layering materialization uses for the role's skills. A sub-session also applies the parent's recorded per-task option selections, the parent's request's selection for the sub-session's role, and the virtual files the parent read. Loading Extensions and assembling (prompt programs) run under =tokio::task::spawn_blocking=; the =ah-db://= virtual files are read on the async side between the two. An assembly failure refuses the launch and is recorded as the session's error event. The snapshot file goes to the session's private launch directory and the launcher gets =--prompt-snapshot=; =resumed_launch_inputs= re-applies the recorded snapshot on resume. =ah acp client= launches and hosted (organization-executor) placements receive no assembled prompt.
+    - Snapshots: table =session_prompt_snapshots= (=20261027000100_session_prompt_snapshots=, SQLite and PostgreSQL; =ah_local_db::PromptSnapshotStore=, insert-once). The JSON document records role, tier, delivery, system and task text, the system text's SHA-256, base and role references, the role set with versions, origins and contributing fragment ids, the task set with versions, the configuration sections a sub-session inherits (=extensions=, =prompts=, =review_agents=, =roles=), the per-task option selections by Extension (=extension_options=, which no configuration section holds), the task request's per-role selections (=role_selections=, every role the request named, so a sub-session of another role applies its own), the =ah-db://= virtual files read (=virtual_files=) and the origins of the keys that shaped the prompt. PostgreSQL: an unserved tenant table (=UNSERVED_TENANT_TABLES= / =REAL_HOSTED_UNSERVED_TENANT_TABLES=), because only the local executor writes it. A CLI-assembled launch records its snapshot in the local daemon database when its session has a row there.
+    - Delegated Agent Layer sessions are untouched: =SystemPromptAssembler= is not called with any assembly input.
+    - Reviewers: =composeReviewerPrompt= keeps building the reviewer's task turn; its system text now comes from the server's assembly of the SDK spawn's =reviewer= role.
+    - Tests: the golden, purity, base-prompt and refusal cells (=crates/ah-cli/tests/enabled_practices_ep2.rs=) run assembly over real ah-lib assets and fixture Extensions, and the launch refusals through the real =ah= binary (goldens under =crates/ah-cli/tests/golden/enabled-practices-ep2/=, regenerated with =AH_UPDATE_GOLDEN=1=). The real-agent cells (=tests/e2e-tests/loop-modes/tests/enabled_practices_ep2.rs=, =just test-loop-modes=) run the private daemon and real =claude= against the scenario LLM mock; the resumed-session leg runs its session on the shared ZFS test dataset (=just create-test-filesystems=) through this checkout's snapshots daemon, because resuming forks the workspace copy-on-write and the git provider of an ordinary directory refuses that. The cell asserts that the server's resume cleanup removes the resume branch's clone and origin snapshot once the resumed session ends, and a drop guard removes them (a server stop, then the snapshots daemon's exact-identity delete) if the cell fails first. The per-launch-path cell counts prompt-program runs to prove one assembly per launch.
+    - Spec updates: Enabled-Practices.md (partially implemented: the status names the hosted-placement, =ah acp client= and local =ah-db://= gaps; implementation notes, the runner's =PATH= and deadline, privileged program fragments), Extensions.md (=[[prompt_fragments]]= details, =ah-db://= fragments resolved by the server), Configuration.md (base-prompt keys implemented; the role-prompt resolver's new home), Workflows.md (prompt programs implemented).
 
 *** Key Source Files
-    - crates/ah-cli/src/role_prompt.rs - Role-prompt resolution and includes (in =ah-cli=)
-    - crates/ah-cli/src/agent/start.rs - The only caller of =resolve_role=
+    - crates/ah-prompt-assembly/Cargo.toml - The prompt-assembly library crate the CLI and the REST server share
+    - crates/ah-prompt-assembly/src/lib.rs - Its module layout and re-exports
+    - crates/ah-prompt-assembly/src/assembly.rs - The one assembly function (=assemble=, =AssemblyRequest=)
+    - crates/ah-prompt-assembly/src/role.rs - Role registry and delivery channel (moved from =ah-cli=)
+    - crates/ah-prompt-assembly/src/includes.rs - Prompt references and =ah-lib:include= expansion (moved from =ah-cli=)
+    - crates/ah-prompt-assembly/src/base.rs - =prompts.base-lite-prompt= / =prompts.base-full-prompt=
+    - crates/ah-prompt-assembly/src/extensions.rs - Loading a role's Extension set for assembly
+    - crates/ah-prompt-assembly/src/origins.rs - Key origins; no Extension sets the base keys
+    - crates/ah-prompt-assembly/src/snapshot.rs - =PromptSnapshot= and its per-agent delivery; =RoleSelection= (a task request's per-role selection)
+    - crates/ah-extensions/src/schema.rs - =PromptFragment=, validation, =affects_sessions()=, privileged program fragments
+    - crates/ah-extensions/src/payload.rs - Fragment and program capture; include-marker refusal at install
+    - crates/ah-extensions/src/role.rs - =configured_role_extras= shared by the CLI, the server and assembly
+    - crates/ah-workflows/src/prompt_program.rs - Prompt-program runner
+    - crates/ah-workflows/src/script.rs - Per-platform script invocation shared with task workflow commands
+    - crates/ah-workflows/src/lib.rs - Exports =prompt_program= and =script=; task workflow scripts use the shared =script= rule
+    - crates/ah-prompt-assembly/src/virtual_files.rs - =ah-db://= fragment virtual files read for assembly
+    - crates/ah-prompt-assembly/tests/virtual_file_fragments.rs - =ah-db://= fragments over a real SQLite virtual-files store
+    - crates/ah-cli/src/agent/prompt_assembly.rs - CLI assembly, =--prompt-snapshot=, local snapshot record
+    - crates/ah-cli/src/agent/start.rs - Validation-time assembly and delivery (=build_agent_config=); the =ResolvedPrompt= field
+    - crates/ah-cli/src/common_agent_flags.rs - =--prompt-snapshot= on every launcher
+    - crates/ah-cli/src/sandbox.rs - Hands the assembled prompt to the delegated-scope relaunch
+    - crates/ah-rest-server/src/session_prompt.rs - Server assembly: reuse, fork, sub-session inheritance, fresh
+    - crates/ah-rest-server/src/executor.rs - Assembly at task start and on resume (=--prompt-snapshot=)
+    - crates/ah-rest-server/src/extras_consume.rs - =resolve_session_set= / =resolve_prompt_task_set=; =role_selection= / =with_options=, shared by role materialization and prompt assembly
+    - crates/ah-rest-server/src/dependencies.rs - =session_prompt_snapshots= in =REAL_HOSTED_UNSERVED_TENANT_TABLES= (the real-hosted boot posture)
+    - crates/ah-local-db/src/prompt_snapshots.rs - =PromptSnapshotStore=
+    - crates/ah-local-db/migrations/20261027000100_session_prompt_snapshots.up.sql - Snapshot table (and its PostgreSQL twin)
+    - crates/ah-migrate/src/lib.rs - =session_prompt_snapshots= in =UNSERVED_TENANT_TABLES= on hosted PostgreSQL
+    - ah-lib/loops/review-prompts.ts - =composeReviewerPrompt= (the reviewer's task turn)
+    - crates/ah-cli/tests/enabled_practices_ep2.rs - Golden, purity, base-prompt and refusal cells (real =ah= binary)
+    - crates/ah-cli/tests/golden/enabled-practices-ep2/ - Golden assembled prompts
+    - crates/ah-cli/tests/fixtures/enabled-practices-ep2/extensions/ - Fixture practices
+    - tests/e2e-tests/loop-modes/tests/enabled_practices_ep2.rs - Real-agent cells (daemon, real =claude=, scenario LLM mock)
+    - tests/e2e-tests/loop-modes/scenarios/enabled-practices-ep2.yaml - Their scenario
+    - crates/ah-delegated-agent-session/tests/enabled_practices_ep2.rs - Delegated sessions unaffected
     - crates/ah-delegated-agent-session/src/system_prompt.rs - Locked delegated template that assembly leaves unchanged
-    - crates/ah-extensions/src/schema.rs - =affects_sessions()= derivation
-    - ah-lib/roles/fragments/ - Include-marker fragments, distinct from =[[prompt_fragments]]=
-    - crates/ah-rest-server/src/handlers/sdk.rs - SDK spawn path that carries a role but no prompt
-    - ah-lib/loops/review-prompts.ts - Reviewer prompt composition (=composeReviewerPrompt=)
-    - ah-lib/loops/review-isolation.ts - Reviewer launch through the SDK (=launchReviewerSession=)
-    - crates/ah-lib-loader/src/lib.rs - Overlay resolution
-    - crates/ah-workflows/src/lib.rs - Workflow-command execution
+
+*** Outstanding Tasks
+    - [ ] =ah acp client= launches: the executor hands =--prompt-snapshot= to every launcher except =ah acp client=, which starts an external ACP agent with no system-prompt channel; such a session gets no assembled prompt (deliverable 7).
+    - [ ] Local =ah-db://= fragments: an admin =ah-db://= fragment is read only on the server's spawn paths, which have the organization's =config_files=; a local CLI launch has no organization context and refuses the fragment naming =--server= (=specs/Enabled-Practices.md= § "Prompt assembly", "Not yet implemented").
+    - [ ] Hosted placements: an SDK spawn placed on an organization executor (=hosted_placement::execute_agent_request=, =PullRpcRequest::ExecuteAgent=) carries no system-prompt channel and gets no assembled prompt; =session_prompt_snapshots= is an unserved tenant table on hosted PostgreSQL. Needs a snapshot field on the executor protocol and a served posture for the table.
 
 ** EP3: Standard practice content
    :PROPERTIES:
@@ -1007,7 +1072,8 @@
 
 ** EP12: The Coordinator
    :PROPERTIES:
-   :status: planned
+   :status: superseded
+   :superseded_by: specs/Manager-Agent.md "The fleet manager"; [[file:2026-10-28-Fleet-and-Campaign-Manager.milestones.org][2026-10-28-Fleet-and-Campaign-Manager.milestones.org]]#FM3
    :depends_on: EP11 EP14 EP16 EP17
    :complexity: large
    :END:
@@ -1058,7 +1124,7 @@
     - specs/Coordinator-Agent.md - Coordinator instance
     - crates/ah-running-agent/src/session.rs - =Session::deliver=
     - crates/ah-rest-server/src/session_delivery.rs - REST wiring of delivery
-    - crates/ah-cli/src/role_prompt.rs - =BUILT_IN_ROLES=
+    - crates/ah-prompt-assembly/src/role.rs - =BUILT_IN_ROLES=
     - crates/ah-rest-server/src/handlers/sdk.rs - =validate_sub_session_role= accepts =coordinator=
     - js-libs/sdk/src/index.ts - =SubSessionRole= includes =coordinator=
     - ah-lib/loops/milestone-execution.ts - Coordination phase launched as =coordinator=
@@ -1075,6 +1141,14 @@
    :depends_on: EP11 EP14
    :complexity: large
    :END:
+
+   Note (2026-10-28): Under =FM-AREQ22= (=specs/Manager-Agent.md=,
+   [[file:2026-10-28-Fleet-and-Campaign-Manager.milestones.org][2026-10-28-Fleet-and-Campaign-Manager.milestones.org]]#FM2),
+   the Workspace Index (=.ah/workspace-index.md= in the workspace root repository)
+   is held directly inside the Manager Agent's cached prefix and kept current via
+   =ah agent monitor= (=workspace_index.delta= diff hunks), eliminating the need
+   for a separate =@spec-index= oracle session for Manager decisions while keeping
+   =ah spec ask= and the maintainer below as general workspace capabilities.
 
 *** Deliverables
     - [ ] Maintainer task: index within =index-token-budget=, weighted entries, deterministic layout, line-range edit tool, one revision of the =spec-index= workspace artifact (EP11) per successful run and none for a failed one; run by a practice-owned periodic schedule (EP5) that first finds spec commits since the commits the current revision was built from, so no event feed is required.

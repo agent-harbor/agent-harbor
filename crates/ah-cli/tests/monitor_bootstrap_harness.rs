@@ -1216,7 +1216,7 @@ fn write_stand_in_claude(dir: &Path, version: &str) -> PathBuf {
     let script = dir.join("stand-in-claude.py");
     std::fs::write(&script, STAND_IN_CLAUDE_PY).expect("write the stand-in");
     let program = dir.join("claude");
-    std::fs::write(
+    write_program(
         &program,
         format!(
             "#!/bin/sh\n\
@@ -1228,21 +1228,23 @@ fn write_stand_in_claude(dir: &Path, version: &str) -> PathBuf {
         ),
     )
     .expect("write the stand-in");
-    make_executable(&program);
     program
 }
 
-fn make_executable(path: &Path) {
+/// Write the shell stand-in `contents` to `path`, executable at once: on Unix
+/// through `ah_test_process_tree::write_executable`, which keeps a parallel
+/// test's spawn from making the first exec fail with `ETXTBSY`.
+fn write_program(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
-            .unwrap_or_else(|error| panic!("chmod {}: {error}", path.display()));
+        ah_test_process_tree::write_executable(path, contents)
     }
     // Elsewhere a script is not marked executable; the shell stand-ins are
     // Unix-only, like the rest of this file's harness processes.
     #[cfg(not(unix))]
-    let _ = path;
+    {
+        std::fs::write(path, contents)
+    }
 }
 
 /// The workspace's own `llm-api-proxy` — the binary `ah agent start` finds
@@ -1282,7 +1284,7 @@ fn llm_api_proxy_and_shim() -> (PathBuf, PathBuf) {
 /// `argv_file`, NUL-separated, and `exec`s the real binary with it unchanged.
 fn write_recording_proxy_front(dir: &Path, proxy: &Path, argv_file: &Path) -> PathBuf {
     let front = dir.join("llm-api-proxy-front");
-    std::fs::write(
+    write_program(
         &front,
         format!(
             "#!/bin/sh\nprintf '%s\\0' \"$@\" > {argv}\nexec {proxy} \"$@\"\n",
@@ -1291,7 +1293,6 @@ fn write_recording_proxy_front(dir: &Path, proxy: &Path, argv_file: &Path) -> Pa
         ),
     )
     .expect("write the proxy front");
-    make_executable(&front);
     front
 }
 

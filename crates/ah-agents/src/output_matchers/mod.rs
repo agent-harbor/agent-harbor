@@ -50,9 +50,9 @@
 //! Each agent implementation (e.g., [`ClaudeCodeOutputMatcher`]) provides patterns tailored
 //! to that agent's terminal output format.
 //!
-//! The matchers are used by the SessionViewer to determine optimal placement of snapshot
-//! indicators in the gutter, creating a clear visual association between snapshots and
-//! the tool executions that triggered them.
+//! The matchers are used by the SessionViewer to determine the line a snapshot (a moment)
+//! belongs to, so the branch point it marks lines up with the tool execution that
+//! triggered it.
 //!
 //! # Agent Message Detection
 //!
@@ -315,7 +315,10 @@ pub fn find_indicator_line_default(
     snapshot_line: LineIndex,
     max_search_lines: usize,
 ) -> LineIndex {
-    let total_lines = terminal.total_output_lines_in_memory();
+    // `snapshot_line` is absolute, so the search ends at the newest absolute
+    // line: the count of lines held stops growing once the scrollback passes
+    // its cap (specs/ah-agent-record.md section 7.7).
+    let total_lines = terminal.total_output_lines();
 
     // Start from the snapshot line and look for an empty line
     for offset in 0..=max_search_lines {
@@ -413,6 +416,28 @@ mod tests {
         // Snapshot at line 1, no empty line within search range
         let indicator_line = find_indicator_line_default(&terminal, LineIndex(1), 2);
         assert_eq!(indicator_line, LineIndex(1));
+    }
+
+    /// Verifies find_indicator_line_default searches in absolute line numbers
+    /// once the scrollback has passed its cap and lines have dropped off the
+    /// top, instead of stopping at the count of lines still held.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_find_indicator_line_default_past_the_scrollback_cap() {
+        let mut terminal = TerminalState::new_with_scrollback(5, 40, 10);
+        for n in 1..=30 {
+            terminal.process_data(format!("line {n}\r\n").as_bytes());
+        }
+        terminal.process_data(b"tool output\r\n\r\nafter\r\n");
+        assert!(terminal.total_output_lines() > terminal.total_output_lines_in_memory());
+
+        // Absolute lines: `line n` is n - 1, `tool output` 30, the blank 31.
+        assert_eq!(
+            terminal.line_content_by_line_index(LineIndex(30)).as_deref(),
+            Some("tool output")
+        );
+        let indicator_line = find_indicator_line_default(&terminal, LineIndex(30), 3);
+        assert_eq!(indicator_line, LineIndex(31));
     }
 
     /// Verifies find_indicator_line_default handles whitespace-only lines.

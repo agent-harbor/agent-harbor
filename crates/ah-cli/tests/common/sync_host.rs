@@ -49,7 +49,6 @@
 
 #![allow(dead_code)] // shared through `#[path]` by several test binaries
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -158,10 +157,8 @@ impl SyncHost {
         let dir = root.join("sync-host");
         std::fs::create_dir_all(dir.join("answers")).expect("mkdir host answers");
         let path = dir.join("host");
-        std::fs::write(&path, SYNC_HOST_SCRIPT).expect("write the stand-in host");
-        let mut perms = std::fs::metadata(&path).expect("host metadata").permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&path, perms).expect("chmod the stand-in host");
+        ah_test_process_tree::write_executable(&path, SYNC_HOST_SCRIPT)
+            .expect("write the stand-in host");
         Self { dir, path }
     }
 

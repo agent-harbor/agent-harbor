@@ -116,6 +116,32 @@ pub enum DetectError {
     Config(String),
 }
 
+/// Run a browser's `--version` probe, bounded by
+/// [`ah_proc_contain::bounded_output::VERSION_PROBE_TIMEOUT`].
+///
+/// A browser binary can start a window, wait on a profile lock or prompt for
+/// an update instead of answering; past the limit it is killed (on Unix with
+/// its process group) and the probe is an error naming the command line.
+// Its callers are compiled, but unused, on platforms they do not detect.
+#[allow(dead_code)]
+pub(crate) fn probe_version_output(
+    command: std::process::Command,
+) -> Result<std::process::Output, DetectError> {
+    ah_proc_contain::bounded_output::probe_output(
+        command,
+        ah_proc_contain::bounded_output::VERSION_PROBE_TIMEOUT,
+    )
+    .map_err(|error| match error.source {
+        ah_proc_contain::bounded_output::BoundedOutputError::Spawn(source) => {
+            DetectError::Io(source)
+        }
+        _ => {
+            tracing::warn!(error = %error, "browser version probe failed");
+            DetectError::Config(error.to_string())
+        }
+    })
+}
+
 pub fn survey() -> Result<BrowserSurvey, DetectError> {
     #[cfg(target_os = "linux")]
     {

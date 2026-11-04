@@ -1,7 +1,7 @@
 ---
 title: Workspace Templates and Async Artifact-Driven Collaboration
 status: Draft
-last_updated: 2026-10-22
+last_updated: 2026-11-04
 ---
 
 # Workspace Templates and Async Artifact-Driven Collaboration
@@ -194,7 +194,7 @@ default = "0 8 * * *"
 [[options]]
 key = "monthly_spend_cap_usd"
 type = "int"
-label = "Monthly autonomous spend envelope in USD (0 = unlimited for solo owner)"
+label = "Monthly autonomous spend envelope in USD for each role that may approve spending"
 default = 2500
 
 [workspace_template]
@@ -251,7 +251,7 @@ monthly_spend_usd = "${options.monthly_spend_cap_usd}"
 
 [workspace_template.escalation]
 default = ["founder_owner"]
-"requirements.approve" = ["founder_owner"]
+"requirements.change" = ["founder_owner"]
 "publication.approve" = ["founder_owner"]
 "spend.approve" = ["founder_owner"]
 "legal.approve" = ["founder_owner"]
@@ -266,6 +266,68 @@ owner_role = "founder_owner"
 prompt = "Synthesize all commits, spec updates, milestone transitions, financial reconciliations, and open blockers across Engineering, Marketing, Finance, and Legal from the last 24 hours into a concise executive digest."
 ```
 
+#### Manifest Schema and Validation Rules
+
+_Amended 2026-11-03 during milestone M1 (the schema is implemented in
+`crates/ah-extensions/src/schema.rs`); the example above stays illustrative.
+Amended 2026-11-04 during interim milestone M1.5: category validation is
+against the closed vocabulary rather than shape-only._
+
+`[workspace_template]` is a closed schema (`deny_unknown_fields` at every
+level). `autonomy_mode` is required; everything else defaults to empty.
+
+| Table                  | Fields                                                                                                                                                            |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `[workspace_template]` | `autonomy_mode`, `enabled_practices`, `recommended_connectors`, `practice_options`, `directories`, `roles`, `escalation`, `schedules`, `triggers`                 |
+| `[[...directories]]`   | `path` (required), `readme`                                                                                                                                       |
+| `[[...roles]]`         | `id` (required), `title`, `department`, `grants`, `monthly_spend_usd` (integer, `"unlimited"`, or an option reference)                                            |
+| `[...escalation]`      | `default` or a request category, each mapped to a non-empty ordered list of role IDs                                                                              |
+| `[[...schedules]]`     | `id`, `cron`, `target`, `prompt` (required); `title`, `department`, `owner_role`                                                                                  |
+| `[[...triggers]]`      | `id`, `source` (required); `title`, `mode`, `workflow`, `target`, `owner_role`, `prompt` (binding semantics are those of [Trigger Bindings](Trigger-Bindings.md)) |
+
+Validation is fail-closed and runs when the manifest is parsed, so a built-in
+or installed template that violates it is reported and never listed as usable:
+
+- The `workspace-template` category and the `[workspace_template]` table go
+  together: either without the other is rejected.
+- A directory `path` is a relative, portable, `/`-separated path. Absolute
+  paths, `..` and `.` components, backslashes, empty components (a trailing
+  slash), any component named `.git`, and repeated paths are rejected.
+- Role, schedule and trigger IDs are unique within their kind. `owner_role` and
+  every role named in `escalation` must be a declared role.
+- Escalation keys and role `grants` must be members of the closed
+  `RequestCategory` vocabulary of [Organizational Context](Organizational-Context.md#request-categories)
+  (a grant may also be `"*"` and an escalation key may also be `default`).
+  An unknown category such as `requirements.approve` or `release.approve` is
+  rejected at manifest validation, so a template that `ah-org-context` would
+  refuse when its `[org]` blocks are applied never loads.
+- A `cron` is a five-field cron expression or an `@alias`.
+- `${options.<key>}` may appear in `practice_options` values, role
+  `monthly_spend_usd` and schedule `cron`, and must name a declared
+  `[[options]]` key. `ExtraManifest::resolve_workspace_template(overrides)`
+  validates the overrides against the option schema, interpolates those three
+  fields, and re-checks the results: a spend cap must resolve to a
+  non-negative integer or `unlimited`, a `cron` to a cron shape. Resolved
+  `practice_options` values stay strings; the consumer coerces them to the
+  practice option's type.
+
+Templates are listed with
+`LayeredExtensionStore::list_by_category("workspace-template")` (and
+`BuiltinCatalog::workspace_templates()` for built-ins alone). An installed
+Extension of the same name shadows a built-in, even when the installed copy is
+not itself a template; an unreadable manifest is returned as a problem line,
+never dropped.
+
+> **Vocabulary (resolved 2026-11-04, human-approved):** the categories a
+> template may route are exactly the closed `RequestCategory` set of
+> [Organizational Context](Organizational-Context.md#request-categories),
+> which includes `legal.approve` (legal sign-off: contracts, MSAs/DPAs,
+> compliance filings). Earlier drafts of this document used
+> `requirements.approve` and `release.approve`; those are **not** categories.
+> Requirements authority is `requirements.change`, and approving a release is
+> `publication.approve` (Organizational Context defines it as covering
+> releases).
+
 ### The Six Built-In Workspace Templates
 
 Agent Harbor ships six built-in Workspace Templates under
@@ -275,8 +337,8 @@ Agent Harbor ships six built-in Workspace Templates under
 | Template ID              | Autonomy Mode      | Target Operator                                                          | Directories Scaffolded                                                                                                        | Roles & Escalation Chains                                                                                                          | Persistent Oracles & Recurring Heartbeats                                                                                                                                              |
 | ------------------------ | ------------------ | ------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `solo-full-company`      | `department-owner` | Solo founder or 2–5 person company running all departments               | `specs/`, `milestones/`, `issues/`, `departments/marketing/`, `departments/finance/`, `departments/legal/`                    | `founder_owner` (`*`), optional `engineering_owner`, `marketing_owner`, `finance_legal_owner`; category-routed escalation          | `@coordinator`, `@spec-index`; `daily-cross-department-briefing` (`0 8 * * *`), `weekly-unit-economics-audit` (`0 9 * * 1`), `weekly-marketing-ops-cycle` (`0 10 * * 1`)               |
-| `engineering-department` | `department-owner` | Solo engineering lead owning architecture, implementation, QA & DevOps   | `specs/`, `milestones/`, `issues/`, `specs/evidence/`                                                                         | `engineering_owner` (`requirements.approve`, `task.create`, `task.steer`, `release.approve`, `spend.approve`)                      | `@coordinator`, `@spec-index`; `continuous-branch-promotion` (`*/15 * * * *`), `daily-engineering-digest` (`0 8 * * 1-5`), `nightly-test-debt-sweep` (`0 2 * * *`)                     |
-| `marketing-and-docs`     | `department-owner` | Single owner driving docs, website, competitive intelligence & SEO/GEO   | `specs/Marketing/`, `departments/marketing/battlecards/`, `departments/marketing/campaigns/`, `departments/marketing/outbox/` | `marketing_owner` (`publication.approve`, `task.create`, `task.steer`, `requirements.approve`)                                     | `@coordinator`, `@spec-index`; `daily-channel-monitor-and-draft` (`0 7 * * *`), `weekly-seo-geo-llms-audit` (`0 9 * * 2`), `competitor-matrix-refresh` (`0 6 * * 4`)                   |
+| `engineering-department` | `department-owner` | Solo engineering lead owning architecture, implementation, QA & DevOps   | `specs/`, `milestones/`, `issues/`, `specs/evidence/`                                                                         | `engineering_owner` (`requirements.change`, `task.create`, `task.steer`, `publication.approve`, `spend.approve`)                   | `@coordinator`, `@spec-index`; `continuous-branch-promotion` (`*/15 * * * *`), `daily-engineering-digest` (`0 8 * * 1-5`), `nightly-test-debt-sweep` (`0 2 * * *`)                     |
+| `marketing-and-docs`     | `department-owner` | Single owner driving docs, website, competitive intelligence & SEO/GEO   | `specs/Marketing/`, `departments/marketing/battlecards/`, `departments/marketing/campaigns/`, `departments/marketing/outbox/` | `marketing_owner` (`publication.approve`, `task.create`, `task.steer`, `requirements.change`)                                      | `@coordinator`, `@spec-index`; `daily-channel-monitor-and-draft` (`0 7 * * *`), `weekly-seo-geo-llms-audit` (`0 9 * * 2`), `competitor-matrix-refresh` (`0 6 * * 4`)                   |
 | `finance-and-legal`      | `department-owner` | Single owner governing unit economics, vendor ledgers, MSAs & compliance | `departments/finance/inbox/`, `departments/finance/ledgers/`, `departments/legal/msas/`, `departments/legal/compliance/`      | `finance_legal_owner` (`spend.approve`, `legal.approve`, `task.create`, `task.steer`)                                              | `@coordinator`, `@spec-index`; `daily-ledger-and-token-reconciliation` (`0 6 * * *`), `weekly-msa-dpa-redline-triage` (`0 8 * * 1`), `monthly-close-and-compliance-pack` (`0 7 1 * *`) |
 | `zero-human-company`     | `zero-human`       | Unattended autonomous company or business unit                           | Same full-company skeleton as `solo-full-company` plus `departments/governance/circuit-breakers/`                             | `autonomous_governor` (3-vendor oracle consensus for routine work) escalating to `human_trustee` only on circuit-breaker trips     | `@coordinator`, `@spec-index`; `autonomous-goal-dispatch` (`*/30 * * * *`), `hourly-spend-and-policy-watchdog` (`0 * * * *`), `daily-trustee-audit-digest` (`0 8 * * *`)               |
 | `zero-human-maintainer`  | `zero-human`       | Autonomous open-source or internal repository maintenance                | `specs/`, `milestones/`, `issues/`, `departments/governance/triage/`                                                          | `autonomous_maintainer` (3-vendor review gate + CoW sandbox verification) escalating to `human_maintainer` on security/budget trip | `@coordinator`, `@spec-index`; `issue-and-pr-webhook-triage` (trigger binding + `*/20 * * * *` fallback sweep), `daily-dependency-and-security-audit` (`0 4 * * *`)                    |
@@ -331,6 +393,59 @@ Agent Harbor ships six built-in Workspace Templates under
      reproducing reported bugs in CoW sandboxes, authoring regression tests and
      fixes, passing 3-vendor adversarial review, and merging green changes under
      a bounded daily token quota (`daily_spend_cap_usd = 50`).
+
+#### Shipped Manifests and Their Option Contract
+
+_Added 2026-11-04 during milestone M2, which ships the six manifests under
+`ah-lib/extensions/<template-id>/extension.toml` (each with a `README.md`
+payload). The closed `[workspace_template]` schema is unchanged; this section
+records what the manifests decide where the sections above are silent._
+
+- **Practices for the three templates without a "Bundled Practices" list.**
+  `marketing-and-docs` enables `spec-driven-development`,
+  `workspace-coordinator`, `spec-index-agent` and `marketing-operations`.
+  `finance-and-legal` enables `spec-driven-development`,
+  `workspace-coordinator`, `spec-index-agent` and `accounting-operations`.
+  `zero-human-company` enables the `solo-full-company` practices.
+  `zero-human-maintainer` enables `spec-driven-development`,
+  `agents-branch-workflow`, `workspace-coordinator`, `spec-index-agent` and
+  `cross-vendor-review`. `zero-human-company` also recommends the
+  `solo-full-company` connectors; `zero-human-maintainer` recommends none.
+- **Roles beyond the table.** `solo-full-company` declares the three optional
+  department-owner roles with the grants of the matching single-department
+  template; its category chains name the department owner first and
+  `founder_owner` last, so leaving the owners unbound resolves every category to
+  the founder. A role that holds `spend.approve` carries the
+  `monthly_spend_cap_usd` envelope. `autonomous_governor` holds `task.create`,
+  `task.steer`, `feedback.answer`, `product.decision`, `publication.approve` and
+  `spend.approve`; `autonomous_maintainer` holds `task.create`, `task.steer`,
+  `feedback.answer`, `publication.approve` and `spend.approve`. Neither holds
+  `requirements.change`, `legal.approve` or `org.change`, which route to
+  `human_trustee` / `human_maintainer` (as does `product.decision` for the
+  maintainer). Both human roles hold `*` with an `unlimited` envelope. Default
+  chains are `[<autonomous role>, <human role>]`.
+- **Schedule targets.** Digest, briefing, audit and watchdog heartbeats target
+  `@coordinator`; heartbeats that act (dispatch, promotion, drafting,
+  reconciliation, sweeps) target `@fleet-manager`
+  ([Manager Agent](Manager-Agent.md)).
+- **`zero-human-maintainer` heartbeat.** The `issue-and-pr-webhook-triage`
+  heartbeat is the trigger of that id (`source = "http-webhook"`,
+  `mode = "per-event"`, no pinned `workflow`) plus the schedule
+  `issue-and-pr-webhook-triage-sweep` (`*/20 * * * *`).
+- **Zero-human option contract.** The schema has no field for the mechanisms
+  of [How `zero-human` Mode Adapts the Workspace Lifecycle](#how-zero-human-mode-adapts-the-workspace-lifecycle),
+  so each zero-human template declares them as `[[options]]`, which the
+  materializer maps: `question_automation_mode` (an enum whose only value is
+  `oracle-consensus`; it becomes `question_automation.mode`),
+  `min_review_vendors` (default `3`; also feeds
+  `cross-vendor-review.min_vendors`), and `daily_spend_cap_usd` /
+  `monthly_spend_cap_usd` (the circuit-breaker ceilings; defaults `100` / `2500`
+  for the company and `50` / `1000` for the maintainer). `[org.spend]` has only
+  a monthly key today, so the daily ceiling is carried by its option until
+  `[org.spend]` gains one.
+- **Spend cap value.** `monthly_spend_cap_usd` is a non-negative integer that is
+  the cap itself; `0` means a zero envelope, not unlimited (the example above
+  said otherwise).
 
 ### How `zero-human` Mode Adapts the Workspace Lifecycle
 
@@ -413,6 +528,92 @@ ah workspace templates show <NAME> [--json]
        guaranteeing zero destructive overwrites on existing repositories.
      - When connected to an enrolled server, reconciles the template's persistent
        agents (`@coordinator`, `@spec-index`) and recurring scheduled tasks.
+- **`ah repo init --template <NAME>`** is an alias for `ah workspace init
+--template <NAME> <PATH>` with the repository as a single-repo workspace
+  (`--path`, `--dry-run`, `--set`, `--with` and `--json` are forwarded; no agent
+  runs). See [CLI → Repo](CLI/repo.md#ah-repo-init).
+
+### Materialization Details
+
+_Added 2026-11-04 during milestone M3 (`crates/ah-cli/src/workspace_template.rs`,
+`workspace_cmd.rs`), where the sections above are silent. The reference for the
+commands is [CLI → Workspace](CLI/workspace.md#ah-workspace-init)._
+
+- **Planning is separate from writing.** The command computes a
+  `WorkspaceTemplatePlan` (the `.ah-workspace` action, every managed
+  configuration key marked add / update / unchanged against the current
+  workspace file, the roles, escalation, schedules and triggers, the
+  directories and READMEs to create or keep, and the setup hints) and validates
+  all of it before the first write. `--dry-run` stops there; `--json` prints the
+  plan as `{ "dry_run", "plan", "applied" }`. A refused `--set`, an unknown
+  template, a pinned key, a directory that is a symlink leaving the workspace or
+  a merged organization that does not validate (`OrgContext::from_config`)
+  changes nothing.
+- **Keys written** at the workspace-file scope, as a format-preserving
+  compare-and-swap patch:
+
+  | Key                                                  | Source                                                                                                                                                       |
+  | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+  | `extensions.<template>.enabled`, `.options.<key>`    | the template and its resolved `[[options]]`, typed by the option schema (the zero-human contract's values live here)                                         |
+  | `workspace_template.name`, `.autonomy_mode`          | the applied template                                                                                                                                         |
+  | `workspace_template.enabled_practices`               | `enabled_practices`, all of them, resolvable or not                                                                                                          |
+  | `workspace_template.connectors`                      | the union of every `--with` connector requested so far                                                                                                       |
+  | `extensions.<practice>.enabled`, `.options.<option>` | only for a practice whose Extension resolves and carries `categories = ["practice"]`; the option must be declared by the practice and is typed by its schema |
+  | `extensions.<connector>.enabled`                     | `--with`, only for a connector whose Extension resolves                                                                                                      |
+  | `[[org.roles]]`                                      | `roles`: `id`, `description` (the role `title`) and `grants`; merged by `id`                                                                                 |
+  | `org.spend.<role>.monthly-usd`                       | the role's resolved `monthly_spend_usd`                                                                                                                      |
+  | `org.escalation.<category>`                          | `escalation`                                                                                                                                                 |
+  | `schedules.<id>`, `triggers.<id>`                    | `schedules` / `triggers`, one table per id with kebab-case keys (`owner-role`) and `enabled = true`                                                          |
+  | `question_automation.mode`                           | the `question_automation_mode` option of a `zero-human` template (default `oracle-consensus`)                                                                |
+
+  `[[org.roles]]` has no `title` or `department` field, so the role title is its
+  description and the department tag is not carried into the workspace file. A
+  consumer that needs it (the Org-Chart view) reads it from the template
+  manifest named by `workspace_template.name`.
+
+- **Merge semantics.** Template-managed keys are set to their resolved values on
+  every run (a re-run converges, and `--dry-run` shows each `update` before it
+  happens); every other key, comment and `[[org.roles]]` entry in the file is
+  untouched. A role with the template's `id` is updated field by field. A
+  `[org.roles]` written as an inline array instead of `[[org.roles]]` tables is
+  refused rather than rewritten.
+- **Unresolved practices are setup hints, not failures.** The template's
+  practices are named by the template specification and some are not defined by
+  [Enabled Practices](Enabled-Practices.md#the-standard-practice-set) yet. Writing
+  `extensions.<name>.enabled = true` for an Extension that does not exist would
+  make every launch in the workspace refuse, so such a practice (and its
+  `practice_options`) is not enabled; it is recorded in
+  `workspace_template.enabled_practices`, reported as a setup hint, and enabled
+  when the command is re-run after the Extension exists. The template's own
+  options are stored regardless, so `min_review_vendors` and the spend ceilings
+  are readable from `extensions.<template>.options.*` whether or not
+  `cross-vendor-review` exists.
+- **`--set` keys.** A key is a declared `[[options]]` key (validated by
+  `ExtraManifest::resolve_workspace_template`: type, enum membership,
+  interpolation, and the re-checks of spend cap and cron), or
+  `<practice>.<option>` for a practice in `enabled_practices`: validated by the
+  practice's own schema when its Extension resolves, otherwise accepted only
+  when the template's `practice_options` sets that key. Anything else, a pair
+  without `=`, and a key given twice fail closed. Values are never echoed in
+  malformed-pair diagnostics.
+- **`--with <connector>`.** An Extension that resolves (and is not a workspace
+  template) is enabled, and each `[[credentials]]` entry it declares is looked up
+  in the local vault by name without unlocking it: a missing or unverifiable
+  credential becomes a setup hint with the exact `ah credentials add --service
+<connector> --credential <name> --kind <kind>` command. A name that does not
+  resolve is accepted only if the template lists it in `recommended_connectors`
+  (those Extensions are not all shipped yet): it is recorded and hinted, not
+  enabled. Any other name is a typo and fails closed.
+- **`.ah-workspace`.** Written (with `--name`, without an identity: identity
+  comes from `ah workspace enroll`) only when the workspace has none. An
+  existing one is left byte for byte as it is, `--name` included; one that does
+  not parse is refused.
+- **Directories and READMEs.** A directory is created if missing; its `README.md`
+  is written with `create_new` only if absent, so a file that appears between
+  planning and writing is kept. A template directory that is, or passes through,
+  a symlink leaving the workspace or a non-directory is refused.
+- **Pins.** A key an admin pinned below the workspace-file scope is refused by
+  the dry run and the real run alike, as `ah config set` refuses it.
 
 ## WebUI Org-Chart and Heartbeat View
 
@@ -446,7 +647,7 @@ in `crates/ah-rest-api-contract/src/org.rs`) that deterministically joins:
   - `people`: person ID, display name, bound roles, communication channel badges,
     and effective spend envelope (`OrgContext::spend_envelope(person_id)`).
   - `escalation_chains`: ordered role and person chains per `RequestCategory`
-    (`requirements.approve`, `publication.approve`, `spend.approve`,
+    (`requirements.change`, `publication.approve`, `spend.approve`,
     `legal.approve`, `default`) via `OrgContext::escalation_chain` and
     `OrgContext::escalation_people`.
 - Persistent oracle sessions (`@coordinator`, `@spec-index`) and the workspace
@@ -510,7 +711,7 @@ Key interactive capabilities of the WebUI Org-Chart & Heartbeat View:
    pending approval proposals waiting on that role.
 2. **Escalation Path Highlighter:** Selecting a request category filter
    (`publication.approve`, `spend.approve`, `legal.approve`,
-   `requirements.approve`) highlights the exact deterministic fallback chain
+   `requirements.change`) highlights the exact deterministic fallback chain
    across role nodes (`OrgContext::escalation_chain(category)`).
 3. **Heartbeat Timeline & Run Drill-Down:** Each recurring schedule or webhook
    trigger displays a live health badge (`Healthy`, `Running`, `Misfired`,

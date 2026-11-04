@@ -44,7 +44,7 @@ Usage: $0 <agentharborfs-mount-path>
 
   <agentharborfs-mount-path>  Path inside the AgentHarborFS WinFsp mount.  Typically
                         \`C:\\Users\\<you>\\AppData\\Local\\AgentHarbor\\agentharborfs\\branches\\<branch-id>\\\`
-                        once an \`ah agent sandbox --fs-snapshots agentharborfs-winfsp\`
+                        once an \`ah sandbox --fs-snapshots agentharborfs-winfsp\`
                         session is running.
 
 Test:

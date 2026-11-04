@@ -108,10 +108,13 @@ pub use runtime_grant_projection::{
     UseDecision,
 };
 pub use schema::{
-    ActiveProxyPlugin, Credential, CredentialKind, Extension, ExtensionError, ExtensionManifest,
-    ExtensionOption, Extra, ExtraError, ExtraManifest, ExtraOption, InjectTarget, McpServer,
-    OptionType, OptionValue, Plugin, Pricing, ProjectMaterializerPart, Requires, Skill, UiPlugin,
-    VersionIdentity, interpolate_options, load_extension, load_extra,
+    AH_LIB_INCLUDE_MARKER, ActiveProxyPlugin, AutonomyMode, Credential, CredentialKind, Extension,
+    ExtensionError, ExtensionManifest, ExtensionOption, Extra, ExtraError, ExtraManifest,
+    ExtraOption, InjectTarget, McpServer, OptionType, OptionValue, PROMPT_TIERS, Plugin, Pricing,
+    ProjectMaterializerPart, PromptFragment, PromptFragmentTarget, Requires, Skill,
+    TemplateDirectorySpec, TemplateRoleSpec, TemplateScheduleSpec, TemplateTriggerSpec, UiPlugin,
+    VersionIdentity, WORKSPACE_TEMPLATE_CATEGORY, WorkspaceTemplateSpec, interpolate_options,
+    load_extension, load_extension_payload, load_extra,
 };
 pub use store::{
     DirExtensionStore, DirExtraStore, ExtensionStore, ExtraStore, extensions_store_root,

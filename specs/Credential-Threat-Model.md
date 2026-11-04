@@ -18,6 +18,7 @@ deployment.
 | Vault passphrase                                                                                    | With the device's `umk.json`, decrypts every vault object                                    | Until rotated                                                         |
 | `vault/umk.json` on each enrolled device (2SKD Secret Key + wrapped UMK + device keys)              | With the passphrase, everything; without it, nothing (Argon2id)                              | Per device                                                            |
 | Server API key (OSS)                                                                                | Read, overwrite or delete **ciphertext** on the relay (rollback, deletion); enroll executors | Until rotated on the server                                           |
+| A REST task's own LLM API key (`llmProvider.apiKey`)                                                | Inference on the provider account the task named                                             | The session's lifetime (control 14)                                   |
 
 Hard credentials raise the stakes from inference abuse to losing accounts:
 controls that are optional for issued tokens are required before the product
@@ -159,3 +160,34 @@ rotating it everywhere.
     ([Self-Hosted-Fleet.md
     §3.6.5](Self-Hosted-Fleet.md#365-launcher-projection-to-a-remote-executor);
     T6).
+14. **A session's own LLM credential at rest only in the vault.** A REST task may
+    name its own LLM provider with a configured API key. The server seals that
+    key in the vault when it creates the session, as a **session credential**:
+    - the same per-secret DEK envelope as every vault object;
+    - local to the device and never recorded in the sync ledger, so it is never
+      pushed to the relay;
+    - scoped to the one session (`session/<id>/llm`).
+
+    The session's record stores the provider's endpoint, style and model but
+    never the key, so the database, its logs and the REST API carry no key (T4a).
+    A relaunch after a server restart is the only reader: it unlocks the vault
+    (`AH_VAULT_PASSPHRASE` or the OS keystore, as the endpoint brokers do), opens
+    the key and locks the vault again. A vault that does not unlock, or holds no
+    entry for the session, refuses the relaunch with the reason; the server
+    never launches without the key or with another credential.
+
+    The entry is removed when the session completes, fails (including a launch
+    refused before it started), is cancelled or is deleted. A Dormant session
+    (`stopped`, `paused`) keeps it. The removal is made where every status
+    write passes, the server's session lifecycle journal: its observer
+    forgets the entry on a terminal status or a removal, whichever path wrote
+    it (a REST update, the status the session's recorder publishes, a
+    deletion). When the server starts it also forgets the entry of every
+    session that is gone or has ended (ended while it was down, or by another
+    process). A server stopped between a session's terminal status event and
+    its row leaves the row `running`; at the next start the row takes the end
+    its event log names before running rows are made Dormant
+    (`ah_rest_server::startup_reconciliation`), so that entry is forgotten
+    too. The residual exposure is the key in the
+    agent's environment for the run, as for every released token (T4b-4)
+    ([Session-Lifecycle.md](Session-Lifecycle.md) § Resume / Continuation).

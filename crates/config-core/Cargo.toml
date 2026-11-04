@@ -14,6 +14,9 @@ repository.workspace = true
 ah-config-types = { workspace = true }
 anyhow = { workspace = true }
 config = "0.14"
+# Repository discovery canonicalizes its starting directory exactly as
+# `ah_repo::VcsRepo` does, so both name the same root (`paths::discover_repo_root`).
+dunce = "1.0"
 fs2 = { workspace = true }
 jsonschema = { version = "0.17", default-features = false, features = [
   "draft202012",
@@ -34,6 +37,7 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 proptest = "1.6"
+serial_test = { workspace = true }
 tempfile = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]

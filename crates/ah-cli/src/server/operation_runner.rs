@@ -179,13 +179,27 @@ impl OperationRunner {
             attempt: request.attempt,
             task_id: request.task_id.clone(),
         };
-        let (handle, finished) =
-            match start_run(&plan, &self.run_root, &identity, &cwd, sandbox.as_ref()) {
-                Ok(started) => started,
-                Err(error) => {
-                    return not_started(format!("prepare the run directory: {error}"));
-                }
-            };
+        // The credential environment the server dispatched the run with (a
+        // registered command's SDK token, bound to its operation); a
+        // script's run has none.
+        let credentials: Vec<(String, String)> = request
+            .credential_env
+            .iter()
+            .map(|entry| (entry.name.clone(), entry.value.clone()))
+            .collect();
+        let (handle, finished) = match start_run(
+            &plan,
+            &self.run_root,
+            &identity,
+            &cwd,
+            sandbox.as_ref(),
+            &credentials,
+        ) {
+            Ok(started) => started,
+            Err(error) => {
+                return not_started(format!("prepare the run directory: {error}"));
+            }
+        };
         {
             let mut state = self.lock();
             // A cancel that raced the start stops the program at once.
@@ -253,9 +267,12 @@ mod tests {
             cwd: dir.display().to_string(),
             timeout_seconds: Some(30),
             sandbox: None,
+            credential_env: Vec::new(),
+            credential_reference: None,
         }
     }
 
+    #[cfg(unix)]
     fn runner(dir: &std::path::Path) -> OperationRunner {
         OperationRunner::new(Arc::new(OperationsConfig::default()), dir.join("runs"))
     }

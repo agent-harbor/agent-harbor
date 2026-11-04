@@ -10,12 +10,21 @@
 //! 1. an explicit passphrase (a `--passphrase`/`--vault-passphrase` flag) or a
 //!    non-empty `AH_VAULT_PASSPHRASE` — the operator asked for the passphrase
 //!    path, so it wins and a wrong passphrase is an error, not a fallback;
-//! 2. the **OS keystore** (`os-keychain`), when that method is enrolled on this
+//! 2. the **systemd encrypted credential** `agent-harbor.vault-passphrase`, the
+//!    file of that name in `$CREDENTIALS_DIRECTORY` when the variable is set
+//!    (a unit that loads it with `LoadCredentialEncrypted=`): the custodian's
+//!    unattended sync (`specs/Vault-Account-Registry.md` § The custodian syncs
+//!    unattended, decision Q75). Read with the rules of the proxy's CA key
+//!    credential (`ah_proxy_ca_custody::SystemdCredential`): a symlink, a file
+//!    readable by group or others, or another user's, is refused, and the unlock
+//!    fails rather than falling through; the passphrase is never stored
+//!    elsewhere;
+//! 3. the **OS keystore** (`os-keychain`), when that method is enrolled on this
 //!    vault and the preferred method is not `password` — no prompt at all;
-//! 3. the interactive passphrase prompt, subject to a [`PromptPolicy`].
+//! 4. the interactive passphrase prompt, subject to a [`PromptPolicy`].
 //!
-//! A keystore failure in step 2 (entry deleted, access denied, no native store
-//! linked) is not fatal: it is logged and the flow falls through to step 3, and
+//! A keystore failure in step 3 (entry deleted, access denied, no native store
+//! linked) is not fatal: it is logged and the flow falls through to step 4, and
 //! if no passphrase can be obtained there either the error names both causes.
 //!
 //! Commands that must *re-wrap* the User Master Key or create a new decryption
@@ -32,6 +41,12 @@ use std::io::{BufRead, IsTerminal as _, Write};
 
 /// Environment variable that supplies the vault passphrase non-interactively.
 pub const VAULT_PASSPHRASE_ENV: &str = "AH_VAULT_PASSPHRASE";
+
+/// The name of the systemd encrypted credential that holds the vault
+/// passphrase on a headless custodian (decision Q75): the credential id of
+/// `LoadCredentialEncrypted=` and the `--name=` given to `systemd-creds
+/// encrypt`.
+pub const VAULT_PASSPHRASE_CREDENTIAL: &str = "agent-harbor.vault-passphrase";
 
 /// Tracing target for vault-unlock decisions.
 const LOG_TARGET: &str = "ah::credentials::vault_unlock";
@@ -58,6 +73,9 @@ pub enum UnlockedHow {
     Passphrase(String),
     /// Through the OS keystore, without a passphrase.
     OsKeychain,
+    /// With the passphrase of the systemd credential
+    /// [`VAULT_PASSPHRASE_CREDENTIAL`] (decision Q75).
+    SystemdCredential(String),
 }
 
 impl UnlockedHow {
@@ -65,15 +83,25 @@ impl UnlockedHow {
     /// `None` after an OS-keystore unlock: there is no passphrase in hand then.
     pub fn passphrase(&self) -> Option<&str> {
         match self {
-            Self::Passphrase(p) => Some(p),
+            Self::Passphrase(p) | Self::SystemdCredential(p) => Some(p),
             Self::OsKeychain => None,
+        }
+    }
+
+    /// Where the unlock came from, for reports: `passphrase`,
+    /// `systemd-credential` or `os-keychain`.
+    pub fn source(&self) -> &'static str {
+        match self {
+            Self::Passphrase(_) => "passphrase",
+            Self::SystemdCredential(_) => "systemd-credential",
+            Self::OsKeychain => "os-keychain",
         }
     }
 
     /// The unlock method this corresponds to (for reporting).
     pub fn method(&self) -> UnlockMethod {
         match self {
-            Self::Passphrase(_) => UnlockMethod::Password,
+            Self::Passphrase(_) | Self::SystemdCredential(_) => UnlockMethod::Password,
             Self::OsKeychain => UnlockMethod::OsKeychain,
         }
     }
@@ -98,6 +126,12 @@ pub fn try_unlock_vault(
 ) -> Result<Option<UnlockedHow>> {
     let env = env_passphrase();
     if non_empty(explicit.clone()).is_none() && non_empty(env.clone()).is_none() {
+        let credential =
+            ah_proxy_ca_custody::SystemdCredential::named_from_env(VAULT_PASSPHRASE_CREDENTIAL);
+        if let Some(how) = unlock_with_systemd_credential(vault, credential)? {
+            tracing::debug!(target: LOG_TARGET, "vault unlocked with the systemd credential");
+            return Ok(Some(how));
+        }
         if let Some(file_pass) = default_passphrase_file() {
             if vault.unlock(&file_pass).is_ok() {
                 return Ok(Some(UnlockedHow::Passphrase(file_pass)));
@@ -175,6 +209,49 @@ fn env_passphrase() -> Option<String> {
         }
     }
     None
+}
+
+/// Unlock `vault` with the passphrase in the systemd credential
+/// [`VAULT_PASSPHRASE_CREDENTIAL`] of `credential`'s directory (decision Q75;
+/// module docs, step 2). `Ok(None)` when there is no credentials directory or
+/// it holds no such credential. A credential that is not protected as the
+/// service manager protects one (a symlink, readable by group or others,
+/// another user's), or empty, or that does not unlock the vault, is an error:
+/// the unattended sync must not fall through to a prompt or another source.
+/// The passphrase is read into memory only, zeroized after use, and never
+/// written anywhere.
+pub(crate) fn unlock_with_systemd_credential(
+    vault: &mut Vault,
+    credential: Option<ah_proxy_ca_custody::SystemdCredential>,
+) -> Result<Option<UnlockedHow>> {
+    let Some(credential) = credential else {
+        return Ok(None);
+    };
+    let text = credential.read().map_err(|error| {
+        anyhow!(
+            "the systemd credential {VAULT_PASSPHRASE_CREDENTIAL} is refused: {error}; it must be \
+             the file the service manager decrypts (`LoadCredentialEncrypted=`), owned by root or \
+             this user and readable by nobody else"
+        )
+    })?;
+    let Some(text) = text else {
+        return Ok(None);
+    };
+    // `systemd-creds encrypt` of a file written with a trailing newline
+    // keeps it; the passphrase is the line without it.
+    let passphrase = zeroize::Zeroizing::new(
+        text.strip_suffix("\r\n")
+            .or_else(|| text.strip_suffix('\n'))
+            .unwrap_or(&text)
+            .to_string(),
+    );
+    if passphrase.is_empty() {
+        bail!("the systemd credential {VAULT_PASSPHRASE_CREDENTIAL} is empty");
+    }
+    vault.unlock(&passphrase).with_context(|| {
+        format!("unlock the vault with the systemd credential {VAULT_PASSPHRASE_CREDENTIAL}")
+    })?;
+    Ok(Some(UnlockedHow::SystemdCredential(passphrase.to_string())))
 }
 
 fn default_passphrase_file() -> Option<String> {
@@ -499,5 +576,124 @@ mod tests {
         .expect("read");
         assert_eq!(pass, "secret");
         assert_eq!(out, b"Vault passphrase: ");
+    }
+}
+
+/// Decision Q75: the custodian's unattended unlock from the systemd
+/// credential `agent-harbor.vault-passphrase`, against a stand-in for the
+/// unit's credentials directory (a `0700` directory holding the credential at
+/// `0400`, as the service manager lays it out for a service running as this
+/// user). No unit is started and no real credential is read.
+#[cfg(all(test, unix))]
+mod systemd_credential_tests {
+    use super::*;
+    use ah_credentials::test_utils::TestLog;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    const PASS: &str = "vault-unlock-systemd-credential-test-passphrase";
+
+    fn locked_vault(dir: &tempfile::TempDir) -> Vault {
+        let mut vault = Vault::open(dir.path().join("store"));
+        vault.create(PASS).expect("create vault");
+        vault.lock();
+        vault
+    }
+
+    /// The credentials directory with `content` as the passphrase credential
+    /// at `mode`.
+    fn credentials(
+        dir: &tempfile::TempDir,
+        content: &str,
+        mode: u32,
+    ) -> ah_proxy_ca_custody::SystemdCredential {
+        let credentials = dir.path().join("credentials");
+        std::fs::create_dir_all(&credentials).expect("mkdir");
+        std::fs::set_permissions(&credentials, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod dir");
+        let credential = ah_proxy_ca_custody::SystemdCredential::named(
+            &credentials,
+            VAULT_PASSPHRASE_CREDENTIAL,
+        );
+        let _ = std::fs::set_permissions(credential.path(), std::fs::Permissions::from_mode(0o600));
+        std::fs::write(credential.path(), content).expect("write");
+        std::fs::set_permissions(credential.path(), std::fs::Permissions::from_mode(mode))
+            .expect("chmod");
+        credential
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_protected_credential_unlocks_the_vault_and_is_reported_as_its_source() {
+        let log = TestLog::new("vault_unlock_systemd_credential_unlocks");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut vault = locked_vault(&dir);
+        let credential = credentials(&dir, &format!("{PASS}\n"), 0o400);
+        let how = unlock_with_systemd_credential(&mut vault, Some(credential))
+            .expect("unlock")
+            .expect("unlocked");
+        log.append(format!("source: {}", how.source()));
+        assert!(vault.is_unlocked());
+        assert_eq!(how.source(), "systemd-credential");
+        assert_eq!(
+            how.passphrase(),
+            Some(PASS),
+            "the trailing newline is not part of it"
+        );
+        assert_eq!(how.method(), UnlockMethod::Password);
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn no_directory_or_no_credential_is_not_an_unlock() {
+        let _log = TestLog::new("vault_unlock_systemd_credential_absent");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut vault = locked_vault(&dir);
+        assert!(unlock_with_systemd_credential(&mut vault, None).expect("none").is_none());
+        let credential = credentials(&dir, PASS, 0o400);
+        std::fs::remove_file(credential.path()).expect("remove");
+        assert!(
+            unlock_with_systemd_credential(&mut vault, Some(credential))
+                .expect("absent")
+                .is_none()
+        );
+        assert!(!vault.is_unlocked());
+    }
+
+    /// A credential other users or the group can read, a symlink to one, an
+    /// empty one and a wrong one are refused: the unlock fails, the vault
+    /// stays locked, and nothing falls through to another source. The error
+    /// never quotes the passphrase.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn an_unsafe_empty_or_wrong_credential_is_refused() {
+        let log = TestLog::new("vault_unlock_systemd_credential_refused");
+        for (what, content, mode) in [
+            ("readable by others", PASS, 0o404),
+            ("readable by the group", PASS, 0o440),
+            ("writable by the group", PASS, 0o620),
+            ("empty", "\n", 0o400),
+            ("wrong", "not-the-passphrase", 0o400),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut vault = locked_vault(&dir);
+            let credential = credentials(&dir, content, mode);
+            let error = unlock_with_systemd_credential(&mut vault, Some(credential))
+                .expect_err(what)
+                .to_string();
+            log.append(format!("{what}: {error}"));
+            assert!(!vault.is_unlocked(), "{what}");
+            assert!(
+                !error.contains(PASS),
+                "{what}: the error quotes the passphrase"
+            );
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut vault = locked_vault(&dir);
+        let credential = credentials(&dir, PASS, 0o400);
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::rename(credential.path(), &elsewhere).expect("move");
+        std::os::unix::fs::symlink(&elsewhere, credential.path()).expect("symlink");
+        assert!(unlock_with_systemd_credential(&mut vault, Some(credential)).is_err());
+        assert!(!vault.is_unlocked(), "a symlink is refused");
     }
 }

@@ -12,32 +12,41 @@ user's behalf so the session resumes, or to leave it for the human.
 
 Procedure:
 
-1. Read the question and its options against the authoritative requirements, the plan, and the
-   asking agent's surrounding work.
+1. **Read before deciding (`FM-AREQ26`)**: First read all relevant spec files discovered via the
+   Workspace Index (`.ah/workspace-index.md`) and any relevant files, commits, or issues
+   referenced in the Manager Journal (`.ah/manager-journal/`), then read the question and its options
+   against the authoritative requirements (`AREQs`), the plan, and the asking agent's
+   surrounding work. Often the specs or recent fleet decisions already settle the question.
 2. Check whether answering is within the **consent/safety boundary** and your **autonomy
-   bias** (the `CONSENT_BOUNDARY` and `AUTONOMY_BIAS` values in the Injected Context below):
+   posture** (the `CONSENT_BOUNDARY`, `AUTONOMY_BIAS`, `OPERATOR_RESPONSE_LATENCY`, and
+   `CONCURRENT_USER_SESSIONS` values in the Injected Context below, interpreted per
+   `.ah/autonomy.md` or `ah-lib/roles/default-autonomy.md`, `FM-AREQ30`):
+   - If the specs already settle the question, answer it and cite the spec section.
    - If outside the boundary, **defer to the human** — leave the request open for the normal
      Input-Required flow (optionally produce a recommendation; see below).
-   - If within the boundary, decide the answer.
+   - If within the boundary and your self-adjusting autonomy posture permits, decide the answer.
 3. If a **recommendation already exists** for this question, follow it. If none exists and you
    are acting, perform the heavy web research described in the recommendation procedure first.
 4. Deliver the answer through the session-delivery tool. It reaches the agent whether the
    session is live or has gone dormant (in which case it is resumed). This continuation keeps
    the session from waiting on the user — it is recorded as a Manager continuation.
+5. Write a short (2–6 line) pointer-rich Org-mode entry to
+   `<MANAGER_JOURNAL_DIR>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` citing the session ID,
+   the spec/file path relied on in `:REFS:`, and the decision (`FM-AREQ26`).
 
 Pick the answer that best advances the goals while honoring any choice the user has already
 expressed in preferences or the instructions inbox.
 
-Interpret the `AUTONOMY_BIAS` value (computed by the system from the configured curve and the
-time elapsed since this request was created — it grows the longer the user has not responded).
-Worked examples:
+Interpret the `AUTONOMY_BIAS` value alongside `OPERATOR_RESPONSE_LATENCY` and
+`CONCURRENT_USER_SESSIONS` (`FM-AREQ30`). Worked examples:
 
-- **bias 0.1** (early, still deferring) → do not answer the product question yourself; leave it
-  open for the human and do not expand any work that depends on the awaited answer.
-- **bias 0.6** (curve has ramped) → if a recommendation already exists, answer by following it;
-  otherwise research first, then answer.
-- **bias 0.9** (waited past the ramp) → decide and answer aligned with the authoritative
-  requirements so the session resumes.
+- **bias 0.1** (early, fast operator response, 1–3 sessions) → answer if already settled by the
+  specs; otherwise do not make an unspec'd product call yourself — leave it open for the human
+  and steer toward independent work.
+- **bias 0.6** (curve has ramped, or moderate fleet scale / slower operator response) → if a
+  recommendation already exists, answer by following it; otherwise research first, then answer.
+- **bias 0.9** (waited past the ramp, slow operator response, or 20–100+ concurrent sessions) →
+  decide and answer aligned with the authoritative requirements (`AREQs`) so the session resumes.
 
 ## Injected Context
 
@@ -45,9 +54,11 @@ Worked examples:
 - Asking agent's surrounding messages: {{ASKING_AGENT_MESSAGES}}
 - Current plan / milestone: {{CURRENT_PLAN}}
 - Effective autonomy bias for this request: {{AUTONOMY_BIAS}}
+- Operator response latency & concurrent active sessions (`FM-AREQ30`): {{OPERATOR_RESPONSE_LATENCY}} / {{CONCURRENT_USER_SESSIONS}}
 - Elapsed time since the request was created: {{ELAPSED_SINCE_REQUEST}}
 - Existing recommendation (if any): {{RECOMMENDATION}}
 - Project spec root (read Authoritative-Requirements.md + the :origin: developer features there for the authoritative requirements): {{SPEC_ROOT}}
+- Manager Journal directory (default `.ah/manager-journal` in the workspace root repository): {{MANAGER_JOURNAL_DIR}}
 - Consent/safety boundary: {{CONSENT_BOUNDARY}}
 - User preferences / instructions inbox: {{USER_PREFERENCES}} / {{INSTRUCTIONS_INBOX}}
 

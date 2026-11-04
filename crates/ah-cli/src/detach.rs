@@ -608,6 +608,413 @@ where
     }
 }
 
+/// Run `body` in this process, or, when `view` is set and nothing asked for a
+/// detached run, start the run detached and become its viewer.
+///
+/// `view` is for a recorded foreground launch in a terminal: the run keeps the
+/// agent, and this process only shows it (`specs/Live-Upgrades.md` § Target
+/// Process Model). A detached child never views, so its own sub-launches keep
+/// the one-level detach chain [`this_process_is_a_detached_child`] describes.
+pub async fn run_detachable_or_view<Body>(
+    work: DetachableWork,
+    view: bool,
+    body: Body,
+) -> Result<()>
+where
+    Body: Future<Output = Result<()>>,
+{
+    if view
+        && !this_process_is_a_detached_child()
+        && !detach_requested(&work.command, work.flags, work.repo_root.as_deref())
+    {
+        return hand_off_with(work, FOREGROUND_LAUNCH_ROLE, AfterHandoff::BecomeViewer).await;
+    }
+    run_detachable(work, body).await
+}
+
+/// The variable that opts a foreground launch into the attach viewer.
+///
+/// Off by default until the attach viewer has every command of the in-process
+/// viewer (status row, `Ctrl+^` palette and leader, the F4 view switch):
+/// `specs/Live-Upgrades.md` § What the foreground viewer still owes. With it
+/// unset, `ah <agent>` keeps its in-process recorder and viewer, so a pin that
+/// carries this code does not take those commands away from new sessions.
+pub const FOREGROUND_VIEWER_ENV: &str = "AH_FOREGROUND_VIEWER";
+
+/// Whether `value` (the variable's value, if set) opts a foreground launch into
+/// the attach viewer. Only `1` does: any other value, or unset, keeps the
+/// in-process viewer.
+#[must_use]
+pub fn foreground_viewer_wanted(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|value| value == "1")
+}
+
+/// The transient user service a viewed run's runner is started as.
+///
+/// Named after the session, so the operator finds it as
+/// `systemctl --user status ah-runner-<id>.service`.
+#[must_use]
+pub fn runner_unit_name(session_id: &str) -> String {
+    format!("ah-runner-{session_id}")
+}
+
+/// Whether a systemd user manager answers on this host, so a transient service
+/// can be started through it. Always false off Linux.
+///
+/// `specs/Live-Upgrades.md` § Who starts the runner: with a user manager the
+/// runner's parent is the manager, not the viewer or the pane.
+#[must_use]
+pub fn user_service_manager_available() -> bool {
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
+    std::process::Command::new("systemctl")
+        .args(["--user", "show-environment"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// [`hand_off_to_a_detached_child`] for a run parented by the user's service
+/// manager: same settlement on every failure, same outcome on success.
+async fn hand_off_to_a_user_unit<Settle, Settled>(
+    handoff: DetachHandoff<'_>,
+    unit: &str,
+    settle: Settle,
+) -> Result<DetachedRunOutcome>
+where
+    Settle: FnOnce(TerminalOutcome) -> Settled,
+    Settled: Future<Output = ()>,
+{
+    let program = match std::env::current_exe()
+        .context("could not resolve this executable to relaunch the work detached")
+    {
+        Ok(program) => program,
+        Err(error) => {
+            settle(TerminalOutcome::Failed).await;
+            return Err(error);
+        }
+    };
+    let argv: Vec<OsString> = std::env::args_os().skip(1).collect();
+    match launch_detached_run_in_user_unit(
+        DetachedRunRequest {
+            program,
+            argv,
+            run_dir: handoff.run_dir,
+            child_env: handoff.child_env,
+            grace: handoff.grace,
+        },
+        unit,
+    )
+    .await
+    {
+        Ok(outcome) => Ok(outcome),
+        Err(error) => {
+            settle(TerminalOutcome::Failed).await;
+            Err(error)
+        }
+    }
+}
+
+/// Start the run as a transient user service, `unit`, and claim its run
+/// directory for its main process.
+///
+/// `systemd-run` returns once the unit is started, so the runner's parent is
+/// the user manager and not this process. The runner gets this launcher's
+/// environment, which is what the agent inherits (§ What the foreground viewer
+/// still owes), plus the detached-child markers.
+pub async fn launch_detached_run_in_user_unit(
+    request: DetachedRunRequest<'_>,
+    unit: &str,
+) -> Result<DetachedRunOutcome> {
+    let DetachedRunRequest {
+        program,
+        argv,
+        run_dir,
+        child_env,
+        grace,
+    } = request;
+
+    std::fs::create_dir_all(run_dir)
+        .with_context(|| format!("failed to create run dir {}", run_dir.display()))?;
+    let log_path = run_dir.join(DETACHED_LOG_NAME);
+    let working_dir = std::env::current_dir()
+        .context("could not read the working directory the runner starts in")?;
+
+    // The environment goes to the unit through a file only this user can read,
+    // not onto the `systemd-run` command line: a command line is visible in
+    // `/proc/<pid>/cmdline` to every local user, and the unit's `Environment`
+    // property would then hold the values in plain view.
+    let mut env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    env.push((OsString::from(DETACHED_CHILD_ENV), OsString::from("1")));
+    env.extend(child_env);
+    let env_file = run_dir.join(RUNNER_ENV_FILE_NAME);
+    write_runner_env_file(&env_file, &env)?;
+
+    let mut command = tokio::process::Command::new("systemd-run");
+    command
+        .args(["--user", "--quiet", "--collect"])
+        .arg(format!("--unit={unit}"))
+        .arg(format!("--working-directory={}", working_dir.display()))
+        .arg(format!(
+            "--property=StandardOutput=append:{}",
+            log_path.display()
+        ))
+        .arg(format!(
+            "--property=StandardError=append:{}",
+            log_path.display()
+        ))
+        .arg(format!("--property=EnvironmentFile={}", env_file.display()))
+        .arg("--")
+        .arg(&program)
+        .args(&argv);
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let output = command.output().await.context("failed to run systemd-run for the detached run");
+    let output = match output {
+        Ok(output) => output,
+        Err(error) => {
+            let _ = std::fs::remove_file(&env_file);
+            return Err(error);
+        }
+    };
+    if !output.status.success() {
+        let _ = std::fs::remove_file(&env_file);
+        anyhow::bail!(
+            "systemd-run could not start the runner unit `{unit}`: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+
+    // From here the unit is running. Any failure before the launch returns must
+    // stop it, or the agent would run on with no viewer and a row that reads as
+    // failed.
+    let started = confirm_user_unit_running(unit, run_dir, grace, &log_path).await;
+    let _ = std::fs::remove_file(&env_file);
+    match started {
+        Ok(main_pid) => Ok(DetachedRunOutcome::Running(DetachedRunLaunch {
+            child_pid: main_pid,
+            log_path,
+        })),
+        Err(error) => {
+            stop_user_unit(unit).await;
+            Err(error)
+        }
+    }
+}
+
+/// The runner's environment file name inside the run directory.
+const RUNNER_ENV_FILE_NAME: &str = "runner.env";
+
+/// Write `env` as a systemd `EnvironmentFile`, readable only by this user.
+///
+/// Values are double-quoted with `\` and `"` escaped, which systemd's
+/// environment-file parser reads back exactly. A non-UTF-8 name or value, and a
+/// value with a line break, cannot be written this way and are left out, with a
+/// debug line each.
+fn write_runner_env_file(path: &Path, env: &[(OsString, OsString)]) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut body = String::new();
+    for (name, value) in env {
+        if !is_valid_systemd_env_name(name) {
+            tracing::debug!(
+                component = "ah-cli",
+                operation = "detach",
+                variable = %name.to_string_lossy(),
+                "not passing an environment variable systemd cannot set on the runner unit"
+            );
+            continue;
+        }
+        let (Some(name), Some(value)) = (name.to_str(), value.to_str()) else {
+            tracing::debug!(
+                component = "ah-cli",
+                operation = "detach",
+                variable = %name.to_string_lossy(),
+                "not passing a non-UTF-8 environment variable to the runner unit"
+            );
+            continue;
+        };
+        // systemd keeps a `\n` in a quoted value as two characters, so a value
+        // with a line break cannot be written here and is left out.
+        if value.contains(['\n', '\r']) {
+            tracing::debug!(
+                component = "ah-cli",
+                operation = "detach",
+                variable = %name,
+                "not passing an environment variable with a line break to the runner unit"
+            );
+            continue;
+        }
+        let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+        body.push_str(&format!("{name}=\"{escaped}\"\n"));
+    }
+    // Remove any file a previous launch left under the same name, so the mode
+    // below applies to the new one.
+    let _ = std::fs::remove_file(path);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| {
+            format!(
+                "failed to create the runner's environment file {}",
+                path.display()
+            )
+        })?;
+    file.write_all(body.as_bytes()).with_context(|| {
+        format!(
+            "failed to write the runner's environment file {}",
+            path.display()
+        )
+    })
+}
+
+/// Read the unit's main process and wait out the liveness grace. Returns the
+/// main pid once the unit is still active, and claims the run directory for it.
+async fn confirm_user_unit_running(
+    unit: &str,
+    run_dir: &Path,
+    grace: Duration,
+    log_path: &Path,
+) -> Result<u32> {
+    let main_pid = unit_main_pid(unit).await?;
+    write_owner_marker_for_process(run_dir, main_pid)?;
+    tokio::time::sleep(grace).await;
+    if !unit_is_active(unit).await {
+        remove_owner_marker(run_dir);
+        anyhow::bail!(
+            "the runner unit `{unit}` ended before it could start; its output is in {}{}",
+            log_path.display(),
+            match log_tail(log_path) {
+                tail if tail.is_empty() => String::new(),
+                tail => format!(":\n{tail}"),
+            }
+        );
+    }
+    Ok(main_pid)
+}
+
+/// Stop a runner unit this launch started and then failed to hand over. Best
+/// effort: a unit that already ended needs no stopping.
+async fn stop_user_unit(unit: &str) {
+    let _ = tokio::process::Command::new("systemctl")
+        .args(["--user", "stop", "--quiet"])
+        .arg(format!("{unit}.service"))
+        .status()
+        .await;
+}
+
+/// Whether `name` is an environment name `systemd-run --setenv` accepts: ASCII
+/// letters, digits and underscores, not starting with a digit
+/// (<https://www.freedesktop.org/software/systemd/man/latest/environment.d.html>).
+#[must_use]
+pub fn is_valid_systemd_env_name(name: &OsString) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The main process of a user unit, read from the user manager.
+async fn unit_main_pid(unit: &str) -> Result<u32> {
+    let output = tokio::process::Command::new("systemctl")
+        .args(["--user", "show", "--property=MainPID", "--value"])
+        .arg(format!("{unit}.service"))
+        .output()
+        .await
+        .context("failed to ask the user manager for the runner's process")?;
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|pid| *pid > 0)
+        .with_context(|| format!("the runner unit `{unit}` has no main process"))
+}
+
+/// Whether the user manager still reports `unit` as active.
+async fn unit_is_active(unit: &str) -> bool {
+    tokio::process::Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet"])
+        .arg(format!("{unit}.service"))
+        .status()
+        .await
+        .is_ok_and(|status| status.success())
+}
+
+/// Mark this process's tmux pane as the viewer of `session_id`, for
+/// `ai-restore-sessions` (`specs/Live-Upgrades.md` § What the foreground viewer
+/// still owes).
+///
+/// Three pane options: `@ah_attach_session` (the session), `@ah_agent_pid` (the
+/// runner's main process, the root the agent runs under, which is not this
+/// pane's descendant), and `@ai_tool` (the agent's CLI name, so the restore
+/// lists the row as that agent). Outside tmux, or when tmux refuses, the launch
+/// goes on: the marker is what restore reads, not what the run needs.
+fn tag_viewer_pane(session_id: &str, runner_pid: u32, agent: Option<AgentSoftware>) {
+    // Both variables: `TMUX_PANE` names a pane on the server `TMUX` points at,
+    // and without `TMUX` tmux would look on its default server instead.
+    if std::env::var_os("TMUX").is_none_or(|value| value.is_empty()) {
+        return;
+    }
+    let Some(pane) = std::env::var_os("TMUX_PANE").filter(|pane| !pane.is_empty()) else {
+        return;
+    };
+    let mut options = vec![
+        ("@ah_attach_session", session_id.to_string()),
+        ("@ah_agent_pid", runner_pid.to_string()),
+    ];
+    if let Some(agent) = agent {
+        options.push(("@ai_tool", agent.cli_arg().to_string()));
+    }
+    for (name, value) in options {
+        let status = std::process::Command::new("tmux")
+            .args(["set-option", "-p", "-t"])
+            .arg(&pane)
+            .arg(name)
+            .arg(&value)
+            .status();
+        if !status.is_ok_and(|status| status.success()) {
+            tracing::debug!(
+                component = "ah-cli",
+                operation = "detach",
+                option = name,
+                "could not mark the viewer's pane; ai-restore-sessions will not find this launch"
+            );
+        }
+    }
+}
+
+/// Replace this process with `ah session attach --launched <id>`, so the
+/// terminal the launch ran in shows the run from now on.
+///
+/// Returns only when the replacement could not start.
+#[cfg(unix)]
+fn become_viewer(session_id: &str) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let program = std::env::current_exe()
+        .context("could not resolve this executable to become the run's viewer")?;
+    let error = std::process::Command::new(program)
+        .args(["session", "attach", "--launched", session_id])
+        .exec();
+    Err(anyhow::Error::new(error).context("could not start the run's viewer"))
+}
+
+#[cfg(not(unix))]
+fn become_viewer(_session_id: &str) -> Result<()> {
+    anyhow::bail!("a foreground launch becomes its viewer only on unix; pass --detach instead")
+}
+
 /// What a launching command tells the shared mechanism about itself.
 pub struct DetachableWork {
     /// The command, and therefore its `auto` policy.
@@ -649,6 +1056,9 @@ pub struct DetachableWork {
     /// detached launcher registers. `None` for a command that takes no
     /// `--priority`; the row then starts at `normal`.
     pub priority: Option<ah_domain_types::SessionPriority>,
+    /// The launch's `--description`, recorded on the session row the
+    /// detached launcher registers. `None` for a command that takes none.
+    pub description: Option<String>,
 }
 
 /// How a direct agent launch's **final message** appears in its detached log,
@@ -719,7 +1129,7 @@ where
         return hand_off(work).await;
     }
     let settlement =
-        DetachedChildSettlement::for_this_process(work.command.name, work.final_message).await;
+        LaunchSettlement::for_this_process(work.command.name, work.final_message).await;
     let result = body.await;
     if let Some(settlement) = settlement {
         settlement.settle(&result).await;
@@ -758,6 +1168,9 @@ pub struct LaunchSession {
     /// The resolved priority the session starts at
     /// (`specs/Inbox-Prioritization.md`, Session Priority).
     pub priority: ah_domain_types::SessionPriority,
+    /// The launch's `--description` (`specs/CLI/session.md`), for the row's
+    /// runtime configuration.
+    pub description: Option<String>,
 }
 
 impl DetachableWork {
@@ -771,6 +1184,7 @@ impl DetachableWork {
             agent: self.agent,
             branch: self.branch.clone(),
             priority: self.priority.unwrap_or_default(),
+            description: self.description.clone(),
         }
     }
 }
@@ -858,6 +1272,7 @@ pub async fn register_launch_session(
                 agent: launch.agent,
                 workers: &[],
                 priority: launch.priority,
+                description: launch.description.as_deref(),
             })
             .await;
     }
@@ -912,13 +1327,16 @@ impl LaunchRegistration {
     }
 }
 
-/// Settle the session row a **foreground** launch registered with
-/// [`register_launch_session`], once its work has returned.
+/// Settle the session row an **unrecorded** launch registered with
+/// [`register_launch_session`] (`crate::session_priority::AdoptedSessionRow`),
+/// once its work has returned.
 ///
-/// The row alone: a foreground launch started no stored report and its caller
-/// is holding the terminal, so there is no `session.finished` to publish for
-/// it. The daemon also settles the row when the launch's recorder drains
-/// cleanly; this is what settles it when the recorder did not get that far.
+/// The row alone: that launch runs under a recorder it did not start, so it
+/// started no stored report. A recorded foreground launch settles through
+/// [`LaunchSettlement::start_foreground`] instead, which also finishes its
+/// report and publishes `session.finished`. The daemon also settles the row
+/// when the launch's recorder drains cleanly; this is what settles it when the
+/// recorder did not get that far.
 pub async fn settle_launch_session(
     sessions: Option<&crate::run_sessions::RunSessions>,
     session_id: &str,
@@ -981,6 +1399,30 @@ async fn operator_stopped(sessions: Option<&crate::run_sessions::RunSessions>) -
 
 /// The detached half of [`run_detachable`].
 async fn hand_off(work: DetachableWork) -> Result<()> {
+    hand_off_with(work, DETACHED_LAUNCH_ROLE, AfterHandoff::PrintCoordinates).await
+}
+
+/// What a launch does once its detached run is running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterHandoff {
+    /// Print the coordinates and return: `--detach`.
+    PrintCoordinates,
+    /// Become the run's viewer: replace this process with
+    /// `ah session attach --launched <id>` in the same terminal. A foreground
+    /// launch does this, so closing its pane ends the viewer and leaves the
+    /// run (Live-Upgrades § What the foreground viewer still owes).
+    BecomeViewer,
+}
+
+/// Start the run as a detached child, then do `after` with it.
+///
+/// `role` is the session row's role: [`DETACHED_LAUNCH_ROLE`] for `--detach`,
+/// [`FOREGROUND_LAUNCH_ROLE`] for a foreground launch that becomes its viewer.
+async fn hand_off_with(
+    work: DetachableWork,
+    role: &'static str,
+    after: AfterHandoff,
+) -> Result<()> {
     let session_id = uuid::Uuid::new_v4().to_string();
     let report_store = crate::session_report::launch_reports_dir();
     let report_path = ah_core::session_report_file::session_report_file(&session_id);
@@ -990,34 +1432,16 @@ async fn hand_off(work: DetachableWork) -> Result<()> {
     // Registered BEFORE the child is spawned, so the id the coordinates name
     // resolves from the moment they are printed rather than whenever the child
     // gets round to it.
-    let registration = register_launch_session(
-        &work.launch_session(),
-        &session_id,
-        DETACHED_LAUNCH_ROLE,
-        true,
-    )
-    .await;
+    let registration =
+        register_launch_session(&work.launch_session(), &session_id, role, true).await;
     let workspace = registration.workspace().to_path_buf();
     let sessions = registration.registered();
-    if let Err(error) =
-        report_store
-            .as_deref()
-            .context("launch report store unavailable")
-            .and_then(|dir| {
-                crate::session_report::start_report(
-                    dir,
-                    &session_id,
-                    work.command.name,
-                    "workers",
-                    &[],
-                    &std::collections::BTreeMap::new(),
-                    &[("detached log", run_dir.join(DETACHED_LOG_NAME))],
-                )
-                .map(|_| ())
-            })
-    {
-        tracing::warn!("could not start the detached run's session report: {error:#}");
-    }
+    start_launch_report(
+        report_store.as_deref(),
+        &session_id,
+        work.command.name,
+        &[(DETACHED_LOG_ARTIFACT, run_dir.join(DETACHED_LOG_NAME))],
+    );
     record_launch_facts(report_store.as_deref(), &session_id, &workspace);
 
     let settle = |outcome: TerminalOutcome| {
@@ -1044,23 +1468,32 @@ async fn hand_off(work: DetachableWork) -> Result<()> {
         }
     };
 
-    let outcome = hand_off_to_a_detached_child(
-        DetachHandoff {
-            run_dir: &run_dir,
-            child_env: vec![(
-                OsString::from(DETACHED_SESSION_ID_ENV),
-                OsString::from(&session_id),
-            )],
-            grace: DETACHED_CHILD_GRACE,
-        },
-        settle,
-    )
-    .await?;
+    let handoff = DetachHandoff {
+        run_dir: &run_dir,
+        child_env: vec![(
+            OsString::from(DETACHED_SESSION_ID_ENV),
+            OsString::from(&session_id),
+        )],
+        grace: DETACHED_CHILD_GRACE,
+    };
+    // A viewed run is parented by the user's service manager when there is one
+    // (Live-Upgrades § Who starts the runner): then no pane or viewer is an
+    // ancestor of the runner. Otherwise the run is a `setsid` child, as `--detach`
+    // makes it.
+    let outcome = if after == AfterHandoff::BecomeViewer && user_service_manager_available() {
+        hand_off_to_a_user_unit(handoff, &runner_unit_name(&session_id), settle).await?
+    } else {
+        hand_off_to_a_detached_child(handoff, settle).await?
+    };
 
     match outcome {
         DetachedRunOutcome::Running(launch) => {
             if let Some(sessions) = sessions.as_ref() {
                 sessions.record_owner_pid(launch.child_pid).await;
+            }
+            if after == AfterHandoff::BecomeViewer {
+                tag_viewer_pane(&session_id, launch.child_pid, work.agent);
+                return become_viewer(&session_id);
             }
             if work.json {
                 // One line, parseable, carrying the same advertised facts. See
@@ -1127,11 +1560,50 @@ async fn hand_off(work: DetachableWork) -> Result<()> {
     }
 }
 
+/// The report artifact label of a detached launch's log.
+const DETACHED_LOG_ARTIFACT: &str = "detached log";
+
+/// The report artifact label of a foreground launch's AHR recording, which
+/// stands where a detached launch's log does: the whole of the run.
+const RECORDING_ARTIFACT: &str = "recording";
+
+/// The report artifact label of the agent's own report file.
+const REPORT_FILE_ARTIFACT: &str = "report file";
+
+/// Store the report a launch has when it starts — running, no workers, with
+/// `artifacts` — so `ah session report <id>` answers from that moment.
+///
+/// Shared by the detached launcher ([`hand_off`]) and a recorded foreground
+/// launch ([`LaunchSettlement::start_foreground`]). Best-effort: a report
+/// store that cannot be written is reported, never fatal to the launch.
+fn start_launch_report(
+    report_store: Option<&Path>,
+    session_id: &str,
+    unit: &str,
+    artifacts: &[(&str, PathBuf)],
+) {
+    if let Err(error) = report_store.context("launch report store unavailable").and_then(|dir| {
+        crate::session_report::start_report(
+            dir,
+            session_id,
+            unit,
+            "workers",
+            &[],
+            &std::collections::BTreeMap::new(),
+            artifacts,
+        )
+        .map(|_| ())
+    }) {
+        tracing::warn!("could not start the launch's session report: {error:#}");
+    }
+}
+
 /// Record on the run's stored report what its settlement will check against:
 /// the working copy and what was already uncommitted there, and the session the
 /// launching environment names as waiting on this one
 /// (`specs/Sub-Session-Reporting.md` § "Which launches are sub-session
-/// launches": `AH_SUPERVISOR_SESSION_ID`, else an enclosing `AH_SESSION_ID`).
+/// launches": `AH_NOTIFY_SESSION_ID` (deprecated alias
+/// `AH_SUPERVISOR_SESSION_ID`), else an enclosing `AH_SESSION_ID`).
 ///
 /// Taken here, in the launcher, because this is the last process whose
 /// environment is the caller's: under the recorder `AH_SESSION_ID` names the
@@ -1146,9 +1618,7 @@ pub fn record_launch_facts(report_store: Option<&Path>, session_id: &str, worksp
     let parent = crate::session_progress::resolve_recipient_session(
         None,
         std::env::var(crate::session_progress::ENV_SESSION_ID).ok().as_deref(),
-        std::env::var(crate::session_progress::ENV_SUPERVISOR_SESSION_ID)
-            .ok()
-            .as_deref(),
+        crate::session_progress::notify_session_from_env().as_deref(),
     )
     .map(|recipient| recipient.session_id)
     .filter(|parent| parent != session_id);
@@ -1161,7 +1631,7 @@ pub fn record_launch_facts(report_store: Option<&Path>, session_id: &str, worksp
             parent.as_deref(),
         )
     }) {
-        tracing::warn!("could not record the detached run's launch facts: {error:#}");
+        tracing::warn!("could not record the launch facts on its report: {error:#}");
     }
 }
 
@@ -1176,8 +1646,17 @@ fn launch_prompt(unit: &str, summary: &str) -> String {
     }
 }
 
-/// The session a detached child must settle before it exits.
-pub struct DetachedChildSettlement {
+/// The session a launch must settle before it exits: the detached child of a
+/// [`run_detachable`] launch ([`Self::for_this_process`]), or a recorded
+/// **foreground** launch ([`Self::start_foreground`]).
+///
+/// One settlement for both, because the caller of either is owed the same
+/// things (`specs/CLI/session.md` § `ah session report`): a stored report that
+/// answers from the moment the run starts, one `session.finished`, and a
+/// terminal session row. A foreground launch's caller holds the terminal, but
+/// that caller may itself be an agent waiting on `ah agent monitor`, and the
+/// report is the one place the outcome is kept after the terminal is gone.
+pub struct LaunchSettlement {
     session_id: String,
     unit: &'static str,
     run_dir: Option<PathBuf>,
@@ -1190,10 +1669,11 @@ pub struct DetachedChildSettlement {
     report_path: Option<PathBuf>,
 }
 
-impl DetachedChildSettlement {
+impl LaunchSettlement {
     /// `Some` when this process is the detached child of a [`run_detachable`]
     /// launch, and `None` in every other process — including the launcher
-    /// itself and a foreground invocation.
+    /// itself and a foreground invocation, which settles through
+    /// [`Self::start_foreground`] instead.
     pub async fn for_this_process(
         unit: &'static str,
         final_message: Option<FinalMessageFormat>,
@@ -1215,6 +1695,46 @@ impl DetachedChildSettlement {
         })
     }
 
+    /// Start the stored report of a recorded **foreground** launch of `unit`
+    /// as session `session_id` — the one its launcher registered with
+    /// [`register_launch_session`], whose row `sessions` settles — record its
+    /// launch facts against `workspace`, and return the settlement that
+    /// finishes both and publishes `session.finished` when the launch returns.
+    ///
+    /// The same lifecycle [`hand_off`] gives a detached launch, with the
+    /// recording standing where the detached log does (`recording`, listed as
+    /// the report's artifact). There is no log to read a final message or a
+    /// recorded error from — the agent's output went to the caller's terminal —
+    /// so the settlement reads the launch's own result alone.
+    ///
+    /// Called before the recorder starts, while this process's environment is
+    /// still the caller's: the report store and the enclosing session the
+    /// launch facts record are resolved here and nowhere later.
+    pub fn start_foreground(
+        unit: &'static str,
+        session_id: &str,
+        sessions: Option<crate::run_sessions::RunSessions>,
+        workspace: &Path,
+        recording: Option<&Path>,
+    ) -> Self {
+        let report_store = crate::session_report::launch_reports_dir();
+        let artifacts: Vec<(&str, PathBuf)> = recording
+            .map(|path| vec![(RECORDING_ARTIFACT, path.to_path_buf())])
+            .unwrap_or_default();
+        start_launch_report(report_store.as_deref(), session_id, unit, &artifacts);
+        record_launch_facts(report_store.as_deref(), session_id, workspace);
+        Self {
+            session_id: session_id.to_string(),
+            unit,
+            run_dir: None,
+            started: Instant::now(),
+            sessions,
+            final_message: None,
+            report_store,
+            report_path: ah_core::session_report_file::session_report_file(session_id),
+        }
+    }
+
     /// Settle the session the launcher registered, whichever way the work
     /// ended.
     pub async fn settle(self, result: &Result<()>) {
@@ -1222,6 +1742,7 @@ impl DetachedChildSettlement {
             outcome,
             failure,
             conclusion,
+            conclusion_truncated,
             background_terminated,
         } = settle_detached_run(result, self.run_dir.as_deref(), self.final_message);
         publish_terminal_state(
@@ -1235,6 +1756,7 @@ impl DetachedChildSettlement {
                 failure: failure.as_deref(),
                 run_dir: self.run_dir.as_deref(),
                 conclusion: conclusion.as_deref(),
+                conclusion_truncated,
                 background_terminated,
                 report_store: self.report_store.as_deref(),
                 report_path: self.report_path.as_deref(),
@@ -1262,6 +1784,8 @@ struct TerminalDetail<'a> {
     run_dir: Option<&'a Path>,
     /// The agent's own final message, read from the log. External content.
     conclusion: Option<&'a str>,
+    /// Whether the conclusion is only the tail of that message.
+    conclusion_truncated: bool,
     /// Whether the agent said it terminated background work as its turn ended.
     background_terminated: bool,
 }
@@ -1348,6 +1872,10 @@ struct SettledRun {
     /// stored report, under the `--detail` banner, and never into the
     /// `session.finished` event.
     conclusion: Option<String>,
+    /// Whether the conclusion is only the tail of the final message: it was
+    /// longer than [`FINAL_MESSAGE_LINES`] lines or [`FINAL_MESSAGE_BYTES`]
+    /// bytes.
+    conclusion_truncated: bool,
     /// Whether the failure is the agent terminating background work as its
     /// turn ended.
     background_terminated: bool,
@@ -1377,7 +1905,7 @@ fn settle_detached_run(
             let failure = tail.and_then(background_wait_termination);
             let conclusion = final_message
                 .zip(tail)
-                .and_then(|(format, tail)| parse_final_message(tail, format));
+                .and_then(|(format, tail)| recover_final_message(tail, format));
             (failure, conclusion)
         }
         // A provider usage limit is the cause when the agent's output names
@@ -1402,10 +1930,14 @@ fn settle_detached_run(
         TerminalOutcome::Succeeded
     };
     let background_terminated = failure.as_deref().is_some_and(is_background_wait_termination);
+    let (conclusion, conclusion_truncated) = conclusion.map_or((None, false), |message| {
+        (Some(message.text), message.truncated)
+    });
     SettledRun {
         outcome,
         failure,
         conclusion,
+        conclusion_truncated,
         background_terminated,
     }
 }
@@ -1493,7 +2025,7 @@ fn finish_detached_report(
     // the whole of a failure is, and the report is where a reader is sent.
     let mut artifacts: Vec<(&str, PathBuf)> = detail
         .run_dir
-        .map(|dir| vec![("detached log", dir.join(DETACHED_LOG_NAME))])
+        .map(|dir| vec![(DETACHED_LOG_ARTIFACT, dir.join(DETACHED_LOG_NAME))])
         .unwrap_or_default();
     let earlier = match crate::session_report::load_report(dir, &finished.subject_id) {
         Ok(report) => Some(report),
@@ -1506,7 +2038,20 @@ fn finish_detached_report(
 
     let report_file = report_path.map(crate::session_settle::read_report_file);
     if let Some(path) = report_path.filter(|path| path.exists()) {
-        artifacts.push(("report file", path.to_path_buf()));
+        artifacts.push((REPORT_FILE_ARTIFACT, path.to_path_buf()));
+    }
+    // What the run's start recorded and this settlement does not recompute —
+    // a foreground launch's recording — stays an artifact. The two recomputed
+    // here are not carried: an earlier settlement's report file may since have
+    // been removed.
+    for artifact in earlier.iter().flat_map(|report| report.artifacts.iter()) {
+        let label = artifact.label.as_str();
+        if label != DETACHED_LOG_ARTIFACT
+            && label != REPORT_FILE_ARTIFACT
+            && !artifacts.iter().any(|(kept, _)| *kept == label)
+        {
+            artifacts.push((label, artifact.path.clone()));
+        }
     }
     let (conclusion, conclusion_source, conclusion_truncated) = match &report_file {
         Some(ReportFile::Written { text, truncated }) => (
@@ -1515,7 +2060,11 @@ fn finish_detached_report(
             *truncated,
         ),
         _ => match detail.conclusion {
-            Some(message) => (Some(message), Some(ConclusionSource::FinalMessage), false),
+            Some(message) => (
+                Some(message),
+                Some(ConclusionSource::FinalMessage),
+                detail.conclusion_truncated,
+            ),
             None => match earlier.as_ref().filter(|report| report.conclusion.is_some()) {
                 Some(report) => (
                     report.conclusion.as_deref(),
@@ -1662,16 +2211,53 @@ const FINAL_MESSAGE_LINES: usize = 200;
 /// How many bytes of a final message the report keeps, however few its lines.
 const FINAL_MESSAGE_BYTES: usize = 16 * 1024;
 
+/// The agent's final message as the report keeps it.
+#[derive(Debug, PartialEq, Eq)]
+struct FinalMessage {
+    /// The message, or its tail. It has been through
+    /// [`crate::session_report::inert_text`].
+    text: String,
+    /// Whether `text` is only the tail: the message was longer than
+    /// [`FINAL_MESSAGE_LINES`] lines or [`FINAL_MESSAGE_BYTES`] bytes.
+    truncated: bool,
+}
+
 /// The agent's own final message in `text`, the end of a detached run's log,
-/// or `None` when it holds none in the shape `format` names.
+/// bounded to what the report keeps — or `None` when the log holds none in the
+/// shape `format` names.
 ///
-/// The log is a recorded terminal — `\r\n` line ends, colour escapes, the
-/// terminal reset the recorder writes as it exits — so each line is cleaned
-/// before it is read. Only the log's last [`FINAL_MESSAGE_LOG_TAIL`] bytes are
-/// read ([`settle_detached_run`]), and a message longer than
-/// [`FINAL_MESSAGE_LINES`] lines or [`FINAL_MESSAGE_BYTES`] bytes keeps its
-/// tail, which is where an agent says what is left; the whole of it stays in
-/// the log, an artifact of the same report. What is returned has been through
+/// A message longer than [`FINAL_MESSAGE_LINES`] lines or
+/// [`FINAL_MESSAGE_BYTES`] bytes keeps its tail, which is where an agent says
+/// what is left, and says so: the report-file capture is bounded the same way
+/// and flags its cut ([`crate::session_settle::read_report_file`]), and a
+/// reader is not to be shown a cut conclusion as a whole one whichever way it
+/// was recovered (`specs/Sub-Session-Reporting.md` § "How the result reaches
+/// the parent"). The whole of it stays in the log, an artifact of the same
+/// report.
+fn recover_final_message(text: &str, format: FinalMessageFormat) -> Option<FinalMessage> {
+    let message = parse_final_message(text, format)?;
+    let lines: Vec<&str> = message.lines().collect();
+    let dropped = lines.len().saturating_sub(FINAL_MESSAGE_LINES);
+    let message = lines[dropped..].join("\n");
+    let mut cut = message.len().saturating_sub(FINAL_MESSAGE_BYTES);
+    while !message.is_char_boundary(cut) {
+        cut += 1;
+    }
+    let text = non_empty(Some(message[cut..].to_string()))?;
+    Some(FinalMessage {
+        text,
+        truncated: dropped > 0 || cut > 0,
+    })
+}
+
+/// The whole of the agent's own final message in `text`, the end of a
+/// detached run's log, or `None` when it holds none in the shape `format`
+/// names.
+///
+/// The log is a recorded terminal — `\r\n` line ends, colour escapes, and in
+/// a log written by an older recorder the terminal reset it appended as it
+/// exited — so each line is cleaned before it is read. Only the log's last [`FINAL_MESSAGE_LOG_TAIL`] bytes are
+/// read ([`settle_detached_run`]). What is returned has been through
 /// [`crate::session_report::inert_text`].
 fn parse_final_message(text: &str, format: FinalMessageFormat) -> Option<String> {
     let raw: Vec<&str> = text.lines().collect();
@@ -1686,42 +2272,39 @@ fn parse_final_message(text: &str, format: FinalMessageFormat) -> Option<String>
             let start = (0..raw.len()).rev().find(|&index| header(index) == Some("codex"))? + 1;
             let end =
                 (start..raw.len()).find(|&index| header(index).is_some()).unwrap_or(raw.len());
-            let message = &lines[start..end];
-            message[message.len().saturating_sub(FINAL_MESSAGE_LINES)..].join("\n")
+            lines[start..end].join("\n")
         }
         FinalMessageFormat::ClaudePrintText => {
             // Stdout is the message. What else reaches the log is Agent
             // Harbor's own diagnostics and Claude Code's background-wait
             // termination (the report's failure), which are not the agent's
-            // words.
+            // words — including AH's one-shot no-output notice, which `ah`
+            // prints into the agent's stdout but which is AH speaking, not the
+            // agent.
             let message: Vec<&str> = lines
                 .iter()
                 .map(String::as_str)
-                .filter(|line| !is_ah_log_line(line) && !is_background_wait_termination(line))
+                .filter(|line| {
+                    !is_ah_log_line(line)
+                        && !is_background_wait_termination(line)
+                        && !is_ah_oneshot_notice(line)
+                })
                 .collect();
-            message[message.len().saturating_sub(FINAL_MESSAGE_LINES)..].join("\n")
+            message.join("\n")
         }
         FinalMessageFormat::ClaudePrintJson => {
             // The result object is the message, and the last one is the run's.
             // Its string is JSON-decoded, so an escape written as `\u001b` is
             // a raw control character here; `inert_text` below removes it.
-            let result = lines.iter().rev().find_map(|line| {
+            lines.iter().rev().find_map(|line| {
                 let value: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
                 (value.get("type")?.as_str()? == "result")
                     .then(|| value.get("result")?.as_str().map(str::to_string))
                     .flatten()
-            })?;
-            let result = crate::session_report::inert_text(&result);
-            let message: Vec<&str> = result.lines().collect();
-            message[message.len().saturating_sub(FINAL_MESSAGE_LINES)..].join("\n")
+            })?
         }
     };
-    let message = crate::session_report::inert_text(&message);
-    let mut cut = message.len().saturating_sub(FINAL_MESSAGE_BYTES);
-    while !message.is_char_boundary(cut) {
-        cut += 1;
-    }
-    non_empty(Some(message[cut..].to_string()))
+    non_empty(Some(crate::session_report::inert_text(&message)))
 }
 
 /// The `codex exec` section header `raw` is — `codex`, `exec`, `user`,
@@ -1785,6 +2368,21 @@ fn is_ah_log_line(line: &str) -> bool {
         && stamp.as_bytes()[..4].iter().all(u8::is_ascii_digit)
         && stamp.as_bytes()[10] == b'T'
         && ["TRACE", "DEBUG", "INFO", "WARN", "ERROR"].contains(&level)
+}
+
+/// Agent Harbor's own one-shot no-output notice, printed into the agent's
+/// stdout by `ah` when a one-shot launch goes quiet (`ah-agents`
+/// `one_shot::OneShotTracker::silence`): e.g. "ah: claude has printed nothing
+/// for 120 s in a one-shot launch; …". It is AH's words, not the agent's, so it
+/// must not be carried into the agent's final message. Unlike [`is_ah_log_line`]
+/// it has no timestamp/level prefix, so it needs its own matcher. Matched by the
+/// stable `"ah: "` prefix plus the notice's two invariant phrases, narrow enough
+/// not to catch an agent line that merely begins with "ah:".
+fn is_ah_oneshot_notice(line: &str) -> bool {
+    let line = line.trim_start();
+    line.starts_with("ah: ")
+        && line.contains("printed nothing for ")
+        && line.contains("one-shot launch")
 }
 
 /// One recorded terminal line as text: every escape sequence removed (CSI,
@@ -2134,11 +2732,16 @@ mod tests {
     fn a_claude_print_text_log_yields_its_output() {
         let text = "\u{1b}]0;\u{2733} Claude Code\u{7}\
                     \u{1b}[2m2026-10-12T05:14:37Z\u{1b}[0m  WARN ah_cli::agent: slow start\r\n\
+                    ah: claude has printed nothing for 120 s in a one-shot launch; it may be \
+                    waiting on the network, a login or input it cannot get. Agent Harbor keeps \
+                    it running; stop it with Ctrl-C or a signal to `ah`.\r\n\
                     Fixed the parser.\r\n\r\nThe Windows leg is still unverified.\r\n\
                     \u{1b}[?25h\u{1b}7\u{1b}8";
         assert_eq!(
             parse_final_message(text, FinalMessageFormat::ClaudePrintText).as_deref(),
-            Some("Fixed the parser.\n\nThe Windows leg is still unverified.")
+            Some("Fixed the parser.\n\nThe Windows leg is still unverified."),
+            "Agent Harbor's one-shot no-output notice is AH's words, not the agent's, \
+             and must not bleed into the final message"
         );
         assert_eq!(
             parse_final_message("\u{1b}[?25h\r\n\r\n", FinalMessageFormat::ClaudePrintText),
@@ -2192,30 +2795,99 @@ mod tests {
     }
 
     /// A message longer than the report keeps is cut from the front: the end is
-    /// where an agent says what is left. Both caps — lines and bytes — and both
-    /// sources — text and JSON.
+    /// where an agent says what is left, and is marked truncated — as a cut
+    /// report file is — so the tail is not taken for the whole. Both caps —
+    /// lines and bytes — and both sources — text and JSON. One within the
+    /// caps is kept whole and not marked.
     #[test]
     #[serial_test::parallel(env)]
     fn a_long_final_message_keeps_its_tail() {
         let log: String = (0..FINAL_MESSAGE_LINES + 50).map(|i| format!("line {i}\r\n")).collect();
-        let message =
-            parse_final_message(&log, FinalMessageFormat::ClaudePrintText).expect("a message");
-        assert_eq!(message.lines().count(), FINAL_MESSAGE_LINES);
-        assert!(message.ends_with(&format!("line {}", FINAL_MESSAGE_LINES + 49)));
+        let FinalMessage { text, truncated } =
+            recover_final_message(&log, FinalMessageFormat::ClaudePrintText).expect("a message");
+        assert_eq!(text.lines().count(), FINAL_MESSAGE_LINES);
+        assert!(text.ends_with(&format!("line {}", FINAL_MESSAGE_LINES + 49)));
+        assert!(truncated);
 
         let long: String = (0..FINAL_MESSAGE_LINES + 50).map(|i| format!("line {i}\n")).collect();
         let json = serde_json::json!({"type": "result", "result": long}).to_string();
-        let message =
-            parse_final_message(&json, FinalMessageFormat::ClaudePrintJson).expect("a message");
-        assert_eq!(message.lines().count(), FINAL_MESSAGE_LINES);
-        assert!(message.ends_with(&format!("line {}", FINAL_MESSAGE_LINES + 49)));
+        let FinalMessage { text, truncated } =
+            recover_final_message(&json, FinalMessageFormat::ClaudePrintJson).expect("a message");
+        assert_eq!(text.lines().count(), FINAL_MESSAGE_LINES);
+        assert!(text.ends_with(&format!("line {}", FINAL_MESSAGE_LINES + 49)));
+        assert!(truncated);
 
         let wide = format!("{}é tail", "x".repeat(FINAL_MESSAGE_BYTES * 2));
         let json = serde_json::json!({"type": "result", "result": wide}).to_string();
-        let message =
-            parse_final_message(&json, FinalMessageFormat::ClaudePrintJson).expect("a message");
-        assert!(message.len() <= FINAL_MESSAGE_BYTES, "{}", message.len());
-        assert!(message.ends_with("é tail"));
+        let FinalMessage { text, truncated } =
+            recover_final_message(&json, FinalMessageFormat::ClaudePrintJson).expect("a message");
+        assert!(text.len() <= FINAL_MESSAGE_BYTES, "{}", text.len());
+        assert!(text.ends_with("é tail"));
+        assert!(truncated);
+
+        let short: String = (0..FINAL_MESSAGE_LINES).map(|i| format!("line {i}\r\n")).collect();
+        let FinalMessage { text, truncated } =
+            recover_final_message(&short, FinalMessageFormat::ClaudePrintText).expect("a message");
+        assert_eq!(text.lines().count(), FINAL_MESSAGE_LINES);
+        assert!(text.starts_with("line 0\n"));
+        assert!(!truncated);
+    }
+
+    /// The cut reaches the stored report, which is what `ah session report`
+    /// reads: a settlement whose final message was cut marks its conclusion
+    /// truncated the way the report-file capture does, and one whose message
+    /// fit does not (issue
+    /// `2026-10-27-ah-session-report-presents-a-truncated-final-message-conclusion-as-complete`).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_cut_final_message_settles_as_a_truncated_conclusion() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join(DETACHED_LOG_NAME);
+        let format = Some(FinalMessageFormat::ClaudePrintText);
+        let settle = || settle_detached_run(&Ok(()), Some(dir.path()), format);
+        std::fs::write(&log, "All done.\r\n").expect("write");
+        let whole = settle();
+        assert_eq!(whole.conclusion.as_deref(), Some("All done."));
+        assert!(!whole.conclusion_truncated);
+
+        let long: String = (0..FINAL_MESSAGE_LINES + 1).map(|i| format!("line {i}\r\n")).collect();
+        std::fs::write(&log, long).expect("write");
+        let cut = settle();
+        assert_eq!(
+            cut.conclusion.as_deref().map(|text| text.lines().count()),
+            Some(FINAL_MESSAGE_LINES)
+        );
+        assert!(cut.conclusion_truncated);
+
+        let store = tempfile::tempdir().expect("store");
+        let run = FinishedRun::session(
+            "ses_cut",
+            "claude",
+            TerminalOutcome::Succeeded,
+            Duration::ZERO,
+        );
+        let report = |settled: &SettledRun| {
+            finish_detached_report(
+                store.path(),
+                &run,
+                TerminalDetail {
+                    conclusion: settled.conclusion.as_deref(),
+                    conclusion_truncated: settled.conclusion_truncated,
+                    ..TerminalDetail::default()
+                },
+                None,
+                false,
+            )
+            .expect("store the report");
+            crate::session_report::load_report(store.path(), "ses_cut").expect("load")
+        };
+        let report_of_cut = report(&cut);
+        assert!(report_of_cut.conclusion_truncated);
+        let rendered = crate::session_report::render(&report_of_cut, true, false);
+        assert!(rendered.contains("(cut to its last"), "{rendered}");
+        let report_of_whole = report(&whole);
+        assert_eq!(report_of_whole.conclusion.as_deref(), Some("All done."));
+        assert!(!report_of_whole.conclusion_truncated);
     }
 
     /// Only the end of a long log is read, and a line cut by where that read
@@ -2267,6 +2939,7 @@ mod tests {
                      I'll pick up once it reports."
                         .to_string()
                 ),
+                conclusion_truncated: false,
                 background_terminated: true,
             }
         );
@@ -2662,6 +3335,7 @@ mod tests {
                 agent: None,
                 workers: &[],
                 priority: ah_domain_types::SessionPriority::High,
+                description: None,
             })
             .await;
         let database =
@@ -2748,5 +3422,17 @@ mod tests {
                 "the operator's {operators} is kept as written"
             );
         }
+    }
+
+    /// The attach viewer is opt-in: an unset variable and any value but `1`
+    /// keep the in-process viewer that has the palette and leader.
+    #[test]
+    fn foreground_viewer_is_opt_in_only() {
+        use std::ffi::OsStr;
+        assert!(!foreground_viewer_wanted(None));
+        assert!(!foreground_viewer_wanted(Some(OsStr::new(""))));
+        assert!(!foreground_viewer_wanted(Some(OsStr::new("0"))));
+        assert!(!foreground_viewer_wanted(Some(OsStr::new("true"))));
+        assert!(foreground_viewer_wanted(Some(OsStr::new("1"))));
     }
 }

@@ -36,7 +36,7 @@ use private_daemon::{INHERITED_DAEMON_ENDPOINTS, PrivateDaemon};
 fn write_fake_claude(dir: &Path, marker: &Path) -> PathBuf {
     std::fs::create_dir_all(dir).expect("create bin dir");
     let path = dir.join("claude");
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &path,
         format!(
             "#!/bin/sh\n\
@@ -49,9 +49,6 @@ fn write_fake_claude(dir: &Path, marker: &Path) -> PathBuf {
         ),
     )
     .expect("write fake agent");
-    let mut perms = std::fs::metadata(&path).expect("stat").permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-    std::fs::set_permissions(&path, perms).expect("chmod");
     path
 }
 

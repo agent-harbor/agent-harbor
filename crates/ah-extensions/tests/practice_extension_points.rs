@@ -371,3 +371,95 @@ fn test_enablement_origins_name_the_layer_pin_and_overrides() {
         "--without beats --with"
     );
 }
+
+/// EP2: `[[prompt_fragments]]` parses with both forms, makes the Extension
+/// session-affecting (so a fragment-only Extension is selectable per role),
+/// and is validated: exactly one of `path` and `program`, known tiers, unique
+/// ids, paths inside the Extension or an `ah-lib://`/`ah-db://` reference, and
+/// no `affects_sessions = false` beside a fragment. A program-form fragment is
+/// code the launching host runs, so it makes the Extension privileged.
+#[test]
+fn test_prompt_fragments_parse_derive_affects_sessions_and_are_validated() {
+    let fragment_only = manifest(
+        "fragment-only",
+        "[[prompt_fragments]]\nid = \"rules\"\ntarget = \"base\"\nroles = [\"reviewer\"]\n\
+         tiers = [\"full\"]\norder = 200\npath = \"prompts/rules.md\"\n",
+    )
+    .expect("a file fragment parses");
+    assert!(
+        fragment_only.affects_sessions(),
+        "a fragment-only Extension derives affects_sessions = true"
+    );
+    assert!(
+        !fragment_only.is_privileged(),
+        "a file fragment is context, not code"
+    );
+    let fragment = &fragment_only.prompt_fragments[0];
+    assert!(fragment.applies_to("reviewer", "full"));
+    assert!(!fragment.applies_to("reviewer", "lite"));
+    assert!(!fragment.applies_to("implementation", "full"));
+    assert_eq!(fragment.payload_path(), Some("prompts/rules.md"));
+
+    let program = manifest(
+        "program-form",
+        "[[prompt_fragments]]\nid = \"computed\"\ntarget = \"role\"\nprogram = \"prompts/c.sh\"\n",
+    )
+    .expect("a program fragment parses");
+    assert!(program.affects_sessions());
+    assert!(
+        program.is_privileged(),
+        "a prompt program is code the host runs"
+    );
+    let lib = manifest(
+        "lib-ref",
+        "[[prompt_fragments]]\nid = \"shared\"\ntarget = \"task\"\npath = \"ah-lib://guides/x.md\"\n",
+    )
+    .expect("an ah-lib:// fragment parses");
+    assert_eq!(lib.prompt_fragments[0].payload_path(), None);
+
+    for (body, needle) in [
+        (
+            "affects_sessions = false\n[[prompt_fragments]]\nid = \"a\"\ntarget = \"base\"\npath = \"a.md\"\n",
+            "require affects_sessions = true",
+        ),
+        (
+            "[[prompt_fragments]]\nid = \"a\"\ntarget = \"base\"\npath = \"a.md\"\nprogram = \"a.sh\"\n",
+            "exactly one of `path` and `program`",
+        ),
+        (
+            "[[prompt_fragments]]\nid = \"a\"\ntarget = \"base\"\n",
+            "exactly one of `path` and `program`",
+        ),
+        (
+            "[[prompt_fragments]]\nid = \"a\"\ntarget = \"base\"\ntiers = [\"medium\"]\npath = \"a.md\"\n",
+            "unknown tier 'medium'",
+        ),
+        (
+            "[[prompt_fragments]]\nid = \"a\"\ntarget = \"base\"\npath = \"a.md\"\n\
+             [[prompt_fragments]]\nid = \"a\"\ntarget = \"role\"\npath = \"b.md\"\n",
+            "not unique",
+        ),
+        (
+            "[[prompt_fragments]]\nid = \"a\"\ntarget = \"base\"\npath = \"../escape.md\"\n",
+            "must stay under the extra root",
+        ),
+        (
+            "[[prompt_fragments]]\nid = \"a\"\ntarget = \"base\"\npath = \"https://example.com/a.md\"\n",
+            "unsupported scheme",
+        ),
+        (
+            "[[prompt_fragments]]\nid = \"a\"\ntarget = \"base\"\npath = \"ah-lib://../etc/passwd\"\n",
+            "without '..'",
+        ),
+        (
+            "[[prompt_fragments]]\nid = \"a\"\ntarget = \"system\"\npath = \"a.md\"\n",
+            "unknown variant",
+        ),
+    ] {
+        let error = manifest("bad-fragment", body).expect_err(body);
+        assert!(
+            error.contains(needle),
+            "{body}: expected '{needle}' in: {error}"
+        );
+    }
+}

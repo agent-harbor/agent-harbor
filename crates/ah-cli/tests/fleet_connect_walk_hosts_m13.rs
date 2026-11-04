@@ -14,6 +14,9 @@
 //! because a skipped assertion and a passing one look identical in a summary
 //! line.
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 #[path = "common/fleet_connect_harness.rs"]
 mod fleet_connect_harness;
 #[path = "common/walk_hosts.rs"]
@@ -62,7 +65,9 @@ fn with_walk_env<T>(values: &[(&str, Option<&str>)], body: impl FnOnce() -> T) -
 }
 
 #[test]
+#[serial_test::serial(env)]
 fn the_walk_refuses_to_run_without_a_second_machine() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let error = with_walk_env(&[], || {
         RemoteHostConfig::from_env().expect_err(
             "with nothing configured there is no second machine, and the walk must refuse \
@@ -88,7 +93,9 @@ fn the_walk_refuses_to_run_without_a_second_machine() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 fn a_configured_second_machine_is_accepted_and_parsed() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let config = with_walk_env(
         &[
             (
@@ -122,7 +129,9 @@ fn a_configured_second_machine_is_accepted_and_parsed() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 fn the_host_address_defaults_to_this_machine_as_another_host_would_dial_it() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let config = with_walk_env(
         &[
             (ENV_SSH, Some("ssh host-b")),

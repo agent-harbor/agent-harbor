@@ -506,12 +506,30 @@ async fn a_granted_session_reads_both_sources_masked_audited_and_governed() {
     // An invalid query is a 400 before anything is read.
     let invalid = server.agent(&token, "/api/v1/history/search?q=%28%29").await;
     assert_eq!(invalid.status, StatusCode::BAD_REQUEST, "{}", invalid.text);
-    let bad_source = server.agent(&token, "/api/v1/history/search?q=kestrel&source=email").await;
+    let bad_source = server
+        .agent(
+            &token,
+            "/api/v1/history/search?q=kestrel&source=not-a-source",
+        )
+        .await;
     assert_eq!(
         bad_source.status,
         StatusCode::BAD_REQUEST,
         "{}",
         bad_source.text
+    );
+    // SDS9: `email` is a history source now, which this token does not list.
+    let ungranted = server.agent(&token, "/api/v1/history/search?q=kestrel&source=email").await;
+    assert_eq!(
+        ungranted.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        ungranted.text
+    );
+    assert!(
+        ungranted.text.contains("data-source-not-granted"),
+        "{}",
+        ungranted.text
     );
 }
 
@@ -990,5 +1008,6 @@ fn sample_task_request() -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        allowed_tools: None,
     }
 }

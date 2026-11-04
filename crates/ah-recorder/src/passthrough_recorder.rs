@@ -244,6 +244,11 @@ pub struct PassthroughRecorderConfig {
     /// Environment variables (KEY=VALUE pairs)
     pub env_vars: Vec<(String, String)>,
 
+    /// Variables the recorded child must not inherit from this process,
+    /// unless `env_vars` sets them — see
+    /// [`crate::pty::PtyRecorderConfig::env_remove`], which this carries.
+    pub env_remove: Vec<String>,
+
     /// Whether this recording is **non-interactive** — see
     /// [`crate::pty::PtyRecorderConfig::non_interactive`], whose contract
     /// this carries into the passthrough recorder's own spawn paths.
@@ -418,6 +423,7 @@ impl Default for PassthroughRecorderConfig {
             command: String::new(),
             args: Vec::new(),
             env_vars: Vec::new(),
+            env_remove: Vec::new(),
             non_interactive: false,
             cwd: None,
             session_socket_path: None,
@@ -1718,6 +1724,7 @@ impl PassthroughRecorder {
             cols: config.pty_cols,
             rows: config.pty_rows,
             env_vars: compose_recorder_env(config),
+            env_remove: config.env_remove.clone(),
             cwd: config.cwd.clone(),
             non_interactive: config.non_interactive,
             ..Default::default()
@@ -1792,6 +1799,13 @@ impl PassthroughRecorder {
         // `Command` inherits this process's environment: withhold the vault
         // unlock secret as the PTY backend does (Self-Hosted-Fleet.md § 3.6.5).
         crate::pty::withhold_vault_secret_env(&mut cmd, &env);
+        // And the variables this recording's caller withholds, as the PTY
+        // backend does.
+        for key in &config.env_remove {
+            if !env.iter().any(|(name, _)| name.eq_ignore_ascii_case(key)) {
+                cmd.env_remove(key);
+            }
+        }
         if let Some(cwd) = &config.cwd {
             // cwd and `$PWD` together: the recorded child is frequently a
             // Node/Bun agent CLI, which can resolve its project root from `$PWD`

@@ -1344,16 +1344,48 @@ describe('ApiClient account limits', () => {
       'credentials_updated',
       'refresh_started',
       'refresh_finished',
+      'refresh_recorded',
       'sync_status',
+      'device_status_updated',
+      'view',
+      'refresh_pushed',
     ]);
 
     handlers.get('snapshot')?.({ data: '{"now_ms":5,"accounts":[]}' } as MessageEvent<string>);
     handlers.get('window_updated')?.({
       data: '{"account_id":"codex:work-b","now_ms":6}',
     } as MessageEvent<string>);
+    // AL41: the hub view's events reach the page too.
+    handlers.get('view')?.({
+      data: '{"origin":"local_fallback","hub":"hub-a","as_of_ms":4,"reason":"unreachable","scope":"fleet"}',
+    } as MessageEvent<string>);
+    handlers.get('device_status_updated')?.({
+      data: '{"device_id":"device-b","accounts":["codex:work-b"],"now_ms":7}',
+    } as MessageEvent<string>);
+    handlers.get('refresh_pushed')?.({
+      data: '{"refresh_id":"r-1","account_id":"codex:work-b","acked":true,"now_ms":8}',
+    } as MessageEvent<string>);
     expect(received).toEqual([
       { type: 'snapshot', data: { now_ms: 5, accounts: [] } },
       { type: 'window_updated', data: { account_id: 'codex:work-b', now_ms: 6 } },
+      {
+        type: 'view',
+        data: {
+          origin: 'local_fallback',
+          hub: 'hub-a',
+          as_of_ms: 4,
+          reason: 'unreachable',
+          scope: 'fleet',
+        },
+      },
+      {
+        type: 'device_status_updated',
+        data: { device_id: 'device-b', accounts: ['codex:work-b'], now_ms: 7 },
+      },
+      {
+        type: 'refresh_pushed',
+        data: { refresh_id: 'r-1', account_id: 'codex:work-b', acked: true, now_ms: 8 },
+      },
     ]);
   });
 });

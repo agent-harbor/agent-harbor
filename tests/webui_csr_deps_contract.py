@@ -10,8 +10,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCE = ROOT / "nix/webui-csr.nix"
-EXPECTED_FINGERPRINT = "384526e0a763e4ed081fc372bcd14ff4f4e1578ede39752c9f076bc3e35e1f9e"
-EXPECTED_CACHE_HASH = "sha256-24plmbNs6+2VI8ZfZsfoD9vQ2XasJh8EKef71kRHheU="
+# Hard-coded on purpose: this oracle exists to notice an UNANNOUNCED change
+# to the pin, so it cannot read the pin it is checking. The cost is that a
+# deliberate repin has to move BOTH -- `nix/webui-csr.nix` and this line --
+# in the same commit. 2026-10-30: `4179bbe584` moved only the Nix side, and
+# `lint` kept failing in `Verify executable Nix flake outputs` on this file
+# rather than on the one that had been repinned.
+EXPECTED_FINGERPRINT = "2feda4b58fba1915860bc5776abcc0efb155b837849850e950b04c831046bc67"
+EXPECTED_CACHE_HASH = "sha256-DnntB8UIvTpQp7bN/URyGf8ExlTIWOV/u1Ss6651BIE="
 
 
 class ContractError(RuntimeError):
@@ -87,7 +93,7 @@ def validate(source: str) -> None:
     expected_assertion_prefix = (
         "  webuiDepsSrc =\n"
         "    assert lib.assertMsg (dependencyManifestFingerprint == expectedDependencyManifestFingerprint)\n"
-        '      "WebUI dependency inputs changed: expected fingerprint ${expectedDependencyManifestFingerprint}, got ${dependencyManifestFingerprint}; repin the fingerprint and fixed-output cache together";\n'
+        '      "WebUI dependency inputs changed: expected fingerprint ${expectedDependencyManifestFingerprint}, got ${dependencyManifestFingerprint}; run `just repin-webui-deps` to repin the fingerprint and fixed-output cache together";\n'
         "    "
     )
     if assertion_prefix != expected_assertion_prefix:

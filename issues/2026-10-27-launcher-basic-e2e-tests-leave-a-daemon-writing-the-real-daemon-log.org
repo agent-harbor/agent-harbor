@@ -1,0 +1,85 @@
+#+TITLE: The launcher basic e2e tests leave a local daemon running that writes the caller's real daemon.log
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-27
+  :observed_in: agent-harbor, Muse campaign M4 review (=milestones/Muse-Build-Integration.milestones.org=), macOS host m1
+  :area: =tests/e2e-tests/launcher-commands/tests/launcher_basic.rs= (=test_codex_basic_launcher=, =test_launcher_grok_basic_scenario= and every other case that goes through its shared launch helper)
+  :owner: launcher-commands e2e suite
+  :END:
+
+* Observed
+
+  A recorded =ah <agent> --non-interactive= launch starts the local daemon
+  before it registers its session (=crates/ah-cli/src/detach.rs=,
+  =crate::rest_cli::ensure_local_daemon_started=). The spawn recipe
+  (=local_daemon_ensure_options_with= in =crates/ah-cli/src/rest_cli.rs=) is
+  =ah --log-file <log> server start --acp-uds <sock> --no-access-point-loop=,
+  with no =--idle-timeout=, so that daemon outlives the launch. =<log>= is
+  =ah_logging::get_standard_log_path_for_component("daemon")=, which is under
+  =$HOME= (=~/Library/Logs/daemon.log= on macOS).
+
+  =launcher_basic.rs='s launch helper sets =AH_HOME= and =_AH_TEST_HOME= but
+  not =HOME=, the daemon's pid file, control socket, socket directory or
+  database, and never stops the daemon. After
+
+  : just test-rust-package-focused launcher-commands-e2e \
+  :   -E 'test(/muse|all_agent_launchers|grok_wrappable|codex|grok/)'
+
+  (15 passed, run directory =/Users/Shared/.aht-4f444120/run-91160=), this
+  process was still running, reparented to launchd:
+
+  : <target>/debug/ah --log-file /Users/zahary/Library/Logs/daemon.log server start \
+  :   --acp-uds /Users/Shared/.aht-4f444120/run-91160/agentharbor/acp.sock --no-access-point-loop
+
+  and the operator's real =~/Library/Logs/daemon.log= had gained entries for
+  the run's =.tmpXXXXXX/.test-ah-home= directories (the layout
+  =launcher_basic.rs= creates). Each run of these tests therefore leaks one
+  daemon and appends to the operator's daemon log.
+
+  The Muse M4 test =launcher_muse_basic_scenario= had copied the same launch
+  shape and leaked the same way earlier the same day (run-71972, a daemon the
+  campaign manager stopped by hand); it was fixed before M4 was committed and
+  is not part of this issue.
+
+* Expected
+
+  A test owns everything it starts: the launch runs with its own =HOME=,
+  =AH_DAEMON_DB_PATH=, =AH_DAEMON_PID_FILE=, =AH_DAEMON_CONTROL_SOCK= and
+  =AH_SOCKET_DIR= under its temporary directory, and stops the daemon it
+  caused (=ah daemon stop= with the same environment) whether it passes or
+  fails, as =launcher_empty_start.rs='s =Fixture= already does. Nothing a test
+  does may write the caller's =~/Library/Logs= (or =~/.local/share/agent-harbor=
+  on Linux).
+
+* Proposed
+
+  Give =launcher_basic.rs='s launch helper the isolation and the drop guard
+  =launcher_muse_basic_scenario= now uses (=private_daemon_env= and
+  =PrivateDaemonStop= in =tests/e2e-tests/launcher-commands/tests/launcher_recording.rs=);
+  better, move both into =launcher_commands_e2e= (=src/lib.rs=) so every
+  launcher test shares one recipe. A suite-level check that no
+  =ah server start= started from the run's directory survives the run would
+  catch the next test that forgets.
+
+* Also observed (2026-11-02, Linux fleet host)
+
+  =crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs=
+  leaks the same way: its worlds set =HOME=, =_AH_TEST_HOME= and =AH_HOME=
+  under a temporary directory, but nothing stops the local daemon a launch
+  starts. After a day of runs of that binary (and other =ah= launches from
+  one cargo target directory) 37 =ah server= daemons from that target
+  directory were still running, about 10.9 GB resident in all; once the
+  binary was rebuilt they kept the deleted executables' disk space allocated
+  until they were killed. A reviewer also saw such daemons write the real
+  =~/.local/share/agent-harbor/agent-harbor.log= although =HOME= and
+  =AH_HOME= were isolated (see the related issue below).
+
+  =tests/e2e-tests/launcher-commands/tests/launcher_foreground_report.rs=
+  (6dd9b4987b) shows the shape that does not leak: its =Fixture= stops the
+  daemon named by =AH_HOME/server.pid= on drop, pass or fail.
+
+* Related
+
+  - issues/2026-10-25-the-daemon-log-ignores-the-daemons-isolated-state.org

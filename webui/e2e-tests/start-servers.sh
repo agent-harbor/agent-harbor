@@ -151,11 +151,20 @@ MOCK_SERVER_BIN="$TARGET_ROOT/debug/mock_server"
 if [ ! -x "$MOCK_SERVER_BIN" ] && [ -x "${MOCK_SERVER_BIN}.exe" ]; then
   MOCK_SERVER_BIN="${MOCK_SERVER_BIN}.exe"
 fi
+# Account limits on the hub view (Account-Limits-Dashboard AL41): the mock
+# daemon relays its account limits reads to the hub a file names, as a
+# daemon relays to the hub its configuration names. The file does not exist
+# until a spec starts a hub (a second mock_server, from the binary exported
+# below) and writes it (webui/e2e-tests/test-helpers/account-limits-hub.ts);
+# until then the daemon has no hub (`local_only`), as before.
+ACCOUNT_LIMITS_HUB_CONFIG="$TEST_RUN_DIR/account-limits-hub.json"
+rm -f "$ACCOUNT_LIMITS_HUB_CONFIG"
 "$MOCK_SERVER_BIN" \
   --bind 127.0.0.1:0 \
   --cors \
   --log-level info \
   --no-default-scenarios \
+  --account-limits-hub-config "$ACCOUNT_LIMITS_HUB_CONFIG" \
   >"$TEST_RUN_DIR/mock-api-server.log" 2>&1 &
 MOCK_API_PID=$!
 cd webui/e2e-tests
@@ -200,6 +209,10 @@ export MOCK_API_BASE_URL="http://localhost:${MOCK_API_PORT}"
 # (see webui/app/src/lib/api-target.ts).
 export API_SERVER_URL="$MOCK_API_BASE_URL"
 echo "Mock REST API server bound on port $MOCK_API_PORT (MOCK_API_BASE_URL=$MOCK_API_BASE_URL)"
+# AL41: what the hub-view spec needs to start a hub and hand it to the daemon
+# (MOCK_SERVER_BIN is absolute, as TARGET_ROOT is).
+export AH_E2E_MOCK_SERVER_BIN="$MOCK_SERVER_BIN"
+export AH_E2E_ACCOUNT_LIMITS_HUB_CONFIG="$ACCOUNT_LIMITS_HUB_CONFIG"
 
 # Wait for the mock API server to be ready.
 #

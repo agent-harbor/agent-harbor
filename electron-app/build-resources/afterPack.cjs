@@ -43,7 +43,37 @@ const path = module.require('node:path');
 const fs = module.require('node:fs');
 const os = module.require('node:os');
 
+const { flipHardenedFuses } = module.require('./flip-fuses.cjs');
+
 exports.default = async function afterPack(context) {
+  // SDS21 deliverable 4: flip the hardened Electron fuses (RunAsNode off, Node
+  // inspector off, asar integrity on) on EVERY platform — the Linux GUI build
+  // included — before the platform-specific signing below, so the flipped
+  // fuses are covered by the final signature. See flip-fuses.cjs.
+  const fusedBinary = await flipHardenedFuses(context);
+  console.log(`  Flipped hardened Electron fuses on ${fusedBinary}`);
+
+  if (context.electronPlatformName === 'linux') {
+    // extraResources silently skips absent sources. Verify the assembled
+    // helper and its full ELF runtime before producing any installer format.
+    const architecture = { 1: 'x64', 3: 'arm64' }[context.arch];
+    if (!architecture) throw new Error(`unsupported Linux architecture: ${context.arch}`);
+    execFileSync(
+      'python3',
+      [
+        path.resolve(context.packager.projectDir, '../scripts/linux-background-package.py'),
+        'verify',
+        '--package',
+        path.join(context.appOutDir, 'resources'),
+        '--launcher-directory',
+        'cli',
+        '--arch',
+        architecture,
+      ],
+      { stdio: 'inherit' },
+    );
+  }
+
   if (context.electronPlatformName !== 'darwin') return;
 
   const appName = context.packager.appInfo.productFilename;

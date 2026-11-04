@@ -214,6 +214,36 @@ pub fn session_event_to_notification(
             evt.to,
             bytes_to_string(&evt.by)
         )),
+        ApiSessionEvent::LlmTraffic(evt) => agent_chunk(&format!(
+            "[llm traffic] {} {} chunk {}/{}",
+            bytes_to_string(&evt.exchange_id),
+            bytes_to_string(&evt.part),
+            evt.chunk_index + 1,
+            evt.chunk_count
+        )),
+        ApiSessionEvent::LlmTrafficCapReached(evt) => agent_chunk(&format!(
+            "[llm traffic cap reached] {} of {} bytes captured",
+            evt.captured_bytes, evt.max_bytes
+        )),
+        ApiSessionEvent::ProxySilence(evt) => agent_chunk(&format!(
+            "[session silence {}] {} after {} ms",
+            bytes_to_string(&evt.state),
+            bytes_to_string(&evt.class),
+            evt.silent_ms
+        )),
+        ApiSessionEvent::SessionAwaitingInputKind(evt) => {
+            agent_chunk(&format!("[awaiting input] {:?}", evt.kind))
+        }
+        ApiSessionEvent::SessionActivityObservation(evt) => agent_chunk(&format!(
+            "[{}] {}",
+            bytes_to_string(&evt.name),
+            bytes_to_string(&evt.payload)
+        )),
+        ApiSessionEvent::InvestigationVerdict(evt) => agent_chunk(&format!(
+            "[silence investigation] {} {}",
+            bytes_to_string(&evt.verdict),
+            bytes_to_string(&evt.mechanism)
+        )),
     };
 
     SessionNotification {
@@ -1269,6 +1299,18 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "text": bytes_to_string(&evt.text),
             "timestamp": evt.timestamp,
         }),
+        ApiSessionEvent::SessionAwaitingInputKind(evt) => json!({
+            "type": "session_awaiting_input_kind",
+            "request": bytes_to_string(&evt.request),
+            "kind": evt.kind,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::SessionActivityObservation(evt) => json!({
+            "type": "session_activity_observation",
+            "name": bytes_to_string(&evt.name),
+            "payload": bytes_to_string(&evt.payload),
+            "timestamp": evt.timestamp,
+        }),
         ApiSessionEvent::LoginRequired(evt) => json!({
             "type": "login_required",
             "request": bytes_to_string(&evt.request),
@@ -1287,6 +1329,34 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "from": evt.from,
             "to": evt.to,
             "by": bytes_to_string(&evt.by),
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::LlmTraffic(evt) => json!({
+            "type": "llm_traffic",
+            "exchangeId": bytes_to_string(&evt.exchange_id),
+            "part": bytes_to_string(&evt.part),
+            "chunkIndex": evt.chunk_index,
+            "chunkCount": evt.chunk_count,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::LlmTrafficCapReached(evt) => json!({
+            "type": "llm_traffic_cap_reached",
+            "capturedBytes": evt.captured_bytes,
+            "maxBytes": evt.max_bytes,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::ProxySilence(evt) => json!({
+            "type": "proxy_silence",
+            "incidentId": bytes_to_string(&evt.incident_id),
+            "state": bytes_to_string(&evt.state),
+            "class": bytes_to_string(&evt.class),
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::InvestigationVerdict(evt) => json!({
+            "type": "investigation_verdict",
+            "incidentId": bytes_to_string(&evt.incident_id),
+            "verdict": bytes_to_string(&evt.verdict),
+            "mechanism": bytes_to_string(&evt.mechanism),
             "timestamp": evt.timestamp,
         }),
     }

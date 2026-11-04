@@ -75,30 +75,209 @@ fn dump_terminal_state_bytes(state: &Rc<RefCell<TerminalState>>) -> Vec<u8> {
     out
 }
 
+/// The view `deps.ui_mode` starts on.
+fn initial_active_ui(ui_mode: AgentSessionUiMode) -> ActiveUi {
+    match ui_mode {
+        AgentSessionUiMode::SessionViewer => ActiveUi::Native,
+        AgentSessionUiMode::AgentActivity => ActiveUi::Activity,
+    }
+}
+
+/// What the co-owned native SessionViewer's grid starts from; `None` when the
+/// session has no native view, which makes the loop suppress the switch
+/// affordance and the toggle (the ACP suppression), so a structured-only
+/// session — a joined shared view (`ah session join` S3) — can never land on a
+/// permanently-empty terminal.
+///
+/// Having a structured event stream says nothing about this: a live follower
+/// (`ah session view`) has both a terminal and the session's events.
+///
+/// * A live follower's grid starts **empty**: the follower's backlog replays
+///   the session's terminal from its start, and a dump of the (blank)
+///   placeholder state would put a screenful of empty rows above it.
+/// * Otherwise the grid is seeded from the recorded terminal, so it shows real
+///   content the moment the user switches to it.
+fn native_terminal_seed(deps: &AgentSessionDependencies) -> Option<Vec<u8>> {
+    if !deps.has_native_view {
+        None
+    } else if deps.live_pty_rx.is_some() {
+        Some(Vec::new())
+    } else {
+        Some(dump_terminal_state_bytes(&deps.recording_terminal_state))
+    }
+}
+
+/// The terminal modes of the two views: the Agent Activity view uses the
+/// caller's `terminal_config` (the playback keeps native scrollback/selection,
+/// no alternate screen), the native SessionViewer takes over the alternate
+/// screen with mouse capture.
+fn viewer_terminal_configs(
+    terminal_config: &crate::terminal::TerminalConfig,
+) -> (
+    crate::terminal::TerminalConfig,
+    crate::terminal::TerminalConfig,
+) {
+    let native_config = crate::terminal::TerminalConfig {
+        alternate_screen: true,
+        mouse_capture: true,
+        bracketed_paste: terminal_config.bracketed_paste,
+        ..crate::terminal::TerminalConfig::minimal()
+    };
+    (native_config, terminal_config.clone())
+}
+
+/// The parts of [`AgentSessionDependencies`] the switchable session itself is
+/// built from — shared by the viewer loop and
+/// [`build_session_viewer_switchable`].
+struct ViewerSessionParts {
+    viewer_config: ViewerConfig,
+    native_terminal_seed: Option<Vec<u8>>,
+    initial_active: ActiveUi,
+    terminal_config: crate::terminal::TerminalConfig,
+    settings: crate::settings::Settings,
+    autocomplete: Option<Arc<crate::view_model::autocomplete::AutocompleteDependencies>>,
+    theme: Theme,
+    show_task_entry: bool,
+    session_id: Option<String>,
+    agent_display_name: Option<String>,
+    keystroke_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+    acp_agent_name: Option<String>,
+    shared_view_banner: Option<String>,
+}
+
+/// Build the switchable session the viewer loop drives: the native
+/// SessionViewer over a fresh vt100 grid (seeded as
+/// [`native_terminal_seed`] decided) and the Agent Activity model, with the
+/// session's identity and follower wiring applied. Returns the native grid
+/// too, for the follower's moment source.
+fn build_viewer_session(
+    parts: ViewerSessionParts,
+) -> (
+    crate::switchable::SwitchableSession,
+    Rc<RefCell<TerminalState>>,
+) {
+    let ViewerSessionParts {
+        viewer_config,
+        native_terminal_seed,
+        initial_active,
+        terminal_config,
+        settings,
+        autocomplete,
+        theme,
+        show_task_entry,
+        session_id,
+        agent_display_name,
+        keystroke_tx,
+        acp_agent_name,
+        shared_view_banner,
+    } = parts;
+    let (native_config, activity_config) = viewer_terminal_configs(&terminal_config);
+    let native_terminal_state = Rc::new(RefCell::new(TerminalState::new_with_scrollback(
+        viewer_config.terminal_rows,
+        viewer_config.terminal_cols,
+        viewer_config.scrollback.max(1000),
+    )));
+    // "Has a native view" ⇔ the caller supplied a seed (see
+    // `native_terminal_seed`); for those without one the switch affordance is
+    // suppressed and the toggle is inert (threaded into `SwitchableSession`).
+    let has_native_view = native_terminal_seed.is_some();
+    if let Some(seed) = native_terminal_seed {
+        native_terminal_state.borrow_mut().process_data(&seed);
+    }
+    let native_model = crate::viewer::build_session_viewer_view_model(
+        native_terminal_state.clone(),
+        &viewer_config,
+        autocomplete.clone(),
+        &theme,
+    );
+    let mut activity_model = build_agent_activity_view_model(
+        &viewer_config,
+        settings.clone(),
+        autocomplete,
+        theme.clone(),
+    );
+    // Configure task entry visibility based on show_task_entry flag
+    activity_model.set_show_task_entry(show_task_entry);
+    // Session-Sharing M12: bind the Share popup to this REST session id. Without
+    // it, `open_share` no-ops (the popup needs a session id to mint/list/revoke).
+    if let Some(session_id) = session_id.as_deref() {
+        activity_model.set_session_id(session_id);
+    }
+    // Follower-pane split mode from config (Session-Viewer-UI-Extensions M3).
+    let follower_split_mode = settings.default_split_mode();
+    let mut session = crate::switchable::SwitchableSession::new(
+        initial_active,
+        native_model,
+        activity_model,
+        native_config,
+        activity_config,
+        settings,
+        theme,
+        has_native_view,
+    );
+    session.set_follower_split_mode(follower_split_mode);
+    // Session-Sharing M12: when attached to a live in-process follower, wire the
+    // keystroke sink so keys typed on the native PTY-passthrough view are encoded
+    // and forwarded to the remote agent's PTY (interactive shared session).
+    if let Some(tx) = keystroke_tx {
+        session.set_keystroke_tx(tx);
+    }
+    // Name the session's agent in the Activity view's title and its footer
+    // switch affordance (e.g. " F4 Switch to Codex TUI "); falls back to
+    // "Native" when unknown.
+    session.set_agent_display_name(agent_display_name);
+    // For structured-only ACP sessions (no native view), name the bridged ACP
+    // agent in the passive footer label (e.g. " Codex (ACP) "). A no-op for
+    // record/replay sessions (`None`), which draw the switch affordance instead.
+    session.set_acp_agent_name(acp_agent_name);
+    // `ah session join` S3: a joined shared session (no native view) shows a
+    // passive read-only banner in the same footer slot as the ACP label. Reusing
+    // `set_acp_info_label` keeps it non-interactive (no hit zone) and mutually
+    // exclusive with the switch affordance (which `has_native_view = false`
+    // already suppresses). Set after `set_acp_agent_name` so it wins if both are
+    // somehow present (they never are in practice).
+    if let Some(banner) = shared_view_banner {
+        session.activity_mut().set_acp_info_label(banner);
+    }
+    (session, native_terminal_state)
+}
+
+/// The switchable session [`run_session_viewer`] drives for `deps`, built the
+/// same way but without touching the terminal or consuming `deps`' channels —
+/// for asserting on the launch paths' view state (the native grid, the
+/// switch, the Activity title) without a real terminal. Feed it the way the
+/// loop does (`feed_pty_bytes`, `feed_session_event`) and render it into a
+/// `TestBackend`.
+pub fn build_session_viewer_switchable(
+    deps: &AgentSessionDependencies,
+) -> crate::switchable::SwitchableSession {
+    build_viewer_session(ViewerSessionParts {
+        viewer_config: deps.viewer_config.clone(),
+        native_terminal_seed: native_terminal_seed(deps),
+        initial_active: initial_active_ui(deps.ui_mode),
+        terminal_config: deps.terminal_config.clone(),
+        settings: deps.settings.clone(),
+        autocomplete: deps.autocomplete.clone(),
+        theme: deps.theme.clone(),
+        show_task_entry: deps.show_task_entry,
+        session_id: deps.session_id.clone(),
+        agent_display_name: deps.agent_display_name.clone(),
+        keystroke_tx: deps.keystroke_tx.clone(),
+        // `run_session_viewer` never shows the passive ACP label.
+        acp_agent_name: None,
+        shared_view_banner: deps.shared_view_banner.clone(),
+    })
+    .0
+}
+
 /// Run an agent session UI. Session-Viewer-UI-Extensions M2 de-branches this
 /// dispatch: instead of choosing one of two loops for the whole session, it
 /// always runs the switchable loop and uses `deps.ui_mode` only to pick the
 /// *initial* active view. Both the native SessionViewer and the Agent Activity
 /// UI remain reachable at runtime via the F4 toggle / footer switch.
 pub async fn run_session_viewer(deps: AgentSessionDependencies) -> anyhow::Result<()> {
-    let initial_active = match deps.ui_mode {
-        AgentSessionUiMode::SessionViewer => ActiveUi::Native,
-        AgentSessionUiMode::AgentActivity => ActiveUi::Activity,
-    };
-    // Seed the co-owned native SessionViewer from the recorded terminal so it
-    // shows real content the moment the user switches to it.
-    //
-    // A joined **shared session** view (`ah session join` S3) has NO native
-    // PTY-passthrough view — its sole data source is the structured
-    // `SessionEvent` stream (`live_session_event_rx`). Passing `None` for the
-    // seed makes the loop compute `has_native_view = false`, which suppresses the
-    // switch affordance and makes the toggle inert (exactly the ACP suppression),
-    // so the grantee can never land on a permanently-empty native view.
-    let native_seed = if deps.live_session_event_rx.is_some() {
-        None
-    } else {
-        Some(dump_terminal_state_bytes(&deps.recording_terminal_state))
-    };
+    let initial_active = initial_active_ui(deps.ui_mode);
+    let native_seed = native_terminal_seed(&deps);
     run_agent_activity_loop(
         deps.viewer_config.clone(),
         deps.task_manager,
@@ -148,10 +327,14 @@ pub async fn run_session_viewer(deps: AgentSessionDependencies) -> anyhow::Resul
 /// with `session_id` set, so Ctrl+Alt+S mints / lists / revokes LIVE.
 ///
 /// `ui_mode: SessionViewer` makes the native view the initial active UI; the
-/// loop then seeds `native_terminal_seed = Some(<empty dump>)` so
-/// `has_native_view = true` and the F4 toggle / footer switch to the Agent
-/// Activity view stays reachable. Because the deps are built here, the launch
-/// path's Share-seam wiring is directly testable without driving the terminal.
+/// loop then starts the native grid empty (the follower backlog replays the
+/// terminal from its start) with `has_native_view = true`, so the F4 toggle /
+/// footer switch to the Agent Activity view stays reachable. The CLI adds the
+/// session's agent name (`agent_display_name`) and its structured event stream
+/// (`live_session_event_rx`) for the Activity view; the native view stays.
+/// Because the deps are built here, the launch path's wiring is directly
+/// testable without driving the terminal
+/// (`build_session_viewer_switchable`).
 #[allow(clippy::too_many_arguments)]
 pub fn build_follower_session_view_deps(
     share_api: Arc<dyn crate::view_model::share_modal::SessionShareApi>,
@@ -173,8 +356,11 @@ pub fn build_follower_session_view_deps(
         terminal_cols: 120,
         terminal_rows: 40,
         scrollback: 1_000_000,
-        gutter: crate::view_model::session_viewer_model::GutterConfig::default(),
-        is_replay_mode: true,
+        // A followed session is live, not a review of a finished recording:
+        // `LiveRecording` shows no task composer and keeps the newest output
+        // on screen (a review starts with the composer up, which suspends
+        // auto-follow and pins the viewport to the first row).
+        is_replay_mode: false,
     };
     let recording_terminal_state = Rc::new(RefCell::new(TerminalState::new_with_scrollback(
         viewer_config.terminal_rows,
@@ -216,10 +402,13 @@ pub fn build_follower_session_view_deps(
         // advertises it on attach.
         earliest_buffered_byte: 0,
         backlog_floor_rx: Some(backlog_floor_rx),
-        // The live-follower path renders the native PTY-passthrough view, not a
-        // structured shared-event stream.
+        // The caller attaches the session's structured event stream for the
+        // Agent Activity view (`ah session view` does, from its REST server).
         live_session_event_rx: None,
         shared_view_banner: None,
+        // The follower feeds the terminal; its events feed the Activity view
+        // alongside it.
+        has_native_view: true,
     }
 }
 
@@ -273,7 +462,6 @@ pub fn build_shared_view_session_deps(
         terminal_cols: 120,
         terminal_rows: 40,
         scrollback: 1_000_000,
-        gutter: crate::view_model::session_viewer_model::GutterConfig::default(),
         is_replay_mode: true,
     };
     // A shared view never feeds the native grid, but the loop still builds a
@@ -324,6 +512,8 @@ pub fn build_shared_view_session_deps(
         // The footer banner: passive "viewing …" for a read-only view, or the
         // interactive "driving …" / "suggesting …" label for a composer join.
         shared_view_banner: Some(banner),
+        // A joined shared view is structured-only: no terminal, no switch.
+        has_native_view: false,
     }
 }
 
@@ -561,6 +751,9 @@ pub fn run_agent_activity_on_thread(params: AgentActivityParams) -> anyhow::Resu
 }
 
 /// Build a fresh Agent Activity view model using the DI-provided viewer settings.
+///
+/// The title starts empty: it names the session's agent once one is known
+/// (`SwitchableSession::set_agent_display_name`), never a placeholder.
 pub fn build_agent_activity_view_model(
     viewer_config: &ViewerConfig,
     settings: crate::settings::Settings,
@@ -568,7 +761,7 @@ pub fn build_agent_activity_view_model(
     theme: Theme,
 ) -> AgentSessionViewModel {
     AgentSessionViewModel::new(
-        "mock-agent session",
+        "",
         Vec::new(),
         viewer_config.terminal_rows.saturating_sub(4) as usize,
         settings,
@@ -650,23 +843,14 @@ fn run_agent_activity_loop_sync(
 ) -> anyhow::Result<()> {
     use crate::switchable::{
         ActiveUi, CrosstermModeSwitch, NativeKeyOutcome, SwitchKeyOutcome, SwitchMouseOutcome,
-        SwitchableSession,
     };
 
-    // The two UIs may want different terminal modes. The Agent Activity playback
-    // keeps native scrollback/selection (no alternate screen), while the native
-    // SessionViewer takes over the alternate screen with mouse capture. Set up
-    // the terminal for whichever view starts active.
-    let activity_config = terminal_config.clone();
-    let native_config = crate::terminal::TerminalConfig {
-        alternate_screen: true,
-        mouse_capture: true,
-        bracketed_paste: terminal_config.bracketed_paste,
-        ..crate::terminal::TerminalConfig::minimal()
-    };
+    // The two UIs may want different terminal modes (`viewer_terminal_configs`).
+    // Set up the terminal for whichever view starts active.
+    let (native_config, activity_config) = viewer_terminal_configs(&terminal_config);
     let initial_config = match initial_active {
-        ActiveUi::Native => native_config.clone(),
-        ActiveUi::Activity => activity_config.clone(),
+        ActiveUi::Native => native_config,
+        ActiveUi::Activity => activity_config,
     };
     crate::terminal::setup_terminal(initial_config)
         .map_err(|e| anyhow::anyhow!("failed to setup terminal: {e}"))?;
@@ -677,90 +861,29 @@ fn run_agent_activity_loop_sync(
     let mut terminal = ManuallyDrop::new(Terminal::new(backend)?);
     let mut switch = CrosstermModeSwitch;
 
-    // Build the native SessionViewer model over a fresh vt100 grid, seeded from
-    // the recorded terminal dump when available (M2 co-ownership). The Agent
-    // Activity model is built as before.
-    let native_terminal_state = Rc::new(RefCell::new(TerminalState::new_with_scrollback(
-        viewer_config.terminal_rows,
-        viewer_config.terminal_cols,
-        viewer_config.scrollback.max(1000),
-    )));
-    // "Has a native view" ⇔ the caller supplied a recorded terminal seed. The
-    // record/replay path always dumps the recorded terminal (`Some(..)`), so the
-    // native SessionViewer shows real content and the runtime switch is offered.
-    // The ACP interactive path passes `None` and never feeds the native view, so
-    // it would be permanently empty — for those sessions the switch affordance is
-    // suppressed and the toggle is inert (threaded into `SwitchableSession` below).
-    let has_native_view = native_terminal_seed.is_some();
-    if let Some(seed) = native_terminal_seed {
-        native_terminal_state.borrow_mut().process_data(&seed);
-    }
-    // Session-Sharing M14: keep a handle to the live passthrough grid so a
-    // follower's `RpcMomentSource` can reconcile live-observed markers with the
-    // RPC-sourced moment index below.
-    let native_terminal_state_for_moments = native_terminal_state.clone();
-    let native_model = crate::viewer::build_session_viewer_view_model(
-        native_terminal_state,
-        &viewer_config,
-        autocomplete.clone(),
-        &theme,
-    );
-
-    let mut activity_model = build_agent_activity_view_model(
-        &viewer_config,
-        settings.clone(),
-        autocomplete,
-        theme.clone(),
-    );
-
-    // Configure task entry visibility based on show_task_entry flag
-    activity_model.set_show_task_entry(show_task_entry);
-
-    // Session-Sharing M12: bind the Share popup to this REST session id. Without
-    // it, `open_share` no-ops (the popup needs a session id to mint/list/revoke).
-    if let Some(session_id) = session_id.as_deref() {
-        activity_model.set_session_id(session_id);
-    }
-
-    // Follower-pane split mode from config (Session-Viewer-UI-Extensions M3).
-    let follower_split_mode = settings.default_split_mode();
     // Snapshot the settings for the M5 click-to-open configuration below, before
     // `settings` is moved into the switchable session.
     let session_settings = settings.clone();
-
-    let mut session = SwitchableSession::new(
-        initial_active,
-        native_model,
-        activity_model,
-        native_config,
-        activity_config,
-        settings,
-        theme.clone(),
-        has_native_view,
-    );
-    session.set_follower_split_mode(follower_split_mode);
-    // Session-Sharing M12: when attached to a live in-process follower, wire the
-    // keystroke sink so keys typed on the native PTY-passthrough view are encoded
-    // and forwarded to the remote agent's PTY (interactive shared session).
-    if let Some(tx) = keystroke_tx {
-        session.set_keystroke_tx(tx);
-    }
-    // Name the destination TUI in the Activity view's footer switch affordance
-    // (e.g. " F4 Switch to Codex TUI "); falls back to "Native" when unknown.
-    session.set_agent_display_name(agent_display_name);
-    // For structured-only ACP sessions (no native view), name the bridged ACP
-    // agent in the passive footer label (e.g. " Codex (ACP) "). A no-op for
-    // record/replay sessions (`None`), which draw the switch affordance instead.
-    session.set_acp_agent_name(acp_agent_name);
-    // `ah session join` S3: a joined shared session (no native view) shows a
-    // passive read-only banner in the same footer slot as the ACP label. Reusing
-    // `set_acp_info_label` keeps it non-interactive (no hit zone) and mutually
-    // exclusive with the switch affordance (which `has_native_view = false`
-    // already suppresses). Set after `set_acp_agent_name` so it wins if both are
-    // somehow present (they never are in practice).
-    if let Some(banner) = shared_view_banner {
-        session.activity_mut().set_acp_info_label(banner);
-    }
+    // Both views over the co-owned models (M2), the native grid seeded from the
+    // recorded terminal when there is one. Session-Sharing M14: keep a handle to
+    // the live passthrough grid so a follower's `RpcMomentSource` can reconcile
+    // live-observed markers with the RPC-sourced moment index below.
+    let (mut session, native_terminal_state_for_moments) =
+        build_viewer_session(ViewerSessionParts {
+            viewer_config,
+            native_terminal_seed,
+            initial_active,
+            terminal_config,
+            settings,
+            autocomplete,
+            theme,
+            show_task_entry,
+            session_id: session_id.clone(),
+            agent_display_name,
+            keystroke_tx,
+            acp_agent_name,
+            shared_view_banner,
+        });
 
     // Session-Sharing M14: over a follower, back the native viewer's
     // snapshot-moment scrubbing with the M13 moment-index RPC (reconciled with
@@ -1109,7 +1232,24 @@ fn run_agent_activity_loop_sync(
         // whenever it becomes visible again.
         if needs_redraw {
             needs_redraw = false;
+            // A switch between the alternate and the primary screen lands on a
+            // screen that still shows what it showed before, while ratatui's
+            // previous frame is the one drawn on the other screen; clearing makes
+            // the next frame draw every cell instead of only the ones that differ
+            // (otherwise shared glyphs are left out: `Switch to Na ive TUI`).
+            if session.take_screen_switched() {
+                terminal.clear()?;
+            }
             session.render(&mut *terminal)?;
+            // The cursor ratatui does not draw: a hidden one's cell and the
+            // shape (`specs/ah-agent-record.md` §6.0.6 CUR-AREQ5).
+            let suffix = session.cursor_frame_suffix();
+            if !suffix.is_empty() {
+                use std::io::Write as _;
+                let backend = terminal.backend_mut();
+                backend.write_all(&suffix)?;
+                backend.flush()?;
+            }
         }
 
         chan::select_biased! {

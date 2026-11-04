@@ -15,17 +15,32 @@ use std::path::Path;
 
 use crate::ahr_events::*;
 
-/// AHR file reader that decompresses blocks and yields records
-pub struct AhrReader {
-    file: BufReader<File>,
+/// AHR reader that decompresses blocks and yields records.
+///
+/// Generic over the byte source `R`. The default `BufReader<File>` is the
+/// legacy file reader ([`AhrReader::new`]); the SDS4 sealed-recording path
+/// ([`crate::recording_seal::open_recording`]) decrypts an `AHRE` envelope in
+/// memory and hands the inner `AHRC` stream back as `AhrReader<Cursor<Vec<u8>>>`,
+/// so every reader method below is shared by both.
+pub struct AhrReader<R = BufReader<File>> {
+    file: R,
 }
 
-impl AhrReader {
+impl AhrReader<BufReader<File>> {
     /// Create a new AHR reader for the given file path
     pub fn new<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         let file = File::open(path)?;
         let file = BufReader::new(file);
         Ok(Self { file })
+    }
+}
+
+impl<R: Read> AhrReader<R> {
+    /// Create an AHR reader over an arbitrary byte source already positioned at
+    /// the start of an `AHRC` block stream (e.g. an in-memory `Cursor` of an
+    /// unsealed recording). Legacy file reads use [`AhrReader::new`].
+    pub fn from_reader(reader: R) -> Self {
+        Self { file: reader }
     }
 
     /// Read all timeline events from the AHR file in physical file order.

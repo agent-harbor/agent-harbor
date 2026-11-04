@@ -290,6 +290,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn identical_schemas_verify() {
         let dir = tempfile::tempdir().unwrap();
         let path = temp_schema_path(&dir);
@@ -306,6 +307,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn key_order_is_not_a_difference() {
         let dir = tempfile::tempdir().unwrap();
         let path = temp_schema_path(&dir);
@@ -322,6 +324,7 @@ mod tests {
     /// The regression this module exists for: a corrupted checked-in file must
     /// FAIL rather than be silently overwritten.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_corrupted_expected_file_fails_and_is_left_alone() {
         let dir = tempfile::tempdir().unwrap();
         let path = temp_schema_path(&dir);
@@ -352,6 +355,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn unparseable_expected_file_names_the_repair_command() {
         let dir = tempfile::tempdir().unwrap();
         let path = temp_schema_path(&dir);
@@ -364,6 +368,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_missing_file_inside_a_checkout_fails() {
         let dir = tempfile::tempdir().unwrap();
         let path = temp_schema_path(&dir);
@@ -376,6 +381,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_missing_specs_directory_is_a_vendored_build_and_is_skipped() {
         let dir = tempfile::tempdir().unwrap();
         let path = temp_schema_path(&dir);
@@ -388,6 +394,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn differences_are_reported_as_json_pointers() {
         let expected = json!({"properties": {"ui": {"type": "string"}}});
         let generated = json!({"properties": {"ui": {"type": "integer"}, "new": {}}});
@@ -405,6 +412,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_removed_property_is_reported() {
         let expected = json!({"properties": {"legacy": {"type": "string"}}});
         let generated = json!({"properties": {}});
@@ -417,6 +425,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pointer_escaping_follows_rfc_6901() {
         let expected = json!({"a/b": 1, "c~d": 1});
         let generated = json!({"a/b": 2, "c~d": 2});
@@ -426,6 +435,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn difference_reporting_is_bounded() {
         let expected: Value = (0..200)
             .map(|i| (i.to_string(), json!(i)))
@@ -441,6 +451,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn long_values_are_truncated_in_diff_lines() {
         let long = "x".repeat(500);
         let diffs = describe_differences(&json!({"k": long}), &json!({"k": "short"}));
@@ -452,6 +463,7 @@ mod tests {
     /// The bytes on disk are what the gate compares against, so the renderer's
     /// exact output format is part of the contract.
     #[test]
+    #[serial_test::parallel(env)]
     fn render_matches_the_committed_byte_format() {
         let rendered = render(&canonicalize_json(json!({"b": 1, "a": 2})));
         assert_eq!(rendered, "{\n  \"a\": 2,\n  \"b\": 1\n}");
@@ -465,6 +477,7 @@ mod tests {
     /// the renderer or to `canonicalize_json` cannot quietly make every
     /// developer's next build fail.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_committed_artifact_is_in_the_canonical_byte_format() {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()

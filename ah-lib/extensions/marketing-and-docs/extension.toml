@@ -1,0 +1,107 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# extension.toml - the built-in `marketing-and-docs` Workspace Template.
+#
+# One Growth / Docs lead governing positioning, competitor matrices, public
+# documentation, the marketing website, `llms.txt` validation and social
+# drafts, under the `publication.approve` consent gate of the
+# marketing-operations skill (specs/Workspace-Templates.md, "The Six Built-In
+# Workspace Templates"). `recommended_connectors` ids are catalog ids of
+# specs/Department-SaaS-Connectors.md.
+name = "marketing-and-docs"
+version = "1.0.0"
+title = "Marketing and Docs Department"
+description = "One growth and docs lead owning positioning, competitive intelligence, public documentation, and SEO/GEO with every outward action gated on publication approval."
+readme = "README.md"
+categories = ["workspace-template"]
+
+[workspace_template]
+autonomy_mode = "department-owner"
+enabled_practices = [
+  "spec-driven-development",
+  "workspace-coordinator",
+  "spec-index-agent",
+  "marketing-operations",
+]
+recommended_connectors = [
+  "hubspot-crm",
+  "google-analytics-search-console",
+  "cms-social-publisher",
+]
+
+[[workspace_template.directories]]
+path = "specs/Marketing"
+readme = """
+# specs/Marketing
+
+Product positioning, personas, messaging, and the marketing knowledge base that direct every campaign.
+"""
+
+[[workspace_template.directories]]
+path = "departments/marketing/battlecards"
+readme = """
+# departments/marketing/battlecards
+
+Competitor battlecards and the competitor matrix, refreshed on a schedule.
+"""
+
+[[workspace_template.directories]]
+path = "departments/marketing/campaigns"
+readme = """
+# departments/marketing/campaigns
+
+Campaign briefs, publication schedules, and post-publication outcome notes.
+"""
+
+[[workspace_template.directories]]
+path = "departments/marketing/outbox"
+readme = """
+# departments/marketing/outbox
+
+Drafts of outward-facing content. Nothing leaves this directory without publication approval from the marketing owner.
+"""
+
+[[workspace_template.roles]]
+id = "marketing_owner"
+title = "Marketing & Docs Owner (Growth / Docs Lead)"
+department = "marketing"
+grants = [
+  "publication.approve",
+  "task.create",
+  "task.steer",
+  "requirements.change",
+]
+
+[workspace_template.escalation]
+default = ["marketing_owner"]
+"publication.approve" = ["marketing_owner"]
+"task.create" = ["marketing_owner"]
+"task.steer" = ["marketing_owner"]
+"requirements.change" = ["marketing_owner"]
+
+[[workspace_template.schedules]]
+id = "daily-channel-monitor-and-draft"
+title = "Daily Channel Monitor and Draft"
+department = "marketing"
+cron = "0 7 * * *"
+target = "@fleet-manager"
+owner_role = "marketing_owner"
+prompt = "Monitor the configured channels, competitor blogs, and search terms; draft responses and posts into departments/marketing/outbox/; hold every outward-facing draft at the publication.approve gate for the owner."
+
+[[workspace_template.schedules]]
+id = "weekly-seo-geo-llms-audit"
+title = "Weekly SEO/GEO and llms.txt Audit"
+department = "marketing"
+cron = "0 9 * * 2"
+target = "@fleet-manager"
+owner_role = "marketing_owner"
+prompt = "Audit search and generative-engine visibility, validate llms.txt and llms-full.txt against the published documentation, and record findings and proposed fixes under departments/marketing/campaigns/."
+
+[[workspace_template.schedules]]
+id = "competitor-matrix-refresh"
+title = "Competitor Matrix Refresh"
+department = "marketing"
+cron = "0 6 * * 4"
+target = "@fleet-manager"
+owner_role = "marketing_owner"
+prompt = "Re-verify every claim in the competitor matrix and battlecards against current public sources, update departments/marketing/battlecards/, and cite the source of each change."

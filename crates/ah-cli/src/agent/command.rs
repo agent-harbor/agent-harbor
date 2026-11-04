@@ -820,9 +820,9 @@ impl MessageArgs {
     pub async fn run(&self) -> Result<()> {
         let ctx = SessionContext::from_env()?;
         let parent_socket = crate::supervisor_notify::endpoint_from_env().filter(|_| {
-            std::env::var("AH_SUPERVISOR_SESSION_ID").ok().is_none_or(|parent| {
-                self.recipient.strip_prefix("id:").unwrap_or(&self.recipient) == parent
-            })
+            std::env::var(crate::session_progress::ENV_PARENT_SESSION_ID).ok().is_none_or(
+                |parent| self.recipient.strip_prefix("id:").unwrap_or(&self.recipient) == parent,
+            )
         });
         let outcome = if let Some(socket) = parent_socket {
             crate::supervisor_message::send(&socket, self, &ctx).await?

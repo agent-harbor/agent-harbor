@@ -99,7 +99,7 @@ use ah_account_limits::{
     CollectorOutcome, CollectorRank, CredentialFacts, Freshness, IntervalBounds, LimitSource,
     ObservationId, SignedInState, WindowValues, classify_freshness,
     exercise::{ExerciseOutcome, compare},
-    exponential_backoff_ms, next_collection,
+    exponential_backoff_ms, is_five_hour_limit_marker, next_collection,
     schedule::{DRIFT_BACKOFF_MS, HOST_CALLS_PER_MINUTE, MINUTE_MS},
 };
 use ah_config_types::account_limits::{AccountLimitsCollectorKind, AccountLimitsSettings};
@@ -133,6 +133,18 @@ const MAX_CREDENTIAL_FILES: usize = 512;
 pub trait SchedulerClock: Send + Sync {
     /// Now.
     fn now_ms(&self) -> i64;
+
+    /// Wait until this clock reads `at_ms` (milestone AL44: a manual
+    /// refresh waiting for a slot of the per-host cap). The default sleeps
+    /// on the runtime's timer; a clock that is not the wall clock moves
+    /// itself instead ([`ManualClock`]).
+    fn wait_until(
+        &self,
+        at_ms: i64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        let delay_ms = u64::try_from(at_ms.saturating_sub(self.now_ms())).unwrap_or(0);
+        Box::pin(tokio::time::sleep(Duration::from_millis(delay_ms)))
+    }
 }
 
 /// The system clock.
@@ -170,6 +182,16 @@ impl ManualClock {
 impl SchedulerClock for ManualClock {
     fn now_ms(&self) -> i64 {
         self.0.load(Ordering::SeqCst)
+    }
+
+    /// Moves the clock to `at_ms` (never back) rather than sleeping, so a
+    /// test of a wait does not wait.
+    fn wait_until(
+        &self,
+        at_ms: i64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        self.0.fetch_max(at_ms, Ordering::SeqCst);
+        Box::pin(tokio::task::yield_now())
     }
 }
 
@@ -703,6 +725,180 @@ pub enum RefreshActivity {
         /// When it ended, Unix ms.
         now_ms: i64,
     },
+    /// A turn that called at least one path ended, and the account's
+    /// [`LastRefresh`] (and, when the turn fell back, its last fallback)
+    /// changed (milestone AL26; spec § "The fallback chain of an active
+    /// refresh", "The record of a refresh"). Sent after the `Finished` of
+    /// the turn's last run.
+    Recorded {
+        /// The turn's record.
+        last_refresh: LastRefresh,
+        /// The account's most recent refresh that fell back (this one, when
+        /// it did), if any.
+        last_fallback: Option<LastRefresh>,
+    },
+}
+
+/// One path of an account's refresh turn (milestone AL26).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefreshAttempt {
+    /// The collector.
+    pub collector: &'static str,
+    /// The source its readings carry (`provider_api`, `browser_page`,
+    /// `agent_output`, or `proxy_header` for the probe).
+    pub source: LimitSource,
+    /// The outcome: of the call, or, for a path passed over, of its last
+    /// run (a [`CollectorOutcome`] spelling).
+    pub outcome: &'static str,
+    /// The call's error code ([`CollectError::code`], a fixed identifier
+    /// such as `status_5xx`), or the stored one of a path passed over.
+    pub error_code: Option<String>,
+    /// `false` for a path passed over because its last run failed and it is
+    /// still backing off or stopped.
+    pub called: bool,
+}
+
+/// The record of an account's refresh turn (milestone AL26; spec § "The
+/// fallback chain of an active refresh", "The record of a refresh"): which
+/// paths it tried, in order, and which one served. Identifiers, outcomes
+/// and counts only: never a value read from a provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastRefresh {
+    /// The account.
+    pub account_id: String,
+    /// What started the turn.
+    pub trigger: RefreshTrigger,
+    /// When it ended, Unix ms (the scheduler's clock).
+    pub finished_at_ms: i64,
+    /// The paths passed over, then the paths called, in order.
+    pub attempts: Vec<RefreshAttempt>,
+    /// The path that served the account (outcome `ok`), if one did.
+    pub served_by: Option<&'static str>,
+    /// Windows recorded.
+    pub windows: usize,
+}
+
+impl LastRefresh {
+    /// The attempt that served the account, if any.
+    pub fn served(&self) -> Option<&RefreshAttempt> {
+        self.served_by.and_then(|collector| {
+            self.attempts
+                .iter()
+                .find(|attempt| attempt.called && attempt.collector == collector)
+        })
+    }
+
+    /// `ok` when a path served, otherwise the outcome of the last path
+    /// called.
+    pub fn outcome(&self) -> &'static str {
+        if self.served_by.is_some() {
+            return CollectorOutcome::Ok.as_str();
+        }
+        self.attempts
+            .iter()
+            .rev()
+            .find(|attempt| attempt.called)
+            .map_or("cancelled", |attempt| attempt.outcome)
+    }
+
+    /// Whether a path ran after another path of the chain failed, could not
+    /// serve the account, or was passed over.
+    pub fn fell_back(&self) -> bool {
+        self.attempts
+            .iter()
+            .rposition(|attempt| attempt.called)
+            .is_some_and(|last| last > 0)
+    }
+
+    /// The first attempt, the primary path's, when the turn fell back: what
+    /// the fallback was taken for.
+    pub fn fallback_cause(&self) -> Option<&RefreshAttempt> {
+        self.fell_back().then(|| self.attempts.first()).flatten()
+    }
+}
+
+/// Whether `outcome` (with the stored `error_code`) is a **failure** of the
+/// path, as opposed to a path that could not serve the account (spec § "The
+/// fallback chain of an active refresh", "Breakage reports of a fallback
+/// taken"): a drift, a throttle, a refused credential, or a transport
+/// failure that is not an expired access token.
+pub fn is_path_failure(outcome: &str, error_code: Option<&str>) -> bool {
+    match outcome {
+        "drift" | "throttled" | "invalid" => true,
+        "error" => error_code != Some(CollectError::CredentialExpiredAwaitingAgentRefresh.code()),
+        _ => false,
+    }
+}
+
+/// The record a turn builds as it walks its paths (milestone AL26).
+struct TurnLog {
+    trigger: RefreshTrigger,
+    attempts: Vec<RefreshAttempt>,
+    served_by: Option<&'static str>,
+    windows: usize,
+}
+
+impl TurnLog {
+    fn new(trigger: RefreshTrigger) -> Self {
+        Self {
+            trigger,
+            attempts: Vec::new(),
+            served_by: None,
+            windows: 0,
+        }
+    }
+
+    /// A path the turn passed over: noted only when its last run failed (or
+    /// it is stopped on a refused credential or a sign-out), not when its
+    /// own pacing or `auto-refresh-after` merely holds it back after a
+    /// success.
+    fn passed_over(
+        &mut self,
+        collector: &dyn AccountLimitCollector,
+        state: Option<&CollectorStateRow>,
+    ) {
+        let Some(row) = state else { return };
+        let Some(outcome) = row.last_outcome else {
+            return;
+        };
+        if !(is_path_failure(outcome.as_str(), row.last_error_code.as_deref())
+            || outcome == CollectorOutcome::SignedOut)
+        {
+            return;
+        }
+        self.attempts.push(RefreshAttempt {
+            collector: collector.id().as_str(),
+            source: collector.rank().source(),
+            outcome: outcome.as_str(),
+            error_code: row.last_error_code.clone(),
+            called: false,
+        });
+    }
+
+    /// A path the turn called.
+    fn called(
+        &mut self,
+        collector: &dyn AccountLimitCollector,
+        outcome: CollectorOutcome,
+        windows: usize,
+        error_code: Option<&'static str>,
+    ) {
+        if outcome == CollectorOutcome::Ok && self.served_by.is_none() {
+            self.served_by = Some(collector.id().as_str());
+        }
+        self.windows += windows;
+        self.attempts.push(RefreshAttempt {
+            collector: collector.id().as_str(),
+            source: collector.rank().source(),
+            outcome: outcome.as_str(),
+            error_code: error_code.map(str::to_string),
+            called: true,
+        });
+    }
+
+    fn called_any(&self) -> bool {
+        self.attempts.iter().any(|attempt| attempt.called)
+    }
 }
 
 /// Why a manual refresh made no call.
@@ -895,6 +1091,12 @@ struct Memory {
     probe_runs: VecDeque<i64>,
     /// The refreshes running now, by run id (milestone AL25).
     in_flight: HashMap<u64, InFlightRefresh>,
+    /// Each account's last refresh turn that called a path (milestone
+    /// AL26). A restart forgets it.
+    last_refresh: HashMap<String, LastRefresh>,
+    /// Each account's most recent refresh turn that fell back (milestone
+    /// AL26). A restart forgets it.
+    last_fallback: HashMap<String, LastRefresh>,
 }
 
 /// The primary collector's successful reading a fallback exercise compares
@@ -945,6 +1147,16 @@ impl RunMode<'_> {
             RunMode::Exercise(_) => None,
         }
     }
+
+    /// Whether the run belongs to an active refresh (milestone AL26; spec
+    /// § "The fallback chain of an active refresh"): a stale turn or an
+    /// operator's refresh, on which a path that **failed** (a transport
+    /// failure, a throttle, a drift) also passes the turn to the next path.
+    /// A scheduled turn keeps AL10's rule (only a path that could not serve
+    /// passes it on), and an exercise is no turn of its own.
+    fn walks_chain(self) -> bool {
+        matches!(self, RunMode::Manual | RunMode::Stale)
+    }
 }
 
 /// What an account's stale turn did (milestone AL25).
@@ -959,8 +1171,10 @@ struct StaleTurn {
 /// What [`AccountLimitsScheduler::run_collector`] decided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CallResult {
-    /// The collector was called.
-    Called(CollectorOutcome, usize, bool),
+    /// The collector was called: its outcome, the windows recorded, whether
+    /// the turn may pass to the next path, and the failure's error code
+    /// ([`CollectError::code`]) when it failed.
+    Called(CollectorOutcome, usize, bool, Option<&'static str>),
     /// Rule 5 skipped it.
     SkippedFresh,
     /// The host cap deferred it.
@@ -1066,6 +1280,12 @@ impl AccountLimitsScheduler {
     /// clock.
     pub fn now_ms(&self) -> i64 {
         self.deps.clock.now_ms()
+    }
+
+    /// Wait until the scheduler's clock reads `at_ms` (a manual refresh
+    /// waiting for a slot of the per-host cap; milestone AL44).
+    pub async fn wait_until(&self, at_ms: i64) {
+        self.deps.clock.wait_until(at_ms).await;
     }
 
     /// The refreshes running now, oldest first (milestone AL25): what REST
@@ -1292,22 +1512,42 @@ impl AccountLimitsScheduler {
             .cloned()
     }
 
-    /// The account's active paths, cheapest first (spec § "Staleness-triggered
-    /// refresh and the setup-token probe", "Active paths"): the collectors
-    /// this device may run that support the account, then the probe when it
-    /// supports it. The chain a later milestone (AL-FALLBACK-TELEMETRY)
-    /// extends.
+    /// The position of a collector rank in an active refresh's chain (spec
+    /// § "The fallback chain of an active refresh"): the quota-free usage
+    /// API, then the provider's usage page, then the agent's usage screen,
+    /// then the setup-token probe, which spends quota and so comes last. The
+    /// browser page precedes the agent screen here (the operator's
+    /// expanded-collection design), unlike the rank order a scheduled turn
+    /// and the fallback exercise walk.
+    fn chain_position(rank: CollectorRank) -> u8 {
+        match rank {
+            CollectorRank::ProviderApi => 0,
+            CollectorRank::BrowserPage => 1,
+            CollectorRank::AgentScreen => 2,
+            CollectorRank::QuotaProbe => 3,
+            // Never scheduled; listed last for completeness.
+            CollectorRank::Passive | CollectorRank::AgentOutput => 4,
+        }
+    }
+
+    /// The account's active paths in chain order (spec § "The fallback
+    /// chain of an active refresh"; milestone AL25's hook, extended by
+    /// AL26): the collectors this device may run that support the account,
+    /// then the probe when it supports it.
     fn active_paths(
         account: &ScheduledAccount,
         collectors: &[Arc<dyn AccountLimitCollector>],
         probe: Option<&Arc<dyn AccountLimitCollector>>,
     ) -> Vec<Arc<dyn AccountLimitCollector>> {
-        collectors
+        let mut paths: Vec<Arc<dyn AccountLimitCollector>> = collectors
             .iter()
             .chain(probe)
             .filter(|collector| collector.supports(&account.account))
             .cloned()
-            .collect()
+            .collect();
+        // Stable: within one position the incoming (rank, id) order stays.
+        paths.sort_by_key(|collector| Self::chain_position(collector.rank()));
+        paths
     }
 
     /// The shortest expected interval among the account's collector states
@@ -1345,12 +1585,14 @@ impl AccountLimitsScheduler {
     }
 
     /// The account's stale turn (milestone AL25; spec § "Staleness-triggered
-    /// refresh and the setup-token probe"). When its reading is stale, walk
-    /// its active paths cheapest first: a path runs when its standing allows
-    /// a call and its last attempt is at least `auto-refresh-after` old; a
-    /// path that served the account, or the per-host cap, ends the turn; one
-    /// that could not serve it passes the turn on. The probe runs only within
-    /// its unattended bounds ([`Self::unattended_probe_allowed`]).
+    /// refresh and the setup-token probe", and § "The fallback chain of an
+    /// active refresh", milestone AL26). When its reading is stale, walk its
+    /// active paths in chain order: a path runs when its standing allows a
+    /// call and its last attempt is at least `auto-refresh-after` old; a path
+    /// that served the account, or the per-host cap, ends the turn; one that
+    /// could not serve it, or failed, passes the turn on. The probe runs only
+    /// within its unattended bounds ([`Self::unattended_probe_allowed`]). A
+    /// turn that called a path is recorded ([`Self::record_turn`]).
     async fn stale_turn(
         &self,
         account: &ScheduledAccount,
@@ -1371,11 +1613,12 @@ impl AccountLimitsScheduler {
         if !Self::stale_reading(&windows, now_ms, after_ms, expected) {
             return turn;
         }
+        let mut log = TurnLog::new(RefreshTrigger::Stale);
         for collector in paths {
             let is_probe = collector.rank() == CollectorRank::QuotaProbe;
             let now_ms = self.deps.clock.now_ms();
             let Ok(state) = self.collector_state(account, collector.as_ref()).await else {
-                return turn;
+                break;
             };
             match self.standing(
                 account,
@@ -1384,7 +1627,10 @@ impl AccountLimitsScheduler {
                 now_ms,
                 settings,
             ) {
-                Standing::Stopped(_) | Standing::BackingOff(_) => continue,
+                Standing::Stopped(_) | Standing::BackingOff(_) => {
+                    log.passed_over(collector.as_ref(), state.as_ref());
+                    continue;
+                }
                 Standing::Due | Standing::NotDue | Standing::CannotServe => {}
             }
             // A path this trigger (or anything else) tried for the account
@@ -1395,6 +1641,7 @@ impl AccountLimitsScheduler {
                 .and_then(|row| row.last_attempt_at_ms)
                 .is_some_and(|last| now_ms.saturating_sub(last) < after_ms)
             {
+                log.passed_over(collector.as_ref(), state.as_ref());
                 continue;
             }
             if is_probe && !self.unattended_probe_allowed(account, &windows, settings, now_ms) {
@@ -1418,18 +1665,87 @@ impl AccountLimitsScheduler {
                 }
             }
             match result {
-                CallResult::Called(_, _, can_fall_back) => {
+                CallResult::Called(outcome, windows, can_fall_back, error_code) => {
                     turn.calls += 1;
                     turn.probes += usize::from(is_probe);
+                    log.called(collector.as_ref(), outcome, windows, error_code);
                     if !can_fall_back {
-                        return turn;
+                        break;
                     }
                 }
-                CallResult::Deferred(_) | CallResult::SkippedFresh => return turn,
+                CallResult::Deferred(_) | CallResult::SkippedFresh => break,
                 CallResult::Spaced(_) => {}
             }
         }
+        self.record_turn(&account.account, log);
         turn
+    }
+
+    /// Keep `log`, the record of a turn of `account`, as its last refresh
+    /// (and, when it fell back, its last fallback), announce it on the
+    /// activity stream, and hand a fallback the primary's failure caused to
+    /// the breakage reporting (milestone AL26; spec § "The fallback chain of
+    /// an active refresh"). A turn that called no path changes nothing.
+    fn record_turn(&self, account: &AccountRef, log: TurnLog) {
+        if !log.called_any() {
+            return;
+        }
+        let record = LastRefresh {
+            account_id: account.account_id.clone(),
+            trigger: log.trigger,
+            finished_at_ms: self.deps.clock.now_ms(),
+            attempts: log.attempts,
+            served_by: log.served_by,
+            windows: log.windows,
+        };
+        let fell_back = record.fell_back();
+        let last_fallback = {
+            let mut memory = self.memory.lock().unwrap_or_else(|poison| poison.into_inner());
+            memory.last_refresh.insert(record.account_id.clone(), record.clone());
+            if fell_back {
+                memory.last_fallback.insert(record.account_id.clone(), record.clone());
+            }
+            memory.last_fallback.get(&record.account_id).cloned()
+        };
+        if fell_back {
+            // Identifiers only: never the account id (the operator's own
+            // name for a login), a value or a message.
+            let cause = record.fallback_cause();
+            debug!(
+                trigger = record.trigger.as_str(),
+                primary = cause.map(|cause| cause.collector),
+                primary_outcome = cause.map(|cause| cause.outcome),
+                served_by = record.served_by,
+                "account limits: a refresh fell back"
+            );
+            if let (Some(breakage), Some(cause)) = (&self.breakage, record.fallback_cause()) {
+                if is_path_failure(cause.outcome, cause.error_code.as_deref()) {
+                    breakage.observe_fallback_taken(&record);
+                }
+            }
+        }
+        // No subscriber is not an error.
+        let _ = self.activity.send(RefreshActivity::Recorded {
+            last_refresh: record,
+            last_fallback,
+        });
+    }
+
+    /// The last refresh of every account that has one, and its last
+    /// fallback (milestone AL26): what REST serves as each account's
+    /// `last_refresh` and `last_fallback`. A restart forgets both.
+    pub fn refresh_records(&self) -> HashMap<String, (LastRefresh, Option<LastRefresh>)> {
+        let memory = self.memory.lock().unwrap_or_else(|poison| poison.into_inner());
+        memory
+            .last_refresh
+            .iter()
+            .map(|(account_id, last)| {
+                (
+                    account_id.clone(),
+                    (last.clone(), memory.last_fallback.get(account_id).cloned()),
+                )
+            })
+            .collect()
     }
 
     /// Whether an unattended probe of `account` may run at `now_ms`, and if
@@ -1539,6 +1855,22 @@ impl AccountLimitsScheduler {
         collectors: &[Arc<dyn AccountLimitCollector>],
         settings: &AccountLimitsSettings,
     ) -> (Vec<CallResult>, Option<PrimaryReading>) {
+        // The turn is recorded as the account's last refresh (milestone
+        // AL26) however it ends.
+        let mut log = TurnLog::new(RefreshTrigger::Scheduled);
+        let walked = self.walk_scheduled(account, collectors, settings, &mut log).await;
+        self.record_turn(&account.account, log);
+        walked
+    }
+
+    /// [`Self::tick_collectors`]' walk, noting each path in `log`.
+    async fn walk_scheduled(
+        &self,
+        account: &ScheduledAccount,
+        collectors: &[Arc<dyn AccountLimitCollector>],
+        settings: &AccountLimitsSettings,
+        log: &mut TurnLog,
+    ) -> (Vec<CallResult>, Option<PrimaryReading>) {
         let mut results = Vec::new();
         let mut primary: Option<PrimaryReading> = None;
         let mut ran = false;
@@ -1562,7 +1894,11 @@ impl AccountLimitsScheduler {
                 settings,
             ) {
                 Standing::NotDue => return (results, primary),
-                Standing::Stopped(_) | Standing::BackingOff(_) | Standing::CannotServe => continue,
+                Standing::Stopped(_) | Standing::BackingOff(_) => {
+                    log.passed_over(collector.as_ref(), state.as_ref());
+                    continue;
+                }
+                Standing::CannotServe => continue,
                 Standing::Due => {}
             }
             let (result, reading) = self
@@ -1576,7 +1912,8 @@ impl AccountLimitsScheduler {
                 )
                 .await;
             results.push(result);
-            if let CallResult::Called(outcome, _, _) = result {
+            if let CallResult::Called(outcome, windows, _, error_code) = result {
+                log.called(collector.as_ref(), outcome, windows, error_code);
                 // Only the first collector that ran is the primary: a
                 // fallback that served after it failed is not one.
                 if !ran && outcome == CollectorOutcome::Ok {
@@ -1591,7 +1928,7 @@ impl AccountLimitsScheduler {
                 ran = true;
             }
             match result {
-                CallResult::Called(_, _, can_fall_back) if can_fall_back => continue,
+                CallResult::Called(_, _, can_fall_back, _) if can_fall_back => continue,
                 _ => return (results, primary),
             }
         }
@@ -1899,6 +2236,29 @@ impl AccountLimitsScheduler {
         // account (a POST storm, or a manual refresh racing a tick) all
         // passed it and queued here; only the first may run.
         let mut state = state;
+        // A path without its own pacing (the usage APIs) is judged again
+        // too, on an active refresh (milestone AL26): an operator's refresh
+        // and the account's stale turn can both have read the path as
+        // callable and queued here, and the first one's failure left it
+        // backing off. The second must not call it again before the backoff
+        // ends; it passes the turn on instead, as for a path it had found
+        // backing off. Only a run that another run of the path attempted in
+        // the meantime is affected (its `last_attempt_at_ms` moved).
+        if mode.walks_chain() && Self::spacing_of(collector, settings).is_none() {
+            if let Ok(fresh) = self.collector_state(account, collector).await {
+                let attempted_meanwhile = fresh.as_ref().and_then(|row| row.last_attempt_at_ms)
+                    != state.as_ref().and_then(|row| row.last_attempt_at_ms);
+                let backing_off = fresh
+                    .as_ref()
+                    .and_then(|row| row.backoff_until_ms)
+                    .filter(|until| *until > now_ms);
+                if let (true, Some(until)) = (attempted_meanwhile, backing_off) {
+                    end("backoff", 0, false);
+                    return (CallResult::Spaced(until), None);
+                }
+                state = fresh;
+            }
+        }
         if let Some(spacing) = Self::spacing_of(collector, settings) {
             state = match self.collector_state(account, collector).await {
                 Ok(fresh) => fresh,
@@ -1953,7 +2313,7 @@ impl AccountLimitsScheduler {
                 mode,
             )
             .await;
-        if let CallResult::Called(outcome, windows, fell_back) = recorded.0 {
+        if let CallResult::Called(outcome, windows, fell_back, _) = recorded.0 {
             end(outcome.as_str(), windows, fell_back);
         }
         recorded
@@ -1984,6 +2344,9 @@ impl AccountLimitsScheduler {
         let mut failure = None;
         // The windows of a recorded success, for the fallback exercise.
         let mut reading = None;
+        // The drift of each optional member of a successful answer
+        // (milestone AL27), judged for a breakage report like a failure's.
+        let mut member_drifts = Vec::new();
         let exercise = match mode {
             RunMode::Exercise(primary) => Some(primary),
             RunMode::Scheduled | RunMode::Manual | RunMode::Stale => None,
@@ -1993,6 +2356,7 @@ impl AccountLimitsScheduler {
         }
         let (outcome, windows, can_fall_back) = match (result, exercise) {
             (Ok(collected), Some(primary)) => {
+                member_drifts = collected.member_drifts.clone();
                 // An exercise's reading is compared and discarded: no
                 // window, history row or fact is written, and the due time
                 // is left alone (the fallback did not serve the account).
@@ -2018,6 +2382,7 @@ impl AccountLimitsScheduler {
                 (CollectorOutcome::Ok, 0, false)
             }
             (Ok(collected), None) => {
+                member_drifts = collected.member_drifts.clone();
                 if let Some(variant) = collected.variant {
                     note_variant(&mut row, variant);
                 }
@@ -2057,14 +2422,14 @@ impl AccountLimitsScheduler {
                         row.consecutive_failures = i64::from(failures);
                         self.back_off(&mut row, started_ms, delay);
                         row.last_outcome = Some(CollectorOutcome::Throttled);
-                        (CollectorOutcome::Throttled, 0, false)
+                        (CollectorOutcome::Throttled, 0, mode.walks_chain())
                     }
                     CollectError::Transport { .. } => {
                         let failures = failures(&row);
                         row.consecutive_failures = i64::from(failures);
                         self.back_off(&mut row, started_ms, exponential_backoff_ms(failures));
                         row.last_outcome = Some(CollectorOutcome::Error);
-                        (CollectorOutcome::Error, 0, false)
+                        (CollectorOutcome::Error, 0, mode.walks_chain())
                     }
                     CollectError::Drift { detail, .. } => {
                         // The recognised variant whose parse failed, or
@@ -2073,7 +2438,7 @@ impl AccountLimitsScheduler {
                         row.consecutive_failures = i64::from(failures(&row));
                         self.back_off(&mut row, started_ms, DRIFT_BACKOFF_MS);
                         row.last_outcome = Some(CollectorOutcome::Drift);
-                        (CollectorOutcome::Drift, 0, false)
+                        (CollectorOutcome::Drift, 0, mode.walks_chain())
                     }
                     CollectError::SignedOut | CollectError::Invalid { .. } => {
                         let (outcome, signed_in) = if error == CollectError::SignedOut {
@@ -2123,10 +2488,17 @@ impl AccountLimitsScheduler {
             }
         };
         self.save_state(&row).await;
+        let error_code = failure.as_ref().map(CollectError::code);
         if let Some(error) = failure {
             self.report_failure(collector, reference, error, &row, started_ms);
         }
-        (CallResult::Called(outcome, windows, can_fall_back), reading)
+        for drift in member_drifts {
+            self.report_member_drift(collector, reference, drift, started_ms);
+        }
+        (
+            CallResult::Called(outcome, windows, can_fall_back, error_code),
+            reading,
+        )
     }
 
     /// Compare an exercised fallback's `collected` reading with the
@@ -2415,6 +2787,40 @@ impl AccountLimitsScheduler {
             collector,
             matches!(error, CollectError::Throttled { .. }),
         );
+        let backoff_ms =
+            row.backoff_until_ms.map(|until| until.saturating_sub(started_ms)).unwrap_or(0);
+        self.hand_to_breakage(collector, account, error, streak, backoff_ms, started_ms);
+    }
+
+    /// Hand the drift of one optional member of a **successful** answer
+    /// (`CollectedLimits::member_drifts`, milestone AL27: a reshaped
+    /// `rate_limit_reset_credits`) to the breakage reporting. The collection
+    /// served the account, so the collector's state, its throttle streak and
+    /// its backoff are those of the success; only the report is the drift's.
+    fn report_member_drift(
+        &self,
+        collector: &dyn AccountLimitCollector,
+        account: &AccountRef,
+        drift: CollectError,
+        started_ms: i64,
+    ) {
+        if !matches!(drift, CollectError::Drift { .. }) {
+            return;
+        }
+        self.hand_to_breakage(collector, account, drift, 0, 0, started_ms);
+    }
+
+    /// [`SchedulerBreakage::observe`] of `error`, which `collector` met on
+    /// `account`, when the scheduler reports breakage.
+    fn hand_to_breakage(
+        &self,
+        collector: &dyn AccountLimitCollector,
+        account: &AccountRef,
+        error: CollectError,
+        consecutive_throttles: u32,
+        backoff_ms: i64,
+        started_ms: i64,
+    ) {
         let Some(breakage) = &self.breakage else {
             return;
         };
@@ -2434,14 +2840,12 @@ impl AccountLimitsScheduler {
         else {
             return;
         };
-        let backoff_ms =
-            row.backoff_until_ms.map(|until| until.saturating_sub(started_ms)).unwrap_or(0);
         breakage.observe(
             collector,
             FailedCollection {
                 account: account.clone(),
                 error,
-                consecutive_throttles: streak,
+                consecutive_throttles,
                 backoff_ms,
                 started_ms,
             },
@@ -2476,6 +2880,14 @@ impl AccountLimitsScheduler {
         let mut recorded = 0;
         for observation in &collected.windows {
             match store.record_observation(&self.deps.org_id, observation, None, now_ms).await {
+                // The count is the windows a refresh read, as its record and
+                // the CLI word it ("(3 windows)"): a 5-hour-limit marker
+                // (milestone AL48) is recorded with them but is no window.
+                Ok(_)
+                    if is_five_hour_limit_marker(
+                        observation.values.window_kind,
+                        &observation.values.scope,
+                    ) => {}
                 Ok(_) => recorded += 1,
                 Err(error) => warn!(%error, "account limits: a collected window was not recorded"),
             }
@@ -2573,27 +2985,37 @@ impl AccountLimitsScheduler {
         self.deps.accounts.account_ids().await
     }
 
-    /// The collectors that could refresh `account` now, cheapest first, or
-    /// why none can.
+    /// The paths that could refresh `account` now, in chain order (spec
+    /// § "The fallback chain of an active refresh"; the probe last, when it
+    /// supports the account and an explicit refresh may probe it now), and
+    /// the paths passed over because they are stopped or backing off; or
+    /// why no path can run.
     async fn refresh_collectors(
         &self,
         account: &ScheduledAccount,
         settings: &AccountLimitsSettings,
         only: Option<&[String]>,
-    ) -> Result<Vec<(Arc<dyn AccountLimitCollector>, Option<CollectorStateRow>)>, RefreshRefusal>
-    {
+    ) -> Result<RefreshPlan, RefreshRefusal> {
         let serves = |collector: &Arc<dyn AccountLimitCollector>| {
             collector.supports(&account.account)
                 && only.is_none_or(|only| only.iter().any(|id| id == collector.id().as_str()))
         };
-        let collectors: Vec<_> =
+        let mut collectors: Vec<_> =
             self.allowed_collectors(settings).into_iter().filter(|c| serves(c)).collect();
+        // Stable: within one position the (rank, id) order stays.
+        collectors.sort_by_key(|collector| Self::chain_position(collector.rank()));
+        let probe = self.probe_collector().filter(|probe| serves(probe));
         // A setup-token account's only active path is the probe (milestone
         // AL25): an explicit refresh may always probe, within the account's
         // `probe.min-interval` and its opt-out.
         if collectors.is_empty() {
-            if let Some(probe) = self.probe_collector().filter(|probe| serves(probe)) {
-                return self.manual_probe(account, settings, probe).await;
+            if let Some(probe) = probe.clone() {
+                return self.manual_probe(account, settings, probe).await.map(|usable| {
+                    RefreshPlan {
+                        usable,
+                        passed: Vec::new(),
+                    }
+                });
             }
         }
         if collectors.is_empty() {
@@ -2616,6 +3038,7 @@ impl AccountLimitsScheduler {
             });
         }
         let mut usable = Vec::new();
+        let mut passed = Vec::new();
         let mut refusal = RefreshRefusal::NoCollector;
         for collector in collectors {
             let now_ms = self.deps.clock.now_ms();
@@ -2629,8 +3052,14 @@ impl AccountLimitsScheduler {
                 now_ms,
                 settings,
             ) {
-                Standing::Stopped(outcome) => refusal = RefreshRefusal::Stopped { outcome },
-                Standing::BackingOff(until_ms) => refusal = RefreshRefusal::Backoff { until_ms },
+                Standing::Stopped(outcome) => {
+                    refusal = RefreshRefusal::Stopped { outcome };
+                    passed.push((collector, state));
+                }
+                Standing::BackingOff(until_ms) => {
+                    refusal = RefreshRefusal::Backoff { until_ms };
+                    passed.push((collector, state));
+                }
                 Standing::Due | Standing::NotDue | Standing::CannotServe => {
                     // The per-host cap, looked at without taking a slot, so
                     // that a POST storm is refused with `409 host_cap` before
@@ -2644,10 +3073,19 @@ impl AccountLimitsScheduler {
                 }
             }
         }
+        // The probe ends the chain (milestone AL26): it runs only when every
+        // path before it failed or could not serve, and only within the
+        // explicit refresh's bounds (AL25). When it may not run now, the
+        // other paths' refusal stands.
+        if let Some(probe) = probe {
+            if let Ok(tail) = self.manual_probe(account, settings, probe).await {
+                usable.extend(tail);
+            }
+        }
         if usable.is_empty() {
             return Err(refusal);
         }
-        Ok(usable)
+        Ok(RefreshPlan { usable, passed })
     }
 
     /// Whether an explicit refresh may probe `account` now (milestone AL25):
@@ -2733,23 +3171,44 @@ impl AccountLimitsScheduler {
         })
     }
 
-    /// Make the call [`Self::prepare_refresh`] found possible: the cheapest
-    /// usable collector, then a costlier one only when the cheaper could not
-    /// serve. The standing is checked again, and the per-host cap applies, so
-    /// a refresh that waited behind another call can still be refused.
+    /// Make the call [`Self::prepare_refresh`] found possible: the paths in
+    /// chain order, a later one only when the earlier could not serve or
+    /// failed (spec § "The fallback chain of an active refresh", milestone
+    /// AL26). The standing is checked again, and the per-host cap applies,
+    /// so a refresh that waited behind another call can still be refused.
+    /// The turn is recorded as the account's last refresh.
     pub async fn run_refresh(&self, prepared: PreparedRefresh) -> ManualRefreshOutcome {
+        let account_ref = prepared.account.account.clone();
+        let mut log = TurnLog::new(RefreshTrigger::Manual);
+        let outcome = self.walk_manual(prepared, &mut log).await;
+        self.record_turn(&account_ref, log);
+        outcome
+    }
+
+    /// [`Self::run_refresh`]'s walk, noting each path in `log`.
+    async fn walk_manual(
+        &self,
+        prepared: PreparedRefresh,
+        log: &mut TurnLog,
+    ) -> ManualRefreshOutcome {
         let PreparedRefresh {
             account,
             settings,
             collectors,
         } = prepared;
-        let usable = match self.refresh_collectors(&account, &settings, collectors.as_deref()).await
-        {
-            Ok(usable) => usable,
+        let plan = match self.refresh_collectors(&account, &settings, collectors.as_deref()).await {
+            Ok(plan) => plan,
             Err(refusal) => return ManualRefreshOutcome::Refused(refusal),
         };
+        for (collector, state) in &plan.passed {
+            log.passed_over(collector.as_ref(), state.as_ref());
+        }
         let mut refusal = RefreshRefusal::NoCollector;
-        for (collector, state) in usable {
+        // The last path that failed (milestone AL26): when no later path
+        // serves, the refresh ends with its failure, as it did before a
+        // failure passed the turn on.
+        let mut failed: Option<ManualRefreshOutcome> = None;
+        for (collector, state) in plan.usable {
             let now_ms = self.deps.clock.now_ms();
             match self
                 .run_collector(
@@ -2775,16 +3234,27 @@ impl AccountLimitsScheduler {
                         RefreshRefusal::Backoff { until_ms }
                     };
                 }
-                CallResult::Called(outcome, windows, can_fall_back) => {
+                CallResult::Called(outcome, windows, can_fall_back, error_code) => {
+                    log.called(collector.as_ref(), outcome, windows, error_code);
                     if collector.rank() == CollectorRank::QuotaProbe {
                         self.count_manual_probe_run(now_ms);
                     }
+                    let called = ManualRefreshOutcome::Called {
+                        collector: collector.id().as_str(),
+                        outcome,
+                        windows,
+                    };
                     if !can_fall_back {
-                        return ManualRefreshOutcome::Called {
-                            collector: collector.id().as_str(),
-                            outcome,
-                            windows,
-                        };
+                        return called;
+                    }
+                    // A failure that passed the turn on only because this is an
+                    // active refresh (a refused credential or a sign-out keeps
+                    // its refusal below, as before).
+                    if is_path_failure(outcome.as_str(), error_code)
+                        && outcome != CollectorOutcome::Invalid
+                    {
+                        failed = Some(called);
+                        continue;
                     }
                     refusal = match outcome {
                         CollectorOutcome::SignedOut | CollectorOutcome::Invalid => {
@@ -2798,8 +3268,15 @@ impl AccountLimitsScheduler {
                 }
             }
         }
-        ManualRefreshOutcome::Refused(refusal)
+        failed.unwrap_or(ManualRefreshOutcome::Refused(refusal))
     }
+}
+
+/// The paths a manual refresh may walk now (milestone AL26): the usable
+/// ones in chain order, and those passed over (stopped or backing off).
+struct RefreshPlan {
+    usable: Vec<(Arc<dyn AccountLimitCollector>, Option<CollectorStateRow>)>,
+    passed: Vec<(Arc<dyn AccountLimitCollector>, Option<CollectorStateRow>)>,
 }
 
 /// What a collector's `collected` facts change in this device's `stored`
@@ -3071,6 +3548,7 @@ mod tests {
                 facts: None,
                 retry_after: None,
                 variant: None,
+                member_drifts: Vec::new(),
             })
         }
     }

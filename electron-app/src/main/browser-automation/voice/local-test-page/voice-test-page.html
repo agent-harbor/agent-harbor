@@ -1,0 +1,192 @@
+<!doctype html>
+<!--
+  Copyright 2026 Schelling Point Labs Inc
+  SPDX-License-Identifier: AGPL-3.0-only
+
+  A provider-independent voice-mode page for testing the browser voice backend
+  (../voice-browser.ts) without logging into any provider. It behaves like a
+  web voice mode: a "Start voice mode" button opens the microphone, an energy
+  voice-activity detector listens, and when the user has been quiet for
+  `silence_ms` it waits `reply_delay_ms` and plays its reply (/reply.wav),
+  showing the user's and the assistant's transcript as captions.
+
+  The reply is played the way providers play theirs (query `play`):
+    webaudio  decodeAudioData + AudioBufferSourceNode -> destination
+    element   a detached `new Audio(url).play()`
+    rtc       through a local RTCPeerConnection pair into <audio srcObject>,
+              as WebRTC voice modes deliver their reply
+    element-muted  like element, but the element is muted, so a user would
+              hear nothing (a negative control: the tap must not record it)
+    none      never replies (a negative control)
+
+  Ground truth for tests: window.__voiceTestPage.events holds what the page
+  itself detected and did, as epoch milliseconds (performance.timeOrigin +
+  performance.now(), the same clock the audio tap uses). The backend must not
+  rely on it: provider pages expose nothing like it.
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Voice test page</title>
+  </head>
+  <body>
+    <button id="start" aria-label="Start voice mode">Start voice</button>
+    <button id="stop" aria-label="End voice mode" hidden>End voice</button>
+    <div data-role="status">idle</div>
+    <div data-role="user-transcript"></div>
+    <div data-role="assistant-transcript"></div>
+    <audio id="rtc-audio" hidden></audio>
+    <script>
+      'use strict';
+      (function () {
+        const q = new URLSearchParams(location.search);
+        const num = (name, dflt) => {
+          const v = q.get(name);
+          return v === null || v === '' || Number.isNaN(Number(v)) ? dflt : Number(v);
+        };
+        const cfg = {
+          play: q.get('play') || 'webaudio',
+          silenceMs: num('silence_ms', 600),
+          replyDelayMs: num('reply_delay_ms', 300),
+          // RMS (float scale) above which a 20 ms poll counts as speech.
+          vadRms: num('vad_rms', 0.02),
+          userText: q.get('user_text') || '',
+          replyText: q.get('reply_text') || '',
+        };
+        const now = () => performance.timeOrigin + performance.now();
+        const page = (window.__voiceTestPage = { cfg, events: [], errors: [] });
+        const mark = (name, extra) =>
+          page.events.push(Object.assign({ name, at: now() }, extra || {}));
+        const $ = sel => document.querySelector(sel);
+        const status = text => ($('[data-role="status"]').textContent = text);
+
+        let ctx = null;
+        let stream = null;
+        let replyBuffer = null;
+        let rtc = null;
+        let timer = null;
+
+        async function setupRtc() {
+          // Two peer connections in this page: "server" sends the reply track,
+          // "client" receives it and plays it from an <audio srcObject>.
+          const server = new RTCPeerConnection();
+          const client = new RTCPeerConnection();
+          server.onicecandidate = e => e.candidate && client.addIceCandidate(e.candidate);
+          client.onicecandidate = e => e.candidate && server.addIceCandidate(e.candidate);
+          const sendDest = ctx.createMediaStreamDestination();
+          server.addTrack(sendDest.stream.getAudioTracks()[0], sendDest.stream);
+          const el = $('#rtc-audio');
+          const gotTrack = new Promise(resolve => {
+            client.ontrack = e => {
+              el.srcObject = e.streams[0];
+              resolve();
+            };
+          });
+          const offer = await server.createOffer();
+          await server.setLocalDescription(offer);
+          await client.setRemoteDescription(offer);
+          const answer = await client.createAnswer();
+          await client.setLocalDescription(answer);
+          await server.setRemoteDescription(answer);
+          await gotTrack;
+          await el.play();
+          return { server, client, sendDest };
+        }
+
+        function playReply() {
+          mark('reply_play');
+          $('[data-role="assistant-transcript"]').textContent = cfg.replyText;
+          status('speaking');
+          const done = () => {
+            mark('reply_ended');
+            status('listening');
+          };
+          if (cfg.play === 'element' || cfg.play === 'element-muted') {
+            const a = new Audio('/reply.wav');
+            a.muted = cfg.play === 'element-muted';
+            a.onended = done;
+            a.play().catch(err => page.errors.push(String(err)));
+          } else if (cfg.play === 'webaudio' || cfg.play === 'rtc') {
+            const src = ctx.createBufferSource();
+            src.buffer = replyBuffer;
+            src.connect(cfg.play === 'rtc' ? rtc.sendDest : ctx.destination);
+            src.onended = done;
+            src.start();
+          }
+        }
+
+        function listen(analyser) {
+          const buf = new Float32Array(analyser.fftSize);
+          let speaking = false;
+          let voicedPolls = 0;
+          let firstVoiced = 0;
+          let lastVoiced = 0;
+          timer = setInterval(() => {
+            analyser.getFloatTimeDomainData(buf);
+            let sum = 0;
+            for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+            const rms = Math.sqrt(sum / buf.length);
+            const t = now();
+            if (rms > cfg.vadRms) {
+              if (!voicedPolls) firstVoiced = t;
+              voicedPolls++;
+              lastVoiced = t;
+              if (!speaking && voicedPolls >= 2) {
+                speaking = true;
+                mark('speech_start', { at: firstVoiced });
+                status('hearing');
+              }
+            } else {
+              if (!speaking) voicedPolls = 0;
+              if (speaking && t - lastVoiced >= cfg.silenceMs) {
+                speaking = false;
+                voicedPolls = 0;
+                mark('speech_end', { at: lastVoiced, speech_ms: lastVoiced - firstVoiced });
+                mark('turn_end');
+                $('[data-role="user-transcript"]').textContent =
+                  cfg.userText || 'heard ' + ((lastVoiced - firstVoiced) / 1000).toFixed(2) + ' s';
+                status('thinking');
+                if (cfg.play !== 'none') setTimeout(playReply, cfg.replyDelayMs);
+              }
+            }
+          }, 20);
+        }
+
+        $('#start').addEventListener('click', async () => {
+          try {
+            ctx = new AudioContext();
+            const wav = await (await fetch('/reply.wav')).arrayBuffer();
+            replyBuffer = await ctx.decodeAudioData(wav);
+            mark('reply_loaded', { duration_ms: replyBuffer.duration * 1000 });
+            if (cfg.play === 'rtc') rtc = await setupRtc();
+            stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            mark('mic_opened', { label: stream.getAudioTracks()[0].label });
+            const analyser = ctx.createAnalyser();
+            analyser.fftSize = 1024;
+            ctx.createMediaStreamSource(stream).connect(analyser);
+            $('#start').hidden = true;
+            $('#stop').hidden = false;
+            status('listening');
+            listen(analyser);
+          } catch (err) {
+            page.errors.push(String(err));
+            status('error: ' + err);
+          }
+        });
+
+        $('#stop').addEventListener('click', () => {
+          clearInterval(timer);
+          if (stream) stream.getTracks().forEach(t => t.stop());
+          if (rtc) {
+            rtc.server.close();
+            rtc.client.close();
+          }
+          mark('stopped');
+          status('idle');
+          $('#stop').hidden = true;
+          $('#start').hidden = false;
+        });
+      })();
+    </script>
+  </body>
+</html>

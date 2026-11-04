@@ -329,7 +329,32 @@ fn wait_for_exit(guard: &Guard, wake: Option<libc::c_int>, deadline: Instant) {
         }
         // Checked once pinned: the pidfd is then this member's, or the
         // member has exited and the PID names somebody else.
-        let living = walk::read_stat(*pid).is_some_and(|stat| stat.start == *start && !stat.zombie);
+        //
+        // The three "no stat" cases are NOT equivalent here. `read_stat`
+        // answers `None` for `Gone`, `Hidden` and `Unknown` alike, and
+        // reading the last two as "already exited" is what makes this poll
+        // sleep out a whole grace. A member whose state this user may not
+        // read -- a `/proc` with `hidepid`, an LSM, a non-dumpable or
+        // set-user-ID child -- "may still be a tree member, and one this user
+        // can signal" (`walk::Probe::Hidden`), which is exactly the
+        // distinction `Walker`'s listing already draws.
+        //
+        // Declining to watch it is the expensive half of the mistake: a
+        // member that is not watched contributes no descriptor, so with
+        // `wake` absent `poll` is handed an EMPTY set and returns only at the
+        // deadline. `stop` then learns of an exit that already happened one
+        // full `term_grace` late, and again one `kill_grace` late, which is
+        // the `term_grace + kill_grace` stall seen on a runner whose `/proc`
+        // hides processes while every other assertion in the test passes.
+        // Watching a pidfd already in hand costs one descriptor and is
+        // bounded by the same deadline.
+        // One rule, `Probe::exited`, shared with `Guard::members_have_exited`
+        // and `Guard::survivors`: a member is watched unless it is KNOWN to
+        // have exited. Deciding it here a second time is how this read
+        // `Hidden` as "watch it forever" while the completion check read the
+        // same `Hidden` as "never done" -- two halves of one answer, each
+        // conservative, together a guaranteed `term_grace + kill_grace`.
+        let living = !walk::probe(*pid).exited(*pid, *start);
         if !living {
             // SAFETY: the descriptor opened above.
             unsafe { libc::close(fd) };

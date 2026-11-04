@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ah_core::control_plane_wire::{
     CleanupArenaWorkspaceRequest, CleanupWorkspaceRequest, ClearTaskRequest, ControlRequest,
-    ControlResponse, ERROR_KIND_LAGGED, ERROR_KIND_UNIMPLEMENTED, GetInitialTasksRequest,
-    GetServerConnectionsRequest, LaunchCommandsRequest, LaunchTaskRequest,
+    ControlResponse, ERROR_KIND_LAGGED, ERROR_KIND_UNIMPLEMENTED, GetFleetTargetsRequest,
+    GetInitialTasksRequest, GetServerConnectionsRequest, LaunchCommandsRequest, LaunchTaskRequest,
     OpenSessionSocketTunnelRequest, PrepareSessionRequest, PrepareWorkspaceRequest,
     ReconcileFleetRequest, RegisterExternalSessionRequest, SaveDraftRequest, SendPromptRequest,
     SetMcpConfigPathRequest, StopTaskRequest, SubscribeTaskEventsRequest,
@@ -26,7 +26,7 @@ use ah_ipc::BoxedIpcStream;
 use anyhow::Result;
 use async_trait::async_trait;
 use tokio::sync::{Mutex, broadcast, oneshot};
-use tracing::warn;
+use tracing::{debug, warn};
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 
@@ -203,6 +203,23 @@ fn route_response(resp: ControlResponse, pending: &Arc<Pending>, events: &Arc<Ev
                 ControlResponse::MintUiCredential(r) => r.request_id,
                 ControlResponse::MintSessionCapability(r) => r.request_id,
                 ControlResponse::GetServerConnections(r) => r.request_id,
+                ControlResponse::SubscribeSessionEvents(r) => r.request_id,
+                ControlResponse::UnsubscribeSessionEvents(r) => r.request_id,
+                ControlResponse::GetRemoteSessions(r) => r.request_id,
+                ControlResponse::GetSession(r)
+                | ControlResponse::StopSession(r)
+                | ControlResponse::SendSessionPrompt(r)
+                | ControlResponse::GetSessionDiff(r)
+                | ControlResponse::GetSessionTimeline(r)
+                | ControlResponse::AttachSessionTerminal(r) => r.request_id,
+                ControlResponse::GetFleetTargets(r) => r.request_id,
+                ControlResponse::Desktop(r) => r.request_id,
+                ControlResponse::DesktopGrants(r) => r.request_id,
+                ControlResponse::MintDesktopCapability(r) => r.request_id,
+                ControlResponse::DesktopRequestGrant(r) => r.request_id,
+                // This client opens no elevated subscription, so a frame of
+                // one is no reply to anything it waits for.
+                ControlResponse::SessionStreamFrame(_) => return,
                 ControlResponse::TaskEvent(_) => unreachable!(),
             };
             if let Some(tx) = pending.take(id) {
@@ -272,6 +289,30 @@ impl TaskManager for RpcTaskManager {
             Err(e) => TaskLaunchResult::Failure {
                 error: format!("RpcTaskManager: transport error: {e}"),
             },
+        }
+    }
+
+    /// Self-Hosted-Fleet M14: the daemon's connected servers and their
+    /// executors as Fleet choices. A daemon that keeps no connections, or
+    /// predates the request, offers the workstation alone.
+    async fn fleet_target_choices(&self) -> Vec<String> {
+        let id = self.alloc_request_id();
+        let resp = self
+            .send_and_await(ControlRequest::GetFleetTargets(GetFleetTargetsRequest {
+                request_id: id,
+            }))
+            .await;
+        let targets = match resp {
+            Ok(ControlResponse::GetFleetTargets(r)) => decode_fleet_targets(&r.result_json),
+            Ok(other) => Err(format!("unexpected reply to GetFleetTargets: {other:?}")),
+            Err(e) => Err(format!("transport error: {e}")),
+        };
+        match targets {
+            Ok(targets) => fleet_choices_of(&targets),
+            Err(error) => {
+                debug!(%error, "RpcTaskManager: no fleet targets; offering the workstation only");
+                ah_core::fleet_target::fleet_choices(std::iter::empty())
+            }
         }
     }
 
@@ -857,6 +898,473 @@ pub async fn server_connections_on_stream(
         )),
         other => Err(format!(
             "unexpected reply to GetServerConnections: {other:?}"
+        )),
+    }
+}
+
+/// Decode a `GetFleetTargets` reply.
+fn decode_fleet_targets(
+    result_json: &[u8],
+) -> std::result::Result<Vec<crate::fleet_tasks::FleetTargetServer>, String> {
+    serde_json::from_slice::<
+        std::result::Result<Vec<crate::fleet_tasks::FleetTargetServer>, String>,
+    >(result_json)
+    .unwrap_or_else(|e| Err(format!("decode GetFleetTargets result: {e}")))
+}
+
+/// The Fleet choices `targets` offer ([`ah_core::fleet_target::fleet_choices`]).
+pub fn fleet_choices_of(targets: &[crate::fleet_tasks::FleetTargetServer]) -> Vec<String> {
+    ah_core::fleet_target::fleet_choices(
+        targets
+            .iter()
+            .map(|target| (target.server.name.as_str(), target.executors.as_slice())),
+    )
+}
+
+/// Self-Hosted-Fleet M14: ask a running daemon for its connected servers and
+/// their executors, on an already-connected control stream.
+pub async fn fleet_targets_on_stream(
+    stream: &mut BoxedIpcStream,
+) -> std::result::Result<Vec<crate::fleet_tasks::FleetTargetServer>, String> {
+    let request_id: u64 = 1;
+    let req = ControlRequest::GetFleetTargets(GetFleetTargetsRequest { request_id });
+    req.write_to(stream).await.map_err(|e| format!("write GetFleetTargets: {e}"))?;
+    let resp = ControlResponse::read_from(stream)
+        .await
+        .map_err(|e| format!("read GetFleetTargets response: {e}"))?;
+    match resp {
+        ControlResponse::GetFleetTargets(r) if r.request_id == request_id => {
+            decode_fleet_targets(&r.result_json)
+        }
+        ControlResponse::Error(e) => Err(format!(
+            "daemon error (kind={}): {}",
+            e.kind,
+            String::from_utf8_lossy(&e.message)
+        )),
+        other => Err(format!("unexpected reply to GetFleetTargets: {other:?}")),
+    }
+}
+
+/// Federated-Remote-Daemon M3: carry `request` through a running daemon's
+/// session routing table, on an already-connected control stream.
+///
+/// `Ok` is what the routing table did: [`SessionRouteReply::Local`] tells the
+/// caller to use its local path; the other replies are the session's server
+/// answering, failing, being offline, or nobody knowing the session. `Err`
+/// means the daemon could not route at all — it has no connection pool, it
+/// predates these requests (it closes the connection on a request it cannot
+/// decode), or the stream failed — and the caller should behave as if no
+/// daemon brokered sessions.
+pub async fn route_session_on_stream(
+    stream: &mut BoxedIpcStream,
+    request: &crate::session_router::SessionRequest,
+) -> std::result::Result<crate::session_router::SessionRouteReply, String> {
+    use crate::session_router::SessionOperation;
+    use ah_core::control_plane_wire::{
+        GetSessionDiffRequest, GetSessionRequest, GetSessionTimelineRequest,
+        SendSessionPromptRequest, StopSessionRequest,
+    };
+    let request_id: u64 = 1;
+    let session_id = request.session_id.as_bytes().to_vec();
+    let server = request.server.clone().unwrap_or_default().into_bytes();
+    let (req, what) = match &request.operation {
+        SessionOperation::Get => (
+            ControlRequest::GetSession(GetSessionRequest {
+                request_id,
+                session_id,
+                server,
+            }),
+            "GetSession",
+        ),
+        SessionOperation::Stop { reason } => (
+            ControlRequest::StopSession(StopSessionRequest {
+                request_id,
+                session_id,
+                server,
+                reason: reason.clone().unwrap_or_default().into_bytes(),
+            }),
+            "StopSession",
+        ),
+        SessionOperation::Prompt(prompt) => (
+            ControlRequest::SendSessionPrompt(SendSessionPromptRequest {
+                request_id,
+                session_id,
+                server,
+                prompt_json: serde_json::to_vec(prompt)
+                    .map_err(|e| format!("encode the SessionPromptRequest: {e}"))?,
+            }),
+            "SendSessionPrompt",
+        ),
+        SessionOperation::Diff { path, query } => (
+            ControlRequest::GetSessionDiff(GetSessionDiffRequest {
+                request_id,
+                session_id,
+                server,
+                path: path.clone().unwrap_or_default().into_bytes(),
+                query_json: serde_json::to_vec(query)
+                    .map_err(|e| format!("encode the SessionFileDiffQuery: {e}"))?,
+            }),
+            "GetSessionDiff",
+        ),
+        SessionOperation::Timeline => (
+            ControlRequest::GetSessionTimeline(GetSessionTimelineRequest {
+                request_id,
+                session_id,
+                server,
+            }),
+            "GetSessionTimeline",
+        ),
+    };
+    req.write_to(stream).await.map_err(|e| format!("write {what}: {e}"))?;
+    let resp = ControlResponse::read_from(stream)
+        .await
+        .map_err(|e| format!("read the {what} response: {e}"))?;
+    let reply = match resp {
+        ControlResponse::GetSession(r)
+        | ControlResponse::StopSession(r)
+        | ControlResponse::SendSessionPrompt(r)
+        | ControlResponse::GetSessionDiff(r)
+        | ControlResponse::GetSessionTimeline(r)
+            if r.request_id == request_id =>
+        {
+            r
+        }
+        ControlResponse::Error(e) => {
+            return Err(format!(
+                "daemon error (kind={}): {}",
+                e.kind,
+                String::from_utf8_lossy(&e.message)
+            ));
+        }
+        other => return Err(format!("unexpected reply to {what}: {other:?}")),
+    };
+    serde_json::from_slice::<std::result::Result<crate::session_router::SessionRouteReply, String>>(
+        &reply.result_json,
+    )
+    .unwrap_or_else(|e| Err(format!("decode the {what} result: {e}")))
+}
+
+/// Self-Hosted-Fleet M13: ask a running daemon, on a fresh control stream it
+/// will consume, to attach the terminal of `session_id` wherever it runs.
+///
+/// On a `remote` reply the stream is the attached terminal from then on (the
+/// session-socket protocol, as a recorder's socket carries it) and is
+/// returned with the reply; every other reply returns the stream unchanged
+/// and still in request mode, beside the reply. `Err` means the daemon could
+/// not answer (no connection pool, a daemon that predates the request and
+/// closes the connection, a failed stream): behave as if no daemon brokered.
+pub async fn attach_session_terminal_on_stream(
+    mut stream: BoxedIpcStream,
+    session_id: &str,
+    server: Option<&str>,
+    options: &crate::upstream::TerminalAttachOptions,
+) -> std::result::Result<(crate::session_router::SessionRouteReply, BoxedIpcStream), String> {
+    let request_id: u64 = 1;
+    let req = ControlRequest::AttachSessionTerminal(
+        ah_core::control_plane_wire::AttachSessionTerminalRequest {
+            request_id,
+            session_id: session_id.as_bytes().to_vec(),
+            server: server.unwrap_or_default().as_bytes().to_vec(),
+            options_json: serde_json::to_vec(options)
+                .map_err(|e| format!("encode the attach options: {e}"))?,
+        },
+    );
+    req.write_to(&mut stream)
+        .await
+        .map_err(|e| format!("write AttachSessionTerminal: {e}"))?;
+    let resp = ControlResponse::read_from(&mut stream)
+        .await
+        .map_err(|e| format!("read the AttachSessionTerminal response: {e}"))?;
+    let reply = match resp {
+        ControlResponse::AttachSessionTerminal(r) if r.request_id == request_id => r,
+        ControlResponse::Error(e) => {
+            return Err(format!(
+                "daemon error (kind={}): {}",
+                e.kind,
+                String::from_utf8_lossy(&e.message)
+            ));
+        }
+        other => {
+            return Err(format!(
+                "unexpected reply to AttachSessionTerminal: {other:?}"
+            ));
+        }
+    };
+    let reply = serde_json::from_slice::<
+        std::result::Result<crate::session_router::SessionRouteReply, String>,
+    >(&reply.result_json)
+    .unwrap_or_else(|e| Err(format!("decode the AttachSessionTerminal result: {e}")))?;
+    Ok((reply, stream))
+}
+
+/// Federated-Remote-Daemon M2: ask a running daemon, on an already-connected
+/// control stream, for its index of remote sessions. A daemon without a
+/// connection pool, or one that predates the request, answers `Err`.
+pub async fn remote_sessions_on_stream(
+    stream: &mut BoxedIpcStream,
+) -> std::result::Result<crate::upstream::RemoteSessionsSnapshot, String> {
+    let request_id: u64 = 1;
+    let req =
+        ControlRequest::GetRemoteSessions(ah_core::control_plane_wire::GetRemoteSessionsRequest {
+            request_id,
+        });
+    req.write_to(stream)
+        .await
+        .map_err(|e| format!("write GetRemoteSessions: {e}"))?;
+    let resp = ControlResponse::read_from(stream)
+        .await
+        .map_err(|e| format!("read GetRemoteSessions response: {e}"))?;
+    match resp {
+        ControlResponse::GetRemoteSessions(r) if r.request_id == request_id => {
+            serde_json::from_slice::<
+                std::result::Result<crate::upstream::RemoteSessionsSnapshot, String>,
+            >(&r.result_json)
+            .unwrap_or_else(|e| Err(format!("decode GetRemoteSessions result: {e}")))
+        }
+        ControlResponse::Error(e) => Err(format!(
+            "daemon error (kind={}): {}",
+            e.kind,
+            String::from_utf8_lossy(&e.message)
+        )),
+        other => Err(format!("unexpected reply to GetRemoteSessions: {other:?}")),
+    }
+}
+
+/// Federated-Remote-Daemon M2: subscribe, on an already-connected control
+/// stream, to a remote session's elevated streams (`server` empty: the
+/// daemon resolves it from its index). Returns the subscription id and the
+/// server; the frames then arrive on the stream ([`read_session_stream_frame`]).
+/// The subscription lasts until [`unsubscribe_session_events_on_stream`] or
+/// until the stream closes.
+pub async fn subscribe_session_events_on_stream(
+    stream: &mut BoxedIpcStream,
+    request_id: u64,
+    session_id: &str,
+    server: &str,
+) -> std::result::Result<(u64, String), String> {
+    let req = ControlRequest::SubscribeSessionEvents(
+        ah_core::control_plane_wire::SubscribeSessionEventsRequest {
+            request_id,
+            session_id: session_id.as_bytes().to_vec(),
+            server: server.as_bytes().to_vec(),
+        },
+    );
+    req.write_to(stream)
+        .await
+        .map_err(|e| format!("write SubscribeSessionEvents: {e}"))?;
+    loop {
+        let resp = ControlResponse::read_from(stream)
+            .await
+            .map_err(|e| format!("read SubscribeSessionEvents response: {e}"))?;
+        match resp {
+            ControlResponse::SubscribeSessionEvents(r) if r.request_id == request_id => {
+                return if r.ok {
+                    Ok((
+                        r.subscription_id,
+                        String::from_utf8_lossy(&r.server).to_string(),
+                    ))
+                } else {
+                    Err(String::from_utf8_lossy(&r.error).to_string())
+                };
+            }
+            // Frames of an earlier subscription on this stream.
+            ControlResponse::SessionStreamFrame(_) => continue,
+            ControlResponse::Error(e) => {
+                return Err(format!(
+                    "daemon error (kind={}): {}",
+                    e.kind,
+                    String::from_utf8_lossy(&e.message)
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "unexpected reply to SubscribeSessionEvents: {other:?}"
+                ));
+            }
+        }
+    }
+}
+
+/// Read the next elevated-session frame pushed on `stream`, with the id of
+/// the subscription it belongs to. Replies to other requests are skipped.
+pub async fn read_session_stream_frame(
+    stream: &mut BoxedIpcStream,
+) -> std::result::Result<(u64, crate::adaptive_stream::ElevatedFrame), String> {
+    loop {
+        let resp = ControlResponse::read_from(stream)
+            .await
+            .map_err(|e| format!("read a session stream frame: {e}"))?;
+        if let ControlResponse::SessionStreamFrame(push) = resp {
+            let frame = serde_json::from_slice(&push.frame_json)
+                .map_err(|e| format!("decode a session stream frame: {e}"))?;
+            return Ok((push.subscription_id, frame));
+        }
+    }
+}
+
+/// End an elevated subscription opened on `stream`. Frames still in flight
+/// are skipped while waiting for the reply.
+pub async fn unsubscribe_session_events_on_stream(
+    stream: &mut BoxedIpcStream,
+    request_id: u64,
+    subscription_id: u64,
+) -> std::result::Result<bool, String> {
+    let req = ControlRequest::UnsubscribeSessionEvents(
+        ah_core::control_plane_wire::UnsubscribeSessionEventsRequest {
+            request_id,
+            subscription_id,
+        },
+    );
+    req.write_to(stream)
+        .await
+        .map_err(|e| format!("write UnsubscribeSessionEvents: {e}"))?;
+    loop {
+        let resp = ControlResponse::read_from(stream)
+            .await
+            .map_err(|e| format!("read UnsubscribeSessionEvents response: {e}"))?;
+        match resp {
+            ControlResponse::UnsubscribeSessionEvents(r) if r.request_id == request_id => {
+                return Ok(r.ok);
+            }
+            ControlResponse::SessionStreamFrame(_) => continue,
+            ControlResponse::Error(e)
+                if e.kind == ah_core::control_plane_wire::ERROR_KIND_LAGGED =>
+            {
+                continue;
+            }
+            other => {
+                return Err(format!(
+                    "unexpected reply to UnsubscribeSessionEvents: {other:?}"
+                ));
+            }
+        }
+    }
+}
+
+/// GA7 / DMI-AREQ1: send one desktop request on an already-connected control
+/// stream and return the daemon's answer as it arrived. `ok` and the refusal
+/// fields are the caller's to read; a transport failure or an unexpected
+/// reply is `Err`.
+///
+/// `capability` is empty for the user's own client. A sandboxed caller
+/// presents the token it was given for `session_id`.
+pub async fn desktop_on_stream(
+    stream: &mut BoxedIpcStream,
+    request_id: u64,
+    session_id: &str,
+    capability: &str,
+    op: &ah_core::desktop_input::DesktopOp,
+) -> std::result::Result<ah_core::control_plane_wire::DesktopResponse, String> {
+    use ah_core::control_plane_wire::DesktopRequest;
+    let req = ControlRequest::Desktop(DesktopRequest {
+        request_id,
+        session_id: session_id.as_bytes().to_vec(),
+        capability: capability.as_bytes().to_vec(),
+        op_json: op.to_json(),
+    });
+    req.write_to(stream).await.map_err(|e| format!("write Desktop: {e}"))?;
+    let resp = ControlResponse::read_from(stream)
+        .await
+        .map_err(|e| format!("read Desktop response: {e}"))?;
+    match resp {
+        ControlResponse::Desktop(r) if r.request_id == request_id => Ok(r),
+        ControlResponse::Error(e) => Err(format!(
+            "daemon error (kind={}): {}",
+            e.kind,
+            String::from_utf8_lossy(&e.message)
+        )),
+        other => Err(format!("unexpected reply to Desktop: {other:?}")),
+    }
+}
+
+/// GA7 / DMI-AREQ1: the grant status query, for the user's own client.
+pub async fn desktop_grants_on_stream(
+    stream: &mut BoxedIpcStream,
+) -> std::result::Result<ah_core::control_plane_wire::DesktopGrantsResponse, String> {
+    use ah_core::control_plane_wire::DesktopGrantsRequest;
+    let request_id: u64 = 1;
+    let req = ControlRequest::DesktopGrants(DesktopGrantsRequest { request_id });
+    req.write_to(stream).await.map_err(|e| format!("write DesktopGrants: {e}"))?;
+    let resp = ControlResponse::read_from(stream)
+        .await
+        .map_err(|e| format!("read DesktopGrants response: {e}"))?;
+    match resp {
+        ControlResponse::DesktopGrants(r) if r.request_id == request_id => Ok(r),
+        other => Err(format!("unexpected reply to DesktopGrants: {other:?}")),
+    }
+}
+
+/// GA8 / DMI-AREQ1: ask the daemon to raise the OS prompt for `grant` (its
+/// name, `Grant::as_str`), from the user's own client.
+pub async fn desktop_request_grant_on_stream(
+    stream: &mut BoxedIpcStream,
+    request_id: u64,
+    grant: &str,
+) -> std::result::Result<ah_core::control_plane_wire::DesktopRequestGrantResponse, String> {
+    use ah_core::control_plane_wire::DesktopRequestGrantRequest;
+    let req = ControlRequest::DesktopRequestGrant(DesktopRequestGrantRequest {
+        request_id,
+        grant: grant.as_bytes().to_vec(),
+    });
+    req.write_to(stream)
+        .await
+        .map_err(|e| format!("write DesktopRequestGrant: {e}"))?;
+    let resp = ControlResponse::read_from(stream)
+        .await
+        .map_err(|e| format!("read DesktopRequestGrant response: {e}"))?;
+    match resp {
+        ControlResponse::DesktopRequestGrant(r) if r.request_id == request_id => Ok(r),
+        ControlResponse::Error(e) => Err(format!(
+            "daemon error (kind={}): {}",
+            e.kind,
+            String::from_utf8_lossy(&e.message)
+        )),
+        other => Err(format!(
+            "unexpected reply to DesktopRequestGrant: {other:?}"
+        )),
+    }
+}
+
+/// GA7 / DMI-AREQ1: mint a desktop capability for a sandboxed caller, from the
+/// user's own client. Returns the token; the daemon refuses any other caller.
+///
+/// # Errors
+///
+/// The daemon's refusal, or a transport failure.
+pub async fn mint_desktop_capability_on_stream(
+    stream: &mut BoxedIpcStream,
+    session_id: &str,
+    agent: &str,
+    verbs: &[&str],
+    apps: &[String],
+    ttl_secs: u64,
+) -> std::result::Result<String, String> {
+    use ah_core::control_plane_wire::MintDesktopCapabilityRequest;
+    let request_id: u64 = 1;
+    let req = ControlRequest::MintDesktopCapability(MintDesktopCapabilityRequest {
+        request_id,
+        session_id: session_id.as_bytes().to_vec(),
+        agent: agent.as_bytes().to_vec(),
+        verbs: verbs.iter().map(|verb| verb.as_bytes().to_vec()).collect(),
+        apps: apps.iter().map(|app| app.as_bytes().to_vec()).collect(),
+        ttl_secs,
+    });
+    req.write_to(stream)
+        .await
+        .map_err(|e| format!("write MintDesktopCapability: {e}"))?;
+    let resp = ControlResponse::read_from(stream)
+        .await
+        .map_err(|e| format!("read MintDesktopCapability response: {e}"))?;
+    match resp {
+        ControlResponse::MintDesktopCapability(r) if r.request_id == request_id => {
+            if !r.ok {
+                return Err(String::from_utf8_lossy(&r.error).into_owned());
+            }
+            String::from_utf8(r.token)
+                .map_err(|_| "the daemon returned a capability that is not UTF-8".to_string())
+        }
+        other => Err(format!(
+            "unexpected reply to MintDesktopCapability: {other:?}"
         )),
     }
 }

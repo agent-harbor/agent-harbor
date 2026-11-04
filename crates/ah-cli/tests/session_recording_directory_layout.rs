@@ -51,7 +51,7 @@ const SECOND_LINE: &str = "reviewer-finished-marker-b21c";
 /// (the agent-catalog probe) and otherwise prints two known lines and exits.
 fn write_fake_agent(dir: &Path) -> PathBuf {
     let path = dir.join("claude");
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &path,
         format!(
             "#!/bin/sh\n\
@@ -65,9 +65,6 @@ fn write_fake_agent(dir: &Path) -> PathBuf {
         ),
     )
     .expect("write fake agent script");
-    let mut perms = std::fs::metadata(&path).expect("stat fake agent").permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-    std::fs::set_permissions(&path, perms).expect("chmod fake agent");
     path
 }
 

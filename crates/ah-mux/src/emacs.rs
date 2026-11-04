@@ -30,11 +30,9 @@ impl EmacsMultiplexer {
         debug!("Checking if Emacs is available");
 
         // Check if emacs is available
-        let emacs_available = Command::new("emacs")
-            .arg("--version")
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false);
+        let mut probe = Command::new("emacs");
+        probe.arg("--version");
+        let emacs_available = crate::utils::probe_succeeds(probe);
 
         if !emacs_available {
             debug!("Emacs is not available");
@@ -89,23 +87,21 @@ impl Multiplexer for EmacsMultiplexer {
     fn version(&self) -> Option<String> {
         // Run emacs --version to get version
         // First line is like "GNU Emacs 29.1"
-        std::process::Command::new("emacs")
-            .arg("--version")
-            .output()
-            .ok()
-            .and_then(|output| {
-                if output.status.success() {
-                    let version_str = String::from_utf8_lossy(&output.stdout);
-                    // Extract version from first line like "GNU Emacs 29.1"
-                    version_str.lines().next().and_then(|line| {
-                        line.split_whitespace()
-                            .find(|s| s.chars().next().is_some_and(|c| c.is_numeric()))
-                            .map(|s| s.to_string())
-                    })
-                } else {
-                    None
-                }
-            })
+        let mut probe = std::process::Command::new("emacs");
+        probe.arg("--version");
+        crate::utils::probe_output(probe).and_then(|output| {
+            if output.status.success() {
+                let version_str = String::from_utf8_lossy(&output.stdout);
+                // Extract version from first line like "GNU Emacs 29.1"
+                version_str.lines().next().and_then(|line| {
+                    line.split_whitespace()
+                        .find(|s| s.chars().next().is_some_and(|c| c.is_numeric()))
+                        .map(|s| s.to_string())
+                })
+            } else {
+                None
+            }
+        })
     }
 
     fn open_window(&self, opts: &WindowOptions) -> Result<WindowId, MuxError> {
@@ -248,6 +244,7 @@ mod tests {
 
     /// Verifies that version() returns a valid version string when Emacs is available.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_version_returns_value() {
         // Test that version() returns Some value when emacs is available
         // This is a simple sanity check that the function works

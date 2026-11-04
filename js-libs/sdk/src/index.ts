@@ -6,9 +6,12 @@
 import {
   OPERATIONS_CONTRACT_VERSION,
   SCRIPT_INTERPRETERS,
+  WORKFLOW_GRAPH_SCHEMA_VERSION,
+  WORKFLOW_RUN_CONTRACT_VERSION,
   inferScriptInterpreter,
   isContractErrorBody,
   isSettledOperationStatus,
+  isSettledWorkflowRunStatus,
   type ContractErrorBody,
   type ContractErrorCode,
   type CreateOperationRequest,
@@ -22,11 +25,23 @@ import {
   type SdkContracts,
   type StartOperationRequest,
   type StartedOperation,
+  type StartWorkflowRunResponse,
   type WaitEventList,
   type WaitEventRecord,
+  type WorkflowRunList,
+  type WorkflowRunRecord,
+  type WorkflowRunView,
 } from './workflow-contract.js';
+import { bytesDigest } from './sha256.js';
+import {
+  validateWorkflowDefinition,
+  type GraphDiagnostic,
+  type GraphValidationContext,
+} from './workflow-graph.js';
 
 export * from './workflow-contract.js';
+export * from './workflow-graph.js';
+export { bytesDigest, sha256Hex } from './sha256.js';
 
 export interface SdkCapabilities {
   version: string;
@@ -63,6 +78,12 @@ export interface SdkCapabilities {
     waitEventPayloadBytes?: number;
     /** How many unconsumed wait events the task may buffer. */
     waitEventBuffer?: number;
+    /** The most workflow runs one task may hold (GW4). */
+    workflowRuns?: number;
+    /** The most node instances one run may materialize. */
+    workflowRunInstances?: number;
+    /** The longest one `waitWorkflowRun` call holds the request open. */
+    workflowRunWaitMs?: number;
   };
 }
 
@@ -813,6 +834,76 @@ export class OperationWaitTimeout extends SdkError {
   }
 }
 
+/**
+ * `waitWorkflowRun` settled on something other than `succeeded`: the run
+ * failed, was cancelled, or is BLOCKED (a budget ran out, a condition is
+ * unknown, an operation it waits on is blocked). A failed or blocked run has
+ * no output; its `error`, `blockers` and `completion` evidence ride on the
+ * error so a caller can decide what to do.
+ */
+export class WorkflowRunNotSucceeded extends SdkError {
+  override readonly name = 'WorkflowRunNotSucceeded';
+
+  constructor(readonly view: WorkflowRunView) {
+    const run = view.run;
+    const why =
+      run.error !== undefined
+        ? `: ${run.error.error}: ${run.error.detail}`
+        : run.blockers !== undefined && run.blockers.length > 0
+          ? `: ${run.blockers[0]!.code}: ${run.blockers[0]!.detail}`
+          : '';
+    super(`workflow run ${run.id} (${run.key}) is ${run.status}${why}`, 0, view);
+  }
+}
+
+/** `waitWorkflowRun`'s own deadline passed before the run settled. */
+export class WorkflowRunWaitTimeout extends SdkError {
+  override readonly name = 'WorkflowRunWaitTimeout';
+
+  constructor(readonly view: WorkflowRunView) {
+    super(`workflow run ${view.run.id} is still ${view.run.status}`, 0, view);
+  }
+}
+
+/**
+ * A definition {@link TaskOrchestrationSDK.startWorkflowRun} refused BEFORE
+ * sending it: the SDK's port of the server's validator found `diagnostics`
+ * against the negotiated workflow-graph contract and the asset bundle.
+ */
+export class WorkflowDefinitionRejected extends SdkError {
+  override readonly name = 'WorkflowDefinitionRejected';
+
+  constructor(readonly diagnostics: GraphDiagnostic[]) {
+    const first = diagnostics[0];
+    super(
+      `the workflow definition has ${diagnostics.length} problem(s)` +
+        (first ? `; first: ${first.code} at '${first.field}': ${first.message}` : ''),
+      0,
+      diagnostics,
+    );
+  }
+}
+
+/**
+ * What {@link TaskOrchestrationSDK.startWorkflowRun} runs: a definition and
+ * the bytes of the assets it pins — exactly the `WorkflowGraph` that
+ * `@agent-harbor/workflow-sdk`'s `defineGraph` returns (its `layout` is not
+ * sent: layout is not execution identity).
+ */
+export interface WorkflowRunGraph {
+  definition: unknown;
+  /** Asset path → bytes (a `defineGraph` result's Map) or UTF-8 text. */
+  assets?: ReadonlyMap<string, Uint8Array> | Readonly<Record<string, string>>;
+}
+
+/** Options of {@link TaskOrchestrationSDK.startWorkflowRun}. */
+export interface StartWorkflowRunOptions {
+  /** The run's stable key. A retry with the same key and request returns the same run. */
+  key: string;
+  /** The workflow's input, validated against its `inputSchema` by the server. */
+  input?: unknown;
+}
+
 /** Options of {@link TaskOrchestrationSDK.startOperation}. */
 export interface StartOperationOptions {
   /**
@@ -838,25 +929,94 @@ export interface DeliverWaitEventInput {
   payload?: unknown;
 }
 
+/** Why {@link readScriptAsset} refused to read an asset. */
+export type ScriptAssetErrorReason = 'outside_root' | 'unreadable';
+
+/** A script asset that could not be read from its asset root. */
+export class ScriptAssetError extends Error {
+  constructor(
+    message: string,
+    /** `outside_root`: the path, or a symlink on it, leads out of the root; `unreadable`: no such file, or an I/O error. */
+    readonly reason: ScriptAssetErrorReason,
+    options?: { cause?: unknown },
+  ) {
+    super(message, options);
+    this.name = 'ScriptAssetError';
+  }
+}
+
+/**
+ * Read a script asset's bytes from under `assetRoot` (default: the current
+ * directory), never from outside it.
+ *
+ * `path` is joined to the root and then resolved with `realpath`, symlinks
+ * included, and the result must lie strictly inside the root's own real
+ * path: `../x`, an absolute path, or a symlink (anywhere on the path) whose
+ * target leaves the root is refused with {@link ScriptAssetError}
+ * (`outside_root`) instead of read. A lexical check is not enough, because a
+ * symlink inside the root can name any file on the machine, and the bytes
+ * read here are sent to a server and run on an executor.
+ *
+ * Node-only. The node modules are imported dynamically so the SDK module
+ * still loads in a browser bundle, where only inline assets can be used.
+ */
+export async function readScriptAsset(
+  path: string,
+  options: { assetRoot?: string } = {},
+): Promise<Uint8Array> {
+  const [{ readFile, realpath }, { resolve, sep }] = await Promise.all([
+    import('node:fs/promises'),
+    import('node:path'),
+  ]);
+  const requestedRoot = resolve(options.assetRoot ?? process.cwd());
+  let root: string;
+  let location: string;
+  try {
+    root = await realpath(requestedRoot);
+    location = await realpath(resolve(root, path));
+  } catch (error) {
+    throw new ScriptAssetError(
+      `cannot read script asset '${path}' under ${requestedRoot}: ${error instanceof Error ? error.message : String(error)}`,
+      'unreadable',
+      { cause: error },
+    );
+  }
+  if (!location.startsWith(root.endsWith(sep) ? root : root + sep)) {
+    throw new ScriptAssetError(
+      `script asset '${path}' resolves to ${location}, outside its asset root ${root}`,
+      'outside_root',
+    );
+  }
+  try {
+    return await readFile(location);
+  } catch (error) {
+    throw new ScriptAssetError(
+      `cannot read script asset '${path}' (${location}): ${error instanceof Error ? error.message : String(error)}`,
+      'unreadable',
+      { cause: error },
+    );
+  }
+}
+
 /**
  * Pin a script asset from a file: read it, digest its bytes and settle its
  * interpreter, producing the {@link ScriptAsset} a `script` operation carries.
  *
- * `path` is resolved against `assetRoot` (default: the current directory) for
- * READING only; the asset records `path` exactly as given, because the server
- * treats it as descriptive identity and refuses anything that is not a plain
- * relative `/`-separated path. The interpreter is `options.interpreter` when
- * given, otherwise inferred from the extension (`.mjs`/`.js`/`.cjs` → node,
- * `.py` → python, `.sh`/`.bash` → bash); a path that implies none is refused
- * with an Error naming it, before anything is sent.
+ * `path` is read from under `assetRoot` (default: the current directory) by
+ * {@link readScriptAsset}, which refuses anything that resolves outside it;
+ * the asset records `path` exactly as given, because the server treats it as
+ * descriptive identity and refuses anything that is not a plain relative
+ * `/`-separated path. The interpreter is `options.interpreter` when given,
+ * otherwise inferred from the extension (`.mjs`/`.js`/`.cjs` → node, `.py` →
+ * python, `.sh`/`.bash` → bash); a path that implies none is refused with an
+ * Error naming it, before anything is read or sent.
  *
  * The file must be valid UTF-8: the digest is of its bytes, and the server
  * re-derives it from the UTF-8 encoding of `content`, so a lossy decode would
  * produce an asset the server refuses (`asset_unavailable`). A leading BOM is
  * kept for the same reason.
  *
- * Node-only. The node modules are imported dynamically so the SDK module
- * still loads in a browser bundle, where only inline assets can be used.
+ * Node-only, like {@link readScriptAsset}.
  */
 export async function pinScriptAsset(
   path: string,
@@ -875,21 +1035,9 @@ export async function pinScriptAsset(
         `(known: ${SCRIPT_INTERPRETERS.join(', ')})`,
     );
   }
-  const [{ readFile }, { createHash }, { resolve }] = await Promise.all([
-    import('node:fs/promises'),
-    import('node:crypto'),
-    import('node:path'),
-  ]);
-  const location = resolve(options.assetRoot ?? process.cwd(), path);
-  let bytes: Uint8Array;
-  try {
-    bytes = await readFile(location);
-  } catch (error) {
-    throw new Error(
-      `cannot read script asset '${path}' (${location}): ${error instanceof Error ? error.message : String(error)}`,
-      { cause: error },
-    );
-  }
+  const readOptions: { assetRoot?: string } = {};
+  if (options.assetRoot !== undefined) readOptions.assetRoot = options.assetRoot;
+  const bytes = await readScriptAsset(path, readOptions);
   let content: string;
   try {
     // `fatal` refuses invalid UTF-8 instead of substituting U+FFFD, and
@@ -897,10 +1045,9 @@ export async function pinScriptAsset(
     // encoding is byte-for-byte the file and the digest below matches it.
     content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
   } catch (error) {
-    throw new Error(`script asset '${path}' (${location}) is not valid UTF-8`, { cause: error });
+    throw new Error(`script asset '${path}' is not valid UTF-8`, { cause: error });
   }
-  const digest = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
-  return { path, digest, interpreter, content };
+  return { path, digest: bytesDigest(bytes), interpreter, content };
 }
 
 /**
@@ -1003,6 +1150,35 @@ export class TaskOrchestrationSDK {
     }
     this.negotiated = contracts;
     return contracts;
+  }
+
+  /**
+   * Negotiate the workflow-graph contract: confirm the server reads the
+   * `schemaVersion` this SDK's graph builder writes, and return the context a
+   * definition must be validated against there — the node kinds and
+   * expression operators the server reads and its `graphNodes`/`graphDepth`
+   * limits ({@link validateWorkflowDefinition}).
+   *
+   * Throws {@link UnsupportedContract} against a server that does not read
+   * this schema version (or predates workflow graphs), before any definition
+   * is built for it.
+   */
+  async negotiateWorkflowGraph(): Promise<GraphValidationContext> {
+    const discovered = await this.discover();
+    const graph = discovered.contracts?.workflowGraph;
+    const versions = graph?.schemaVersions ?? [];
+    if (!graph || !versions.includes(WORKFLOW_GRAPH_SCHEMA_VERSION)) {
+      throw new UnsupportedContract(
+        `the server does not read workflow-graph schemaVersion ${WORKFLOW_GRAPH_SCHEMA_VERSION}` +
+          (versions.length > 0 ? ` (it reads ${versions.join(', ')})` : ' (it advertises none)'),
+        'unsupported_contract_version',
+        versions,
+      );
+    }
+    return {
+      contract: graph,
+      limits: { nodes: discovered.limits.graphNodes, depth: discovered.limits.graphDepth },
+    };
   }
 
   /**
@@ -1175,6 +1351,151 @@ export class TaskOrchestrationSDK {
       `${this.operationPath(await this.taskId(), operationId)}/reconcile`,
       { method: 'POST', headers: { 'If-Match': etag }, body: JSON.stringify(decision) },
     );
+  }
+
+  /**
+   * Negotiate the workflow-run contract (GW4): confirm the server runs
+   * workflow graphs under the contract version this SDK writes. Throws
+   * {@link UnsupportedContract} against a server that does not, or that
+   * predates workflow runs, before anything is sent.
+   */
+  async negotiateWorkflowRuns(): Promise<NonNullable<SdkContracts['workflowRuns']>> {
+    const { contracts } = await this.discover();
+    const runs = contracts?.workflowRuns;
+    const versions = runs?.versions ?? [];
+    if (!runs || !versions.includes(WORKFLOW_RUN_CONTRACT_VERSION)) {
+      throw new UnsupportedContract(
+        `the server does not run workflow graphs under contract ${WORKFLOW_RUN_CONTRACT_VERSION}` +
+          (versions.length > 0 ? ` (it reads ${versions.join(', ')})` : ' (it advertises none)'),
+        'unsupported_contract_version',
+        versions,
+      );
+    }
+    return runs;
+  }
+
+  /**
+   * Start a durable run of a workflow graph under a stable key — or get back
+   * the run that key already names.
+   *
+   * The definition is validated FIRST with this SDK's port of the server's
+   * validator, against the negotiated workflow-graph contract and the asset
+   * bundle; a definition it refuses throws {@link WorkflowDefinitionRejected}
+   * and costs no request. The server validates again (it is the authority),
+   * pins the definition and its assets for the run, and lowers it into rounds
+   * of node instances, each operation node an operation of the task. A retry
+   * with the same key and the same definition, assets and input returns the
+   * SAME run (`disposition: 'existing'`); a different request under the key
+   * throws {@link OperationRejected} `operation_key_conflict`.
+   */
+  async startWorkflowRun<O = unknown>(
+    graph: WorkflowRunGraph,
+    options: StartWorkflowRunOptions,
+  ): Promise<StartWorkflowRunResponse<O>> {
+    await this.negotiateWorkflowRuns();
+    const context = await this.negotiateWorkflowGraph();
+    const assets = workflowRunAssets(graph.assets);
+    const diagnostics = validateWorkflowDefinition(graph.definition, {
+      ...context,
+      assets: new Map(Object.entries(assets)),
+    });
+    if (diagnostics.length > 0) throw new WorkflowDefinitionRejected(diagnostics);
+    const body: Record<string, unknown> = {
+      contractVersion: WORKFLOW_RUN_CONTRACT_VERSION,
+      key: options.key,
+      definition: graph.definition,
+    };
+    if (Object.keys(assets).length > 0) body['assets'] = assets;
+    if (options.input !== undefined) body['input'] = options.input;
+    const taskId = await this.taskId();
+    return this.request<StartWorkflowRunResponse<O>>(
+      `/tasks/${encodeURIComponent(taskId)}/workflow-runs`,
+      { method: 'POST', body: JSON.stringify(body) },
+    );
+  }
+
+  /**
+   * The run and every node instance it materialized. Reading a run brings it
+   * up to date: what its operations got to is folded in and whatever became
+   * ready is started.
+   */
+  async readWorkflowRun<O = unknown>(runId: string): Promise<WorkflowRunView<O>> {
+    return this.request<WorkflowRunView<O>>(this.workflowRunPath(await this.taskId(), runId));
+  }
+
+  /** Every workflow run of the task. */
+  async listWorkflowRuns(): Promise<WorkflowRunRecord[]> {
+    const taskId = await this.taskId();
+    const response = await this.request<WorkflowRunList>(
+      `/tasks/${encodeURIComponent(taskId)}/workflow-runs`,
+    );
+    return response.runs;
+  }
+
+  /**
+   * Wait for the run to SUCCEED and return its view. Any other settled
+   * status — failed, cancelled, or blocked — throws
+   * {@link WorkflowRunNotSucceeded} carrying the view; the caller's own
+   * deadline throws {@link WorkflowRunWaitTimeout}. Paced like
+   * {@link waitOperationRecord}.
+   */
+  async waitWorkflowRunView<O = unknown>(
+    run: string | { id: string },
+    options: WaitOperationOptions = {},
+  ): Promise<WorkflowRunView<O>> {
+    const runId = typeof run === 'string' ? run : run.id;
+    const taskId = await this.taskId();
+    const deadline = options.timeoutMs === undefined ? undefined : Date.now() + options.timeoutMs;
+    for (;;) {
+      throwIfAborted(options.signal);
+      const started = Date.now();
+      const remaining =
+        deadline === undefined ? DEFAULT_SERVER_WAIT_MS : Math.max(0, deadline - started);
+      const waitMs = Math.min(remaining, MAX_SERVER_WAIT_MS);
+      const view = await this.request<WorkflowRunView<O>>(
+        `${this.workflowRunPath(taskId, runId)}/wait?timeoutMs=${waitMs}`,
+        options.signal ? { signal: options.signal } : {},
+      );
+      if (isSettledWorkflowRunStatus(view.run.status)) {
+        if (view.run.status !== 'succeeded') {
+          throw new WorkflowRunNotSucceeded(view as WorkflowRunView);
+        }
+        return view;
+      }
+      const now = Date.now();
+      if (deadline !== undefined && now >= deadline) {
+        throw new WorkflowRunWaitTimeout(view as WorkflowRunView);
+      }
+      let pause = MIN_WAIT_ROUND_TRIP_MS - (now - started);
+      if (deadline !== undefined) pause = Math.min(pause, deadline - now);
+      if (pause > 0) await sleep(pause, options.signal);
+    }
+  }
+
+  /** {@link waitWorkflowRunView}, returning the succeeded run's `output`. */
+  async waitWorkflowRun<O = unknown>(
+    run: string | { id: string },
+    options: WaitOperationOptions = {},
+  ): Promise<O | undefined> {
+    const view = await this.waitWorkflowRunView<O>(run, options);
+    return view.run.output;
+  }
+
+  /**
+   * Cancel an unfinished run: it stops every node it still has in flight and
+   * settles `cancelled` once none can act. Pass the run's ETag (`'*'` cancels
+   * whatever revision is current); a terminal run answers
+   * `invalid_lifecycle_transition`.
+   */
+  async cancelWorkflowRun(runId: string, etag = '*'): Promise<WorkflowRunView> {
+    return this.request<WorkflowRunView>(
+      `${this.workflowRunPath(await this.taskId(), runId)}/cancel`,
+      { method: 'POST', headers: { 'If-Match': etag } },
+    );
+  }
+
+  private workflowRunPath(taskId: string, runId: string): string {
+    return `/tasks/${encodeURIComponent(taskId)}/workflow-runs/${encodeURIComponent(runId)}`;
   }
 
   /**
@@ -1850,6 +2171,32 @@ function abortReason(signal?: AbortSignal): Error {
   if (signal?.reason instanceof Error) return signal.reason;
   if (signal?.reason !== undefined) return new Error(String(signal.reason));
   return new Error('Session event subscription cancelled');
+}
+
+/**
+ * A run's asset bundle on the wire: path → UTF-8 text. Bytes are decoded
+ * strictly (invalid UTF-8 is refused, a leading BOM is kept) because the
+ * server re-derives each digest from the text's UTF-8 encoding.
+ */
+function workflowRunAssets(assets: WorkflowRunGraph['assets']): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (assets === undefined) return out;
+  const entries: Iterable<[string, Uint8Array | string]> =
+    assets instanceof Map
+      ? (assets as ReadonlyMap<string, Uint8Array>).entries()
+      : Object.entries(assets as Readonly<Record<string, string>>);
+  for (const [path, value] of entries) {
+    if (typeof value === 'string') {
+      out[path] = value;
+      continue;
+    }
+    try {
+      out[path] = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(value);
+    } catch (error) {
+      throw new Error(`workflow asset '${path}' is not valid UTF-8`, { cause: error });
+    }
+  }
+  return out;
 }
 
 function throwIfAborted(signal?: AbortSignal): void {

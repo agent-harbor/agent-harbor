@@ -355,6 +355,22 @@ pub struct SandboxConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_escape: Option<bool>,
 
+    /// Mount the session's workspace read-only inside the sandbox.
+    ///
+    /// The workspace is bound read-only onto itself after the writable areas
+    /// are opened (`readonly-bind-mounts`), so nothing the agent runs can
+    /// change it; `rw-paths` outside it stay writable, which is where an
+    /// agent that only reports writes its report. Meant for a session that
+    /// reads a repository and changes nothing in it (an investigation). With
+    /// `mode: static` (default-deny for writes) the agent then writes only to
+    /// its `rw-paths`, the private `/tmp` and its own managed home.
+    ///
+    /// CLI: `--read-only-workspace`
+    ///
+    /// Default: false
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only_workspace: Option<bool>,
+
     /// Configurable sudo broker settings for this session.
     ///
     /// When present and armed (either `allow-dynamic = true` or a non-empty
@@ -502,6 +518,9 @@ impl SandboxConfig {
         if other.allow_escape.is_some() {
             self.allow_escape = other.allow_escape;
         }
+        if other.read_only_workspace.is_some() {
+            self.read_only_workspace = other.read_only_workspace;
+        }
         if let Some(ref other_sudo) = other.sudo {
             let mut sudo = self.sudo.clone().unwrap_or_default();
             sudo.merge(other_sudo);
@@ -607,6 +626,7 @@ pub fn stable_test_sandbox_config() -> SandboxConfig {
         mmap_exec_allowlist: Vec::new(),
         allow_escape: Some(true),
         sudo: None,
+        read_only_workspace: None,
     }
 }
 
@@ -985,6 +1005,7 @@ mod tests {
             }),
             allow_escape: Some(true),
             sudo: None,
+            read_only_workspace: None,
         };
 
         let json = serde_json::to_string_pretty(&config).unwrap();

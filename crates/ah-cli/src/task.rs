@@ -1210,6 +1210,7 @@ impl TaskCreateArgs {
             // Resolved from --priority / AH_PRIORITY / [inbox] default-priority
             // by the caller (`crate::session_priority`).
             priority: Some(priority),
+            allowed_tools: None,
         }
     }
 
@@ -1367,6 +1368,7 @@ impl TaskCreateArgs {
             branch: None,
             final_message: None,
             priority: Some(detach_priority),
+            description: None,
         };
         crate::detach::run_detachable(
             work,
@@ -2243,15 +2245,10 @@ impl TaskCreateArgs {
         primaries.contains(branch)
     }
 
-    /// Ensure the working tree is clean before creating a metadata commit.
-    ///
-    /// The task-file case used to be exempt: those commits were path-limited to
-    /// the file being written, so a user's own changes were left alone. Only
-    /// metadata-only commits remain, and they are NOT path-limited, so the
-    /// guard now applies whenever one is going to be made — including under an
-    /// explicitly dirty starting point, which previously skipped it.
+    /// Default task creation requires a clean tree. Explicit dirty captures
+    /// preserve user staging through the index-safe metadata-only commit.
     fn should_require_clean_working_tree(&self, create_metadata_commits: bool) -> bool {
-        create_metadata_commits
+        create_metadata_commits && self.starting_point != Some(StartingPointMode::Dirty)
     }
 
     /// Ensure working tree is clean before creating commits or task files.
@@ -3121,7 +3118,7 @@ impl TaskCreateArgs {
 
         let message = self.build_metadata_commit_message(repo, branch_name);
         let status = Command::new("git")
-            .args(["commit", "--allow-empty", "-m", &message])
+            .args(["commit", "--allow-empty", "--only", "-m", &message])
             .current_dir(repo.root())
             .status()
             .context("Failed to spawn git commit for metadata-only commit")?;
@@ -5504,6 +5501,7 @@ kind = "fixture"
             phase: Some("startup".to_string()),
             executive_summary: None,
             elapsed_ms: Some(12),
+            origins: Vec::new(),
         };
 
         let output = TaskCreateArgs::format_loop_driver_create_output(&response, true, true)
@@ -6821,8 +6819,7 @@ exit {}
                     editor_exit_code
                 );
 
-                fs::write(&script_path, &script_content)?;
-                Command::new("chmod").args(["+x", &script_path.to_string_lossy()]).output()?;
+                ah_test_process_tree::write_executable(&script_path, &script_content)?;
                 editor_script = Some(script_path);
             }
 
@@ -7402,26 +7399,18 @@ exit {}
         Ok(())
     }
 
-    /// Verifies the clean-tree guard now follows the metadata-commit flag alone.
-    ///
-    /// This replaces a test of the task-file exemption: those commits were
-    /// path-limited to the file being written, so an explicitly dirty starting
-    /// point was allowed to keep the user's own changes unstaged. Only
-    /// metadata-only commits remain and they are not path-limited, so the
-    /// exemption went with the files — a dirty starting point no longer skips
-    /// the guard, which is a deliberate tightening and the reason this test
-    /// asserts the opposite of what it used to.
+    /// Explicit dirty captures preserve staging while default task creation
+    /// continues to require a clean tree when metadata commits are enabled.
     #[test]
     #[serial_test::parallel(env)]
-    fn test_clean_tree_guard_follows_metadata_commit_flag() {
+    fn test_clean_tree_guard_preserves_explicit_dirty_metadata_mode() {
         let dirty_args = TaskCreateArgs {
             starting_point: Some(StartingPointMode::Dirty),
             ..base_task_args()
         };
         assert!(
-            dirty_args.should_require_clean_working_tree(true),
-            "metadata-only commits are not path-limited, so even an explicit dirty \
-             starting point must require a clean tree"
+            !dirty_args.should_require_clean_working_tree(true),
+            "explicit dirty captures preserve staging through index-safe metadata commits"
         );
         assert!(
             !dirty_args.should_require_clean_working_tree(false),
@@ -7938,12 +7927,17 @@ exit {}
             EnvVarGuard::set("AH_FS_SNAPSHOTS_DAEMON_SOCKET", daemon.socket_path());
         let _snapshot_provider_env = EnvVarGuard::set_str("AH_SNAPSHOT_PROVIDER", "zfs");
 
-        // Create a subdirectory for this test
-        let repo_dir = zfs_test_mount.join("agent_start_fs_test");
-        if repo_dir.exists() {
-            std::fs::remove_dir_all(&repo_dir)?;
-        }
-        std::fs::create_dir_all(&repo_dir)?;
+        // A dataset of this test's own, not a subdirectory of the shared test
+        // dataset: a retained snapshot is taken only of a dataset the session
+        // owns (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "What a
+        // retained ZFS snapshot may capture"). Dropped after the snapshot
+        // cleanup below, which it outlives.
+        let owned_dataset = crate::test_config::OwnedZfsTestDataset::create(
+            daemon.socket_path(),
+            "agent_start_fs",
+        )?;
+        let repo_dir = owned_dataset.mountpoint.clone();
+        let zfs_dataset = owned_dataset.dataset.clone();
 
         // Initialize git repo using the shared helper
         ah_repo::test_helpers::initialize_git_repo(&repo_dir)
@@ -8999,11 +8993,65 @@ expect:
     }
 
     /// Tests Codex CLI with deterministic Git-backed isolation.
+    ///
+    /// The session runs in a Git worktree of its own and the launch removes
+    /// it when the session ends (specs/FS-Snapshots/Git-Based-Snapshots.md
+    /// § "Cleanup"), so what the session saw is recorded by the agent itself,
+    /// while it runs, into the test's log directory: its working directory,
+    /// that directory's Git directory, and the file it wrote there.
     #[test]
     #[serial_test::parallel(env)]
     fn integration_test_codex_git_isolation() -> Result<()> {
         let context = CodexCliTestContext::new("integration_test_codex_git_isolation")?;
-        let server = MockCodexServer::start(&context.write_file_scenario()?, &context.log_dir)?;
+        let observed = context.log_dir.join("session-workspace.txt");
+        let observe_command = format!(
+            "{{ pwd -P; git rev-parse --path-format=absolute --git-common-dir; cat test.txt; }} > '{}'",
+            observed.display()
+        );
+        let scenario_path = context.log_dir.join("git-isolation-scenario.yaml");
+        fs::write(
+            &scenario_path,
+            format!(
+                r#"name: codex_git_isolation
+initialPrompt: {CODEX_TEST_PROMPT}
+timeline:
+  - llmResponse:
+      - assistant:
+          - content: Creating the requested test file.
+            relativeTime: 10
+  - agentToolUse:
+      toolName: writeFile
+      toolCallId: codex-write-test-file
+      args:
+        path: test.txt
+        text: {CODEX_TEST_CONTENT}
+      result: File created
+      status: ok
+  - llmResponse:
+      - assistant:
+          - content: Recording the workspace.
+            relativeTime: 10
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: codex-record-workspace
+      args:
+        command: "{}"
+      result: Workspace recorded
+      status: ok
+  - llmResponse:
+      - assistant:
+          - content: Created test.txt successfully.
+            relativeTime: 10
+expect:
+  exitCode: 0
+  artifacts:
+    - type: taskFile
+      pattern: test.txt
+"#,
+                observe_command.replace('\\', "\\\\").replace('"', "\\\"")
+            ),
+        )?;
+        let server = MockCodexServer::start(&scenario_path, &context.log_dir)?;
         let mut command = context.command(&server.host_url());
         command.arg("--working-copy").arg("isolated").arg("--fs-snapshots").arg("git");
         context.run(command)?;
@@ -9014,35 +9062,49 @@ expect:
             context.repo.path().display(),
             context.full_output_hint()
         );
+        let observed = fs::read_to_string(&observed).with_context(|| {
+            format!(
+                "read {}; {}",
+                observed.display(),
+                context.full_output_hint()
+            )
+        })?;
+        let mut observed = observed.lines();
+        let session_cwd = PathBuf::from(observed.next().unwrap_or_default());
+        let session_common_dir = PathBuf::from(observed.next().unwrap_or_default());
+        let session_file = observed.collect::<Vec<_>>().join("\n");
         let worktree_root = context.git_worktree_root();
+        anyhow::ensure!(
+            session_cwd.parent() == Some(worktree_root.canonicalize()?.as_path()),
+            "the session did not run in a Git worktree under {}: {}; {}",
+            worktree_root.display(),
+            session_cwd.display(),
+            context.full_output_hint()
+        );
+        anyhow::ensure!(
+            session_common_dir == context.repo.path().canonicalize()?.join(".git"),
+            "the session's workspace is not a worktree of the source repository: {}; {}",
+            session_common_dir.display(),
+            context.full_output_hint()
+        );
+        anyhow::ensure!(
+            session_file == CODEX_TEST_CONTENT.trim_end_matches('\n'),
+            "the session's test.txt content mismatch: {session_file:?}; {}",
+            context.full_output_hint()
+        );
+
+        // The session's worktree ended with it: nothing under the root and
+        // no registration left in the source repository.
         let mut worktrees = fs::read_dir(&worktree_root)
             .with_context(|| format!("read Git worktree root {}", worktree_root.display()))?
             .map(|entry| entry.map(|entry| entry.path()))
             .collect::<std::io::Result<Vec<_>>>()?;
         worktrees.retain(|path| path.is_dir());
         anyhow::ensure!(
-            worktrees.len() == 1,
-            "expected exactly one Git-isolated workspace under {}, found {:?}; {}",
+            worktrees.is_empty(),
+            "the ended session left Git workspaces under {}: {:?}; {}",
             worktree_root.display(),
             worktrees,
-            context.full_output_hint()
-        );
-        let worktree = &worktrees[0];
-        context.assert_expected_file(worktree)?;
-        anyhow::ensure!(
-            worktree.canonicalize()? != context.repo.path().canonicalize()?,
-            "Git-isolated workspace resolved to the source checkout; {}",
-            context.full_output_hint()
-        );
-        let git_dir = std::process::Command::new("git")
-            .args(["rev-parse", "--git-dir"])
-            .current_dir(worktree)
-            .env("HOME", context._home.path())
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .output()?;
-        anyhow::ensure!(
-            git_dir.status.success(),
-            "isolated workspace is not a valid Git worktree; {}",
             context.full_output_hint()
         );
         let worktree_list = std::process::Command::new("git")
@@ -9062,8 +9124,8 @@ expect:
             .map(PathBuf::from)
             .collect::<Vec<_>>();
         anyhow::ensure!(
-            registered.len() == 2 && registered.iter().any(|path| path == worktree),
-            "completed session did not retain exactly one registered isolated workspace: {registered:?}; {}",
+            registered.len() == 1,
+            "the ended session left a registered worktree: {registered:?}; {}",
             context.full_output_hint()
         );
         server.assert_observed()?;

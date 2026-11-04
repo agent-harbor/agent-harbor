@@ -80,6 +80,18 @@ pub struct BridgeReport {
     /// One entry per credential the pass looked at: its tier, what happened and
     /// why (see [`CredentialOutcome`]).
     pub outcomes: Vec<CredentialOutcome>,
+    /// The credentials whose vault entries this pass sealed
+    /// (`agent:name/<credential id>`; `specs/Vault-Account-Credentials.md`).
+    pub published: Vec<String>,
+    /// Accounts this device lists from the vault without a secret of them
+    /// (metadata entries created by this pass, `agent:name`; decision Q68).
+    pub listed: Vec<String>,
+    /// Objects this pass uploaded at once, with their local version then: a
+    /// claim's compare-and-set (Q69) and a handover's upload (Q72). The
+    /// push that follows reports them as pushed and does not put them again
+    /// unless they changed since.
+    #[serde(skip)]
+    pub uploaded: BTreeMap<String, u64>,
 }
 
 impl BridgeReport {
@@ -93,6 +105,9 @@ impl BridgeReport {
         self.warnings.extend(other.warnings);
         self.refused.extend(other.refused);
         self.outcomes.extend(other.outcomes);
+        self.published.extend(other.published);
+        self.listed.extend(other.listed);
+        self.uploaded.extend(other.uploaded);
     }
 }
 
@@ -310,7 +325,7 @@ fn file_mtime(path: &Path) -> Option<DateTime<Utc>> {
 
 /// Open the personal object `id` and parse it as a registry envelope.
 /// `Ok(None)` when the object is absent, shared, or not an envelope.
-fn open_payload(vault: &mut Vault, id: &str) -> Result<Option<RegistryVaultPayload>> {
+pub(crate) fn open_payload(vault: &mut Vault, id: &str) -> Result<Option<RegistryVaultPayload>> {
     let Some(LocalObject::Personal(object)) = vault.read_object(id)? else {
         return Ok(None);
     };
@@ -348,9 +363,24 @@ fn seal_payload(vault: &mut Vault, payload: &RegistryVaultPayload) -> Result<Sea
         );
     }
     let id = registry_object_id(&payload.account.name, &payload.account.agent);
+    let mut payload = payload.clone();
     if let Some(existing) = open_payload(vault, &id)? {
-        if existing.same_content(payload) {
+        // What the vault records of the account (`entry`, the two-level
+        // model's revision, identity and primary credential) is not the
+        // registry's to drop: it is compared as the vault has it, and kept
+        // (with its revision advanced) when the secret changes.
+        let mut comparable = payload.clone();
+        comparable.entry = existing.entry.clone();
+        if existing.same_content(&comparable) {
             return Ok(SealOutcome::Unchanged(id));
+        }
+        if !existing.tombstone {
+            let device = vault.read_this_device().ok().map(|device| device.id);
+            crate::credentials::vault_accounts::carry_entry(
+                &existing,
+                &mut payload,
+                device.as_deref(),
+            );
         }
     }
     let bytes = payload.to_bytes()?;
@@ -413,7 +443,10 @@ pub async fn reconcile_registry_into_vault(
 /// A held or retired account is never sealed
 /// (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § Sync of held logins). For an account this
 /// device holds, the vault object is made a holder tombstone if it is not
-/// one yet (custody taken while the vault was locked).
+/// one yet (custody taken while the vault was locked), unless the record has
+/// problems ([`ah_credentials::custody::held_record_problems`]: no key file,
+/// no login the proxy can hold): a record written by hand must never turn
+/// the one remaining copy of a login into a tombstone.
 pub async fn reconcile_registry_into_vault_except(
     vault: &mut Vault,
     config: &CredentialsConfig,
@@ -421,7 +454,34 @@ pub async fn reconcile_registry_into_vault_except(
     include_rotating: bool,
     skip: &BTreeMap<(String, String), String>,
 ) -> Result<BridgeReport> {
+    reconcile_registry_into_vault_selected(
+        vault,
+        config,
+        passphrase,
+        include_rotating,
+        skip,
+        &|_| true,
+    )
+    .await
+}
+
+/// [`reconcile_registry_into_vault_except`] over the registry accounts
+/// `select` accepts only (`push --account`); the others are not looked at.
+pub async fn reconcile_registry_into_vault_selected(
+    vault: &mut Vault,
+    config: &CredentialsConfig,
+    passphrase: Option<&str>,
+    include_rotating: bool,
+    skip: &BTreeMap<(String, String), String>,
+    select: &(dyn Fn(&Account) -> bool + Sync),
+) -> Result<BridgeReport> {
     let mut report = BridgeReport::default();
+    // The retires (and removals of one credential) recorded while the vault
+    // was locked (Q73), before the registry is read: they delete this
+    // device's own secrets of what they retire.
+    report
+        .warnings
+        .extend(crate::credentials::vault_accounts::apply_pending_lifecycle(vault, config).await?);
     let registry = load_registry(config).await.context("load the credential registry")?;
     // Removals made while the vault was locked become tombstones now.
     for label in apply_pending_removals(vault, config).await? {
@@ -430,7 +490,7 @@ pub async fn reconcile_registry_into_vault_except(
         ));
     }
     let this_device = ah_credentials::held::this_host_device_id(config);
-    for account in &registry.accounts {
+    for account in registry.accounts.iter().filter(|account| select(account)) {
         // One credential per pass of this block, so its outcome (and tier) is
         // exact; `break 'item` ends the credential's decision.
         let mut one = BridgeReport::default();
@@ -443,6 +503,11 @@ pub async fn reconcile_registry_into_vault_except(
                 one.skipped.push(format!("{label}: {reason}"));
                 break 'item;
             }
+            if account.is_metadata_entry() {
+                // Listed from the vault; its secrets are on other devices.
+                one.unchanged.push(label.clone());
+                break 'item;
+            }
             if account.status == ah_credentials::AccountStatus::Retired {
                 one.skipped.push(format!(
                     "{label}: retired copy of a login another device holds; never synced"
@@ -451,6 +516,20 @@ pub async fn reconcile_registry_into_vault_except(
             }
             if let Some(holder) = &account.holder {
                 if Some(holder.device.as_str()) == this_device.as_deref() {
+                    let problems =
+                        ah_credentials::custody::held_record_problems(config, account).await;
+                    if !problems.is_empty() {
+                        one.skipped.push(format!(
+                            "{label}: held here, but its holder record has problems ({}); its \
+                             vault object is left as it is",
+                            problems
+                                .iter()
+                                .map(ah_credentials::custody::HeldRecordProblem::code)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ));
+                        break 'item;
+                    }
                     let id = registry_object_id(&account.name, &account.agent);
                     let is_tombstone = open_payload(vault, &id)?.is_some_and(|p| p.tombstone);
                     if !is_tombstone {
@@ -740,6 +819,18 @@ async fn materialize_one(
     // removes this device's copy, unless that copy was created after the
     // removal (the name was re-added here).
     if remote.is_deletion() {
+        // An entry of the two-level model whose account is still active
+        // (`active, no credential`: its last credential was retired or
+        // removed, `specs/Vault-Account-Credentials.md` § The account entry)
+        // is not a removal here, and neither is the tombstone of an account
+        // merged into another (Q82 rule 5): its credentials moved, and a key
+        // file of one stays where it is. What the vault says per credential
+        // is applied by the lifecycle pass and the view.
+        let merged = remote.entry.as_ref().is_some_and(|meta| meta.merged_into.is_some());
+        if merged || remote.lifecycle_state() == ah_credentials::vault_account::EntryState::Active {
+            report.unchanged.push(label);
+            return Ok(report);
+        }
         return apply_deletion(config, &remote, local.as_ref(), label).await;
     }
 
@@ -747,9 +838,16 @@ async fn materialize_one(
     // is never materialized: it retires the local copies of the account on
     // every device except the holder.
     if remote.tombstone {
-        let (retired, warnings) = crate::credentials::custody::apply_tombstone(config, &remote)
-            .await
-            .with_context(|| format!("retire the local copies of {label}"))?;
+        // An account entry of the two-level model decides per credential
+        // (`specs/Vault-Account-Credentials.md` § When the vault and the
+        // secrets disagree); an older release's holder tombstone as before.
+        let (retired, warnings) = if remote.entry.is_some() {
+            crate::credentials::vault_accounts::apply_held_entry(vault, config, &remote, previous)
+                .await
+        } else {
+            crate::credentials::custody::apply_tombstone(config, &remote).await
+        }
+        .with_context(|| format!("retire the local copies of {label}"))?;
         if retired.is_empty() {
             report.unchanged.push(label);
         }
@@ -772,7 +870,10 @@ async fn materialize_one(
         return Ok(report);
     }
     if let Some(local) = &local {
-        if local.status == ah_credentials::AccountStatus::Retired || local.holder.is_some() {
+        if local.status == ah_credentials::AccountStatus::Retired
+            || local.holder.is_some()
+            || local.is_metadata_entry()
+        {
             report.skipped.push(format!(
                 "{label}: the local entry is held by the LLM proxy or retired; a pulled copy is \
                  not applied over it (`ah credentials remove` a retired copy first)"
@@ -809,7 +910,12 @@ async fn materialize_one(
     };
 
     let local_payload = match registry_payload(config, &local, passphrase).await {
-        Ok(payload) => Some(payload),
+        // The registry carries no `entry`; it is the vault's, so the local
+        // copy is compared as if it had the pulled one.
+        Ok(mut payload) => {
+            payload.entry = remote.entry.clone();
+            Some(payload)
+        }
         // The local key file is missing/unreadable: the registry entry is
         // stale, so the pulled credential repairs it.
         Err(_) if !local_key_file_present(config, &local) => None,
@@ -824,8 +930,13 @@ async fn materialize_one(
             report.unchanged.push(label);
             return Ok(report);
         }
-        let local_unchanged_since_sync =
-            previous.map(|prev| prev.same_content(local_payload)).unwrap_or(false);
+        let local_unchanged_since_sync = previous
+            .map(|prev| {
+                let mut prev = prev.clone();
+                prev.entry = local_payload.entry.clone();
+                prev.same_content(local_payload)
+            })
+            .unwrap_or(false);
         if !local_unchanged_since_sync {
             let local_bytes = local_payload.to_bytes()?;
             let remote_bytes = remote.to_bytes()?;
@@ -992,6 +1103,19 @@ fn seal_deletion_tombstone(
     let id = registry_object_id(&account.name, &account.agent);
     if let Some(existing) = open_payload(vault, &id)? {
         if existing.tombstone && !existing.is_deletion() {
+            // An account entry of the vault account registry: this device's
+            // own credentials of it are removed, and the account with them
+            // when no other device holds one
+            // (`specs/Vault-Account-Credentials-Operations.md` § Retire and
+            // remove at both levels). An older release's holder tombstone is
+            // kept, as before: custody outranks a plain removal.
+            if existing.entry.is_some()
+                && crate::credentials::vault_accounts::remove_own_credentials(
+                    vault, &existing, deleted_at,
+                )?
+            {
+                return Ok(RemovalSync::Tombstoned);
+            }
             return Ok(RemovalSync::HolderKept);
         }
         if existing.is_deletion() {
@@ -1050,7 +1174,13 @@ pub async fn sync_removal(config: &CredentialsConfig, account: &Account) -> Resu
         ));
     }
     let outcome = seal_deletion_tombstone(&mut vault, account, deleted_at)?;
+    // The registry stays a view of the vault (decision Q67, VAR-AREQ1): an
+    // account the vault still lists (its credentials held by other devices,
+    // as after removing a retired copy) is listed again at once, as a
+    // metadata entry, not only after the next pull.
+    let view = crate::credentials::vault_accounts::refresh_view(&mut vault, config).await;
     vault.lock();
+    view.context("list the vault's accounts in the registry")?;
     Ok(outcome)
 }
 
@@ -1126,6 +1256,9 @@ async fn apply_deletion(
     };
     match local {
         None => report.unchanged.push(label),
+        // A metadata entry is the vault's view, which the projection after
+        // the pull unlists (decision Q67); it has no file to delete.
+        Some(local) if local.is_metadata_entry() => report.unchanged.push(label),
         Some(local)
             if local.holder.is_some() || local.status == ah_credentials::AccountStatus::Retired =>
         {

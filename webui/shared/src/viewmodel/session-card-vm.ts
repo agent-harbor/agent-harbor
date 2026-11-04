@@ -34,7 +34,8 @@
  * ```
  */
 
-import type { Session, SessionStatus, MilestoneProgressResponse } from '../api.js';
+import type { Session, SessionOrigin, SessionStatus, MilestoneProgressResponse } from '../api.js';
+import { sessionOrigin } from '../api.js';
 
 /** The closed vocabulary of a report's `outcome:` line (specs/Sub-Session-Reporting.md). */
 import type { SessionAccountAffinity } from './session-account-affinity-vm.js';
@@ -219,6 +220,13 @@ export interface SessionCardViewProps {
 
   /** Link href for navigating to the session detail page */
   detailHref: string;
+
+  /**
+   * Where the session runs when it is a fleet session the local daemon lists
+   * (Self-Hosted-Fleet M15): the connected server and the executor. Absent
+   * for a session of this machine.
+   */
+  origin?: SessionOrigin | undefined;
 
   // -- Status display --
 
@@ -437,9 +445,21 @@ export class SessionCardVM {
     return this.config.session.prompt ?? '';
   }
 
-  /** Prompt text truncated for card display. */
+  /**
+   * Prompt text truncated for card display. A fleet session listed from the
+   * daemon's lifecycle index carries no prompt; it is titled by where it runs.
+   */
   get truncatedPrompt(): string {
+    const origin = this.origin;
+    if (!this.config.session.prompt && origin) {
+      return `Session on ${origin.server}`;
+    }
     return truncatePrompt(this.config.session.prompt);
+  }
+
+  /** Where the session runs, for a fleet session (see {@link sessionOrigin}). */
+  get origin(): SessionOrigin | undefined {
+    return sessionOrigin(this.config.session);
   }
 
   /** Navigation href to the session detail page. */
@@ -566,6 +586,7 @@ export class SessionCardVM {
       prompt: this.prompt,
       truncatedPrompt: this.truncatedPrompt,
       detailHref: this.detailHref,
+      ...(this.origin ? { origin: this.origin } : {}),
       sessionStatus: this.sessionStatus,
       awaitingInput: this.config.session.awaiting_input,
       awaitingInputSource: this.config.session.awaiting_input_source,

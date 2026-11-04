@@ -138,7 +138,8 @@ const LEDGER_COORDINATES: [&str; 3] = [
     "AH_DAEMON_DB_PATH",
 ];
 
-/// `AH_SUPERVISOR_SESSION_ID` is a routing name, not a ledger coordinate.
+/// `AH_NOTIFY_SESSION_ID` and its deprecated alias `AH_SUPERVISOR_SESSION_ID`
+/// are routing names, not ledger coordinates.
 ///
 /// Since `9d4925b0e` the sub-session launch exports it through the agent's
 /// command environment on purpose (`sub_session_reporting`), so the blocker
@@ -152,12 +153,14 @@ fn assert_supervisor_id_is_only_a_routing_name(
     environment: &BTreeMap<String, String>,
     fixture: &Supervised,
 ) {
-    let id = environment.get("AH_SUPERVISOR_SESSION_ID").map(String::as_str);
-    assert!(
-        matches!(id, Some(UNSET) | Some(SUPERVISOR)),
-        "AH_SUPERVISOR_SESSION_ID may only name the supervisor, got {id:?}\n{}",
-        fixture.diagnostics()
-    );
+    for name in ["AH_NOTIFY_SESSION_ID", "AH_SUPERVISOR_SESSION_ID"] {
+        let id = environment.get(name).map(String::as_str);
+        assert!(
+            matches!(id, Some(UNSET) | Some(SUPERVISOR)),
+            "{name} may only name the supervisor, got {id:?}\n{}",
+            fixture.diagnostics()
+        );
+    }
 }
 
 /// The Claude credential every launch is given. `ClaudeAgent`'s preflight
@@ -290,7 +293,7 @@ impl Supervised {
     fn write_fake_agent(&self, extra: &str) -> PathBuf {
         let path = self.bin.join("claude");
         let ah = ah_bin();
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &path,
             format!(
                 r#"#!/bin/sh
@@ -300,6 +303,8 @@ esac
 {{
   printf 'AH_SESSION_ID=%s\n' "${{AH_SESSION_ID-{UNSET}}}"
   printf 'AH_SUPERVISOR_SESSION_ID=%s\n' "${{AH_SUPERVISOR_SESSION_ID-{UNSET}}}"
+  printf 'AH_NOTIFY_SESSION_ID=%s\n' "${{AH_NOTIFY_SESSION_ID-{UNSET}}}"
+  printf 'AH_PARENT_SESSION_ID=%s\n' "${{AH_PARENT_SESSION_ID-{UNSET}}}"
   printf 'AH_SUPERVISOR_DAEMON_DB_PATH=%s\n' "${{AH_SUPERVISOR_DAEMON_DB_PATH-{UNSET}}}"
   printf 'AH_SUPERVISOR_NOTIFY_SOCKET=%s\n' "${{AH_SUPERVISOR_NOTIFY_SOCKET-{UNSET}}}"
   printf 'AH_HOME=%s\n' "${{AH_HOME-{UNSET}}}"
@@ -327,9 +332,6 @@ exit 0
             ),
         )
         .expect("write the stand-in agent");
-        let mut permissions = std::fs::metadata(&path).expect("stat the agent").permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-        std::fs::set_permissions(&path, permissions).expect("make the agent executable");
         path
     }
 
@@ -366,6 +368,8 @@ exit 0
             // Nothing may arrive pre-answered: the supervisor channel is what
             // production has to construct.
             .env_remove("AH_SUPERVISOR_SESSION_ID")
+            .env_remove("AH_NOTIFY_SESSION_ID")
+            .env_remove("AH_PARENT_SESSION_ID")
             .env_remove("AH_SUPERVISOR_DAEMON_DB_PATH")
             .env_remove("AH_SUPERVISOR_NOTIFY_SOCKET")
             .env_remove("AH_DETACH_AGENTS")
@@ -391,6 +395,8 @@ exit 0
             .env("AH_TENANT_ID", ORG)
             .env_remove("AH_SESSION_ID")
             .env_remove("AH_SUPERVISOR_SESSION_ID")
+            .env_remove("AH_NOTIFY_SESSION_ID")
+            .env_remove("AH_PARENT_SESSION_ID")
             .env_remove("AH_SUPERVISOR_DAEMON_DB_PATH")
             .env_remove("AH_SUPERVISOR_NOTIFY_SOCKET")
             .arg("--config")
@@ -1140,6 +1146,13 @@ async fn a_sandboxed_reviewer_reaches_its_supervisor_through_the_append_only_end
     // supervisor's ledger, and an endpoint.
     let environment = fixture.agent_environment();
     assert_supervisor_id_is_only_a_routing_name(&environment, &fixture);
+    assert_eq!(
+        environment.get("AH_PARENT_SESSION_ID").map(String::as_str),
+        Some("m6-sandboxed.security"),
+        "the direct parent crosses the sandbox through the command env, and it is the \
+         review-run node rather than the notification recipient\n{}",
+        fixture.diagnostics()
+    );
     for dropped in LEDGER_COORDINATES {
         assert_eq!(
             environment.get(dropped).map(String::as_str),
@@ -1286,10 +1299,22 @@ async fn a_reviewer_the_runs_daemon_launched_reaches_its_supervisor() {
         "a reviewer is a sub-session with a recording id of its own\n{}",
         fixture.diagnostics()
     );
+    // The split: the notification recipient (and its deprecated alias) is
+    // the supervisor, inherited through the envelope; the DIRECT parent is
+    // the review run's node, which sub-session reporting resolves and must
+    // not be allowed to re-target the recipient with.
+    for name in ["AH_NOTIFY_SESSION_ID", "AH_SUPERVISOR_SESSION_ID"] {
+        assert_eq!(
+            environment.get(name).map(String::as_str),
+            Some(SUPERVISOR),
+            "the reviewer must be handed the supervisor channel as {name}\n{}",
+            fixture.diagnostics()
+        );
+    }
     assert_eq!(
-        environment.get("AH_SUPERVISOR_SESSION_ID").map(String::as_str),
-        Some(SUPERVISOR),
-        "the reviewer must be handed the supervisor channel\n{}",
+        environment.get("AH_PARENT_SESSION_ID").map(String::as_str),
+        Some("m6-supervisor.security"),
+        "and its direct parent is the review-run node, under its own name\n{}",
         fixture.diagnostics()
     );
     assert_eq!(

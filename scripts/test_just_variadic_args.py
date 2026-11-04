@@ -339,6 +339,23 @@ class JustVariadicArgsTests(unittest.TestCase):
         self.assertEqual(self.calls_of(self.run_recipe("test-rust", []), "just"), [["test-platform"]])
         self.assertEqual(self.calls_of(self.run_recipe("test-rust", USER_ARGS), "just"), [])
 
+    def test_postgres_and_nextest_recipes_run_under_set_shell(self) -> None:
+        # A `#!/usr/bin/env bash` recipe bypasses `set shell`
+        # (`scripts/nix-env.sh`), so from a terminal outside the dev shell it ran
+        # with the caller's PATH: no cargo-nextest, no PostgreSQL, and
+        # with-ephemeral-postgres.sh refused with "'initdb' not found on PATH".
+        # Every recipe that starts the database gate or nextest must therefore be
+        # a line recipe. `--dump-format json` reports `shebang` per recipe.
+        dump = subprocess.run(
+            [self.just, "--justfile", str(ROOT / "Justfile"), "--dump", "--dump-format", "json"],
+            check=True, capture_output=True, text=True, timeout=60,
+        )
+        offenders = sorted(
+            name for name, recipe in json.loads(dump.stdout)["recipes"].items()
+            if recipe["shebang"] and any(marker in json.dumps(recipe["body"]) for marker in ("with-ephemeral-postgres.sh", "cargo nextest"))
+        )
+        self.assertEqual(offenders, [], "shebang recipes that bypass the dev shell")
+
 
 if __name__ == "__main__":
     unittest.main()

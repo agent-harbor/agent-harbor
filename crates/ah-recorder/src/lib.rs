@@ -33,6 +33,8 @@ pub mod filesystem_sandbox;
 pub mod format;
 pub mod ipc;
 pub mod link_resolver;
+/// A session's captured LLM traffic (HD-AREQ5), reassembled from its AHR file.
+pub mod llm_traffic;
 pub mod non_interactive;
 pub mod passthrough_recorder;
 pub mod pty;
@@ -41,6 +43,9 @@ pub mod pty_utils;
 #[cfg(windows)]
 #[path = "pty_utils_windows.rs"]
 pub mod pty_utils;
+/// A writer that never blocks its caller and never drops what it accepted:
+/// the live recorder's PTY input and terminal output.
+pub mod queued_writer;
 // session_moments is a Unix-domain-socket IPC server (tokio UnixListener/
 // UnixStream), so it is Unix-only. Nothing references it on Windows.
 /// The gate that decides whether Agent Harbor may answer a third-party
@@ -116,7 +121,8 @@ pub use terminal_size::{
     InvalidTerminalDimensions, usable_terminal_dimensions, validate_terminal_dimensions,
 };
 pub use terminal_state::{
-    ColumnIndex, InMemoryLineIndex, LineIndex, ScreenLineIndex, TermFeatures, TerminalState,
+    ColumnIndex, InMemoryLineIndex, LineIndex, ProgramCursor, SavedMainScreen, ScreenLineIndex,
+    TermFeatures, TerminalState,
 };
 pub use writer::{AhrWriter, WriterConfig, now_ns};
 
@@ -128,6 +134,7 @@ pub use non_interactive::{
 
 pub mod ahr_events;
 pub mod reader;
+pub mod recording_seal;
 pub mod replay;
 pub use ahr_events::{AhrEvent, AhrSnapshot};
 pub use reader::AhrReader;

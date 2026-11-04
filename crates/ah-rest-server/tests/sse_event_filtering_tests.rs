@@ -85,6 +85,7 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
         marketplace_catalog: ah_rest_server::state::MarketplaceCatalogState::new().into(),
         credentials: None,
         chat_history_keys: ah_rest_server::state::unconfigured_chat_history_keys(),
+        session_index: Default::default(),
         db: Arc::clone(&db),
         background_db: Arc::clone(&db),
         config: config.clone(),
@@ -276,6 +277,8 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
         grantee_resolver: std::sync::Arc::new(
             ah_rest_server::grantee_resolver::StubGranteeResolver::owner(),
         ),
+        daemon_channels: Default::default(),
+        session_presence: Default::default(),
     };
 
     let server = Server::with_state(config, app_state).await.expect("server");
@@ -366,6 +369,7 @@ fn sample_task_request(prompt: &str) -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        allowed_tools: None,
     }
 }
 
@@ -579,6 +583,12 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionRateLimitWaitCompleted(_) => "SessionRateLimitWaitCompleted",
         SessionEvent::SessionAccountSwitched(_) => "SessionAccountSwitched",
         SessionEvent::PriorityChanged(_) => "PriorityChanged",
+        SessionEvent::LlmTraffic(_) => "LlmTraffic",
+        SessionEvent::LlmTrafficCapReached(_) => "LlmTrafficCapReached",
+        SessionEvent::ProxySilence(_) => "ProxySilence",
+        SessionEvent::InvestigationVerdict(_) => "InvestigationVerdict",
+        SessionEvent::SessionActivityObservation(_) => "SessionActivityObservation",
+        SessionEvent::SessionAwaitingInputKind(_) => "SessionAwaitingInputKind",
     }
 }
 

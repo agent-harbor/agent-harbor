@@ -44,7 +44,13 @@
 //! ([`ah_account_limits::parse_usage_body`]), and the derived windows are
 //! recorded with `source = proxy_body`
 //! ([`AccountLimitRecorder::record_usage_body`]). The body itself is never
-//! stored, logged or handed to the sink.
+//! stored, logged or handed to the sink. Codex's body also carries the
+//! account's banked rate-limit resets (`rate_limit_reset_credits`, milestone
+//! AL27), recorded as the banked-reset row with no request of its own: the
+//! recorder only reads what the agent asked for. It adds no request header
+//! either, so it never opts an account in to Codex's Luna Reserve
+//! (`x-openai-codex-luna-reserve`, `MAS-INV22`): a header of that name is the
+//! agent's own and passes unchanged.
 //!
 //! Only the header table's and the body parsers' numbers, statuses and window
 //! names are recorded; no authorization header, cookie, identifier or body
@@ -53,7 +59,9 @@
 //! **Breakage** (milestone AL22). A recorder given a
 //! [`BreakageSubmitter`] ([`AccountLimitRecorder::with_breakage`], only on
 //! the host, never inside a sandbox) reports a usage body that drifted
-//! (`proxy_body`) and a header value the table read and rejected
+//! (`proxy_body`; an optional member that drifted alone, AL27, is reported
+//! the same way while the body's other windows are recorded) and a header
+//! value the table read and rejected
 //! (`proxy_header`) as breakage events, built from the parsers' drift
 //! detail (identifiers and type names, never a value) and only while the
 //! submitter says reporting is on ([`crate::breakage_outbox`]).
@@ -69,7 +77,7 @@ use ah_account_limits::breakage::Breakage;
 use ah_account_limits::{
     CredentialShape, HeaderDrift, LimitSource, ObservedAccount, UsageBodyError, UsageEndpoint,
     WindowObservation, WindowValues, account_id, limit_provider_for, parse_limit_headers,
-    read_limit_headers,
+    read_limit_headers, read_usage_reading,
 };
 use ah_domain_types::{AgentSoftware, account_label};
 use ah_local_db::{AccountLimitStore, Database, PoolConfig};
@@ -97,6 +105,26 @@ pub trait AccountLimitSink: Send + Sync + fmt::Debug {
         let _ = account_id;
         Box::pin(async { Ok(Vec::new()) })
     }
+
+    /// The sink's buffer counters, for the admin surface
+    /// (`crate::remote::observability`). Only a buffering sink
+    /// ([`IngestBufferSink`]) has them.
+    fn ingest_snapshot(&self) -> Option<IngestSnapshot> {
+        None
+    }
+}
+
+/// The counters of an [`IngestBufferSink`] at one instant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct IngestSnapshot {
+    /// Observations waiting for the receiver.
+    pub buffered: usize,
+    /// The most observations the buffer holds.
+    pub capacity: usize,
+    /// Observations dropped because the buffer was full.
+    pub dropped: u64,
+    /// Observations the receiver refused for good.
+    pub rejected: u64,
 }
 
 /// Sink (a): a direct write to the daemon database the session binding
@@ -401,6 +429,16 @@ impl IngestBufferSink {
         self.rejected.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// The buffer's counters now ([`IngestSnapshot`]).
+    pub fn snapshot(&self) -> IngestSnapshot {
+        IngestSnapshot {
+            buffered: self.pending(),
+            capacity: self.capacity,
+            dropped: self.dropped(),
+            rejected: self.rejected(),
+        }
+    }
+
     /// How many observations wait for the receiver.
     pub fn pending(&self) -> usize {
         self.buffer.lock().map(|buffer| buffer.entries.len()).unwrap_or(0)
@@ -507,6 +545,11 @@ impl IngestBufferSink {
                     .collect(),
                 // These sinks keep no latest rows, so they refresh none (AL16).
                 refreshed: Vec::new(),
+                // A proxy reports windows only (milestone AL39): the hub refuses
+                // a proxy's batch carrying facts, a roster or a device status.
+                facts: Vec::new(),
+                roster: None,
+                device_status: None,
             };
             match self.poster.post(&body).await? {
                 IngestAnswer::Acked(ack) => {
@@ -585,6 +628,10 @@ impl AccountLimitSink for IngestBufferSink {
             self.push(observations)?;
             self.flush().await
         })
+    }
+
+    fn ingest_snapshot(&self) -> Option<IngestSnapshot> {
+        Some(self.snapshot())
     }
 }
 
@@ -837,6 +884,21 @@ impl AccountLimitRecorder {
         body: &[u8],
         now_ms: i64,
     ) -> Result<Vec<WindowObservation>, UsageBodyError> {
+        self.usage_body_reading(account, endpoint, body, now_ms)
+            .map(|(observations, _)| observations)
+    }
+
+    /// [`Self::usage_body_observations`] with the drift of each optional
+    /// member of the body that did not read (`ah_account_limits::UsageReading`;
+    /// milestone AL27: a reshaped `rate_limit_reset_credits` drifts alone, and
+    /// the body's other windows are still observed). Pure.
+    pub fn usage_body_reading(
+        &self,
+        account: &str,
+        endpoint: UsageEndpoint,
+        body: &[u8],
+        now_ms: i64,
+    ) -> Result<(Vec<WindowObservation>, Vec<UsageBodyError>), UsageBodyError> {
         let observed = self.observed_account(account, None);
         if observed.limit_provider != endpoint.limit_provider() {
             debug!(
@@ -844,15 +906,17 @@ impl AccountLimitRecorder {
                 agent = %self.agent,
                 "account limits: a usage call of another provider is not recorded"
             );
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
-        Ok(endpoint
-            .parse(body, now_ms)?
+        let reading = read_usage_reading(endpoint, body, now_ms)?;
+        let observations = reading
+            .windows
             .into_iter()
             .map(|window| {
                 window.into_observation(&observed, &self.device_id, now_ms, LimitSource::ProxyBody)
             })
-            .collect())
+            .collect();
+        Ok((observations, reading.field_drifts))
     }
 
     /// Record the body of one successful `endpoint` response for `account`.
@@ -879,9 +943,25 @@ impl AccountLimitRecorder {
             return;
         };
         let now_ms = unix_now_ms();
-        match self.usage_body_observations(account, endpoint, &decoded, now_ms) {
-            Ok(observations) => {
+        match self.usage_body_reading(account, endpoint, &decoded, now_ms) {
+            Ok((observations, field_drifts)) => {
                 self.spawn_record(observations, "the windows of an agent's usage call");
+                if !field_drifts.is_empty() {
+                    debug!(
+                        endpoint = endpoint.path(),
+                        drifts = field_drifts.len(),
+                        "account limits: an optional member of an agent's usage call has an \
+                         unknown shape; the other windows are recorded"
+                    );
+                    self.report_breakage(
+                        field_drifts.iter().map(|error| Breakage::Drift {
+                            surface: error.surface(),
+                            detail: error.detail(),
+                        }),
+                        LimitSource::ProxyBody,
+                        now_ms,
+                    );
+                }
             }
             Err(error) => {
                 debug!(
@@ -1204,6 +1284,54 @@ mod tests {
                 },
             })
         );
+    }
+
+    /// Account Limits Dashboard AL20 review: the proxy's matcher now knows
+    /// DeepSeek's and Kimi's balance calls and Z.ai's quota call, but no
+    /// agent's session attributes them to an account of those providers (the
+    /// proxy presents none of their keys), so a session of any agent that
+    /// makes one records nothing: neither a window of its own account nor a
+    /// drift report, whatever the body (a well-formed one, or one no variant
+    /// reads).
+    #[test]
+    fn al20_usage_bodies_are_unattributable_and_record_nothing() {
+        use ah_cred_test_server::usage::{
+            deepseek_balance_body, minimax_remains_body, moonshot_balance_body,
+            zai_quota_limit_body,
+        };
+        // Milestone AL29 adds MiniMax's remains call under the same rule.
+        let bodies = [
+            (UsageEndpoint::DeepSeekBalance, deepseek_balance_body()),
+            (UsageEndpoint::MoonshotBalance, moonshot_balance_body()),
+            (UsageEndpoint::ZaiQuotaLimit, zai_quota_limit_body()),
+            (UsageEndpoint::MinimaxRemains, minimax_remains_body()),
+        ];
+        for (endpoint, body) in &bodies {
+            // Vacuity guard: the body is one the endpoint's parser reads.
+            let bytes = serde_json::to_vec(body).expect("serialize");
+            assert!(
+                !endpoint
+                    .parse(&bytes, 1_800_000_000_000)
+                    .expect("the fixture parses")
+                    .is_empty(),
+                "{endpoint:?}"
+            );
+            for agent in AgentSoftware::all() {
+                let recorder = recorder(*agent);
+                for body in [bytes.as_slice(), b"{\"unrecognised\": true}".as_slice()] {
+                    assert_eq!(
+                        recorder.usage_body_observations(
+                            "work-a",
+                            *endpoint,
+                            body,
+                            1_800_000_000_000
+                        ),
+                        Ok(Vec::new()),
+                        "{agent:?} {endpoint:?}"
+                    );
+                }
+            }
+        }
     }
 
     /// Account Limits Dashboard AL14 review: every `proxy_body` source the
@@ -1704,6 +1832,7 @@ mod ingest_buffer_tests {
                             .last()
                             .map_or(0, |upload| upload.local_seq),
                         clock_skew_ms: 0,
+                        accepted: Vec::new(),
                     },
                 ))
             })

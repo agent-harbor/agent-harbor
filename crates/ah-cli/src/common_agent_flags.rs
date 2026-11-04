@@ -128,6 +128,15 @@ fn parse_on_off(s: &str) -> Result<bool, String> {
     }
 }
 
+/// Parse `--description <TEXT>`: the one rule a session description follows
+/// everywhere it is stored or sent
+/// (`ah_rest_api_contract::normalize_session_description`), so a launch is
+/// refused before it starts rather than having its label dropped later.
+fn parse_session_description(text: &str) -> Result<String, String> {
+    ah_rest_api_contract::normalize_session_description(text)
+        .map_err(|error| format!("invalid --description: {error}"))
+}
+
 /// Built-in `--llm-api` aliases → base URL. Local backends first, then the
 /// well-known cloud providers (mirrors the proxy's provider base URLs). User
 /// `[[llm-provider]]` presets take precedence over these.
@@ -181,6 +190,10 @@ pub struct CommonAgentFlags {
     /// Model to use specifically for Grok agent (overrides --model)
     #[arg(long = "grok-model")]
     pub grok_model: Option<String>,
+
+    /// Model to use specifically for Muse Code agent (overrides --model)
+    #[arg(long = "muse-model")]
+    pub muse_model: Option<String>,
 
     /// Launch the cloud-hosted variant of the agent (via browser automation).
     ///
@@ -309,14 +322,33 @@ pub struct CommonAgentFlags {
     #[arg(long = "requires", value_name = "FEATURE[@VERSION_REQ]")]
     pub requires: Vec<String>,
 
+    /// Start the session on this server instead of on this machine: a
+    /// `[servers.<name>]` catalog name or an http(s) URL, resolved as
+    /// `ah login --server` resolves it and authenticated with the session
+    /// `ah login` stored for it (renewed when expired) or the catalog entry's
+    /// API key (`specs/Self-Hosted-Fleet.md` §3.5) — exactly as
+    /// `ah agent start --server`. With `--executor` or `--requires` the
+    /// server places the session on one of its enrolled executors (§3.4).
+    /// The launch is then a thin REST client of the server: nothing is
+    /// recorded, detached or provisioned here. `--api-base-url` wins when
+    /// both are given.
+    #[arg(long = "server", value_name = "NAME|URL")]
+    pub server: Option<String>,
+
     /// Select this role's system prompt from the registry
     /// (`ah-lib/roles/<role>/`, overridable under `[prompts.roles.<role>]`).
     ///
     /// An unknown role is refused, naming every role this host knows; a role
     /// that resolved to nothing would be indistinguishable from a working one
-    /// until its output was wrong. See [`crate::role_prompt`].
+    /// until its output was wrong. See [`ah_prompt_assembly::role`].
     #[arg(long = "role", value_name = "NAME")]
     pub role: Option<String>,
+
+    /// A prompt snapshot the launching server already assembled for this
+    /// session, delivered verbatim (`specs/Enabled-Practices.md` § "Prompt
+    /// assembly"). Internal surface of the REST server's task executor.
+    #[arg(long = "prompt-snapshot", value_name = "PATH", hide = true)]
+    pub prompt_snapshot: Option<PathBuf>,
 
     /// Working directory for agent execution
     #[arg(long)]
@@ -339,6 +371,36 @@ pub struct CommonAgentFlags {
     /// Enable web search capabilities
     #[arg(long)]
     pub web: bool,
+
+    /// Run the agent CLI with exactly these tools (a JSON array in the CLI's
+    /// own vocabulary); its permission prompts are then not bypassed. See
+    /// `ah agent start --allowed-tools`. Hidden: it is the REST server's
+    /// launch surface for a task's `allowedTools`.
+    #[arg(
+        long = "allowed-tools",
+        value_name = "JSON",
+        value_parser = crate::agent::start::parse_allowed_tools,
+        hide = true
+    )]
+    pub allowed_tools: Option<crate::agent::start::AllowedToolsArg>,
+
+    /// The sandbox posture (`ah agent start --sandbox-mode`). Hidden: the
+    /// REST server's launch surface for a task's `sandbox.mode`, which a
+    /// launcher otherwise always ran in the dynamic posture.
+    #[arg(long = "sandbox-mode", value_enum, hide = true)]
+    pub sandbox_mode: Option<crate::sandbox::SandboxModeArg>,
+
+    /// Additional writable paths bound into the sandbox (`ah agent start
+    /// --mount-rw`). Hidden: the REST server's launch surface for a task's
+    /// `sandbox.rw-paths`.
+    #[arg(long = "mount-rw", value_name = "PATH", hide = true)]
+    pub mount_rw: Vec<std::path::PathBuf>,
+
+    /// Mount the workspace read-only in the sandbox (`ah agent start
+    /// --read-only-workspace`). Hidden: the REST server's launch surface for
+    /// a task's `sandbox.read-only-workspace`.
+    #[arg(long = "read-only-workspace", hide = true)]
+    pub read_only_workspace: bool,
 
     /// Enable desktop automation session.
     /// Use without a value for auto-allocation, or specify a session name.
@@ -396,9 +458,9 @@ pub struct CommonAgentFlags {
     /// `ah session new`) so prepending `ah` to an existing command runs directly in
     /// the current working copy with minimal impact. Pass `--working-copy auto`
     /// (or `cow-overlay` / `worktree`) to provision an isolated working copy.
-    /// Accepted values: `in-place|auto|cow-overlay|worktree`. The legacy alias
-    /// `isolated` is still accepted for backward compatibility and decodes to
-    /// `auto`.
+    /// Accepted values: `in-place|auto|cow-overlay|worktree`; `auto` and
+    /// `isolated` name the same mode (a CoW overlay, else a worktree, never in
+    /// place).
     #[arg(long, value_enum, default_value = "in-place")]
     pub working_copy: ah_fs_snapshots::WorkingCopyMode,
 
@@ -407,14 +469,28 @@ pub struct CommonAgentFlags {
     /// Defaults to `auto`, which per
     /// `specs/FS-Snapshots/FS-Snapshots-Overview.md` §"Provider
     /// Selection (Auto)" evaluates providers in the order ZFS → Btrfs →
-    /// AgentHarborFS → Git and picks the highest-scoring one. When a CoW overlay is
-    /// requested but only Git qualifies, the orchestrator falls back to a
-    /// worktree and emits a diagnostic.
+    /// AgentHarborFS → Git and picks the highest-scoring one to prepare an
+    /// isolated working copy. When a CoW overlay is requested but only Git
+    /// qualifies, the orchestrator falls back to a worktree and emits a
+    /// diagnostic. Continuous snapshots (one after every file-changing tool
+    /// call) are off unless this names a provider (or the `fs-snapshots`
+    /// configuration key does); `auto` does not turn them on. `disable` takes
+    /// no snapshots at all; with `--working-copy in-place` no workspace is
+    /// prepared either.
     /// Accepted values: `auto|zfs|btrfs|agentharborfs|git|disable`.
     #[arg(long, value_enum, default_value = "auto")]
     pub fs_snapshots: FsSnapshotsType,
 
-    /// Controls whether third-party agents run with an Agent Harbor managed HOME.
+    /// Whose HOME the agent runs with: an Agent Harbor managed one
+    /// (`isolated`, the default) or the caller's own (`host`).
+    ///
+    /// With `host` the agent keeps its own configuration and login. A stored
+    /// account (`--account`, or one the selection policy chooses without
+    /// prompting) is projected without writing the caller's HOME, and needs
+    /// `--no-sandbox`. `ah <agent> --no-sandbox --working-copy in-place
+    /// --fs-snapshots disable --home-isolation host` runs the agent as if it
+    /// were run directly, still recorded and monitored. See
+    /// `specs/CLI/direct-launchers.md` § "Host-home launches".
     #[arg(long = "home-isolation", value_enum, default_value = "isolated")]
     pub home_isolation: HomeIsolationMode,
 
@@ -457,6 +533,16 @@ pub struct CommonAgentFlags {
     #[arg(long = "priority", value_enum, value_name = "LEVEL")]
     pub priority: Option<ah_domain_types::SessionPriority>,
 
+    /// One-line description of the session, shown by `ah session list` and
+    /// `ah session show` — here and on every server this machine's daemon
+    /// registers the session with, where it identifies the session in place
+    /// of its working directory, which they never learn. At most 200
+    /// characters, no line breaks or control characters. Without it the
+    /// session has no description: none is derived from the working
+    /// directory or the prompt.
+    #[arg(long = "description", value_name = "TEXT", value_parser = parse_session_description)]
+    pub description: Option<String>,
+
     /// Add an Extra to the effective set for this launch, as
     /// `name[@version][:key=value[,key=value…]]` (the optional inline suffix sets
     /// per-task EX13 option overrides). Repeatable. Resolved AFTER the config
@@ -487,15 +573,28 @@ pub struct CommonAgentFlags {
     #[arg(long = "role-without", value_name = "ROLE:EXTRA")]
     pub role_without_extras: Vec<String>,
 
-    /// Disable AHR session recording (recording is ON by default)
+    /// Disable AHR session recording (recording is ON by default).
+    ///
+    /// The agent then runs without the recorder: no recording, no session
+    /// viewer, and no watch for a login prompt or a silent one-shot agent.
     #[arg(long)]
     pub no_record: bool,
 
     /// Disable Agent Harbor monitoring features while preserving basic launch/recording.
+    ///
+    /// Turns off live anti-halting supervision, request capture (and the token
+    /// usage derived from it) and command-trace snapshots.
     #[arg(long = "no-monitoring")]
     pub no_monitoring: bool,
 
-    /// Disable the session viewer overlay (viewer is ON by default)
+    /// Disable the session viewer overlay (viewer is ON by default).
+    ///
+    /// The session is still recorded, headless, and the agent's TUI draws on
+    /// the terminal directly. The viewer is also left out with
+    /// `--non-interactive`, in a detached run and without a terminal. In the
+    /// viewer every key it does not keep goes to the agent, Esc included; F10
+    /// closes the session (stops the agent), and under the Agent Harbor tmux
+    /// layout F1 switches to the dashboard without stopping it.
     #[arg(long)]
     pub no_viewer: bool,
 
@@ -758,7 +857,33 @@ impl CommonAgentFlags {
         PassthroughRoute {
             acp: self.acp,
             cloud: self.cloud,
-            remote: rest_base_url_is_configured(),
+            remote: self.server_target().is_some(),
+        }
+    }
+
+    /// The server this launch creates its session on, if any: the Direct API
+    /// base URL (`--api-base-url` / `AH_API_BASE_URL`, which wins, as for
+    /// `ah agent start`), else `--server` (Self-Hosted-Fleet M14). `None`:
+    /// the session runs on this machine.
+    #[must_use]
+    pub fn server_target(&self) -> Option<String> {
+        crate::rest_cli::direct_api_base_url_for(&crate::rest_cli::RestTargetArgs::default())
+            .or_else(|| {
+                self.server
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|server| !server.is_empty())
+                    .map(str::to_string)
+            })
+    }
+
+    /// The REST target of this launch's server-side reads (the executor
+    /// gate's inventory): `--server` when given, else the ambient one.
+    #[must_use]
+    pub fn rest_target(&self) -> crate::rest_cli::RestTargetArgs {
+        crate::rest_cli::RestTargetArgs {
+            server: self.server.clone().filter(|server| !server.trim().is_empty()),
+            ..crate::rest_cli::RestTargetArgs::default()
         }
     }
 
@@ -827,7 +952,7 @@ impl CommonAgentFlags {
         };
 
         Ok(AgentStartArgs {
-            sandbox_mode: crate::sandbox::SandboxModeArg::Dynamic,
+            sandbox_mode: self.sandbox_mode.unwrap_or(crate::sandbox::SandboxModeArg::Dynamic),
             session_state_dir: None,
             agent: effective_agent,
             account: self.account,
@@ -837,10 +962,12 @@ impl CommonAgentFlags {
             branch: self.branch,
             executor: self.executor,
             requires: self.requires,
-            server: None,
+            server: self.server,
             attach: false,
             attach_split: None,
             role: self.role,
+            prompt_snapshot: self.prompt_snapshot,
+            resolved_prompt: Default::default(),
             agent_ui_style: self.agent_ui_style,
             strict_output_spec: false,
             llm_api: self.llm_api,
@@ -849,6 +976,7 @@ impl CommonAgentFlags {
             wait_out_session_limit_up_to: self.wait_out_session_limit_up_to,
             working_copy,
             fs_snapshots: self.fs_snapshots,
+            continuous_snapshots: None,
             home_isolation: self.home_isolation,
             cwd: self.cwd,
             collect_output_files: self.collect_output_files,
@@ -868,13 +996,15 @@ impl CommonAgentFlags {
             seccomp: None,
             seccomp_debug: None,
             allow_web_search: self.web,
+            allowed_tools: self.allowed_tools,
             model: self.model,
             codex_model: None,
             copilot_model: None,
             claude_model: None,
             gemini_model: None,
             grok_model: self.grok_model,
-            mount_rw: Vec::new(),
+            muse_model: self.muse_model,
+            mount_rw: self.mount_rw,
             overlay: Vec::new(),
             prompt: None, // Set by the caller (launcher macro or code.rs)
             agent_flags: None,
@@ -911,6 +1041,7 @@ impl CommonAgentFlags {
             adopted_session_row: None,
             launch_stop_signals: None,
             remote_llm_proxy: None,
+            description: self.description,
             // The launcher sets these from its own arguments after `--`.
             passthrough_args: Vec::new(),
             no_record: self.no_record,
@@ -921,6 +1052,7 @@ impl CommonAgentFlags {
             sudo_run_as: self.sudo_run_as,
             no_sudo_daemon: self.no_sudo_daemon,
             allow_dynamic_domains: self.allow_dynamic_domains,
+            read_only_workspace: self.read_only_workspace,
         })
     }
 }
@@ -2270,8 +2402,10 @@ mod tests {
         CommonAgentFlags {
             model: None,
             grok_model: None,
+            muse_model: None,
             executor: None,
             requires: Vec::new(),
+            server: None,
             cloud: false,
             acp: false,
             no_sandbox: false,
@@ -2288,6 +2422,7 @@ mod tests {
             non_interactive: false,
             branch: None,
             role: None,
+            prompt_snapshot: None,
             cwd: None,
             collect_output_files: Vec::new(),
             resume_session_file: None,
@@ -2328,7 +2463,12 @@ mod tests {
             allow_dynamic_domains: false,
             mcp: McpConvenienceFlags::default(),
             priority: None,
+            description: None,
             native_bypass: NativeSandboxBypassFlags::default(),
+            allowed_tools: None,
+            sandbox_mode: None,
+            mount_rw: Vec::new(),
+            read_only_workspace: false,
         }
     }
 
@@ -2551,6 +2691,49 @@ mod tests {
         flags.grok_model = Some("grok-composer-2.5-fast".to_string());
         let args = flags.into_agent_start_args(AgentSoftware::Grok).unwrap();
         assert_eq!(args.grok_model.as_deref(), Some("grok-composer-2.5-fast"));
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn muse_model_flag_overrides_generic_model() {
+        let mut flags = default_flags();
+        flags.model = Some("generic-model".to_string());
+        flags.muse_model = Some("muse-invented-model".to_string());
+        let args = flags.into_agent_start_args(AgentSoftware::Muse).unwrap();
+        assert_eq!(args.agent, AgentSoftware::Muse);
+        assert_eq!(args.muse_model.as_deref(), Some("muse-invented-model"));
+        assert_eq!(args.model.as_deref(), Some("generic-model"));
+    }
+
+    /// Muse has no ACP endpoint (MSP instead), so `ah muse --acp` is refused
+    /// with the list of agents that have one rather than launching something
+    /// else.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn acp_mode_muse_returns_error() {
+        let mut flags = default_flags();
+        flags.acp = true;
+        let error = flags
+            .into_agent_start_args(AgentSoftware::Muse)
+            .err()
+            .expect("ah muse --acp must be refused")
+            .to_string();
+        assert!(
+            error.contains("--acp is not supported for Muse Code"),
+            "unexpected refusal: {error}"
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn launcher_muse_sandbox_on_by_default() {
+        let flags = default_flags();
+        let args = flags.into_agent_start_args(AgentSoftware::Muse).unwrap();
+        assert!(
+            args.sandbox,
+            "ah muse inherits launcher semantics: sandbox on by default"
+        );
+        assert_eq!(args.sandbox_type, "local");
     }
 
     #[test]

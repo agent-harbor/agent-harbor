@@ -1,0 +1,80 @@
+#+TITLE: The portal layout's "Open menu" button does nothing, so below the =md= width (768 px) the portal has no navigation between its pages
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-02
+  :observed_in: agent-harbor @ bac890fe177 (origin/agents); found while reviewing Account-Limits-Dashboard AL47
+  :area: webui/app/src/routes/portal.tsx (the portal layout: its sidebar =aside= and its mobile =header=)
+  :END:
+
+* Observed
+
+  The portal layout (=routes/portal.tsx=, the =PortalLayout= every
+  =/portal/*= page renders in) shows its side navigation only from the =md=
+  breakpoint up: the sidebar is =<aside class="... hidden ... md:block">=.
+  Below it, the layout shows a mobile header (=<header class="... md:hidden">=)
+  holding the "Portal" logo link and a hamburger button whose only content is
+  =<span class="sr-only">Open menu</span>= and an icon. The button has no
+  =onClick=, no =aria-expanded= or =aria-controls=, and nothing in the layout
+  reads any open state: no drawer, no panel, no signal. Pressing it does
+  nothing.
+
+  So on a phone, or a desktop window narrower than 768 px, a user on any
+  portal page cannot reach another portal page from the portal itself. The
+  only way out is the browser's Back button, or going back to the tasks view
+  (=/=), whose top bar since AL47 has a "Portal pages" menu that does work at
+  that width.
+
+  A second, smaller defect sits beside it: the mobile header's logo links to
+  =/portal=, the tenant dashboard, which is hosted-only (Self-Hosted-Fleet
+  M14, =HostedOnlyRoute= in =routes/portal/index.tsx=) and is not in the
+  local-mode sidebar. In local mode, the logo is the one portal link at that
+  width, and it leads to the hosted-only notice.
+
+* Expected
+
+  - =specs/WebUI-PRD.md= § "Modern Web Aesthetics": "Responsive design:
+    Adapts gracefully from desktop to mobile", and
+    =specs/Design-System/Design-System.md= ("Mobile (<768px): Full width,
+    stacked layout"). Neither names a portal drawer, but a layout that removes
+    the navigation and leaves a dead control in its place does not adapt.
+  - =specs/WebUI-PRD.md= § "Portal Navigation from the Home Screen" (AL47):
+    the portal pages a deployment offers are listed exactly as the portal's
+    side navigation (=getPortalNavSections=) shows them. Below =md= the
+    portal shows none of them.
+
+  Not specified. Proposed: the button opens the same sections
+  (=getPortalNavSections(capabilities)=) in a drawer or disclosure panel,
+  with =aria-expanded= and =aria-controls=, closing on Escape, outside press
+  and navigation, as the home screen's =PortalMenu= does; and the logo links
+  to the first page the sidebar shows for the deployment rather than to
+  =/portal= unconditionally.
+
+* Evidence
+
+  Read from the code at =bac890fe177=, not measured in a browser:
+  =routes/portal.tsx=, the =<aside>= with =hidden ... md:block= and the
+  "Mobile menu button" =<button>= with no handler. The button has been inert
+  since it was added (=0099f42c86b=); the file was last changed in
+  =401c94800cd=.
+
+  To see it: =just webui-dev=, open =/portal/account-limits= in a window
+  narrower than 768 px (or Playwright with =page.setViewportSize({ width:
+  375, height: 740 })=), and press "Open menu". Nothing opens and no portal
+  page other than the logo's =/portal= is linked.
+
+* Suggested direction
+
+  Reuse =PortalMenu= (=components/layout/PortalMenu.tsx=), passing it
+  =getPortalNavSections(capabilities())=, or extract the sidebar's section
+  list into a component both the =aside= and a drawer render. The first is
+  less code; the second keeps the sidebar's look in the drawer.
+
+* Related
+
+  - Account-Limits-Dashboard AL47 (the home screen's "Portal pages" menu):
+    =milestones/2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org=.
+  - Portal layout ownership: this is portal-wide navigation, outside the
+    account-limits campaign; AL47 flagged the same remit question, and the
+    operator kept AL47 in the account-limits campaign on 2026-11-04.

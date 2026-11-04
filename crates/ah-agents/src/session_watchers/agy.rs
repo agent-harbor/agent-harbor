@@ -1917,19 +1917,30 @@ mod tests {
             log.hint()
         );
         assert_eq!(events[0].detected_at.timestamp(), 1_700_000_000);
+        // Compared as JSON values: the key order of the serialized record
+        // depends on serde_json's map (`preserve_order` is unified in by other
+        // crates of a combined build).
         let raw = |index: usize| events[index].raw_json.as_deref().unwrap_or_default();
+        let record = |index: usize| -> serde_json::Value {
+            serde_json::from_str(raw(index)).unwrap_or_else(|error| {
+                panic!("raw record {index} is JSON: {error}; {}", raw(index))
+            })
+        };
+        let filled = record(3);
         assert!(
-            raw(3)
-                .contains(r#""transcript_fill":{"fields":["content"],"file":"transcript.jsonl"}"#)
-                && raw(3).contains(r#""truncated_fields":["content"]"#)
-                && raw(3).contains(r#""record_origin":"conversation-database""#),
+            filled["transcript_fill"]
+                == serde_json::json!({"fields": ["content"], "file": "transcript.jsonl"})
+                && filled["truncated_fields"] == serde_json::json!(["content"])
+                && filled["record_origin"] == "conversation-database",
             "{}; {}",
             raw(3),
             log.hint()
         );
-        assert!(
-            raw(5).contains(r#""record_origin":"transcript""#),
-            "{}",
+        assert_eq!(
+            record(5)["record_origin"],
+            "transcript",
+            "{}; {}",
+            raw(5),
             log.hint()
         );
     }

@@ -138,7 +138,7 @@ fn assert_json_keys(document: &serde_json::Value, expected: &[&str], context: &s
 fn install_fake_docker(bin_dir: &Path, command_log: &Path) {
     std::fs::create_dir_all(bin_dir).expect("create fake Docker binary directory");
     let docker = bin_dir.join("docker");
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &docker,
         r#"#!/bin/sh
 set -eu
@@ -167,9 +167,6 @@ esac
 "#,
     )
     .expect("write fake Docker executable");
-    let mut permissions = std::fs::metadata(&docker).expect("stat fake Docker").permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&docker, permissions).expect("make fake Docker executable");
     std::fs::write(command_log, b"").expect("create fake Docker command log");
 }
 

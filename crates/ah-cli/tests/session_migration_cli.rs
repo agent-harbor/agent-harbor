@@ -163,16 +163,11 @@ impl MigrationEnv {
             std::fs::create_dir_all(dir).expect("create env dir");
         }
         let claude = fake_bin.join("claude");
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &claude,
             format!("#!/bin/sh\necho '{FAKE_CLAUDE_VERSION} (Claude Code)'\n"),
         )
         .expect("write stand-in claude");
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755))
-                .expect("make stand-in claude executable");
-        }
         Self {
             _tmp: tmp,
             root,
@@ -2798,16 +2793,11 @@ fn test_r5_missing_or_failing_claude_names_target_version() {
     let failing_bin = env.root.join("failing-bin");
     std::fs::create_dir_all(&failing_bin).expect("create failing bin");
     let failing = failing_bin.join("claude");
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &failing,
         "#!/bin/sh\necho 'claude: broken install' >&2\nexit 2\n",
     )
     .expect("write failing claude");
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&failing, std::fs::Permissions::from_mode(0o755))
-            .expect("make failing claude executable");
-    }
     let failing_path = format!("{}:/usr/bin:/bin", failing_bin.display());
     let projects = env.claude_config_dir.join("projects");
     let out = env.out_dir("r5-convert");
@@ -2894,16 +2884,11 @@ fn test_r5_codex_target_is_stamped_with_the_installed_codex_version() {
     let codex_bin = env.root.join("codex-bin");
     std::fs::create_dir_all(&codex_bin).expect("create codex bin");
     let codex = codex_bin.join("codex");
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &codex,
         format!("#!/bin/sh\necho 'codex-cli {FAKE_CODEX_VERSION}'\n"),
     )
     .expect("write stand-in codex");
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755))
-            .expect("make stand-in codex executable");
-    }
     let empty_bin = env.root.join("empty-bin");
     std::fs::create_dir_all(&empty_bin).expect("create empty bin");
     for dir in ["/usr/bin", "/bin"] {
@@ -3414,7 +3399,7 @@ fn test_r5_verify_with_real_claude_fails_on_a_truncated_session() {
     // (`<wrapper dir>:/usr/bin:/bin`), and on NixOS those two directories
     // hold only `env` and `sh`.
     let tool = |name: &str| which::which(name).unwrap_or_else(|err| panic!("{name}: {err}"));
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &wrapper,
         format!(
             "#!/bin/sh\n\
@@ -3429,11 +3414,6 @@ fn test_r5_verify_with_real_claude_fails_on_a_truncated_session() {
         ),
     )
     .expect("write truncating wrapper");
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
-            .expect("make wrapper executable");
-    }
     let output = env.ah_with_path(
         &mut log,
         "truncated",
@@ -3967,7 +3947,7 @@ fn test_r7_resume_command_carries_the_quoted_rearm_prompt() {
     std::fs::create_dir_all(&stub_dir).unwrap();
     let received = env.root.join("received-prompt.txt");
     let stub = stub_dir.join("claude");
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &stub,
         format!(
             "#!/bin/sh\nprintf '%s' \"$3\" > '{}'\n",
@@ -3975,10 +3955,6 @@ fn test_r7_resume_command_carries_the_quoted_rearm_prompt() {
         ),
     )
     .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
     let run = Command::new("/bin/sh")
         .args(["-c", &command])
         .current_dir(&env.unrelated_cwd)

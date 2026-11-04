@@ -112,8 +112,16 @@
 //!
 //! It has no dependencies on other `ah-*` crates in the anti-halting system.
 
-// Deny unsafe unwrap/expect patterns for safety
+// Deny the panic-prone patterns (`specs/Agent-Anti-Halting.md` § "Safety
+// Invariants" 1). Release builds use `panic = "abort"`, so a panic here would
+// take down `ah` and the agent it hosts; these lints are what keeps the guard
+// panic-free, since no `catch_unwind` around it can take effect in such a
+// build. `string_slice` rejects byte-offset slicing of `&str`, which panics
+// when the offset lands inside a multi-byte UTF-8 character (an em dash in
+// agent output did exactly that); `indexing_slicing` rejects unchecked
+// indexing of slices. Tests may index freely.
 #![deny(clippy::unwrap_used, clippy::expect_used)]
+#![cfg_attr(not(test), deny(clippy::string_slice, clippy::indexing_slicing))]
 
 pub mod analysis;
 pub mod buffer;
@@ -312,42 +320,28 @@ pub fn appears_stuck(recent_lines: &[String], check_window: usize) -> bool {
     }
 
     // Check the last `check_window` lines
-    let window = &recent_lines[recent_lines.len().saturating_sub(check_window)..];
-
-    if window.is_empty() {
+    let Some(window) = recent_lines.get(recent_lines.len().saturating_sub(check_window)..) else {
         return false;
-    }
+    };
+    let Some(first) = window.first() else {
+        return false;
+    };
 
     // Check if all lines in the window are identical
-    let first = &window[0];
     let all_identical = window.iter().all(|line| line == first);
 
     if all_identical && check_window >= 3 {
         return true;
     }
 
-    // Check for short repeating pattern (e.g., A, B, A, B, A, B)
+    // Check for short repeating pattern (e.g., A, B, A, B, A, B); a trailing
+    // partial repetition is ignored.
     if check_window >= 6 {
         let pattern_len = 2;
-        let pattern = &window[..pattern_len];
-        let mut repeating = true;
-
-        for chunk in window.chunks(pattern_len) {
-            if chunk.len() == pattern_len {
-                for (i, line) in chunk.iter().enumerate() {
-                    if line != &pattern[i] {
-                        repeating = false;
-                        break;
-                    }
-                }
+        if let Some(pattern) = window.get(..pattern_len) {
+            if window.chunks_exact(pattern_len).all(|chunk| chunk == pattern) {
+                return true;
             }
-            if !repeating {
-                break;
-            }
-        }
-
-        if repeating {
-            return true;
         }
     }
 

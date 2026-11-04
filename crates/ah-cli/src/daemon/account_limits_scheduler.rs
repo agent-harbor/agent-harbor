@@ -52,7 +52,7 @@ use ah_rest_server::account_limits::scheduler::{
 };
 use ah_rest_server::account_limits::settings::settings_from_resolved_layers;
 use anyhow::{Context as _, Result};
-use tracing::warn;
+use tracing::{info, warn};
 
 /// Start the scheduler against the daemon database at `database_path`.
 /// `None` (logged) when it cannot be set up; the daemon serves on.
@@ -193,6 +193,15 @@ fn account_source(registry: &ah_credentials::CredentialsConfig) -> RegistryAccou
 /// throttle state it shares with the chat-history backfill in `database`,
 /// the daemon database; it is left out, with the reason logged, when the
 /// `ah` binary it runs cannot be found.
+///
+/// With `AH_ACCOUNT_LIMITS_TEST_LOOPBACK_ONLY=1`
+/// ([`ah_account_limits::api_collectors::LOOPBACK_ONLY_ENV`], which every
+/// test daemon harness sets) each API collector calls only a loopback URL,
+/// and the agent-screen and browser collectors are left out: they reach the
+/// provider through an agent or a browser this process cannot confine to
+/// loopback. The daemon logs
+/// [`ah_account_limits::api_collectors::LOOPBACK_ONLY_LOG`] so that a harness can
+/// check that the binary it started honours the confinement.
 fn collectors(
     registry: &ah_credentials::CredentialsConfig,
     database: &Arc<ah_local_db::Database>,
@@ -203,10 +212,25 @@ fn collectors(
         Arc::new(ah_account_limits::GoogleCodeAssistQuotaCollector::for_daemon()),
         Arc::new(ah_account_limits::GithubCopilotUserCollector::for_daemon()),
         Arc::new(ah_account_limits::OpenRouterKeyCollector::for_daemon()),
-        // The setup-token probe (milestone AL25): its own rank, run only
-        // within `[credentials.account-limits.probe]`'s bounds.
+        // DeepSeek's and the Kimi platform's balances and Z.ai's Coding
+        // Plan quota (milestone AL20): OpenCode's provider keys.
+        Arc::new(ah_account_limits::DeepSeekBalanceCollector::for_daemon()),
+        Arc::new(ah_account_limits::MoonshotBalanceCollector::for_daemon()),
+        Arc::new(ah_account_limits::ZaiQuotaLimitCollector::for_daemon()),
+        // MiniMax's Token Plan windows (milestone AL29): OpenCode's `minimax` key.
+        Arc::new(ah_account_limits::MinimaxRemainsCollector::for_daemon()),
+        // The quota probes: their own rank, run only within
+        // `[credentials.account-limits.probe]`'s bounds. The setup-token
+        // probe (milestone AL25), and the Kimi Code membership's key check
+        // (AL32), whose Messages answer's rate-limit headers are the only
+        // usage that plan states.
         Arc::new(ah_account_limits::AnthropicUnifiedProbeCollector::for_daemon()),
+        Arc::new(ah_account_limits::KimiCodeKeyCheckCollector::for_daemon()),
     ];
+    if ah_account_limits::api_collectors::loopback_only() {
+        info!("{}", ah_account_limits::api_collectors::LOOPBACK_ONLY_LOG);
+        return collectors;
+    }
     #[cfg(unix)]
     collectors.push(Arc::new(
         crate::daemon::agent_screen_collector::AgentScreenCollector::for_daemon(registry.clone()),
@@ -291,6 +315,7 @@ mod tests {
     /// credentials there. The release and Nix package builds never name the
     /// feature.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_test_recipes_build_ah_with_the_account_limits_test_support() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let manifest: toml::Value = toml::from_str(
@@ -371,7 +396,7 @@ mod tests {
     }
 
     /// Milestone AL12b: the daemon registers the rank-2 collectors (AL14 adds
-    /// Copilot and OpenRouter);
+    /// Copilot and OpenRouter, AL20 DeepSeek, Kimi and Z.ai);
     /// AL19 adds the agent-screen collector on Unix, AL13 the browser
     /// collector, the costliest.
     #[tokio::test]
@@ -397,7 +422,16 @@ mod tests {
             "google_code_assist.retrieve_user_quota",
             "github_copilot.copilot_internal_user",
             "openrouter.key",
+            "deepseek.balance",
+            "moonshot.balance",
+            "zai.quota_limit",
+            // Milestone AL29: MiniMax's Token Plan windows. (This entry was
+            // missing, so the test did not hold the list it claims to.)
+            "minimax.remains",
+            // The quota probes, in registration order: AL25's setup-token
+            // probe and AL32's Kimi Code key check.
             "anthropic.unified_probe",
+            "kimi_code.key_check",
         ];
         if cfg!(unix) {
             expected.push("agent_screen");
@@ -412,5 +446,78 @@ mod tests {
             ranks.last(),
             Some(&ah_account_limits::CollectorRank::BrowserPage)
         );
+    }
+
+    /// Review of milestone AL20: a provider key is presented to its own
+    /// provider's collector only. An OpenCode account storing a DeepSeek, a
+    /// Kimi or a Z.ai Coding Plan key, read through the production
+    /// `account_ref_for`, is supported by exactly one of the collectors the
+    /// daemon registers, the one of that provider: no other collector (the
+    /// OpenRouter, Copilot, Claude, ChatGPT and Code Assist collectors, the
+    /// setup-token probe, the agent screens, the browser) would send that key
+    /// to its own endpoint.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_daemon_presents_each_al20_key_to_its_own_collector_only() {
+        const KEYS: [(&str, &str, &str, &str); 3] = [
+            (
+                "work-d",
+                "deepseek",
+                "sk-AL20MARKER-daemon-deepseek-1a1a",
+                "deepseek.balance",
+            ),
+            (
+                "work-k",
+                "moonshotai",
+                "sk-AL20MARKER-daemon-moonshot-2b2b",
+                "moonshot.balance",
+            ),
+            (
+                "work-z",
+                "zai-coding-plan",
+                "AL20MARKER-daemon-zai-3c3c",
+                "zai.quota_limit",
+            ),
+        ];
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = ah_credentials::CredentialsConfig {
+            ah_home_override: Some(dir.path().join("ah-home")),
+            ..ah_credentials::CredentialsConfig::default()
+        };
+        let database = Arc::new(
+            ah_local_db::Database::open_sqlite_path(
+                &dir.path().join("daemon.sqlite"),
+                &Default::default(),
+            )
+            .await
+            .expect("database"),
+        );
+        let collectors = collectors(&registry, &database);
+        for (name, entry, key, expected) in KEYS {
+            let account = ah_credentials::Account::new(
+                name.to_string(),
+                ah_credentials::AgentSoftware::Opencode,
+            );
+            let payload = serde_json::json!({ entry: { "type": "api", "key": key } });
+            ah_credentials::storage::write_account_credentials(
+                &registry, &account, &payload, None, None,
+            )
+            .await
+            .expect("write the fixture credential");
+            let reference = ah_credentials::account_limits::account_ref_for(&registry, &account)
+                .await
+                .expect("a reference");
+            assert_eq!(
+                reference.headers.get("authorization"),
+                Some(format!("Bearer {key}").as_str()),
+                "{name}"
+            );
+            let supporting: Vec<&str> = collectors
+                .iter()
+                .filter(|collector| collector.supports(&reference))
+                .map(|collector| collector.id().as_str())
+                .collect();
+            assert_eq!(supporting, vec![expected], "{name}");
+        }
     }
 }

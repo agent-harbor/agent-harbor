@@ -1,0 +1,195 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# extension.toml - the built-in `solo-full-company` Workspace Template.
+#
+# One founder (or two to five co-founders, each taking one department role)
+# running Engineering, Marketing, Finance and Legal in one workspace. The
+# manifest follows specs/Workspace-Templates.md ("Extension Manifest" and "The
+# Six Built-In Workspace Templates"); `ah workspace init --template
+# solo-full-company` applies it.
+#
+# Request categories used below are members of the closed `RequestCategory`
+# vocabulary of specs/Organizational-Context.md ("Request categories").
+# `recommended_connectors` ids are the connector catalog ids of
+# specs/Department-SaaS-Connectors.md ("Catalog of Built-In Department SaaS
+# Connectors"); they are suggestions for `--with`, never enabled implicitly.
+name = "solo-full-company"
+version = "1.0.0"
+title = "Solo Full-Company Operating System"
+description = "One human owning Engineering, Marketing, Finance, and Legal through async textual artifacts."
+readme = "README.md"
+categories = ["workspace-template"]
+
+[[options]]
+key = "promote_target"
+type = "string"
+label = "Target branch for automatic promotion"
+default = "dev"
+
+[[options]]
+key = "min_review_vendors"
+type = "int"
+label = "Minimum independent LLM vendors required for review sign-off"
+default = 2
+
+[[options]]
+key = "daily_briefing_cron"
+type = "string"
+label = "Cron schedule for the cross-department executive briefing"
+default = "0 8 * * *"
+
+[[options]]
+key = "monthly_spend_cap_usd"
+type = "int"
+label = "Monthly autonomous spend envelope in USD for each role that may approve spending"
+default = 2500
+
+[workspace_template]
+autonomy_mode = "department-owner"
+enabled_practices = [
+  "spec-driven-development",
+  "agents-branch-workflow",
+  "workspace-coordinator",
+  "spec-index-agent",
+  "cross-vendor-review",
+  "marketing-operations",
+  "accounting-operations",
+]
+recommended_connectors = [
+  "stripe-finance",
+  "mercury-brex-treasury",
+  "google-analytics-search-console",
+  "cms-social-publisher",
+  "docusign-pandadoc-legal",
+]
+
+[workspace_template.practice_options]
+"agents-branch-workflow.promote_target" = "${options.promote_target}"
+"cross-vendor-review.min_vendors" = "${options.min_review_vendors}"
+
+[[workspace_template.directories]]
+path = "specs"
+readme = """
+# specs
+
+Canonical technical, product, and departmental specifications.
+"""
+
+[[workspace_template.directories]]
+path = "milestones"
+readme = """
+# milestones
+
+Org-mode milestone plans and verification evidence.
+"""
+
+[[workspace_template.directories]]
+path = "issues"
+readme = """
+# issues
+
+Active issue files (deleting an issue file records its resolution).
+"""
+
+[[workspace_template.directories]]
+path = "departments/marketing"
+readme = """
+# departments/marketing
+
+Positioning battlecards, campaign briefs, and publication schedules.
+"""
+
+[[workspace_template.directories]]
+path = "departments/finance"
+readme = """
+# departments/finance
+
+Cloud compute ledgers, token unit economics, and budget forecasts.
+"""
+
+[[workspace_template.directories]]
+path = "departments/legal"
+readme = """
+# departments/legal
+
+MSA/DPA playbooks, redline reviews, and compliance evidence packs.
+"""
+
+# The founder holds every grant. The three department-owner roles are optional:
+# with one human they stay unassigned and every category falls through to
+# `founder_owner`; with several co-founders each is bound to the person who owns
+# that department ([[org.people]]).
+[[workspace_template.roles]]
+id = "founder_owner"
+title = "Founder & Full-Company Owner"
+department = "executive"
+grants = ["*"]
+monthly_spend_usd = "${options.monthly_spend_cap_usd}"
+
+[[workspace_template.roles]]
+id = "engineering_owner"
+title = "Engineering Owner"
+department = "engineering"
+grants = [
+  "requirements.change",
+  "task.create",
+  "task.steer",
+  "publication.approve",
+  "spend.approve",
+]
+monthly_spend_usd = "${options.monthly_spend_cap_usd}"
+
+[[workspace_template.roles]]
+id = "marketing_owner"
+title = "Marketing & Docs Owner"
+department = "marketing"
+grants = [
+  "publication.approve",
+  "task.create",
+  "task.steer",
+  "requirements.change",
+]
+
+[[workspace_template.roles]]
+id = "finance_legal_owner"
+title = "Finance & Legal Owner"
+department = "finance-legal"
+grants = ["spend.approve", "legal.approve", "task.create", "task.steer"]
+monthly_spend_usd = "${options.monthly_spend_cap_usd}"
+
+# Each category is routed to the department owner that holds it, then to the
+# founder, so a workspace with no department owners bound resolves every
+# category to `founder_owner`.
+[workspace_template.escalation]
+default = ["founder_owner"]
+"requirements.change" = ["engineering_owner", "founder_owner"]
+"publication.approve" = ["marketing_owner", "founder_owner"]
+"spend.approve" = ["finance_legal_owner", "founder_owner"]
+"legal.approve" = ["finance_legal_owner", "founder_owner"]
+
+[[workspace_template.schedules]]
+id = "daily-cross-department-briefing"
+title = "Daily Cross-Department Executive Briefing"
+department = "executive"
+cron = "${options.daily_briefing_cron}"
+target = "@coordinator"
+owner_role = "founder_owner"
+prompt = "Synthesize all commits, spec updates, milestone transitions, financial reconciliations, and open blockers across Engineering, Marketing, Finance, and Legal from the last 24 hours into a concise executive digest."
+
+[[workspace_template.schedules]]
+id = "weekly-unit-economics-audit"
+title = "Weekly Unit-Economics Audit"
+department = "finance-legal"
+cron = "0 9 * * 1"
+target = "@coordinator"
+owner_role = "finance_legal_owner"
+prompt = "Reconcile last week's cloud compute and LLM token spend against revenue, update the unit-economics ledgers under departments/finance/, and flag any cost-per-task or margin regression with the evidence behind it."
+
+[[workspace_template.schedules]]
+id = "weekly-marketing-ops-cycle"
+title = "Weekly Marketing Operations Cycle"
+department = "marketing"
+cron = "0 10 * * 1"
+target = "@fleet-manager"
+owner_role = "marketing_owner"
+prompt = "Run the marketing-operations monitor, draft, approve cycle: scan the configured channels and competitors, draft outbound content into departments/marketing/, and hold every outward-facing draft at the publication.approve gate for the owner."

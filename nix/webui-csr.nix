@@ -67,7 +67,30 @@ let
       ++ map (m: "${m}/package.json\n${builtins.readFile (../. + "/${m}/package.json")}") localMembers
     )
   );
-  expectedDependencyManifestFingerprint = "384526e0a763e4ed081fc372bcd14ff4f4e1578ede39752c9f076bc3e35e1f9e";
+  # Moved for db609145a3 (`feat(electron): add the Health window with per-issue
+  # fix actions`), which edited two `scripts` entries in
+  # electron-app/package.json -- `build` and `build:dev` swap
+  # `electron-builder` for a second `vite build --config
+  # vite.onboarding.config` -- without a repin, and so broke evaluation on
+  # `agents`.
+  #
+  # The review this assertion exists to force, and its answer this time: the
+  # dependency SET is UNCHANGED. The fingerprint above hashes each manifest in
+  # full, so a `scripts` edit moves it; `git diff` over that file is six lines
+  # and none of them is a dependency, and yarn.lock is untouched. The offline
+  # cache's content follows resolutions, not scripts, so the fixed-output hash
+  # below correctly did NOT move with this pin -- which is the case the
+  # `just repin-webui-deps` output asks to have explained here.
+  #
+  # Contrast the previous move, bd442f4bee, which added `@electron/fuses`
+  # (^1.8.0) to electron-app's devDependencies: there the SET changed, so the
+  # cache's content changed and the fixed-output hash moved with the pin.
+  #
+  # `scripts/hooks/check-webui-deps-fingerprint.py` recomputes this value at
+  # commit time, and the `webui-deps-pin` pre-push hook evaluates it for the
+  # pushed commit, so the next such change is refused there; both name
+  # `just repin-webui-deps`, which moves every pin in one step.
+  expectedDependencyManifestFingerprint = "2feda4b58fba1915860bc5776abcc0efb155b837849850e950b04c831046bc67";
 
   # cp commands that place each workspace member's package.json into a staging
   # dir, used to build the deps-only source for the cache FOD.
@@ -92,7 +115,7 @@ let
   # Kept minimal so the expensive network fetch only re-runs when deps change.
   webuiDepsSrc =
     assert lib.assertMsg (dependencyManifestFingerprint == expectedDependencyManifestFingerprint)
-      "WebUI dependency inputs changed: expected fingerprint ${expectedDependencyManifestFingerprint}, got ${dependencyManifestFingerprint}; repin the fingerprint and fixed-output cache together";
+      "WebUI dependency inputs changed: expected fingerprint ${expectedDependencyManifestFingerprint}, got ${dependencyManifestFingerprint}; run `just repin-webui-deps` to repin the fingerprint and fixed-output cache together";
     pkgs.runCommandLocal "ah-webui-deps-src" { } ''
       mkdir -p "$out"
       cp ${../package.json} "$out/package.json"
@@ -166,9 +189,10 @@ let
     outputHashMode = "recursive";
     outputHashAlgo = "sha256";
     # Hash of the populated yarn-berry cache for the whole workspace. Recompute
-    # (set to lib.fakeHash, build, pin the reported value) whenever yarn.lock or
-    # any workspace dependency set changes.
-    outputHash = "sha256-24plmbNs6+2VI8ZfZsfoD9vQ2XasJh8EKef71kRHheU=";
+    # it with the fingerprint whenever yarn.lock or any workspace dependency set
+    # changes: `just repin-webui-deps` does both (it builds this with
+    # lib.fakeHash and pins the reported value).
+    outputHash = "sha256-DnntB8UIvTpQp7bN/URyGf8ExlTIWOV/u1Ss6651BIE=";
   };
 
   # ---- The CSR bundle (offline build) ----------------------------------------
@@ -215,4 +239,13 @@ in
   # the same yarn workspace offline from the same fixed-output cache. Exporting
   # them adds no derivation and leaves the two above unchanged.
   inherit nodejs yarn webuiBuildSrc;
+  # Both pins and the evaluated fingerprint, readable WITHOUT tripping the
+  # assertion above: `scripts/repin-webui-deps.sh` repins from them, and the
+  # `webui-deps-pin` pre-push hook compares them, so a push that moves an
+  # input without a repin fails in seconds instead of at a downstream build.
+  dependencyPins = {
+    fingerprint = dependencyManifestFingerprint;
+    expectedFingerprint = expectedDependencyManifestFingerprint;
+    cacheHash = webui-csr-deps.outputHash;
+  };
 }

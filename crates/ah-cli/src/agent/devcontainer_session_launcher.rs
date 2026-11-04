@@ -469,9 +469,10 @@ impl RoutingVmSessionLauncher {
 impl RoutingVmSessionLauncher {
     /// Resolve which inner launcher a spec routes to, mirroring the
     /// dispatch in [`VmSessionLauncher::launch`]. Shared so the lifecycle
-    /// hooks (`on_enrolled` / `teardown`) reach the SAME launcher the
-    /// `launch()` call did — the cloud launcher for cloud ids, the
-    /// container launcher for containers, the local VM launcher otherwise.
+    /// hooks (`reserve_instance_lease` / `on_enrolled` / `teardown`) reach
+    /// the SAME launcher the `launch()` call did — the cloud launcher for
+    /// cloud ids, the container launcher for containers, the local VM
+    /// launcher otherwise.
     fn route(&self, spec: &VmLaunchSpec) -> Result<&Arc<dyn VmSessionLauncher>, String> {
         let is_container = matches!(
             spec.vm_orchestrator.as_str(),
@@ -503,6 +504,17 @@ impl RoutingVmSessionLauncher {
 impl VmSessionLauncher for RoutingVmSessionLauncher {
     async fn launch(&self, spec: &VmLaunchSpec) -> Result<(), String> {
         self.route(spec)?.launch(spec).await
+    }
+
+    /// A spec no launcher is configured for reserves nothing: the launch that
+    /// follows reports the routing error exactly as it did before leases were
+    /// reserved, with the session recorded as failed, rather than the
+    /// reservation answering it as a lease-store outage.
+    async fn reserve_instance_lease(&self, spec: &VmLaunchSpec) -> Result<Option<String>, String> {
+        match self.route(spec) {
+            Ok(launcher) => launcher.reserve_instance_lease(spec).await,
+            Err(_) => Ok(None),
+        }
     }
 
     async fn on_enrolled(
@@ -581,8 +593,6 @@ mod tests {
     #[cfg(unix)]
     use std::fs;
     #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt as _;
-    #[cfg(unix)]
     use std::path::PathBuf;
 
     fn sample_spec() -> VmLaunchSpec {
@@ -603,6 +613,8 @@ mod tests {
             org_id: "ah-local".to_string(),
             project_id: Some("project-x".to_string()),
             runtime_env: std::collections::BTreeMap::new(),
+            session_id: None,
+            session_deadline_unix: None,
         }
     }
 
@@ -892,13 +904,11 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let runtime = temp.path().join("runtime");
         let log = temp.path().join("argv.log");
-        fs::write(
+        ah_test_process_tree::write_executable(
             &runtime,
             format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", log.display()),
         )
         .expect("write fake runtime");
-        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755))
-            .expect("chmod fake runtime");
 
         let launcher = DevcontainerSessionLauncher::with_runtime(runtime.display().to_string());
         launcher
@@ -924,13 +934,11 @@ mod tests {
     async fn teardown_treats_missing_container_as_idempotent_success() {
         let temp = tempfile::tempdir().expect("tempdir");
         let runtime = temp.path().join("runtime");
-        fs::write(
+        ah_test_process_tree::write_executable(
             &runtime,
             "#!/bin/sh\necho 'Error: No such container: test' >&2\nexit 1\n",
         )
         .expect("write fake runtime");
-        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755))
-            .expect("chmod fake runtime");
 
         let launcher = DevcontainerSessionLauncher::with_runtime(runtime.display().to_string());
         launcher
@@ -964,7 +972,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let runtime = temp.path().join("runtime");
         let calls = temp.path().join("calls.log");
-        fs::write(
+        ah_test_process_tree::write_executable(
             &runtime,
             format!(
                 "#!/bin/sh\n\
@@ -979,8 +987,6 @@ mod tests {
             ),
         )
         .expect("write fake runtime");
-        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755))
-            .expect("chmod fake runtime");
 
         let launcher = DevcontainerSessionLauncher::with_runtime(runtime.display().to_string());
         launcher.launch(&sample_spec()).await.unwrap_or_else(|err| {

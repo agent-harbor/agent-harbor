@@ -458,6 +458,7 @@ async fn agy_google_login_is_served_and_refreshed_on_the_proxy_host() {
 /// and `www.googleapis.com`.
 fn write_q26_ca(state_dir: &Path) -> String {
     use llm_api_proxy::remote::ca;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
     let public: ca::PublicName = PUBLIC_NAME.parse().expect("public name");
     let mut constraints = ca::name_constraints_for(std::slice::from_ref(&public));
@@ -474,9 +475,11 @@ fn write_q26_ca(state_dir: &Path) -> String {
         name_constraints: inspected.name_constraints.expect("constraints").constraints,
     };
     std::fs::create_dir_all(state_dir).expect("state dir");
+    #[cfg(unix)]
     std::fs::set_permissions(state_dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
     let key = state_dir.join("ca-key.pem");
     std::fs::write(&key, &generated.key_pem).expect("key");
+    #[cfg(unix)]
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).expect("chmod key");
     std::fs::write(state_dir.join("ca.pem"), &generated.cert_pem).expect("cert");
     std::fs::write(
@@ -611,7 +614,10 @@ async fn google_login_failures_and_the_per_host_ca_rule() {
     .await;
     log.check(
         status == 502,
-        format!("the Google token host is refused: {head:?}"),
+        format!(
+            "the Google token host is refused under the Q26 CA (remote_proxy_ca_rotation_required \
+             stays 502, Q111): {head:?}"
+        ),
     );
     let (status, _, _) = connect_tunnel(
         proxy.addr(),
@@ -727,7 +733,7 @@ async fn google_login_failures_and_the_per_host_ca_rule() {
 
     let gcp = device.open_session(&proxy, &ca_pem, "agy", "agy-gcp").await;
     log.check(
-        gcp.status == 502 && error_code(&gcp) == "remote_proxy_unsupported_credential",
+        gcp.status == 403 && error_code(&gcp) == "remote_proxy_unsupported_credential",
         format!("a gcp login is not served: {}", error_code(&gcp)),
     );
     log.check(

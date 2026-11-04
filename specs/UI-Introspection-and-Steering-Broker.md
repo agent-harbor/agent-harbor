@@ -21,6 +21,18 @@ Agent Harbor's existing presence tracking ([`specs/Notification-Routing.md`](Not
 
 Moreover, when an agent completes work, diagnoses a bug, prepares a diff, or needs clarification, it needs to guide the user's attention. However, from **first principles**, how an agent guides human attention must strictly balance agent utility against developer ergonomics and cognitive flow.
 
+### Authoritative requirement: suggested UI actions (FES-AREQ6)
+
+☐ Proposed, stated by the developer on 2026-11-04. An agent can suggest that
+the user take certain actions in the front-end they are using ("open recording
+in new tab", "show panel X"), and the user approves them with a single click;
+a user may configure their workspace to auto-approve them. Why: agents produce
+resources (recordings, diffs, results) that are best looked at in the
+front-end, and the user stays in control of their screen. Observed: an agent's
+suggestion appears as one approval card listing the actions; one click performs
+them all; with auto-approval configured for those actions, they are performed
+without the card. The card itself never takes focus.
+
 ### The First-Principles Design Decisions
 
 1. **Focus Manipulation is Disallowed**:
@@ -114,6 +126,17 @@ Implementation progress is tracked in [`milestones/2026-10-05-UI-Introspection-a
 4. **`comment` / `ask_code`**: Attach an interactive question or review comment to `<file>:<start_line>-<end_line>` (or diff hunk), rendered as an inline comment thread where the user can reply in-situ.
 5. **`question_get`**: Fetch the complete metadata, prompt, code coordinates, and response history of a question by ID when context was compacted or dropped.
 6. **`notify`**: Display a non-modal toast notification with an optional action button.
+7. **`suggest_actions`** (FES-AREQ6): Propose one or more actions taken from the
+   active front-end's **action vocabulary**: the actions its front-end descriptor
+   advertises (opening a resource by URL, showing a panel, arranging a layout),
+   each with arguments. The front-end shows them as one non-modal approval card
+   (approve all, approve one, dismiss), with the agent's one-line reason. On
+   approval the front-end performs them as if the user had invoked them, so an
+   approved action may open a tab or move focus: the user's click is the
+   consent the focus rule asks for. Actions the user's configuration
+   auto-approves (`auto_approve_actions` below) are performed without the card
+   and listed afterwards in the session's activity. An action the active
+   front-end does not advertise is refused with the reason.
 
 ### Disallowed & Forbidden Operations
 
@@ -403,7 +426,11 @@ mode = "dynamic"
 allowed_roles = ["manager", "supervisor", "coordinator"]
 
 # Pre-approved actions that execute without interactive prompts in dynamic mode
-allowed_actions = ["reveal_file", "open_diff", "comment", "notify"]
+allowed_actions = ["reveal_file", "open_diff", "comment", "notify", "suggest_actions"]
+
+# Front-end actions a suggest_actions request may perform without the approval
+# card, as "<front-end id>:<action id>" (FES-AREQ6); empty means always ask
+auto_approve_actions = []
 
 # Maximum idle duration (seconds) before reporting presence_status = "idle"
 idle_threshold_seconds = 180

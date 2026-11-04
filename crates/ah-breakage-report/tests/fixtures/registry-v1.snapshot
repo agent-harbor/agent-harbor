@@ -14,6 +14,7 @@ subsystem account-limits provider xai
 subsystem account-limits provider openrouter
 subsystem account-limits provider deepseek
 subsystem account-limits provider moonshot
+subsystem account-limits provider kimi-code
 subsystem account-limits provider zai
 subsystem account-limits provider qwen
 subsystem account-limits collection_path proxy_header
@@ -85,3 +86,31 @@ subsystem account-limits surface openai_chatgpt.codex_headers provider openai-ch
 subsystem account-limits surface openai_chatgpt.codex_headers collection_path proxy_header
 subsystem account-limits surface openai_api.ratelimit_headers provider openai-api
 subsystem account-limits surface openai_api.ratelimit_headers collection_path proxy_header
+subsystem account-limits surface anthropic.claude_code_limit_message provider anthropic
+subsystem account-limits surface anthropic.claude_code_limit_message collection_path agent_output
+subsystem account-limits surface anthropic.claude_code_limit_message variant hit_your_limit_v1
+subsystem account-limits surface openai_chatgpt.codex_limit_message provider openai-chatgpt
+subsystem account-limits surface openai_chatgpt.codex_limit_message collection_path agent_output
+subsystem account-limits surface openai_chatgpt.codex_limit_message variant usage_limit_at_v2
+subsystem account-limits surface openai_chatgpt.codex_limit_message variant usage_limit_in_v1
+subsystem account-limits surface openai_chatgpt.codex_limit_message variant model_usage_limit_v1
+subsystem account-limits surface google_code_assist.gemini_cli_limit_message provider google-code-assist
+subsystem account-limits surface google_code_assist.gemini_cli_limit_message collection_path agent_output
+subsystem account-limits surface google_code_assist.gemini_cli_limit_message variant usage_limit_reached_v1
+subsystem account-limits surface deepseek.balance provider deepseek
+subsystem account-limits surface deepseek.balance collection_path proxy_body
+subsystem account-limits surface deepseek.balance collection_path provider_api
+subsystem account-limits surface deepseek.balance variant v1
+subsystem account-limits surface moonshot.balance provider moonshot
+subsystem account-limits surface moonshot.balance collection_path proxy_body
+subsystem account-limits surface moonshot.balance collection_path provider_api
+subsystem account-limits surface moonshot.balance variant v1
+subsystem account-limits surface zai.quota_limit provider zai
+subsystem account-limits surface zai.quota_limit collection_path proxy_body
+subsystem account-limits surface zai.quota_limit collection_path provider_api
+subsystem account-limits surface zai.quota_limit variant v1
+subsystem account-limits provider minimax
+subsystem account-limits surface minimax.remains provider minimax
+subsystem account-limits surface minimax.remains collection_path proxy_body
+subsystem account-limits surface minimax.remains collection_path provider_api
+subsystem account-limits surface minimax.remains variant v1

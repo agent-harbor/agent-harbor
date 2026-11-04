@@ -21,7 +21,9 @@
 //! * Where a real collector is wanted (the signed-out test's invalid leg,
 //!   the never-refresh tests), `ah-cred-test-server` replaces
 //!   `api.anthropic.com`, `chatgpt.com` and `cloudcode-pa.googleapis.com`
-//!   (and the providers' token endpoints, which only count calls), and the
+//!   (since AL14 and AL20 also `api.github.com`, `openrouter.ai`,
+//!   `api.deepseek.com`, `api.moonshot.ai` and `api.z.ai`), and the
+//!   providers' token endpoints, which only count calls, and the
 //!   production collectors call it.
 //! * The account source is the production `RegistryAccountSource` over an
 //!   invented registry, except in the tests that need many accounts on one
@@ -86,6 +88,9 @@ const REFRESH_MARKER: &str = "sk-ant-ort01-AL10MARKER-scheduler-refresh-a3f0";
 enum Answer {
     /// One 5-hour window at this share, resetting in three days.
     Window(f64),
+    /// One idle 5-hour window: nothing used and no reset time, as the Claude
+    /// usage API answers between windows (milestone AL44).
+    Idle,
     Error(CollectError),
 }
 
@@ -197,7 +202,25 @@ impl AccountLimitCollector for FixtureCollector {
                 facts: None,
                 retry_after: None,
                 variant: None,
+                member_drifts: Vec::new(),
             }),
+            Answer::Idle => {
+                let mut idle = observation(
+                    &account.account_id,
+                    WindowKind::Rolling5h,
+                    0.0,
+                    LimitSource::ProviderApi,
+                    ctx.now_ms,
+                );
+                idle.values.reset_at_ms = None;
+                Ok(CollectedLimits {
+                    windows: vec![idle],
+                    facts: None,
+                    retry_after: None,
+                    variant: None,
+                    member_drifts: Vec::new(),
+                })
+            }
             Answer::Error(error) => Err(error),
         }
     }
@@ -1677,6 +1700,7 @@ impl AccountLimitCollector for GatedCollector {
             facts: None,
             retry_after: None,
             variant: None,
+            member_drifts: Vec::new(),
         })
     }
 }
@@ -1752,6 +1776,7 @@ impl AccountLimitCollector for SplitCollector {
             facts: None,
             retry_after: None,
             variant: None,
+            member_drifts: Vec::new(),
         })
     }
 }
@@ -2163,6 +2188,215 @@ async fn test_scheduler_host_cap_counts_every_call_of_a_collection() {
     assert_eq!(collector.calls(), HOST_CALLS_PER_MINUTE / 2 + 1);
 }
 
+/// "Refresh all" refreshes every account it accepted, under the per-host
+/// cap (milestone AL44; issue
+/// `issues/2026-10-31-refresh-all-leaves-rows-stale-past-the-per-host-cap-and-an-idle-reading-never-replaces-a-rolled-over-window.org`).
+/// Eight accounts on one host pass the POST's check (a slot is free when it
+/// is made), so all eight are accepted; the background run then meets the
+/// cap after six calls. Before AL44 the last two ended `host_cap` and their
+/// rows stayed stale; now the run waits for the minute's oldest call to
+/// leave it and calls them, never more than six calls in any minute. The
+/// injected clock's wait moves the clock instead of sleeping.
+#[tokio::test]
+async fn test_al44_refresh_all_waits_for_the_host_cap_instead_of_dropping_accounts() {
+    use ah_account_limits::schedule::HOST_CALLS_PER_MINUTE;
+    use ah_rest_server::account_limits::manual::ManualRefresh;
+
+    let harness = Harness::new().await;
+    let collector = Arc::new(FixtureCollector::new(
+        "fixture.api",
+        CollectorRank::ProviderApi,
+        "api.example.com",
+    ));
+    let accounts: Vec<ScheduledAccount> =
+        (0..8).map(|index| fixed_account(&format!("work-{index:02}"))).collect();
+    let unattended_off: Arc<dyn SettingsSource> = Arc::new(|| Ok(AccountLimitsSettings::default()));
+    let scheduler = Arc::new(harness.scheduler(
+        unattended_off,
+        Arc::new(FixedAccounts(accounts)),
+        vec![collector.clone()],
+    ));
+    let manual = ManualRefresh::default();
+    manual.install(scheduler);
+    let mut events = manual.subscribe().expect("refresh events");
+
+    let all = manual.refresh_all(Default::default()).await.expect("always 202");
+    assert_eq!(all.accounts.len(), 8, "{all:?}");
+    assert!(all.skipped.is_empty(), "{all:?}");
+    let mut outcomes = BTreeMap::new();
+    while outcomes.len() < 8 {
+        let finished = manual_refresh_finished(&mut events, &all.refresh_id).await;
+        outcomes.insert(finished.account_id.clone(), finished.outcome.clone());
+    }
+    assert!(
+        outcomes.values().all(|outcome| outcome == "ok"),
+        "every accepted account is refreshed: {outcomes:?}"
+    );
+    assert_eq!(collector.calls(), 8);
+    // The cap held: no minute saw more than six calls.
+    let times: Vec<i64> = collector.calls.lock().unwrap().iter().map(|(_, at)| *at).collect();
+    for start in &times {
+        let in_minute = times.iter().filter(|at| (*start..*start + MINUTE).contains(at)).count();
+        assert!(in_minute <= HOST_CALLS_PER_MINUTE, "{times:?}");
+    }
+    assert!(
+        harness.clock.now_ms() >= NOW + MINUTE,
+        "the last two waited for the minute"
+    );
+}
+
+/// A clock whose wait returns without moving it, and counts the waits: the
+/// minute's calls never leave it, so a refresh that waits for the per-host
+/// cap meets the cap again on every retry.
+struct StuckClock {
+    inner: Arc<ManualClock>,
+    waits: AtomicUsize,
+}
+
+impl SchedulerClock for StuckClock {
+    fn now_ms(&self) -> i64 {
+        self.inner.now_ms()
+    }
+
+    fn wait_until(
+        &self,
+        _at_ms: i64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        self.waits.fetch_add(1, Ordering::SeqCst);
+        Box::pin(tokio::task::yield_now())
+    }
+}
+
+/// The wait for the per-host cap is bounded (milestone AL44): when no slot
+/// frees up, an accepted account waits twice, then ends `host_cap` with the
+/// time a slot frees up, and the cap is never exceeded. Eight accounts on
+/// one host: six are called, the other two wait twice each and end
+/// `host_cap`.
+#[tokio::test]
+async fn test_al44_the_host_cap_wait_is_bounded_and_never_exceeds_the_cap() {
+    use ah_account_limits::schedule::HOST_CALLS_PER_MINUTE;
+    use ah_rest_server::account_limits::manual::ManualRefresh;
+
+    let harness = Harness::new().await;
+    let collector = Arc::new(FixtureCollector::new(
+        "fixture.api",
+        CollectorRank::ProviderApi,
+        "api.example.com",
+    ));
+    let accounts: Vec<ScheduledAccount> =
+        (0..8).map(|index| fixed_account(&format!("work-{index:02}"))).collect();
+    let unattended_off: Arc<dyn SettingsSource> = Arc::new(|| Ok(AccountLimitsSettings::default()));
+    let clock = Arc::new(StuckClock {
+        inner: harness.clock.clone(),
+        waits: AtomicUsize::new(0),
+    });
+    let scheduler = Arc::new(AccountLimitsScheduler::new(SchedulerDeps {
+        database: harness.database.clone(),
+        org_id: DEFAULT_TENANT_ID.to_string(),
+        device_id: DEVICE.into(),
+        settings: unattended_off,
+        accounts: Arc::new(FixedAccounts(accounts)),
+        sessions: Arc::new(DatabaseSessionActivity::new(
+            harness.database.clone(),
+            DEFAULT_TENANT_ID,
+        )),
+        collectors: vec![collector.clone()],
+        clock: clock.clone(),
+        jitter: Arc::new(FixedJitter(0.0)),
+    }));
+    let manual = ManualRefresh::default();
+    manual.install(scheduler);
+    let mut events = manual.subscribe().expect("refresh events");
+
+    let all = manual.refresh_all(Default::default()).await.expect("always 202");
+    assert_eq!(all.accounts.len(), 8, "{all:?}");
+    let mut outcomes = Vec::new();
+    while outcomes.len() < 8 {
+        let finished = manual_refresh_finished(&mut events, &all.refresh_id).await;
+        outcomes.push(finished.outcome.clone());
+    }
+    let ok = outcomes.iter().filter(|outcome| *outcome == "ok").count();
+    let capped = outcomes.iter().filter(|outcome| *outcome == "host_cap").count();
+    assert_eq!((ok, capped), (HOST_CALLS_PER_MINUTE, 2), "{outcomes:?}");
+    assert_eq!(collector.calls(), HOST_CALLS_PER_MINUTE);
+    assert_eq!(
+        clock.waits.load(Ordering::SeqCst),
+        2 * 2,
+        "two waits per capped account"
+    );
+    assert_eq!(harness.clock.now_ms(), NOW, "no wait moved the clock");
+}
+
+/// A refresh that reads a rolled-over 5-hour window as idle (nothing used,
+/// no reset: the Claude usage API's answer between windows) replaces the
+/// rolled-over row, so the row is fresh and no longer presumed (milestone
+/// AL44). Before AL44 the idle reading never replaced a row with a reset
+/// time: the refresh reported `ok` with one window, and the row kept its
+/// old observation time ("reset since", then stale).
+#[tokio::test]
+async fn test_al44_an_idle_refresh_replaces_a_rolled_over_window() {
+    use ah_rest_server::account_limits::manual::ManualRefresh;
+
+    let harness = Harness::new().await;
+    let collector = Arc::new(FixtureCollector::new(
+        "fixture.api",
+        CollectorRank::ProviderApi,
+        "api.example.com",
+    ));
+    let mut stored = observation(
+        "claude:work-a",
+        WindowKind::Rolling5h,
+        30.0,
+        LimitSource::ProviderApi,
+        NOW - 4 * HOUR,
+    );
+    stored.values.reset_at_ms = Some(NOW + HOUR);
+    harness
+        .store()
+        .record_observation(DEFAULT_TENANT_ID, &stored, None, NOW - 4 * HOUR)
+        .await
+        .expect("record the old reading");
+    // The window resets, and nothing reads the account for two hours.
+    harness.advance(3 * HOUR);
+    collector.answer("claude:work-a", vec![Answer::Idle]);
+    let unattended_off: Arc<dyn SettingsSource> = Arc::new(|| Ok(AccountLimitsSettings::default()));
+    let scheduler = Arc::new(harness.scheduler(
+        unattended_off,
+        Arc::new(FixedAccounts(vec![fixed_account("work-a")])),
+        vec![collector.clone()],
+    ));
+    let manual = ManualRefresh::default();
+    manual.install(scheduler);
+    let mut events = manual.subscribe().expect("refresh events");
+    let started = manual
+        .refresh_account("claude:work-a", Default::default())
+        .await
+        .expect("accepted");
+    let finished = manual_refresh_finished(&mut events, &started.refresh_id).await;
+    assert_eq!((finished.outcome.as_str(), finished.windows), ("ok", 1));
+
+    let latest = harness
+        .store()
+        .latest_windows(DEFAULT_TENANT_ID, Some("claude:work-a"))
+        .await
+        .expect("latest");
+    let five_hour = latest
+        .iter()
+        .find(|row| row.values.window_kind == WindowKind::Rolling5h)
+        .expect("the 5-hour row");
+    assert_eq!(
+        five_hour.values.observed_at_ms,
+        harness.clock.now_ms(),
+        "{five_hour:?}"
+    );
+    assert_eq!(five_hour.values.used_percent, Some(0.0));
+    assert_eq!(five_hour.values.reset_at_ms, None);
+    assert_eq!(
+        ah_account_limits::classify_freshness(&five_hour.values, harness.clock.now_ms(), None),
+        ah_account_limits::Freshness::Fresh
+    );
+}
+
 /// A collector that reports the plan `pro` and, before it answers, has a
 /// concurrent writer hold this device's facts row of the account locked and
 /// change its access expiry, committing [`RACE_HOLD`] later: AL6's
@@ -2242,6 +2476,7 @@ impl AccountLimitCollector for RacingPlanCollector {
             }),
             retry_after: None,
             variant: None,
+            member_drifts: Vec::new(),
         })
     }
 }
@@ -2688,6 +2923,196 @@ async fn test_api_collectors_never_use_refresh_tokens_copilot_and_openrouter() {
     provider.abort();
 }
 
+/// Milestone AL20: OpenCode accounts holding a DeepSeek, a Kimi and a Z.ai
+/// Coding Plan key (`auth.json` `deepseek`, `moonshotai`,
+/// `zai-coding-plan`: `{type: "api", key}`) reach their collectors through
+/// the registry. `account_ref_for` gives them the limit providers
+/// `deepseek`, `moonshot` and `zai` and the key as the bearer; a manual
+/// refresh of each calls its balance or quota endpoint once and records its
+/// windows (two balances, one balance, three quota windows) and, for Z.ai,
+/// the plan; no inference or token endpoint is called (no quota is spent,
+/// AL-AREQ11); the credential files are byte-identical afterwards; and no
+/// key byte reaches the daemon database.
+#[tokio::test]
+async fn test_api_collectors_read_opencode_deepseek_kimi_and_zai_keys() {
+    use ah_account_limits::{
+        DeepSeekBalanceCollector, MoonshotBalanceCollector, ZaiQuotaLimitCollector,
+    };
+    const DEEPSEEK_KEY: &str = "sk-AL20MARKER-scheduler-deepseek-6e2a";
+    const MOONSHOT_KEY: &str = "sk-AL20MARKER-scheduler-moonshot-7f3b";
+    const ZAI_KEY: &str = "AL20MARKER-scheduler-zai-plan-8a4c";
+
+    let provider_state =
+        ah_cred_test_server::AppState::new(ah_cred_test_server::ServerConfig::default());
+    let (address, provider) = ah_cred_test_server::serve(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        provider_state.clone(),
+    )
+    .await
+    .expect("serve the fixture provider");
+    let base_url = format!("http://{address}");
+
+    let harness = Harness::new().await;
+    let registry = CredentialsConfig {
+        ah_home_override: Some(harness.dir.path().to_path_buf()),
+        ..CredentialsConfig::default()
+    };
+    let deepseek = Account::new("work-d".to_string(), AgentSoftware::Opencode);
+    let moonshot = Account::new("work-k".to_string(), AgentSoftware::Opencode);
+    let zai = Account::new("work-z".to_string(), AgentSoftware::Opencode);
+    let mut accounts = AccountRegistry::new();
+    for account in [&deepseek, &moonshot, &zai] {
+        accounts.add_account(account.clone());
+    }
+    ah_credentials::storage::save_registry(&registry, &accounts)
+        .await
+        .expect("write the fixture registry");
+    let api = |key: &str| serde_json::json!({ "type": "api", "key": key });
+    let credentials = [
+        (
+            &deepseek,
+            serde_json::json!({ "deepseek": api(DEEPSEEK_KEY) }),
+        ),
+        (
+            &moonshot,
+            serde_json::json!({ "moonshotai": api(MOONSHOT_KEY) }),
+        ),
+        (&zai, serde_json::json!({ "zai-coding-plan": api(ZAI_KEY) })),
+    ];
+    let mut before = Vec::new();
+    for (account, payload) in &credentials {
+        ah_credentials::storage::write_account_credentials(&registry, account, payload, None, None)
+            .await
+            .expect("write the fixture credential");
+        let path = ah_credentials::storage::credential_file_path(
+            &registry,
+            &account.name,
+            &account.agent,
+            false,
+        )
+        .expect("the credential path");
+        let bytes = std::fs::read(&path).expect("read the stored credential");
+        before.push((path, bytes));
+    }
+
+    let deepseek_collector = Arc::new(DeepSeekBalanceCollector::with_base_url(&base_url));
+    let moonshot_collector = Arc::new(MoonshotBalanceCollector::with_base_url(&base_url));
+    let zai_collector = Arc::new(ZaiQuotaLimitCollector::with_base_url(&base_url));
+    let collectors: [Arc<dyn AccountLimitCollector>; 3] = [
+        deepseek_collector.clone(),
+        moonshot_collector.clone(),
+        zai_collector.clone(),
+    ];
+    for ((account, provider, secret), collector) in [
+        (&deepseek, LimitProvider::DeepSeek, DEEPSEEK_KEY),
+        (&moonshot, LimitProvider::Moonshot, MOONSHOT_KEY),
+        (&zai, LimitProvider::Zai, ZAI_KEY),
+    ]
+    .into_iter()
+    .zip(&collectors)
+    {
+        let reference = ah_credentials::account_limits::account_ref_for(&registry, account)
+            .await
+            .expect("a reference");
+        assert_eq!(reference.limit_provider, provider, "{}", account.name);
+        assert_eq!(
+            reference.headers.get("authorization"),
+            Some(format!("Bearer {secret}").as_str()),
+            "{}: the stored key is the bearer",
+            account.name
+        );
+        assert!(collector.supports(&reference), "{}", account.name);
+        // Each collector serves its own provider's account only.
+        let served = collectors.iter().filter(|other| other.supports(&reference)).count();
+        assert_eq!(served, 1, "{}", account.name);
+    }
+
+    let scheduler = harness.scheduler(
+        enabled(),
+        Arc::new(RegistryAccountSource::new(registry.clone())),
+        collectors.to_vec(),
+    );
+    for (account_id, expected_collector, expected_windows) in [
+        ("opencode:work-d", "deepseek.balance", 2),
+        ("opencode:work-k", "moonshot.balance", 1),
+        ("opencode:work-z", "zai.quota_limit", 3),
+    ] {
+        match scheduler.refresh_account(account_id).await {
+            ManualRefreshOutcome::Called {
+                collector,
+                outcome,
+                windows,
+            } => {
+                assert_eq!(collector, expected_collector, "{account_id}");
+                assert_eq!(outcome, CollectorOutcome::Ok, "{account_id}");
+                assert_eq!(windows, expected_windows, "{account_id}");
+            }
+            other => panic!("{account_id} is refreshed: {other:?}"),
+        }
+    }
+
+    let calls = provider_state.usage_calls();
+    for key in ["deepseek", "moonshot", "zai"] {
+        assert_eq!(calls.get(key).copied(), Some(1), "{key}: {calls:?}");
+    }
+    assert_eq!(calls.len(), 3, "nothing else is called: {calls:?}");
+    assert!(
+        provider_state.inference_calls().values().all(|count| *count == 0),
+        "no inference call: {:?}",
+        provider_state.inference_calls()
+    );
+    for (path, bytes) in &before {
+        assert_eq!(
+            &std::fs::read(path).expect("read the stored credential"),
+            bytes,
+            "the stored credential {} is untouched",
+            path.display()
+        );
+    }
+    let stored = harness
+        .store()
+        .latest_windows(DEFAULT_TENANT_ID, None)
+        .await
+        .expect("read the windows");
+    assert_eq!(stored.len(), 6, "{stored:?}");
+    let units: std::collections::BTreeSet<_> = stored
+        .iter()
+        .filter(|window| window.values.window_kind == WindowKind::Credits)
+        .filter_map(|window| window.values.unit.clone())
+        .collect();
+    assert_eq!(
+        units,
+        ["cny", "usd"].into_iter().map(str::to_string).collect(),
+        "the balances keep their currencies"
+    );
+    let zai_kinds: std::collections::BTreeSet<_> = stored
+        .iter()
+        .filter(|window| window.values.limit_provider == LimitProvider::Zai)
+        .map(|window| window.values.window_kind)
+        .collect();
+    assert!(
+        zai_kinds.contains(&WindowKind::Rolling5h) && zai_kinds.contains(&WindowKind::Weekly),
+        "{zai_kinds:?}"
+    );
+    for entry in std::fs::read_dir(harness.dir.path()).expect("list the harness directory") {
+        let path = entry.expect("an entry").path();
+        let is_database = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("daemon.sqlite"));
+        if !is_database {
+            continue;
+        }
+        let bytes = std::fs::read(&path).expect("read the database file");
+        assert!(
+            !bytes.windows(10).any(|window| window == b"AL20MARKER"),
+            "{} holds no part of a key",
+            path.display()
+        );
+    }
+    provider.abort();
+}
+
 /// What [`PageArmsCollector`] reads for an account: the arm of a provider
 /// A/B test the account is on.
 #[derive(Debug, Clone)]
@@ -2770,6 +3195,7 @@ impl AccountLimitCollector for PageArmsCollector {
             facts: None,
             retry_after: None,
             variant: Some(variant),
+            member_drifts: Vec::new(),
         })
     }
 }
@@ -3107,7 +3533,17 @@ async fn windows_and_history(
     harness: &Harness,
 ) -> (Vec<(LimitSource, f64)>, Vec<(LimitSource, f64)>) {
     let store = harness.store();
-    let latest = store.latest_windows(DEFAULT_TENANT_ID, Some(ACCOUNT)).await.expect("latest");
+    // The 5-hour-limit marker (milestone AL48) is evidence, not a window
+    // with a share; the primary writes it with its windows.
+    let latest: Vec<_> = store
+        .latest_windows(DEFAULT_TENANT_ID, Some(ACCOUNT))
+        .await
+        .expect("latest")
+        .into_iter()
+        .filter(|row| {
+            !ah_account_limits::is_five_hour_limit_marker(row.values.window_kind, &row.values.scope)
+        })
+        .collect();
     let mut history = Vec::new();
     for row in &latest {
         let key = ah_local_db::WindowKey {

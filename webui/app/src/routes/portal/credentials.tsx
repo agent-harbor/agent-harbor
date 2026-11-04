@@ -39,6 +39,13 @@ import type {
 } from '@agent-harbor/rest-client';
 
 import { CredentialsManager } from '~/components/portal';
+import { ApiKeyOnboardingForm } from '~/components/portal/ApiKeyOnboardingForm';
+import {
+  FALLBACK_PROVIDERS,
+  onboardingForm,
+  pickerProviders,
+  type PickerProvider,
+} from '~/viewmodel/onboarding-vm';
 import { apiClient } from '~/lib/api';
 import { SIGN_IN_COMMAND, isSignInRequiredError } from '~/lib/chat-history-access';
 import {
@@ -75,13 +82,17 @@ export default function PortalCredentialsPage() {
   // RemoteView (noVNC) <iframe>. The consent step is rendered from the per-provider
   // capability descriptor (GET /login-capabilities/{provider}) so copy + options
   // are data, not hardcoded. See specs/Hard-Credential-Enrollment-and-Transfer.md.
-  const PROVIDERS: { id: string; label: string; hint: string }[] = [
-    { id: 'chatgpt', label: 'ChatGPT', hint: 'OpenAI' },
-    { id: 'claude', label: 'Claude', hint: 'Anthropic' },
-    { id: 'gemini', label: 'Gemini', hint: 'Google' },
-    { id: 'cursor', label: 'Cursor', hint: 'Cursor' },
-    { id: 'grok', label: 'Grok', hint: 'xAI' },
-  ];
+  // The picker is the server's provider listing (GET /login-capabilities,
+  // specs/Account-Onboarding.md OB6), so Kimi, Z.ai and MiniMax appear without
+  // a WebUI change; an older server without the listing gets the built-ins.
+  const [providers, setProviders] = createSignal<PickerProvider[]>(FALLBACK_PROVIDERS);
+  const loadProviders = async () => {
+    try {
+      setProviders(pickerProviders(await apiClient.getLoginProviders()));
+    } catch {
+      setProviders(FALLBACK_PROVIDERS);
+    }
+  };
 
   const METHOD_LABEL: Record<EnrollFactor, string> = {
     passkey: 'Register an Agent Harbor passkey',
@@ -354,6 +365,7 @@ export default function PortalCredentialsPage() {
   onMount(() => {
     void resumePendingLogin();
     void resumePendingEnrollment();
+    void loadProviders();
   });
 
   // Viewer-liveness heartbeat: while a login surface is active, ping the backend
@@ -477,7 +489,7 @@ export default function PortalCredentialsPage() {
           >
             <p class="mb-3 text-sm font-medium text-heading">Choose a provider to sign into</p>
             <div class="flex flex-wrap gap-3">
-              {PROVIDERS.map(p => (
+              {providers().map(p => (
                 <button
                   type="button"
                   class="rounded-lg border border-white/15 bg-white/5 px-4 py-3 text-left hover:border-blue-500/60 hover:bg-blue-500/10 disabled:opacity-50"
@@ -502,6 +514,32 @@ export default function PortalCredentialsPage() {
         </Show>
         <Show when={!activeLogin() && caps()}>
           {c => {
+            // A key provider gets the key form; a method this version cannot
+            // drive gets a pointer to the CLI; the rest keep the sign-in flow.
+            const form = onboardingForm(c());
+            if (form.kind === 'api_key') {
+              return (
+                <ApiKeyOnboardingForm
+                  provider={c().provider}
+                  displayName={c().displayName}
+                  form={form}
+                  onSubmit={request => apiClient.createAccount(request)}
+                  onCancel={cancelConsent}
+                />
+              );
+            }
+            if (form.kind === 'unsupported') {
+              return (
+                <div
+                  class="rounded-lg border border-amber-500/30 bg-amber-500/10 p-4 text-sm text-amber-200"
+                  data-testid="add-account-unsupported"
+                >
+                  {c().displayName} is added with “{form.label}”, which this version of the page
+                  cannot do. Run <code>ah accounts add {c().provider}</code> on the device, or
+                  update Agent Harbor.
+                </div>
+              );
+            }
             return (
               <div
                 class="space-y-4 rounded-lg border border-white/10 bg-white/5 p-4"

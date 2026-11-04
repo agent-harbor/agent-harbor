@@ -729,6 +729,7 @@ impl PlanNewArgs {
             final_message: None,
             // This command takes no `--priority`; its session starts at normal.
             priority: None,
+            description: None,
         };
         crate::detach::run_detachable(work, self.run_in_this_process(config, ah_lib)).await
     }
@@ -1804,7 +1805,6 @@ mod tests {
     /// status. Returns the script path and the owning tempdir.
     #[cfg(unix)]
     fn build_fake_editor(content: &str, exit_code: i32) -> (tempfile::TempDir, std::path::PathBuf) {
-        use std::process::Command as StdCommand;
         let dir = tempfile::TempDir::new().expect("tempdir");
         let script = dir.path().join("fake_editor.sh");
         // Use `/usr/bin/env bash` rather than a hard-coded `/bin/bash`: on NixOS
@@ -1815,8 +1815,7 @@ mod tests {
             "#!/usr/bin/env bash\ncat > \"$1\" << 'AH_PLAN_EOF'\n{}\nAH_PLAN_EOF\nexit {}\n",
             content, exit_code,
         );
-        std::fs::write(&script, script_content).expect("write fake editor");
-        let _ = StdCommand::new("chmod").args(["+x", &script.to_string_lossy()]).output();
+        ah_test_process_tree::write_executable(&script, script_content).expect("write fake editor");
         (dir, script)
     }
 

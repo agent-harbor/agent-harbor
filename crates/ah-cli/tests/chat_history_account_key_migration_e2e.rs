@@ -411,6 +411,19 @@ fn e2e_account_key_migration_schema_matches_a_new_store() {
         ],
     );
     assert!(applied.status.success(), "apply failed (see the test log)");
+    // The migrated store is opened by the current library once, as `ah` opens
+    // the operator's store after the procedure: the store's open adds what
+    // later milestones gave the session index (FSA5's `org_id` and
+    // `index_source_seq` and their indexes, Fleet-Session-Archive.md §4), in
+    // the order a new store has them.
+    block_on(async {
+        sqlx::any::install_default_drivers();
+        let pool = sqlx::AnyPool::connect(&format!("sqlite://{}", path_str(&migrated)))
+            .await
+            .expect("open the migrated store");
+        EncryptedChatHistoryStore::ensure_schema(&pool).await.expect("the store's open");
+        pool.close().await;
+    });
 
     // A new store, created by the real `ah`; the numbered migrations' own
     // objects (from a database the library opened without the chat history
@@ -428,18 +441,48 @@ fn e2e_account_key_migration_schema_matches_a_new_store() {
             .expect("open a database with the numbered migrations only");
         db.pool().close().await;
     });
-    let numbered = object_names(&numbered_only);
+    // The session index's tables are numbered migrations' objects since FSA5
+    // (`20261028000100_chat_history_session_index`) as well as the store's;
+    // they stay in the comparison.
+    let session_index_objects: BTreeSet<String> = [
+        "chat_history_meta",
+        "sqlite_autoindex_chat_history_meta_1",
+        "chat_sessions",
+        "sqlite_autoindex_chat_sessions_1",
+        "chat_blind_index",
+        "sqlite_autoindex_chat_blind_index_1",
+        "idx_chat_blind_index_session",
+        "idx_chat_sessions_org_updated",
+        "idx_chat_blind_index_org_token",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    let numbered: BTreeSet<String> = object_names(&numbered_only)
+        .difference(&session_index_objects)
+        .cloned()
+        .collect();
     // SDS8's conversation-model sync cursors are created by the store on
     // every open (`ah_local_db::history::HISTORY_SCHEMA_STATEMENTS`, `CREATE
     // TABLE IF NOT EXISTS`) and are no part of the account-key migration: an
     // HBR7 store gains the table the first time a newer `ah` opens it,
     // before or after the script runs, and the script never touches it.
     // The table and the index SQLite makes for its primary key.
+    // SDS9 adds the adapter sources' conversations and blind index the same
+    // way, with their indexes.
     let created_on_open: BTreeSet<String> = [
-        "history_sync_cursors".to_string(),
-        "sqlite_autoindex_history_sync_cursors_1".to_string(),
+        "history_sync_cursors",
+        "sqlite_autoindex_history_sync_cursors_1",
+        "history_conversations",
+        "sqlite_autoindex_history_conversations_1",
+        "idx_history_conversations_activity",
+        "history_blind_index",
+        "sqlite_autoindex_history_blind_index_1",
+        "idx_history_blind_index_conversation",
     ]
-    .into();
+    .into_iter()
+    .map(str::to_string)
+    .collect();
     let new_names: BTreeSet<String> = object_names(&device.db_path())
         .difference(&numbered)
         .cloned()
@@ -451,7 +494,8 @@ fn e2e_account_key_migration_schema_matches_a_new_store() {
         created_on_open.is_subset(&object_names(&device.db_path())),
         "a new store has the tables it creates on open"
     );
-    let migrated_names = object_names(&migrated);
+    let migrated_names: BTreeSet<String> =
+        object_names(&migrated).difference(&created_on_open).cloned().collect();
     log.note(&format!(
         "new store objects: {new_names:?}\nmigrated: {migrated_names:?}"
     ));
@@ -674,7 +718,8 @@ fn write_hbr7_store(path: &Path, donor: &Path) {
     db.execute_batch(&format!(
         "INSERT INTO chat_history_meta SELECT * FROM donor.chat_history_meta;
          INSERT INTO chat_sessions ({columns}) SELECT {columns} FROM donor.chat_sessions;
-         INSERT INTO chat_blind_index SELECT * FROM donor.chat_blind_index;"
+         INSERT INTO chat_blind_index (token_hmac, token_kind, session_id) \
+             SELECT token_hmac, token_kind, session_id FROM donor.chat_blind_index;"
     ))
     .expect("copy the donor's sessions");
     db.execute("DETACH DATABASE donor", []).expect("detach");

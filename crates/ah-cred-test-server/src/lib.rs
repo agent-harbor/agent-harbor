@@ -430,6 +430,18 @@ pub fn build_router(state: AppState) -> Router {
         // GitHub Copilot and OpenRouter (Account Limits Dashboard AL14).
         .route("/copilot_internal/user", get(usage::copilot_user))
         .route("/api/v1/key", get(usage::openrouter_key))
+        // DeepSeek, Kimi and Z.ai (Account Limits Dashboard AL20).
+        .route("/user/balance", get(usage::deepseek_balance))
+        .route("/v1/users/me/balance", get(usage::moonshot_balance))
+        .route(
+            "/api/monitor/usage/quota/limit",
+            get(usage::zai_quota_limit),
+        )
+        // MiniMax (Account Limits Dashboard AL29).
+        .route(
+            "/v1/api/openplatform/coding_plan/remains",
+            get(usage::minimax_remains),
+        )
         // The Code Assist RPCs (`/v1internal:<method>`). The router reads a
         // `:` in a path as the start of a parameter, so one route takes every
         // `/v1internal…` path and `usage::code_assist_rpc` dispatches on the

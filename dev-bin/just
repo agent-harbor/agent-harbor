@@ -35,11 +35,22 @@ real_just() {
 
 REAL_JUST="$(real_just)"
 
-if [[ -n "${IN_NIX_SHELL:-}" ]]; then
+repo_root="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+
+# Short-circuit only when THIS checkout's dev shell is already active. The dev
+# shell exports AH_DEV_SHELL_ROOT (nix/devshell.nix); when it equals or contains
+# this checkout, CARGO_TARGET_DIR and PATH already point at this project, so run
+# Just directly. A bare IN_NIX_SHELL is NOT sufficient: it may belong to another
+# workspace's shell that lacks this checkout's CARGO_TARGET_DIR, which made Just
+# evaluate `target_dir` against the repo-local `target` -- a cold build. See
+# issues/2026-10-29-dev-shell-launchers-trust-any-in-nix-shell-so-a-host-home-launch-from-a-foreign-nix-shell-builds-cold.org.
+# Tests and the dev-VM cached wrapper that deliberately stay out of the flake
+# set AH_DEV_SHELL_ROOT alongside IN_NIX_SHELL.
+if [[ -n "${AH_DEV_SHELL_ROOT:-}" ]] &&
+   { [[ "$repo_root" == "$AH_DEV_SHELL_ROOT" ]] ||
+     [[ "$repo_root" == "$AH_DEV_SHELL_ROOT"/* ]]; }; then
   exec "$REAL_JUST" "$@"
 fi
-
-repo_root="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 
 # Windows has no Nix; the DIY toolchain under `scripts/windows-devenv/` is the
 # provisioned environment there, and `just` already routes every recipe through

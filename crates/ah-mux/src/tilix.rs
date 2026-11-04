@@ -72,11 +72,9 @@ impl TilixMultiplexer {
 
     fn program_is_available(program: &OsStr) -> bool {
         debug!("Checking Tilix availability");
-        let available = Command::new(program)
-            .arg("--version")
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false);
+        let mut probe = Command::new(program);
+        probe.arg("--version");
+        let available = crate::utils::probe_succeeds(probe);
         debug!("Tilix availability: {}", available);
         available
     }
@@ -130,22 +128,20 @@ impl Multiplexer for TilixMultiplexer {
     fn version(&self) -> Option<String> {
         // Run tilix --version to get version
         // Output is like "Tilix 1.9.5" or similar
-        std::process::Command::new("tilix")
-            .arg("--version")
-            .output()
-            .ok()
-            .and_then(|output| {
-                if output.status.success() {
-                    let version_str = String::from_utf8_lossy(&output.stdout);
-                    // Extract version number from output like "Tilix X.Y.Z"
-                    version_str
-                        .split_whitespace()
-                        .find(|s| s.chars().next().is_some_and(|c| c.is_numeric()))
-                        .map(|s| s.to_string())
-                } else {
-                    None
-                }
-            })
+        let mut probe = std::process::Command::new("tilix");
+        probe.arg("--version");
+        crate::utils::probe_output(probe).and_then(|output| {
+            if output.status.success() {
+                let version_str = String::from_utf8_lossy(&output.stdout);
+                // Extract version number from output like "Tilix X.Y.Z"
+                version_str
+                    .split_whitespace()
+                    .find(|s| s.chars().next().is_some_and(|c| c.is_numeric()))
+                    .map(|s| s.to_string())
+            } else {
+                None
+            }
+        })
     }
 
     #[instrument(skip(opts))]
@@ -485,6 +481,7 @@ mod tests {
     /// its own descriptors through procfs and writes the evidence through fd 3,
     /// leaving the three descriptors under test unchanged.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_process_detaches_standard_streams() {
         let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let log_dir = workspace_root.join("target/test-logs/ah-mux");
@@ -532,12 +529,14 @@ mod tests {
 
     /// Test that the Tilix multiplexer reports the correct ID
     #[test]
+    #[serial_test::parallel(env)]
     fn test_tilix_id() {
         assert_eq!(TilixMultiplexer::id(), "tilix");
     }
 
     /// Test multiplexer ID method consistency
     #[test]
+    #[serial_test::parallel(env)]
     fn test_instance_id_matches_static_id() {
         let mux = TilixMultiplexer;
         assert_eq!(mux.id(), TilixMultiplexer::id());
@@ -545,6 +544,7 @@ mod tests {
 
     /// Test availability detection
     #[test]
+    #[serial_test::parallel(env)]
     fn test_availability_detection() {
         let log = availability_test_log("tilix-availability-detection");
         let (available_program, missing_program) = availability_fixture_programs(&log);
@@ -588,6 +588,7 @@ mod tests {
 
     /// Test that the instance is_available method matches static method
     #[test]
+    #[serial_test::parallel(env)]
     fn test_instance_availability_consistency() {
         let log = availability_test_log("tilix-instance-availability-consistency");
         let (available_program, missing_program) = availability_fixture_programs(&log);
@@ -623,6 +624,7 @@ mod tests {
 
     /// Test command path wrapping functionality
     #[test]
+    #[serial_test::parallel(env)]
     fn test_wrap_command_with_path() {
         let original_path = std::env::var("PATH").unwrap_or_default();
 
@@ -648,6 +650,7 @@ mod tests {
 
     /// Test command wrapping with special characters
     #[test]
+    #[serial_test::parallel(env)]
     fn test_wrap_command_with_special_chars() {
         let cmd = "echo 'hello world' && ls -la";
         let wrapped = build_env_wrapped_command(cmd, None);
@@ -665,6 +668,7 @@ mod tests {
 
     /// Test that run_command returns NotAvailable error (Tilix limitation)
     #[test]
+    #[serial_test::parallel(env)]
     fn test_run_command_not_available() {
         if let Ok(mux) = TilixMultiplexer::new() {
             let pane_id = "test-pane".to_string();
@@ -688,6 +692,7 @@ mod tests {
 
     /// Test that send_text returns NotAvailable error (Tilix limitation)
     #[test]
+    #[serial_test::parallel(env)]
     fn test_send_text_not_available() {
         if let Ok(mux) = TilixMultiplexer::new() {
             let pane_id = "test-pane".to_string();
@@ -707,6 +712,7 @@ mod tests {
 
     /// Test that focus_window returns NotAvailable error (Tilix limitation)
     #[test]
+    #[serial_test::parallel(env)]
     fn test_focus_window_not_available() {
         if let Ok(mux) = TilixMultiplexer::new() {
             let window_id = "test-window".to_string();
@@ -725,6 +731,7 @@ mod tests {
 
     /// Test that focus_pane returns NotAvailable error (Tilix limitation)
     #[test]
+    #[serial_test::parallel(env)]
     fn test_focus_pane_not_available() {
         if let Ok(mux) = TilixMultiplexer::new() {
             let pane_id = "test-pane".to_string();
@@ -743,6 +750,7 @@ mod tests {
 
     /// Test that list_windows returns NotAvailable error (Tilix limitation)
     #[test]
+    #[serial_test::parallel(env)]
     fn test_list_windows_not_available() {
         if let Ok(mux) = TilixMultiplexer::new() {
             let result = mux.list_windows(None);
@@ -759,6 +767,7 @@ mod tests {
 
     /// Test that list_windows with filter returns NotAvailable error
     #[test]
+    #[serial_test::parallel(env)]
     fn test_list_windows_with_filter_not_available() {
         if let Ok(mux) = TilixMultiplexer::new() {
             let result = mux.list_windows(Some("test-filter"));
@@ -769,6 +778,7 @@ mod tests {
 
     /// Test that list_panes returns NotAvailable error (Tilix limitation)
     #[test]
+    #[serial_test::parallel(env)]
     fn test_list_panes_not_available() {
         if let Ok(mux) = TilixMultiplexer::new() {
             let window_id = "test-window".to_string();
@@ -787,6 +797,7 @@ mod tests {
 
     /// Test window options handling for open_window (dry run - doesn't execute tilix)
     #[test]
+    #[serial_test::parallel(env)]
     fn test_open_window_options_processing() {
         // This test verifies the option processing logic without actually running tilix
         // We'll test the argument building by checking what would be passed to run_tilix_command
@@ -850,6 +861,7 @@ mod tests {
 
     /// Test split direction mapping
     #[test]
+    #[serial_test::parallel(env)]
     fn test_split_direction_mapping() {
         // Test that split directions map to correct tilix actions
         // This tests the logic in split_pane method
@@ -887,6 +899,7 @@ mod tests {
 
     /// Test command options processing for split_pane
     #[test]
+    #[serial_test::parallel(env)]
     fn test_split_pane_command_options() {
         let temp_dir = TempDir::new().expect("Failed to create temp directory");
         let temp_path = temp_dir.path().to_path_buf();
@@ -908,6 +921,7 @@ mod tests {
 
     /// Test that Tilix is properly platform-gated (Linux only)
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(not(target_os = "linux"))]
     fn test_tilix_not_available_on_non_linux() {
         // On non-Linux platforms, Tilix should not be available
@@ -919,6 +933,7 @@ mod tests {
 
     /// Test Linux-specific functionality
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(target_os = "linux")]
     fn test_tilix_linux_specific() {
         // On Linux, test that the multiplexer can be created if tilix binary exists
@@ -943,6 +958,7 @@ mod tests {
 
     /// Test error handling for invalid commands
     #[test]
+    #[serial_test::parallel(env)]
     fn test_error_handling() {
         if let Ok(_mux) = TilixMultiplexer::new() {
             // Test that all unsupported operations return appropriate NotAvailable errors
@@ -974,6 +990,7 @@ mod tests {
 
     /// Verifies that version() returns a valid version string when Tilix is available.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_version_returns_value() {
         // Test that version() returns Some value when tilix is available
         // This is a simple sanity check that the function works

@@ -285,7 +285,14 @@ OPTIONS (server identity — fleet QUIC TLS)
                               the API-key session exchange signs its
                               sessions with another key derived from
                               it, so `ah login` sessions survive
-                              restarts as well.
+                              restarts as well. Without the flag, such
+                              a server uses the file `token-signing.key`
+                              in the agent-harbor state directory
+                              (`$AH_HOME`, else the platform default),
+                              generated the same way on first start. An
+                              unreadable default file, or one that cannot be created, is
+                              a startup error naming its path and this
+                              flag.
                               `ah server executor-gateway` never
                               generates identity material: absent
                               files are an error there.
@@ -389,6 +396,17 @@ BEHAVIOR:
   pre-SC2 clients that hard-coded the legacy path keep working.
 - All advertised UDS paths (ACP, control socket, task-manager) must be
   bound before the PID file is written.
+- When another daemon holds the instance lock for the same PID file
+  (Auto-Daemonization.md § _The instance lock: one daemon per PID file_),
+  `ah server start` waits for it briefly, then reports "another daemon is
+  already running", naming the PID file, and exits with status **3**. A
+  hot-upgrade successor that finds the lock taken by another daemon after its
+  predecessor drained exits the same way. A start that fails with any other
+  error exits with status 1. The distinct status lets a
+  supervisor tell "a daemon is already serving" from "the daemon could not
+  start": the per-user login unit `ah server autostart enable` writes on Linux
+  lists 3 in `SuccessExitStatus=`, so its `Restart=on-failure` does not start
+  it again, every few seconds, beside a daemon that is already running.
 - When `--server-identity dev` is in effect, dev-mode TLS bypass on the
   client side is gated by `AH_INSECURE_TLS=1` (see ENVIRONMENT below).
 
@@ -451,6 +469,35 @@ in `Auto-Daemonization.md`.
 OPTIONS
 
 - `--json`: Format footprint metrics as structured JSON (default true).
+
+### ah server set-password
+
+```text
+ah server set-password [--password-file <PATH>]
+```
+
+DESCRIPTION
+
+Sets, or replaces, the password the hub's WebUI signs in with
+(`Self-Hosted-Fleet.md` §3.9, step 2a). The password is read from:
+
+- the first line of `--password-file`, when given;
+- otherwise the terminal, with echo off, asked twice; or
+- otherwise standard input, one line, when standard input is not a terminal.
+
+It is never read from an argument or an environment variable: no flag or
+variable takes it. The command refuses a password under 12 characters or over
+1024 bytes.
+
+The hash is written to `webui-password.json` beside the daemon database
+(`daemon.sqlite`), owner-only (`0600`), replacing any earlier hash. The plaintext
+is never written, logged or echoed. A running hub reads the file at each
+sign-in, so no restart is needed. Sessions already signed in stay valid until
+they expire (12 hours) or the hub restarts.
+
+OPTIONS
+
+- `--password-file <PATH>`: Read the password from the first line of this file.
 
 ### ah server autostart / ah server remote-tasks
 
@@ -810,8 +857,15 @@ DESCRIPTION
                   and issue none of their own while it is valid
                   ([Remote-LLM-Proxy-Trust.md § Device authentication](../Remote-LLM-Proxy-Trust.md#device-authentication)).
   status          The proxy's CA fingerprint report as the server vouches for
-                  it: URL, CA SHA-256, not_after, rotated_at, permitted names.
-                  Fails when no proxy has registered.
+                  it: URL, CA SHA-256, not_after, rotated_at, permitted names,
+                  the store it serves and the logins it holds, and (the
+                  custodian's health, decisions Q75 and Q86 of
+                  [Vault-Account-Registry.md](../Vault-Account-Registry.md#the-custodian-syncs-unattended-the-proxy-reads-the-view-q75))
+                  whether the custodian's unattended sync runs (`sync:` ok,
+                  stale, failing or never) and the state of the limit view
+                  the proxy reads (`limits:` fresh, or stale
+                  `limit_view_stale` or missing `limit_view_missing`, whose
+                  load is not counted). Fails when no proxy has registered.
   tokens list     The tokens visible to you, never their values (an owner or
                   operator sees every token of the organization).
   tokens revoke   Revoke a token by id.
@@ -1149,6 +1203,10 @@ DESCRIPTION
 ARGS
   <BUNDLE>                 The bundle path the notification's `follow_up` names
                            (`<evidence dir>/<YYYY-MM-DD>/<diagnosis id>.json`).
+                           The evidence directory (default `.ah/diagnostics` in
+                           the session's working tree) ignores itself in Git
+                           (Agent-Anti-Halting.md § "The conclusion, and what
+                           reaches the agent's queue").
 
 OUTPUT
   The labelled rendering; with `--json`, the bundle itself.
@@ -1795,6 +1853,19 @@ OPTIONS
   --allow-containers <yes|no>   Permit nested containers (default: yes)
   --allow-vms <yes|no>          Permit nested virtualization (default: yes)
   --allow-web-search            Allow web search capabilities for supported agents
+  --allowed-tools <JSON>        Run the agent CLI with exactly these tools: a JSON array
+                                 of the CLI's own tool names and permission rules, e.g.
+                                 '["Read","Edit(./report/**)"]'. The agent's permission
+                                 prompts are then NOT bypassed and a call outside the
+                                 list is refused without asking; `[]` allows no tool.
+                                 Only an agent whose launcher enforces it accepts it
+                                 (today `claude`); any other agent refuses to start. The
+                                 REST server passes a task's `allowedTools` here
+                                 ([REST-Service/API.md](../REST-Service/API.md),
+                                 "Per-task tool allow-list").
+  --read-only-workspace         Bind the workspace read-only in the Linux sandbox
+                                 (needs --sandbox); --mount-rw paths outside it stay
+                                 writable. Refused without the Linux sandbox.
   --model <MODEL>               Model to use for the agent (overridable per agent)
   --codex-model <MODEL>         Model for Codex agent (default: gpt-5-codex)
   --claude-model <MODEL>        Model for Claude agent (default: sonnet)
@@ -2713,7 +2784,6 @@ OPTIONS
   --rows <N>                 Terminal rows (attempts to resize; default: current size)
   --cols <N>                 Terminal columns (attempts to resize; default: current size)
   --brotli-q <0-11>          Brotli compression quality (default: 4)
-  --gutter <left|right|none> Position of snapshot indicator gutter (default: left)
   --headless                 Run without live viewer UI
   --env <KEY=VALUE>          Environment variable to set (repeatable)
   --task-manager-socket <PATH> Path to task manager socket for event streaming/coordination
@@ -2722,6 +2792,14 @@ ARGUMENTS
   COMMAND                    Command to execute and record
   ARGS                       Arguments for the command
 ```
+
+The live viewer gives the recorded command's terminal its whole width and
+draws nothing beside it. `--gutter <left|right|none>` and `--line-numbers`,
+which placed a column of snapshot indicators there, are retired: they are
+still accepted, so existing launch lines keep parsing, and are ignored, and
+the help no longer lists them. A moment is reached by navigating to it, which
+shows the agent's screen as it was then
+([`ah-agent-record.md`](../ah-agent-record.md) §3, §6.0.1).
 
 `record export` and `record import` are compatibility subcommands recognized
 before launching the historical `record <COMMAND>` path. A command literally
@@ -3113,14 +3191,21 @@ The `ah agent branch enter` command sets the `AH_BRANCH_ID` environment variable
 ah agent fs snapshot [OPTIONS]
 
 DESCRIPTION
-  Create a filesystem snapshot at the current state using the detected snapshot provider. During agent recording sessions, coordinates snapshot creation with the recorder via IPC.
+  Create a filesystem snapshot at the current state using the detected snapshot provider. During agent recording sessions, coordinates snapshot creation with the recorder via IPC. This is the command agent snapshot hooks run; it takes a snapshot only when snapshots were opted into.
 
 OPTIONS
   --recorder-socket <PATH>    IPC socket path for recorder notification (optional)
+  --fs-snapshots <PROVIDER>   (global) Take a snapshot with this provider;
+                              `disable` takes none
+  --label <LABEL>             User-visible snapshot label (optional)
+  --activity <awaiting-input|resumed>
+                              Only notify the recorder of a turn boundary;
+                              never snapshots
 ```
 
 Behavior:
 
+- **Opt-in**: Continuous snapshots are off by default. The command takes a snapshot only when its own `--fs-snapshots` names a value other than `disable`; otherwise when the launch's `AH_CONTINUOUS_SNAPSHOTS` is `on` (`off` takes nothing, whatever else is set); otherwise when a sandbox context, a branch's `AH_SNAPSHOT_PROVIDER` or the `fs-snapshots` configuration key names a provider. Otherwise it takes nothing, says why on stderr, and exits 0 ([FS-Snapshots-Overview.md § Continuous snapshots are opt-in](../FS-Snapshots/FS-Snapshots-Overview.md#continuous-snapshots-are-opt-in))
 - **Repository Selection**: Uses standard [Repository Selection](../CLI-Repository-Selection.md) logic
 - **Provider Selection**: Applies [FS Snapshot Provider Selection](../CLI-FS-Snapshot-Provider-Selection.md) algorithm
 - **Snapshot Creation**: Creates filesystem snapshot using the selected provider
@@ -3134,8 +3219,8 @@ Implementation notes:
 Examples:
 
 ```bash
-# Create a snapshot with default settings
-ah agent fs snapshot
+# Create a snapshot with an explicitly named provider
+ah agent fs snapshot --fs-snapshots git
 
 # Create snapshot for recorder coordination during agent recording
 ah agent fs snapshot --recorder-socket /tmp/recorder.sock

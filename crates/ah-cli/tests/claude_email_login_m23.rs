@@ -52,6 +52,9 @@
 //! Every fixture value (accounts, addresses, keys) is invented. The test logs
 //! record metadata only.
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 #[path = "../../ah-rest-server/tests/email_fixtures/fake_imap.rs"]
 mod fake_imap;
 #[path = "../../ah-rest-server/tests/inbound_email_support/mod.rs"]
@@ -267,6 +270,7 @@ fn browser() -> FormBrowser {
 /// cookie signs it in, the code is never used, and the take is audited once.
 /// A second run finds the browser signed in and requests nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn test_claude_email_login_link_path_over_login_mailbox() {
     let mut log = TestLog::new("claude-email-login-link-path");
     let fixture = InboundFixture::start("claude-link", ClaudeLoginConfig::default()).await;
@@ -347,6 +351,7 @@ async fn test_claude_email_login_link_path_over_login_mailbox() {
 /// with a code, which the driver enters on the requesting page (the code of
 /// the mail; with a link-only mail, the one the page shows).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn test_claude_email_login_code_path() {
     let mut log = TestLog::new("claude-email-login-code-path");
     for (shape, context, expected) in [
@@ -408,6 +413,7 @@ async fn test_claude_email_login_code_path() {
 /// the request, and the driver signs in; the server log shows read-only,
 /// scoped commands only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn test_claude_email_login_imap_read_path() {
     let mut log = TestLog::new("claude-email-login-imap-read");
     let (imap, inbox, mock, site) = imap_fixture(ClaudeLoginConfig::default()).await;
@@ -497,6 +503,7 @@ async fn imap_fixture(
 /// twice (one resend), closes each pending login when its window ends, and
 /// fails with `no-login-mail`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn test_claude_email_login_times_out_and_closes() {
     let mut log = TestLog::new("claude-email-login-timeout");
     let (imap, inbox, mock, site) = imap_fixture(ClaudeLoginConfig {
@@ -537,6 +544,7 @@ async fn test_claude_email_login_times_out_and_closes() {
 /// the site but redirects off it fails the same way, with nothing read from
 /// or entered on the page it led to.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn test_claude_email_login_refuses_spoofed_mail() {
     let mut log = TestLog::new("claude-email-login-spoofed");
     for signing in [Signing::Unsigned, Signing::Unaligned] {
@@ -679,6 +687,7 @@ async fn test_claude_email_login_refuses_spoofed_mail() {
 /// `pending-login-gone` and does not request another mail (the newer login
 /// owns the mailbox).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn test_claude_email_login_superseded_pending_login() {
     let mut log = TestLog::new("claude-email-login-superseded");
     let fixture = InboundFixture::start(
@@ -752,6 +761,7 @@ impl OperatorPrompter for HumanAtTheWindow {
 /// answers it) and the run resumes once it clears; an unattended run ends
 /// with `step-up-required` and leaves no pending login.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn test_claude_email_login_step_up_pauses_for_human_check() {
     let mut log = TestLog::new("claude-email-login-step-up");
     let fixture = InboundFixture::start("claude-check", ClaudeLoginConfig::default()).await;
@@ -805,6 +815,7 @@ async fn test_claude_email_login_step_up_pauses_for_human_check() {
 /// the account's address, the login address or its token, the link, the
 /// code, nor the session cookie.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn test_claude_email_login_never_logs_secrets() {
     let captured = CapturedLogs::default();
     let subscriber = tracing_subscriber::fmt()
@@ -977,6 +988,7 @@ impl OperatorPrompter for NobodyAtTheTerminal {
 /// operator is not asked), the forwarded mail passes the probe, and its link
 /// and code are wiped unread: the browser is never signed in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn test_probe_trigger_driver_requests_sign_in_mail() {
     let mut log = TestLog::new("claude-email-login-probe-trigger");
     let fixture = InboundFixture::start("claude-probe", ClaudeLoginConfig::default()).await;
@@ -1084,7 +1096,9 @@ mod headed {
     /// persisted in the profile's own cookie store), and the profile's
     /// metadata records the authenticated origin.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial(env)]
     async fn test_real_chromium_claude_email_login_end_to_end() -> anyhow::Result<()> {
+        let _env = env_snapshot::EnvSnapshot::take();
         if let Some(reason) = missing_browser_stack() {
             ci_skip_tracker::skip!(reason.as_str());
         }

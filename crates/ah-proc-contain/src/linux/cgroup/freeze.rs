@@ -307,6 +307,7 @@ mod tests {
 
     /// Test parsing frozen state from cgroup.events.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_parse_frozen_state() {
         // Typical cgroup.events content when thawed
         let events_thawed = "populated 1\nfrozen 0\n";
@@ -331,6 +332,7 @@ mod tests {
 
     /// Test freeze_cgroup on non-existent path returns appropriate error.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_freeze_nonexistent() {
         let path = Path::new("/nonexistent/cgroup/path");
         let result = freeze_cgroup(path);
@@ -345,6 +347,7 @@ mod tests {
 
     /// Test thaw_cgroup on non-existent path returns appropriate error.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_thaw_nonexistent() {
         let path = Path::new("/nonexistent/cgroup/path");
         let result = thaw_cgroup(path);
@@ -358,6 +361,7 @@ mod tests {
 
     /// Test is_frozen on non-existent path.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_is_frozen_nonexistent() {
         let path = Path::new("/nonexistent/cgroup/path");
         let result = is_frozen(path);
@@ -369,6 +373,7 @@ mod tests {
     /// Integration test for freeze/thaw operations.
     /// Requires actual cgroup v2 with freeze support and elevated privileges.
     #[test]
+    #[serial_test::parallel(process_state)]
     #[ignore]
     fn test_freeze_thaw_integration() {
         use std::process::Command;

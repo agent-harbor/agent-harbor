@@ -4,7 +4,6 @@
 # Sourced by evaluate.sh and rank-names.sh after env.sh: downloads the models
 # (once) and builds the Rust evaluator. Sets MODELS, BIN and the dynamic
 # library path for sherpa-onnx.
-REPO="$(cd "$HERE/../../.." && pwd)"
 MODELS="$CACHE/models"
 
 # --- models ---------------------------------------------------------------
@@ -40,7 +39,10 @@ TARGET="$CACHE/target"
 BIN="$TARGET/release/wakeid"
 if [[ ! -x "$BIN" || -n "$(find "$HERE/src" "$HERE/Cargo.toml" -newer "$BIN" 2>/dev/null)" ]]; then
   echo "Building wakeid ..."
-  direnv exec "$REPO" sh -c "cd '$HERE' && CARGO_TARGET_DIR='$TARGET' cargo build --release --quiet" 2>&1 | grep -vE '^(direnv|.*\[0mdirenv)' | tail -20 || true
+  # cargo comes from the repository's shell, which this directory's direnv
+  # chain layers in (../dev-shell.sh). A failed build stops the script.
+  voice_poc_require_repo_shell cargo
+  (cd "$HERE" && CARGO_TARGET_DIR="$TARGET" cargo build --release --quiet)
 fi
 LIBDIR="$(dirname "$(find "$TARGET/release" -maxdepth 1 -name 'libsherpa-onnx-c-api.dylib' -o -maxdepth 1 -name 'libsherpa-onnx-c-api.so' | head -1)")"
 export DYLD_LIBRARY_PATH="$LIBDIR" LD_LIBRARY_PATH="$LIBDIR"

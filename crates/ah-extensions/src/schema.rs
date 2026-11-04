@@ -344,6 +344,88 @@ pub struct ProjectMaterializerPart {
     pub required_capabilities: Vec<String>,
 }
 
+/// Where a [`PromptFragment`]'s text goes in an assembled prompt
+/// (`specs/Enabled-Practices.md` § "Prompt assembly").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PromptFragmentTarget {
+    /// After the base prompt, before the role prompt, in the system text.
+    Base,
+    /// After the role prompt, in the system text.
+    Role,
+    /// In the task turn (the first user message), never in the system text.
+    Task,
+}
+
+impl PromptFragmentTarget {
+    /// The manifest token (`base`, `role`, `task`).
+    pub fn token(self) -> &'static str {
+        match self {
+            PromptFragmentTarget::Base => "base",
+            PromptFragmentTarget::Role => "role",
+            PromptFragmentTarget::Task => "task",
+        }
+    }
+}
+
+/// The prompt tiers a fragment can be limited to: the `lite` prompt appended
+/// to an agent's own system prompt, and the `full` prompt that replaces it.
+pub const PROMPT_TIERS: &[&str] = &["full", "lite"];
+
+/// The `<!-- ah-lib:include … -->` marker that `ah-lib` prompt assets use to
+/// pull in a shared fragment. Fragment text is **not** an `ah-lib` asset, so a
+/// fragment file carrying the marker is refused at install-time validation
+/// (`specs/Extensions.md` § "`[[prompt_fragments]]`").
+pub const AH_LIB_INCLUDE_MARKER: &str = "<!-- ah-lib:include";
+
+/// A `[[prompt_fragments]]` part: instruction text the Extension contributes to
+/// the prompts of sessions whose resolved Extension set contains it
+/// (`specs/Extensions.md` § "`[[prompt_fragments]]`").
+///
+/// Exactly one of [`path`](Self::path) (a file) and
+/// [`program`](Self::program) (a prompt program run under the workflow-command
+/// contract, `ah_workflows::prompt_program`) is set.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromptFragment {
+    /// Stable ID, unique among the Extension's fragments; the last ordering
+    /// tie-breaker.
+    pub id: String,
+    /// Where the text goes.
+    pub target: PromptFragmentTarget,
+    /// The roles whose sessions receive it; empty means every role.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<String>,
+    /// The tiers (`full`, `lite`) that receive it; empty means both.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tiers: Vec<String>,
+    /// Position within the target: ascending, then Extension name, then
+    /// [`id`](Self::id).
+    #[serde(default)]
+    pub order: i64,
+    /// The fragment file: a plain path inside the Extension, an `ah-lib://`
+    /// asset or an admin `ah-db://` virtual file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// The prompt program, a path inside the Extension.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
+}
+
+impl PromptFragment {
+    /// The fragment's file path when it is a plain path inside the Extension's
+    /// payload (not an `ah-lib://` or `ah-db://` reference).
+    pub fn payload_path(&self) -> Option<&str> {
+        self.path.as_deref().filter(|path| !path.contains("://"))
+    }
+
+    /// Whether this fragment applies to `role` at `tier`.
+    pub fn applies_to(&self, role: &str, tier: &str) -> bool {
+        (self.roles.is_empty() || self.roles.iter().any(|r| r == role))
+            && (self.tiers.is_empty() || self.tiers.iter().any(|t| t == tier))
+    }
+}
+
 /// The declared type of an [`ExtraOption`] — mirrors the
 /// `string | bool | int | enum | secret-ref | duration` set from
 /// `specs/Extensions.md` §"Options & Schema-Driven Dialogs".
@@ -388,7 +470,12 @@ impl OptionType {
 /// The registered Extension categories (`specs/Extensions.md` §"Categories").
 /// A category is a presentation label with no authority; the set is curated, so
 /// a manifest naming any other category is rejected.
-pub const REGISTERED_CATEGORIES: &[&str] = &["practice"];
+pub const REGISTERED_CATEGORIES: &[&str] = &["practice", WORKSPACE_TEMPLATE_CATEGORY];
+
+/// The category of a Workspace Template Extension
+/// (`specs/Workspace-Templates.md` §"Extension Manifest"). An Extension carries
+/// this category if and only if it declares a `[workspace_template]` table.
+pub const WORKSPACE_TEMPLATE_CATEGORY: &str = "workspace-template";
 
 /// A scalar option value (a `default`), kept as a small `Eq`-able enum so the
 /// whole [`ExtraManifest`] stays `Eq` (a bare `toml::Value` is not `Eq`).
@@ -456,6 +543,415 @@ pub struct ExtraOption {
     pub required: bool,
 }
 
+/// The operating model a Workspace Template configures
+/// (`specs/Workspace-Templates.md` §"The Six Built-In Workspace Templates").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AutonomyMode {
+    /// One human owns each department; agents do the work and humans approve at
+    /// the consent gates.
+    DepartmentOwner,
+    /// Unattended operation: oracle consensus answers questions and a human is
+    /// paged only when a circuit-breaker trips.
+    ZeroHuman,
+}
+
+impl AutonomyMode {
+    /// The manifest token (`department-owner`, `zero-human`).
+    pub fn token(self) -> &'static str {
+        match self {
+            AutonomyMode::DepartmentOwner => "department-owner",
+            AutonomyMode::ZeroHuman => "zero-human",
+        }
+    }
+}
+
+/// A `[[workspace_template.directories]]` entry: a workspace-relative directory
+/// the template scaffolds, with the starter `README.md` text written into it
+/// only when no such file exists.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateDirectorySpec {
+    /// Workspace-relative, `/`-separated path. Never absolute, never `..`.
+    pub path: String,
+    /// Starter `README.md` content for the directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readme: Option<String>,
+}
+
+/// A `[[workspace_template.roles]]` entry: an organizational role the template
+/// contributes to `[org.roles]` (and, through `monthly_spend_usd`, `[org.spend]`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateRoleSpec {
+    /// The role id, unique within the template.
+    pub id: String,
+    /// Human-readable title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The department the role owns (presentation grouping for the org chart).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub department: Option<String>,
+    /// Granted request categories, or `"*"`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grants: Vec<String>,
+    /// The role's monthly spend envelope in USD: an integer, `"unlimited"`, or
+    /// a string containing `${options.<key>}` references that must resolve to
+    /// one of those ([`ExtraManifest::resolve_workspace_template`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monthly_spend_usd: Option<OptionValue>,
+}
+
+/// A `[[workspace_template.schedules]]` entry: a recurring heartbeat task.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateScheduleSpec {
+    /// The schedule id, unique within the template.
+    pub id: String,
+    /// Human-readable title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The department the schedule serves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub department: Option<String>,
+    /// Five-field POSIX cron expression or `@alias`; may contain
+    /// `${options.<key>}` references.
+    pub cron: String,
+    /// What runs the task, such as the persistent oracle `@coordinator`.
+    pub target: String,
+    /// The declared role accountable for the schedule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_role: Option<String>,
+    /// The instruction given to the target on each fire.
+    pub prompt: String,
+}
+
+/// A `[[workspace_template.triggers]]` entry: an event-driven binding
+/// (`specs/Trigger-Bindings.md`) the template installs, such as a forge
+/// webhook that feeds the maintainer's triage.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateTriggerSpec {
+    /// The trigger id, unique within the template.
+    pub id: String,
+    /// Human-readable title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The source adapter, such as `http-webhook`.
+    pub source: String,
+    /// Delivery mode (`per-event`, ...), as in Trigger-Bindings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// The workflow the binding runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<String>,
+    /// What handles the event, such as `@coordinator`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// The declared role accountable for the trigger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_role: Option<String>,
+    /// The instruction given to the target for each event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+}
+
+/// The `[workspace_template]` table (`specs/Workspace-Templates.md`
+/// §"Extension Manifest"): everything `ah workspace init --template` applies
+/// beyond the Extension's own pieces.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceTemplateSpec {
+    /// The operating model.
+    pub autonomy_mode: AutonomyMode,
+    /// Practice Extensions the template enables.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enabled_practices: Vec<String>,
+    /// SaaS connector Extensions suggested for `--with`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recommended_connectors: Vec<String>,
+    /// `<practice>.<option>` values; a string may contain `${options.<key>}`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub practice_options: BTreeMap<String, OptionValue>,
+    /// Directories to scaffold.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub directories: Vec<TemplateDirectorySpec>,
+    /// Roles contributed to `[org.roles]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<TemplateRoleSpec>,
+    /// `[org.escalation]`: request category (or `default`) to an ordered chain
+    /// of role ids.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub escalation: BTreeMap<String, Vec<String>>,
+    /// Recurring heartbeats.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schedules: Vec<TemplateScheduleSpec>,
+    /// Event-driven bindings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub triggers: Vec<TemplateTriggerSpec>,
+}
+
+/// The `${options.<key>}` keys a string references, or an error for an
+/// unterminated reference.
+fn option_references(text: &str) -> Result<Vec<&str>, ExtraError> {
+    const MARKER: &str = "${options.";
+    let mut keys = Vec::new();
+    let mut rest = text;
+    while let Some(pos) = rest.find(MARKER) {
+        let after = &rest[pos + MARKER.len()..];
+        let end = after.find('}').ok_or_else(|| {
+            ExtraError::Validation(format!(
+                "unterminated '${{options.…}}' reference in '{text}'"
+            ))
+        })?;
+        keys.push(&after[..end]);
+        rest = &after[end + 1..];
+    }
+    Ok(keys)
+}
+
+/// Whether `text` is a five-field POSIX cron expression or an `@alias`. A shape
+/// check only (fields are non-empty tokens of cron characters); the scheduler
+/// owns full semantic parsing (`specs/Scheduled-Tasks.md`).
+fn is_cron_shaped(text: &str) -> bool {
+    const ALIASES: &[&str] = &[
+        "@yearly",
+        "@annually",
+        "@monthly",
+        "@weekly",
+        "@daily",
+        "@midnight",
+        "@hourly",
+    ];
+    if ALIASES.contains(&text) {
+        return true;
+    }
+    let fields: Vec<&str> = text.split_whitespace().collect();
+    fields.len() == 5
+        && fields
+            .iter()
+            .all(|f| f.bytes().all(|b| b.is_ascii_alphanumeric() || b"*/,-?LW#".contains(&b)))
+}
+
+/// Whether `text` is a member of the closed `RequestCategory` vocabulary
+/// (`task.create`, `legal.approve`, ...; `specs/Organizational-Context.md`
+/// §"Request categories"). Membership is decided by `ah-org-context`, the owner of
+/// the vocabulary, so a template that would be refused when its `[org]` blocks
+/// are applied to a workspace is refused here instead (Workspace-Templates.md
+/// §"Manifest Schema and Validation Rules"). The `"*"` wildcard and the
+/// `default` escalation key are handled by the callers.
+fn is_category_token(text: &str) -> bool {
+    ah_org_context::is_request_category(text)
+}
+
+impl WorkspaceTemplateSpec {
+    /// Validate the template against the Extension's declared `option_keys`.
+    /// Fail-closed on: unsafe directory paths, duplicate ids, dangling role
+    /// references, malformed escalation/grant categories, malformed cron
+    /// expressions and `${options.<key>}` references to undeclared options.
+    fn validate(&self, extension: &str, option_keys: &HashSet<&str>) -> Result<(), ExtraError> {
+        let fail = |message: String| {
+            Err(ExtraError::Validation(format!(
+                "extra '{extension}': workspace_template: {message}"
+            )))
+        };
+
+        // Directories: portable relative paths only, none repeated, and never
+        // inside `.git` (a template must not write into repository internals).
+        let mut paths = HashSet::new();
+        for dir in &self.directories {
+            if dir.path.starts_with('/') || dir.path.contains('\\') {
+                return fail(format!(
+                    "directory path '{}' must be relative with '/' separators",
+                    dir.path
+                ));
+            }
+            validate_relative_payload_path(
+                &format!("extra '{extension}': workspace_template directory path"),
+                &dir.path,
+            )?;
+            if dir.path.split('/').any(|c| c.eq_ignore_ascii_case(".git")) {
+                return fail(format!("directory path '{}' enters '.git'", dir.path));
+            }
+            if !paths.insert(dir.path.as_str()) {
+                return fail(format!(
+                    "directory path '{}' is listed more than once",
+                    dir.path
+                ));
+            }
+        }
+
+        // Roles: unique ids, well-formed grants and spend caps.
+        let mut role_ids = HashSet::new();
+        for role in &self.roles {
+            if crate::capability::validate_identifier(&role.id).is_err() {
+                return fail(format!(
+                    "role id '{}' must start with a letter or digit and use only letters, \
+                     digits, '.', '_' or '-'",
+                    role.id
+                ));
+            }
+            if !role_ids.insert(role.id.as_str()) {
+                return fail(format!("role id '{}' is not unique", role.id));
+            }
+            for grant in &role.grants {
+                if grant != "*" && !is_category_token(grant) {
+                    return fail(format!(
+                        "role '{}' grant '{grant}' is neither '*' nor a request category",
+                        role.id
+                    ));
+                }
+            }
+            match &role.monthly_spend_usd {
+                Some(OptionValue::Int(n)) if *n < 0 => {
+                    return fail(format!(
+                        "role '{}' monthly_spend_usd must not be negative",
+                        role.id
+                    ));
+                }
+                Some(OptionValue::Bool(_)) => {
+                    return fail(format!(
+                        "role '{}' monthly_spend_usd must be an integer, \"unlimited\" or an \
+                         option reference",
+                        role.id
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        // Escalation: category keys are well formed, chains name declared roles.
+        for (category, chain) in &self.escalation {
+            if category != "default" && !is_category_token(category) {
+                return fail(format!(
+                    "escalation key '{category}' is neither 'default' nor a request category"
+                ));
+            }
+            if chain.is_empty() {
+                return fail(format!("escalation chain '{category}' is empty"));
+            }
+            for role in chain {
+                if !role_ids.contains(role.as_str()) {
+                    return fail(format!(
+                        "escalation chain '{category}' names undeclared role '{role}'"
+                    ));
+                }
+            }
+        }
+
+        // Schedules and triggers: unique ids within their kind, declared owners.
+        let check_owner = |owner: &Option<String>, what: &str, id: &str| match owner {
+            Some(owner) if !role_ids.contains(owner.as_str()) => {
+                Err(ExtraError::Validation(format!(
+                    "extra '{extension}': workspace_template: {what} '{id}' owner_role names \
+                     undeclared role '{owner}'"
+                )))
+            }
+            _ => Ok(()),
+        };
+        let mut schedule_ids = HashSet::new();
+        for schedule in &self.schedules {
+            if crate::capability::validate_identifier(&schedule.id).is_err() {
+                return fail(format!(
+                    "schedule id '{}' is not a valid identifier",
+                    schedule.id
+                ));
+            }
+            if !schedule_ids.insert(schedule.id.as_str()) {
+                return fail(format!("schedule id '{}' is not unique", schedule.id));
+            }
+            check_owner(&schedule.owner_role, "schedule", &schedule.id)?;
+            if schedule.target.trim().is_empty() || schedule.prompt.trim().is_empty() {
+                return fail(format!(
+                    "schedule '{}' needs a non-empty target and prompt",
+                    schedule.id
+                ));
+            }
+            // A cron with option references is shape-checked after resolution.
+            if !schedule.cron.contains("${options.") && !is_cron_shaped(&schedule.cron) {
+                return fail(format!(
+                    "schedule '{}' cron '{}' is not a five-field cron expression or @alias",
+                    schedule.id, schedule.cron
+                ));
+            }
+        }
+        let mut trigger_ids = HashSet::new();
+        for trigger in &self.triggers {
+            if crate::capability::validate_identifier(&trigger.id).is_err() {
+                return fail(format!(
+                    "trigger id '{}' is not a valid identifier",
+                    trigger.id
+                ));
+            }
+            if !trigger_ids.insert(trigger.id.as_str()) {
+                return fail(format!("trigger id '{}' is not unique", trigger.id));
+            }
+            if trigger.source.trim().is_empty() {
+                return fail(format!("trigger '{}' needs a source", trigger.id));
+            }
+            check_owner(&trigger.owner_role, "trigger", &trigger.id)?;
+        }
+
+        // Practices / connectors: Extension names, no repeats.
+        for (field, names) in [
+            ("enabled_practices", &self.enabled_practices),
+            ("recommended_connectors", &self.recommended_connectors),
+        ] {
+            let mut seen = HashSet::new();
+            for name in names {
+                crate::payload::validate_registry_component(name).map_err(|error| {
+                    ExtraError::Validation(format!(
+                        "extra '{extension}': workspace_template: {field} entry '{name}' is not \
+                         an Extension name: {error}"
+                    ))
+                })?;
+                if !seen.insert(name.as_str()) {
+                    return fail(format!("{field} lists '{name}' more than once"));
+                }
+            }
+        }
+        for key in self.practice_options.keys() {
+            match key.split_once('.') {
+                Some((practice, option))
+                    if !option.is_empty()
+                        && self.enabled_practices.iter().any(|p| p == practice) => {}
+                _ => {
+                    return fail(format!(
+                        "practice_options key '{key}' must be '<practice>.<option>' for an \
+                         enabled practice"
+                    ));
+                }
+            }
+        }
+
+        // `${options.<key>}` must name a declared option, so a typo fails at
+        // install time rather than at the first `ah workspace init`.
+        for text in self.interpolating_fields() {
+            for key in option_references(text)? {
+                if !option_keys.contains(key) {
+                    return fail(format!("'{text}' references undeclared option '{key}'"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The strings `${options.<key>}` interpolates into: practice option
+    /// values, role spend caps and schedule cron expressions.
+    fn interpolating_fields(&self) -> impl Iterator<Item = &str> {
+        let practice = self.practice_options.values().filter_map(|v| match v {
+            OptionValue::Str(s) => Some(s.as_str()),
+            _ => None,
+        });
+        let spend = self.roles.iter().filter_map(|r| match &r.monthly_spend_usd {
+            Some(OptionValue::Str(s)) => Some(s.as_str()),
+            _ => None,
+        });
+        let cron = self.schedules.iter().map(|s| s.cron.as_str());
+        practice.chain(spend).chain(cron)
+    }
+}
+
 /// The parsed `extra.toml` manifest — the typed model.
 ///
 /// This is exactly the on-disk document; [`Extra`] wraps it with a content
@@ -521,6 +1017,12 @@ pub struct ExtraManifest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub project_materializers: Vec<ProjectMaterializerPart>,
 
+    /// `[[prompt_fragments]]` — instruction text contributed to the prompts of
+    /// the sessions whose resolved Extension set contains this Extension
+    /// (`specs/Extensions.md` § "`[[prompt_fragments]]`").
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompt_fragments: Vec<PromptFragment>,
+
     /// `[[options]]` — the typed, user-settable options schema; values
     /// interpolate into pieces via `${options.<key>}`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -543,7 +1045,7 @@ pub struct ExtraManifest {
     pub pricing: Option<Pricing>,
 
     /// `categories` — presentation labels from [`REGISTERED_CATEGORIES`]
-    /// (`practice`), filtered on by `ah extensions list --category`. A category
+    /// (`practice`, `workspace-template`), filtered on by `ah extensions list --category`. A category
     /// grants no authority and changes no resolution rule.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub categories: Vec<String>,
@@ -574,6 +1076,12 @@ pub struct ExtraManifest {
     /// declares it rather than silently ignoring the declaration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_enabled: Option<bool>,
+
+    /// `[workspace_template]` — what `ah workspace init --template` applies
+    /// (`specs/Workspace-Templates.md`). Present if and only if `categories`
+    /// contains `workspace-template`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_template: Option<WorkspaceTemplateSpec>,
 }
 
 impl ExtraManifest {
@@ -606,8 +1114,10 @@ impl ExtraManifest {
     ///   transports reach the network, and `stdio`/`local` transports execute an
     ///   arbitrary command), OR
     /// - any code-bearing `[[plugins]]`, `[[ui_plugins]]`,
-    ///   `[[active_proxy_plugins]]` or `[[project_materializers]]` entry
-    ///   (requests code execution).
+    ///   `[[active_proxy_plugins]]` or `[[project_materializers]]` entry, or a
+    ///   `[[prompt_fragments]]` entry in the `program` form (requests code
+    ///   execution: a prompt program runs on the launching host when the
+    ///   session's prompt is assembled).
     ///
     /// This warning never grants execution, broker access or response mutation.
     ///
@@ -623,6 +1133,7 @@ impl ExtraManifest {
             || !self.ui_plugins.is_empty()
             || !self.active_proxy_plugins.is_empty()
             || !self.project_materializers.is_empty()
+            || self.prompt_fragments.iter().any(|fragment| fragment.program.is_some())
     }
 
     /// The platform entitlement SKU this Extra requires when it is a **paid**
@@ -642,12 +1153,15 @@ impl ExtraManifest {
     /// **Derived** when [`affects_sessions`](Self::affects_sessions) is unset:
     /// `true` iff the Extra contributes any agent-affecting piece — a
     /// `[[skills]]`, `[[mcp_servers]]`, `[[credentials]]`, or agent-native
-    /// `[[plugins]]` entry. An Active Proxy part always affects sessions and
-    /// rejects an explicit `false`. A pure `[[ui_plugins]]`-only Extra is
+    /// `[[plugins]]` entry. An Active Proxy part and a `[[prompt_fragments]]`
+    /// part always affect sessions and reject an explicit `false` (a fragment
+    /// only takes effect in a session, and deriving `true` is what makes a
+    /// fragment-only Extension selectable per role). A pure `[[ui_plugins]]`-only Extra is
     /// workspace-surface-only and derives `false`. An explicit declaration
     /// overrides the derivation only for packages without Active Proxy parts.
     pub fn affects_sessions(&self) -> bool {
         !self.active_proxy_plugins.is_empty()
+            || !self.prompt_fragments.is_empty()
             || self.affects_sessions.unwrap_or({
                 !self.skills.is_empty()
                     || !self.mcp_servers.is_empty()
@@ -833,6 +1347,7 @@ impl ExtraManifest {
             )));
         }
         self.validate_practice_fields()?;
+        self.validate_workspace_template()?;
         if let Some(readme) = &self.readme {
             validate_relative_payload_path("readme", readme)?;
         }
@@ -942,6 +1457,8 @@ impl ExtraManifest {
                 )));
             }
         }
+
+        self.validate_prompt_fragments()?;
 
         if !self.active_proxy_plugins.is_empty() && self.affects_sessions == Some(false) {
             return Err(ExtraError::Validation(
@@ -1067,6 +1584,187 @@ impl ExtraManifest {
         }
 
         Ok(())
+    }
+
+    /// Validate the `[[prompt_fragments]]` parts (`specs/Extensions.md`
+    /// § "`[[prompt_fragments]]`"): unique IDs; exactly one of `path` and
+    /// `program`; a `program` and a plain `path` stay inside the Extension; a
+    /// `path` URI is `ah-lib://` or `ah-db://`; `tiers` name real tiers; no role
+    /// or tier is listed twice; and an explicit `affects_sessions = false` is
+    /// refused, because a fragment only takes effect in a session.
+    ///
+    /// The fragment file's *content* (an `ah-lib:include` marker is refused) is
+    /// checked where the payload is captured, `crate::payload`.
+    fn validate_prompt_fragments(&self) -> Result<(), ExtraError> {
+        if self.prompt_fragments.is_empty() {
+            return Ok(());
+        }
+        let fail = |message: String| {
+            Err(ExtraError::Validation(format!(
+                "extra '{}': {message}",
+                self.name
+            )))
+        };
+        if self.affects_sessions == Some(false) {
+            return fail(
+                "[[prompt_fragments]] require affects_sessions = true (a fragment only takes \
+                 effect in a session); remove `affects_sessions = false`"
+                    .to_string(),
+            );
+        }
+        let mut ids = HashSet::new();
+        for fragment in &self.prompt_fragments {
+            if crate::capability::validate_identifier(&fragment.id).is_err() {
+                return fail(format!(
+                    "prompt fragment id '{}' must start with a letter or digit and use only \
+                     letters, digits, '.', '_' or '-'",
+                    fragment.id
+                ));
+            }
+            if !ids.insert(fragment.id.as_str()) {
+                return fail(format!(
+                    "prompt fragment id '{}' is not unique within the extension",
+                    fragment.id
+                ));
+            }
+            match (fragment.path.as_deref(), fragment.program.as_deref()) {
+                (Some(_), Some(_)) | (None, None) => {
+                    return fail(format!(
+                        "prompt fragment '{}' must declare exactly one of `path` and `program`",
+                        fragment.id
+                    ));
+                }
+                (Some(path), None) => validate_fragment_reference(&self.name, &fragment.id, path)?,
+                (None, Some(program)) => validate_relative_payload_path(
+                    &format!(
+                        "extra '{}': prompt fragment '{}' program",
+                        self.name, fragment.id
+                    ),
+                    program,
+                )?,
+            }
+            let mut tiers = HashSet::new();
+            for tier in &fragment.tiers {
+                if !PROMPT_TIERS.contains(&tier.as_str()) {
+                    return fail(format!(
+                        "prompt fragment '{}' names unknown tier '{tier}' (tiers: {})",
+                        fragment.id,
+                        PROMPT_TIERS.join(", ")
+                    ));
+                }
+                if !tiers.insert(tier.as_str()) {
+                    return fail(format!(
+                        "prompt fragment '{}' lists tier '{tier}' more than once",
+                        fragment.id
+                    ));
+                }
+            }
+            let mut roles = HashSet::new();
+            for role in &fragment.roles {
+                if role.trim().is_empty() || role.trim() != role {
+                    return fail(format!(
+                        "prompt fragment '{}' names an empty or padded role '{role}'",
+                        fragment.id
+                    ));
+                }
+                if !roles.insert(role.as_str()) {
+                    return fail(format!(
+                        "prompt fragment '{}' lists role '{role}' more than once",
+                        fragment.id
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The category and the table travel together: a `workspace-template`
+    /// Extension must declare `[workspace_template]` and nothing else may, and
+    /// the table itself is validated against the declared `[[options]]`.
+    fn validate_workspace_template(&self) -> Result<(), ExtraError> {
+        match (
+            self.has_category(WORKSPACE_TEMPLATE_CATEGORY),
+            &self.workspace_template,
+        ) {
+            (true, None) => Err(ExtraError::Validation(format!(
+                "extra '{}': category '{WORKSPACE_TEMPLATE_CATEGORY}' requires a \
+                 [workspace_template] table",
+                self.name
+            ))),
+            (false, Some(_)) => Err(ExtraError::Validation(format!(
+                "extra '{}': [workspace_template] requires categories = \
+                 [\"{WORKSPACE_TEMPLATE_CATEGORY}\"]",
+                self.name
+            ))),
+            (false, None) => Ok(()),
+            (true, Some(template)) => {
+                let keys: HashSet<&str> = self.options.iter().map(|o| o.key.as_str()).collect();
+                template.validate(&self.name, &keys)
+            }
+        }
+    }
+
+    /// The `[workspace_template]` with every `${options.<key>}` resolved
+    /// against `overrides` (validated against the option schema) and the
+    /// declared defaults. Interpolates practice option values, role spend caps
+    /// (which must resolve to a non-negative integer or `unlimited`) and
+    /// schedule cron expressions (which must then be cron-shaped).
+    pub fn resolve_workspace_template(
+        &self,
+        overrides: &BTreeMap<String, String>,
+    ) -> Result<WorkspaceTemplateSpec, ExtraError> {
+        let template = self.workspace_template.as_ref().ok_or_else(|| {
+            ExtraError::Validation(format!(
+                "extra '{}' declares no [workspace_template]",
+                self.name
+            ))
+        })?;
+        for (key, value) in overrides {
+            self.validate_option_value(key, value)?;
+        }
+        let values = self.resolve_options(overrides)?;
+        let fail = |message: String| {
+            Err(ExtraError::Validation(format!(
+                "extra '{}': workspace_template: {message}",
+                self.name
+            )))
+        };
+        let mut resolved = template.clone();
+        for value in resolved.practice_options.values_mut() {
+            if let OptionValue::Str(text) = value {
+                *text = interpolate_options(text, &values)?;
+            }
+        }
+        for role in &mut resolved.roles {
+            if let Some(OptionValue::Str(text)) = &role.monthly_spend_usd {
+                let text = interpolate_options(text, &values)?;
+                role.monthly_spend_usd = Some(if text == "unlimited" {
+                    OptionValue::Str(text)
+                } else {
+                    match text.trim().parse::<i64>() {
+                        Ok(n) if n >= 0 => OptionValue::Int(n),
+                        _ => {
+                            return fail(format!(
+                                "role '{}' monthly_spend_usd resolved to '{text}', not a \
+                                 non-negative integer or \"unlimited\"",
+                                role.id
+                            ));
+                        }
+                    }
+                });
+            }
+        }
+        for schedule in &mut resolved.schedules {
+            schedule.cron = interpolate_options(&schedule.cron, &values)?;
+            if !is_cron_shaped(&schedule.cron) {
+                return fail(format!(
+                    "schedule '{}' cron resolved to '{}', not a five-field cron expression \
+                     or @alias",
+                    schedule.id, schedule.cron
+                ));
+            }
+        }
+        Ok(resolved)
     }
 
     /// Validate the practice extension-point fields (`categories`, `provides`,
@@ -1318,6 +2016,25 @@ pub fn load_extra<P: AsRef<Path>>(dir: P) -> Result<Extra, ExtraError> {
         })
 }
 
+/// [`load_extra`], also answering the payload bytes it captured, keyed by
+/// Extension-relative path.
+///
+/// Prompt assembly reads a fragment file's text from these bytes rather than
+/// reopening the file, so the text it assembles is exactly the text the
+/// Extension's content address covers (`specs/Enabled-Practices.md`: the system
+/// text is a function of the configuration, the Extension set and the asset
+/// versions).
+pub fn load_extension_payload<P: AsRef<Path>>(
+    dir: P,
+) -> Result<(Extra, std::collections::BTreeMap<String, Vec<u8>>), ExtraError> {
+    crate::payload::PayloadSnapshot::capture(dir.as_ref())
+        .map(|snapshot| (snapshot.extra().clone(), snapshot.files().clone()))
+        .map_err(|error| match error.downcast::<ExtraError>() {
+            Ok(typed) => typed,
+            Err(error) => ExtraError::Validation(format!("invalid Extra payload: {error:#}")),
+        })
+}
+
 /// Compute a blake3 content address over the manifest and (optionally) its
 /// payload. Uses tagged, length-prefixed framing (the agentharborfs-cas idiom) so
 /// the digest is unambiguous and stable.
@@ -1339,6 +2056,36 @@ pub(crate) fn compute_content_address<'a>(
     hasher.finalize().to_hex().to_string()
 }
 
+/// Validate a `[[prompt_fragments]]` `path`: a plain path inside the Extension,
+/// an `ah-lib://` asset path (relative, no `..`), or an `ah-db://` virtual file.
+fn validate_fragment_reference(extension: &str, id: &str, path: &str) -> Result<(), ExtraError> {
+    let field = format!("extra '{extension}': prompt fragment '{id}' path");
+    if let Some(asset) = path.strip_prefix("ah-lib://") {
+        let traverses = asset.split('/').any(|segment| segment == ".." || segment == ".");
+        if asset.is_empty() || asset.starts_with('/') || asset.contains('\\') || traverses {
+            return Err(ExtraError::Validation(format!(
+                "{field} = '{path}' must name an ah-lib asset by a relative path without '..'"
+            )));
+        }
+        return Ok(());
+    }
+    if let Some(virtual_file) = path.strip_prefix("ah-db://") {
+        if virtual_file.trim().is_empty() {
+            return Err(ExtraError::Validation(format!(
+                "{field} = '{path}' names no virtual file"
+            )));
+        }
+        return Ok(());
+    }
+    if path.contains("://") {
+        return Err(ExtraError::Validation(format!(
+            "{field} = '{path}' uses an unsupported scheme; use a path inside the extension, \
+             ah-lib:// or ah-db://"
+        )));
+    }
+    validate_relative_payload_path(&field, path)
+}
+
 /// Validate a payload path is a non-empty, recipe-relative path that stays
 /// under the Extra root (no absolute paths or `..` traversal, POSIX
 /// separators).
@@ -1358,3 +2105,377 @@ pub type ExtensionOption = ExtraOption;
 pub type ExtensionError = ExtraError;
 /// Load extension primitive alias for `load_extra`.
 pub use load_extra as load_extension;
+
+#[cfg(test)]
+mod workspace_template_tests {
+    //! Workspace Template manifest tests (`specs/Workspace-Templates.md`
+    //! §"Extension Manifest"). Pure parse/validate: no mocks, no I/O.
+    use super::*;
+
+    /// The spec's own example manifest (trimmed to what the test asserts on),
+    /// so the tests track the documented shape.
+    const FULL: &str = r#"
+name = "solo-full-company"
+version = "1.0.0"
+title = "Solo Full-Company Operating System"
+description = "One human owning every department."
+categories = ["workspace-template"]
+
+[[options]]
+key = "promote_target"
+type = "string"
+default = "dev"
+
+[[options]]
+key = "min_review_vendors"
+type = "int"
+default = 2
+
+[[options]]
+key = "daily_briefing_cron"
+type = "string"
+default = "0 8 * * *"
+
+[[options]]
+key = "monthly_spend_cap_usd"
+type = "int"
+default = 2500
+
+[workspace_template]
+autonomy_mode = "department-owner"
+enabled_practices = ["spec-driven-development", "agents-branch-workflow", "cross-vendor-review"]
+recommended_connectors = ["stripe-finance"]
+
+[workspace_template.practice_options]
+"agents-branch-workflow.promote_target" = "${options.promote_target}"
+"cross-vendor-review.min_vendors" = "${options.min_review_vendors}"
+
+[[workspace_template.directories]]
+path = "specs"
+readme = "Canonical specifications."
+
+[[workspace_template.directories]]
+path = "departments/marketing"
+
+[[workspace_template.roles]]
+id = "founder_owner"
+title = "Founder"
+department = "executive"
+grants = ["*"]
+monthly_spend_usd = "${options.monthly_spend_cap_usd}"
+
+[[workspace_template.roles]]
+id = "marketing_owner"
+grants = ["publication.approve", "task.create"]
+monthly_spend_usd = 500
+
+[workspace_template.escalation]
+default = ["founder_owner"]
+"publication.approve" = ["marketing_owner", "founder_owner"]
+
+[[workspace_template.schedules]]
+id = "daily-briefing"
+cron = "${options.daily_briefing_cron}"
+target = "@coordinator"
+owner_role = "founder_owner"
+prompt = "Summarize the last 24 hours."
+
+[[workspace_template.triggers]]
+id = "issue-webhook"
+source = "http-webhook"
+mode = "per-event"
+target = "@coordinator"
+owner_role = "marketing_owner"
+"#;
+
+    fn parse(text: &str) -> Result<ExtraManifest, ExtraError> {
+        let manifest: ExtraManifest = toml::from_str(text)?;
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    /// `FULL` with `from` replaced by `to` (and the replacement asserted to
+    /// have matched, so a stale edit cannot make a negative test vacuous).
+    fn mutated(from: &str, to: &str) -> String {
+        assert!(FULL.contains(from), "fixture lost {from:?}");
+        FULL.replacen(from, to, 1)
+    }
+
+    fn error_of(text: &str) -> String {
+        match parse(text) {
+            Ok(_) => panic!("expected a rejection for:\n{text}"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    #[test]
+    fn test_workspace_template_manifest_parses_and_validates_all_sections() {
+        let manifest = parse(FULL).expect("the full manifest validates");
+        assert!(manifest.has_category(WORKSPACE_TEMPLATE_CATEGORY));
+        let spec = manifest.workspace_template.as_ref().expect("table parsed");
+        assert_eq!(spec.autonomy_mode, AutonomyMode::DepartmentOwner);
+        assert_eq!(spec.autonomy_mode.token(), "department-owner");
+        assert_eq!(spec.enabled_practices.len(), 3);
+        assert_eq!(spec.recommended_connectors, ["stripe-finance"]);
+        assert_eq!(spec.directories.len(), 2);
+        assert_eq!(spec.directories[1].readme, None);
+        assert_eq!(spec.roles.len(), 2);
+        assert_eq!(spec.escalation["publication.approve"].len(), 2);
+        assert_eq!(
+            spec.schedules[0].owner_role.as_deref(),
+            Some("founder_owner")
+        );
+        assert_eq!(spec.triggers[0].source, "http-webhook");
+
+        // Declared defaults interpolate into practice options, spend caps and cron.
+        let resolved = manifest.resolve_workspace_template(&BTreeMap::new()).unwrap();
+        assert_eq!(
+            resolved.practice_options["agents-branch-workflow.promote_target"],
+            OptionValue::Str("dev".into())
+        );
+        assert_eq!(
+            resolved.practice_options["cross-vendor-review.min_vendors"],
+            OptionValue::Str("2".into())
+        );
+        assert_eq!(
+            resolved.roles[0].monthly_spend_usd,
+            Some(OptionValue::Int(2500))
+        );
+        assert_eq!(
+            resolved.roles[1].monthly_spend_usd,
+            Some(OptionValue::Int(500))
+        );
+        assert_eq!(resolved.schedules[0].cron, "0 8 * * *");
+
+        // An override replaces the default; the manifest itself is untouched.
+        let overrides = BTreeMap::from([
+            (
+                "daily_briefing_cron".to_string(),
+                "30 7 * * 1-5".to_string(),
+            ),
+            ("monthly_spend_cap_usd".to_string(), "100".to_string()),
+        ]);
+        let resolved = manifest.resolve_workspace_template(&overrides).unwrap();
+        assert_eq!(resolved.schedules[0].cron, "30 7 * * 1-5");
+        assert_eq!(
+            resolved.roles[0].monthly_spend_usd,
+            Some(OptionValue::Int(100))
+        );
+        assert_eq!(
+            manifest.workspace_template.as_ref().unwrap().schedules[0].cron,
+            "${options.daily_briefing_cron}"
+        );
+
+        // Overrides are checked against the option schema, and a resolved value
+        // that is not a cron expression or spend cap is refused.
+        let bad_type = BTreeMap::from([("monthly_spend_cap_usd".into(), "lots".into())]);
+        assert!(manifest.resolve_workspace_template(&bad_type).is_err());
+        let unknown = BTreeMap::from([("nope".into(), "x".into())]);
+        assert!(manifest.resolve_workspace_template(&unknown).is_err());
+        let bad_cron = BTreeMap::from([("daily_briefing_cron".into(), "whenever".into())]);
+        assert!(
+            manifest
+                .resolve_workspace_template(&bad_cron)
+                .unwrap_err()
+                .to_string()
+                .contains("cron")
+        );
+
+        // The other autonomy mode parses too.
+        let zero = parse(&mutated("\"department-owner\"", "\"zero-human\"")).unwrap();
+        assert_eq!(
+            zero.workspace_template.unwrap().autonomy_mode,
+            AutonomyMode::ZeroHuman
+        );
+    }
+
+    #[test]
+    fn test_workspace_template_rejects_traversal_and_unknown_fields() {
+        // Directory paths: traversal, absolute roots, backslashes, `.git`, repeats.
+        for bad in [
+            "../outside",
+            "a/../../outside",
+            "/etc",
+            "C:/x",
+            "a\\\\b",
+            "specs/",
+            ".git/hooks",
+            "./specs",
+        ] {
+            let text = mutated("path = \"specs\"", &format!("path = \"{bad}\""));
+            let message = error_of(&text);
+            assert!(
+                message.contains("directory path") || message.contains("workspace_template"),
+                "'{bad}' should be rejected with a path diagnostic, got: {message}"
+            );
+        }
+        let message = error_of(&mutated(
+            "path = \"departments/marketing\"",
+            "path = \"specs\"",
+        ));
+        assert!(message.contains("more than once"), "{message}");
+
+        // Unknown keys at every level of [workspace_template] (deny_unknown_fields).
+        for (from, to, name) in [
+            (
+                "autonomy_mode = \"department-owner\"",
+                "autonomy_mode = \"department-owner\"\nbogus = 1",
+                "bogus",
+            ),
+            (
+                "title = \"Founder\"",
+                "title = \"Founder\"\nlevel = 9",
+                "level",
+            ),
+            (
+                "path = \"specs\"",
+                "path = \"specs\"\nmode = \"0777\"",
+                "mode",
+            ),
+            (
+                "source = \"http-webhook\"",
+                "source = \"http-webhook\"\nurl = \"x\"",
+                "url",
+            ),
+            (
+                "target = \"@coordinator\"\nowner_role = \"founder_owner\"",
+                "target = \"@coordinator\"\nowner_role = \"founder_owner\"\nretries = 3",
+                "retries",
+            ),
+        ] {
+            let message = error_of(&mutated(from, to));
+            assert!(
+                message.contains("unknown field") && message.contains(name),
+                "unknown key '{name}' should be named, got: {message}"
+            );
+        }
+        // An unknown autonomy mode is an unknown variant, not a silent default.
+        assert!(error_of(&mutated("\"department-owner\"", "\"hybrid\"")).contains("hybrid"));
+    }
+
+    #[test]
+    fn test_workspace_template_categories_are_checked_against_the_closed_vocabulary() {
+        // `legal.approve` is a member of the closed vocabulary: accepted as a
+        // grant and as an escalation key.
+        let legal = mutated(
+            "grants = [\"publication.approve\", \"task.create\"]",
+            "grants = [\"legal.approve\", \"requirements.change\", \"task.create\"]",
+        )
+        .replace(
+            "[workspace_template.escalation]\n",
+            "[workspace_template.escalation]\n\"legal.approve\" = [\"founder_owner\"]\n",
+        );
+        let spec = parse(&legal).expect("legal.approve is a known category").workspace_template;
+        let spec = spec.expect("template table present");
+        assert!(spec.escalation.contains_key("legal.approve"));
+
+        // Well-shaped names that are not in the vocabulary are rejected as
+        // grants and as escalation keys: the retired draft spellings, a typo,
+        // and a plausible-but-unknown category.
+        for unknown in [
+            "requirements.approve",
+            "release.approve",
+            "legal.sign",
+            "task.destroy",
+        ] {
+            let as_grant = error_of(&mutated(
+                "grants = [\"publication.approve\", \"task.create\"]",
+                &format!("grants = [\"{unknown}\"]"),
+            ));
+            assert!(
+                as_grant.contains(unknown) && as_grant.contains("request category"),
+                "grant '{unknown}' should be rejected by name, got: {as_grant}"
+            );
+            let as_key = error_of(&mutated(
+                "\"publication.approve\" = [",
+                &format!("\"{unknown}\" = ["),
+            ));
+            assert!(
+                as_key.contains(unknown) && as_key.contains("request category"),
+                "escalation key '{unknown}' should be rejected by name, got: {as_key}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_workspace_template_semantic_validation_is_fail_closed() {
+        // Category and table travel together.
+        let no_table = FULL.split("[workspace_template]").next().unwrap().to_string();
+        assert!(error_of(&no_table).contains("requires a [workspace_template] table"));
+        let no_category = mutated("categories = [\"workspace-template\"]\n", "");
+        assert!(error_of(&no_category).contains("requires categories"));
+
+        // Role id uniqueness and escalation references to undeclared roles.
+        let dup = mutated("id = \"marketing_owner\"", "id = \"founder_owner\"");
+        assert!(error_of(&dup).contains("not unique"));
+        let dangling = mutated("default = [\"founder_owner\"]", "default = [\"ghost\"]");
+        assert!(error_of(&dangling).contains("undeclared role 'ghost'"));
+        let bad_owner = mutated("owner_role = \"founder_owner\"", "owner_role = \"ghost\"");
+        assert!(error_of(&bad_owner).contains("undeclared role 'ghost'"));
+
+        // Malformed category keys and grants.
+        assert!(
+            error_of(&mutated(
+                "\"publication.approve\" = [",
+                "\"Publication\" = ["
+            ))
+            .contains("request category")
+        );
+        assert!(
+            error_of(&mutated("grants = [\"*\"]", "grants = [\"everything\"]")).contains("grant")
+        );
+
+        // ${options.<key>} must reference a declared option, anywhere it is used.
+        assert!(
+            error_of(&mutated("${options.promote_target}", "${options.typo}")).contains("typo")
+        );
+        assert!(
+            error_of(&mutated(
+                "${options.daily_briefing_cron}",
+                "${options.typo}"
+            ))
+            .contains("typo")
+        );
+        assert!(
+            error_of(&mutated(
+                "${options.monthly_spend_cap_usd}",
+                "${options.typo}"
+            ))
+            .contains("typo")
+        );
+        assert!(
+            error_of(&mutated(
+                "${options.promote_target}",
+                "${options.promote_target"
+            ))
+            .contains("unterminated")
+        );
+
+        // Practice options must name an enabled practice; cron must be cron-shaped.
+        assert!(
+            error_of(&mutated(
+                "\"cross-vendor-review.min_vendors\"",
+                "\"unlisted.min_vendors\""
+            ))
+            .contains("practice_options")
+        );
+        let literal_bad_cron = mutated(
+            "cron = \"${options.daily_briefing_cron}\"",
+            "cron = \"every day\"",
+        );
+        assert!(error_of(&literal_bad_cron).contains("cron"));
+        assert!(
+            parse(&mutated(
+                "cron = \"${options.daily_briefing_cron}\"",
+                "cron = \"@daily\""
+            ))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn test_workspace_template_category_is_registered() {
+        assert!(REGISTERED_CATEGORIES.contains(&"workspace-template"));
+        assert!(REGISTERED_CATEGORIES.contains(&"practice"));
+    }
+}

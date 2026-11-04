@@ -1,0 +1,162 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# extension.toml - the built-in `zero-human-maintainer` Workspace Template.
+#
+# Unattended maintenance of an open-source or internal repository
+# (specs/Workspace-Templates.md, "The Six Built-In Workspace Templates"):
+# forge issue and PR webhooks feed triage, bugs are reproduced in CoW
+# sandboxes, fixes land after a 3-vendor review gate, all under a bounded
+# daily token quota. `autonomous_maintainer` acts; `human_maintainer` is paged
+# on a security finding or a budget trip.
+#
+# The closed `[workspace_template]` schema has no field for the zero-human
+# mechanisms, so they are declared `[[options]]` that the materializer maps
+# (see zero-human-company/extension.toml and specs/Workspace-Templates.md,
+# "Zero-human option contract").
+name = "zero-human-maintainer"
+version = "1.0.0"
+title = "Zero-Human Repository Maintainer"
+description = "Unattended repository maintenance: webhook-driven issue and PR triage, sandboxed reproduction, 3-vendor review gates, and a bounded daily spend quota."
+readme = "README.md"
+categories = ["workspace-template"]
+
+[[options]]
+key = "promote_target"
+type = "string"
+label = "Target branch for automatic promotion"
+default = "dev"
+
+[[options]]
+key = "min_review_vendors"
+type = "int"
+label = "Minimum independent model families that must approve a change before it merges"
+default = 3
+
+[[options]]
+key = "question_automation_mode"
+type = "enum"
+label = "How agent questions are answered without a human"
+description = "oracle-consensus forks @spec-index and @coordinator to answer from existing textual artifacts instead of blocking in the human Inbox. It is the only mode a zero-human template supports."
+enum = ["oracle-consensus"]
+default = "oracle-consensus"
+
+[[options]]
+key = "daily_spend_cap_usd"
+type = "int"
+label = "Daily autonomous spend ceiling in USD; reaching it trips the circuit-breaker"
+default = 50
+
+[[options]]
+key = "monthly_spend_cap_usd"
+type = "int"
+label = "Monthly autonomous spend ceiling in USD; reaching it trips the circuit-breaker"
+default = 1000
+
+[workspace_template]
+autonomy_mode = "zero-human"
+enabled_practices = [
+  "spec-driven-development",
+  "agents-branch-workflow",
+  "workspace-coordinator",
+  "spec-index-agent",
+  "cross-vendor-review",
+]
+
+[workspace_template.practice_options]
+"agents-branch-workflow.promote_target" = "${options.promote_target}"
+"cross-vendor-review.min_vendors" = "${options.min_review_vendors}"
+
+[[workspace_template.directories]]
+path = "specs"
+readme = """
+# specs
+
+Canonical technical, product, and departmental specifications.
+"""
+
+[[workspace_template.directories]]
+path = "milestones"
+readme = """
+# milestones
+
+Org-mode milestone plans and verification evidence.
+"""
+
+[[workspace_template.directories]]
+path = "issues"
+readme = """
+# issues
+
+Active issue files (deleting an issue file records its resolution).
+"""
+
+[[workspace_template.directories]]
+path = "departments/governance/triage"
+readme = """
+# departments/governance/triage
+
+Triage records for incoming issues and pull requests: classification, reproduction evidence, and the decision taken.
+"""
+
+# The maintainer merges green, 3-vendor-approved changes (publication.approve:
+# a merge into a public repository is an outward action) within its envelope.
+# Requirements, product, legal and org changes, and anything past the budget or
+# a security finding, belong to the human maintainer.
+[[workspace_template.roles]]
+id = "autonomous_maintainer"
+title = "Autonomous Maintainer (3-vendor review gate + CoW sandbox verification)"
+department = "maintenance"
+grants = [
+  "task.create",
+  "task.steer",
+  "feedback.answer",
+  "publication.approve",
+  "spend.approve",
+]
+monthly_spend_usd = "${options.monthly_spend_cap_usd}"
+
+[[workspace_template.roles]]
+id = "human_maintainer"
+title = "Human Maintainer (paged on a security or budget trip)"
+department = "maintenance"
+grants = ["*"]
+monthly_spend_usd = "unlimited"
+
+[workspace_template.escalation]
+default = ["autonomous_maintainer", "human_maintainer"]
+"task.create" = ["autonomous_maintainer", "human_maintainer"]
+"task.steer" = ["autonomous_maintainer", "human_maintainer"]
+"feedback.answer" = ["autonomous_maintainer", "human_maintainer"]
+"publication.approve" = ["autonomous_maintainer", "human_maintainer"]
+"spend.approve" = ["autonomous_maintainer", "human_maintainer"]
+"product.decision" = ["human_maintainer"]
+"requirements.change" = ["human_maintainer"]
+"legal.approve" = ["human_maintainer"]
+"org.change" = ["human_maintainer"]
+
+[[workspace_template.triggers]]
+id = "issue-and-pr-webhook-triage"
+title = "Issue and PR Webhook Triage"
+source = "http-webhook"
+mode = "per-event"
+target = "@fleet-manager"
+owner_role = "autonomous_maintainer"
+prompt = "Triage the incoming forge issue or pull request event: classify it, reproduce a reported bug in a CoW sandbox, author a regression test and a fix, pass the multi-vendor review gate, and record the outcome under departments/governance/triage/. Escalate a security finding to the human maintainer instead of acting on it."
+
+[[workspace_template.schedules]]
+id = "issue-and-pr-webhook-triage-sweep"
+title = "Issue and PR Fallback Sweep"
+department = "maintenance"
+cron = "*/20 * * * *"
+target = "@fleet-manager"
+owner_role = "autonomous_maintainer"
+prompt = "Fallback for missed webhook deliveries: list open issues and pull requests with no triage record under departments/governance/triage/ and triage each as the webhook binding would."
+
+[[workspace_template.schedules]]
+id = "daily-dependency-and-security-audit"
+title = "Daily Dependency and Security Audit"
+department = "maintenance"
+cron = "0 4 * * *"
+target = "@fleet-manager"
+owner_role = "autonomous_maintainer"
+prompt = "Audit dependencies and advisories against the repository, prepare verified upgrade or fix changes through the review gate, and escalate any security finding to the human maintainer."

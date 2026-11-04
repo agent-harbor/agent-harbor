@@ -102,11 +102,9 @@ fn tmux_binary_is_healthy(tmux_bin: &Path) -> bool {
 }
 
 fn tmux_binary_reports_version(tmux_bin: &Path) -> bool {
-    Command::new(tmux_bin)
-        .arg("-V")
-        .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false)
+    let mut probe = Command::new(tmux_bin);
+    probe.arg("-V");
+    crate::tool_probe::probe_tool_succeeds(probe)
 }
 
 fn tmux_binary_supports_isolated_socket(tmux_bin: &Path) -> bool {
@@ -250,11 +248,7 @@ mod tests {
 
     #[cfg(unix)]
     fn write_executable_script(path: &Path, contents: &str) {
-        std::fs::write(path, contents).expect("write script");
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(path).expect("script metadata").permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(path, perms).expect("set executable bit");
+        ah_test_process_tree::write_executable(path, contents).expect("write script");
     }
 
     #[cfg(unix)]

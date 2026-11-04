@@ -5,7 +5,16 @@
 //! A copied workspace is the immutable fixture view; no provider is mocked.
 //! The separate sandbox_external_git_dir test covers actual ZFS allocation.
 //! Requires a writable delegated cgroup below the test process's current group.
+//!
+//! The tests that allocate ZFS (`SANDBOX_REPOSITORY_BOUNDARY_ZFS_TESTS` in the
+//! Justfile) put their fixtures on the delegated ZFS test dataset, and every
+//! sandbox and `ah` here is pinned to this checkout's own snapshot daemon,
+//! never the machine-wide one (`common/host_zfs_isolation.rs`); each ZFS test
+//! ends by checking that no branch snapshot appeared outside the test dataset.
 #![cfg(target_os = "linux")]
+
+#[path = "common/host_zfs_isolation.rs"]
+mod host_zfs_isolation;
 
 use std::{
     fs,
@@ -259,9 +268,12 @@ fn run_sandboxed(cwd: &Path, env: &[(&str, &str)]) -> Output {
     // others are dropped: no test may create them in the real home. A test
     // that sets these variables itself (`ConfigFixture`) overrides them.
     let ah_dirs = tempfile::Builder::new().prefix("ah-dirs-").tempdir_in(fixture_dir()).unwrap();
+    // Whatever provider a run ends up on, it may reach only this checkout's
+    // snapshot daemon: the machine-wide one would snapshot the host's datasets.
     command
         .env("XDG_CONFIG_HOME", ah_dirs.path().join("config"))
         .env("XDG_DATA_HOME", ah_dirs.path().join("data"))
+        .env("AH_FS_SNAPSHOTS_DAEMON_SOCKET", daemon_socket())
         .env_remove("AH_HOME")
         .env_remove("AH_DAEMON_DB_PATH")
         .env_remove("AH_USER_CONFIG_LOCATION");
@@ -868,9 +880,19 @@ fn whole_workspace_is_writable(mode: WorkspaceMode) {
         WorkspaceMode::InheritedBinds | WorkspaceMode::InheritedCli
     );
     let copied_view = matches!(mode, WorkspaceMode::SnapshotView);
+    // The modes that allocate a real ZFS workspace snapshot the dataset that
+    // holds the fixture, so it must be the test dataset.
+    let allocates_zfs = zfs || matches!(mode, WorkspaceMode::InheritedCli);
+    // Only those need (and on a ZFS-less runner, can have) the host guard.
+    let host_snapshots = allocates_zfs.then(host_zfs_isolation::HostBranchSnapshots::capture);
+    let fixture_root = if allocates_zfs {
+        host_zfs_isolation::zfs_fixture_root()
+    } else {
+        fixture_dir().to_path_buf()
+    };
     let fixture = tempfile::Builder::new()
         .prefix("w6f-workspace-")
-        .tempdir_in(fixture_dir())
+        .tempdir_in(&fixture_root)
         .unwrap();
     let (mut log, log_path) = test_log("w6f-workspace");
     let home = fixture.path();
@@ -947,7 +969,7 @@ fn whole_workspace_is_writable(mode: WorkspaceMode) {
             ("AH_TEST_SCRIPT", &script),
             ("AH_FS_SNAPSHOTS_DAEMON_SOCKET", daemon_socket.as_str()),
         ];
-        if zfs || matches!(mode, WorkspaceMode::InheritedCli) {
+        if allocates_zfs {
             env.push(("AH_TEST_ZFS", "1"));
         }
         if copied_view {
@@ -968,6 +990,9 @@ fn whole_workspace_is_writable(mode: WorkspaceMode) {
         }
         let output = run_sandboxed(&cwd, &env);
         writeln!(log, "sandbox: {output:?}").unwrap();
+        if let Some(host_snapshots) = &host_snapshots {
+            host_snapshots.assert_none_new(&log_path.display().to_string());
+        }
         assert!(
             output.status.success(),
             "ZFS sandbox failed: {}",
@@ -1032,7 +1057,11 @@ fn w6g_member_create_exec_static_workspace_commits() {
 }
 
 fn member_created_branch_static_workspace_commits(create_exec: bool) {
-    let fixture = tempfile::Builder::new().prefix("w6g-").tempdir_in(fixture_dir()).unwrap();
+    let host_snapshots = host_zfs_isolation::HostBranchSnapshots::capture();
+    let fixture = tempfile::Builder::new()
+        .prefix("w6g-")
+        .tempdir_in(host_zfs_isolation::zfs_fixture_root())
+        .unwrap();
     let (mut log, log_path) = test_log("w6g-member-created");
     let ws = fixture.path().join("ws");
     init_repository(&ws, &mut log);
@@ -1097,6 +1126,7 @@ fn member_created_branch_static_workspace_commits(create_exec: bool) {
     writeln!(log, "exec: {output:?}").unwrap();
     let deleted = command().args(["branch", "delete", &name]).output().unwrap();
     writeln!(log, "delete: {deleted:?}").unwrap();
+    host_snapshots.assert_none_new(&log_path.display().to_string());
     assert!(
         output.status.success(),
         "static probe: {}",
@@ -1134,8 +1164,8 @@ fn branch_command(home: &Path) -> Command {
 #[test]
 fn w6h_branch_command_has_daemon_socket() {
     let command = branch_command(Path::new("unused-test-home"));
-    let expected = std::env::var_os("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
-        .unwrap_or_else(|| "/run/agentharborfsd/ah-fs-snapshots-daemon".into());
+    // This checkout's own daemon, whether or not the environment names it.
+    let expected = std::ffi::OsString::from(host_zfs_isolation::isolated_snapshots_socket());
     let (mut log, path) = test_log("w6h-socket");
     writeln!(log, "{command:?}").unwrap();
     assert_eq!(
@@ -1153,10 +1183,11 @@ fn w6h_branch_command_has_daemon_socket() {
 /// source changes. No provider, catalog, or namespace is mocked.
 #[test]
 fn w6h_saved_branch_survives_source_changes() {
+    let host_snapshots = host_zfs_isolation::HostBranchSnapshots::capture();
     let (mut log, path) = test_log("w6h-saved-branch");
     let fixture = tempfile::Builder::new()
         .prefix("w6h-")
-        .tempdir_in(path.parent().unwrap())
+        .tempdir_in(host_zfs_isolation::zfs_fixture_root())
         .unwrap();
     let ws = fixture.path().join("ws");
     init_repository(&ws, &mut log);
@@ -1206,6 +1237,7 @@ fn w6h_saved_branch_survives_source_changes() {
     }
     let deleted = branch_command(&home).args(["branch", "delete", &name]).output().unwrap();
     writeln!(log, "delete: {deleted:?}").unwrap();
+    host_snapshots.assert_none_new(&path.display().to_string());
     for output in results {
         assert!(output.status.success(), "{}", path.display());
         assert_eq!(
@@ -1218,9 +1250,9 @@ fn w6h_saved_branch_survives_source_changes() {
     assert!(deleted.status.success(), "{}", path.display());
 }
 
+/// This checkout's snapshot daemon socket; the machine-wide one is refused.
 fn daemon_socket() -> String {
-    std::env::var("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
-        .unwrap_or_else(|_| "/run/agentharborfsd/ah-fs-snapshots-daemon".into())
+    host_zfs_isolation::isolated_snapshots_socket()
 }
 
 /// SDS7 (`specs/Sensitive-Data-Sources.md` § "Directory sources"): in the
@@ -1846,6 +1878,84 @@ fn sds7_the_state_of_a_named_daemon_is_hidden() {
     }
 }
 
+/// SDS9 (`specs/Sensitive-Data-Sources.md` § "Session availability", the
+/// `sensitive-data` set): the local stores of the mail and chat clients
+/// whose history the daemon's adapters serve are hidden in the real Linux
+/// sandbox, in both postures, so an agent reaches that history only through
+/// `ah history`: a Slack desktop store, a Telegram Desktop session, a
+/// Thunderbird profile's mail (and a Snap Thunderbird's) and a Signal Desktop
+/// database each in the fixture `$HOME`, unreadable and their directories empty. The negative
+/// control is a file in a directory that is not a client store, beside
+/// them, which the same run reads: the reads work and the hiding is the
+/// sensitive set's doing.
+///
+/// No mock: the stores are real files in a real fixture home that the
+/// sandbox launcher is pointed at through `HOME`, as a launch resolves it.
+#[test]
+fn sds9_mail_and_chat_client_stores_are_hidden() {
+    const CONTENT: &str = "invented-client-store-content";
+    let (mut log, log_path) = test_log("sds9-client-stores");
+    for static_mode in [false, true] {
+        let fixture = ConfigFixture::new(&mut log);
+        let stores = [
+            ("slack", ".config/Slack/Local Storage/leveldb/000003.log"),
+            ("telegram", ".local/share/TelegramDesktop/tdata/key_datas"),
+            (
+                "thunderbird",
+                ".thunderbird/fixture.default-release/ImapMail/imap.mail.example/INBOX",
+            ),
+            ("signal", ".config/Signal/sql/db.sqlite"),
+            // Ubuntu installs Thunderbird as a Snap, whose profile lives under
+            // `~/snap/thunderbird` (SDS9 review).
+            (
+                "snap-thunderbird",
+                "snap/thunderbird/common/.thunderbird/fixture.default/Mail/Local Folders/Inbox",
+            ),
+        ];
+        let control = fixture.home.join(".config/Slackware-notes/notes.txt");
+        for (_, relative) in stores {
+            let path = fixture.home.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, CONTENT).unwrap();
+        }
+        fs::create_dir_all(control.parent().unwrap()).unwrap();
+        fs::write(&control, CONTENT).unwrap();
+        let mut script = String::new();
+        for (name, relative) in stores {
+            script.push_str(&format!(
+                "if grep -q '{CONTENT}' '{0}' 2>/dev/null; then echo 'readable-{name}'; \
+                 else echo 'hidden-{name}'; fi; ",
+                fixture.home.join(relative).display()
+            ));
+        }
+        script.push_str(&format!(
+            "if [ -n \"$(ls -A '{0}' 2>/dev/null)\" ]; then echo 'slack-listed'; else echo 'slack-empty'; fi; \
+             if grep -q '{CONTENT}' '{1}' 2>/dev/null; then echo 'control-readable'; else echo 'control-hidden'; fi",
+            fixture.home.join(".config/Slack").display(),
+            control.display()
+        ));
+        let lines = fixture.run_agent(static_mode, &script, &mut log, &log_path);
+        let mut expected: Vec<String> =
+            stores.iter().map(|(name, _)| format!("hidden-{name}")).collect();
+        expected.push("slack-empty".to_string());
+        expected.push("control-readable".to_string());
+        for line in &expected {
+            assert!(
+                lines.iter().any(|l| l == line),
+                "static={static_mode}: missing {line:?} in {lines:?} ({})",
+                log_path.display()
+            );
+        }
+        for (_, relative) in stores {
+            assert_eq!(
+                fs::read_to_string(fixture.home.join(relative)).unwrap(),
+                CONTENT,
+                "the host file is untouched"
+            );
+        }
+    }
+}
+
 /// SDS7: the repository layers ARE writable by the agent (they live in its
 /// workspace), and that is safe only because they narrow. A sandboxed agent
 /// writes a widening `.agents/config.toml` and `.agents/config.user.toml`;
@@ -2328,6 +2438,7 @@ fn sds10_task_request() -> ah_rest_api_contract::CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        allowed_tools: None,
     }
 }
 
@@ -2530,8 +2641,34 @@ fn e2e_sandboxed_agent_reaches_granted_source_only_through_daemon() {
     .collect::<Vec<_>>()
     .join("\n");
     fs::write(ws.join("mcp-input.jsonl"), format!("{mcp_input}\n")).unwrap();
+    // `AH_LOG_FILE` is set for the same reason as `AH_HOME`, and has to be:
+    // `scripts/run-test-suite.sh` exports a run-wide
+    // `$AH_TEST_TMPDIR/ah-logs/agent-harbor.log`, `AH_TEST_TMPDIR` is
+    // `$HOME/.aht-<hash>/run-<pid>`, and an absolute `AH_LOG_FILE` wins over
+    // `AH_HOME`. So every `ah` below was logging to a HOST path under `$HOME`
+    // that the sandbox does not bind.
+    //
+    // That is invisible in the dynamic posture, which does not seal `$HOME` --
+    // the writes simply landed in the run-wide log shared by every test of the
+    // run, which is what `daemon_hot_upgrade_handover`'s module note warns
+    // about. The static posture seals `$HOME` read-only by design (spec
+    // §5.4.1, `create_sandbox`: only well-known tool-cache directories get a
+    // copy-on-write overlay, and a test harness temp root is not one), so
+    // there the same inherited path is a hard failure:
+    //
+    //   Error: opening log lock /home/runner/.aht-14dd3b2f/run-195610/ah-logs/
+    //   agent-harbor.log.lock
+    //   Caused by: Read-only file system (os error 30)
+    //
+    // which made `ah history search` exit non-zero, print `search-failed`, and
+    // fail the `static=true` half of the loop below -- 2026-10-30, `Sandbox
+    // isolation | x86_64-linux`, run 40975859051. Pointing it inside `$PWD`,
+    // where `AH_HOME` already goes, is writable in both postures and private
+    // to this test. It is not in `data_home`, so the `no-content-on-disk`
+    // probe is unaffected.
     let script = format!(
         "set -u; export AH_HOME=\"$PWD/.ah-home\"; \
+         export AH_LOG_FILE=\"$PWD/.ah-home/ah-logs/agent-harbor.log\"; \
          if '{ah}' history search 'indigo bittern' --json > search.json 2> search.err; then echo search-ok; else echo search-failed; fi; \
          if '{ah}' mcp history < mcp-input.jsonl > mcp.jsonl 2> mcp.err; then echo mcp-ok; else echo mcp-failed; fi; \
          if head -c 16 '{db}' 2>/dev/null | grep -q 'SQLite format 3'; then echo db-readable; else echo db-hidden; fi; \

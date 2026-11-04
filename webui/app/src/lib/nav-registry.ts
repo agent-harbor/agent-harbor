@@ -8,6 +8,9 @@
  *
  * Centralizes all navigation items for the portal and admin layouts.
  * Platform-specific sections are conditionally included based on capabilities.
+ * The portal entries are also the source of the home screen's "Portal" menu
+ * (`Navbar`), so the sidebar and the home screen cannot disagree about which
+ * portal pages exist or which ones the current deployment shows.
  */
 
 import type { PlatformCapabilities } from '~/contexts/PlatformContext';
@@ -24,6 +27,12 @@ export interface NavItem {
   requires?: keyof PlatformCapabilities;
   /** Show when at least one listed capability is enabled. */
   requiresAny?: (keyof PlatformCapabilities)[];
+  /**
+   * Only in a hosted deployment (`capabilities.mode === 'hosted'`): the route
+   * is guarded by `HostedOnlyRoute` and an open-source server hides the item
+   * (Self-Hosted-Fleet M14).
+   */
+  hostedOnly?: boolean;
 }
 
 /**
@@ -51,12 +60,14 @@ const PORTAL_CORE_SECTION: NavSection = {
       href: '/portal',
       icon: 'M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6',
       exact: true,
+      hostedOnly: true,
     },
     {
       name: 'API Keys',
       href: '/portal/api-keys',
       icon: 'M15 7a2 2 0 012 2m4 0a6 6 0 01-7.743 5.743L11 17H9v2H7v2H4a1 1 0 01-1-1v-2.586a1 1 0 01.293-.707l5.964-5.964A6 6 0 1121 9z',
       exact: true,
+      hostedOnly: true,
     },
     {
       name: 'Credentials',
@@ -79,6 +90,7 @@ const PORTAL_CORE_SECTION: NavSection = {
       href: '/portal/usage',
       icon: 'M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z',
       exact: true,
+      hostedOnly: true,
     },
     {
       name: 'Documentation',
@@ -91,6 +103,7 @@ const PORTAL_CORE_SECTION: NavSection = {
       href: '/portal/support',
       icon: 'M8.228 9c.549-1.165 2.03-2 3.772-2 2.21 0 4 1.343 4 3 0 1.4-1.278 2.575-3.006 2.907-.542.104-.994.54-.994 1.093m0 3h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z',
       exact: true,
+      hostedOnly: true,
     },
     {
       name: 'Billing',
@@ -180,18 +193,78 @@ const PORTAL_EXECUTORS_SECTION: NavSection = {
 };
 
 /**
+ * The portal navigation, in sidebar order: the one list both the portal's
+ * side navigation and the home screen's portal menu are built from.
+ */
+const PORTAL_SECTIONS: readonly NavSection[] = [
+  PORTAL_CORE_SECTION,
+  PORTAL_ORGANIZATION_SECTION,
+  PORTAL_EXECUTORS_SECTION,
+  PORTAL_BILLING_SECTION,
+];
+
+/**
  * Returns the portal navigation sections, filtering based on capabilities.
  */
 export function getPortalNavSections(capabilities: PlatformCapabilities): NavSection[] {
-  return filterSections(
-    [
-      PORTAL_CORE_SECTION,
-      PORTAL_ORGANIZATION_SECTION,
-      PORTAL_EXECUTORS_SECTION,
-      PORTAL_BILLING_SECTION,
-    ],
-    capabilities,
-  );
+  return filterSections(PORTAL_SECTIONS, capabilities);
+}
+
+/**
+ * Every portal navigation item, ungated, in sidebar order. This is the
+ * registry's whole list of portal pages; the completeness test compares it
+ * with the files under `routes/portal/` (Account-Limits-Dashboard AL47), so a
+ * portal route without an entry here, or an entry without a route, fails.
+ */
+export function getAllPortalNavItems(): NavItem[] {
+  return PORTAL_SECTIONS.flatMap(section => section.items);
+}
+
+/**
+ * Portal pages deliberately left out of the home screen's portal menu,
+ * by `href`. Empty: every portal page is reachable from home
+ * (specs/WebUI-PRD.md § "Portal navigation from the home screen"). An entry
+ * here needs a reason recorded in that section; the completeness test fails
+ * on an entry that names no portal page.
+ */
+export const HOME_PORTAL_EXCLUDED_HREFS: readonly string[] = [];
+
+/**
+ * The portal pages the tasks view's top bar (the app's home screen) offers in
+ * its "Portal" menu: the portal sidebar's own sections, filtered by the same
+ * capabilities, minus {@link HOME_PORTAL_EXCLUDED_HREFS}. Derived, never
+ * listed, so a page added to the portal navigation reaches the home screen
+ * with no further change, and a page the sidebar hides (hosted-only outside a
+ * hosted deployment, or a missing capability) is hidden here too.
+ */
+export function getHomePortalNavSections(capabilities: PlatformCapabilities): NavSection[] {
+  return getPortalNavSections(capabilities)
+    .map(section => ({
+      ...section,
+      items: section.items.filter(item => !HOME_PORTAL_EXCLUDED_HREFS.includes(item.href)),
+    }))
+    .filter(section => section.items.length > 0);
+}
+
+/** {@link getHomePortalNavSections} flattened, in menu order. */
+export function getHomePortalNavItems(capabilities: PlatformCapabilities): NavItem[] {
+  return getHomePortalNavSections(capabilities).flatMap(section => section.items);
+}
+
+/**
+ * Portal pages the top bar also links directly, beside the "Portal" menu, in
+ * this order. AL46 put "Account limits" there; it stays a one-click link.
+ */
+const HOME_PINNED_PORTAL_HREFS: readonly string[] = ['/portal/account-limits'];
+
+/**
+ * The pinned top-bar links: the home menu's own items for
+ * {@link HOME_PINNED_PORTAL_HREFS}, so a pinned page is gated exactly as the
+ * menu and the sidebar gate it.
+ */
+export function getHomePinnedPortalNavItems(capabilities: PlatformCapabilities): NavItem[] {
+  const items = getHomePortalNavItems(capabilities);
+  return HOME_PINNED_PORTAL_HREFS.flatMap(href => items.filter(item => item.href === href));
 }
 
 // =============================================================================
@@ -273,7 +346,10 @@ export function getAdminNavSections(capabilities: PlatformCapabilities): NavSect
  * - Removes individual items whose `requires` capability is not met.
  * - Removes sections that end up with zero items after filtering.
  */
-function filterSections(sections: NavSection[], capabilities: PlatformCapabilities): NavSection[] {
+function filterSections(
+  sections: readonly NavSection[],
+  capabilities: PlatformCapabilities,
+): NavSection[] {
   return sections
     .filter(
       section =>
@@ -285,6 +361,7 @@ function filterSections(sections: NavSection[], capabilities: PlatformCapabiliti
       ...section,
       items: section.items.filter(
         item =>
+          (!item.hostedOnly || capabilities.mode === 'hosted') &&
           (!item.requires || capabilities[item.requires] === true) &&
           (!item.requiresAny ||
             item.requiresAny.some(capability => capabilities[capability] === true)),

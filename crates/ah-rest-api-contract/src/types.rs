@@ -1280,16 +1280,70 @@ impl SessionRoster {
             .iter()
             .find(|e| e.participant.participant_id == participant_id)
     }
+
+    /// The roster with its Owner: "The Owner is always in the roster"
+    /// (`Multi-Participant-Sessions.md` § Roster lifecycle), yet a session
+    /// nobody co-drove records no participant event for them. An Owner the
+    /// events never named is put first, active; a recorded one is kept as
+    /// recorded.
+    #[must_use]
+    pub fn with_owner(mut self) -> Self {
+        if !self.participants.iter().any(|e| e.participant.kind == ParticipantKind::Owner) {
+            self.participants.insert(
+                0,
+                RosterEntry {
+                    participant: Participant::from_deliverer(SessionDeliverer::Human),
+                    state: ParticipantState::Active,
+                },
+            );
+        }
+        self
+    }
 }
 
-/// Response body for `GET /api/v1/sessions/{id}/participants` — the live roster.
+/// What a terminal attached to a session may do
+/// (`Session-Sharing.md` § Roster, presence, and authority).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentRole {
+    /// Read-only: watches the terminal, its input is dropped.
+    Viewer,
+    /// Read-write: types into the terminal.
+    Driver,
+}
+
+/// One terminal attached to a session right now: live presence, never a
+/// recorded roster transition, so attaching announces nothing to the agent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionAttachment {
+    /// Stable for as long as the attachment lasts.
+    pub attachment_id: String,
+    pub role: AttachmentRole,
+    /// Relayed by a server the session's machine is connected to, rather than
+    /// attached on that machine.
+    #[serde(default)]
+    pub relayed: bool,
+    /// The terminal the session was launched from, in the foreground: the
+    /// owner's own.
+    #[serde(default)]
+    pub launch_terminal: bool,
+    pub connected_at: DateTime<Utc>,
+}
+
+/// Response body for `GET /api/v1/sessions/{id}/participants` — the live roster
+/// and who is attached.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct SessionParticipantsResponse {
     /// The session this roster belongs to.
     pub session_id: String,
-    /// The reconstructed roster entries.
+    /// The reconstructed roster entries; the Owner is always among them.
     pub participants: Vec<RosterEntry>,
+    /// The terminals attached to the session while this was answered.
+    #[serde(default)]
+    pub attachments: Vec<SessionAttachment>,
 }
 
 /// Request body for `PATCH /api/v1/sessions/{id}/participants/{participant_id}`
@@ -2709,6 +2763,30 @@ pub struct CreateTaskRequest {
     )]
     pub execution_profile: Option<crate::execution_profiles::LaunchExecutionProfile>,
 
+    /// The tools the session's agent CLI may use, and nothing else
+    /// (`specs/REST-Service/API.md` § "Per-task tool allow-list").
+    ///
+    /// `None` (the field omitted) keeps the launch as it always was: the
+    /// launcher starts the agent CLI with its permission prompts bypassed, so
+    /// the agent holds every tool its CLI has. `Some(list)` starts it with
+    /// exactly `list`: each entry is a tool name or a permission rule in the
+    /// agent CLI's own vocabulary (for Claude Code a built-in tool such as
+    /// `Read`, a path-scoped rule such as `Edit(./report/**)`, or an MCP tool
+    /// `mcp__<server>__<tool>`), the prompts are NOT bypassed, and a call the
+    /// list does not allow is refused without asking anyone. An empty list
+    /// allows no tool at all.
+    ///
+    /// Only agents whose launcher maps the list onto the CLI's own allow-list
+    /// accept it (today `claude`); a task that sets it for any other agent is
+    /// refused with `400` rather than run with more authority than it asked
+    /// for.
+    #[serde(
+        rename = "allowedTools",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub allowed_tools: Option<Vec<String>>,
+
     /// The priority of the sessions this task creates
     /// (`specs/Inbox-Prioritization.md`, Session Priority).
     ///
@@ -2960,6 +3038,12 @@ pub struct CreateTaskResponse {
     /// `None` when the creation time is not available.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<u64>,
+    /// Where each session runs, for a task a daemon created on one of its
+    /// connected servers (Self-Hosted-Fleet M14): that server's catalog name
+    /// and the executor it placed the session on. Empty for a task this
+    /// server runs or places itself, whose clients already know the server.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub origins: Vec<crate::fleet_servers::SessionOrigin>,
 }
 
 /// Links for task/session resources
@@ -3000,6 +3084,18 @@ pub struct Session {
     /// - Goose: `OPENAI_HOST`, `OPENAI_API_KEY`
     #[serde(rename = "llmProvider", skip_serializing_if = "Option::is_none")]
     pub llm_provider: Option<LlmProviderConfig>,
+    /// The per-task tool allow-list this session's agent CLI was launched
+    /// with (`CreateTaskRequest::allowed_tools`), as the server applies it.
+    ///
+    /// Absent when the task set none: the agent then holds every tool of its
+    /// CLI. Reported so a dispatcher can read back the authority a session
+    /// actually runs under rather than the one it meant to request.
+    #[serde(
+        rename = "allowedTools",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub allowed_tools: Option<Vec<String>>,
     pub status: SessionStatus,
     /// Wall-clock time the session record was created.
     ///
@@ -3098,7 +3194,39 @@ pub struct Session {
     /// that omits it reads as `normal`.
     #[serde(default)]
     pub priority: ah_domain_types::SessionPriority,
+    /// The one-line label the operator gave the launch (`--description`,
+    /// `specs/CLI/session.md`), shown by `ah session list` and `show`. For a
+    /// session another machine registered it is what identifies the session
+    /// in place of the working directory this server never learns
+    /// (`specs/Auto-Daemonization.md` AD-AREQ6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The fields this server does not know because the machine running the
+    /// session withholds them ([`SESSION_WITHHELD_WORKSPACE`],
+    /// [`SESSION_WITHHELD_PROMPT`], [`SESSION_WITHHELD_VCS`]). A withheld
+    /// field is empty (`workspace.mountPath`, `task.prompt`) or `null`
+    /// (`vcs`), never a placeholder; clients show it as withheld. Strings
+    /// rather than an enum so a client reads a server that withholds more.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub withheld: Vec<String>,
     pub links: SessionLinks,
+}
+
+/// [`Session::withheld`]: the session's working directory
+/// (`workspace.mountPath`).
+pub const SESSION_WITHHELD_WORKSPACE: &str = "workspace";
+/// [`Session::withheld`]: the session's prompt (`task.prompt`).
+pub const SESSION_WITHHELD_PROMPT: &str = "prompt";
+/// [`Session::withheld`]: the session's repository, branch and commit (`vcs`).
+pub const SESSION_WITHHELD_VCS: &str = "vcs";
+
+impl Session {
+    /// Whether the machine running this session withholds `field` from the
+    /// server that answered ([`Session::withheld`]).
+    #[must_use]
+    pub fn withholds(&self, field: &str) -> bool {
+        self.withheld.iter().any(|withheld| withheld == field)
+    }
 }
 
 /// Event-derived session metadata shared by show, list and REST clients.
@@ -3422,6 +3550,45 @@ pub struct WorkspaceInfo {
         skip_serializing_if = "Option::is_none"
     )]
     pub devcontainer_details: Option<DevcontainerInfo>,
+    /// The namespaced home clone this session's agent runs inside, when
+    /// isolation is via a clone of `/home` mounted over the canonical workspace
+    /// path (`--home-isolation`/`--working-copy auto` resolving to a snapshot
+    /// provider). Present only when a clone was actually bound: its absence,
+    /// together with `snapshot_provider == UNRECORDED_PROVIDER`, is what tells
+    /// an operator a run's isolation was never recorded rather than confirmed
+    /// in-place. See `specs/CLI/README.md` ("Session Workspace Recording") and
+    /// `specs/CLI/session.md`.
+    #[serde(
+        rename = "boundClone",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub bound_clone: Option<BoundClone>,
+}
+
+impl WorkspaceInfo {
+    /// The `snapshot_provider` value that means "no provider was recorded for
+    /// this run" — distinct from a confirmed `"in_place"`. Only an explicit
+    /// `--working-copy in-place` launch records `in_place`; a launch whose
+    /// provider was never written back reads as this instead, so a safe
+    /// isolated run that failed to record is never shown as a confirmed
+    /// in-place run.
+    pub const UNRECORDED_PROVIDER: &'static str = "unrecorded";
+}
+
+/// A namespaced home clone bound over a session's workspace path
+/// ([`WorkspaceInfo::bound_clone`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct BoundClone {
+    /// The snapshot clone's own path (its dataset mountpoint / clone root),
+    /// before it is bound over the canonical workspace path.
+    #[serde(rename = "clonePath")]
+    pub clone_path: String,
+    /// The underlying dataset identifier (e.g. the ZFS
+    /// `zfs_root/root/home-ah_branch_branch-<id>` dataset), parsed from the
+    /// provider's clone path/cleanup token. Empty when it could not be parsed.
+    pub dataset: String,
 }
 
 /// Devcontainer information
@@ -4533,6 +4700,351 @@ pub struct SessionLlmRequestCapture {
         deserialize_with = "session_event_json::deserialize_option_json_bytes"
     )]
     pub cache_observation: Option<Vec<u8>>,
+    /// The captured exchange this request is (`specs/Halt-Discovery.md` §
+    /// "LLM traffic capture in AHR"): the `exchangeId` of the
+    /// [`SessionLlmTrafficEvent`]s that hold its full request and response,
+    /// when the session captured its LLM traffic. `None` otherwise.
+    #[serde(
+        rename = "exchangeId",
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
+    pub exchange_id: Option<Vec<u8>>,
+}
+
+/// The `part` of a [`SessionLlmTrafficEvent`] that carries a request.
+pub const LLM_TRAFFIC_PART_REQUEST: &str = "request";
+/// The `part` of a [`SessionLlmTrafficEvent`] that carries a response.
+pub const LLM_TRAFFIC_PART_RESPONSE: &str = "response";
+
+/// One chunk of one part (the request or the response) of one LLM exchange
+/// the proxy captured (`specs/Halt-Discovery.md` § "LLM traffic capture in
+/// AHR", HD-AREQ5).
+///
+/// A part is split into chunks so that no single notification or AHR record
+/// has to hold a whole multi-megabyte body; the chunks of a part share its
+/// `exchangeId` and `part`, are numbered from 0, and concatenate to the
+/// redacted body. Chunk 0 also carries the part's [`LlmTrafficHead`] as JSON.
+/// A streamed response is its event sequence: the SSE text, or the WebSocket
+/// frames one per line.
+///
+/// Everything here was redacted before it was written: credential headers
+/// lose their values and credential material in bodies is replaced by
+/// `[REDACTED:<detector>]` markers.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionLlmTrafficEvent {
+    /// The exchange this chunk belongs to; the `exchangeId` of the linked
+    /// `LlmRequest`, when there is one. UTF-8.
+    #[serde(
+        rename = "exchangeId",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub exchange_id: Vec<u8>,
+    /// [`LLM_TRAFFIC_PART_REQUEST`] or [`LLM_TRAFFIC_PART_RESPONSE`]. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub part: Vec<u8>,
+    /// This chunk's position in its part, from 0.
+    #[serde(rename = "chunkIndex")]
+    pub chunk_index: u32,
+    /// How many chunks the part has.
+    #[serde(rename = "chunkCount")]
+    pub chunk_count: u32,
+    /// On chunk 0, the part's [`LlmTrafficHead`] as JSON; empty on the others.
+    #[serde(
+        default,
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub head: Vec<u8>,
+    /// This chunk of the redacted body. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub body: Vec<u8>,
+    /// Unix timestamp.
+    pub timestamp: u64,
+}
+
+/// The head of one captured request or response: what a reader needs besides
+/// the body. Carried as JSON in [`SessionLlmTrafficEvent::head`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LlmTrafficHead {
+    /// `http` or `websocket`.
+    pub transport: String,
+    /// The request method (`POST`, or `GET` for a WebSocket upgrade).
+    #[serde(default)]
+    pub method: String,
+    /// The provider host the agent addressed.
+    #[serde(default)]
+    pub host: String,
+    /// The request path.
+    #[serde(default)]
+    pub path: String,
+    /// The response status; absent on a request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    /// The headers, in order, values redacted.
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
+    /// Whether the exchange is an LLM inference call (the proxy also routes
+    /// the provider's other endpoints: model lists, telemetry, …).
+    #[serde(default)]
+    pub inference: bool,
+    /// Length of the whole redacted body, in bytes.
+    #[serde(default)]
+    pub body_bytes: u64,
+    /// How many values the redaction replaced in this part.
+    #[serde(default)]
+    pub redactions: u32,
+    /// The body is not the whole exchange: the response ended before it
+    /// completed (the stream broke, or the agent went away).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
+    /// The body was not text and was not stored; `body` says what it was.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub body_omitted: bool,
+}
+
+/// The session's LLM traffic reached `monitoring.llm-traffic-max-bytes`: the
+/// capture stopped, and no later exchange of the session is in the AHR file
+/// (`specs/Halt-Discovery.md` § "LLM traffic capture in AHR"). Recorded once.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionLlmTrafficCapReachedEvent {
+    /// Traffic captured before the cap, in bytes.
+    #[serde(rename = "capturedBytes")]
+    pub captured_bytes: u64,
+    /// The configured cap, in bytes.
+    #[serde(rename = "maxBytes")]
+    pub max_bytes: u64,
+    /// The first exchange that was not captured. UTF-8.
+    #[serde(
+        rename = "droppedExchangeId",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub dropped_exchange_id: Vec<u8>,
+    /// Unix timestamp.
+    pub timestamp: u64,
+}
+
+/// The verdicts an investigation can reach
+/// (`specs/Halt-Discovery.md` § "Investigation of silent sessions" →
+/// Verdict). A closed vocabulary: anything else is a malformed verdict, not
+/// an unrecognised one.
+pub const INVESTIGATION_VERDICTS: &[&str] = &["known", "novel", "not_a_stall", "inconclusive"];
+
+/// A catalogued halting mechanism explains the silence. The event's
+/// `mechanism` names the entry of `specs/Halt-Mechanisms.md`, and
+/// `detector` the detector that should have caught it.
+pub const INVESTIGATION_VERDICT_KNOWN: &str = "known";
+/// No catalogued mechanism explains the evidence.
+pub const INVESTIGATION_VERDICT_NOVEL: &str = "novel";
+/// The session was legitimately idle; nothing halted.
+pub const INVESTIGATION_VERDICT_NOT_A_STALL: &str = "not_a_stall";
+/// The evidence does not settle it; `missing_evidence` says what was
+/// missing.
+pub const INVESTIGATION_VERDICT_INCONCLUSIVE: &str = "inconclusive";
+
+/// What an `inconclusive` verdict may name as missing, a closed vocabulary.
+///
+/// Closed because this value is written by an agent and read from a
+/// `trust: substrate` field: the investigator says *which* evidence it did
+/// not have, not what it thinks about it.
+pub const INVESTIGATION_MISSING_EVIDENCE: &[&str] = &[
+    "ahr",
+    "screen",
+    "llm_traffic",
+    "hang_diagnosis",
+    "process_tree",
+    "incident",
+    "catalogue",
+    "issues",
+    "other",
+];
+
+/// An investigating agent's verdict on a silent session (HD-AREQ3,
+/// `specs/Halt-Discovery.md` § "Investigation of silent sessions" →
+/// Verdict), recorded in the **stalled** session's AHR file and delivered
+/// with its incident.
+///
+/// Every field is from a closed vocabulary or is substrate-computed. The
+/// investigator's reasoning is deliberately absent: it is an agent's prose,
+/// assembled from the stalled session's own content, and belongs in the
+/// issue file and in the investigating session's own recording — not in a
+/// field the notification channel labels `trust: substrate`. `issue` is the
+/// one agent-chosen string here, and it is the **file name only**, accepted
+/// only in the `YYYY-MM-DD-<kebab-slug>.org` shape
+/// (`ah-lib/specs/Issue-Files.md`), so it carries no path and no prose.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionInvestigationVerdictEvent {
+    /// The silence incident this verdict answers: the same id its
+    /// [`SessionProxySilenceEvent`] carries, so the two join. UTF-8.
+    #[serde(
+        rename = "incidentId",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub incident_id: Vec<u8>,
+    /// One of [`INVESTIGATION_VERDICTS`]. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub verdict: Vec<u8>,
+    /// The catalogued mechanism id (`specs/Halt-Mechanisms.md`), empty
+    /// unless the verdict is `known`. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub mechanism: Vec<u8>,
+    /// The detector that should have caught `mechanism`, read from the
+    /// catalogue rather than from the investigator. Empty otherwise. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub detector: Vec<u8>,
+    /// What an `inconclusive` verdict was missing: values of
+    /// [`INVESTIGATION_MISSING_EVIDENCE`], comma-separated. Empty
+    /// otherwise. UTF-8.
+    #[serde(
+        rename = "missingEvidence",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub missing_evidence: Vec<u8>,
+    /// The issue file the investigation filed or appended to, as a bare
+    /// `YYYY-MM-DD-<slug>.org` name; empty when none was. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub issue: Vec<u8>,
+    /// The investigating session's own id, so a reader can open its
+    /// recording and see how it reached this. UTF-8.
+    ///
+    /// Read by `ah agent silence-verdict` from its own `AH_SESSION_ID`. It
+    /// is therefore the investigation's **claim** about itself rather than a
+    /// fact the substrate measured — the launcher mints the id inside the
+    /// launch and the recorder never sees it — and an agent that writes
+    /// `verdict.json` itself chooses it outright.
+    ///
+    /// The bound shape is what makes that harmless, and the bound is the
+    /// *recorded* one, not merely "a safe path component": the recorder
+    /// accepts at most 128 bytes of lower-case ASCII, digits, `-` and `_`
+    /// (`ah_tui::silence_investigation::is_investigation_session_id`). So it
+    /// can carry neither a path, nor prose, nor a control sequence, and the
+    /// worst a wrong value can do is point at another recording the same
+    /// reader may already open.
+    #[serde(
+        rename = "investigationSessionId",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub investigation_session_id: Vec<u8>,
+    /// How long the investigation ran, ms.
+    #[serde(rename = "durationMs")]
+    pub duration_ms: u64,
+    /// Unix timestamp.
+    pub timestamp: u64,
+}
+
+/// The states a [`SessionProxySilenceEvent`] can be in.
+pub const PROXY_SILENCE_STATE_OPENED: &str = "opened";
+/// New LLM traffic arrived and closed the incident.
+pub const PROXY_SILENCE_STATE_CLOSED: &str = "closed";
+
+/// A session-silence incident the LLM proxy raised or closed (HD-AREQ2,
+/// `specs/Halt-Discovery.md` § "Session silence detection").
+///
+/// The proxy saw no LLM request from the session for
+/// `[anti_halting.proxy_silence] threshold` and classified the silence by how
+/// the session's last exchange ended. One incident is recorded per silent
+/// period: an `opened` event when the threshold passes, and a `closed` one
+/// when new traffic arrives.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionProxySilenceEvent {
+    /// The incident; the `opened` and `closed` events share it. UTF-8.
+    #[serde(
+        rename = "incidentId",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub incident_id: Vec<u8>,
+    /// [`PROXY_SILENCE_STATE_OPENED`] or [`PROXY_SILENCE_STATE_CLOSED`].
+    /// UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub state: Vec<u8>,
+    /// The silence class: `awaiting_upstream`, `awaiting_tool`,
+    /// `error_returned` or `turn_ended`. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub class: Vec<u8>,
+    /// The session's last exchange when the incident was raised: the
+    /// `exchangeId` of its captured traffic, when the session captures any.
+    /// Empty when there was none. UTF-8.
+    #[serde(
+        rename = "exchangeId",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub exchange_id: Vec<u8>,
+    /// A short description of that exchange
+    /// (`METHOD <endpoint family> -> status`), every part of it drawn from a
+    /// closed vocabulary rather than copied from the request: the agent
+    /// chooses its own request path, and this field is read by an
+    /// investigating agent. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub detail: Vec<u8>,
+    /// The `interventionId` of the open `AntiHaltingMonitor` incident this
+    /// silence is linked to, when one explains it; empty otherwise. UTF-8.
+    #[serde(
+        rename = "linkedInterventionId",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub linked_intervention_id: Vec<u8>,
+    /// How long the session had been silent when the incident was raised, ms.
+    #[serde(rename = "silentMs")]
+    pub silent_ms: u64,
+    /// `[anti_halting.proxy_silence] threshold`, ms.
+    #[serde(rename = "thresholdMs")]
+    pub threshold_ms: u64,
+    /// Whether the session was unattended: no human had typed into it since
+    /// the turn ended.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unattended: bool,
+    /// Unix timestamp.
+    pub timestamp: u64,
 }
 
 /// Context files tracking event — reports which files are in the agent's context.
@@ -4774,6 +5286,38 @@ pub struct SessionStartedEvent {
     pub timestamp: u64,
 }
 
+/// Why a session awaits input (Live-Upgrades.md § Safe checkpoint).
+///
+/// `TurnEnded` is the agent's own turn-finished signal (its hook, notify or
+/// rollout record). `QuestionPending` is a question or permission prompt the
+/// agent is blocked on, which the checkpoint detector counts as a pending tool
+/// execution (OD-19). `Unknown` is a park whose producer names no kind; a
+/// checkpoint never reads it as a turn end.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+#[ssz(enum_behaviour = "tag")]
+pub enum AwaitingInputKind {
+    /// The agent finished its turn and is back at its prompt.
+    TurnEnded,
+    /// The agent is blocked on a question, menu or permission prompt.
+    QuestionPending,
+    /// No kind was recorded for this wait.
+    #[default]
+    Unknown,
+}
+
 /// Session-lifecycle event: the session requested input and parked, going
 /// `Dormant` waiting on a human/Manager reply.
 ///
@@ -4793,6 +5337,53 @@ pub struct SessionAwaitingInputEvent {
     pub request: Vec<u8>,
     /// Unix timestamp.
     pub timestamp: u64,
+}
+
+/// An activity observation the runner records (LU-M5): its name as the spec
+/// writes it, and its JSON payload.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionActivityObservationEvent {
+    /// The event's name as the spec writes it: `session.restart.capture` or
+    /// `session.activity.discrepancy`. UTF-8 encoded for SSZ.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub name: Vec<u8>,
+    /// The event's payload as a JSON document in UTF-8 text.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub payload: Vec<u8>,
+    /// Unix timestamp.
+    pub timestamp: u64,
+}
+
+/// What a session's wait is for (LU-M5), carried by
+/// [`SessionEvent::SessionAwaitingInputKind`]. Its SSZ layout is the
+/// appended union variant's; [`SessionAwaitingInputEvent`] keeps the layout it
+/// had before LU-M5, so a peer that predates the kind decodes every park.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionAwaitingInputKindEvent {
+    /// The request the wait opened. Matches the `request` of the
+    /// [`SessionAwaitingInputEvent`] it refines. UTF-8 encoded for SSZ.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub request: Vec<u8>,
+    /// Unix timestamp.
+    pub timestamp: u64,
+    /// Readers decide on this field, never on `request`, which is a
+    /// producer's label.
+    pub kind: AwaitingInputKind,
 }
 
 /// Session-lifecycle event: a queued/delivered message caused the session to
@@ -5572,6 +6163,34 @@ pub enum SessionEvent {
     /// union indices of every earlier variant are unchanged. See
     /// `specs/Inbox-Prioritization.md`.
     PriorityChanged(SessionPriorityChangedEvent),
+    /// One chunk of a captured LLM request or response (HD-AREQ5,
+    /// `specs/Halt-Discovery.md` § "LLM traffic capture in AHR"). Appended
+    /// after every earlier variant so their SSZ union indices are unchanged.
+    LlmTraffic(SessionLlmTrafficEvent),
+    /// The session's LLM traffic capture reached its size cap and stopped.
+    LlmTrafficCapReached(SessionLlmTrafficCapReachedEvent),
+    /// The LLM proxy saw no request from this session for the configured
+    /// silence threshold, or new traffic closed the incident that said so
+    /// (HD-AREQ2, `specs/Halt-Discovery.md` § "Session silence detection").
+    /// Appended after every earlier variant so their SSZ union indices are
+    /// unchanged.
+    ProxySilence(SessionProxySilenceEvent),
+    /// An investigating agent session reached its verdict on why this
+    /// session went silent (HD-AREQ3/HD-AREQ4, `specs/Halt-Discovery.md` §
+    /// "Investigation of silent sessions"). Appended after every earlier
+    /// variant so their SSZ union indices are unchanged.
+    InvestigationVerdict(SessionInvestigationVerdictEvent),
+    /// The kind of the wait that the preceding `SessionAwaitingInput` opened
+    /// (LU-M5, `specs/Live-Upgrades.md` § Safe checkpoint). Appended last so
+    /// every earlier SSZ union index is unchanged. Producers emit it after the
+    /// `SessionAwaitingInput` it refines, so a peer that does not know it still
+    /// sees the park.
+    SessionAwaitingInputKind(SessionAwaitingInputKindEvent),
+    /// An activity observation the runner records for a restart or a
+    /// discrepancy (LU-M5, `specs/Live-Upgrades.md` § The restart capture and
+    /// § The agent's own report). Appended last, like every LU-M5 variant, so
+    /// an older peer drops it and keeps the stream.
+    SessionActivityObservation(SessionActivityObservationEvent),
 }
 
 /// Reconstruct a session's `associated_account`, account lineage and any
@@ -5684,6 +6303,12 @@ impl SessionEvent {
             SessionEvent::SessionRateLimitWaitCompleted(event) => event.timestamp,
             SessionEvent::SessionAccountSwitched(event) => event.timestamp,
             SessionEvent::PriorityChanged(event) => event.timestamp,
+            SessionEvent::LlmTraffic(event) => event.timestamp,
+            SessionEvent::LlmTrafficCapReached(event) => event.timestamp,
+            SessionEvent::ProxySilence(event) => event.timestamp,
+            SessionEvent::InvestigationVerdict(event) => event.timestamp,
+            SessionEvent::SessionAwaitingInputKind(event) => event.timestamp,
+            SessionEvent::SessionActivityObservation(event) => event.timestamp,
         }
     }
 
@@ -6311,6 +6936,50 @@ impl SessionEvent {
         })
     }
 
+    /// Create the `SessionAwaitingInputKind` event that names what the wait
+    /// opened under `request` is for (LU-M5). Emit it right after the matching
+    /// [`SessionEvent::session_awaiting_input`].
+    pub fn session_awaiting_input_kind(
+        request: impl Into<String>,
+        kind: AwaitingInputKind,
+        timestamp: u64,
+    ) -> Self {
+        Self::SessionAwaitingInputKind(SessionAwaitingInputKindEvent {
+            request: request.into().into_bytes(),
+            timestamp,
+            kind,
+        })
+    }
+
+    /// The events a park of `kind` emits, in order: the legacy
+    /// `SessionAwaitingInput` every peer understands, then the kind that refines
+    /// it (LU-M5). Producers emit both, in this order.
+    pub fn awaiting_input_pair(
+        request: impl Into<String>,
+        kind: AwaitingInputKind,
+        timestamp: u64,
+    ) -> Vec<Self> {
+        let request = request.into();
+        vec![
+            Self::session_awaiting_input(request.clone(), timestamp),
+            Self::session_awaiting_input_kind(request, kind, timestamp),
+        ]
+    }
+
+    /// An activity observation (LU-M5): `name` is the spec's event name and
+    /// `payload` the JSON document the event carries.
+    pub fn session_activity_observation(
+        name: impl Into<String>,
+        payload: impl Into<String>,
+        timestamp: u64,
+    ) -> Self {
+        Self::SessionActivityObservation(SessionActivityObservationEvent {
+            name: name.into().into_bytes(),
+            payload: payload.into().into_bytes(),
+            timestamp,
+        })
+    }
+
     /// Create a `SessionResumed` lifecycle event, carrying the `deliverer` of
     /// the message that caused the session to leave `Dormant`. Legacy form: no
     /// explicit participant id (the coarse tag only).
@@ -6431,6 +7100,65 @@ impl SessionEvent {
         Self::DispatcherRestarted(SessionDispatcherRestartedEvent {
             campaign_id: campaign_id.into().into_bytes(),
             restart_seq,
+            timestamp,
+        })
+    }
+
+    /// A session-silence incident (HD-AREQ2, `specs/Halt-Discovery.md` §
+    /// "Session silence detection").
+    #[allow(clippy::too_many_arguments)]
+    pub fn proxy_silence(
+        incident_id: impl Into<String>,
+        state: impl Into<String>,
+        class: impl Into<String>,
+        exchange_id: impl Into<String>,
+        detail: impl Into<String>,
+        linked_intervention_id: impl Into<String>,
+        silent_ms: u64,
+        threshold_ms: u64,
+        unattended: bool,
+        timestamp: u64,
+    ) -> Self {
+        Self::ProxySilence(SessionProxySilenceEvent {
+            incident_id: incident_id.into().into_bytes(),
+            state: state.into().into_bytes(),
+            class: class.into().into_bytes(),
+            exchange_id: exchange_id.into().into_bytes(),
+            detail: detail.into().into_bytes(),
+            linked_intervention_id: linked_intervention_id.into().into_bytes(),
+            silent_ms,
+            threshold_ms,
+            unattended,
+            timestamp,
+        })
+    }
+
+    /// An investigating agent's verdict on a silent session (HD-AREQ3,
+    /// `specs/Halt-Discovery.md` § "Investigation of silent sessions").
+    ///
+    /// The caller has already validated every field against its closed
+    /// vocabulary; this constructor only moves the bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn investigation_verdict(
+        incident_id: impl Into<String>,
+        verdict: impl Into<String>,
+        mechanism: impl Into<String>,
+        detector: impl Into<String>,
+        missing_evidence: impl Into<String>,
+        issue: impl Into<String>,
+        investigation_session_id: impl Into<String>,
+        duration_ms: u64,
+        timestamp: u64,
+    ) -> Self {
+        Self::InvestigationVerdict(SessionInvestigationVerdictEvent {
+            incident_id: incident_id.into().into_bytes(),
+            verdict: verdict.into().into_bytes(),
+            mechanism: mechanism.into().into_bytes(),
+            detector: detector.into().into_bytes(),
+            missing_evidence: missing_evidence.into().into_bytes(),
+            issue: issue.into().into_bytes(),
+            investigation_session_id: investigation_session_id.into().into_bytes(),
+            duration_ms,
             timestamp,
         })
     }
@@ -6657,6 +7385,14 @@ pub struct Executor {
     /// [`ExecutorCapabilities`] for why an unknown capability is *absent*
     /// here instead.
     pub capabilities: ExecutorCapabilities,
+
+    /// Whether the account this executor runs agent sessions as can become
+    /// root (Executor-Enrollment.md §3.1.1, the `session.root_access`
+    /// feature): an informational exposure label that no placement rule
+    /// reads. `access` is `"unknown"` when the executor does not report it
+    /// (one that predates the label, or a row with no advertised features).
+    #[serde(rename = "sessionRoot", default)]
+    pub session_root: ah_domain_types::executor_features::session_root::SessionRootReport,
 }
 
 /// What an agent matches an executor against before choosing it as a target.
@@ -10720,10 +11456,116 @@ pub struct IssuedTokenCapability {
     pub recommended: bool,
 }
 
+/// How an onboarding method obtains a credential
+/// (`specs/Account-Onboarding.md` §"The descriptor extension").
+///
+/// A kind this build does not know deserializes as
+/// [`OnboardingMethodKind::Unsupported`], so an older client renders "not
+/// supported by this version" rather than failing to parse the descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum OnboardingMethodKind {
+    /// Paste a dashboard-minted API key (plus any companion fields).
+    ApiKey,
+    /// Paste a long-lived token minted by the provider's tool
+    /// (Claude `setup-token`).
+    SetupToken,
+    /// An OAuth device-authorization grant (RFC 8628).
+    OauthDevice,
+    /// The agent's own CLI login (`codex login`, `gemini` OAuth).
+    CliLogin,
+    /// A browser sign-in captured into the Agent Browser Profile.
+    BrowserSession,
+    /// A method kind this build does not recognize.
+    #[serde(other)]
+    Unsupported,
+}
+
+/// The credential kind an onboarding method produces. Mirrors
+/// `ah_credentials::CredentialKind` (same kebab-case spelling); the contract
+/// crate does not depend on `ah-credentials`, so the server maps between them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum OnboardingCredentialKind {
+    /// A static, non-expiring API key.
+    StaticKey,
+    /// A long-lived issued token (setup-token, `CURSOR_API_KEY`, a reusable
+    /// OAuth refresh token).
+    LongLivedIssuedToken,
+    /// A rotating OAuth token; one live holder per login.
+    RotatingToken,
+    /// A browser cookie session.
+    BrowserSession,
+}
+
+/// Where a sealed credential lives. Derived from the credential kind
+/// (`ah_credentials::CredentialKind::scope`), never chosen independently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum OnboardingCustody {
+    /// One vault object for the whole fleet.
+    Shared,
+    /// One vault object per executor; never applied onto another executor.
+    ExecutorScoped,
+}
+
+/// One input an onboarding method collects.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct OnboardingField {
+    /// Stable field name, sent back in the submission (`api_key`, `group_id`).
+    pub name: String,
+    /// Human label.
+    pub label: String,
+    /// Whether the submission must carry a non-blank value.
+    pub required: bool,
+    /// Whether the value is a secret: read without echo, never rendered,
+    /// logged or returned.
+    pub secret: bool,
+    /// Optional client-side sanity pattern. Advisory only: the probe is the
+    /// real check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
+    /// Where the user finds this value on the provider's dashboard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub help_url: Option<String>,
+}
+
+/// One way to add an account for a provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct OnboardingMethod {
+    /// How the credential is obtained.
+    pub kind: OnboardingMethodKind,
+    /// The credential kind this method produces.
+    pub credential_kind: OnboardingCredentialKind,
+    /// Where the credential is sealed; derived from `credential_kind`.
+    pub custody: OnboardingCustody,
+    /// Whether front ends default to this method. Exactly one per provider.
+    #[serde(default)]
+    pub preferred: bool,
+    /// What the provider's dashboard calls the credential.
+    pub label: String,
+    /// The page that mints the credential; the target of re-mint and upgrade
+    /// guidance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub help_url: Option<String>,
+    /// The inputs to collect, in display order. Empty for flow-driven methods
+    /// (`cli_login`, `browser_session`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<OnboardingField>,
+}
+
 /// Per-provider login capabilities that drive the Add-account consent UX.
 ///
 /// `GET /api/v1/login-capabilities/{provider}`. See
-/// `specs/Hard-Credential-Enrollment-and-Transfer.md` §1.2.
+/// `specs/Hard-Credential-Enrollment-and-Transfer.md` §1.2, and
+/// `specs/Account-Onboarding.md` for `onboardingMethods`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
@@ -10744,6 +11586,165 @@ pub struct LoginCapabilitiesResponse {
     pub notice: Option<String>,
     /// The autonomy level applied when "keep signed in" is checked.
     pub default_autonomy: LoginAutonomy,
+    /// The ways to add an account, most preferred first. Absent from an older
+    /// server; a client reads absence as an empty list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub onboarding_methods: Vec<OnboardingMethod>,
+}
+
+/// One provider an account can be added for, as the Add-account picker lists
+/// it (`GET /api/v1/login-capabilities`; `specs/Account-Onboarding.md` OB6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct LoginProviderSummary {
+    /// The canonical provider key (`claude`, `minimax`, …).
+    pub provider: String,
+    /// Human display name.
+    pub display_name: String,
+    /// The kind of the provider's preferred onboarding method.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_method: Option<OnboardingMethodKind>,
+}
+
+/// `GET /api/v1/login-capabilities`: every provider the server can onboard,
+/// in catalog order, so no front end hard-codes the list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct LoginProvidersResponse {
+    /// The providers.
+    pub providers: Vec<LoginProviderSummary>,
+}
+
+/// `POST /api/v1/accounts`: add an account with a key-shaped onboarding method
+/// (`specs/Account-Onboarding.md` §"REST: key submission", milestone OB5).
+///
+/// `fields` carries the method's declared fields by name, the secret ones
+/// included. The server never echoes, logs or returns a field value, and the
+/// `Debug` form of this type prints field names only.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CreateAccountRequest {
+    /// The provider (`kimi`, `kimi-platform`, `zai`, `minimax`; aliases as the
+    /// descriptor accepts).
+    pub provider: String,
+    /// The method (`api_key`, or `setup_token` for Claude); the provider's
+    /// preferred one when absent. `setup_token` stores a token pasted into the
+    /// `token` field and never starts the provider CLI: a request without a
+    /// token answers 400 and names `ah accounts add`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    /// The account label; the provider key when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// The method's fields by name (`api_key`, `group_id`, `token`).
+    #[serde(default)]
+    pub fields: std::collections::BTreeMap<String, String>,
+    /// Whether to check the key with the provider before storing it (default
+    /// true; false stores it unverified).
+    #[serde(default = "default_true")]
+    pub probe: bool,
+    /// Whether a different key already stored under the label may be replaced.
+    #[serde(default)]
+    pub replace: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl std::fmt::Debug for CreateAccountRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateAccountRequest")
+            .field("provider", &self.provider)
+            .field("method", &self.method)
+            .field("label", &self.label)
+            .field("fields", &self.fields.keys().collect::<Vec<_>>())
+            .field("probe", &self.probe)
+            .field("replace", &self.replace)
+            .finish()
+    }
+}
+
+/// How the submitted key was checked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum AccountProbeView {
+    /// The provider accepted the key.
+    Verified {
+        /// Limit windows the check read.
+        windows: usize,
+        /// Whether any of them carries a known reading.
+        #[serde(rename = "limitsKnown")]
+        limits_known: bool,
+    },
+    /// Stored without a check; the first use verifies it.
+    Unverified,
+    /// The same key was already stored under the label; nothing changed.
+    Unchanged,
+}
+
+/// `POST /api/v1/accounts` response. It never contains a field value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CreateAccountResponse {
+    /// The account label.
+    pub label: String,
+    /// The canonical provider key.
+    pub provider: String,
+    /// The registry id (`opencode:<label>` for a key, `claude:<label>` for a
+    /// setup token).
+    pub account_id: String,
+    /// The method used (`api_key` or `setup_token`).
+    pub method: String,
+    /// The credential kind stored (`static-key`, or `long-lived-issued-token`
+    /// for a setup token).
+    pub credential_kind: String,
+    /// How the key was checked.
+    pub probe: AccountProbeView,
+    /// Whether anything was written.
+    pub changed: bool,
+}
+
+impl OnboardingMethodKind {
+    /// The wire spelling (`api_key`, …); `unsupported` for an unknown kind.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OnboardingMethodKind::ApiKey => "api_key",
+            OnboardingMethodKind::SetupToken => "setup_token",
+            OnboardingMethodKind::OauthDevice => "oauth_device",
+            OnboardingMethodKind::CliLogin => "cli_login",
+            OnboardingMethodKind::BrowserSession => "browser_session",
+            OnboardingMethodKind::Unsupported => "unsupported",
+        }
+    }
+}
+
+impl LoginCapabilitiesResponse {
+    /// The method a front end uses: the one `wanted` names (the wire spelling
+    /// or its kebab form, `api-key`), else the preferred one, else the first.
+    /// `None` when nothing matches. One rule for the CLI and the WebUI
+    /// (`specs/Account-Onboarding.md`).
+    pub fn onboarding_method(&self, wanted: Option<&str>) -> Option<&OnboardingMethod> {
+        match wanted {
+            Some(wanted) => {
+                let wanted = wanted.trim().replace('-', "_");
+                self.onboarding_methods.iter().find(|method| {
+                    method.kind != OnboardingMethodKind::Unsupported
+                        && method.kind.as_str() == wanted
+                })
+            }
+            None => self
+                .onboarding_methods
+                .iter()
+                .find(|method| method.preferred)
+                .or(self.onboarding_methods.first()),
+        }
+    }
 }
 
 /// Links for login request resources.
@@ -11611,7 +12612,8 @@ pub struct SubSessionLaunchEnvelope {
     /// the command — and the daemon database holding its notification queue.
     ///
     /// A sub-session's launcher hands it on as the supervisor channel
-    /// (`AH_SUPERVISOR_SESSION_ID` / `AH_SUPERVISOR_DAEMON_DB_PATH`,
+    /// (`AH_NOTIFY_SESSION_ID`, with its deprecated alias
+    /// `AH_SUPERVISOR_SESSION_ID`, and `AH_SUPERVISOR_DAEMON_DB_PATH`,
     /// `specs/Agent-Notification-Channel.md` § "Whose queue a producer
     /// publishes to"), so a finding a sub-session confirms mid-run reaches the
     /// agent waiting on the command rather than the sub-session's own recording
@@ -11636,9 +12638,13 @@ pub struct SubSessionSupervisor {
 }
 
 impl SubSessionSupervisor {
-    /// The variable naming the supervising session (`ah-cli`'s
+    /// The variable naming the notification recipient (`ah-cli`'s
+    /// `session_progress::ENV_NOTIFY_SESSION_ID`).
+    pub const SESSION_ENV: &'static str = "AH_NOTIFY_SESSION_ID";
+    /// Its deprecated alias, exported beside it with the same value for
+    /// launchers that predate the split (`ah-cli`'s
     /// `session_progress::ENV_SUPERVISOR_SESSION_ID`).
-    pub const SESSION_ENV: &'static str = "AH_SUPERVISOR_SESSION_ID";
+    pub const LEGACY_SESSION_ENV: &'static str = "AH_SUPERVISOR_SESSION_ID";
     /// The variable naming its daemon database (`ah-cli`'s
     /// `session_progress::ENV_SUPERVISOR_DAEMON_DB_PATH`).
     pub const DATABASE_ENV: &'static str = "AH_SUPERVISOR_DAEMON_DB_PATH";
@@ -11646,7 +12652,13 @@ impl SubSessionSupervisor {
     /// The environment a sub-session's launcher is started with.
     #[must_use]
     pub fn launcher_env(&self) -> Vec<(String, String)> {
-        let mut env = vec![(Self::SESSION_ENV.to_string(), self.session_id.clone())];
+        let mut env = vec![
+            (Self::SESSION_ENV.to_string(), self.session_id.clone()),
+            (
+                Self::LEGACY_SESSION_ENV.to_string(),
+                self.session_id.clone(),
+            ),
+        ];
         if let Some(database) = &self.database {
             env.push((Self::DATABASE_ENV.to_string(), database.clone()));
         }
@@ -12195,6 +13207,10 @@ pub struct ListSessionFsSnapshotsResponse {
     /// Aggregated disk footprint across the returned snapshots.
     #[serde(default)]
     pub footprint: SessionSnapshotFootprint,
+    /// The session runs with filesystem snapshots disabled
+    /// (`--fs-snapshots disable`), so it takes none: what an empty list means.
+    #[serde(default)]
+    pub snapshots_disabled: bool,
 }
 
 /// Request body for `POST /api/v1/sessions/{id}/fs-snapshots/reclaim`.
@@ -13416,7 +14432,7 @@ pub struct EditorStashResponse {
 }
 
 /// Query parameters for `GET /api/v1/sessions/{id}/files`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ListSessionFilesQuery {
@@ -13439,7 +14455,7 @@ pub struct ListSessionFilesQuery {
 }
 
 /// Query parameters for session file metadata, content, and per-path diff endpoints.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SessionFileQuery {
@@ -13449,7 +14465,7 @@ pub struct SessionFileQuery {
 }
 
 /// Query parameters for `GET /api/v1/sessions/{id}/diff/{path}`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SessionFileDiffQuery {
@@ -13799,6 +14815,48 @@ mod participant_tests {
             ParticipantState::Active,
             "owner is always retained"
         );
+    }
+
+    #[test]
+    fn the_owner_is_always_in_the_roster_even_when_never_recorded() {
+        // A session nobody co-drove records no participant event at all.
+        let roster = SessionRoster::from_events(&[]).with_owner();
+        assert_eq!(roster.participants.len(), 1);
+        assert_eq!(roster.participants[0].participant, owner());
+        assert_eq!(roster.participants[0].state, ParticipantState::Active);
+
+        // An owner the events never named goes first.
+        let alice = collaborator("alice");
+        let roster = SessionRoster::from_events(&[SessionEvent::participant(
+            &alice,
+            ParticipantTransition::Joined,
+            1,
+        )])
+        .with_owner();
+        assert_eq!(
+            roster
+                .participants
+                .iter()
+                .map(|e| e.participant.participant_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["owner", "alice"]
+        );
+
+        // A recorded owner is kept as recorded, not duplicated.
+        let stream = vec![
+            SessionEvent::participant(&alice, ParticipantTransition::Joined, 1),
+            SessionEvent::participant(&owner(), ParticipantTransition::Idle, 2),
+        ];
+        let recorded = SessionRoster::from_events(&stream);
+        assert_eq!(recorded.clone().with_owner(), recorded);
+    }
+
+    #[test]
+    fn a_participants_response_without_attachments_still_reads() {
+        let response: SessionParticipantsResponse =
+            serde_json::from_value(serde_json::json!({"session_id": "s", "participants": []}))
+                .unwrap();
+        assert!(response.attachments.is_empty());
     }
 
     #[test]
@@ -15058,6 +16116,7 @@ mod tests {
         assert_eq!(
             envelope.supervisor.as_ref().map(SubSessionSupervisor::launcher_env),
             Some(vec![
+                ("AH_NOTIFY_SESSION_ID".to_string(), "ses_parent".to_string()),
                 (
                     "AH_SUPERVISOR_SESSION_ID".to_string(),
                     "ses_parent".to_string()
@@ -15072,6 +16131,6 @@ mod tests {
             session_id: "ses_parent".into(),
             database: None,
         };
-        assert_eq!(bare.launcher_env().len(), 1);
+        assert_eq!(bare.launcher_env().len(), 2);
     }
 }

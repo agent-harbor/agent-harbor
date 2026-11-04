@@ -24,6 +24,8 @@ import type {
   CreateTaskRequest,
   ExtrasRequest,
   ExtraEnablementEntry,
+  FleetServer,
+  SessionOrigin,
 } from '../lib/api';
 import { apiClient } from '../lib/api';
 import { useFocus } from './FocusContext';
@@ -31,6 +33,7 @@ import { useDraftPromptAutoSave } from '../components/task-feed/draft/useDraftPr
 import type { AgentSelection } from '../components/task-feed/draft/ModelMultiSelect';
 import type {
   LaunchExtraOption,
+  LaunchFleetSource,
   LaunchOptions,
 } from '../components/task-feed/draft/LaunchOptionsModal';
 import { SpecSuggestionsVM } from '~/viewmodel/spec-suggestions-vm';
@@ -43,6 +46,7 @@ import {
   countAgents,
   selectionsToAgents,
   toRepository,
+  type DraftFleetTarget,
   type DraftRepository,
 } from '../components/task-feed/draft/draftCardUtils';
 import type { SaveStatusType } from '../components/task-feed/draft/SaveStatus';
@@ -91,6 +95,18 @@ interface DraftContextValue {
    * fetch resolves (or when none are session-affecting).
    */
   availableExtras: () => LaunchExtraOption[];
+  /**
+   * The local daemon's connected servers, the fleet targets a launch may name
+   * (Self-Hosted-Fleet M14); empty when this machine is the only target.
+   */
+  fleetServers: () => FleetServer[];
+  /**
+   * The sessions launched on the fleet from this page, with where each runs
+   * (server and executor), newest first.
+   */
+  fleetLaunches: () => SessionOrigin[];
+  /** Record sessions just launched on the fleet. */
+  recordFleetLaunches: (origins: SessionOrigin[]) => void;
   setInitialDrafts: (drafts: DraftTask[] | undefined) => void;
   requestDraftsRefresh: () => void;
   handleDraftTaskCreated: (draft: DraftTask, taskId: string) => Promise<void>;
@@ -102,7 +118,7 @@ interface DraftContextValue {
   createTaskFromDraft: (
     draftId: string,
     taskData: CreateTaskRequest,
-  ) => Promise<{ session_ids: string[] } | null>;
+  ) => Promise<{ session_ids: string[]; origins?: SessionOrigin[] } | null>;
   removeDraft: (id: string) => Promise<boolean>;
   updateDraft: (id: string, updates: Partial<DraftUpdate>) => Promise<boolean>;
   onDraftChanged?: () => void; // Callback for components to refetch after changes
@@ -186,6 +202,25 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
     }
   });
   const availableExtras = (): LaunchExtraOption[] => offeredExtras() ?? [];
+  // Self-Hosted-Fleet M14: the connected servers (client-only). A server
+  // connected to no other answers an empty list; an older one a 404, which
+  // reads the same: this machine is the only target.
+  const [connectedServers] = createResource(async () => {
+    if (isServer) {
+      return [] as FleetServer[];
+    }
+    try {
+      return (await apiClient.listFleetServers()).servers ?? [];
+    } catch {
+      return [] as FleetServer[];
+    }
+  });
+  const fleetServers = (): FleetServer[] => connectedServers() ?? [];
+  const [fleetLaunches, setFleetLaunches] = createSignal<SessionOrigin[]>([]);
+  const recordFleetLaunches = (origins: SessionOrigin[]) => {
+    if (origins.length === 0) return;
+    setFleetLaunches(previous => [...origins, ...previous]);
+  };
   let draftCallbacks: {
     onTaskCreated?: (taskId: string) => void;
     onDraftRemoved?: (draftId: string) => void;
@@ -335,7 +370,7 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
   const createTaskFromDraft = async (
     draftId: string,
     taskData: CreateTaskRequest,
-  ): Promise<{ session_ids: string[] } | null> => {
+  ): Promise<{ session_ids: string[]; origins?: SessionOrigin[] } | null> => {
     const storeInstance = await initializeStore();
     if (!storeInstance) return null;
 
@@ -370,6 +405,9 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
     error,
     drafts,
     availableExtras,
+    fleetServers,
+    fleetLaunches,
+    recordFleetLaunches,
     setInitialDrafts,
     requestDraftsRefresh,
     handleDraftTaskCreated,
@@ -412,6 +450,8 @@ export type DraftCardState = {
   removeDraft: () => Promise<void>;
   /** Session-affecting Extras offered as per-task toggles in the launch dialog. */
   launchExtras: () => LaunchExtraOption[];
+  /** The fleet targets the launch dialog offers (Self-Hosted-Fleet M14). */
+  launchFleet: () => LaunchFleetSource | undefined;
   /**
    * Applies the launch dialog: stashes the per-task Extras request the dialog
    * assembled (EX13/EX17) then submits, so the created task's `CreateTaskRequest`
@@ -428,6 +468,8 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
   const {
     drafts,
     availableExtras,
+    fleetServers,
+    recordFleetLaunches,
     updateDraft,
     removeDraft,
     createTaskFromDraft,
@@ -442,6 +484,18 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
   const [pendingLaunchExtras, setPendingLaunchExtras] = createSignal<ExtrasRequest | undefined>(
     undefined,
   );
+  // The fleet target chosen in the launch dialog (Self-Hosted-Fleet M14).
+  const [pendingLaunchFleet, setPendingLaunchFleet] = createSignal<DraftFleetTarget | undefined>(
+    undefined,
+  );
+  const launchFleet = createMemo((): LaunchFleetSource | undefined => {
+    const servers = fleetServers();
+    if (servers.length === 0) return undefined;
+    return {
+      servers,
+      loadExecutors: async server => (await apiClient.listFleetServerExecutors(server)).items ?? [],
+    };
+  });
   let textareaRef: HTMLTextAreaElement | undefined;
 
   const draft = createMemo(() => getDraft());
@@ -527,6 +581,7 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
         throw new Error('No repository selected');
       }
       const launchExtras = pendingLaunchExtras();
+      const fleet = pendingLaunchFleet();
       const taskData = buildDraftTaskRequest({
         prompt: autoSave.prompt(),
         repository,
@@ -535,6 +590,9 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
         // Per-task Extras from the launch dialog (EX13/EX17), threaded onto the
         // standard create request. buildDraftTaskRequest drops it when empty.
         ...(launchExtras !== undefined ? { extras: launchExtras } : {}),
+        // Self-Hosted-Fleet M14: the server (and executor or required
+        // features) the local daemon creates the task on.
+        ...(fleet !== undefined ? { fleet } : {}),
       });
 
       // Include selected spec file paths as context files
@@ -545,6 +603,20 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
 
       const response = await createTaskFromDraft(draft().id, taskData);
       if (response) {
+        if (fleet !== undefined) {
+          // Where each session runs, as the daemon reports it; the chosen
+          // target when an older daemon reports nothing.
+          const origins =
+            response.origins && response.origins.length > 0
+              ? response.origins
+              : response.session_ids.map(sessionId => ({
+                  sessionId,
+                  server: fleet.server,
+                  ...(fleet.executor ? { executorId: fleet.executor } : {}),
+                }));
+          recordFleetLaunches(origins);
+          setPendingLaunchFleet(undefined);
+        }
         await Promise.all(response.session_ids.map(id => handleDraftTaskCreated(draft(), id)));
       }
     } catch (error) {
@@ -561,6 +633,15 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
    */
   const applyLaunchOptions = (options: LaunchOptions) => {
     setPendingLaunchExtras(options.extras);
+    setPendingLaunchFleet(
+      options.fleetServer
+        ? {
+            server: options.fleetServer,
+            ...(options.fleetExecutor ? { executor: options.fleetExecutor } : {}),
+            requires: options.fleetRequires,
+          }
+        : undefined,
+    );
     void submit();
   };
 
@@ -710,6 +791,7 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
     submit,
     removeDraft: remove,
     launchExtras: availableExtras,
+    launchFleet,
     applyLaunchOptions,
     specSuggestionsProps,
   };

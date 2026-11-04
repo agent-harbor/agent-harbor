@@ -9,7 +9,6 @@ use ah_tui::{
     agent_session_loop::build_agent_activity_view_model,
     session_viewer_deps::{AgentSessionDependencies, AgentSessionUiMode},
     theme::Theme,
-    view_model::session_viewer_model::{GutterConfig, GutterPosition},
     view_model::task_execution::AgentActivityRow,
     viewer::ViewerConfig,
 };
@@ -22,10 +21,6 @@ fn agent_activity_dependencies_capture_activity_entries() {
         terminal_cols: 80,
         terminal_rows: 16,
         scrollback: 1000,
-        gutter: GutterConfig {
-            position: GutterPosition::Left,
-            show_line_numbers: false,
-        },
         is_replay_mode: false,
     };
     let activity = vec![
@@ -65,10 +60,6 @@ fn build_activity_view_model_respects_viewport_rows() {
         terminal_cols: 100,
         terminal_rows: 18,
         scrollback: 2000,
-        gutter: GutterConfig {
-            position: GutterPosition::Left,
-            show_line_numbers: true,
-        },
         is_replay_mode: false,
     };
     let vm = build_agent_activity_view_model(

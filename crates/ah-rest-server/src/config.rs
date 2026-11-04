@@ -245,6 +245,21 @@ pub struct PlatformConfig {
     /// mean "nobody may ever enroll" — a config default that fails closed in a
     /// way no operator asked for is a worse bug than one that fails open.
     pub self_enroll_mints_per_minute: Option<u32>,
+
+    /// The maximum lifetime of a session instance, in seconds
+    /// (Executor-Enrollment §3.1.1, K2, decision D5). A per-session VM's
+    /// `session_instance` lease ends at its start plus this, its
+    /// session-scoped SVID never outlives that deadline, and the reaper
+    /// terminates the lease and revokes the session's SVIDs past it. `None` ⇒
+    /// [`ah_local_db::DEFAULT_MAX_SESSION_LIFETIME_SECS`] (24 hours). TOML
+    /// `max_session_lifetime_secs`, environment `AH_MAX_SESSION_LIFETIME_SECS`
+    /// (the NixOS fleet-hub module's `maxSessionLifetime`).
+    ///
+    /// An `Option` for the reason [`Self::self_enroll_mints_per_minute`] is
+    /// one: a derived `0` would end every session at its start. A setting
+    /// above [`ah_local_db::MAX_SESSION_LIFETIME_CEILING_SECS`] (366 days) is
+    /// capped there ([`Self::max_session_lifetime_secs()`]).
+    pub max_session_lifetime_secs: Option<u64>,
 }
 
 /// Whether an environment flag spells "on".
@@ -305,6 +320,24 @@ impl PlatformConfig {
         {
             self.self_enroll_mints_per_minute = Some(budget);
         }
+        if let Ok(value) = std::env::var(MAX_SESSION_LIFETIME_ENV) {
+            match parse_max_session_lifetime(&value) {
+                Some(secs) => {
+                    if secs > ah_local_db::MAX_SESSION_LIFETIME_CEILING_SECS {
+                        tracing::warn!(
+                            value = secs,
+                            ceiling = ah_local_db::MAX_SESSION_LIFETIME_CEILING_SECS,
+                            "{MAX_SESSION_LIFETIME_ENV} is above the ceiling; capping it there"
+                        );
+                    }
+                    self.max_session_lifetime_secs = Some(secs);
+                }
+                None => tracing::warn!(
+                    value = %value,
+                    "{MAX_SESSION_LIFETIME_ENV} is not a positive number of seconds; ignoring it"
+                ),
+            }
+        }
     }
 
     /// The effective per-user self-enrollment mint budget.
@@ -312,6 +345,27 @@ impl PlatformConfig {
         self.self_enroll_mints_per_minute
             .unwrap_or(DEFAULT_SELF_ENROLL_MINTS_PER_MINUTE)
     }
+
+    /// The effective maximum session lifetime in seconds
+    /// ([`Self::max_session_lifetime_secs`]; 24 hours by default). A
+    /// configured `0` is not a lifetime and reads as the default, and a
+    /// setting above [`ah_local_db::MAX_SESSION_LIFETIME_CEILING_SECS`] (366
+    /// days) is capped there, so no setting turns the deadline off or pushes
+    /// it past what the reaper can read back.
+    pub fn max_session_lifetime_secs(&self) -> u64 {
+        self.max_session_lifetime_secs
+            .filter(|secs| *secs > 0)
+            .map(|secs| secs.min(ah_local_db::MAX_SESSION_LIFETIME_CEILING_SECS))
+            .unwrap_or(ah_local_db::DEFAULT_MAX_SESSION_LIFETIME_SECS)
+    }
+}
+
+/// The environment override of [`PlatformConfig::max_session_lifetime_secs`].
+pub const MAX_SESSION_LIFETIME_ENV: &str = "AH_MAX_SESSION_LIFETIME_SECS";
+
+/// Parse a maximum session lifetime: a positive whole number of seconds.
+pub fn parse_max_session_lifetime(value: &str) -> Option<u64> {
+    value.trim().parse::<u64>().ok().filter(|secs| *secs > 0)
 }
 
 /// Environment keys that can carry a legacy migration/owner credential and are
@@ -506,6 +560,15 @@ pub struct ServerConfig {
     /// memory only (`crate::data_access::step_up::StepUpFactorStore`).
     pub step_up_factors_path: Option<PathBuf>,
 
+    /// The owner-only file that holds the hash of the WebUI sign-in password
+    /// (Self-Hosted-Fleet §3.9, step 2a; `crate::webui_password`). `None`: no
+    /// password can be set, so password sign-in is refused.
+    pub webui_password_path: Option<PathBuf>,
+
+    /// The WebUI sign-in mode, relying party and passkey file (Self-Hosted-Fleet
+    /// §3.9, step 2b; `crate::webui_passkey`). The default is the password alone.
+    pub webui_sign_in: crate::webui_passkey::WebuiSignInConfig,
+
     /// SDS10: where the endpoint brokers resolve an endpoint's credential
     /// reference (`vault:<name>`). `None` uses the vault beside
     /// [`ServerConfig::credential_registry`], unlocked with
@@ -513,6 +576,16 @@ pub struct ServerConfig {
     /// (`crate::endpoint_brokers::VaultEndpointCredentials`); without either,
     /// a launch granted an endpoint fails.
     pub endpoint_credentials: Option<crate::endpoint_brokers::SharedEndpointCredentials>,
+    /// Where each session's configured LLM credential is kept at rest
+    /// ([`crate::session_credentials`]). `None` uses the vault of the
+    /// daemon's credential registry (`credential_registry`), when it has one.
+    pub session_credentials: Option<crate::session_credentials::SharedSessionCredentials>,
+
+    /// SDS9: the helper process that reads the Apple Messages store for its
+    /// history adapter (`ah history read-apple-messages`; the daemon never
+    /// opens that foreign database itself). `None` refuses an Apple Messages
+    /// account; the `ah` daemon names its own binary.
+    pub history_store_reader: Option<ah_history_adapters::apple_messages::HelperCommand>,
 
     /// SDS10: how long an endpoint's dynamic operation waits for a human on
     /// the Approval Bus before it is refused.
@@ -531,6 +604,18 @@ pub struct ServerConfig {
     /// containing `recording.ahr` (PTY output) and `events.ahr` (session events).
     /// When `None`, AHR event writing is disabled.
     pub recordings_dir: Option<PathBuf>,
+
+    /// Index recordings into the session index as they are uploaded
+    /// (`specs/Fleet-Session-Archive.md` §4): each append of a live session
+    /// adds its events, and each finalize rebuilds the session's entry. The
+    /// index is sealed under the chat history master key, so this is on only
+    /// where the server's key storage is configured: the daemon (`ah server
+    /// start`) and the standalone `ah-rest-server` turn it on, and a server
+    /// built from [`ServerConfig::default`] (tests, embeds) does not, so an
+    /// upload never provisions a key in an OS credential store as a side
+    /// effect. Without it the index still covers every recorded session: a
+    /// search first indexes the sessions whose entry is missing or stale.
+    pub index_recordings_on_upload: bool,
 
     /// The credential registry whose accounts `/api/v1/account-limits` lists
     /// (`specs/Account-Limits-Dashboard.md` § REST API). Only its account
@@ -562,6 +647,24 @@ pub struct ServerConfig {
     /// [`Self::account_limits_manual_refresh`]. Empty by default: a server
     /// synchronizes with no one and serves no `sync_status`.
     pub account_limits_sync: crate::account_limits::sync::SyncStatusHandle,
+
+    /// The device daemon's read-through relay of the account limits reads to
+    /// its hub (milestone AL40, [`crate::account_limits::relay`]): with it,
+    /// `GET /api/v1/account-limits*` answer the hub's view, or the marked
+    /// local copy, `local_only` while no `sync-server` is configured. `None`
+    /// by default: a server (the hub itself) serves its own store, marked
+    /// `hub`.
+    pub account_limits_hub: Option<crate::account_limits::relay::HubRelaySetup>,
+
+    /// The device daemon's connections to its `[servers.<name>]` entries
+    /// (Self-Hosted-Fleet M14): `GET /api/v1/fleet/servers`,
+    /// `GET /api/v1/fleet/servers/{name}/executors`, and a task labelled
+    /// `agentHarbor.server` created on that server, are served through what
+    /// the daemon runtime installs here once its connection pool runs. A
+    /// shared handle, like [`Self::account_limits_manual_refresh`]. Empty by
+    /// default: a server connected to no other lists none and refuses a task
+    /// that names one.
+    pub fleet_upstream: crate::fleet_upstream::FleetUpstreamSlot,
 
     /// The device daemon's breakage-report outbox (milestone BI5b,
     /// `specs/Breakage-Ingestion-API.md` § Architecture): the routes
@@ -983,6 +1086,15 @@ pub struct ServerConfig {
     pub operation_dispatch_probe:
         Option<std::sync::Arc<dyn crate::task_operations::OperationDispatchProbe>>,
 
+    /// Test-support seam into a workflow run's step
+    /// ([`crate::workflow_run::WorkflowRunProbe`]): between a step's decision
+    /// and its commit, between the commit and its effects, and after an
+    /// effect before the next step folds it. `None` outside the tests of the
+    /// races a run's steps must survive.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub workflow_run_probe: Option<std::sync::Arc<dyn crate::workflow_run::WorkflowRunProbe>>,
+
     /// Test-support seam into a feedback answer's window between the
     /// handler's checks and the store's write
     /// ([`crate::handlers::feedback::FeedbackRespondProbe`]). `None` outside
@@ -1160,14 +1272,21 @@ impl Default for ServerConfig {
             chat_history_key_storage: ah_local_db::ChatHistoryKeyStorage::default(),
             data_access_policy: Default::default(),
             endpoint_credentials: None,
+            session_credentials: None,
+            history_store_reader: None,
             endpoint_approval_timeout: crate::endpoint_brokers::DEFAULT_APPROVAL_TIMEOUT,
             step_up_factors_path: None,
+            webui_password_path: None,
+            webui_sign_in: Default::default(),
             event_storage_policy: EventStoragePolicy::default(),
             recordings_dir: None,
+            index_recordings_on_upload: false,
             credential_registry: None,
             account_limits_device_id: None,
             account_limits_manual_refresh: Default::default(),
             account_limits_sync: Default::default(),
+            account_limits_hub: None,
+            fleet_upstream: Default::default(),
             breakage_reports: None,
             rendezvous_url: None,
             workspace_root: None,
@@ -1245,6 +1364,8 @@ impl Default for ServerConfig {
             recording_upload_tokens: None,
             #[cfg(feature = "test-support")]
             operation_dispatch_probe: None,
+            #[cfg(feature = "test-support")]
+            workflow_run_probe: None,
             #[cfg(feature = "test-support")]
             feedback_respond_probe: None,
         }
@@ -2086,6 +2207,9 @@ pub struct TomlPlatformConfig {
 
     /// Per-user self-enrollment mint budget (Fleet Connect M1).
     pub self_enroll_mints_per_minute: Option<u32>,
+
+    /// Maximum session-instance lifetime in seconds (K2, decision D5).
+    pub max_session_lifetime_secs: Option<u64>,
 }
 
 /// Rendezvous section of TOML config
@@ -2434,6 +2558,17 @@ impl ServerConfig {
             config.platform.self_enroll_mints_per_minute = Some(budget);
         }
 
+        if let Some(secs) = toml.platform.max_session_lifetime_secs {
+            if secs > ah_local_db::MAX_SESSION_LIFETIME_CEILING_SECS {
+                tracing::warn!(
+                    value = secs,
+                    ceiling = ah_local_db::MAX_SESSION_LIFETIME_CEILING_SECS,
+                    "platform.max_session_lifetime_secs is above the ceiling; capping it there"
+                );
+            }
+            config.platform.max_session_lifetime_secs = Some(secs);
+        }
+
         if let Some(enabled) = toml.platform.managed_executor_enabled {
             config.platform.managed_executor_enabled = enabled;
         }
@@ -2477,6 +2612,61 @@ pub enum ConfigError {
 #[cfg(test)]
 mod toml_tests {
     use super::*;
+
+    /// Executor-Enrollment §3.1.1, K2, decision D5 (K2b review): no
+    /// configured maximum session lifetime switches the deadline off. A
+    /// setting above the ceiling is capped at it, so the deadline a launch
+    /// derives from it still renders as a lease timestamp the reaper parses
+    /// back to the same instant; a lifetime within the ceiling, and the
+    /// default, are kept as they are.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_huge_max_session_lifetime_is_capped_and_its_deadline_stays_readable() {
+        let mut log = super::tests::TestLog::new(
+            "a_huge_max_session_lifetime_is_capped_and_its_deadline_stays_readable",
+        );
+        let now = chrono::Utc::now().timestamp();
+        for configured in [u64::MAX, i64::MAX as u64, 10_000 * 365 * 24 * 60 * 60] {
+            let config = PlatformConfig {
+                max_session_lifetime_secs: Some(configured),
+                ..Default::default()
+            };
+            let lifetime = config.max_session_lifetime_secs();
+            assert_eq!(
+                lifetime,
+                ah_local_db::MAX_SESSION_LIFETIME_CEILING_SECS,
+                "a configured {configured} s is capped"
+            );
+            let deadline = crate::handlers::vm_sessions::session_deadline_from(now, lifetime);
+            let stamp = ah_local_db::unix_to_lease_timestamp(deadline);
+            let parsed = chrono::DateTime::parse_from_rfc3339(&stamp)
+                .unwrap_or_else(|error| panic!("the reaper cannot read {stamp:?}: {error}"));
+            assert_eq!(parsed.timestamp(), deadline, "{stamp}");
+            log.record(&format!(
+                "configured {configured} s -> {lifetime} s, deadline {stamp}"
+            ));
+        }
+        for (configured, effective) in [
+            (Some(3_600), 3_600),
+            (
+                Some(ah_local_db::MAX_SESSION_LIFETIME_CEILING_SECS),
+                ah_local_db::MAX_SESSION_LIFETIME_CEILING_SECS,
+            ),
+            (Some(0), ah_local_db::DEFAULT_MAX_SESSION_LIFETIME_SECS),
+            (None, ah_local_db::DEFAULT_MAX_SESSION_LIFETIME_SECS),
+        ] {
+            let config = PlatformConfig {
+                max_session_lifetime_secs: configured,
+                ..Default::default()
+            };
+            assert_eq!(
+                config.max_session_lifetime_secs(),
+                effective,
+                "{configured:?}"
+            );
+        }
+        log.record("in-range, ceiling, zero and unset lifetimes read as expected");
+    }
 
     #[test]
     #[serial_test::parallel(env)]

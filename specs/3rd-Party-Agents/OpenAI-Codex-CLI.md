@@ -173,6 +173,9 @@ workspace-controlled expiry (~7–90d) — a shareable long-lived credential on 
 [credential-kind taxonomy](../Credential-Automation-Discovery.md) and
 [Agent-Subscription-Auth.md](../Agent-Subscription-Auth.md).
 
+How a running session's account can be switched, measured for every pinned version:
+[Codex.md § Credential switching](Codex.md#credential-switching).
+
 ### Agent Harbor Output Options Mapping
 
 Codex supports JSON output via the `--json` flag when using the `exec` subcommand.

@@ -28,6 +28,17 @@
 //!   they are multiplexed onto it, so no request opens a new TCP/TLS
 //!   connection.
 //!
+//! An entry may name further addresses of the same hub (`fallback_urls`,
+//! Self-Hosted-Fleet.md §3.10). Each connection attempt opens the stream at the
+//! first address that answers, in the order `url`, then the fallbacks. While a
+//! fallback serves, `url` is re-probed on the re-probe interval, and the pool
+//! reconnects there once it answers. The server stays online through that switch.
+//! Each address's connection establishment is capped at
+//! [`ServerPoolConfig::address_attempt_cap`] (OQ-SF2), so a dead address moves the
+//! walk on quickly. A connected address that is slow to answer is not moved past:
+//! its response headers may take until the connect deadline
+//! ([`ServerPoolConfig::connect_deadline`], OQ-SF3).
+//!
 //! When the connection drops the pool marks the server offline, publishes a
 //! presence change ([`PoolEvent::Presence`], [`UpstreamObserver::presence_changed`])
 //! and reconnects after an exponential, jittered, capped backoff
@@ -56,7 +67,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
-use ah_config_types::server::ServerEntry;
+use ah_config_types::server::{
+    AddressFailure, AddressSelector, DEFAULT_ADDRESS_ATTEMPT_CAP, DEFAULT_REPROBE_INTERVAL,
+    ServerEntry,
+};
 use ah_rest_client::event_stream::{EventStream, SseEvent, SseItem};
 use ah_rest_client::{
     AuthConfig, CredentialRenewal, HttpVersionPreference, PersistentTransport, RestClient,
@@ -204,6 +218,15 @@ pub struct ServerPoolConfig {
     /// How often [`ServerConnectionPool::watch_catalog_file`] re-reads the
     /// catalog file.
     pub catalog_poll_interval: Duration,
+    /// The budget of one walk over a server's addresses, from the first attempt
+    /// until an address answers (Self-Hosted-Fleet.md §3.10, OQ-SF3). Default 3 s.
+    pub connect_deadline: Duration,
+    /// The cap on connection establishment (name resolution, TCP, TLS) at one
+    /// address (OQ-SF2). It does not bound the wait for response headers, which
+    /// the connect deadline bounds. Default 1000 ms.
+    pub address_attempt_cap: Duration,
+    /// How long a fallback serves before `url` is re-probed (OQ-SF1). Default 60 s.
+    pub reprobe_interval: Duration,
 }
 
 impl Default for ServerPoolConfig {
@@ -218,6 +241,9 @@ impl Default for ServerPoolConfig {
             stream_path: DEFAULT_STREAM_PATH.to_string(),
             probe_path: DEFAULT_PROBE_PATH.to_string(),
             catalog_poll_interval: Duration::from_secs(5),
+            connect_deadline: Duration::from_secs(3),
+            address_attempt_cap: DEFAULT_ADDRESS_ATTEMPT_CAP,
+            reprobe_interval: DEFAULT_REPROBE_INTERVAL,
         }
     }
 }
@@ -352,6 +378,28 @@ pub enum FailureKind {
     Stalled,
     /// The health probe failed or timed out.
     ProbeFailed,
+    /// The connect deadline ran out before any address answered
+    /// (Self-Hosted-Fleet.md §3.10, "Typed outcome").
+    DeadlineExhausted,
+    /// Every address refused the connection before the deadline ran out.
+    AllAddressesRefused,
+}
+
+impl FailureKind {
+    /// Whether this failure means the connection that was serving failed at the
+    /// transport level, so the address order restarts at `url`
+    /// (Self-Hosted-Fleet.md §3.10, "Stickiness and re-probe"). A server's
+    /// answer (a credential refusal or another status) is not one.
+    fn ends_the_connection(self) -> bool {
+        matches!(
+            self,
+            FailureKind::Unreachable
+                | FailureKind::Protocol
+                | FailureKind::StreamEnded
+                | FailureKind::Stalled
+                | FailureKind::ProbeFailed
+        )
+    }
 }
 
 /// One server's connection as the pool reports it (the daemon's
@@ -388,6 +436,11 @@ pub struct ServerConnectionStatus {
     /// Delay of the pending retry, while offline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_retry_ms: Option<u64>,
+    /// Which of the entry's addresses serves the current connection: `0` is
+    /// `url`, `n` is the `n`-th `fallback_urls` entry. An index, not an
+    /// address, so it can be shown without revealing one.
+    #[serde(default)]
+    pub address_index: usize,
     /// How many times the server has come online since it was added.
     pub connects: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -410,6 +463,7 @@ impl ServerConnectionStatus {
             probe_rtt_ms: None,
             consecutive_failures: 0,
             next_retry_ms: None,
+            address_index: 0,
             connects: 0,
             last_failure: None,
             last_error: None,
@@ -642,6 +696,16 @@ impl ServerConnectionPool {
         servers.get(name).map(|slot| slot.status.clone())
     }
 
+    /// A handle that does not keep the pool alive: the background work layered
+    /// on the pool (Federated-Remote-Daemon M2's lifecycle sync and elevated
+    /// streams) holds one, so dropping the last [`ServerConnectionPool`] still
+    /// closes every connection.
+    pub fn downgrade(&self) -> WeakServerConnectionPool {
+        WeakServerConnectionPool {
+            inner: Arc::downgrade(&self.inner),
+        }
+    }
+
     /// Stop every connection and the catalog watch. The pool stays usable: a
     /// later [`Self::reconcile`] connects again.
     pub fn shutdown(&self) {
@@ -655,6 +719,20 @@ impl ServerConnectionPool {
         for task in self.inner.background.lock().expect("background lock").drain(..) {
             task.abort();
         }
+    }
+}
+
+/// A [`ServerConnectionPool`] handle that does not keep it alive
+/// ([`ServerConnectionPool::downgrade`]).
+#[derive(Clone)]
+pub struct WeakServerConnectionPool {
+    inner: Weak<PoolInner>,
+}
+
+impl WeakServerConnectionPool {
+    /// The pool, while any strong handle to it is left.
+    pub fn upgrade(&self) -> Option<ServerConnectionPool> {
+        self.inner.upgrade().map(|inner| ServerConnectionPool { inner })
     }
 }
 
@@ -750,7 +828,9 @@ fn preferred_version(url: &str) -> HttpVersionPreference {
 #[derive(Default)]
 struct ClientCache {
     target: Option<UpstreamTarget>,
-    clients: Vec<(HttpVersionPreference, RestClient)>,
+    /// One client per address index and transport version. Every one shares
+    /// the first client's renewal hook (see [`Self::client`]).
+    clients: Vec<(usize, HttpVersionPreference, RestClient)>,
 }
 
 impl ClientCache {
@@ -778,27 +858,37 @@ impl ClientCache {
         Ok(target)
     }
 
-    /// The pooled client speaking `version` to `target`.
+    /// The pooled client for the address at `index` (`address`), speaking
+    /// `version`.
     fn client(
         &mut self,
         target: &UpstreamTarget,
+        address: &str,
+        index: usize,
         config: &ServerPoolConfig,
         version: HttpVersionPreference,
     ) -> Result<RestClient, Ending> {
-        if let Some((_, client)) = self.clients.iter().find(|(v, _)| *v == version) {
+        if let Some((_, _, client)) =
+            self.clients.iter().find(|(i, v, _)| *i == index && *v == version)
+        {
             return Ok(client.clone());
         }
+        // The per-address cap is this client's connect timeout (OQ-SF2): it
+        // bounds connection establishment for this address and nothing after it.
         let transport = PersistentTransport {
             version,
+            connect_timeout: config.address_attempt_cap,
             ..config.transport.clone()
         };
         // Derive from an existing client when there is one: the clone shares
-        // its renewal hook and renewed credential.
+        // its renewal hook and renewed credential, and only its address changes.
+        let unresolved =
+            |err: RestClientError| Ending::new(FailureKind::Unresolved, describe_error(&err));
         let base = match self.clients.first() {
-            Some((_, client)) => client.clone(),
+            Some((_, _, client)) => client.with_base_url(address).map_err(unresolved)?,
             None => {
-                let client = RestClient::from_url(&target.url, target.auth.clone())
-                    .map_err(|err| Ending::new(FailureKind::Unresolved, describe_error(&err)))?;
+                let client =
+                    RestClient::from_url(address, target.auth.clone()).map_err(unresolved)?;
                 match target.renewal.clone() {
                     Some(renewal) => {
                         client.with_credential_renewal_due(renewal, target.renew_first)
@@ -807,12 +897,69 @@ impl ClientCache {
                 }
             }
         };
-        let client = base
-            .with_persistent_transport(&transport)
-            .map_err(|err| Ending::new(FailureKind::Unresolved, describe_error(&err)))?;
-        self.clients.push((version, client.clone()));
+        let client = base.with_persistent_transport(&transport).map_err(unresolved)?;
+        self.clients.push((index, version, client.clone()));
         Ok(client)
     }
+}
+
+/// The failure streak a server's connection is in, from its first failed
+/// attempt to the connection that ends it: what the pool logs about it
+/// (`specs/Auto-Daemonization.md` § AHR streaming upstream, "Logged events").
+#[derive(Default)]
+struct Outage {
+    /// When the first attempt of the streak failed; `None` outside a streak.
+    since: Option<std::time::Instant>,
+    /// The failed attempts and dropped connections of the streak.
+    failures: u32,
+}
+
+impl Outage {
+    fn failed(&mut self) {
+        self.since.get_or_insert_with(std::time::Instant::now);
+        self.failures = self.failures.saturating_add(1);
+    }
+
+    fn duration_ms(&self) -> u64 {
+        self.since.map_or(0, |since| since.elapsed().as_millis() as u64)
+    }
+}
+
+/// What one server's connection loop carries from attempt to attempt.
+struct AttemptState {
+    /// Resolved once per generation, and again after the server refused it.
+    clients: ClientCache,
+    /// The failure streak the connection is in, if any.
+    outage: Outage,
+    /// Which address serves, and the re-probe clock of a fallback
+    /// (Self-Hosted-Fleet.md §3.10). Kept across attempts.
+    selector: AddressSelector,
+}
+
+impl AttemptState {
+    fn new(entry: &ServerEntry, config: &ServerPoolConfig) -> Self {
+        Self {
+            clients: ClientCache::default(),
+            outage: Outage::default(),
+            selector: AddressSelector::new(entry).with_reprobe_interval(config.reprobe_interval),
+        }
+    }
+}
+
+/// How one connected period ended ([`supervise`]).
+enum Ended {
+    /// The connection failed or ended.
+    Failed(Ending),
+    /// While a fallback served, `url` answered its re-probe: reconnect there.
+    /// Not a failure, so the backoff is untouched.
+    Reprobe,
+}
+
+/// The re-probe a connection carries while a fallback serves: the primary
+/// address's client, and the selector whose clock it reports to.
+struct FallbackReprobe<'a> {
+    primary: RestClient,
+    selector: &'a mut AddressSelector,
 }
 
 async fn run_connection(
@@ -825,8 +972,7 @@ async fn run_connection(
 ) {
     let mut jitter = Jitter::seeded(&name, generation);
     let mut failures: u32 = 0;
-    // Resolved once per generation, and again after the server refused it.
-    let mut clients = ClientCache::default();
+    let mut state = AttemptState::new(&entry, &config);
     loop {
         let attempt = failures.saturating_add(1);
         let alive = with_slot(&weak, &name, generation, |_, inner| {
@@ -839,20 +985,19 @@ async fn run_connection(
             return;
         }
 
-        let (ending, stable) = match connect_and_serve(
-            &weak,
-            &name,
-            &entry,
-            generation,
-            &config,
-            &resolver,
-            &mut clients,
+        let (ended, stable) = match connect_and_serve(
+            &weak, &name, &entry, generation, &config, &resolver, &mut state,
         )
         .await
         {
             Some(outcome) => outcome,
             // The slot is gone.
             None => return,
+        };
+        let ending = match ended {
+            Ended::Failed(ending) => ending,
+            // The primary is back: reconnect at once, under the same backoff.
+            Ended::Reprobe => continue,
         };
         if stable {
             // A connection that stayed up for the stability window resets the
@@ -862,11 +1007,18 @@ async fn run_connection(
             failures = 0;
         }
         if ending.kind == FailureKind::Rejected || ending.kind == FailureKind::Unresolved {
-            clients.reset();
+            state.clients.reset();
+        }
+        if ending.kind.ends_the_connection() {
+            // The address that was serving failed: the next connect tries `url` first.
+            state.selector.connection_lost();
         }
 
         failures = failures.saturating_add(1);
         let delay = config.backoff.delay(failures, jitter.next_unit());
+        state.outage.failed();
+        // The server's own error text may quote what it was sent.
+        let error = ah_rest_api_contract::redaction::redact_secrets(&ending.message);
         let alive = with_slot(&weak, &name, generation, |slot, inner| {
             let was = slot.status.state;
             slot.status.state = ConnectionState::Offline;
@@ -876,11 +1028,16 @@ async fn run_connection(
             slot.status.last_error = Some(ending.message.clone());
             slot.status.online_since = None;
             if was != ConnectionState::Offline {
+                // The one WARN of the failure streak; its repeats are DEBUG, and
+                // the connection that ends it reports it (`upstream_server_online`,
+                // `recovered=true`).
                 warn!(
+                    event = "upstream_server_reconnect_failed",
                     server = %name,
+                    failures = state.outage.failures,
                     failure = ?ending.kind,
-                    error = %ending.message,
-                    "upstream server offline"
+                    error = %error,
+                    "upstream server offline; retrying (repeats are logged at DEBUG until it recovers)"
                 );
                 let _ = inner.events.send(PoolEvent::Presence {
                     server: name.clone(),
@@ -888,7 +1045,14 @@ async fn run_connection(
                 });
                 notify(inner, |observer| observer.presence_changed(&name, false));
             } else {
-                debug!(server = %name, failure = ?ending.kind, error = %ending.message, attempt = failures, "upstream reconnect failed");
+                debug!(
+                    event = "upstream_server_reconnect_failed",
+                    server = %name,
+                    failures = state.outage.failures,
+                    failure = ?ending.kind,
+                    error = %error,
+                    "upstream reconnect failed"
+                );
             }
             let _ = inner.events.send(PoolEvent::RetryScheduled {
                 server: name.clone(),
@@ -903,48 +1067,122 @@ async fn run_connection(
     }
 }
 
-/// One attempt: resolve (when needed), open the stream (falling back from
-/// HTTP/2 prior knowledge to HTTP/1.1 once), and while it is healthy keep the
-/// server online. Returns how it ended and whether the connection proved
-/// stable ([`ServerPoolConfig::stability_window`]) before it did, or `None`
-/// when the slot is gone.
-async fn connect_and_serve(
+/// A connection the walk opened: the address that answered, the client that
+/// reached it, the stream it carries (`None` for a server that does not serve
+/// one), and the transport version that worked.
+struct Opened {
+    index: usize,
+    client: RestClient,
+    stream: Option<EventStream>,
+    version: HttpVersionPreference,
+}
+
+/// Whether `err` is a transport refusal: the address could not be connected,
+/// or its connection attempt timed out (Self-Hosted-Fleet.md §3.10).
+fn is_refusal(err: &RestClientError) -> bool {
+    matches!(err, RestClientError::Http(http) if http.is_connect() || http.is_timeout())
+}
+
+/// Walk the entry's addresses in the selector's order until one answers, and
+/// open the event stream there (Self-Hosted-Fleet.md §3.10, "Order and
+/// attempts"). Each address's connection is capped by the per-address cap, which
+/// is the client's connect timeout (see [`ClientCache::client`]). Once connected,
+/// an attempt may wait for response headers until the connect deadline runs out,
+/// and that is [`FailureKind::DeadlineExhausted`], not a connect failure. A
+/// transport refusal, or a `421`, moves on to the next address. Any other response is the server's answer and ends
+/// the walk, and so does a credential refusal: a `401` or `403` is never retried
+/// through another address. Returns `Ok(None)` when the slot is gone.
+async fn open_address(
     weak: &Weak<PoolInner>,
     name: &str,
     entry: &ServerEntry,
+    target: &UpstreamTarget,
     generation: u64,
     config: &ServerPoolConfig,
-    resolver: &Arc<dyn UpstreamResolver>,
-    clients: &mut ClientCache,
-) -> Option<(Ending, bool)> {
-    let resolved = match clients.target(name, entry, resolver) {
-        Ok(resolved) => resolved,
-        Err(ending) => return Some((ending, false)),
+    state: &mut AttemptState,
+) -> Result<Option<Opened>, Ending> {
+    let mut version = preferred_version(&entry.url);
+    let started = std::time::Instant::now();
+    let deadline = started + config.connect_deadline;
+    let deadline_exhausted = || {
+        Ending::new(
+            FailureKind::DeadlineExhausted,
+            format!(
+                "no address answered within the {} ms connect deadline",
+                config.connect_deadline.as_millis()
+            ),
+        )
     };
-
-    let mut version = preferred_version(&resolved.url);
-    let (client, stream) = loop {
-        let client = match clients.client(&resolved, config, version) {
-            Ok(client) => client,
-            Err(ending) => return Some((ending, false)),
+    let mut run = state.selector.begin(deadline, started);
+    // Set when the same address must be tried again over another transport.
+    let mut retry: Option<(usize, String)> = None;
+    let mut last_refusal = String::from("no address was tried");
+    loop {
+        let (index, address) = match retry.take() {
+            Some((index, address)) => (index, address),
+            None => match run.next(std::time::Instant::now()) {
+                Ok((index, address, _)) => (index, address),
+                Err(AddressFailure::DeadlineExhausted) => return Err(deadline_exhausted()),
+                Err(AddressFailure::AllAddressesRefused) => {
+                    return Err(Ending::new(
+                        FailureKind::AllAddressesRefused,
+                        format!("every address refused the connection: {last_refusal}"),
+                    ));
+                }
+            },
         };
+        let client = state.clients.client(target, &address, index, config, version)?;
         // Publish the client before the attempt, so the slot's client and the
         // connection being opened are the same pool.
         if !with_slot(weak, name, generation, |slot, _| {
             slot.client = Some(client.clone())
         }) {
-            return None;
+            return Ok(None);
         }
-        match client.open_event_stream(&config.stream_path).await {
-            Ok(stream) => break (client, Some(stream)),
+        // The wait for response headers is bounded by what the deadline has
+        // left, never by the connect cap: the cap has already bounded the
+        // connection, and an address that accepted it has the rest of the
+        // deadline to answer.
+        let wait = deadline.saturating_duration_since(std::time::Instant::now());
+        if wait.is_zero() {
+            return Err(deadline_exhausted());
+        }
+        let answer =
+            match tokio::time::timeout(wait, client.open_event_stream(&config.stream_path)).await {
+                Ok(answer) => answer,
+                // No response headers before the deadline: the walk is out of
+                // budget, which is not a connect failure.
+                Err(_elapsed) => return Err(deadline_exhausted()),
+            };
+        match answer {
+            Ok(stream) => {
+                run.answered(index, std::time::Instant::now());
+                return Ok(Some(Opened {
+                    index,
+                    client,
+                    stream: Some(stream),
+                    version,
+                }));
+            }
             // A server that does not serve the stream is kept by probes alone.
             Err(RestClientError::ServerError { status, .. })
                 if matches!(status.as_u16(), 404 | 405 | 501) =>
             {
-                match probe(&client, config).await {
-                    Ok(_) => break (client, None),
-                    Err(ending) => return Some((ending, false)),
-                }
+                run.answered(index, std::time::Instant::now());
+                return Ok(Some(Opened {
+                    index,
+                    client,
+                    stream: None,
+                    version,
+                }));
+            }
+            Err(RestClientError::ServerError { status, .. }) if status.as_u16() == 421 => {
+                last_refusal = "an address answered 421 Misdirected Request".to_string();
+                run.refused(index);
+            }
+            Err(err) if is_refusal(&err) => {
+                last_refusal = describe_error(&err);
+                run.refused(index);
             }
             Err(err) => {
                 if version == HttpVersionPreference::Http2PriorKnowledge
@@ -952,12 +1190,56 @@ async fn connect_and_serve(
                 {
                     debug!(server = %name, "server does not speak HTTP/2 with prior knowledge; retrying over HTTP/1.1");
                     version = HttpVersionPreference::Http1Only;
+                    retry = Some((index, address));
                     continue;
                 }
-                return Some((classify(&err), false));
+                // Any other HTTP response is the server's answer: that address
+                // serves, and the walk ends with its error.
+                if matches!(err, RestClientError::ServerError { .. }) {
+                    run.answered(index, std::time::Instant::now());
+                }
+                return Err(classify(&err));
             }
         }
+    }
+}
+
+/// One attempt: walk the entry's addresses until one answers
+/// ([`open_address`]), then keep that connection online. While a fallback
+/// serves, the connection carries the re-probe of `url`. Returns how it ended
+/// and whether the connection proved stable ([`ServerPoolConfig::stability_window`])
+/// before it did, or `None` when the slot is gone.
+async fn connect_and_serve(
+    weak: &Weak<PoolInner>,
+    name: &str,
+    entry: &ServerEntry,
+    generation: u64,
+    config: &ServerPoolConfig,
+    resolver: &Arc<dyn UpstreamResolver>,
+    state: &mut AttemptState,
+) -> Option<(Ended, bool)> {
+    let resolved = match state.clients.target(name, entry, resolver) {
+        Ok(resolved) => resolved,
+        Err(ending) => return Some((Ended::Failed(ending), false)),
     };
+    let opened = match open_address(weak, name, entry, &resolved, generation, config, state).await {
+        Ok(Some(opened)) => opened,
+        Ok(None) => return None,
+        Err(ending) => return Some((Ended::Failed(ending), false)),
+    };
+    let Opened {
+        index,
+        client,
+        stream,
+        version,
+    } = opened;
+    // A server without a stream is kept online by probes alone, so the first
+    // probe is its proof of life.
+    if stream.is_none() {
+        if let Err(ending) = probe(&client, config).await {
+            return Some((Ended::Failed(ending), false));
+        }
+    }
 
     let protocol = match &stream {
         Some(stream) => stream.protocol_label().to_string(),
@@ -968,18 +1250,55 @@ async fn connect_and_serve(
         },
     };
     let has_stream = stream.is_some();
+    let fallback = index != 0;
+    // The primary's client for the re-probe, built before the server is marked
+    // online so that a failure here leaves the slot as it was.
+    let primary = if fallback {
+        match state.clients.client(&resolved, &entry.url, 0, config, version) {
+            Ok(primary) => Some(primary),
+            Err(ending) => return Some((Ended::Failed(ending), false)),
+        }
+    } else {
+        None
+    };
     let now = chrono::Utc::now().to_rfc3339();
     let alive = with_slot(weak, name, generation, |slot, inner| {
+        let was = slot.status.state;
+        let previous = slot.status.address_index;
         slot.status.state = ConnectionState::Online;
         slot.status.protocol = Some(protocol.clone());
         slot.status.stream = has_stream;
         slot.status.online_since = Some(now.clone());
         slot.status.last_seen = Some(now.clone());
+        slot.status.address_index = index;
         // `consecutive_failures` is left as it is: only a stable connection
         // resets it (see `supervise`).
         slot.status.next_retry_ms = None;
+        if was == ConnectionState::Online {
+            // A re-probe moved the connection to another address of a server
+            // that stayed online: no presence change, no new connect.
+            if previous != index {
+                info!(
+                    event = "upstream_server_address_changed",
+                    server = %name,
+                    fallback,
+                    "upstream server now served from another of its addresses"
+                );
+            }
+            return;
+        }
         slot.status.connects += 1;
-        info!(server = %name, protocol = %protocol, stream = has_stream, "upstream server online");
+        info!(
+            event = "upstream_server_online",
+            server = %name,
+            protocol = %protocol,
+            stream = has_stream,
+            fallback,
+            recovered = state.outage.since.is_some(),
+            outage_ms = state.outage.duration_ms(),
+            failures = state.outage.failures,
+            "upstream server online"
+        );
         let _ = inner.events.send(PoolEvent::Presence {
             server: name.to_string(),
             online: true,
@@ -989,8 +1308,14 @@ async fn connect_and_serve(
     if !alive {
         return None;
     }
+    // The streak, if any, ended with this connection.
+    state.outage = Outage::default();
 
-    Some(supervise(weak, name, generation, config, &client, stream).await)
+    let reprobe = primary.map(|primary| FallbackReprobe {
+        primary,
+        selector: &mut state.selector,
+    });
+    Some(supervise(weak, name, generation, config, &client, stream, reprobe).await)
 }
 
 /// Keep a connected server online until its stream fails, goes silent, or a
@@ -998,6 +1323,11 @@ async fn connect_and_serve(
 /// first: a stream event or a successful probe at least
 /// [`ServerPoolConfig::stability_window`] after it came online. Becoming
 /// stable resets the slot's reported failure count at once.
+///
+/// While `reprobe` is set (a fallback serves), `url` is probed when the
+/// selector's re-probe clock falls due. A healthy `url` ends the connection with
+/// [`Ended::Reprobe`]; a failed probe leaves the fallback serving and restarts
+/// the clock.
 async fn supervise(
     weak: &Weak<PoolInner>,
     name: &str,
@@ -1005,7 +1335,8 @@ async fn supervise(
     config: &ServerPoolConfig,
     client: &RestClient,
     mut stream: Option<EventStream>,
-) -> (Ending, bool) {
+    mut reprobe: Option<FallbackReprobe<'_>>,
+) -> (Ended, bool) {
     let connected_at = tokio::time::Instant::now();
     let mut stable = false;
     // Record a sign of health; the first one past the window makes the
@@ -1028,6 +1359,11 @@ async fn supervise(
     tokio::pin!(idle);
 
     loop {
+        // Present only while a fallback serves: the time `url` is next re-probed.
+        let reprobe_at = reprobe
+            .as_ref()
+            .and_then(|fallback| fallback.selector.next_reprobe())
+            .map(tokio::time::Instant::from_std);
         tokio::select! {
             item = next_item(&mut stream) => {
                 idle.as_mut().reset(tokio::time::Instant::now() + config.stream_idle_timeout);
@@ -1039,7 +1375,7 @@ async fn supervise(
                             notify(inner, |observer| observer.stream_event(name, &event));
                         });
                         if !alive {
-                            return (Ending::new(FailureKind::StreamEnded, "removed"), stable);
+                            return (Ended::Failed(Ending::new(FailureKind::StreamEnded, "removed")), stable);
                         }
                         healthy(&mut stable);
                         None
@@ -1052,15 +1388,15 @@ async fn supervise(
                     None => Some(Ending::new(FailureKind::StreamEnded, "the server ended the stream")),
                 };
                 if let Some(ending) = ending {
-                    return (ending, stable);
+                    return (Ended::Failed(ending), stable);
                 }
             }
             _ = &mut idle, if stream.is_some() => {
                 return (
-                    Ending::new(
+                    Ended::Failed(Ending::new(
                         FailureKind::Stalled,
                         format!("no stream data for {} ms", config.stream_idle_timeout.as_millis()),
-                    ),
+                    )),
                     stable,
                 );
             }
@@ -1074,7 +1410,20 @@ async fn supervise(
                         });
                         healthy(&mut stable);
                     }
-                    Err(ending) => return (ending, stable),
+                    Err(ending) => return (Ended::Failed(ending), stable),
+                }
+            }
+            _ = tokio::time::sleep_until(reprobe_at.unwrap_or_else(tokio::time::Instant::now)),
+                if reprobe_at.is_some() =>
+            {
+                if let Some(fallback) = reprobe.as_mut() {
+                    // The probe's connect is capped by the primary client's connect
+                    // timeout, and its answer is bounded by the probe timeout.
+                    if probe(&fallback.primary, config).await.is_ok() {
+                        return (Ended::Reprobe, stable);
+                    }
+                    debug!(server = %name, "re-probe of the primary address failed; the fallback keeps serving");
+                    fallback.selector.reprobe_failed(std::time::Instant::now());
                 }
             }
         }
@@ -1152,7 +1501,7 @@ fn classify(err: &RestClientError) -> Ending {
 /// chain, server errors from their status and title. A renewal's own message
 /// is a user-facing sentence that never contains a credential
 /// ([`CredentialRenewal`]).
-fn describe_error(err: &RestClientError) -> String {
+pub(crate) fn describe_error(err: &RestClientError) -> String {
     match err {
         RestClientError::Http(http) => {
             let what = if http.is_connect() {
@@ -1184,16 +1533,29 @@ fn describe_error(err: &RestClientError) -> String {
     }
 }
 
-/// `url` without userinfo; an unparseable URL is reported as-is up to its
-/// first `@`, so a credential embedded in it is never echoed.
+/// `url` without userinfo, query or fragment (either may carry a token).
+/// Anything that is not an `http`/`https` URL with a host — an unparseable
+/// one, or `user:secret@host`, which parses with `user` as an opaque scheme —
+/// loses its query and fragment and keeps only what follows its last `@`, so
+/// a credential embedded in it is never echoed.
 fn redact_url(url: &str) -> String {
     match url::Url::parse(url) {
-        Ok(mut parsed) => {
+        Ok(mut parsed)
+            if matches!(parsed.scheme(), "http" | "https") && !parsed.cannot_be_a_base() =>
+        {
             let _ = parsed.set_username("");
             let _ = parsed.set_password(None);
+            parsed.set_query(None);
+            parsed.set_fragment(None);
             parsed.to_string().trim_end_matches('/').to_string()
         }
-        Err(_) => url.split('@').next().unwrap_or_default().to_string(),
+        _ => {
+            let bare = url.split(['?', '#']).next().unwrap_or_default();
+            match bare.rsplit_once('@') {
+                Some((_, rest)) => format!("[REDACTED]@{rest}"),
+                None => bare.to_string(),
+            }
+        }
     }
 }
 
@@ -1252,10 +1614,18 @@ mod tests {
             "https://hub.invalid:8443/base"
         );
         assert_eq!(redact_url("http://127.0.0.1:3001"), "http://127.0.0.1:3001");
+        // Anything but an http(s) URL with a host keeps only what follows its
+        // last `@`: the userinfo before it is the credential, never the part
+        // to echo.
+        assert_eq!(redact_url("not a url user:secret@x"), "[REDACTED]@x");
+        assert_eq!(redact_url("user:secret@hub.local"), "[REDACTED]@hub.local");
+        assert_eq!(redact_url("hub.local:8443"), "hub.local:8443");
+        assert_eq!(redact_url("not a url?token=ahpx_secret"), "not a url");
         assert_eq!(
-            redact_url("not a url user:secret@x"),
-            "not a url user:secret"
+            redact_url("https://hub.invalid/base?token=ahpx_secret#frag"),
+            "https://hub.invalid/base"
         );
+        assert!(!redact_url("ht!tp://u:p@ss@host").contains("p@ss"));
     }
 
     #[test]
@@ -1273,6 +1643,7 @@ mod tests {
     #[test]
     fn the_catalog_only_resolver_carries_key_and_attribution_without_rendering_them() {
         let entry = ServerEntry {
+            fallback_urls: Vec::new(),
             url: "http://127.0.0.1:1".to_string(),
             auth_mode: ah_config_types::server::ServerAuthMode::ApiKey,
             api_key: Some("catalog-secret".to_string()),
@@ -1292,6 +1663,7 @@ mod tests {
     #[test]
     fn status_serializes_with_snake_case_states() {
         let entry = ServerEntry {
+            fallback_urls: Vec::new(),
             url: "http://127.0.0.1:1".to_string(),
             auth_mode: ah_config_types::server::ServerAuthMode::Header,
             api_key: None,

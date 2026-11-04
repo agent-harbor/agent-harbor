@@ -1,0 +1,76 @@
+#+TITLE: =llm-api-proxy proxy= answers a failed request with HTTP 200 and an =internal_error= body, so a provider's 401 reaches the client as success
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-02
+  :observed_in: llm-api-proxy-portable on macbook-2012 (=llm-api-proxy.service=, built from agent-harbor @ 23960db5e); code read at agent-harbor agents @ 31e67f192
+  :area: crates/llm-api-proxy/src/main.rs (=handle_chat_completion= and the other route handlers' =Err(e)= arms)
+  :END:
+
+* Observed
+
+  When the upstream provider refuses a request, the client gets HTTP 200:
+
+  #+begin_example
+  $ curl -s -w '\nHTTP %{http_code}\n' http://macbook-2012.home.arpa:18081/v1/chat/completions \
+      -H 'content-type: application/json' \
+      -d '{"model":"no-such-local-model","messages":[{"role":"user","content":"hi"}],"max_tokens":1}'
+  {"error":{"message":"Proxy error: Provider error: openai returned 401: ...","type":"internal_error"}}
+  HTTP 200
+  #+end_example
+
+  At agents @ 31e67f192, =handle_chat_completion= (main.rs) ends with:
+
+  #+begin_src rust
+  Err(e) => {
+      tracing::error!("Proxy error: {}", e);
+      axum::response::Json(serde_json::json!({
+          "error": { "message": format!("Proxy error: {}", e), "type": "internal_error" }
+      }))
+      .into_response()
+  }
+  #+end_src
+
+  =Json(...).into_response()= has status 200 (axum's =IntoResponse= for
+  =Json=). Six other error paths in main.rs at 31e67f192 return an
+  ="internal_error"= body as a bare =Json= the same way, so they share the
+  status: =handle_retrieve_model=, =handle_list_models=,
+  =handle_anthropic_messages=, two in =/prepare-session= and one in
+  =/end-session=. Their routes were not each probed. (The eighth
+  ="internal_error"= in main.rs, =openai_responses_failed_event()=, is a
+  =response.failed= stream event, not an HTTP status.) The provider's own
+  status (401 here) and its error code (=invalid_api_key=) are folded into
+  a message string.
+
+  Consequences: an OpenAI SDK client treats the reply as a completion and
+  fails parsing it, or reports an empty answer, instead of raising an
+  authentication or availability error. Retry logic keyed on 401, 429 or
+  503 never fires. The proxy's own =requests_total{outcome}= is the only
+  place that still knows it failed.
+
+* Expected
+
+  Not specified for the =proxy= subcommand. The =serve-remote= side of the
+  same binary answers refusals with real statuses and codes
+  (=specs/Remote-LLM-Proxy.md= § Authentication: "=401= with a =Bearer
+  realm=...= challenge", "=403= =admin_token_not_a_session_credential=").
+  The OpenAI API this route emulates reports errors with non-2xx statuses
+  (https://platform.openai.com/docs/guides/error-codes).
+
+  Proposed: a provider error is passed on with the provider's status and
+  body, translated into the client's format where the formats differ. A
+  proxy-side failure gets a 5xx: 502 for an upstream transport failure, and
+  503 for "no backend or provider can serve this". The error type stays
+  machine-readable.
+
+* Evidence
+
+  - The curl above, from m4 on 2026-11-02.
+  - =grep -n '"internal_error"' crates/llm-api-proxy/src/main.rs= at
+    31e67f192, and the =Err(e)= arm of =handle_chat_completion=.
+
+* Related
+
+  - =2026-11-02-the-llm-proxy-sends-a-local-model-request-to-its-cloud-provider-when-no-local-backend-serves-it.org=:
+    the "no backend" error proposed there must not be answered 200.

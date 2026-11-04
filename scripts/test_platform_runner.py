@@ -31,6 +31,12 @@ class PlatformRunnerTests(unittest.TestCase):
             scripts = fixture / "scripts"
             scripts.mkdir()
             shutil.copy2(ROOT / "scripts" / "with-ephemeral-postgres.sh", scripts)
+            # The recipe is a line recipe, so on POSIX it runs under the real
+            # `set shell` (scripts/nix-env.sh, with the two files it needs);
+            # IN_NIX_SHELL below keeps it from re-entering `nix develop`.
+            for relative in ("nix-env.sh", "lib/suid-wrappers-path.sh", "rustc-workspace-wrapper.sh"):
+                (scripts / relative).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT / "scripts" / relative, scripts / relative)
             # The resource wrapper is not under test. Forward its arguments so
             # the actual PostgreSQL helper must reject the missing dependency.
             wrapper = scripts / "run-test-suite.sh"
@@ -44,21 +50,30 @@ class PlatformRunnerTests(unittest.TestCase):
             self.assertIsNotNone(just)
             (binaries / "bash").symlink_to(bash)
             search_path = [str(binaries)]
+            shell_override = []
             if os.name == "nt":
-                # Windows `just` translates a recipe's `#!/usr/bin/env` shebang
-                # with `cygpath` looked up on PATH, where POSIX `exec` uses the
-                # absolute path, and the linked MSYS `bash` loads its runtime DLL
-                # through PATH. Git's `usr/bin` provides both, after the fixture.
+                # `windows-shell` is `repro exec -- bash -euo pipefail -c`; the
+                # dev env it enters is not under test, so run the same bash
+                # directly. The linked MSYS `bash` loads its runtime DLL through
+                # PATH; Git's `usr/bin` provides it, after the fixture.
+                shell_override = ["--shell", "bash", "--shell-arg", "-euo", "--shell-arg", "pipefail", "--shell-arg", "-c"]
                 cygpath = shutil.which("cygpath")
                 self.assertIsNotNone(cygpath)
                 search_path.append(str(Path(cygpath).parent))
+            else:
+                # nix-env.sh's own needs; neither supplies PostgreSQL or Cargo.
+                for tool in ("dirname", "uname"):
+                    found = shutil.which(tool)
+                    self.assertIsNotNone(found)
+                    (binaries / tool).symlink_to(found)
             # A successful Cargo sentinel exposes the old false-green path;
             # it must never be reached when PostgreSQL cannot start.
             cargo = binaries / "cargo"
             cargo.write_text('#!/usr/bin/env bash\necho CARGO_REACHED\nexit 0\n')
             cargo.chmod(0o755)
             env = dict(
-                os.environ, PATH=os.pathsep.join(search_path), AH_REQUIRE_PLATFORM=required
+                os.environ, PATH=os.pathsep.join(search_path), AH_REQUIRE_PLATFORM=required,
+                IN_NIX_SHELL="impure", AH_NIX_ENV_REENTERED="1",
             )
             for key in ("BASH_ENV", "ENV", "DATABASE_URL"):
                 env.pop(key, None)
@@ -76,7 +91,7 @@ class PlatformRunnerTests(unittest.TestCase):
             self.assertEqual(probe.stdout, "CARGO_REACHED\n", probe)
             result = subprocess.run(
                 [
-                    just, "--justfile", str(fixture / "Justfile"),
+                    just, "--justfile", str(fixture / "Justfile"), *shell_override,
                     # Avoid evaluating an unrelated compiler lookup under the
                     # deliberately restricted PATH.
                     "--set", "EVALS_LD_LIBRARY_PATH", "",

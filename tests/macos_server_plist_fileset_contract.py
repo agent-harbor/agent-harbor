@@ -70,6 +70,30 @@ def require(ok: bool, detail: str) -> None:
         raise ContractError(detail)
 
 
+def nix_parses(expr: str) -> "subprocess.CompletedProcess[str]":
+    """Check a candidate `packages.nix` for Nix syntax without using argv.
+
+    Passing the expression as a command-line argument hands the whole text
+    to `execve` as a single argument, and Linux caps one argument at
+    MAX_ARG_STRLEN (32 pages, 131072 bytes) while macOS has no per-argument
+    cap. `nix/packages.nix` grew past that ceiling on 2026-10-28 (54db4b6edc,
+    127329 -> 135222 bytes), so every hostile mutation raised
+    `OSError: [Errno 7] Argument list too long` on the Linux lint runner
+    while this contract kept passing on a developer's Mac. Reading the same
+    expression from stdin has no size limit, rejects the same syntax errors
+    with the same exit status, and resolves relative paths against the same
+    `cwd`.
+    """
+    return subprocess.run(
+        ["nix-instantiate", "--parse", "-"],
+        cwd=ROOT,
+        input=expr,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
 def mask_nix_noncode(source: str) -> str:
     """Keep source offsets but ignore comment/string decoys in Nix bindings."""
     out = list(source)
@@ -405,13 +429,7 @@ def main() -> None:
         mutations.append((label, changed, install, ci, just, runner))
 
     def syntax_valid_source(label: str, changed: str, expected_error: str | None = None) -> None:
-        parsed = subprocess.run(
-            ["nix-instantiate", "--parse", "--expr", changed],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        parsed = nix_parses(changed)
         require(
             parsed.returncode == 0,
             f"hostile source is not Nix-syntax valid: {label}: {parsed.stderr[-400:]}",
@@ -565,13 +583,7 @@ def main() -> None:
         "      filesetOracleDecoy = \"rustWorkspaceFiles = fs.unions (rootFiles ++ workspaceMemberPaths);\";",
         1,
     )
-    parsed = subprocess.run(
-        ["nix-instantiate", "--parse", "--expr", quoted_oracle],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    parsed = nix_parses(quoted_oracle)
     require(parsed.returncode == 0, "quoted-oracle hostile source must be Nix-syntax valid")
     try:
         check_source(quoted_oracle, install)

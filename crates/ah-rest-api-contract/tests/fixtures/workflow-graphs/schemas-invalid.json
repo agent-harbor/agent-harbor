@@ -1,0 +1,35 @@
+{
+  "description": "Declared schemas that are not schema-shaped.",
+  "definition": {
+    "id": "w",
+    "schemaVersion": 1,
+    "inputSchema": "object",
+    "outputSchema": 5,
+    "body": {
+      "kind": "session",
+      "id": "s",
+      "role": "reviewer",
+      "prompt": "p",
+      "outputSchema": [
+        1
+      ]
+    }
+  },
+  "expect": {
+    "diagnostics": [
+      {
+        "code": "schema_invalid",
+        "field": "inputSchema"
+      },
+      {
+        "code": "schema_invalid",
+        "field": "outputSchema"
+      },
+      {
+        "code": "schema_invalid",
+        "field": "body.outputSchema",
+        "node": "s"
+      }
+    ]
+  }
+}

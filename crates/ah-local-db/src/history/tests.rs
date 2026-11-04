@@ -469,7 +469,16 @@ async fn sources_are_summarized_per_partition() {
     let fixture = Fixture::new();
     let store = fixture.open().await;
     seed(&store).await;
-    let sources = store.sources(&both()).await.expect("sources").sources;
+    // Every readable source is listed, the empty adapter sources too (SDS9).
+    let every = store.sources(&both()).await.expect("sources").sources;
+    assert_eq!(every.len(), HISTORY_MODEL_SOURCES.len());
+    assert!(
+        every
+            .iter()
+            .filter(|s| ah_domain_types::conversation::ADAPTER_SOURCES.contains(&s.source.as_str()))
+            .all(|s| s.conversations == 0 && s.partitions.is_empty())
+    );
+    let sources = store.sources(&both_but_messages()).await.expect("sources").sources;
     assert_eq!(sources.len(), 2);
     let chats = &sources[0];
     assert_eq!(chats.source, LLM_CHAT_HISTORY_SOURCE);
@@ -714,22 +723,37 @@ async fn a_foreign_page_is_refused() {
     let store = fixture.open().await;
     let error = store
         .write_sync_page(SyncPage {
-            source: "messages".to_string(),
+            source: "not-a-history-source".to_string(),
             partition: None,
+            account: None,
             conversations: Vec::new(),
             position: None,
             complete: true,
         })
         .await
-        .expect_err("messages are SDS9");
+        .expect_err("an unknown source");
     assert!(
         matches!(error, HistoryError::UnsupportedSource(_)),
         "{error}"
     );
+    // SDS9: an adapter source's page must carry its provider account.
+    let error = store
+        .write_sync_page(SyncPage {
+            source: "messages".to_string(),
+            partition: None,
+            account: None,
+            conversations: Vec::new(),
+            position: None,
+            complete: true,
+        })
+        .await
+        .expect_err("a messages page without its account");
+    assert!(matches!(error, HistoryError::InvalidPage(_)), "{error}");
     let error = store
         .write_sync_page(SyncPage {
             source: LLM_CHAT_HISTORY_SOURCE.to_string(),
             partition: Some("fixturechat:another@example.invalid".to_string()),
+            account: None,
             conversations: vec![adapter_conversation(1)],
             position: None,
             complete: true,
@@ -750,6 +774,7 @@ async fn a_foreign_page_is_refused() {
         .write_sync_page(SyncPage {
             source: LLM_CHAT_HISTORY_SOURCE.to_string(),
             partition: Some(format!("chatgpt:{ACCOUNT}")),
+            account: None,
             conversations: vec![chatgpt],
             position: Some("after-page-1".to_string()),
             complete: false,
@@ -1033,4 +1058,395 @@ async fn the_decrypt_caps_count_only_the_readable_sources() {
     assert_eq!(listed, ["chat-heron"]);
     // Both sources: the cap admits only the newest candidate.
     assert_eq!(search(&store, "heron", &both()).await, ["coding-heron"]);
+}
+
+// ===========================================================================
+// SDS9: the adapter sources (`messages`, `email`, `forums`)
+// ===========================================================================
+
+const SLACK_ACCOUNT_ID: &str = "T0FIXTURE.U0FIXTURE";
+/// A word only the adapter conversation holds.
+const ADAPTER_WORD: &str = "quetzalcoatlus";
+
+fn slack_account() -> SyncAccount {
+    SyncAccount {
+        platform: "slack".to_string(),
+        account_id: SLACK_ACCOUNT_ID.to_string(),
+        label: Some("Fixture Workspace".to_string()),
+    }
+}
+
+/// A Slack channel day of `account`, as the adapter builds it.
+fn channel_day(
+    account: &SyncAccount,
+    day: &str,
+    messages: &[(&str, &str)],
+) -> ConversationTranscript {
+    let partition = account.partition();
+    ConversationTranscript {
+        conversation: Conversation {
+            id: format!("slack:C0GEN/{day}"),
+            source: ah_domain_types::conversation::MESSAGES_SOURCE.to_string(),
+            partition: Some(partition),
+            platform: "slack".to_string(),
+            platform_conversation_id: Some(format!("C0GEN/{day}")),
+            unit: ConversationUnit::SlidingWindow,
+            title: format!("#general · {day}"),
+            participants: vec!["Fixture Ada".to_string()],
+            first_activity: Some(format!("{day}T08:00:00.000Z")),
+            last_activity: Some(format!("{day}T09:00:00.000Z")),
+            message_count: messages.len() as u32,
+            url: None,
+        },
+        messages: messages
+            .iter()
+            .enumerate()
+            .map(|(i, (id, body))| HistoryMessage {
+                message: InboundMessage {
+                    channel_type: "slack".to_string(),
+                    platform_message_id: (*id).to_string(),
+                    platform_chat_id: "C0GEN".to_string(),
+                    platform_user_id: "U0ADA".to_string(),
+                    author_display: Some("Fixture Ada".to_string()),
+                    body: (*body).to_string(),
+                    timestamp: 1_792_483_200 + i as i64,
+                    thread_ref: None,
+                },
+                role: HistoryAuthorRole::OtherHuman,
+                platform_time: None,
+                edited_at: None,
+                reply_to: None,
+                reactions: Vec::new(),
+                attachments: vec![HistoryAttachment {
+                    name: "notes.txt".to_string(),
+                    media_type: Some("text/plain".to_string()),
+                    url: None,
+                    extracted_text: Some(format!("attachment of {id}")),
+                }],
+                model: None,
+            })
+            .collect(),
+    }
+}
+
+fn adapter_page(
+    account: Option<SyncAccount>,
+    conversations: Vec<ConversationTranscript>,
+) -> SyncPage {
+    SyncPage {
+        source: ah_domain_types::conversation::MESSAGES_SOURCE.to_string(),
+        partition: Some(slack_account().partition()),
+        account,
+        conversations,
+        position: Some("p1".to_string()),
+        complete: false,
+    }
+}
+
+/// SDS9: an adapter source's conversation is stored apart from the chat
+/// sessions, under an opaque id the store mints, and nothing of it reaches
+/// the database file in the clear: not the account id, not the partition,
+/// not a word of its content or attachments. The legacy chat-history
+/// listing never serves it; the history model does, merged when written
+/// again (a later page of the same day adds its message).
+#[tokio::test]
+async fn adapter_conversations_are_sealed_apart_and_merge() {
+    let fixture = Fixture::new();
+    let store = fixture.open().await;
+    seed(&store).await;
+    let account = slack_account();
+    store
+        .write_sync_page(adapter_page(
+            Some(account.clone()),
+            vec![channel_day(
+                &account,
+                "2026-10-20",
+                &[("1.0", &format!("the {ADAPTER_WORD} flies"))],
+            )],
+        ))
+        .await
+        .expect("write");
+    store
+        .write_sync_page(adapter_page(
+            Some(account.clone()),
+            vec![channel_day(
+                &account,
+                "2026-10-20",
+                &[("2.0", "a later message")],
+            )],
+        ))
+        .await
+        .expect("write again");
+    let messages = HistoryFilter::of_sources(&[ah_domain_types::conversation::MESSAGES_SOURCE]);
+    let listed = store.conversations(&messages, 10).await.expect("list");
+    assert_eq!(listed.len(), 1, "one channel day");
+    let id = listed[0].id.clone();
+    assert!(
+        id.starts_with("msg-") && !id.contains(SLACK_ACCOUNT_ID),
+        "{id}"
+    );
+    let transcript = store.transcript(&id, &messages).await.expect("read").expect("present");
+    assert_eq!(
+        transcript.messages.len(),
+        2,
+        "the second page merged into the day"
+    );
+    assert_eq!(
+        transcript.conversation.partition.as_deref(),
+        Some("slack:T0FIXTURE.U0FIXTURE")
+    );
+    assert!(store.transcript(&id, &both_but_messages()).await.expect("read").is_none());
+
+    let legacy = store
+        .inner()
+        .list_sessions(
+            crate::SessionKindFilter::All,
+            crate::ChatOriginFilter::All,
+            None,
+            100,
+        )
+        .await
+        .expect("legacy listing");
+    assert!(
+        legacy.iter().all(|session| session.session_id != id),
+        "the chat-history tree never sees an adapter conversation"
+    );
+    assert_eq!(legacy.len(), 3, "only the seeded sessions");
+
+    drop(store);
+    // The database file and its write-ahead log (which holds every page
+    // written since the last checkpoint).
+    let mut bytes = std::fs::read(&fixture.path).expect("read the database file");
+    let wal = fixture.path.with_file_name("daemon.sqlite-wal");
+    if let Ok(log) = std::fs::read(&wal) {
+        bytes.extend(log);
+    }
+    // Vacuity guard: a chat session's plaintext classification column (its
+    // account) is visible in these bytes, so the rows' pages were read.
+    assert!(
+        bytes.windows(ACCOUNT.len()).any(|w| w == ACCOUNT.as_bytes()),
+        "the bytes read do not hold the rows' pages"
+    );
+    for needle in [
+        SLACK_ACCOUNT_ID,
+        "slack:T0FIXTURE",
+        ADAPTER_WORD,
+        "attachment of 1.0",
+        "C0GEN",
+    ] {
+        assert!(
+            !bytes.windows(needle.len()).any(|w| w == needle.as_bytes()),
+            "{needle:?} reached the database file in the clear"
+        );
+    }
+}
+
+fn both_but_messages() -> HistoryFilter {
+    HistoryFilter::of_sources(&[LLM_CHAT_HISTORY_SOURCE, SESSION_HISTORY_SOURCE])
+}
+
+/// SDS9: a page of an adapter source must carry its provider account, be
+/// written to that account's partition, and hold only that platform's
+/// conversations; a session-history page carries no account.
+#[tokio::test]
+async fn an_adapter_page_belongs_to_its_account() {
+    let fixture = Fixture::new();
+    let store = fixture.open().await;
+    let account = slack_account();
+    let day = channel_day(&account, "2026-10-20", &[("1.0", "x")]);
+    let other = SyncAccount {
+        account_id: "T0OTHER.U0OTHER".to_string(),
+        ..slack_account()
+    };
+    let mut gmail_like = day.clone();
+    gmail_like.conversation.platform = "gmail".to_string();
+    let mut session_page = adapter_page(Some(account.clone()), Vec::new());
+    session_page.source = SESSION_HISTORY_SOURCE.to_string();
+    session_page.partition = None;
+    for page in [
+        adapter_page(None, vec![day.clone()]),
+        adapter_page(Some(other), vec![day.clone()]),
+        adapter_page(Some(account.clone()), vec![gmail_like]),
+        session_page,
+    ] {
+        let error = store.write_sync_page(page).await.expect_err("refused");
+        assert!(matches!(error, HistoryError::InvalidPage(_)), "{error}");
+    }
+    let mut no_platform_id = day;
+    no_platform_id.conversation.platform_conversation_id = None;
+    let error = store
+        .write_sync_page(adapter_page(Some(account), vec![no_platform_id]))
+        .await
+        .expect_err("no platform id");
+    assert!(
+        error.to_string().contains("platform's conversation id"),
+        "{error}"
+    );
+    assert!(store.conversations(&both(), 10).await.expect("list").is_empty());
+}
+
+/// SDS9: one partition per account. Two accounts' conversations of the same
+/// channel are two conversations; the partition filter (matched by keyed
+/// tag) and the sources listing name each account; one search spans the
+/// adapter source and the chat sources, attachment text included, and a
+/// reader of one source finds nothing of another.
+#[tokio::test]
+async fn partitions_filters_and_one_search_across_sources() {
+    let fixture = Fixture::new();
+    let store = fixture.open().await;
+    seed(&store).await;
+    let first = slack_account();
+    let second = SyncAccount {
+        account_id: "T0SECOND.U0FIXTURE".to_string(),
+        ..slack_account()
+    };
+    for account in [&first, &second] {
+        let mut page = adapter_page(
+            Some(account.clone()),
+            vec![channel_day(
+                account,
+                "2026-10-20",
+                &[("1.0", "copper heron in slack")],
+            )],
+        );
+        page.partition = Some(account.partition());
+        store.write_sync_page(page).await.expect("write");
+    }
+    let all = store.conversations(&both(), 50).await.expect("list");
+    assert_eq!(all.len(), 5, "three seeded sessions and two channel days");
+    let narrowed = HistoryFilter {
+        partition: Some(second.partition()),
+        ..both()
+    };
+    let second_only = store.conversations(&narrowed, 50).await.expect("list");
+    assert_eq!(second_only.len(), 1);
+    assert_eq!(
+        second_only[0].partition.as_deref(),
+        Some("slack:T0SECOND.U0FIXTURE")
+    );
+
+    let sources = store.sources(&both()).await.expect("sources");
+    let messages = sources
+        .sources
+        .iter()
+        .find(|s| s.source == ah_domain_types::conversation::MESSAGES_SOURCE)
+        .expect("messages listed");
+    assert_eq!(messages.conversations, 2);
+    let names: Vec<&str> = messages.partitions.iter().map(|p| p.partition.as_str()).collect();
+    assert_eq!(
+        names,
+        ["slack:T0FIXTURE.U0FIXTURE", "slack:T0SECOND.U0FIXTURE"]
+    );
+
+    let hits = search(&store, "heron", &both()).await;
+    assert!(hits.iter().any(|id| id.starts_with("msg-")), "{hits:?}");
+    assert!(hits.iter().any(|id| !id.starts_with("msg-")), "{hits:?}");
+    let attachment = search(&store, "\"attachment of\"", &both()).await;
+    assert_eq!(attachment.len(), 2, "attachment text is searched");
+    let chats_only = search(&store, "heron", &both_but_messages()).await;
+    assert!(
+        chats_only.iter().all(|id| !id.starts_with("msg-")),
+        "{chats_only:?}"
+    );
+    let messages_only =
+        HistoryFilter::of_sources(&[ah_domain_types::conversation::MESSAGES_SOURCE]);
+    assert!(
+        search(&store, "heron", &messages_only)
+            .await
+            .iter()
+            .all(|id| id.starts_with("msg-"))
+    );
+}
+
+/// SDS9 (HBR8): an `llm-chat-history` page that carries its provider
+/// account writes the chat keyed `id:<account id>`, partitioned by the
+/// account's label; the same page without the account is still refused for
+/// a backfill provider, and a mismatched partition is refused.
+#[tokio::test]
+async fn an_llm_chat_page_with_its_account_is_keyed() {
+    let fixture = Fixture::new();
+    let store = fixture.open().await;
+    let account = SyncAccount {
+        platform: "chatgpt".to_string(),
+        account_id: "user-0123456789abcdef01234567".to_string(),
+        label: Some(ACCOUNT.to_string()),
+    };
+    let mut chat = adapter_conversation(1);
+    chat.conversation.id = format!("chatgpt:{ACCOUNT}:c-keyed");
+    chat.conversation.platform = "chatgpt".to_string();
+    chat.conversation.partition = Some(format!("chatgpt:{ACCOUNT}"));
+    let page = |account: Option<SyncAccount>, partition: &str| SyncPage {
+        source: LLM_CHAT_HISTORY_SOURCE.to_string(),
+        partition: Some(partition.to_string()),
+        account,
+        conversations: vec![{
+            let mut c = chat.clone();
+            c.conversation.partition = Some(partition.to_string());
+            c
+        }],
+        position: Some("p1".to_string()),
+        complete: true,
+    };
+    let wrong = store
+        .write_sync_page(page(
+            Some(account.clone()),
+            "chatgpt:someone-else@example.invalid",
+        ))
+        .await
+        .expect_err("wrong partition");
+    assert!(matches!(wrong, HistoryError::InvalidPage(_)), "{wrong}");
+    store
+        .write_sync_page(page(Some(account), &format!("chatgpt:{ACCOUNT}")))
+        .await
+        .expect("a keyed chat page");
+    let stored = store
+        .inner()
+        .get_session(&format!("chatgpt:{ACCOUNT}:c-keyed"))
+        .await
+        .expect("read")
+        .expect("stored");
+    assert_eq!(
+        stored.account_key.as_deref(),
+        Some("id:user-0123456789abcdef01234567")
+    );
+    let transcript = store
+        .transcript(&format!("chatgpt:{ACCOUNT}:c-keyed"), &both())
+        .await
+        .expect("read")
+        .expect("served");
+    assert_eq!(
+        transcript.conversation.partition.as_deref(),
+        Some(&*format!("chatgpt:{ACCOUNT}"))
+    );
+}
+
+/// SDS9: a complete cursor reopened keeps its position, so the next sync
+/// continues incrementally from where the last pass ended.
+#[tokio::test]
+async fn a_reopened_cursor_keeps_its_position() {
+    let fixture = Fixture::new();
+    let store = fixture.open().await;
+    let account = slack_account();
+    let mut page = adapter_page(Some(account.clone()), Vec::new());
+    page.complete = true;
+    page.position = Some("{\"oldest\":\"9.0\"}".to_string());
+    store.write_sync_page(page).await.expect("write");
+    let partition = account.partition();
+    store
+        .reopen_sync_cursor(
+            ah_domain_types::conversation::MESSAGES_SOURCE,
+            Some(&partition),
+        )
+        .await
+        .expect("reopen");
+    let cursor = store
+        .sync_cursor(
+            ah_domain_types::conversation::MESSAGES_SOURCE,
+            Some(&partition),
+        )
+        .await
+        .expect("cursor")
+        .expect("present");
+    assert!(!cursor.complete);
+    assert_eq!(cursor.position.as_deref(), Some("{\"oldest\":\"9.0\"}"));
 }

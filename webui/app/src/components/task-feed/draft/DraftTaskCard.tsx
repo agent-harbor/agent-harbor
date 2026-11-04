@@ -122,6 +122,7 @@ const DraftTaskCardContent = (props: {
         void state.removeDraft();
       },
       launchExtras: state.launchExtras(),
+      ...(state.launchFleet() !== undefined ? { launchFleet: state.launchFleet()! } : {}),
       onApplyLaunchOptions: state.applyLaunchOptions,
       specSuggestions: state.specSuggestionsProps(),
     });

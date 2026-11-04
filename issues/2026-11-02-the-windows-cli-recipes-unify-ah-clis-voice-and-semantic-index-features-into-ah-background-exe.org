@@ -1,0 +1,137 @@
+#+TITLE: The Windows CLI recipes build =ah-background.exe= in the same cargo invocation as =ah-cli --features ah-cli/voice=, so Cargo's feature unification compiles ONNX Runtime (=ort=) and whisper.cpp (=whisper-rs=) into the Background Process
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-02
+  :observed_in: agent-harbor @ 2055a132620 (Justfile recipes unchanged at bac890fe177, origin/agents), measured with cargo tree on m3 (aarch64-darwin dev shell, cross-target resolution), while reviewing BPP-M1 of milestones/2026-11-02-Background-Process-Packaging.milestones.org
+  :area: Justfile (build-cli-windows-x64, build-cli-windows-arm64), crates/ah-voice/Cargo.toml (features local-whisper, neural-vad-onnx), crates/ah-background
+  :END:
+
+  BPP-M1 found the macOS form of this defect in the DMG build: the
+  =build-cli-darwin-*= recipes built =ah-background= together with =ah-cli=,
+  and Cargo, which unifies the features of every package selected in one
+  build (https://doc.rust-lang.org/cargo/reference/features.html#feature-unification),
+  linked =@rpath/libonnxruntime= into =ah-background=. BPP-M1 fixed macOS by
+  building =ah-background= in a cargo invocation of its own. The Windows
+  recipes still select both packages in one invocation, and there =ah-cli= is
+  also built with =--features ah-cli/voice=.
+
+* Observed
+
+  Both Windows recipes run a single
+
+  #+begin_example
+  cargo build --release --target <x86_64|aarch64>-pc-windows-msvc --package ah-cli --features ah-cli/voice --package ah-background --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim
+  #+end_example
+
+  =ah-cli='s =voice= feature is =["local-whisper", "cloud-whisper",
+  "neural-vad-onnx"]=, which turn on =ah-voice='s optional =whisper-rs= and
+  =ort= dependencies. =ah-background= depends on =ah-voice= directly and on
+  =ah-semantic-index= through =ah-server -> ah-rest-server=. Resolved for
+  that invocation, both crates reach =ah-background=:
+
+  #+begin_example
+  $ cargo tree --locked --target x86_64-pc-windows-msvc -e normal -p ah-cli --features ah-cli/voice -p ah-background -p agentharborfs-winfsp-host -p llm-api-proxy -p ah-sandbox-interpose-shim -i ort
+  ort v2.0.0-rc.12
+  ├── ah-semantic-index v0.1.0
+  │   ├── ah-cli v0.6.16
+  │   └── ah-rest-server v0.6.16
+  │       ├── ah-cli v0.6.16
+  │       └── ah-server v0.6.16
+  │           ├── ah-background v0.6.16
+  │           ├── ah-cli v0.6.16
+  │           └── ah-tui v0.6.16
+  ├── ah-voice v0.1.0
+  │   ├── ah-background v0.6.16
+  │   ├── ah-cli v0.6.16
+  │   └── ah-rest-server v0.6.16 (*)
+  └── fastembed v5.16.0
+      └── ah-semantic-index v0.1.0 (*)
+
+  $ cargo tree ... (same packages and features) -i whisper-rs
+  whisper-rs v0.16.0
+  └── ah-voice v0.1.0
+      ├── ah-background v0.6.16
+      ├── ah-cli v0.6.16
+      └── ah-rest-server v0.6.16
+  #+end_example
+
+  For =ah-background= on its own, neither crate is in the graph:
+
+  #+begin_example
+  $ cargo tree --locked --target x86_64-pc-windows-msvc -e normal -p ah-background -i ort
+  error: package ID specification `ort` did not match any packages
+  $ cargo tree --locked --target x86_64-pc-windows-msvc -e normal -p ah-background -i whisper-rs
+  error: package ID specification `whisper-rs` did not match any packages
+  #+end_example
+
+  The recipe comment above =build-cli-windows-x64= says the opposite:
+  "=--features= only applies to ah-cli; the other three packages have no such
+  feature, and cargo applies the flag to the package that defines it." The
+  flag is applied to =ah-cli= only, but the features it turns on in shared
+  dependencies are then on for every package of the invocation.
+
+  Measured: the dependency graph above. Not measured: the built
+  =ah-background.exe= itself (no Windows build was run for this record), so
+  its size, its imports and whether it loads =onnxruntime.dll= at run time
+  are inferred. On Windows =ort= is =load-dynamic= (=crates/ah-voice/Cargo.toml=,
+  =crates/ah-semantic-index/Cargo.toml=), so unlike macOS the binary should
+  still start without the DLL; the cost is whisper.cpp statically linked into
+  the resident process and an =ah-background.exe= whose features depend on
+  which other packages share its cargo invocation.
+
+* Expected
+
+  Not specified for Windows. Proposed: =ah-background.exe= is built with its
+  own feature set, as on macOS and in the Nix builds, independent of
+  =ah-cli='s.
+
+  - specs/Packaging.md § "CI (Production)" (BPP-M1's amendment, approval
+    pending) states for macOS that the =build-cli-darwin-*= recipes build
+    =ah-background= in a separate =cargo build= because Cargo unifies features
+    across the packages of one build. The Nix macOS app builds it alone
+    (§ "Nix-Built macOS App").
+  - specs/Packaging.md § "Voice (Windows)" assigns the voice features to
+    =ah.exe= ("=ah.exe= is built with voice features compiled in"; whisper.cpp
+    "statically linked into =ah.exe="). It says nothing about
+    =ah-background.exe=.
+  - specs/Auto-Daemonization.md bounds the resident Tier-1 process's memory
+    (§ "Memory footprint and idle strategy"; 120 MiB on Windows), and
+    =ah-background='s own RSS test says the resident Tier-1 "must not preload
+    ASR/TTS models, semantic-index data, or large audio buffers". Linking the
+    code is not preloading, so this is a direction, not a violation.
+
+* Evidence
+
+  In the agent-harbor dev shell (any host; =cargo tree= resolves the Windows
+  target without building it), from the repository root:
+
+  #+begin_example
+  cargo tree --locked --target x86_64-pc-windows-msvc -e normal -p ah-cli --features ah-cli/voice -p ah-background -p agentharborfs-winfsp-host -p llm-api-proxy -p ah-sandbox-interpose-shim -i ort
+  cargo tree --locked --target x86_64-pc-windows-msvc -e normal -p ah-background -i ort
+  #+end_example
+
+  Replace =-i ort= with =-i whisper-rs=, or the target with
+  =aarch64-pc-windows-msvc= (=build-cli-windows-arm64=), for the other cases.
+  A Windows build would confirm it on the binary: =dumpbin /dependents= and
+  the size of =ah-background.exe= from the recipe, against one built with
+  =cargo build --release --target x86_64-pc-windows-msvc --package ah-background=.
+
+* Suggested direction
+
+  Build =ah-background= in a cargo invocation of its own in both Windows
+  recipes, as BPP-M1 did for =build-cli-darwin-*=, and correct the recipe
+  comment. Cost: a second invocation re-resolves the graph and may rebuild
+  shared crates with the narrower feature set (more build time, a second copy
+  of those artifacts in the target directory). The alternative, removing the
+  coupling at its source (=ah-background= not depending on =ah-server= /
+  =ah-rest-server=, or =ah-voice='s heavy backends not being reachable from
+  it), is a larger change to the crate graph.
+
+* Related
+
+  - milestones/2026-11-02-Background-Process-Packaging.milestones.org: BPP-M1
+    (the macOS fix and its cause), BPP-M2 (Windows packaging of
+    =ah-background.exe=: staging from a relocated =CARGO_TARGET_DIR=).
+  - specs/Packaging.md § "Voice (Windows)", § "CI (Production)".

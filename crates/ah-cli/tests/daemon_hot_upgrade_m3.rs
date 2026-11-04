@@ -103,6 +103,20 @@ impl M3Env {
             .env("AH_DAEMON_DB_PATH", &self.daemon_db_path)
             .env("AH_ACTIVATION_STORE", &self.activation_store)
             .env("AH_DAEMON_PAYLOAD_VERSION", "unset")
+            // Keep the daemons away from host-wide state: the standard log
+            // directory (a hot-upgrade successor writes `daemon.log` there) and
+            // the host's real ZFS pool and mounts, which the resource
+            // reconciler and the leak GC would otherwise inventory under the
+            // default deployment id. Nothing these tests check depends on
+            // either subsystem.
+            .env("XDG_DATA_HOME", self.root.join("xdg-data"))
+            .env("XDG_STATE_HOME", self.root.join("xdg-state"))
+            .env("AH_FS_RECONCILE_ENABLED", "0")
+            .env("AH_LEAK_GC_ENABLED", "0")
+            // These daemons name their REST port with `--rest-port` (a
+            // reserved one, or the predecessor's on a hot upgrade), which
+            // `AH_REST_PORT` would outrank; the test runner exports it as 0.
+            .env_remove("AH_REST_PORT")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -1561,14 +1575,20 @@ async fn e2e_public_activate_installed_version_rolls_back_daemon_on_post_takeove
     );
 
     daemon_n.wait_for_exit().await?;
-    let pid_after = wait_for_pid(&env, "N", Some(pid_n.pid)).await?;
+    // The restored generation is spawned by the activation like a successor,
+    // so it publishes the payload identity of the executable it runs (the
+    // value its clients compute), not the installed-version id "N"; which
+    // generation it is shows in the activation pointer, asserted below
+    // (issue 2026-11-03-first-launch-after-a-hot-upgrade-replaces-the-upgraded-daemon).
+    let restored_identity = ah_cli::daemon::payload_version_for_executable(&env.ah_bin);
+    let pid_after = wait_for_pid(&env, &restored_identity, Some(pid_n.pid)).await?;
     assert_ne!(
         pid_after.pid,
         pid_n.pid,
         "post-takeover rollback should restore daemon generation N with a new process; evidence: {}",
         env.evidence_dir.display()
     );
-    assert_eq!(pid_after.version, "N");
+    assert_eq!(pid_after.version, restored_identity);
     assert!(
         is_pid_alive(pid_after.pid),
         "restored daemon N must be alive after rollback"

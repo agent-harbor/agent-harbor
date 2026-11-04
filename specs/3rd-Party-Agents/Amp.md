@@ -451,6 +451,37 @@ Implemented for gap G6 of [Remote-LLM-Proxy-Coverage.md](../Remote-LLM-Proxy-Cov
   - Linux: `/etc/ampcode/managed-settings.json`
   - Windows: `C:\ProgramData\ampcode\managed-settings.json`
 
+### Credential switching
+
+Cross-agent design, methods M1-M6 and the decision rules: [Credential-Switching.md](Credential-Switching.md) (ACS-AREQ1); protocol and record format: [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md).
+
+**Native login rewritten:** `~/.local/share/amp/secrets.json` (`apiKey@…`, `oauth-refresh-token@…`), which every pinned version reads; Amp 0.0.1792022479 adopts it as a "legacy" account in `accounts.json` and keeps logins made since in `accounts/secrets.json`. **Routing:** `HTTPS_PROXY` + `NODE_EXTRA_CA_CERTS`. **Sessions:** `amp -x` and the TUI (its welcome pages answered). Amp's turn runs on Amp's servers over a thread gateway WebSocket the probe does not emulate; the measured requests are its credentialed HTTP API calls (`POST /api/thread-actors`, `/api/user-actor-credentials`).
+
+Measured with `just probe-agent-credential-switch-versions` (every pinned version) and `just probe-agent-credential-switch-methods` (the default version and the versions installed on the measuring host); records in `agent-credential-switching/amp.jsonl`. Cells: the account the retries carried (`B` = the new login; "kept A (n retries)" = every retry carried the old one), or for _next turn_ the account of the session's next turn after the switch; "turn failed" when the agent gave up the turn; in parentheses what else the run showed (a refresh grant, a revocation). Faults are the agent's retryable status, `401`, and none (next turn).
+
+| Versions                                        | native-file, 503                | native-file, 401                | native-file, next turn |
+| ----------------------------------------------- | ------------------------------- | ------------------------------- | ---------------------- |
+| 0.0.1782120930-g64087b                          | no retry (turn failed)          | no retry (turn failed)          | kept A                 |
+| 0.0.1785701947-g840756 – 0.0.1792022479-ge66e24 | kept A (3 retries), turn failed | kept A (3 retries), turn failed | kept A                 |
+
+| Versions                                        | second-session-login, 503       | second-session-login, 401       | second-session-login, next turn | ui-login, 503      | ui-login, 401      |
+| ----------------------------------------------- | ------------------------------- | ------------------------------- | ------------------------------- | ------------------ | ------------------ |
+| 0.0.1782120930-g64087b                          | no retry (turn failed)          | no retry (turn failed)          | kept A                          | kept A (4 retries) | kept A (4 retries) |
+| 0.0.1790820109-g3273db – 0.0.1792022479-ge66e24 | kept A (3 retries), turn failed | kept A (3 retries), turn failed | kept A                          | kept A (4 retries) | kept A (4 retries) |
+
+Measured 2026-10-26.
+
+**What the runs show:**
+
+- No version re-reads its login for a retry of a `503` or `401` or for the session's later requests. Amp 0.0.1782120930 (the dev shell's, outside the window) does not retry a failed thread creation at all. "Turn failed" is expected: the turn needs the gateway.
+- **UI login** (`/login` while the turn is pending): no login dialog opens.
+- **Second-session login** (`amp login`, which asks "Do you want to log in again?" and then runs the device grant): stores the new account beside the old one and makes it active; the running session keeps the old login (its bundle says "The login account changed. Run amp login in a new terminal.").
+- **Programmatic:** none; `amp account switch` changes the active saved account, as the second-session login does.
+
+**Selected strategy:** Every measured version: **M6**.
+
+**Needs a real test account:** A turn over the real thread gateway; the browser approval of `amp login`.
+
 ### Agent Harbor Output Options Mapping
 
 Amp's "official integration surface" for a TUI supervisor is:
@@ -560,3 +591,27 @@ amp
 **Priority**: High - official Cody successor with team features and no token limits
 
 **Documentation status**: CLI, authentication, session management, hooks, and MCP support are documented above. Hands-on verification recommended for your Amp version.
+
+## Live-upgrade declaration
+
+The per-agent part of [Live-Upgrades.md § Session Activity, Checkpoints and Restart Capture](../Live-Upgrades.md#session-activity-checkpoints-and-restart-capture)
+(fields defined in its § Per-agent declarations). "Verified" means observed on
+real traffic; "assumption" means not yet observed, to be verified by LU-M5
+with the version probe and tests that `RecoveryCapability`
+([Agent-Session-Supervision.md §6](../Agent-Session-Supervision.md#6-versioned-recovery-capability-contract))
+records for each version range.
+
+| Field              | Declaration                                                                                                                                                                                                    |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `resume`           | `amp threads continue <thread-id>`; the id is the stream-JSON `session_id`. AH has an `AmpAgent` (`crates/ah-agents/src/amp.rs`) and `AgentSoftware::Amp`, but no `AgentType` arm, so no resume argv is built. |
+| `quit`             | unknown.                                                                                                                                                                                                       |
+| `idle_prompt`      | unknown.                                                                                                                                                                                                       |
+| `turn_end_report`  | none: Amp has no hooks, and `agent.end` was not seen to fire in the TUI.                                                                                                                                       |
+| `sub_agent_report` | unknown.                                                                                                                                                                                                       |
+| `background_store` | unknown; threads are stored on Amp's servers.                                                                                                                                                                  |
+| `watcher_classes`  | unknown.                                                                                                                                                                                                       |
+| `rearm`            | unmeasured: the lab mock does not serve amp thread wire, so no turn ran.                                                                                                                                       |
+| `resume_behavior`  | unmeasured: blocked in the lab (see rearm); not recorded as false.                                                                                                                                             |
+| `draft`            | —                                                                                                                                                                                                              |
+| `quirks`           | no `AH_AMP_BINARY` override.                                                                                                                                                                                   |
+| `tested_versions`  | none.                                                                                                                                                                                                          |

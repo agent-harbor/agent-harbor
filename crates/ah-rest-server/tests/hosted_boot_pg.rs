@@ -3,6 +3,9 @@
 
 // Direct DDL matches the access_point_rls_runtime_pg / m0b test convention.
 #![allow(clippy::disallowed_methods)]
+// The hosted-operation scenarios (and the executor and gateway fixtures only
+// they use) are Unix-only, so off Unix those fixtures are compiled but unused.
+#![cfg_attr(not(unix), allow(dead_code))]
 
 //! The REAL `ah-rest-server` hosted surface serves the DB-backed
 //! `ah_platform_api::platform_router` over a forced-RLS PostgreSQL request pool,
@@ -219,6 +222,7 @@ use ah_platform_api::schema::{
 };
 use ah_platform_api::test_support;
 use ah_platform_api::test_support::HostedFixture;
+use ah_platform_api::third_party::contract::conformance::ApiContractAttestationSource;
 use ah_platform_api::third_party::flags::ThirdPartyFeatureFlagRequest;
 use ah_platform_api::third_party::relay::topology::RelayStoreTopology;
 use ah_rest_api_contract::SessionEvent as ApiSessionEvent;
@@ -352,6 +356,8 @@ async fn seed_live_byo_gateway(
             issued_at: now - 1,
             expires_at: now + 3_600,
             revoked_at: None,
+            session: None,
+            managed: None,
         })
         .await
         .expect("record live BYO executor SVID");
@@ -1703,6 +1709,11 @@ async fn boot_unified_app(url: &str, names: &PgNames) -> (Router, HostedCell) {
         // `t_arming_the_interlock_refuses_on_the_unwritten_planes`.
         third_party_flags: ThirdPartyFeatureFlagRequest::none(),
         third_party_harness_dir: None,
+        // TPWI M29 unit B5: the same API-contract source `server.rs`'s
+        // production boot declares, so this fixture keeps asserting the
+        // production shape. With no BYOS flag asked for, `arm` short-circuits
+        // before resolving it, so nothing is run and the timings are unchanged.
+        third_party_api_contract: ApiContractAttestationSource::MeasuredInProcess,
         relay_store_topology: RelayStoreTopology::SingleReplica,
     };
     let cell = boot_prepared_hosted_serving_cell(params).await.expect(
@@ -1804,6 +1815,7 @@ async fn test_real_hosted_background_worker_is_distinct_fail_closed_and_cross_or
         billing_client_override: None,
         third_party_flags: ThirdPartyFeatureFlagRequest::none(),
         third_party_harness_dir: None,
+        third_party_api_contract: ApiContractAttestationSource::MeasuredInProcess,
         relay_store_topology: RelayStoreTopology::SingleReplica,
     })
     .await
@@ -2446,6 +2458,8 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
             issued_at: now - 1,
             expires_at: now + 3_600,
             revoked_at: None,
+            session: None,
+            managed: None,
         })
         .await
         .expect("record the executor's issued SVID");
@@ -2551,6 +2565,7 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
             self_enroll_mints_per_minute: None,
             sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
             executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
+            max_session_lifetime_secs: None,
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()
@@ -4509,6 +4524,7 @@ async fn rest_server_agent_execution_routes_stay_reachable() {
             self_enroll_mints_per_minute: None,
             sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
             executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
+            max_session_lifetime_secs: None,
         },
         hosted_pg_names: Some(names.clone()),
         enable_webui: browser_e2e,
@@ -6610,6 +6626,8 @@ async fn seed_executor_identity(
             issued_at: now - 1,
             expires_at: now + 3_600,
             revoked_at: None,
+            session: None,
+            managed: None,
         })
         .await
         .unwrap_or_else(|error| panic!("seed executor identity {executor_id}: {error}"));
@@ -6746,6 +6764,7 @@ async fn rest_server_executor_share_runs_in_one_signed_org_transaction() {
             self_enroll_mints_per_minute: None,
             sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
             executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
+            max_session_lifetime_secs: None,
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()
@@ -7613,6 +7632,7 @@ async fn rest_server_places_work_on_the_orgs_own_executors_in_the_signed_org_con
             self_enroll_mints_per_minute: None,
             sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
             executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
+            max_session_lifetime_secs: None,
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()
@@ -7981,6 +8001,8 @@ async fn seed_live_team_gateway(
             issued_at: now - 1,
             expires_at: now + 3_600,
             revoked_at: None,
+            session: None,
+            managed: None,
         })
         .await
         .expect("record live BYO executor SVID");
@@ -8114,6 +8136,7 @@ async fn rest_server_selects_hosted_byo_executors_in_the_signed_org_context() {
             self_enroll_mints_per_minute: None,
             sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
             executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
+            max_session_lifetime_secs: None,
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()
@@ -8296,6 +8319,8 @@ async fn seed_instance_svid(seed: &AnyPool, serial: &str, org_id: &str, instance
             issued_at: now - 1,
             expires_at: now + 3_600,
             revoked_at: None,
+            session: None,
+            managed: None,
         })
         .await
         .expect("record the executor's issued SVID");
@@ -8956,6 +8981,7 @@ async fn hosted_executor_inventory_endpoints_read_in_the_signed_org_context() {
             self_enroll_mints_per_minute: None,
             sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
             executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
+            max_session_lifetime_secs: None,
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()
@@ -9596,6 +9622,7 @@ async fn hosted_boot_refuses_drifted_instance_leases_posture() {
             // posture check alone.
             third_party_flags: ThirdPartyFeatureFlagRequest::none(),
             third_party_harness_dir: None,
+            third_party_api_contract: ApiContractAttestationSource::MeasuredInProcess,
             relay_store_topology: RelayStoreTopology::SingleReplica,
         })
         .await
@@ -10471,6 +10498,7 @@ impl ByoCell {
                 executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(
                     &[0x6eu8; 32],
                 ),
+                max_session_lifetime_secs: None,
             },
             hosted_pg_names: Some(names.clone()),
             ..Default::default()
@@ -10544,6 +10572,8 @@ impl ByoCell {
                 issued_at: now - 1,
                 expires_at: now + 3_600,
                 revoked_at: None,
+                session: None,
+                managed: None,
             })
             .await
             .expect("record the executor's issued SVID");
@@ -14199,6 +14229,7 @@ async fn hosted_operation_progress_driver_acts_under_rls_and_refuses_integration
             byo_executor_enabled: true,
             managed_executor_enabled: false,
             self_enroll_mints_per_minute: None,
+            max_session_lifetime_secs: None,
         },
         hosted_pg_names: Some(names.clone()),
         operation_progress_interval: Duration::from_millis(300),
@@ -14982,6 +15013,8 @@ async fn record_executor_svid(
             issued_at: now - 1,
             expires_at: now + 3_600,
             revoked_at: None,
+            session: None,
+            managed: None,
         })
         .await
         .expect("record the executor's issued SVID");
@@ -15923,6 +15956,378 @@ async fn hosted_operations_run_scripts_and_workflows_on_the_orgs_executor_scenar
     );
 }
 
+/// The first executable `name` on this process's `PATH`.
+#[cfg(unix)]
+fn executable_on_path(name: &str) -> std::path::PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").expect("a PATH"))
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+        .unwrap_or_else(|| panic!("no {name} on PATH"))
+}
+
+/// An `operations-config` whose executions run with a `PATH` holding only
+/// `interpreter` (a symlink to this host's), under `dir`, with `extra` TOML
+/// (workflow-command registrations) appended.
+#[cfg(unix)]
+fn single_interpreter_config(
+    dir: &std::path::Path,
+    interpreter: &str,
+    extra: &str,
+) -> std::path::PathBuf {
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).expect("the execution path");
+    std::os::unix::fs::symlink(executable_on_path(interpreter), bin.join(interpreter))
+        .expect("link the interpreter");
+    let config = dir.join("operations.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[operations]\nexecution-path = \"{}\"\n{extra}",
+            bin.display()
+        ),
+    )
+    .expect("write the executor's operations-config");
+    config
+}
+
+/// A registered command that hands its execution's SDK credential to the
+/// test through the task workspace — what a command that starts a graph
+/// would use it for, done by the test from outside.
+const HANDOFF: &str = r#"import json, os
+with open("handoff.json", "w") as out:
+    json.dump({"token": os.environ.get("AH_SDK_TOKEN"), "base": os.environ.get("AH_SDK_BASE_URL")}, out)
+json.dump({"handedOff": "AH_SDK_TOKEN" in os.environ}, open(os.environ["AH_OPERATION_OUTPUT"], "w"))
+"#;
+
+/// Graph-Workflows GW4, asset availability: a workflow run's `script` nodes
+/// are placed only on an organization executor whose executions can run the
+/// script's pinned interpreter. On the REAL hosted plane with a REAL gateway,
+/// two REAL organization executors are connected: one whose executions run
+/// with only `sh` on their `PATH`, one with only `python3` — each advertises
+/// exactly that in its `operations.program` capability (`interpreters`). A
+/// run's sequence of a Python script, a shell script and a Node.js script
+/// dispatches the first to the Python executor and the second to the shell
+/// executor, where each really runs; the third, whose interpreter no
+/// executor of the fleet runs, is never dispatched: its operation is blocked
+/// for placement naming the interpreter, and the run with it. A registered
+/// command's execution there is given the SDK token bound to its operation
+/// (minted at dispatch, never in the durable command), and a run started
+/// with it is nested one level below the run that invoked the command — and
+/// so is a run started by the execution of an operation that token creates,
+/// whose own token is bound to that operation.
+#[cfg(unix)]
+#[test]
+fn hosted_script_nodes_run_only_on_executors_with_their_interpreter() {
+    run_hosted_operation_scenario(
+        hosted_script_nodes_run_only_on_executors_with_their_interpreter_scenario,
+    );
+}
+
+#[cfg(unix)]
+async fn hosted_script_nodes_run_only_on_executors_with_their_interpreter_scenario() {
+    let work = tempfile::tempdir().expect("work directory");
+    let workspace = work.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("the task workspace on the executors");
+    let workspace = std::fs::canonicalize(&workspace).expect("canonical workspace");
+
+    let cell = ByoCell::new("gwh-interpreters", false).await;
+    let _log = cell.log_on_panic();
+    let pki = ExecutorPki::new();
+    let gateway = OperationGateway::start(&cell, &pki).await;
+    let task_id = cell.create_operations_task(&cell.a, &workspace).await;
+    let token = cell.sdk_token(&cell.a, &task_id);
+
+    let shell_dir = work.path().join("shell-executor");
+    let python_dir = work.path().join("python-executor");
+    let shell_config = single_interpreter_config(&shell_dir, "sh", "");
+    let handoff = work.path().join("handoff.py");
+    std::fs::write(&handoff, HANDOFF).expect("write the registered program");
+    let python_config = single_interpreter_config(
+        &python_dir,
+        "python3",
+        &format!(
+            "[operations.workflow-commands.handoff]\nprogram = \"{}\"\ninterpreter = \"python\"\n",
+            handoff.display()
+        ),
+    );
+    let shell = PooledExecutor::connect(
+        &cell,
+        &pki,
+        &gateway,
+        &cell.a,
+        "sh-only",
+        &shell_dir.join("state"),
+        Some(&shell_config),
+    )
+    .await;
+    let python = PooledExecutor::connect(
+        &cell,
+        &pki,
+        &gateway,
+        &cell.a,
+        "python-only",
+        &python_dir.join("state"),
+        Some(&python_config),
+    )
+    .await;
+
+    let python_script = "import json, os\njson.dump({\"ran\": \"python\"}, open(os.environ[\"AH_OPERATION_OUTPUT\"], \"w\"))\n";
+    let shell_script = "printf '{\"ran\":\"sh\"}' > \"$AH_OPERATION_OUTPUT\"\n";
+    let node_script =
+        "require('fs').writeFileSync(process.env.AH_OPERATION_OUTPUT, '{\"ran\":\"node\"}')\n";
+    let asset = |path: &str, content: &str| {
+        serde_json::json!({"path": path,
+                           "digest": ah_rest_api_contract::workflow::bytes_digest(content.as_bytes())})
+    };
+    let (start_status, started) = cell
+        .post(
+            &format!("/api/v1/tasks/{task_id}/workflow-runs"),
+            ByoAuth::Sdk(&token),
+            serde_json::json!({
+                "contractVersion": 1, "key": "interpreters",
+                "definition": {
+                    "id": "interpreters", "schemaVersion": 1,
+                    "assets": [asset("first.py", python_script), {"path": "second.sh", "interpreter": "sh",
+                                "digest": ah_rest_api_contract::workflow::bytes_digest(shell_script.as_bytes())},
+                               asset("third.cjs", node_script)],
+                    "body": {"kind": "sequence", "id": "root", "steps": [
+                        {"kind": "script", "id": "first", "asset": "first.py"},
+                        {"kind": "script", "id": "second", "asset": "second.sh"},
+                        {"kind": "script", "id": "third", "asset": "third.cjs"}
+                    ]}
+                },
+                "assets": {"first.py": python_script, "second.sh": shell_script,
+                           "third.cjs": node_script}
+            }),
+        )
+        .await;
+    let run_id = started["run"]["id"].as_str().unwrap_or_default().to_string();
+    let run_path = format!("/api/v1/tasks/{task_id}/workflow-runs/{run_id}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+    let blocked = loop {
+        let (_, view) = cell.get(&run_path, ByoAuth::Sdk(&token)).await;
+        if view["run"]["status"] == serde_json::json!("blocked")
+            || tokio::time::Instant::now() > deadline
+        {
+            break view;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    };
+    cell.record(format!("the run: {blocked}"));
+    let instance = |path: &str| {
+        blocked["nodes"]
+            .as_array()
+            .and_then(|nodes| nodes.iter().find(|node| node["path"] == serde_json::json!(path)))
+            .cloned()
+            .unwrap_or_default()
+    };
+    let mut placed = Vec::new();
+    for path in ["first", "second"] {
+        let operation = instance(path)["operationId"].as_str().unwrap_or_default().to_string();
+        let stored = stored_until_settled(&cell.admin, &operation, Duration::from_secs(90)).await;
+        let session = stored["sessionId"].as_str().unwrap_or_default().to_string();
+        let executor = cell.assignment(&session).await.map(|assignment| assignment.executor_id);
+        placed.push((
+            path,
+            stored["status"].clone(),
+            stored["result"].clone(),
+            executor,
+        ));
+    }
+    let third_operation = instance("third")["operationId"].as_str().unwrap_or_default().to_string();
+    let third = stored_until_settled(&cell.admin, &third_operation, Duration::from_secs(60)).await;
+
+    // A registered command's execution on an organization executor is
+    // dispatched with an SDK token bound to its operation: minted at
+    // dispatch, sealed into the command's grant (the durable command never
+    // holds it), redeemed by the executor, and in the program's environment.
+    // A run started with it is nested under the run whose node it executes.
+    let (nesting_status, nesting) = cell
+        .post(
+            &format!("/api/v1/tasks/{task_id}/workflow-runs"),
+            ByoAuth::Sdk(&token),
+            serde_json::json!({
+                "contractVersion": 1, "key": "nesting",
+                "definition": {
+                    "id": "nesting", "schemaVersion": 1,
+                    "body": {"kind": "workflow", "id": "call",
+                             "workflow": {"name": "handoff",
+                                          "revision": ah_rest_api_contract::workflow::bytes_digest(HANDOFF.as_bytes())}}
+                }
+            }),
+        )
+        .await;
+    let nesting_id = nesting["run"]["id"].as_str().unwrap_or_default().to_string();
+    let call_operation = nesting["nodes"]
+        .as_array()
+        .and_then(|nodes| nodes.iter().find(|node| node["path"] == serde_json::json!("call")))
+        .and_then(|node| node["operationId"].as_str())
+        .unwrap_or_default()
+        .to_string();
+    let call = stored_until_settled(&cell.admin, &call_operation, Duration::from_secs(90)).await;
+    let call_session = call["sessionId"].as_str().unwrap_or_default().to_string();
+    let call_command = cell
+        .assignment(&call_session)
+        .await
+        .map(|assignment| assignment.command_id)
+        .unwrap_or_default();
+    let call_payload: Option<String> =
+        sqlx::query_scalar("SELECT payload FROM public.commands WHERE command_id = $1")
+            .bind(&call_command)
+            .fetch_optional(&cell.admin)
+            .await
+            .expect("read the durable command")
+            .flatten();
+    let handed: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(workspace.join("handoff.json")).unwrap_or_default(),
+    )
+    .unwrap_or_default();
+    let handed_token = handed["token"].as_str().unwrap_or_default().to_string();
+    let (nested_status, nested) = cell
+        .post(
+            &format!("/api/v1/tasks/{task_id}/workflow-runs"),
+            ByoAuth::Sdk(&handed_token),
+            serde_json::json!({
+                "contractVersion": 1, "key": "nested",
+                "definition": {"id": "nested", "schemaVersion": 1,
+                               "body": {"kind": "wait", "id": "w",
+                                        "until": {"on": "event", "event": "never"}}}
+            }),
+        )
+        .await;
+    // Through an intermediate operation the path does not shorten: the
+    // command's token creates a `workflow` operation running the same
+    // command, whose execution (dispatched with a token bound to THAT
+    // operation) hands its own token over; a run started with it is nested
+    // under the run that invoked the first command, exactly as before.
+    let (indirect_status, indirect) = cell
+        .post(
+            &format!("/api/v1/tasks/{task_id}/operations"),
+            ByoAuth::Sdk(&handed_token),
+            serde_json::json!({"contractVersion": 1, "kind": "workflow", "key": "indirect",
+                               "command": "handoff", "input": {}}),
+        )
+        .await;
+    let indirect_operation = indirect["operation"]["id"].as_str().unwrap_or_default().to_string();
+    let indirect_call =
+        stored_until_settled(&cell.admin, &indirect_operation, Duration::from_secs(90)).await;
+    let rehanded: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(workspace.join("handoff.json")).unwrap_or_default(),
+    )
+    .unwrap_or_default();
+    let indirect_token = rehanded["token"].as_str().unwrap_or_default().to_string();
+    let (via_operation_status, via_operation) = cell
+        .post(
+            &format!("/api/v1/tasks/{task_id}/workflow-runs"),
+            ByoAuth::Sdk(&indirect_token),
+            serde_json::json!({
+                "contractVersion": 1, "key": "via-operation",
+                "definition": {"id": "via-operation", "schemaVersion": 1,
+                               "body": {"kind": "wait", "id": "w",
+                                        "until": {"on": "event", "event": "never"}}}
+            }),
+        )
+        .await;
+    let (shell_id, python_id) = (shell.id.clone(), python.id.clone());
+    shell.shutdown().await;
+    python.shutdown().await;
+    gateway.stop();
+    cell.finish().await;
+
+    assert_eq!(start_status, StatusCode::CREATED, "{started}");
+    assert_eq!(
+        placed[0],
+        (
+            "first",
+            serde_json::json!("succeeded"),
+            serde_json::json!({"ran": "python"}),
+            Some(python_id)
+        ),
+        "the Python script ran on the executor whose executions have python3"
+    );
+    assert_eq!(
+        placed[1],
+        (
+            "second",
+            serde_json::json!("succeeded"),
+            serde_json::json!({"ran": "sh"}),
+            Some(shell_id)
+        ),
+        "the shell script ran on the executor whose executions have sh"
+    );
+    assert_eq!(third["status"], serde_json::json!("blocked"), "{third}");
+    assert_eq!(
+        third["error"],
+        serde_json::json!("placement_unsatisfied"),
+        "{third}"
+    );
+    assert!(third["sessionId"].is_null(), "never dispatched: {third}");
+    assert_eq!(
+        blocked["run"]["status"],
+        serde_json::json!("blocked"),
+        "{blocked}"
+    );
+    assert_eq!(
+        blocked["run"]["blockers"][0]["code"],
+        serde_json::json!("placement_unsatisfied"),
+        "{blocked}"
+    );
+
+    assert_eq!(nesting_status, StatusCode::CREATED, "{nesting}");
+    assert_eq!(call["status"], serde_json::json!("succeeded"), "{call}");
+    assert_eq!(
+        call["result"],
+        serde_json::json!({"handedOff": true}),
+        "{call}"
+    );
+    assert!(
+        !handed_token.is_empty(),
+        "the execution got its SDK token: {handed}"
+    );
+    assert!(
+        handed["base"].as_str().unwrap_or_default().ends_with("/api/v1"),
+        "{handed}"
+    );
+    let call_payload = call_payload.unwrap_or_default();
+    assert!(
+        !call_payload.is_empty() && !call_payload.contains(&handed_token),
+        "the durable command never holds the token: {call_payload}"
+    );
+    assert_eq!(nested_status, StatusCode::CREATED, "{nested}");
+    assert_eq!(nested["run"]["depth"], serde_json::json!(2), "{nested}");
+    assert_eq!(
+        nested["run"]["lineage"][0]["runId"],
+        serde_json::json!(nesting_id),
+        "{nested}"
+    );
+    assert_eq!(
+        nested["run"]["lineage"][0]["nodeId"],
+        serde_json::json!("call"),
+        "{nested}"
+    );
+
+    assert_eq!(indirect_status, StatusCode::CREATED, "{indirect}");
+    assert_eq!(
+        indirect_call["status"],
+        serde_json::json!("succeeded"),
+        "{indirect_call}"
+    );
+    assert!(
+        !indirect_token.is_empty() && indirect_token != handed_token,
+        "the intermediate operation's execution got a token of its own: {rehanded}"
+    );
+    assert_eq!(via_operation_status, StatusCode::CREATED, "{via_operation}");
+    assert_eq!(
+        via_operation["run"]["depth"],
+        serde_json::json!(2),
+        "{via_operation}"
+    );
+    assert_eq!(
+        via_operation["run"]["lineage"], nested["run"]["lineage"],
+        "{via_operation}"
+    );
+}
+
 /// Graph-Workflows "Operation executions on an organization's executor": an
 /// executor that crashes mid-run interrupts the run exactly as a crashed
 /// server executor does. The dispatching replica stops renewing the
@@ -16499,4 +16904,628 @@ async fn hosted_operation_gateway_keeps_a_long_runs_claim_alive_scenario() {
         "the program outlived its original claim ({first}), so only the keep-alive kept it: \
          completed {completed_at:?}"
     );
+}
+
+// ============================================================================
+// Fleet-Session-Archive FSA7: the continuation of a team's session is the
+// team's.
+// ============================================================================
+
+/// A member of a team who is not an organization operator reaches a
+/// team-owned session only through its team. They may continue it
+/// (`POST /api/v1/sessions/{id}/continuations`), and the continuation takes
+/// the source's team, so the same member then uploads its recording and reads
+/// it back through the same team. Before the continuation took its source's
+/// team it was an organization-level session, which the session team-scope
+/// gate answers `404` to such a member, so its recording could not be
+/// uploaded. A member of another team reaches neither.
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_team_member_continues_its_teams_session_and_records_the_continuation() {
+    let mut log = TestLog::new("fsa7-team-continuation");
+    let admin_url = postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL the test recipes provide; \
+         refusing a vacuous pass",
+    );
+    let dbname = format!("hostedboot_{}", uniq());
+    let url = create_test_database(&admin_url, &dbname).await;
+    let admin = admin_pool(&url).await;
+    let names = shared_public_names();
+    let mut fixture = HostedFixture::with_database(&test_log_dir(), &admin_url, &dbname, &names);
+    run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_key: test_support::org_context_key_for_tests(),
+        hosted_migrator: test_support::hosted_migrator_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("full-current one-shot must create product schema + prepare platform");
+    let serving_url = test_support::prepare_request_login(&admin, &url, &names).await;
+    let maintenance_url = test_support::prepare_maintenance_login(&admin, &url, &names).await;
+    let worker_url = prepare_product_worker_login(&admin, &url, &names).await;
+    let (_executor_ca_dir, executor_ca_cert, executor_ca_key) = test_executor_ca();
+
+    const TEAM: &str = "71717171-7171-4717-8717-717171717171";
+    const OTHER_TEAM: &str = "72727272-7272-4727-8727-727272727272";
+    let seed = schema_pool(&url, &names).await;
+    let owner = create_user(&seed, &format!("fsa7-owner-{}@example.test", uniq())).await;
+    let org = create_org(&seed, &format!("fsa7-org-{}", uniq()), &owner).await;
+    let member = create_user(&seed, &format!("fsa7-member-{}@example.test", uniq())).await;
+    add_org_member(&seed, &org, &member, "member").await;
+    create_team(&seed, &org, &member, TEAM, "FSA7", "fsa7", "active").await;
+    let outsider = create_user(&seed, &format!("fsa7-outsider-{}@example.test", uniq())).await;
+    add_org_member(&seed, &org, &outsider, "member").await;
+    create_team(
+        &seed,
+        &org,
+        &outsider,
+        OTHER_TEAM,
+        "FSA7 other",
+        "fsa7-other",
+        "active",
+    )
+    .await;
+    let cookie = |user: &str, team: &str| {
+        let raw = format!("fsa7-cookie-{}", uniq());
+        let csrf = format!("fsa7-csrf-{}", uniq());
+        (raw, csrf, user.to_string(), team.to_string())
+    };
+    let member_session = cookie(&member, TEAM);
+    let outsider_session = cookie(&outsider, OTHER_TEAM);
+    for (raw, csrf, user, team) in [&member_session, &outsider_session] {
+        sqlx::query(
+            "INSERT INTO auth_sessions \
+             (id_hash, user_id, auth_level, csrf_token, acting_org_id, acting_team_id, expires_at) \
+             VALUES ($1, $2, 'authenticated', $3, $4::uuid, $5, NOW() + INTERVAL '15 minutes')",
+        )
+        .bind(ah_auth::hash_session_id(raw))
+        .bind(user)
+        .bind(csrf)
+        .bind(&org)
+        .bind(team)
+        .execute(&seed)
+        .await
+        .expect("seed hosted cookie session");
+    }
+    seed.close().await;
+    let source = format!("fsa7-source-{}", uniq());
+    seed_team_session_with_id(&admin, &org, TEAM, &source, "fsa7").await;
+
+    let recordings = tempfile::tempdir().expect("recordings directory");
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        database_path: serving_url.clone(),
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        jwt_issuers: Some(vec!["https://platform.agentharbor.test".to_string()]),
+        jwt_audiences: Some(vec!["agent-harbor-rest".to_string()]),
+        recordings_dir: Some(recordings.path().to_path_buf()),
+        platform: PlatformConfig {
+            enabled: true,
+            local_identity_fixtures_enabled: false,
+            billing_service_url: None,
+            serving_database_url: Some(serving_url.clone()),
+            worker_database_url: Some(worker_url),
+            maintenance_database_url: Some(maintenance_url),
+            org_context_signer: Some(test_support::org_context_signer_for_tests()),
+            sso_secrets_kek: Some(test_sso_kek()),
+            canonical_origin: None,
+            front_door_origin_hosts: Vec::new(),
+            marketing_root: None,
+            executor_svid_ca_cert_path: Some(executor_ca_cert),
+            executor_svid_ca_key_path: Some(executor_ca_key),
+            executor_trust_domain: Some("executors.agentharbor.test".to_string()),
+            executor_gateway_url: Some("https://gateway.agentharbor.test".to_string()),
+            byo_executor_enabled: true,
+            managed_executor_enabled: false,
+            self_enroll_mints_per_minute: None,
+            sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
+            executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
+            max_session_lifetime_secs: None,
+        },
+        hosted_pg_names: Some(names.clone()),
+        ..Default::default()
+    };
+    let server = Server::new(config).await.expect("the hosted server boots");
+    let bound = server.bind().await.expect("bind the hosted server");
+    let base = format!("http://{}", bound.local_addr());
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(async move {
+        bound
+            .serve_with_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let request = |method: reqwest::Method,
+                   path: &str,
+                   (raw, csrf, _, team): &(String, String, String, String)| {
+        client
+            .request(method, format!("{base}{path}"))
+            .header("host", "agent-harbor.com")
+            .header(
+                reqwest::header::COOKIE,
+                format!("{}={raw}", ah_auth::SESSION_COOKIE_NAME),
+            )
+            .header("X-AH-Team", team.as_str())
+            .header("X-CSRF-Token", csrf.as_str())
+    };
+
+    // The member continues the team's session.
+    let response = request(
+        reqwest::Method::POST,
+        &format!("/api/v1/sessions/{source}/continuations"),
+        &member_session,
+    )
+    .json(&serde_json::json!({"agent": "claude-code", "cwd": "/w"}))
+    .send()
+    .await
+    .expect("register the continuation");
+    let status = response.status();
+    let body: serde_json::Value = response.json().await.unwrap_or_default();
+    log.record(format!("register: {status} {body}"));
+    assert_eq!(status, StatusCode::OK, "{body}; log={}", log.path.display());
+    let continuation = body["session_id"].as_str().expect("continuation id").to_string();
+    let team: Option<String> = sqlx::query_scalar("SELECT team_id FROM sessions WHERE id = $1")
+        .bind(&continuation)
+        .fetch_one(&admin)
+        .await
+        .expect("the continuation's row");
+    assert_eq!(
+        team.as_deref(),
+        Some(TEAM),
+        "the continuation is the team's"
+    );
+
+    // The member uploads its recording and reads it back.
+    let mut frames = Vec::new();
+    for seq in 1..=3u32 {
+        let payload = serde_json::json!({"type": "log", "level": "info",
+            "message": format!("frame {seq}"), "timestamp": seq});
+        let record =
+            ah_recorder::format::Record::AgentEvent(ah_recorder::format::RecAgentEvent::new(
+                u64::from(seq),
+                seq,
+                0,
+                serde_json::to_vec(&payload).unwrap(),
+            ));
+        let mut bytes = Vec::new();
+        record.write_to(&mut bytes).expect("encode");
+        frames.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        frames.extend_from_slice(&bytes);
+    }
+    let response = request(
+        reqwest::Method::POST,
+        &format!("/api/v1/sessions/{continuation}/recording/append"),
+        &member_session,
+    )
+    .header("Content-Type", "application/vnd.ah.ahr-frames")
+    .header("X-AH-Last-Event-Seq", "3")
+    .header("X-AH-Frame-Count", "3")
+    .body(frames)
+    .send()
+    .await
+    .expect("append");
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    log.record(format!("append: {status} {text}"));
+    assert_eq!(status, StatusCode::OK, "{text}; log={}", log.path.display());
+    let response = request(
+        reqwest::Method::POST,
+        &format!("/api/v1/sessions/{continuation}/recording/finalize"),
+        &member_session,
+    )
+    .json(&serde_json::json!({"final_event_seq": 3}))
+    .send()
+    .await
+    .expect("finalize");
+    assert_eq!(response.status(), StatusCode::OK, "finalize");
+    let response = request(
+        reqwest::Method::GET,
+        &format!("/api/v1/sessions/{continuation}/recording?format=ahr"),
+        &member_session,
+    )
+    .send()
+    .await
+    .expect("download");
+    assert_eq!(response.status(), StatusCode::OK, "download");
+    let downloaded = recordings.path().join("downloaded.ahr");
+    std::fs::write(&downloaded, response.bytes().await.unwrap()).unwrap();
+    let records = ah_recorder::AhrReader::new(&downloaded)
+        .expect("a readable AHR")
+        .read_all_records()
+        .expect("records");
+    assert_eq!(records.len(), 3, "every uploaded frame reads back");
+    let detail: serde_json::Value = request(
+        reqwest::Method::GET,
+        &format!("/api/v1/sessions/{continuation}"),
+        &member_session,
+    )
+    .send()
+    .await
+    .expect("detail")
+    .json()
+    .await
+    .expect("detail JSON");
+    assert_eq!(detail["continuesFrom"], source.as_str(), "{detail}");
+
+    // A member of another team reaches neither session.
+    for path in [
+        format!("/api/v1/sessions/{continuation}"),
+        format!("/api/v1/sessions/{source}"),
+        format!("/api/v1/sessions/{continuation}/recording?format=ahr"),
+    ] {
+        let response = request(reqwest::Method::GET, &path, &outsider_session)
+            .send()
+            .await
+            .expect("outsider request");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+    let response = request(
+        reqwest::Method::POST,
+        &format!("/api/v1/sessions/{source}/continuations"),
+        &outsider_session,
+    )
+    .json(&serde_json::json!({"agent": "claude-code"}))
+    .send()
+    .await
+    .expect("outsider continuation");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    shutdown_tx.send(()).expect("signal shutdown");
+    handle.await.expect("server task").expect("structured shutdown");
+    teardown(&admin, &names).await;
+    admin.close().await;
+    fixture.release().await;
+}
+
+/// The stored record of workflow run `run_id`, read from its row (never
+/// through the API: a run read would advance it).
+async fn stored_run(admin: &AnyPool, run_id: &str) -> (String, serde_json::Value) {
+    let (status, document): (String, String) =
+        sqlx::query_as("SELECT status, document FROM workflow_runs WHERE run_id = $1")
+            .bind(run_id)
+            .fetch_one(admin)
+            .await
+            .unwrap_or_else(|error| panic!("read stored run {run_id}: {error}"));
+    let document: serde_json::Value =
+        serde_json::from_str(&document).expect("the stored run document is JSON");
+    (status, document["record"].clone())
+}
+
+/// Graph-Workflows GW4 on the REAL hosted plane: workflow runs advance with
+/// nobody reading them. The served production `ah_rest_server::Server` over
+/// the converged forced-RLS catalog runs the progress driver's run pass as
+/// the product background login (`ah_session_delivery_worker`), which only
+/// LISTS runs that are running or blocked — through its one SELECT-only
+/// policy and column grant on `workflow_runs` — and advances each with
+/// request authority signed for the run's own organization.
+///
+/// Organization A starts a run whose body is a sequence of a deadline wait
+/// and an event wait; organization B a run of one event wait. The events are
+/// delivered, and no run is read again: the driver folds each wait as it
+/// settles, admits the next node (an operation created on the request login
+/// under the forced tenant floor), and settles both runs `succeeded`, as the
+/// rows show. Organization A's token reads no run of organization B: not in
+/// its own task's path (`run_not_found`), and not in B's task's path.
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_workflow_run_progress_driver_acts_under_rls() {
+    let mut log = TestLog::new("gw4-run-progress-driver-hosted");
+    let admin_url = postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("hostedgw4_{}", uniq());
+    let url = create_test_database(&admin_url, &dbname).await;
+    let admin = admin_pool(&url).await;
+    let names = shared_public_names();
+    let mut fixture = HostedFixture::with_database(&test_log_dir(), &admin_url, &dbname, &names);
+    run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_key: test_support::org_context_key_for_tests(),
+        hosted_migrator: test_support::hosted_migrator_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("prepare the product catalog and platform roles");
+    let request_url = test_support::prepare_request_login(&admin, &url, &names).await;
+    let maintenance_url = test_support::prepare_maintenance_login(&admin, &url, &names).await;
+    let worker_url = prepare_product_worker_login(&admin, &url, &names).await;
+
+    let seed = schema_pool(&url, &names).await;
+    let suffix = uniq();
+    let email_a = format!("gw4-alice-{suffix}@hb.test");
+    let email_b = format!("gw4-bob-{suffix}@hb.test");
+    let alice = create_user(&seed, &email_a).await;
+    let bob = create_user(&seed, &email_b).await;
+    let org_a = create_org(&seed, &format!("hb-gw4-a-{suffix}"), &alice).await;
+    let org_b = create_org(&seed, &format!("hb-gw4-b-{suffix}"), &bob).await;
+    let task_a = seed_attributed_task(&seed, &org_a, &alice, "gw4-a").await;
+    let task_b = seed_attributed_task(&seed, &org_b, &bob, "gw4-b").await;
+
+    let (_executor_ca_dir, executor_ca_cert, executor_ca_key) = test_executor_ca();
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        database_path: request_url.clone(),
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        jwt_issuers: Some(vec!["https://platform.agentharbor.test".to_string()]),
+        jwt_audiences: Some(vec!["agent-harbor-rest".to_string()]),
+        platform: PlatformConfig {
+            enabled: true,
+            local_identity_fixtures_enabled: false,
+            billing_service_url: None,
+            serving_database_url: Some(request_url.clone()),
+            worker_database_url: Some(worker_url),
+            maintenance_database_url: Some(maintenance_url),
+            org_context_signer: Some(test_support::org_context_signer_for_tests()),
+            sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
+            executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
+            sso_secrets_kek: Some(test_sso_kek()),
+            canonical_origin: None,
+            front_door_origin_hosts: Vec::new(),
+            marketing_root: None,
+            executor_svid_ca_cert_path: Some(executor_ca_cert),
+            executor_svid_ca_key_path: Some(executor_ca_key),
+            executor_trust_domain: Some("executors.agentharbor.test".to_string()),
+            executor_gateway_url: Some("https://gateway.agentharbor.test".to_string()),
+            byo_executor_enabled: true,
+            managed_executor_enabled: false,
+            self_enroll_mints_per_minute: None,
+            max_session_lifetime_secs: None,
+        },
+        hosted_pg_names: Some(names.clone()),
+        operation_progress_interval: Duration::from_millis(300),
+        ..Default::default()
+    };
+    let server = Server::new(config)
+        .await
+        .expect("production hosted server must accept the restricted principals");
+    let bound = server.bind().await.expect("bind the production hosted server");
+    let base = format!("http://{}", bound.local_addr());
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server_handle = tokio::spawn(async move {
+        bound
+            .serve_with_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("build HTTP client");
+    let mint = |bearer: String, org: String, task: String| {
+        let client = client.clone();
+        let base = base.clone();
+        async move {
+            let minted: serde_json::Value = client
+                .post(format!("{base}/api/v1/tasks/{task}/sdk-token"))
+                .header("host", "agent-harbor.com")
+                .header(reqwest::header::AUTHORIZATION, &bearer)
+                .header("X-AH-Tenant", &org)
+                .send()
+                .await
+                .expect("mint the task's SDK token")
+                .json()
+                .await
+                .expect("decode the minted SDK token");
+            minted["token"]
+                .as_str()
+                .unwrap_or_else(|| panic!("no SDK token minted: {minted}"))
+                .to_string()
+        }
+    };
+    let sdk_a = mint(
+        bearer_for_org(&alice, &email_a, &org_a),
+        org_a.clone(),
+        task_a.clone(),
+    )
+    .await;
+    let sdk_b = mint(
+        bearer_for_org(&bob, &email_b, &org_b),
+        org_b.clone(),
+        task_b.clone(),
+    )
+    .await;
+    let sdk =
+        |token: &str, method: reqwest::Method, path: String, body: Option<serde_json::Value>| {
+            let client = client.clone();
+            let base = base.clone();
+            let token = token.to_string();
+            async move {
+                let mut request = client
+                    .request(method, format!("{base}/api/v1{path}"))
+                    .header("host", "agent-harbor.com")
+                    .header(
+                        reqwest::header::AUTHORIZATION,
+                        format!("AhSdkToken {token}"),
+                    );
+                if let Some(body) = body {
+                    request = request.json(&body);
+                }
+                let response = request.send().await.expect("send the SDK request");
+                let status = response.status().as_u16();
+                let text = response.text().await.expect("read the SDK response");
+                (
+                    status,
+                    serde_json::from_str::<serde_json::Value>(&text)
+                        .unwrap_or(serde_json::Value::String(text)),
+                )
+            }
+        };
+
+    let at = (chrono::Utc::now() + chrono::Duration::seconds(1)).to_rfc3339();
+    let definition_a = serde_json::json!({
+        "id": "hosted-a", "schemaVersion": 1,
+        "body": {"kind": "sequence", "id": "root", "steps": [
+            {"kind": "wait", "id": "pause",
+             "until": {"on": "deadline", "at": {"op": "literal", "value": at}}},
+            {"kind": "wait", "id": "signal", "until": {"on": "event", "event": "go-a"}}
+        ]}
+    });
+    let definition_b = serde_json::json!({
+        "id": "hosted-b", "schemaVersion": 1,
+        "body": {"kind": "wait", "id": "signal", "until": {"on": "event", "event": "go-b"}}
+    });
+    let (status_a, started_a) = sdk(
+        &sdk_a,
+        reqwest::Method::POST,
+        format!("/tasks/{task_a}/workflow-runs"),
+        Some(
+            serde_json::json!({"contractVersion": 1, "key": "hosted", "definition": definition_a}),
+        ),
+    )
+    .await;
+    assert_eq!(status_a, 201, "start org A's run: {started_a}");
+    let (status_b, started_b) = sdk(
+        &sdk_b,
+        reqwest::Method::POST,
+        format!("/tasks/{task_b}/workflow-runs"),
+        Some(
+            serde_json::json!({"contractVersion": 1, "key": "hosted", "definition": definition_b}),
+        ),
+    )
+    .await;
+    assert_eq!(status_b, 201, "start org B's run: {started_b}");
+    let run_a = started_a["run"]["id"].as_str().expect("run id").to_string();
+    let run_b = started_b["run"]["id"].as_str().expect("run id").to_string();
+    for (token, task, event) in [(&sdk_a, &task_a, "go-a"), (&sdk_b, &task_b, "go-b")] {
+        let (status, delivered) = sdk(
+            token,
+            reqwest::Method::POST,
+            format!("/tasks/{task}/wait-events"),
+            Some(serde_json::json!({
+                "contractVersion": 1, "event": event, "eventId": format!("{event}-1"),
+                "payload": {"go": true}
+            })),
+        )
+        .await;
+        assert_eq!(status, 201, "deliver {event}: {delivered}");
+    }
+
+    // With nobody reading a run, the driver settles both.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let (mut final_a, mut final_b);
+    loop {
+        final_a = stored_run(&admin, &run_a).await;
+        final_b = stored_run(&admin, &run_b).await;
+        let terminal =
+            |status: &str| matches!(status, "succeeded" | "failed" | "cancelled" | "blocked");
+        if (terminal(&final_a.0) && terminal(&final_b.0)) || tokio::time::Instant::now() > deadline
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let instances: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT CAST(org_id AS TEXT), run_id, status FROM workflow_node_instances \
+         ORDER BY run_id, created_at, instance_id",
+    )
+    .fetch_all(&admin)
+    .await
+    .expect("read the node instances");
+    let operations: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT CAST(org_id AS TEXT), run_id, status FROM task_operations ORDER BY run_id, operation_key",
+    )
+    .fetch_all(&admin)
+    .await
+    .expect("read the run operations");
+
+    // Organization A's token reaches no run of organization B.
+    let (in_own_task, in_own_task_body) = sdk(
+        &sdk_a,
+        reqwest::Method::GET,
+        format!("/tasks/{task_a}/workflow-runs/{run_b}"),
+        None,
+    )
+    .await;
+    let (in_b_task, _) = sdk(
+        &sdk_a,
+        reqwest::Method::GET,
+        format!("/tasks/{task_b}/workflow-runs/{run_b}"),
+        None,
+    )
+    .await;
+    let (listed_status, listed) = sdk(
+        &sdk_a,
+        reqwest::Method::GET,
+        format!("/tasks/{task_a}/workflow-runs"),
+        None,
+    )
+    .await;
+    log.record(format!(
+        "run_a={final_a:?}\nrun_b={final_b:?}\ninstances={instances:?}\noperations={operations:?}\n\
+         cross: own-task={in_own_task} {in_own_task_body} b-task={in_b_task} \
+         listed={listed_status} {listed}"
+    ));
+
+    shutdown_tx.send(()).expect("signal the production server shutdown");
+    server_handle
+        .await
+        .expect("hosted server task joins")
+        .expect("production structured shutdown succeeds");
+    drop(seed);
+    teardown(&admin, &names).await;
+    admin.close().await;
+    fixture.release().await;
+
+    assert_eq!(
+        final_a.0, "succeeded",
+        "org A's run settled unread: {}",
+        final_a.1
+    );
+    assert_eq!(
+        final_b.0, "succeeded",
+        "org B's run settled unread: {}",
+        final_b.1
+    );
+    let rows_of = |run: &str| -> Vec<(String, String)> {
+        instances
+            .iter()
+            .filter(|(_, run_id, _)| run_id == run)
+            .map(|(org, _, status)| (org.clone(), status.clone()))
+            .collect()
+    };
+    assert_eq!(
+        rows_of(&run_a),
+        vec![(org_a.clone(), "succeeded".to_string()); 3],
+        "root, pause and signal of org A's run, all in org A"
+    );
+    assert_eq!(
+        rows_of(&run_b),
+        vec![(org_b.clone(), "succeeded".to_string())]
+    );
+    let mut expected_operations = vec![
+        (org_a.clone(), run_a.clone(), "succeeded".to_string()),
+        (org_a.clone(), run_a.clone(), "succeeded".to_string()),
+        (org_b.clone(), run_b.clone(), "succeeded".to_string()),
+    ];
+    expected_operations.sort_by(|left, right| left.1.cmp(&right.1));
+    assert_eq!(
+        operations, expected_operations,
+        "each wait node is one operation of its own organization"
+    );
+    assert_eq!(in_own_task, 404, "{in_own_task_body}");
+    assert_eq!(
+        in_own_task_body["error"],
+        serde_json::json!("run_not_found")
+    );
+    assert_ne!(
+        in_b_task, 200,
+        "a token of org A's task never reaches org B's task"
+    );
+    assert_eq!(listed_status, 200);
+    let listed_ids: Vec<&str> = listed["runs"]
+        .as_array()
+        .expect("runs")
+        .iter()
+        .filter_map(|run| run["id"].as_str())
+        .collect();
+    assert_eq!(listed_ids, vec![run_a.as_str()]);
 }

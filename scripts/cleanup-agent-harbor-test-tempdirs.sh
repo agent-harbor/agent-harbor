@@ -32,9 +32,34 @@ MINGW* | MSYS* | CYGWIN* | Windows_NT) is_windows=1 ;;
 *) is_windows=0 ;;
 esac
 
+# The mount table and the process list, read once per run on the first
+# candidate rather than once per directory. Each `ps -A` plus the scan of its
+# ~2 000 lines in Bash took several seconds on hms at load ~270 (2026-10-29),
+# so three stale directories cost 48s, and the
+# `stale_temp_cleanup_removes_only_agent_harbor_owned_dirs` check timed out at
+# 60s. A process that starts using a 2h-old directory after this snapshot was
+# equally missed by the per-directory `ps`, which also ran before the removal.
+reference_snapshot=""
+
+take_reference_snapshot() {
+  [[ -n "$reference_snapshot" ]] && return 0
+  # A file, not a variable: the process list is ~10 MB of argv on a busy
+  # build host, and a here-string would rewrite it to a temp file for every
+  # directory checked.
+  reference_snapshot="$(mktemp "${TMPDIR:-/tmp}/ah-tempdir-sweep-refs.XXXXXX")"
+  trap 'rm -f -- "$reference_snapshot"' EXIT
+  {
+    mount 2>/dev/null || true
+    # `-A` (all processes) is portable across BusyBox, GNU procps, and
+    # macOS; the historical `-axo` form is BSD-only and fails on Git
+    # Bash's procps build. This script's own row is dropped; its argv names
+    # no candidate directory anyway.
+    ps -A -o pid=,args= 2>/dev/null | awk -v self="$$" '$1 != self' || true
+  } >"$reference_snapshot"
+}
+
 path_is_referenced() {
   local path="$1"
-  local pid args
 
   # Skip the mount/ps probe on Windows: there are no path-based FUSE
   # mounts (drive letters are managed by WinFsp/FSKit out-of-band) and
@@ -47,22 +72,8 @@ path_is_referenced() {
     return 1
   fi
 
-  if mount | grep -F -- "$path" >/dev/null 2>&1; then
-    return 0
-  fi
-
-  # `-A` (all processes) is portable across BusyBox, GNU procps, and
-  # macOS; the historical `-axo` form is BSD-only and fails on Git
-  # Bash's procps build.
-  while read -r pid args; do
-    [[ -z "${pid:-}" ]] && continue
-    [[ "$pid" == "$$" || "$pid" == "${BASHPID:-}" ]] && continue
-    if [[ "$args" == *"$path"* ]]; then
-      return 0
-    fi
-  done < <(ps -A -o pid=,args= 2>/dev/null || true)
-
-  return 1
+  take_reference_snapshot
+  grep -F -q -- "$path" "$reference_snapshot"
 }
 
 is_agent_harbor_tempdir() {

@@ -19,6 +19,7 @@ import * as path from 'path';
 import * as os from 'os';
 import * as fs from 'fs';
 import { execSync } from 'child_process';
+import { createIsolatedProfileCopy } from '../../profile-copy.js';
 
 /**
  * Context object returned by createLiveTestContext.
@@ -231,40 +232,6 @@ function getChromiumPath(): string {
       );
     }
   }
-}
-
-/**
- * Copy a browser profile into a temporary directory for isolated test runs.
- * This avoids Chrome singleton locks when the source profile is already open.
- *
- * @param sourceProfilePath - Absolute path to the source browser profile
- * @returns Absolute path to the temporary copied profile
- */
-function createIsolatedProfileCopy(sourceProfilePath: string): string {
-  const tempProfilePath = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-harbor-live-profile-'));
-  const ignoredEntries = new Set([
-    'SingletonCookie',
-    'SingletonLock',
-    'SingletonSocket',
-    'lockfile',
-    'DevToolsActivePort',
-  ]);
-
-  fs.cpSync(sourceProfilePath, tempProfilePath, {
-    recursive: true,
-    filter: sourcePath => {
-      const entryName = path.basename(sourcePath);
-      if (ignoredEntries.has(entryName)) {
-        return false;
-      }
-      if (entryName.startsWith('Singleton')) {
-        return false;
-      }
-      return true;
-    },
-  });
-
-  return tempProfilePath;
 }
 
 /**

@@ -120,6 +120,7 @@ async fn populate_org_in_cell(
             shard_id: Some(sid.clone()),
             region: Some("us-east-1".into()),
             attributes: None,
+            expires_at: None,
         })
         .await
         .unwrap();

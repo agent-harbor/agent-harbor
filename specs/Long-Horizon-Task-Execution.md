@@ -1082,11 +1082,20 @@ workflow orchestration exposes the same choices for the phase loop
    `research → plan → implement → deploy` phase sequence. No agent judgment is
    injected between steps.
 
-2. **`smart` — fixed loop + Manager agent** — the same fixed loop, but a
-   mostly-stateless **Manager agent** injects _some smarts_ at decision points:
-   continue / steer / continue-while-asking-async / answer-a-blocked-question /
-   make-a-product-decision, governed by an autonomy bias. The loop skeleton stays
-   fixed; the Manager adds judgment. This corresponds to
+2. **`smart` — fixed loop + fork the main Manager to decide** — the same fixed loop,
+   but at each decision point (heartbeat, stalled task, implementer question, review
+   merge conflict) the loop **forks the canonical Manager session** (`FM-AREQ25` in
+   [`Manager-Agent.md`](Manager-Agent.md#fork-from-main-manager-execution-manager-journal-discipline-and-stale-resumption);
+   falling back to a cold stateless invocation only if no canonical Manager session is
+   running) to inject judgment: continue / steer / continue-while-asking-async /
+   answer-a-blocked-question / make-a-product-decision / rewind, governed by the
+   self-adjusting autonomy model (`FM-AREQ30`) and autonomy bias. Because the fork
+   inherits the canonical Manager's warm prompt cache (Workspace Index, Manager
+   Behavior Files, and Manager Journal kept current by `ah agent monitor`), each
+   `--loop smart` decision sees full workspace context at cached-read cost, reads the
+   referenced specs and logs before deciding (`FM-AREQ26`), and writes back at most
+   1–2 short Manager Journal entries before exiting. The loop skeleton stays fixed; the
+   Manager fork adds judgment. This corresponds to
    [**Opaque API Mode**](#opaque-api-mode) — the Manager orchestrates by calling
    `ah` commands as black boxes — plus the Manager decision templates in
    `ah-lib/agents/manager/` (`Heartbeat-Decision.md`,
@@ -2879,7 +2888,6 @@ See [../milestones/Long-Horizon-Loop-Driver.plan.org](../milestones/Long-Horizon
 
 - **Learning from history**: Train models on successful milestone completions to improve supervisor decisions.
 - **Multi-agent collaboration**: Allow multiple implementation agents to work on parallel sub-tasks within a single iteration.
-- **Distributed multi-machine execution models**: Beyond simultaneous leader/follower multi-OS testing ([Multi-OS-Testing.md](Multi-OS-Testing.md)), long-horizon campaigns actively explore **Reprobuild distributed builds** across fleet hosts and **live session migration across machines** ([Session-Leadership-Migration.md](Session-Leadership-Migration.md) and [Native-Session-Migration.md](Native-Session-Migration.md)) so a long-running task can hand off execution or offload cross-OS builds seamlessly.
 - **Continuous research monitoring**: Background research on trending issues affecting the codebase.
 - **Custom review agents**: User-defined review agents for domain-specific quality criteria.
 - **Integration with issue trackers**: Automatically create/update issues based on review findings.

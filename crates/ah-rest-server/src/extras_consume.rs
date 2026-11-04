@@ -31,11 +31,12 @@
 //! translate seam are shared crates — no resolution / translation logic is
 //! reimplemented here.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::Arc;
 
-use ah_agents::extras_translate::{self, MaterializedArtifact};
+use ah_agents::extras_translate::{self, MaterializedArtifact, McpDelivery};
+use ah_agents::mcp_config::McpServerConfig;
 use ah_domain_types::AgentSoftware;
 use ah_extras::enablement::{DisabledExclusion, ExtraFacts, resolve_enablement};
 use ah_extras::entitlement::EntitlementDecision;
@@ -43,32 +44,10 @@ use ah_extras::role::{ResolvedRoleExtras, resolve_role_extras};
 use ah_extras::store::{ExtraStore, ref_name};
 use ah_extras::{EntitlementSource, Extra, InMemoryEntitlementSource, load_extra};
 use ah_local_db::Database;
-use ah_rest_api_contract::{ExtrasRequest, ExtrasWithEntry};
+use ah_prompt_assembly::RoleSelection;
+use ah_rest_api_contract::{ExtrasRequest, ExtrasWithEntry, RoleExtrasRequest};
 use anyhow::{Context, Result, anyhow};
 use serde_json::Value as Json;
-
-/// The task-creation handler holds the structured [`ExtrasRequest`] while the
-/// executor picks a queued session up asynchronously from the database queue —
-/// the request itself is not persisted with the session row. This in-process
-/// registry bridges the two: the create-task handler registers a session's
-/// [`ExtrasRequest`] here, and the executor's `start_task` consumes (removes) it
-/// when it provisions the workspace. Ephemeral by construction (a per-task
-/// request, meaningful only for the launch it belongs to).
-static PENDING: LazyLock<Mutex<HashMap<String, ExtrasRequest>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// Register a created session's structured [`ExtrasRequest`] so the executor can
-/// consume it when it starts the task. A default (empty) request is not stored —
-/// there is nothing for the executor to consume.
-pub fn register_task_extras(session_id: &str, request: ExtrasRequest) {
-    if request == ExtrasRequest::default() {
-        return;
-    }
-    PENDING
-        .lock()
-        .expect("pending task extras")
-        .insert(session_id.to_string(), request);
-}
 
 /// Whether `error`, returned by [`consume_task_extras`] or
 /// [`consume_task_extras_with_builtins`], is the **final
@@ -79,12 +58,6 @@ pub fn register_task_extras(session_id: &str, request: ExtrasRequest) {
 /// materialization failure the executor tolerates.
 pub fn is_enablement_refusal(error: &anyhow::Error) -> bool {
     error.downcast_ref::<ah_extras::enablement::FinalStepFailures>().is_some()
-}
-
-/// Take (remove) a session's registered [`ExtrasRequest`], if any. Called once by
-/// the executor when it starts the task.
-pub fn take_task_extras(session_id: &str) -> Option<ExtrasRequest> {
-    PENDING.lock().expect("pending task extras").remove(session_id)
 }
 
 /// One resolved, loaded Extra plus the directory it was loaded from (the server
@@ -150,6 +123,12 @@ pub struct ConsumedExtras {
     pub disabled: Vec<DisabledExclusion>,
     /// The root the per-task artifacts were materialized under.
     pub root: PathBuf,
+    /// The per-task set's MCP servers that reach the agent through its launch
+    /// rather than through a file in the workspace
+    /// ([`extras_translate::McpDelivery::SessionLaunchConfig`]; Claude Code). The
+    /// executor writes them into a file of the session's own and passes it to the
+    /// launch as `--mcp-config` (`TaskExecutor::session_extension_mcp_config`).
+    pub launch_mcp_servers: Vec<McpServerConfig>,
 }
 
 /// Load the merged configuration document a session resolves — its `extras`
@@ -172,33 +151,64 @@ async fn merged_config_for_session(
     .await
 }
 
+/// The per-task option selections the structured `with` entries carry, keyed
+/// by Extension name (an entry with no options contributes nothing; a name
+/// listed twice merges, the later entry winning a key).
+///
+/// The structured counterpart of the CLI's inline `--with name:key=value`
+/// form, shared by materialization and prompt assembly.
+pub(crate) fn with_options(with: &[ExtrasWithEntry]) -> BTreeMap<String, BTreeMap<String, String>> {
+    let mut per_task: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for entry in with {
+        if let Some(options) = entry.options.as_ref().filter(|options| !options.is_empty()) {
+            per_task
+                .entry(entry.name.clone())
+                .or_default()
+                .extend(options.iter().map(|(key, value)| (key.clone(), value.clone())));
+        }
+    }
+    per_task
+}
+
+/// One role's selection on a task request (`extras.roles.<role>`, EX14): its
+/// `with` references, its `without` names and its `with` entries' options.
+///
+/// Materialization and prompt assembly both read a role's selection through
+/// this, and both layer its options over the task's with
+/// [`RoleSelection::options_over`], so a role's skills and its prompt
+/// fragments come from the same set with the same options.
+fn role_selection(request: &RoleExtrasRequest) -> RoleSelection {
+    RoleSelection {
+        with: request.with.iter().map(ExtrasWithEntry::reference).collect(),
+        without: request.without.clone(),
+        options: with_options(&request.with),
+    }
+}
+
+/// Every role's selection on a task request, by role.
+fn role_selections(request: &ExtrasRequest) -> BTreeMap<String, RoleSelection> {
+    request
+        .roles
+        .iter()
+        .map(|(role, selection)| (role.clone(), role_selection(selection)))
+        .collect()
+}
+
 /// Build the per-Extra **option override map** threaded into the translator: the
 /// stored per-scope `extensions.<name>.options.<key>` values from the merged
-/// fragment, with the request's structured per-task `with` options layered on top
-/// (per-task wins). Extras with no stored or per-task options are omitted.
+/// fragment, with the per-task option selections (`per_task`, by Extension
+/// name: [`with_options`], or a role's [`RoleSelection::options_over`]) layered
+/// on top (per-task wins). Extras with no stored or per-task options are
+/// omitted.
 ///
-/// Mirrors `extras_launch::build_launch_option_overrides` but reads the per-task
-/// overrides off the structured [`ExtrasWithEntry`] `options` maps rather than
-/// the CLI's inline `--with name:key=value` string form.
+/// Mirrors `extras_launch::build_launch_option_overrides`, which reads the
+/// per-task overrides off the CLI's inline `--with name:key=value` string form.
 fn build_option_overrides(
     merged: &Json,
     resolved: &[ResolvedExtra],
-    with: &[ExtrasWithEntry],
+    per_task: &BTreeMap<String, BTreeMap<String, String>>,
     secret_ref_resolver: Option<&(dyn SecretRefResolver + Sync)>,
 ) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
-    // Per-task overrides keyed by Extra name.
-    let mut per_task: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-    for entry in with {
-        if let Some(options) = &entry.options {
-            if !options.is_empty() {
-                per_task
-                    .entry(entry.name.clone())
-                    .or_default()
-                    .extend(options.iter().map(|(k, v)| (k.clone(), v.clone())));
-            }
-        }
-    }
-
     let mut out: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     for item in resolved {
         let name = item.extra.name();
@@ -292,23 +302,38 @@ fn load_resolved(refs: &[String], store: &dyn ExtraStore) -> Result<Vec<Resolved
 /// Translate the resolved Extras (threading the per-Extra option overrides) and
 /// materialize their native artifacts under `root`, reusing the SHARED translate
 /// seam ([`translate_with_options`](extras_translate::translate_with_options)).
+///
+/// With `for_launch` (the task's own session set), MCP servers go the way the
+/// agent's launch takes them ([`extras_translate::launch_mcp_delivery`]): for
+/// Claude Code they are returned for the session's `--mcp-config` and no
+/// `.mcp.json` is written into the workspace. A role's set (materialized under
+/// its own root for the role's sessions) keeps the native file.
 fn translate_and_materialize(
     resolved: &[ResolvedExtra],
     agent: AgentSoftware,
     version: &str,
     root: &Path,
     option_overrides: &BTreeMap<String, BTreeMap<String, String>>,
-) -> Result<Vec<MaterializedArtifact>> {
+    for_launch: bool,
+) -> Result<(Vec<MaterializedArtifact>, Vec<McpServerConfig>)> {
     let sources: Vec<extras_translate::ExtraSource<'_>> = resolved
         .iter()
         .map(|item| extras_translate::ExtraSource::new(&item.extra, &item.dir))
         .collect();
-    let outcome =
+    let mut outcome =
         extras_translate::translate_with_options(&sources, agent, version, option_overrides)
             .with_context(|| format!("translating {} Extra(s) for {agent:?}", resolved.len()))?;
+    if for_launch {
+        outcome = outcome.for_launch();
+    }
     let artifacts = extras_translate::materialize(&outcome, root)
         .with_context(|| format!("materializing Extras under {}", root.display()))?;
-    Ok(artifacts)
+    let launch_servers = if outcome.mcp_delivery == McpDelivery::SessionLaunchConfig {
+        outcome.mcp_servers.clone()
+    } else {
+        Vec::new()
+    };
+    Ok((artifacts, launch_servers))
 }
 
 /// Pre-resolve the paid-SKU entitlement decisions the EX12 resolver would query,
@@ -475,31 +500,32 @@ pub async fn consume_task_extras_with_builtins(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn consume_task_extras_in(
+/// The session's merged configuration and its resolved Extension set: the
+/// part of consumption that decides *which* Extensions a session has, shared
+/// by materialization ([`consume_task_extras`]) and prompt assembly
+/// ([`resolve_prompt_task_set`]) so the two cannot disagree.
+pub(crate) struct ResolvedSessionSet {
+    /// The merged configuration document (the database layers and the
+    /// built-in defaults).
+    pub merged: Json,
+    /// Where each key of it came from.
+    pub provenance: config_core::provenance::Provenance,
+    /// The resolved enablement, or `None` when there was nothing to resolve
+    /// (no request and no enabled key).
+    pub enablement: Option<ah_extras::enablement::ResolvedEnablement>,
+}
+
+/// Resolve the session's set: merge its configuration, run the shared EX12
+/// resolver with the entitlement clamp pre-resolved off the async worker,
+/// refuse a refused paid Extension, and run the final enablement step.
+async fn resolve_session_set(
     db: &Database,
     scope: &ah_local_db::SessionConfigScope,
     request: &ExtrasRequest,
-    // `Sync` so the store may be held across the merged-config await when this runs
-    // inside the executor's spawned (Send) task future.
     store: &(dyn ExtraStore + Sync),
-    // The built-in Extensions' default-enablement layer, merged lowest.
     builtin_defaults: Option<config_core::InjectedLayer>,
-    agent: AgentSoftware,
-    version: &str,
-    workspace_root: &Path,
-    // The paid-Extra entitlement source. Held as an `Arc` (not a bare `&dyn`) so
-    // its *blocking* `is_entitled` HTTP call can be moved OFF the async worker via
-    // `tokio::task::spawn_blocking` during the non-blocking pre-resolve below,
-    // rather than run inline on the worker inside `resolve_enablement`.
     entitlement: &Arc<dyn EntitlementSource + Send + Sync>,
-    // Resolves `secret-ref` option references to their vault secret values so a
-    // credential-bearing Extra materializes with the real secret (never
-    // plaintext in config/db). `None` on deployments with no server-reachable
-    // credential store — secret-refs are then left as references, deferred to
-    // launch-time injection on the executor.
-    secret_ref_resolver: Option<&(dyn SecretRefResolver + Sync)>,
-) -> Result<Option<ConsumedExtras>> {
+) -> Result<ResolvedSessionSet> {
     let resolved = merged_config_for_session(db, scope, builtin_defaults).await?;
     let merged = resolved.json;
     let provenance = resolved.provenance;
@@ -512,17 +538,17 @@ async fn consume_task_extras_in(
         && request.roles.is_empty()
         && !has_enabled
     {
-        return Ok(None);
+        return Ok(ResolvedSessionSet {
+            merged,
+            provenance,
+            enablement: None,
+        });
     }
 
     // Classify an Extra by loading its manifest from the store (an unresolvable
     // name is treated conservatively as session-affecting with no SKU, matching
     // the resolver's `None` handling).
-    let facts = |name: &str| -> Option<ExtraFacts> {
-        let dir = store.extra_dir(name)?;
-        let extra = load_extra(&dir).ok()?;
-        Some(ExtraFacts::from_manifest(&extra.manifest))
-    };
+    let facts = |name: &str| ExtraFacts::from_store(store, name);
 
     // The `--with` reference list (bare `name[@version]`; the per-task option
     // overrides ride the materialization option map, not the set resolver).
@@ -598,46 +624,146 @@ async fn consume_task_extras_in(
             .context("refusing to materialize: Extension enablement does not resolve"));
     }
 
+    Ok(ResolvedSessionSet {
+        merged,
+        provenance,
+        enablement: Some(enablement),
+    })
+}
+
+/// The configuration and task Extension set a session's prompt is assembled
+/// from (`specs/Enabled-Practices.md` § "Prompt assembly", EP2).
+pub(crate) struct PromptTaskSet {
+    /// The merged configuration document.
+    pub merged: Json,
+    /// Where each key of it came from.
+    pub provenance: config_core::provenance::Provenance,
+    /// The task's session-affecting Extension set.
+    pub session_extras: Vec<String>,
+    /// The per-task option selections, by Extension name.
+    pub per_task: BTreeMap<String, BTreeMap<String, String>>,
+    /// The request's `with` references and `without` names, for describing
+    /// an Extension's origin.
+    pub with_refs: Vec<String>,
+    /// The request's `without` names.
+    pub without: Vec<String>,
+    /// The request's per-role selections (`extras.roles`), by role.
+    pub roles: BTreeMap<String, RoleSelection>,
+}
+
+/// Resolve the configuration and task Extension set of a session's prompt,
+/// through the same resolution its Extensions are materialized by. A session
+/// whose task carried no `ExtrasRequest` (an SDK sub-session, a task created
+/// without one) resolves its configuration's enablement alone.
+pub(crate) async fn resolve_prompt_task_set(
+    db: &Database,
+    scope: &ah_local_db::SessionConfigScope,
+    request: Option<&ExtrasRequest>,
+    store: &ah_extras::builtin::InstalledWithBuiltins,
+    entitlement: &Arc<dyn EntitlementSource + Send + Sync>,
+) -> Result<PromptTaskSet> {
+    let empty = ExtrasRequest::default();
+    let request = request.unwrap_or(&empty);
+    let set = resolve_session_set(
+        db,
+        scope,
+        request,
+        store,
+        store.default_enablement_layer(),
+        entitlement,
+    )
+    .await?;
+    Ok(PromptTaskSet {
+        session_extras: set
+            .enablement
+            .map(|enablement| enablement.session_extras)
+            .unwrap_or_default(),
+        merged: set.merged,
+        provenance: set.provenance,
+        per_task: with_options(&request.with),
+        with_refs: request.with.iter().map(ExtrasWithEntry::reference).collect(),
+        without: request.without.clone(),
+        roles: role_selections(request),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn consume_task_extras_in(
+    db: &Database,
+    scope: &ah_local_db::SessionConfigScope,
+    request: &ExtrasRequest,
+    // `Sync` so the store may be held across the merged-config await when this runs
+    // inside the executor's spawned (Send) task future.
+    store: &(dyn ExtraStore + Sync),
+    // The built-in Extensions' default-enablement layer, merged lowest.
+    builtin_defaults: Option<config_core::InjectedLayer>,
+    agent: AgentSoftware,
+    version: &str,
+    workspace_root: &Path,
+    // The paid-Extra entitlement source. Held as an `Arc` (not a bare `&dyn`) so
+    // its *blocking* `is_entitled` HTTP call can be moved OFF the async worker via
+    // `tokio::task::spawn_blocking` during the non-blocking pre-resolve below,
+    // rather than run inline on the worker inside `resolve_enablement`.
+    entitlement: &Arc<dyn EntitlementSource + Send + Sync>,
+    // Resolves `secret-ref` option references to their vault secret values so a
+    // credential-bearing Extra materializes with the real secret (never
+    // plaintext in config/db). `None` on deployments with no server-reachable
+    // credential store — secret-refs are then left as references, deferred to
+    // launch-time injection on the executor.
+    secret_ref_resolver: Option<&(dyn SecretRefResolver + Sync)>,
+) -> Result<Option<ConsumedExtras>> {
+    let ResolvedSessionSet {
+        merged, enablement, ..
+    } = resolve_session_set(db, scope, request, store, builtin_defaults, entitlement).await?;
+    let Some(enablement) = enablement else {
+        return Ok(None);
+    };
+    // Classify an Extra by loading its manifest from the store, for the
+    // per-role eligibility gate below.
+    let facts = |name: &str| ExtraFacts::from_store(store, name);
+
     let session_extras = enablement.session_extras.clone();
     let resolved = load_resolved(&session_extras, store)?;
+    let task_options = with_options(&request.with);
     let option_overrides =
-        build_option_overrides(&merged, &resolved, &request.with, secret_ref_resolver)?;
+        build_option_overrides(&merged, &resolved, &task_options, secret_ref_resolver)?;
 
     let root = workspace_root.to_path_buf();
-    let artifacts = if resolved.is_empty() {
-        Vec::new()
+    let (artifacts, launch_mcp_servers) = if resolved.is_empty() {
+        (Vec::new(), Vec::new())
     } else {
-        translate_and_materialize(&resolved, agent, version, &root, &option_overrides)?
+        translate_and_materialize(&resolved, agent, version, &root, &option_overrides, true)?
     };
 
     // EX14: resolve + materialize each per-role effective set against the task's
     // session-affecting set, under its own role-scoped root in the workspace.
     let mut roles: BTreeMap<String, RoleConsumed> = BTreeMap::new();
-    for (role, role_request) in &request.roles {
-        let role_additions: Vec<String> =
-            role_request.with.iter().map(|entry| entry.reference()).collect();
+    for (role, selection) in role_selections(request) {
         let ResolvedRoleExtras {
             effective,
             ineligible,
             ..
         } = resolve_role_extras(
-            role,
+            &role,
             &session_extras,
-            &role_additions,
-            &role_request.without,
+            &selection.with,
+            &selection.without,
             facts,
         );
 
-        let role_root = root.join(".ah").join("roles").join(role);
+        let role_root = root.join(".ah").join("roles").join(&role);
         let role_resolved = load_resolved(&effective, store)?;
         // Thread BOTH the task's per-task `with` options (so an Extra inherited
         // from the task session set keeps its per-task override in the role) and
         // the role's own `with` options (role wins), mirroring the CLI
-        // `apply_launch_role_extras` reuse of the task option map.
-        let mut combined_with = request.with.clone();
-        combined_with.extend(role_request.with.iter().cloned());
-        let role_option_overrides =
-            build_option_overrides(&merged, &role_resolved, &combined_with, secret_ref_resolver)?;
+        // `apply_launch_role_extras` reuse of the task option map. Prompt
+        // assembly layers a role's options through the same `options_over`.
+        let role_option_overrides = build_option_overrides(
+            &merged,
+            &role_resolved,
+            &selection.options_over(&task_options),
+            secret_ref_resolver,
+        )?;
         let role_artifacts = if role_resolved.is_empty() {
             Vec::new()
         } else {
@@ -647,10 +773,12 @@ async fn consume_task_extras_in(
                 version,
                 &role_root,
                 &role_option_overrides,
+                false,
             )?
+            .0
         };
         roles.insert(
-            role.clone(),
+            role,
             RoleConsumed {
                 effective,
                 ineligible: ineligible.into_iter().map(|i| i.extra).collect(),
@@ -666,5 +794,6 @@ async fn consume_task_extras_in(
         roles,
         disabled: enablement.disabled,
         root,
+        launch_mcp_servers,
     }))
 }

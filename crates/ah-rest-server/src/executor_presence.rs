@@ -109,9 +109,13 @@ pub fn accepts_new_placements(presence: ExecutorPresence) -> bool {
 /// How an executor came to be in the fleet (Executor-Enrollment.md §2.4.4).
 ///
 /// The server never takes this from anything the executor claims. It is derived
-/// from the issuance row behind the SVID the executor presented: only the
-/// self-enroll mint binds an `owner_user_id` onto a bootstrap token, so a bound
-/// owner *is* the durable record that a user's own daemon enrolled this device.
+/// from the issuance row behind the SVID the executor presented
+/// ([`Self::from_issuance`]): apart from a managed host's token, only the
+/// self-enroll mint binds an `owner_user_id` onto a bootstrap token, so on a
+/// standard issuance a bound owner *is* the durable record that a user's own
+/// daemon enrolled this device. A managed host bound to a single principal
+/// (Executor-Enrollment §3.1.1, K2, decision D6) also records its principal
+/// as the owner, but the platform provisioned it: it is never `Auto`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum EnrollmentProvenance {
     /// `source = "auto"`: the per-user daemon enrolled this machine because its
@@ -138,6 +142,18 @@ impl EnrollmentProvenance {
             Some(owner) if !owner.is_empty() => Self::Auto,
             _ => Self::Operator,
         }
+    }
+
+    /// Derive provenance from an issued-SVID row: a managed-class issuance
+    /// (a platform-provisioned host, Executor-Enrollment §3.1.1, K2, decision
+    /// D4) is `Operator` whatever principal it is bound to, because its
+    /// disappearance is an incident, not a closed laptop lid; any other row is
+    /// [`Self::from_owner_user_id`] of its owner binding.
+    pub fn from_issuance(row: &ah_local_db::IssuedSvidRow) -> Self {
+        if row.managed.is_some() {
+            return Self::Operator;
+        }
+        Self::from_owner_user_id(row.owner_user_id.as_deref())
     }
 
     /// The wire spelling used by `Executor.source` in the REST fleet view.
@@ -205,7 +221,7 @@ pub async fn resolve_enrollment_provenance(
         return EnrollmentProvenance::Unknown;
     };
     match IssuedSvidStore::new(database.pool()).get_by_serial(svid_serial).await {
-        Ok(Some(row)) => EnrollmentProvenance::from_owner_user_id(row.owner_user_id.as_deref()),
+        Ok(Some(row)) => EnrollmentProvenance::from_issuance(&row),
         Ok(None) => EnrollmentProvenance::Unknown,
         Err(error) => {
             warn!(
@@ -1541,6 +1557,64 @@ mod tests {
 
     fn cfg_tests() -> PresenceConfig {
         PresenceConfig::tight_for_tests()
+    }
+
+    /// K2b review (Executor-Enrollment §2.4.4, §3.1.1 D4 and D6): a managed
+    /// host bound to a single principal carries that principal as its
+    /// `owner_user_id`, like a self-enrolled laptop, but the platform
+    /// provisioned it, so its provenance is `operator` (its disappearance
+    /// alerts), on the connection path as in the fleet view. A self-enrolled
+    /// device stays `auto` and an unowned standard executor `operator`.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_bound_managed_host_is_never_read_as_a_self_enrolled_device() {
+        let db = Database::open_in_memory().await.expect("in-memory db");
+        let store = IssuedSvidStore::new(db.pool());
+        let row = |serial: &str, owner: Option<&str>, managed: bool| ah_local_db::IssuedSvidRow {
+            serial_hex: serial.to_string(),
+            tenant: "org-k2b".to_string(),
+            team_id: None,
+            owner_user_id: owner.map(str::to_string),
+            project: None,
+            vm_id: format!("vm-{serial}"),
+            spiffe_id: format!("spiffe://example.test/ah/executor/vm-{serial}"),
+            issued_at: 1,
+            expires_at: 4_000_000_000,
+            revoked_at: None,
+            session: None,
+            managed: managed.then_some(ah_local_db::ManagedExecutorClass {
+                os: ah_local_db::ManagedHostOs::Linux,
+                single_principal: true,
+            }),
+        };
+        for (serial, owner, managed, expected) in [
+            (
+                "bound-managed",
+                Some("user-alice"),
+                true,
+                EnrollmentProvenance::Operator,
+            ),
+            (
+                "self-enrolled",
+                Some("user-alice"),
+                false,
+                EnrollmentProvenance::Auto,
+            ),
+            ("operator", None, false, EnrollmentProvenance::Operator),
+        ] {
+            let row = row(serial, owner, managed);
+            store.record_issued(&row).await.expect("record the issuance");
+            assert_eq!(
+                EnrollmentProvenance::from_issuance(&row),
+                expected,
+                "{serial}"
+            );
+            assert_eq!(
+                resolve_enrollment_provenance(Some(&db), &row.vm_id, serial).await,
+                expected,
+                "{serial} on the connection path"
+            );
+        }
     }
 
     #[test]

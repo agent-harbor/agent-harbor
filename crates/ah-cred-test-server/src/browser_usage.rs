@@ -120,6 +120,15 @@ pub enum PageMode {
     },
     /// The page itself answers 429.
     ThrottledPage,
+    /// Milestone AL48: claude.ai as a verified account's page might look
+    /// (invented, modelled on [`PageMode::Normal`]): the JSON has no
+    /// `five_hour` member and no `session` entry in `limits[]`
+    /// ([`claude_usage_json_verified`]), and the page draws no "Current
+    /// session" bar. Other sites answer as [`PageMode::Normal`].
+    Verified,
+    /// [`PageMode::Verified`]'s page with its JSON route answering 404: the
+    /// DOM fallback, without the "Current session" bar.
+    VerifiedNoJson,
 }
 
 /// What each site answers; an unset site is [`PageMode::Normal`].
@@ -186,6 +195,24 @@ pub fn claude_usage_json() -> Value {
         "extra_usage": null,
         "organization_name": "Fixture Org AL13"
     })
+}
+
+/// claude.ai's usage JSON for a verified account with no 5-hour limit
+/// (milestone AL48; invented): [`claude_usage_json`] without `five_hour`, with
+/// a `limits[]` that holds the per-model weekly entry and no `session` entry.
+/// How a real verified account's body looks is unconfirmed (spec Open
+/// Question 25); this is the one shape the parser reads as absent.
+pub fn claude_usage_json_verified() -> Value {
+    let mut body = claude_usage_json();
+    let members = body.as_object_mut().expect("an object");
+    members.remove("five_hour");
+    members.insert(
+        "limits".into(),
+        json!([{"kind": "weekly_scoped", "group": "weekly", "percent": 5.0,
+                "resets_at": WEEK_RESET, "severity": "normal", "is_active": false,
+                "scope": {"model": {"display_name": "Opus"}}}]),
+    );
+    body
 }
 
 /// chatgpt.com's `/backend-api/wham/usage`.
@@ -316,15 +343,23 @@ fn page(site: BrowserSite, mode: PageMode, meters: &str) -> Response {
 
 async fn claude_page(State(app): State<AppState>) -> Response {
     let mode = page_mode(&app, BrowserSite::Claude);
+    // Milestone AL48: a verified account's page draws no "Current session"
+    // bar; its weekly meters are the same.
+    let session = if matches!(mode, PageMode::Verified | PageMode::VerifiedNoJson) {
+        String::new()
+    } else {
+        format!(
+            "<div data-testid=\"usage-meter\" data-window-seconds=\"18000\" \
+             aria-label=\"Current session\">5-hour session \
+             <div role=\"progressbar\" aria-valuenow=\"37\" aria-valuemax=\"100\"></div>\
+             <time datetime=\"{FIVE_HOUR_RESET}\">resets soon</time></div>"
+        )
+    };
     page(
         BrowserSite::Claude,
         mode,
         &format!(
-            "<div data-testid=\"usage-meter\" data-window-seconds=\"18000\" \
-             aria-label=\"Current session\">5-hour session \
-             <div role=\"progressbar\" aria-valuenow=\"37\" aria-valuemax=\"100\"></div>\
-             <time datetime=\"{FIVE_HOUR_RESET}\">resets soon</time></div>\
-             <div data-testid=\"usage-meter\" data-window-seconds=\"604800\" \
+            "{session}<div data-testid=\"usage-meter\" data-window-seconds=\"604800\" \
              aria-label=\"Weekly limit\">All models \
              <div role=\"progressbar\" aria-valuenow=\"12\" aria-valuemax=\"100\"></div>\
              <time datetime=\"{WEEK_RESET}\">resets next week</time></div>\
@@ -426,8 +461,8 @@ fn json_gate(app: &AppState, site: BrowserSite) -> Option<Response> {
         state.mode(site)
     });
     match mode {
-        PageMode::Normal | PageMode::ThrottledPage => None,
-        PageMode::NoJson | PageMode::Drifted => Some(
+        PageMode::Normal | PageMode::ThrottledPage | PageMode::Verified => None,
+        PageMode::NoJson | PageMode::Drifted | PageMode::VerifiedNoJson => Some(
             (
                 StatusCode::NOT_FOUND,
                 axum::Json(json!({"error": "not_found"})),
@@ -474,7 +509,14 @@ async fn claude_usage(State(app): State<AppState>, Path(org): Path<String>) -> R
         )
             .into_response();
     }
-    axum::Json(claude_usage_json()).into_response()
+    let verified =
+        app.with_browser_usage(|state| state.mode(BrowserSite::Claude)) == PageMode::Verified;
+    axum::Json(if verified {
+        claude_usage_json_verified()
+    } else {
+        claude_usage_json()
+    })
+    .into_response()
 }
 
 async fn chatgpt_session(State(app): State<AppState>) -> Response {

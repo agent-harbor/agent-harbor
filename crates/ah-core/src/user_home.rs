@@ -516,6 +516,18 @@ mod tests {
         std::env::remove_var(AH_TEST_HOME_ENV);
         std::env::set_var("HOME", path);
         std::env::set_var("USERPROFILE", path);
+        // And the XDG directories, or this redirects only half a home. The
+        // suite runner exports `XDG_DATA_HOME`, `XDG_STATE_HOME` and
+        // `XDG_CACHE_HOME` for the whole run, and every resolver reads them
+        // before `$HOME`, so leaving them set points a caller that asked for
+        // an isolated home back out at the run's shared directories.
+        // Removed rather than set: what these tests want is the DEFAULT
+        // resolution, which is `$HOME/.local/share` and friends under the
+        // isolated home. `EnvRestore::home` captures all three, so this is
+        // put back when the test ends.
+        for key in ["XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"] {
+            std::env::remove_var(key);
+        }
     }
 
     /// The load-bearing isolation regression.

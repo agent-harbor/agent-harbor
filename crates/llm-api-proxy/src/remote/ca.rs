@@ -350,10 +350,28 @@ pub struct NameConstraintSet {
 /// permitted as a single-address subtree, and each address family without a
 /// permitted address is excluded as a whole.
 pub fn name_constraints_for(public_names: &[PublicName]) -> NameConstraintSet {
-    let mut permitted_dns: Vec<String> = ah_domain_types::remote_proxy_intercept_hosts()
-        .into_iter()
-        .map(str::to_string)
-        .collect();
+    name_constraints_for_hosts(
+        &ah_domain_types::remote_proxy_intercept_hosts(),
+        public_names,
+    )
+}
+
+/// [`name_constraints_for`], generalized to an explicit `hosts` set instead of
+/// the fleet's [`ah_domain_types::remote_proxy_intercept_hosts`].
+///
+/// This is what lets a **second, narrowly-scoped CA** exist beside the fleet
+/// CA (decision Q113, `specs/Remote-LLM-Proxy-Trust.md` § Per-host CA
+/// selection): a CA generated with `hosts` set to just agy's Unleash host
+/// ([`ah_domain_types::remote_proxy_second_ca_hosts`]) can sign a leaf for
+/// that host alone, and a leaked copy of its key impersonates nothing the
+/// fleet CA covers, and vice versa. Permitted DNS subtrees are `hosts`
+/// followed by the DNS public names not already in it; everything else is as
+/// [`name_constraints_for`].
+pub fn name_constraints_for_hosts(
+    hosts: &[&str],
+    public_names: &[PublicName],
+) -> NameConstraintSet {
+    let mut permitted_dns: Vec<String> = hosts.iter().map(|host| host.to_string()).collect();
     let mut permitted_ip: Vec<IpSubnet> = Vec::new();
     for name in public_names {
         match name {
@@ -403,6 +421,22 @@ pub fn generate_with_validity(
     generate_with_constraints(
         common_name,
         &name_constraints_for(public_names),
+        validity_days,
+    )
+}
+
+/// [`generate_with_validity`], scoped to an explicit `hosts` set instead of
+/// the fleet's intercepted hosts (decision Q113; see
+/// [`name_constraints_for_hosts`]). What a second CA generates.
+pub fn generate_scoped(
+    common_name: &str,
+    hosts: &[&str],
+    public_names: &[PublicName],
+    validity_days: u32,
+) -> Result<GeneratedCa, CaError> {
+    generate_with_constraints(
+        common_name,
+        &name_constraints_for_hosts(hosts, public_names),
         validity_days,
     )
 }
@@ -610,6 +644,27 @@ pub fn require_name_constrained(
     ca: &InspectedCa,
     public_names: &[PublicName],
 ) -> Result<(), CaError> {
+    require_name_constrained_against(ca, &name_constraints_for(public_names))
+}
+
+/// [`require_name_constrained`], scoped to an explicit `hosts` set instead of
+/// the fleet's intercepted hosts (decision Q113; see
+/// [`name_constraints_for_hosts`]). What loading a second CA checks.
+pub fn require_name_constrained_scoped(
+    ca: &InspectedCa,
+    hosts: &[&str],
+    public_names: &[PublicName],
+) -> Result<(), CaError> {
+    require_name_constrained_against(ca, &name_constraints_for_hosts(hosts, public_names))
+}
+
+/// The shared check of [`require_name_constrained`] and
+/// [`require_name_constrained_scoped`], against an already-built `allowed`
+/// set of constraints.
+fn require_name_constrained_against(
+    ca: &InspectedCa,
+    allowed: &NameConstraintSet,
+) -> Result<(), CaError> {
     if !ca.is_ca {
         return Err(CaError::NotCa);
     }
@@ -625,7 +680,6 @@ pub fn require_name_constrained(
         return Err(CaError::NoPermittedDns);
     }
 
-    let allowed = name_constraints_for(public_names);
     let allowed_dns: BTreeSet<&str> = allowed.permitted_dns.iter().map(String::as_str).collect();
     for subtree in &constraints.permitted_dns {
         let normalised = normalise_dns_subtree(subtree);
@@ -833,6 +887,86 @@ mod tests {
             Err(TlsError::InvalidCertificate(CertificateError::Other(other)))
                 if format!("{other:?}").contains("NameConstraintViolation") => {}
             other => panic!("{what}: expected a name-constraint violation, got {other:?}"),
+        }
+    }
+
+    /// Decision Q113 ("per-host CA selection"): a second CA scoped to
+    /// [`ah_domain_types::remote_proxy_second_ca_hosts`] (agy's Unleash host)
+    /// signs a leaf for exactly that host and no other — in particular not a
+    /// fleet-covered host — and the fleet CA, unchanged, still cannot sign
+    /// for it (no regression, no fleet-wide widening). Real rustls
+    /// verification throughout, as the module's other tests.
+    #[test]
+    fn second_ca_is_scoped_to_agy_unleash_host_and_nothing_else() {
+        let second_hosts: Vec<&str> = ah_domain_types::remote_proxy_second_ca_hosts().collect();
+        assert_eq!(
+            second_hosts,
+            vec![ah_domain_types::REMOTE_PROXY_AGY_UNLEASH_HOST]
+        );
+
+        let second_ca = generate_scoped(
+            "agy-unleash-ca-test",
+            &second_hosts,
+            &[],
+            DEFAULT_CA_VALIDITY_DAYS,
+        )
+        .expect("generate second CA");
+        let inspected = inspect(&second_ca.cert_pem).expect("inspect second CA");
+        let nc = inspected.name_constraints.as_ref().expect("name constraints present");
+        assert!(nc.critical, "name constraints must be critical");
+        assert_eq!(
+            nc.constraints.permitted_dns,
+            vec![ah_domain_types::REMOTE_PROXY_AGY_UNLEASH_HOST.to_string()]
+        );
+        require_name_constrained_scoped(&inspected, &second_hosts, &[])
+            .expect("second CA passes its own scoped check");
+
+        // It signs for agy's Unleash host...
+        assert!(verify_leaf(&second_ca, ah_domain_types::REMOTE_PROXY_AGY_UNLEASH_HOST).is_ok());
+        // ...and for nothing else: not an unrelated host, and not a host the
+        // fleet CA covers (the whole point: a leaked second-CA key must not
+        // impersonate the fleet's providers).
+        assert_name_constraint_violation(
+            verify_leaf(&second_ca, "api.anthropic.com"),
+            "second CA must not sign for a fleet-covered host",
+        );
+        assert_name_constraint_violation(
+            verify_leaf(&second_ca, "unrelated.example.test"),
+            "second CA must not sign for an unrelated host",
+        );
+
+        // The fleet-scoped check refuses the second CA outright: its one
+        // permitted host is outside the fleet's intercepted set, so a second
+        // CA can never be mistaken for (or substituted as) the fleet CA.
+        assert!(matches!(
+            require_name_constrained(&inspected, &[]),
+            Err(CaError::DnsOutOfScope(name))
+                if name == ah_domain_types::REMOTE_PROXY_AGY_UNLEASH_HOST
+        ));
+
+        // And, symmetrically and without regression: the ordinary fleet CA,
+        // built exactly as before, still refuses to sign for agy's Unleash
+        // host (unchanged behavior; the fleet CA's own constraints never
+        // grew to cover it).
+        let fleet_ca = generate("fleet-ca-test", &[]).expect("generate fleet CA");
+        assert!(
+            verify_leaf(&fleet_ca, "api.anthropic.com").is_ok(),
+            "fleet CA still works"
+        );
+        assert_name_constraint_violation(
+            verify_leaf(&fleet_ca, ah_domain_types::REMOTE_PROXY_AGY_UNLEASH_HOST),
+            "fleet CA must not sign for agy's Unleash host",
+        );
+
+        // A third, truly unrelated host is refused by both CAs (fail closed
+        // rather than falling through to either): this is what the proxy's
+        // per-host CA selection relies on when it looks for a CA that
+        // permits a given host and finds none.
+        for ca in [&second_ca, &fleet_ca] {
+            assert_name_constraint_violation(
+                verify_leaf(ca, "unrelated.example.test"),
+                "neither CA signs for an unrelated host",
+            );
         }
     }
 

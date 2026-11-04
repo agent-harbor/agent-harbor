@@ -15,6 +15,7 @@ repository.workspace = true
 # hardening (read-only, trusted_schema off, cell_size_check, defensive,
 # quick_check).
 ah-foreign-sqlite = { workspace = true }
+ah-proc-contain = { workspace = true }
 glob = { workspace = true }
 rookie = { workspace = true }
 rusqlite = { workspace = true }

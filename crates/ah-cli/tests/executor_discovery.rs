@@ -105,6 +105,7 @@ fn executor(id: &str, capabilities: ExecutorCapabilities) -> Executor {
         org_id: None,
         source: None,
         capabilities,
+        session_root: Default::default(),
     }
 }
 
@@ -214,6 +215,7 @@ impl Stub {
                 phase: None,
                 executive_summary: None,
                 elapsed_ms: None,
+                origins: Vec::new(),
             })
         }
         async fn healthz() -> &'static str {

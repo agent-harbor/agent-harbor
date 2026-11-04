@@ -281,6 +281,8 @@ fn spec(orchestrator: &str, jti: &str, vm_name: &str) -> VmLaunchSpec {
         org_id: "tenant-1".to_string(),
         project_id: Some("proj-1".to_string()),
         runtime_env: std::collections::BTreeMap::new(),
+        session_id: None,
+        session_deadline_unix: None,
     }
 }
 
@@ -437,6 +439,7 @@ async fn shard_split_cutover_fences_old_epoch() {
             shard_id: Some(sid.clone()),
             region: None,
             attributes: None,
+            expires_at: None,
         })
         .await
         .unwrap();
@@ -514,6 +517,7 @@ async fn stale_owner_create_is_provider_noop() {
             shard_id: Some(sid.clone()),
             region: None,
             attributes: None,
+            expires_at: None,
         })
         .await
         .unwrap();
@@ -620,6 +624,7 @@ async fn lost_provider_response_no_double_create() {
             shard_id: Some(sid.clone()),
             region: None,
             attributes: None,
+            expires_at: None,
         })
         .await
         .unwrap();

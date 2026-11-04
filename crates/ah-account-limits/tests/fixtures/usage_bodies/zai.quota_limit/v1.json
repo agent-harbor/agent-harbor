@@ -1,0 +1,13 @@
+{"code": 200, "msg": "Operation successful", "success": true, "data": {
+  "limits": [
+    {"type": "TOKENS_LIMIT", "unit": 3, "number": 5, "usage": 800, "currentValue": 120, "remaining": 680,
+     "percentage": 15, "nextResetTime": 1792843200000},
+    {"type": "TOKENS_LIMIT", "unit": 6, "number": 1, "usage": 4000, "currentValue": 1000, "remaining": 3000,
+     "percentage": 25, "nextResetTime": 1793250000000},
+    {"type": "TIME_LIMIT", "unit": 5, "number": 1, "usage": 1000, "currentValue": 42, "remaining": 958,
+     "percentage": 4, "nextResetTime": 1794787200000,
+     "usageDetails": [{"modelCode": "search-prime", "usage": 30}, {"modelCode": "web-reader", "usage": 12}]}
+  ],
+  "level": "pro",
+  "account": "account-fixture-al24-0001"
+}}

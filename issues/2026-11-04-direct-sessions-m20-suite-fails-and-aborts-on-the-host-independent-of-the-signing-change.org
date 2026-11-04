@@ -1,0 +1,37 @@
+#+TITLE: The =direct_sessions_reach_hub_m20= suite fails four assertions and aborts with glibc heap corruption on this host, before and after the signing-key change
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-04
+  :observed_in: agent-harbor @ origin/agents da5e88814d9 (no signing change) and @ 582ec14046f (signing change cherry-picked onto it)
+  :area: crates/ah-cli/tests/direct_sessions_reach_hub_m20.rs, crates/ah-cli/tests/common (hub harness)
+  :END:
+
+* Observed
+
+  Running =nix develop -c just test-rust-package-focused ah-cli -E 'binary(direct_sessions_reach_hub_m20)'= on the base commit (no signing change) gives 3 passed and 4 failed, then the run aborts:
+
+  #+begin_example
+  FAIL a_slow_first_capture_says_so_through_the_hub_and_on_the_host
+  FAIL direct_launch_files_file_and_file_diff_are_answered_through_the_hub
+  FAIL direct_launch_is_listed_shown_logged_diffed_and_attached_through_the_hub
+  FAIL participants_and_snapshots_of_a_watched_session_without_snapshots
+  malloc(): unsorted double linked list corrupted
+  Fatal glibc error: malloc.c:2610 (sysmalloc): assertion failed
+  #+end_example
+
+  The same four tests fail with the same assertion text when the signing change is applied on top. The first base run crashed before any test reported, with =malloc_consolidate(): unaligned fastbin chunk detected= and sqlite =disk I/O error (code 3850)= from cargo's last-use bookkeeping. Other agents' test jobs were running on the host during these runs.
+
+* Expected
+
+  All seven tests in the binary pass, and the process exits without a heap-corruption abort.
+
+* Evidence
+
+  - Base run 2 and signing-change run 2 show the same four failures and the same assertion messages.
+  - The failures are not caused by the signing-key auto-provision change. The base commit reproduces them.
+
+* Suggested direction
+
+  Find the root cause of the heap corruption (run the binary under a memory checker, or bisect the test environment), then fix the four assertions. Do not add retries or timeouts to hide the failures.

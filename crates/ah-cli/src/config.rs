@@ -2240,6 +2240,8 @@ editor = "vim"
             fuse_preflight: false,
             caches: false,
             proxy_state_dir: None,
+            skip_desktop: false,
+            checks: None,
             command: None,
         };
 

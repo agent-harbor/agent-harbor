@@ -9,7 +9,7 @@ use std::{
 
 use ah_core::task_manager_wire::TaskManagerMessage;
 use tokio::sync::broadcast;
-use tracing::warn;
+use tracing::debug;
 
 /// Maximum number of frames to keep per session.
 const HUB_MAX_FRAMES: usize = 1_024;
@@ -62,6 +62,10 @@ struct SessionTerminal {
     /// When the stream ended (its `PtyExit`), or its recorder left.
     ended_at: Option<Instant>,
     last_frame_at: Instant,
+    /// Whether the backlog has ever evicted a frame. Once it is full every
+    /// new frame evicts one, so the session is counted in
+    /// `sessions_with_eviction` and logged only on its first eviction.
+    ever_evicted: bool,
 }
 
 impl SessionTerminal {
@@ -75,6 +79,7 @@ impl SessionTerminal {
             recorder_attached: false,
             ended_at: None,
             last_frame_at: now,
+            ever_evicted: false,
         }
     }
 
@@ -185,14 +190,20 @@ impl TaskSocketHub {
         let evicted = terminal.push(msg.clone());
         if evicted > 0 {
             self.evicted_frames.fetch_add(evicted as u64, Ordering::Relaxed);
-            self.evicted_sessions.fetch_add(1, Ordering::Relaxed);
-            warn!(
-                session_id = session,
-                evicted_frames = evicted,
-                total_frames = terminal.frames.len(),
-                total_bytes = terminal.total_bytes,
-                "Dropping terminal backlog frames to stay within caps"
-            );
+            // A full backlog evicts on every frame: that is its steady state,
+            // not a fault. Count and log the session once, on its first
+            // eviction (Auto-Daemonization.md § "Terminal backlog").
+            if !terminal.ever_evicted {
+                terminal.ever_evicted = true;
+                self.evicted_sessions.fetch_add(1, Ordering::Relaxed);
+                debug!(
+                    session_id = session,
+                    evicted_frames = evicted,
+                    total_frames = terminal.frames.len(),
+                    total_bytes = terminal.total_bytes,
+                    "Terminal backlog is full; evicting its oldest frames from now on"
+                );
+            }
         }
         let _ = terminal.sender.send(msg);
     }
@@ -440,6 +451,54 @@ mod tests {
             stats.sessions_with_eviction > 0,
             "session eviction counter should increment"
         );
+    }
+
+    /// Once a session's backlog is full, every new frame evicts the oldest:
+    /// that is steady-state ring-buffer operation, not a warning condition.
+    /// `sessions_with_eviction` counts sessions (one per session that ever
+    /// evicted), `evicted_frames` counts every evicted frame, and the
+    /// eviction is logged once per session, below `WARN`.
+    #[tracing_test::traced_test]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn steady_state_eviction_counts_sessions_once_and_never_warns() {
+        let hub = TaskSocketHub::new();
+        let overflow = 500;
+        for session in ["sess-ring-a", "sess-ring-b"] {
+            for _ in 0..(HUB_MAX_FRAMES + overflow) {
+                hub.record(session, TaskManagerMessage::PtyData(vec![0u8; 8])).await;
+            }
+        }
+
+        let stats = hub.stats();
+        assert_eq!(
+            stats.evicted_frames,
+            2 * overflow as u64,
+            "every evicted frame is counted"
+        );
+        assert_eq!(
+            stats.sessions_with_eviction, 2,
+            "each session that evicted is counted once"
+        );
+        logs_assert(|lines: &[&str]| {
+            let warnings = lines
+                .iter()
+                .filter(|line| {
+                    line.contains("WARN") && line.to_lowercase().contains("terminal backlog")
+                })
+                .count();
+            let notices = lines
+                .iter()
+                .filter(|line| line.to_lowercase().contains("terminal backlog"))
+                .count();
+            match (warnings, notices) {
+                (0, 2) => Ok(()),
+                _ => Err(format!(
+                    "expected one non-warning eviction line per session, got {notices} lines \
+                     ({warnings} at WARN)"
+                )),
+            }
+        });
     }
 
     /// The floor a subscriber is handed is the PTY offset of the first

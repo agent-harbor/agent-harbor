@@ -307,3 +307,55 @@ fn verify_db_repo_fragment_wins_over_in_tree_with_warning() {
     );
     assert_eq!(out.session_extras, v(&["contested", "repo-only"]));
 }
+
+/// `ExtraFacts::from_store` — the `facts` callback every launch path hands the
+/// resolvers — classifies an Extension from its manifest in a real on-disk
+/// store, and answers `None` for a name the store lacks and for a manifest that
+/// fails to load (the resolvers' conservative session-affecting default).
+#[test]
+fn verify_facts_from_store_reads_real_manifests() {
+    use ah_extensions::store::DirExtensionStore;
+
+    let dir = TempDir::new().unwrap();
+    // Outside the TempDir, so the log survives a failing assertion's unwind.
+    let log_path = std::env::temp_dir().join(format!(
+        "verify_facts_from_store_reads_real_manifests-{}.log",
+        std::process::id()
+    ));
+    let mut log = String::new();
+    let root = dir.path().join("store");
+    let write = |name: &str, manifest: &str| {
+        std::fs::create_dir_all(root.join(name)).unwrap();
+        std::fs::write(root.join(name).join("extension.toml"), manifest).unwrap();
+    };
+    write(
+        "repo-stats",
+        "name = \"repo-stats\"\nversion = \"1.0.0\"\ndescription = \"A skill.\"\n\
+         [[skills]]\npath = \"skills/repo-stats.md\"\n",
+    );
+    std::fs::create_dir_all(root.join("repo-stats/skills")).unwrap();
+    std::fs::write(root.join("repo-stats/skills/repo-stats.md"), "# skill\n").unwrap();
+    write("broken", "this is = = not toml\n");
+    let store = DirExtensionStore::new(vec![root.clone()]);
+
+    let session = ExtraFacts::from_store(&store, "repo-stats");
+    let missing = ExtraFacts::from_store(&store, "nowhere");
+    let broken = ExtraFacts::from_store(&store, "broken");
+    log.push_str(&format!(
+        "session={session:?} (load: {:?})\nmissing={missing:?}\nbroken={broken:?}\n",
+        ah_extensions::load_extra(root.join("repo-stats")).err()
+    ));
+    std::fs::write(&log_path, &log).unwrap();
+
+    assert_eq!(
+        session,
+        Some(ExtraFacts {
+            affects_sessions: true,
+            paid_sku: None
+        }),
+        "log: {}",
+        log_path.display()
+    );
+    assert_eq!(missing, None, "log: {}", log_path.display());
+    assert_eq!(broken, None, "log: {}", log_path.display());
+}

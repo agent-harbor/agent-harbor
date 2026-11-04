@@ -1276,6 +1276,7 @@ impl SpecNewArgs {
             final_message: None,
             // This command takes no `--priority`; its session starts at normal.
             priority: None,
+            description: None,
         };
         crate::detach::run_detachable(work, self.run_in_this_process(config, ah_lib)).await
     }
@@ -5777,12 +5778,9 @@ fn ensure_delivery_branch(repo: &Path, branch: &str) -> Result<()> {
 fn prepare_pull_request(repo: &Path, branch: &str, gh: &str) {
     use std::process::Command;
 
-    let gh_available = Command::new(gh)
-        .arg("--version")
-        .current_dir(repo)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    let mut gh_probe = Command::new(gh);
+    gh_probe.arg("--version").current_dir(repo);
+    let gh_available = crate::tool_probe::probe_tool_succeeds(gh_probe);
 
     if !gh_available {
         println!(

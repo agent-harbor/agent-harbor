@@ -526,6 +526,7 @@
 //! `:1888`) before any of it reaches `HARD_SETTINGS` (`:1946`-`:1953`).
 
 use ah_domain_types::remote_view::*;
+use ah_proc_contain::ReapOnDrop;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -988,7 +989,12 @@ pub struct RustdeskProvider {
     /// must observe the "the host died" branch deterministically.
     startup_settle: Duration,
     state: RemoteViewConnectionState,
-    child: Option<Child>,
+    /// A reap-on-drop handle: once `session_remote_view::start_surface` lets
+    /// the provider go, the host is reaped when a pid-only teardown ends it
+    /// (`specs/Auto-Daemonization.md` § "Reaping what a long-lived process
+    /// spawns"). [`RemoteViewOperations::stop`] still reaps it through the
+    /// handle.
+    child: Option<ReapOnDrop>,
     host_pid: Option<u32>,
     state_dir: Option<PathBuf>,
     /// The display the owning desktop session runs on, when the caller could
@@ -1218,7 +1224,7 @@ impl RemoteViewOperations for RustdeskProvider {
         }
 
         self.host_pid = Some(child.id());
-        self.child = Some(child);
+        self.child = Some(ReapOnDrop::new(child));
         self.state_dir = Some(state_dir);
         self.config = Some(config.clone());
         self.state = RemoteViewConnectionState::Connected;
@@ -1743,7 +1749,6 @@ mod tests {
     #[cfg(unix)]
     mod process {
         use super::*;
-        use std::os::unix::fs::PermissionsExt;
 
         /// A fake RustDesk host. `body` is the shell fragment that decides how
         /// it behaves (long-lived, or exiting immediately). It records its argv
@@ -1763,9 +1768,7 @@ mod tests {
                 env = env_marker.display(),
                 body = body,
             );
-            std::fs::write(&path, script).expect("write fake host");
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod fake host");
+            ah_test_process_tree::write_executable(&path, script).expect("write fake host");
             path
         }
 
@@ -1780,17 +1783,50 @@ mod tests {
             )
         }
 
+        /// Wait for the fake host to record `name.suffix`, and return it.
+        ///
+        /// The deadline is deliberately far longer than the work. The fake
+        /// host writes this marker as its very first action, so what is being
+        /// waited on is `fork`/`exec` of a `/bin/sh` script plus one `write` --
+        /// microseconds of work whose latency is set by how loaded the host is,
+        /// not by anything the provider does.
+        ///
+        /// This used to poll 100 times at 20ms, i.e. it gave up after 2
+        /// seconds, and that is the entire reason five of these tests failed on
+        /// the aarch64-darwin leg of run 40068765958 while the whole family
+        /// passes locally in 7.49s (13 tests, ~0.5s each):
+        ///
+        ///   start_launches_a_real_host_process                       3.382s
+        ///   the_launched_host_is_told_about_..._display              3.387s
+        ///   the_launched_host_receives_its_state_dir_...             3.451s
+        ///   a_running_host_reports_the_id_a_viewer_dials             5.569s
+        ///   the_id_probe_reads_this_sessions_config_root             5.602s
+        ///
+        /// Every one reported `fake host never wrote <path>` -- the marker, not
+        /// a dead PID, so the process had been spawned and simply had not been
+        /// scheduled yet. That leg ran 17081 tests across the machine.
+        ///
+        /// A longer deadline costs nothing when the host is responsive: this
+        /// returns as soon as the file is non-empty, which is why the local
+        /// figures above are unchanged by it. It only stops a loaded scheduler
+        /// from being reported as a provider that never launched anything.
         fn marker_of(dir: &Path, name: &str, suffix: &str) -> String {
             let path = dir.join(format!("{name}.{suffix}"));
-            for _ in 0..100 {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
                 if let Ok(text) = std::fs::read_to_string(&path) {
                     if !text.is_empty() {
                         return text;
                     }
                 }
+                if Instant::now() >= deadline {
+                    panic!(
+                        "fake host never wrote {} within 30s (host overloaded, or it never ran)",
+                        path.display()
+                    );
+                }
                 std::thread::sleep(Duration::from_millis(20));
             }
-            panic!("fake host never wrote {}", path.display());
         }
 
         fn provider_for(dir: &Path, name: &str) -> RustdeskProvider {

@@ -127,11 +127,11 @@ async fn stored_account_ref(
             headers.into_iter().collect()
         }
         None => gemini_oauth_headers(account.agent, &payload)
-            .or_else(|| opencode_openrouter_headers(account.agent, &payload))
+            .or_else(|| opencode_collector_headers(account.agent, &payload))
             .ok_or(AccountRefUnavailable::NoPresentableCredential)?,
     };
     let shape = credential_shape_from_stored(account.agent, &payload)
-        .or_else(|| opencode_openrouter_shape(account.agent, &payload));
+        .or_else(|| opencode_collector_shape(account.agent, &payload));
     let stored = StoredCredentialMetadata::from_payload(account.agent, &payload);
     let credential_kind = account.credential_kind.or(stored.kind).map(kind_fact);
 
@@ -171,39 +171,95 @@ fn gemini_oauth_headers(
     )])
 }
 
-/// The OpenRouter key an OpenCode `auth.json` stores (`openrouter:
-/// {type: "api", key}`, OpenCode's provider-key entry;
-/// `specs/3rd-Party-Agents/OpenCode.md` § Credentials), for the OpenRouter
-/// collector (milestone AL14). `provider_headers`' OpenCode mapping presents
-/// OpenAI, Anthropic, Google and Copilot credentials and not this one; the
-/// mapping is the collector's and is not added there, so the proxy is
-/// unchanged (as [`gemini_oauth_headers`]).
-fn opencode_openrouter_key(agent: AgentSoftware, payload: &serde_json::Value) -> Option<String> {
+/// The OpenCode provider-key entries a collector reads, in order, with the
+/// credential family each key belongs to. Each is OpenCode's provider-key
+/// entry `<provider id>: {type: "api", key}` (`specs/3rd-Party-Agents/OpenCode.md`
+/// § Credentials), keyed by the models.dev provider id OpenCode uses:
+///
+/// * `openrouter`, for the OpenRouter collector (milestone AL14), also read
+///   from a bare `OPENROUTER_API_KEY` member;
+/// * `deepseek` (`api.deepseek.com`), `moonshotai` (the Kimi platform's
+///   international API, `api.moonshot.ai`; not `moonshotai-cn`, a separate
+///   account on `api.moonshot.cn`) and `zai-coding-plan`, then `zai`
+///   (`api.z.ai`; not the BigModel China entries `zhipuai*`), for the
+///   DeepSeek, Kimi and Z.ai collectors (milestone AL20). The provider ids
+///   are models.dev's, as the Cline SDK's `provider-keys.ts` maps them
+///   (`moonshotai` there is models.dev's key for Moonshot);
+/// * `kimi-code` (the Kimi Code membership's key, used against its
+///   Anthropic-compatible `api.kimi.ai/coding`), for the Kimi Code key check
+///   (milestone AL32). Not a models.dev id: Moonshot's membership has none,
+///   and `moonshotai` is its other product;
+/// * `minimax` (the MiniMax Token Plan key on the international platform;
+///   not `minimax-cn`, a separate account on `www.minimaxi.com`), for the
+///   MiniMax collector (milestone AL29). The entry may also carry the
+///   account's `group_id` beside the key (specs/Account-Onboarding.md
+///   §"Provider catalog"); the collector does not send it.
+///
+/// `kimi-code` is the **Kimi Code membership**, Moonshot's coding-plan
+/// subscription, for which models.dev lists no provider id (milestone AL32).
+/// It is a separate product from the pay-as-you-go Kimi API Platform
+/// (`moonshotai` above): each one's endpoints refuse the other's key, which
+/// is why they are separate families here and resolve to separate limit
+/// providers. The membership's collector is the Kimi Code key check against
+/// `api.kimi.ai/coding`; the platform's balance collector serves `moonshot`
+/// alone and so can never be handed a membership key.
+///
+/// `provider_headers`' OpenCode mapping presents OpenAI, Anthropic, Google
+/// and Copilot credentials and none of these; the mapping is the
+/// collectors' and is not added there, so the proxy is unchanged (as
+/// [`gemini_oauth_headers`]).
+const OPENCODE_COLLECTOR_KEYS: &[(&str, ah_account_limits::CredentialFamily)] = &[
+    (
+        "openrouter",
+        ah_account_limits::CredentialFamily::OpenRouter,
+    ),
+    ("deepseek", ah_account_limits::CredentialFamily::DeepSeek),
+    ("moonshotai", ah_account_limits::CredentialFamily::Moonshot),
+    ("kimi-code", ah_account_limits::CredentialFamily::KimiCode),
+    ("zai-coding-plan", ah_account_limits::CredentialFamily::Zai),
+    ("zai", ah_account_limits::CredentialFamily::Zai),
+    ("minimax", ah_account_limits::CredentialFamily::Minimax),
+];
+
+/// The first key of [`OPENCODE_COLLECTOR_KEYS`] an OpenCode payload stores,
+/// with its family; `None` for another agent or a payload storing none.
+fn opencode_collector_key(
+    agent: AgentSoftware,
+    payload: &serde_json::Value,
+) -> Option<(String, ah_account_limits::CredentialFamily)> {
     if agent != AgentSoftware::Opencode {
         return None;
     }
-    json_string_at(payload, &["openrouter", "key"])
-        .or_else(|| json_string_at(payload, &["openrouter", "api_key"]))
-        .or_else(|| json_string_at(payload, &["OPENROUTER_API_KEY"]))
+    OPENCODE_COLLECTOR_KEYS.iter().find_map(|(entry, family)| {
+        let key = json_string_at(payload, &[entry, "key"])
+            .or_else(|| json_string_at(payload, &[entry, "api_key"]))
+            .or_else(|| {
+                (*entry == "openrouter")
+                    .then(|| json_string_at(payload, &["OPENROUTER_API_KEY"]))
+                    .flatten()
+            })?;
+        Some((key, *family))
+    })
 }
 
-/// The bearer header of [`opencode_openrouter_key`].
-fn opencode_openrouter_headers(
+/// The bearer header of [`opencode_collector_key`].
+fn opencode_collector_headers(
     agent: AgentSoftware,
     payload: &serde_json::Value,
 ) -> Option<Vec<(String, String)>> {
-    let key = opencode_openrouter_key(agent, payload)?;
+    let (key, _) = opencode_collector_key(agent, payload)?;
     Some(vec![("authorization".to_string(), format!("Bearer {key}"))])
 }
 
-/// The credential shape of [`opencode_openrouter_key`]: an OpenRouter API
-/// key, whose limit provider is `openrouter`.
-fn opencode_openrouter_shape(
+/// The credential shape of [`opencode_collector_key`]: an API key of its
+/// family, whose limit provider is `openrouter`, `deepseek`, `moonshot`,
+/// `zai` or `minimax` (`ah_account_limits::limit_provider_for`).
+fn opencode_collector_shape(
     agent: AgentSoftware,
     payload: &serde_json::Value,
 ) -> Option<ah_account_limits::CredentialShape> {
-    opencode_openrouter_key(agent, payload).map(|_| ah_account_limits::CredentialShape {
-        family: ah_account_limits::CredentialFamily::OpenRouter,
+    opencode_collector_key(agent, payload).map(|(_, family)| ah_account_limits::CredentialShape {
+        family,
         auth: ah_account_limits::CredentialAuth::ApiKey,
     })
 }
@@ -591,6 +647,109 @@ mod tests {
             account_ref_for(&config, &codex).await,
             Err(AccountRefUnavailable::NoPresentableCredential)
         );
+    }
+
+    /// Milestone AL20: OpenCode's DeepSeek, Kimi and Z.ai provider keys
+    /// (`deepseek`, `moonshotai`, `zai-coding-plan` or `zai`: `{type: "api",
+    /// key}`) yield their key as the bearer and the limit providers
+    /// `deepseek`, `moonshot` and `zai`; a Coding Plan key wins over a plain
+    /// Z.ai one, and an OpenRouter key over all of them. The China
+    /// platforms' entries (`moonshotai-cn`, `zhipuai-coding-plan`) are not
+    /// read, nor is another agent's `deepseek` member.
+    #[tokio::test]
+    async fn account_ref_carries_opencode_deepseek_kimi_and_zai_keys() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = config(root.path());
+        const DEEPSEEK: &str = "sk-AL20MARKER-ref-deepseek-44dd";
+        const MOONSHOT: &str = "sk-AL20MARKER-ref-moonshot-55ee";
+        const ZAI_PLAN: &str = "AL20MARKER-ref-zai-plan-66ff";
+        const ZAI: &str = "AL20MARKER-ref-zai-77aa";
+        const OPENROUTER: &str = "sk-or-v1-AL20MARKER-ref-openrouter-88bb";
+        const MINIMAX: &str = "AL29MARKER-ref-minimax-99cc";
+        let api = |key: &str| serde_json::json!({ "type": "api", "key": key });
+        for (name, payload, provider, bearer) in [
+            (
+                "deepseek",
+                serde_json::json!({ "deepseek": api(DEEPSEEK) }),
+                LimitProvider::DeepSeek,
+                DEEPSEEK,
+            ),
+            (
+                "kimi",
+                serde_json::json!({ "moonshotai": api(MOONSHOT) }),
+                LimitProvider::Moonshot,
+                MOONSHOT,
+            ),
+            (
+                "zai-plan",
+                serde_json::json!({ "zai": api(ZAI), "zai-coding-plan": api(ZAI_PLAN) }),
+                LimitProvider::Zai,
+                ZAI_PLAN,
+            ),
+            (
+                "zai",
+                serde_json::json!({ "zai": { "type": "api", "api_key": ZAI } }),
+                LimitProvider::Zai,
+                ZAI,
+            ),
+            // Milestone AL29: the MiniMax entry carries its group id beside
+            // the key (specs/Account-Onboarding.md); only the key is sent.
+            (
+                "minimax",
+                serde_json::json!({ "minimax": { "type": "api", "key": MINIMAX,
+                                                 "group_id": "AL29MARKER-group" } }),
+                LimitProvider::Minimax,
+                MINIMAX,
+            ),
+            (
+                "openrouter-first",
+                serde_json::json!({ "deepseek": api(DEEPSEEK), "openrouter": api(OPENROUTER) }),
+                LimitProvider::OpenRouter,
+                OPENROUTER,
+            ),
+        ] {
+            let account = Account::new(name.to_string(), AgentSoftware::Opencode);
+            crate::storage::write_account_credentials(&config, &account, &payload, None, None)
+                .await
+                .expect("write the fixture credential");
+            let reference = account_ref_for(&config, &account).await.expect("a reference");
+            assert_eq!(reference.limit_provider, provider, "{name}");
+            assert_eq!(
+                reference.headers.get("authorization"),
+                Some(format!("Bearer {bearer}").as_str()),
+                "{name}"
+            );
+            assert_eq!(
+                reference.headers.iter().count(),
+                1,
+                "{name}: the bearer only"
+            );
+            assert_eq!(reference.access_expires_at_ms, None, "{name}");
+        }
+        for (agent, name, payload) in [
+            (
+                AgentSoftware::Opencode,
+                "china",
+                serde_json::json!({ "moonshotai-cn": api(MOONSHOT),
+                                    "zhipuai-coding-plan": api(ZAI),
+                                    "minimax-cn": api(MINIMAX) }),
+            ),
+            (
+                AgentSoftware::Goose,
+                "goose",
+                serde_json::json!({ "deepseek": api(DEEPSEEK) }),
+            ),
+        ] {
+            let account = Account::new(name.to_string(), agent);
+            crate::storage::write_account_credentials(&config, &account, &payload, None, None)
+                .await
+                .expect("write the fixture credential");
+            assert_eq!(
+                account_ref_for(&config, &account).await,
+                Err(AccountRefUnavailable::NoPresentableCredential),
+                "{name}"
+            );
+        }
     }
 
     /// Milestone AL13: an account the registry gives an Agent Harbor browser

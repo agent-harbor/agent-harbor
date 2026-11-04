@@ -89,6 +89,8 @@ import type {
   DraftTask,
   DraftUpdate,
   ExecutorSummaryResponse,
+  FleetExecutorsResponse,
+  FleetServersResponse,
   ExecutorUsageData,
   ExtraInfo,
   ExtrasListResponse,
@@ -186,6 +188,9 @@ import type {
   LoginSurfaceResponse,
   LoginEnrollmentStatusResponse,
   LoginCapabilitiesResponse,
+  LoginProvidersResponse,
+  CreateAccountRequest,
+  CreateAccountResponse,
   SubmitSuggestionRequest,
   SubmitSuggestionResponse,
   ListSuggestionsResponse,
@@ -1767,8 +1772,11 @@ export class ApiClient {
   /**
    * Subscribes to the account limits stream with the browser's EventSource
    * (`GET /api/v1/account-limits/events`): first a `snapshot` (the list), then
-   * `window_updated` and `credentials_updated`. The WebUI authenticates with
-   * its session cookie, which EventSource sends.
+   * `window_updated` and `credentials_updated`, the refresh and sync events,
+   * and from a daemon that relays the hub (AL39, AL40; the WebUI applies them
+   * from AL41) `device_status_updated`, `view` (where the data now comes from;
+   * a fresh `snapshot` follows it) and `refresh_pushed`. The WebUI
+   * authenticates with its session cookie, which EventSource sends.
    *
    * @returns EventSource instance (call .close() to unsubscribe)
    */
@@ -1798,7 +1806,11 @@ export class ApiClient {
     listen('credentials_updated');
     listen('refresh_started');
     listen('refresh_finished');
+    listen('refresh_recorded');
     listen('sync_status');
+    listen('device_status_updated');
+    listen('view');
+    listen('refresh_pushed');
     eventSource.onerror = () => {
       if (eventSource.readyState === EventSource.CLOSED) {
         console.error('Account limits stream closed');
@@ -3006,6 +3018,23 @@ export class ApiClient {
    */
   async getExecutorSummary(): Promise<ExecutorSummaryResponse> {
     return this.request('/executors/summary');
+  }
+
+  /**
+   * Lists the local daemon's connected servers (Self-Hosted-Fleet M14): the
+   * fleet targets a new task may name. Empty on a server connected to no
+   * other.
+   */
+  async listFleetServers(): Promise<FleetServersResponse> {
+    return this.request('/fleet/servers');
+  }
+
+  /**
+   * Lists the executors of the connected server `name`, read by the local
+   * daemon over its connection (Self-Hosted-Fleet M14).
+   */
+  async listFleetServerExecutors(name: string): Promise<FleetExecutorsResponse> {
+    return this.request(`/fleet/servers/${encodeURIComponent(name)}/executors`);
   }
 
   /**
@@ -5868,6 +5897,18 @@ export class ApiClient {
   }
 
   /**
+   * Lists every provider an account can be added for, in display order.
+   *
+   * Backed by `GET /api/v1/login-capabilities` (specs/Account-Onboarding.md
+   * OB6), so the Add-account picker is data rather than a hard-coded list.
+   *
+   * @returns The providers with their preferred onboarding method
+   */
+  async getLoginProviders(): Promise<LoginProvidersResponse> {
+    return this.request(`/login-capabilities`);
+  }
+
+  /**
    * Fetches the per-provider login capabilities that drive the Add-account
    * consent step (benefit headline + hard-credential grant options).
    *
@@ -5880,6 +5921,25 @@ export class ApiClient {
    */
   async getLoginCapabilities(provider: string): Promise<LoginCapabilitiesResponse> {
     return this.request(`/login-capabilities/${encodeURIComponent(provider)}`);
+  }
+
+  /**
+   * Adds an account with a key-shaped onboarding method: the server checks the
+   * key with the provider and stores it only if accepted.
+   *
+   * Backed by `POST /api/v1/accounts` (specs/Account-Onboarding.md OB5). The
+   * response never contains a submitted field; refusals answer 400 (a missing
+   * or unknown field), 409 (label taken), 422 (key refused) or 503 (provider
+   * unreachable), each naming the dashboard to act on.
+   *
+   * @param request - The provider, method, label and fields
+   * @returns What was stored and how the key was checked
+   */
+  async createAccount(request: CreateAccountRequest): Promise<CreateAccountResponse> {
+    return this.request(`/accounts`, {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
   }
 
   /**

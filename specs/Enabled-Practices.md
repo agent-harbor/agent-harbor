@@ -6,13 +6,20 @@
 > model's extension points in manifests and enablement are implemented
 > (milestone EP1: categories, slots, `depends_on`/`conflicts`, the final
 > enablement step, `duration` options, built-in Extensions,
-> `ah extensions enable|disable` and `list --category`); the consuming
-> subsystems below are not.
+> `ah extensions enable|disable` and `list --category`). ◐ Prompt assembly
+> is partially implemented (milestone EP2: base-prompt keys,
+> `[[prompt_fragments]]`, prompt programs, one assembly function and
+> per-session snapshots on the CLI launch paths and the open server's spawn
+> paths). Not yet: SDK spawns placed on a hosted deployment's organization
+> executors and `ah acp client` launches receive no assembled prompt, and a
+> local CLI launch refuses an admin `ah-db://` fragment (only the server's
+> spawn paths read one). The other consuming subsystems below are not
+> implemented.
 
 ## Overview
 
 An enabled practice is a development convention a user opts into: spec-driven
-development, a branching model, a build tool, a persistent Coordinator. Turning
+development, a branching model, a build tool, a persistent Spec Index. Turning
 one on changes how Agent Harbor works for that scope — the instructions its agents
 receive, the schedules the server runs, the defaults its workflow commands use.
 
@@ -45,8 +52,9 @@ presentation label; it grants no additional authority.
 - Let practices own scheduled tasks and persistent agents that are created when
   the practice is enabled and reliably retired however it becomes disabled.
 - Ship a standard set: spec-driven development, feature branches, the agents
-  branch workflow (with automatic `agents` → `dev` promotion), reprobuild, the
-  workspace Coordinator, and the Spec Index agent.
+  branch workflow (with automatic `agents` → `dev` promotion), reprobuild, and
+  the Spec Index agent. (The workspace Coordinator was in this set; it is
+  superseded by the [fleet manager](Manager-Agent.md#the-fleet-manager).)
 - Make `ah repo init` populate practice selections through the same model.
 
 ## User Experience
@@ -112,6 +120,34 @@ refused with the pinning scope named. No provider for a slot is valid and means
 
 ### Prompt assembly
 
+◐ Partially implemented (EP2). The assembly function is
+`ah_prompt_assembly::assemble` (`crates/ah-prompt-assembly`), shared by the CLI
+launchers and the REST server's task executor. The CLI assembles a `--role`
+launch from its own configuration, once per launch: the refusal check before
+any side effect, the delivered prompt and an empty start's first follow-up
+read that one assembly, and a relaunch of the same launch (the delegated
+cgroup scope, the branch view) receives it rather than assembling again. The
+server assembles every session whose labels name a role the registry knows
+(`sdk.role`, else `role`) and hands the launcher the snapshot through the
+internal `--prompt-snapshot` flag, which delivers it verbatim. A session with
+no role, an execution session and a role without a prompt (the SDK's
+`coordinator` and `synthesizer`) get no assembled prompt. Snapshots are
+recorded in `session_prompt_snapshots` (one row per session, written once). A
+sub-session inherits from the first session in its `parent_session_ids` that
+recorded a snapshot, including the parent's per-task option selections, its
+task request's per-role selections and the virtual files it read; a
+sub-session with no such parent assembles from its own configuration. A REST
+task request's per-role selection (`extras.roles.<role>.with/without`) shapes
+that role's prompt as it shapes the role's materialized Extensions, its
+options layered over the task's.
+
+Not yet implemented: an SDK spawn placed on a hosted deployment's
+organization executor carries no system-prompt channel and gets no assembled
+prompt (`session_prompt_snapshots` is unserved on hosted PostgreSQL); an
+`ah acp client` launch, which starts an external ACP agent, gets none either.
+An admin `ah-db://` fragment is read by the server's spawn paths only; a local
+CLI launch, which has no organization context, refuses it.
+
 A launch that is a _sub-session launch_ (launched by another agent session)
 additionally receives the sub-session reporting fragment; which launches qualify
 and what it says are owned by [Sub-Session-Reporting.md](Sub-Session-Reporting.md).
@@ -155,8 +191,14 @@ session reuses its parent's prompt cache only if the system prefix is
 byte-identical (see [Persistent Agents → How a fork is made](Persistent-Agents.md#how-a-fork-is-made)).
 The runner gives the program no input that could vary between runs: it starts in
 an empty temporary working directory, with an environment of only `PATH` (the
-ah-lib runtime's), `LANG=C.UTF-8` and `TZ=UTC`, and no repository, session or
-credential variables. A program that reads the clock or the network itself
+ah-lib runtime's: the `PATH` of the Agent Harbor process that assembles the
+prompt, so a `#!/usr/bin/env node` program finds its interpreter),
+`LANG=C.UTF-8` and `TZ=UTC`, and no repository, session or credential
+variables. A program that does not finish within 30 seconds — counting until
+everything it started has released its output — is killed together with its
+process group and fails assembly. A `program`-form fragment is code the launching host runs, so
+it makes its Extension privileged under the monotonic policy floor
+([Extensions → Capability-bearing parts and grants](Extensions.md#capability-bearing-parts-and-grants)). A program that reads the clock or the network itself
 still violates the contract; the runner cannot prevent that, so built-in
 practices are tested for byte-identical output across runs.
 
@@ -264,7 +306,7 @@ through the ah-lib overlay mechanism like any other ah-lib asset.
 | `feature-branches`        | `branching-model` | disabled | Prompt fragments for one named feature branch per change landing through review.                                                 |
 | `agents-branch-workflow`  | `branching-model` | disabled | Prompt fragments for repository-class mainlines and the shared `agents` branch; the promotion schedule; landing-branch defaults. |
 | `reprobuild`              | `build-tool`      | disabled | Prompt fragments for environment, build, and verification with `repro`.                                                          |
-| `coordinator`             | —                 | disabled | An accumulating `[[persistent_agents]]` part: the workspace Coordinator (`@coordinator`), with its `context-token-budget`.       |
+| ~~`coordinator`~~         | —                 | —        | Withdrawn (2026-10-21): superseded by the [fleet manager](Manager-Agent.md#the-fleet-manager). Not built.                        |
 | `spec-index`              | —                 | disabled | A maintainer schedule and a materialized `[[persistent_agents]]` part (`@spec-index`) answering `ah spec ask`.                   |
 
 `spec-driven-development` is enabled by default because the guidance it carries
@@ -354,6 +396,10 @@ independent of the branching model. A project overlay may provide a different
 `build-tool` practice; two build-tool providers in one scope are a conflict.
 
 ### The Coordinator practice
+
+Withdrawn (2026-10-21) and not built: the [fleet manager](Manager-Agent.md#the-fleet-manager)
+consumes the [workspace feed](Workspace-Feed.md) and takes over this role. The text
+below records what the practice was to contribute.
 
 `coordinator` contributes one accumulating `[[persistent_agents]]` part,
 instantiated per workspace and aliased `@coordinator`: the

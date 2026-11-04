@@ -866,6 +866,7 @@ fn workflow_task_request(
         )),
         sub_session_launch,
         priority: None,
+        allowed_tools: None,
     }
 }
 

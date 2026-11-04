@@ -47,6 +47,9 @@
 //!
 //! @spec specs/Account-Limits-Dashboard.md
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -477,10 +480,7 @@ impl World {
             fixture_agent_binary(&self.agents_dir).display(),
             script_path.display()
         );
-        std::fs::write(&front, text).expect("write the agent front");
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&front, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod the agent front");
+        ah_test_process_tree::write_executable(&front, text).expect("write the agent front");
         let _ = std::fs::remove_file(self.keylog(agent));
         let _ = std::fs::remove_file(self.launch_log(agent));
         let _ = std::fs::remove_file(self.helper_pid(agent));
@@ -658,6 +658,7 @@ fn read_json(path: &Path) -> Value {
 /// inference endpoints count none, and `refused_requests` names each
 /// refused prompt by host and path template.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn e2e_agent_screen_collector_reads_the_fixture_agent_without_inference() {
     let world = World::new().await;
     for agent in ["claude", "codex", "gemini"] {
@@ -791,6 +792,7 @@ async fn e2e_agent_screen_collector_reads_the_fixture_agent_without_inference() 
 /// key log holds only the command; shown at start, nothing at all; and the
 /// print route's "not logged in" answer is the same verdict.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn e2e_agent_screen_collector_stops_at_a_login_screen() {
     let world = World::new().await;
     let collector = world.collector();
@@ -869,6 +871,7 @@ async fn e2e_agent_screen_collector_stops_at_a_login_screen() {
 /// token valid for an hour launches the agent once, and an agent that tries
 /// to refresh its token anyway is refused by collection mode.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn test_agent_screen_collector_never_starts_on_an_expiring_credential() {
     let world = World::new().await;
     let collector = world.collector();
@@ -969,7 +972,9 @@ async fn test_agent_screen_collector_never_starts_on_an_expiring_credential() {
 /// the throwaway home gone. The agent ran in that throwaway home, not in the
 /// operator's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn test_agent_screen_run_leaves_no_session_trace() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let world = World::new().await;
     let operator_home = world.dir.path().join("operator-home");
     let seeded: BTreeMap<&str, &str> = BTreeMap::from([
@@ -1067,6 +1072,7 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
 /// (`no_collector`, `collectors_disabled`); a hung agent is killed at the
 /// run bound and records a timeout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn test_agent_screen_collector_paces_and_honours_its_switch() {
     let world = World::new().await;
 
@@ -1169,6 +1175,7 @@ impl Daemon {
 /// refuses that inference request, the provider counts no inference call,
 /// the refusal is recorded, and the run is drift rather than a reading.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn e2e_claude_print_usage_sent_as_a_prompt_reaches_no_model() {
     let world = World::new().await;
     let collector = world.collector();
@@ -1228,6 +1235,7 @@ fn process_runs(pid: i32) -> bool {
 /// run: the proxy died with its pipes and the agent with the proxy, but a
 /// process the agent had started did not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn test_agent_screen_cancelled_run_leaves_no_process_behind() {
     let world = World::new().await;
     let collector = world.collector();
@@ -1281,6 +1289,7 @@ async fn test_agent_screen_cancelled_run_leaves_no_process_behind() {
 /// queued behind the first on the device's run lock, is held back by the
 /// 15-minute pacing it then sees (AL19 review).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn test_agent_screen_concurrent_refreshes_run_the_agent_once() {
     let world = World::new().await;
     let daemon = Daemon::start(&world, world.collector(), screens_only(false)).await;
@@ -1312,6 +1321,7 @@ async fn test_agent_screen_concurrent_refreshes_run_the_agent_once() {
 /// can be; a recent one, possibly another daemon's live run, is kept (AL19
 /// review).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn test_agent_screen_run_removes_a_stale_throwaway_home() {
     let world = World::new().await;
     let collector = world.collector();
@@ -1346,6 +1356,7 @@ async fn test_agent_screen_run_removes_a_stale_throwaway_home() {
 /// capture proxy does not route is refused, which must not be mistaken for
 /// a pass. Every missing precondition is a recorded skip with its reason.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn e2e_real_agents_read_their_screens_against_the_fixture_provider() {
     if std::env::var("AH_TEST_REAL_AGENT_SCREENS").as_deref() != Ok("1") {
         ci_skip_tracker::skip_void!(
@@ -1414,6 +1425,7 @@ impl ah_rest_server::account_limits::scheduler::AccountSource for OnlyClaude {
 /// and only the primary's windows are recorded; at ratio 0 the agent is
 /// never started (negative control). No model is reached either way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn e2e_fallback_exercise_runs_the_fixture_agent_and_discards_its_reading() {
     use ah_account_limits::AnthropicOauthUsageCollector;
     use ah_account_limits::exercise::ExerciseOutcome;
@@ -1522,4 +1534,186 @@ async fn e2e_fallback_exercise_runs_the_fixture_agent_and_discards_its_reading()
         assert_eq!(world.provider.inference_calls(), 0, "{leg}: no model");
     }
     assert_eq!(world.scratch_left(), 0, "every throwaway home is gone");
+}
+
+/// Milestone AL26 (spec § "The fallback chain of an active refresh"), with
+/// the real collectors on the chain: the production Anthropic usage
+/// collector as the primary, against a second fixture provider whose usage
+/// endpoint answers 503, and the real agent-screen collector with the
+/// fixture agent as the fallback (the agent's own usage call reaches the
+/// world's provider, which answers). Both an operator's refresh and the
+/// account's stale turn are served by the agent screen in the same turn:
+/// the windows are `agent_output`, the record lists the API's
+/// `status_5xx` and then the screen, and no model is reached. Negative
+/// control: with the primary answering, the agent is never started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
+async fn e2e_al26_a_failing_usage_api_falls_back_to_the_real_agent_screen() {
+    use ah_account_limits::AnthropicOauthUsageCollector;
+    use ah_rest_server::account_limits::scheduler::{RefreshTrigger, ScheduledAccount};
+
+    let world = World::new().await;
+    let failing = Provider::start().await;
+    failing.state.set_usage_script(UsageScript::default().with(
+        UsageFixture::Anthropic,
+        UsageReply {
+            status: 503,
+            ..UsageReply::json(json!({"error": {"type": "overloaded_error"}}))
+        },
+    ));
+    let account = ScheduledAccount {
+        account: world.reference(AgentSoftware::Claude, "work-a").await,
+        credential_generation: 1,
+        credential_changed_at_ms: None,
+        credential_unusable: None,
+    };
+    for (leg, primary_fails, stale) in [
+        ("operator, primary failing", true, false),
+        ("stale turn, primary failing", true, true),
+        ("operator, primary answering", false, false),
+    ] {
+        let _ = std::fs::remove_file(world.launch_log("claude"));
+        let settings = AccountLimitsSettings {
+            refresh_enabled: false,
+            collectors: vec![
+                AccountLimitsCollectorKind::ProviderApi,
+                AccountLimitsCollectorKind::AgentScreen,
+            ],
+            agent_screen_enabled: true,
+            ..AccountLimitsSettings::default()
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database = Arc::new(
+            Database::open_sqlite_path(&dir.path().join("daemon.sqlite"), &Default::default())
+                .await
+                .expect("open the daemon database"),
+        );
+        let primary_url = if primary_fails {
+            failing.url.clone()
+        } else {
+            world.provider.url.clone()
+        };
+        let scheduler = AccountLimitsScheduler::new(SchedulerDeps {
+            database: database.clone(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
+            device_id: DEVICE.to_string(),
+            settings: Arc::new(move || Ok(settings.clone())),
+            accounts: Arc::new(OnlyClaude(account.clone())),
+            sessions: Arc::new(DatabaseSessionActivity::new(
+                database.clone(),
+                DEFAULT_TENANT_ID,
+            )),
+            collectors: vec![
+                Arc::new(AnthropicOauthUsageCollector::with_base_url(&primary_url)),
+                world.collector(),
+            ],
+            clock: Arc::new(ManualClock::new(now_ms())),
+            jitter: Arc::new(FixedJitter(0.0)),
+        });
+        let failing_before = failing.usage_calls("anthropic");
+        let world_before = world.provider.usage_calls("anthropic");
+        if stale {
+            let report = scheduler.tick().await;
+            assert_eq!(
+                report.stale_calls, 2,
+                "{leg}: the API, then the screen: {report:?}"
+            );
+        } else {
+            let outcome = scheduler.refresh_account("claude:work-a").await;
+            match outcome {
+                ManualRefreshOutcome::Called {
+                    collector, outcome, ..
+                } => {
+                    let expected = if primary_fails {
+                        AGENT_SCREEN_COLLECTOR.as_str()
+                    } else {
+                        "anthropic.oauth_usage"
+                    };
+                    assert_eq!(
+                        (collector, outcome),
+                        (expected, CollectorOutcome::Ok),
+                        "{leg}"
+                    );
+                }
+                other => panic!("{leg}: {other:?}"),
+            }
+        }
+        let latest = AccountLimitStore::for_database(&database)
+            .latest_windows(DEFAULT_TENANT_ID, Some("claude:work-a"))
+            .await
+            .expect("latest windows");
+        let records = scheduler.refresh_records();
+        let (last, fallback) = records.get("claude:work-a").expect("a record");
+        let attempts: Vec<(&str, &str, Option<&str>)> = last
+            .attempts
+            .iter()
+            .map(|attempt| {
+                (
+                    attempt.collector,
+                    attempt.outcome,
+                    attempt.error_code.as_deref(),
+                )
+            })
+            .collect();
+        if !primary_fails {
+            assert!(
+                !world.launch_log("claude").exists(),
+                "{leg}: the agent never started"
+            );
+            assert!(
+                latest.iter().all(|row| row.values.source == LimitSource::ProviderApi),
+                "{leg}: {latest:#?}"
+            );
+            assert_eq!(
+                attempts,
+                vec![("anthropic.oauth_usage", "ok", None)],
+                "{leg}"
+            );
+            assert!(fallback.is_none(), "{leg}");
+            continue;
+        }
+        assert_eq!(
+            failing.usage_calls("anthropic"),
+            failing_before + 1,
+            "{leg}"
+        );
+        // The fixture agent's own usage call, through the capture proxy.
+        assert_eq!(
+            world.provider.usage_calls("anthropic"),
+            world_before + 1,
+            "{leg}"
+        );
+        let launch = read_json(&world.launch_log("claude"));
+        assert_eq!(launch["argv"], json!(["-p", "/usage"]), "{leg}");
+        assert!(
+            !latest.is_empty()
+                && latest.iter().all(|row| row.values.source == LimitSource::AgentOutput),
+            "{leg}: the screen's windows: {latest:#?}"
+        );
+        assert_eq!(
+            attempts,
+            vec![
+                ("anthropic.oauth_usage", "error", Some("status_5xx")),
+                (AGENT_SCREEN_COLLECTOR.as_str(), "ok", None),
+            ],
+            "{leg}"
+        );
+        assert_eq!(
+            last.served_by,
+            Some(AGENT_SCREEN_COLLECTOR.as_str()),
+            "{leg}"
+        );
+        assert_eq!(
+            last.trigger,
+            if stale {
+                RefreshTrigger::Stale
+            } else {
+                RefreshTrigger::Manual
+            },
+            "{leg}"
+        );
+        assert_eq!(fallback.as_ref(), Some(last), "{leg}: the last fallback");
+    }
+    assert_eq!(world.provider.inference_calls(), 0, "no model is reached");
+    assert_eq!(failing.inference_calls(), 0);
 }

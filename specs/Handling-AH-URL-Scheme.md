@@ -1,3 +1,5 @@
+<!-- cspell:words HLTH PLCS tccutil hyprctl focuswindow WINDOWID fevil fadmin ccount guiassert -->
+
 # Handling `agent-harbor://` URL Scheme
 
 Desired behavior and UX contract for a cross‑platform custom URL handler that launches a small utility (the **AH URL Handler**) to route `agent-harbor://...` links into the local **AH WebUI** and task database.
@@ -186,7 +188,14 @@ The `agent-harbor://` scheme transports task intents into the local AH system. T
   the approval-queue composer for `suggest`, attributed steering for `drive`; see
   [Session Sharing §"CLI/TUI — ah session join"](Session-Sharing.md#clitui--ah-session-join))
   — not only a browser open; `ah open agent-harbor://shared/…` routes here.
+- `agent-harbor://account-limits` → Open the account limits dashboard
+  (`/portal/account-limits`, [Account Limits Dashboard](Account-Limits-Dashboard.md)
+  § Electron app). It takes no path, query or fragment; the Tier-1 tray's "Account limits" entry
+  opens the app this way. Delivered as in
+  [Delivery in the Electron app (AL46)](#delivery-in-the-electron-app-al46).
 - `agent-harbor://create?spec=…` → (optional) Create & queue task from a spec payload, subject to the confirmation policy below.
+- `agent-harbor://portal/<page>` and the `surface=app|tui` parameter (☐ proposed) → see
+  [Portal pages and target surfaces](#portal-pages-and-target-surfaces-statusproposed).
 
 All URLs should be purely declarative; don’t embed secrets. Reject unknown hosts/components.
 
@@ -194,6 +203,306 @@ All URLs should be purely declarative; don’t embed secrets. Reject unknown hos
 > an opaque, revocable handle the server resolves; it is not a secret credential
 > and never authorizes more than the grant's scope (view/suggest/drive) — drive is
 > never anonymous. The handler passes it through to the viewer route unchanged.
+
+### Delivery in the Electron app (AL46)
+
+✓ Implemented for the Electron app
+([Account-Limits-Dashboard AL46](../milestones/2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org)).
+This is the app side of the forms above, for every target the app accepts;
+it adds no form. The proposed design below (`portal/<page>`, `surface`, the
+TUI) is not part of it and builds on it.
+
+- **How a link arrives.** On Windows and Linux, as a command-line argument:
+  of the app's launch when it is not running, or of a second instance, which
+  quits and hands its argv to the running app (`second-instance`). The link
+  is the first argument that starts with `agent-harbor://` (scheme matched
+  without regard to case). On macOS, as `open-url`, also before the app is
+  ready when the link launched it.
+- **Running app.** The main window is restored, shown and focused, and the
+  route is loaded on the origin of the WebUI the app itself loaded (the
+  `ah webui` subprocess, or `WEBUI_URL` in development), never on an origin
+  from the link or from the page the window shows. With no window (macOS,
+  after the last one closed) a window is created first.
+- **App not running.** The route waits: before the app is ready, until the
+  window exists, and until the window's first WebUI page has loaded; it is
+  loaded then. The first page load never replaces it. When several links
+  arrive while waiting, the newest wins.
+- **Unknown or malformed links** (an unknown host, a refused path, query or
+  fragment, a port, credentials, a malformed id) open nothing and are logged;
+  the window comes forward on the view it shows (a launch shows the tasks
+  view), as before. Telling the user why is AUL-AREQ1's (proposed).
+- **Validation.** The host is matched against the fixed set of forms; the
+  route is built only from validated parts (`account-limits` maps to a
+  constant). As a second line, only a route that is one absolute path is
+  loaded: not `//…`, no backslash, whitespace or control character, and no
+  `.` or `..` path segment, plain or percent-encoded (`%2e`), which the
+  browser would resolve to another page.
+
+## Portal pages and target surfaces `[status:proposed]`
+
+Stated by the operator on 2026-11-02 and captured here as proposed; it becomes
+authoritative only when the developer confirms it
+([Spec-Driven-Development](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design)).
+Nothing in this section is implemented unless marked ✓. Decisions awaiting the
+operator are in [Open design choices](#open-design-choices-for-links-proposed).
+
+### AUL-AREQ1: Any portal page can be opened by a link, and only portal pages
+
+☐ Proposed. `agent-harbor://portal/<page>` opens that page of the portal in the
+Electron app. Observed: `agent-harbor://portal/account-limits` shows the account
+limits dashboard (signing in first when needed, and returning to it); a link
+naming a page that is not on the allow-list, or carrying a path, a URL, an
+absolute route, a host or a scheme in place of a page name, opens nothing and the
+user is told why; no link can make the app load a page from outside its own
+WebUI. Why: the operator asked for a deep link to the account limits page and a
+generic way to reach the other portal pages, without an open redirect.
+
+### AUL-AREQ2: A link names the surface it opens in, and a TUI link brings the dashboard forward
+
+☐ Proposed. A link may say whether it opens in the Electron app or in the TUI
+dashboard. For the TUI, the link is delivered to the designated primary
+dashboard and the operating-system window that hosts it is brought to the front.
+Observed: with a dashboard running in a terminal window behind other windows,
+`agent-harbor://task/<id>?surface=tui` raises that terminal window (the right one,
+among several) and shows the task in the dashboard; with no dashboard it says
+there is none and how to start one; when the window cannot be raised, the link
+is still delivered and the user is told that the window could not be brought
+forward and why. Why: the operator wants a link to land where the user works,
+not always in a browser or the app.
+
+### Current behavior (investigated 2026-11-02)
+
+| #   | Fact                                                                                                                                                                                                                                                                                                                                  | Where                                                                                                                   |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| U1  | `agent-harbor://account-limits` **already exists**: spec, parser and a tray entry. It takes no path, query or fragment (refused otherwise) and opens `/portal/account-limits`. The request for "a link to account limits" is therefore met for that page; what is missing is the generic form.                                        | this file ("URL shapes"); `electron-app/src/main/protocol-handler.ts:265-276`; `electron-app/src/main/index.ts:690-702` |
+| U2  | The parser switches on the URL host (`task`, `shared`, `account-limits`; `create` refused as unsupported; anything else "Unknown URL command"), rejects ports and credentials, and builds the route only from validated parts (`/tasks/${encodeURIComponent(id)}`, a constant for account limits).                                    | `protocol-handler.ts:216-285`, `:425-455`                                                                               |
+| U3  | The Electron main process navigates to `baseUrl + route` (its own WebUI origin) only; there is no code path that loads a link-supplied URL.                                                                                                                                                                                           | `electron-app/src/main/index.ts:680-686`, `:741-775`                                                                    |
+| U4  | There is no surface concept: every link opens the app (or the browser). `task/<id>?tui=1` is "also launch a TUI follow view", documented as not yet implemented in the handler.                                                                                                                                                       | `protocol-handler.ts:334-336`; `index.ts:753-756`                                                                       |
+| U5  | The TUI control socket and `tui-sessions.json` index of "TUI Window Reuse" are specified here only; no code writes or reads them. Dashboards connect to the daemon, and several may run at once.                                                                                                                                      | "TUI Window Reuse" below; `TUI-PRD.md:33-36`; searched `crates/` for `tui-sessions`, `tui.sock`: none                   |
+| U6  | `ah desktop windows` lists `{app, title, document, focused, bounds}` per top-level window. It is implemented natively for macOS only (other platforms refuse with a pointer to `desktop find`), needs the Accessibility grant, has **no pid and no window id**, and cannot focus. The GuiAssert variant adds nothing about processes. | `crates/ah-cli/src/use_cmd/desktop/windows.rs:33-50,98-110`; `macos_substrate.rs:1005-1028`; `substrate.rs:995-1024`    |
+| U7  | `ah desktop detect-windows` finds window rectangles (and, with `--ocr`, title text) in an image or the redacted display. It carries no process identity and needs Screen Recording for the live display.                                                                                                                              | `specs/CLI/desktop.md` § detect-changes / detect-windows                                                                |
+| U8  | Raising a window exists as an accessibility action (`AXRaise`, normalised `raise`) on an element, and `focus` sets element focus; there is no "raise the window of pid N" verb.                                                                                                                                                       | `macos_substrate.rs:449,551,566`; `use_cmd/desktop/actions.rs:52-64`                                                    |
+
+### Syntax
+
+```text
+agent-harbor://<target>[/<rest>][?<params>]          # unchanged forms
+agent-harbor://portal/<page>[?surface=app]           # new: a portal page
+agent-harbor://<target>[...]?surface=app|tui         # new: the surface
+```
+
+- **`surface` is a query parameter** (decision L1). It is additive: every
+  existing form (`task/<id>`, `shared/<id>`, `account-limits`, `create`,
+  `fs/…`) is valid without it and means what it means today; the host stays the
+  _command_ (the thing to show) and the parameter says _where_. A path segment
+  (`agent-harbor://tui/task/<id>`) would turn the host into the surface and break
+  every existing parser and link; a separate scheme would split registration.
+- **Default.** Without `surface`, the surface is `app` (today's behavior), unless
+  the user's config sets `url-handler.default-surface = "tui"` (decision L2). A
+  `surface` other than `app` or `tui` is refused as malformed.
+- `task/<id>?tui=1` keeps its meaning (open the task in the app **and** start a
+  follow view); `surface=tui` is the other thing: the TUI is the target and the
+  app is not opened. Both together are refused as contradictory.
+- **Portal pages.** `agent-harbor://portal/<page>`. `<page>` is a slug matching
+  `^[a-z][a-z0-9-]{0,63}$`, percent-decoded exactly once (malformed escapes
+  refused), at most one trailing `/`, then looked up **by exact match** in the
+  allow-list below. The route comes from the table, never from the link: no part
+  of the link is concatenated into a route, a host or a URL. No query (other than
+  `surface`), no fragment, no further path segments, no port or credentials.
+  `agent-harbor://account-limits` remains valid forever as the alias of
+  `portal/account-limits` (decision L3; the tray and the notifications use it).
+
+### Allow-list per surface
+
+| Target                                  | App (Electron / WebUI)                                                                              | TUI dashboard                                                                                            |
+| --------------------------------------- | --------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `task/<id>`, `task/<id>?feedback=<fid>` | `/tasks/<id>[?feedback=…]`                                                                          | the task's follow view ("TUI Window Reuse"); feedback opens the request in the dashboard                 |
+| `shared/<id>?st=…`                      | `/shared/<id>`                                                                                      | `ah session join` in the dashboard's terminal                                                            |
+| `portal/account-limits` (and the alias) | `/portal/account-limits` ([AL21](../milestones/2026-10-21-Account-Limits-Dashboard.milestones.org)) | the limits page ([AL43](../milestones/2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org)) |
+| `portal/<other>`                        | only pages added to the table, each with a test and a route                                         | only pages the TUI has; a page is added per surface                                                      |
+| `fs/…` (fs, branch and code shares)     | unchanged (the existing route)                                                                      | not offered: falls back to the app (decision L4)                                                         |
+| `create?spec=…`                         | confirmation dialog (unchanged)                                                                     | not offered: refused                                                                                     |
+
+The table is data in one source (`PORTAL_PAGES` in `protocol-handler.ts`,
+mirrored by the Rust handler used by `ah open`), and the test suite reads the
+same table. A new page is a spec change plus one row plus its tests. Every route
+in the table starts with `/portal/`.
+
+**A target the chosen surface cannot show** is never opened some other way:
+the handler falls back to the other surface **only when** the target exists there
+(decision L4: the recommended default is to fall back, with a notification,
+"That page is only in the app; opened there"); a target that exists on neither is refused with a
+message naming the supported pages. Nothing in either case opens an arbitrary
+URL, an external browser tab or a file.
+
+### Open redirect and the door gate
+
+- The only places a link's text reaches are the allow-list lookup and, for ids,
+  `encodeURIComponent`. The navigation base is the app's own WebUI origin (U3),
+  never a value from the link. The Rust/browser fallback uses `${webuiBase}${route}`
+  with the base from configuration, not from the link.
+- Refused (each with a test): `portal/https:%2f%2fevil.example`,
+  `portal//evil.example`, `portal/..%2f..%2fadmin`, `portal/account-limits%2f..`,
+  `portal/account-limits/extra`, `portal/account-limits?next=https://evil.example`,
+  `portal/account-limits#frag`, `portal/ACCOUNT-LIMITS`, `portal/account-limits%00`,
+  `portal/account‐limits` (a Unicode hyphen), `portal/%61ccount-limits%25`,
+  a page name over 64 characters, `//portal/x`, backslashes, whitespace and control
+  characters, a port, userinfo, `surface=file`, repeated `surface`.
+- **The door gate applies unchanged.** The app navigates to `/portal/<page>`; a
+  session without a credential is stopped at the door and sent to sign-in
+  ([PLCS-AREQ1](Platform-Login-and-Credential-Sync.md#plcs-areq1-an-unauthenticated-webui-session-sees-no-internal-page))
+  with a safe `return_to` of that route, so the link carries no credential and
+  bypasses nothing; the handler must not render any placeholder for the page
+  itself. After sign-in the user lands on the page. The TUI equivalent: the
+  dashboard shows internal data only over its own authenticated daemon
+  connection; the link carries no credential.
+
+### The primary dashboard `(proposed)`
+
+Several dashboards may run (`TUI-PRD.md:33`), so a `surface=tui` link needs one
+target. Exactly one live dashboard per user is **primary**.
+
+- **Registry.** Each `ah tui` dashboard registers with the user's daemon
+  (the daemon is already its event source) and keeps a lease: `{ id, pid,
+processStartTime, uid, startedAt, tty, sessionKind (local-gui | remote),
+multiplexer (tmux socket, session, window, pane | none), terminalHints
+(TERM_PROGRAM, WINDOWID, KITTY_WINDOW_ID, WEZTERM_PANE, WT_SESSION,
+ITERM_SESSION_ID), titleBeacon, primary }`. The daemon keeps it in memory
+  (rebuilt from re-registration after a daemon restart; nothing persisted, so
+  nothing stale survives a reboot). It holds no secret.
+- **Who is primary.** The earliest-registered live dashboard whose
+  `sessionKind` is `local-gui` (a dashboard that has a window on this machine);
+  if none is local, the earliest live one (its link is delivered but no window is
+  focused). A dashboard may claim primary with `ah tui --primary` (an attested
+  `ah` of the same user, over the control socket); the claim holds until that
+  dashboard exits or another claims.
+- **Liveness and staleness.** A registration is live while its lease was renewed
+  within 10 s and `(pid, processStartTime)` still names the process (a recycled
+  pid is a different process and is dropped). A dead primary is replaced at once
+  by the next earliest live dashboard; with none, there is no primary.
+- **No primary.** The link is not lost: the handler starts a dashboard if it can
+  (`ah tui` in the user's preferred terminal, from config; headless hosts cannot)
+  and delivers the link once it registers (wait at most 5 s); otherwise it tells
+  the user "No dashboard is running; start one with `ah tui`" and, if the target
+  exists in the app, offers to open it there.
+- **Users and sessions.** The registry is per user (the daemon is per user); a
+  link is only ever delivered to a dashboard of the user whose handler received
+  it. Dashboards of another uid are not visible. A dashboard started over SSH
+  registers with the daemon of the host it runs on; a link clicked on another
+  machine cannot reach it, so it is not a candidate there (cross-machine delivery
+  is out of scope).
+- **Who may claim or register.** Only an attested Agent Harbor client of the same
+  uid on the control socket (the attestation of
+  `crates/ah-server/src/rpc/server.rs:575-640`); a sandboxed process cannot
+  register a window for the handler to raise.
+
+### Finding and focusing the hosting window `(proposed)`
+
+Delivery comes first and never depends on focus: the daemon sends the dashboard
+`OpenTarget{…}` (it navigates its view and, for tasks, selects the follow view);
+focus is then a best effort whose outcome is reported.
+
+The dashboard records, at registration, what it can learn cheaply about its
+host: its process ancestry, its tty, the multiplexer pane (`TMUX`, `TMUX_PANE`)
+and the terminal hints above, and sets a **title beacon** (`ah:<id>` placed in
+the terminal title with the OSC 2 sequence; inside tmux through
+`set-titles`/passthrough) so a window can be recognised by name even when
+process data is ambiguous. A `HostWindowLocator` per operating system turns that
+into a window and raises it:
+
+| OS                   | Finding the hosting top-level window                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Focus and what it needs                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| macOS                | Walk the dashboard's ancestry to the first GUI application (`NSRunningApplication` for the pid). Inside tmux the dashboard's ancestors end at the tmux server (reparented to launchd), so use the tmux **client**: `tmux list-clients -F '#{client_pid} #{client_tty} #{session_name}'`, pick the client attached to the dashboard's session/window, and walk _its_ ancestry to the terminal application. Then choose the window of that application whose title carries the beacon (the AX window list of `ah desktop windows --app`, U6). | Activate the application (no Accessibility needed, raises the app and its last window) (🚧 unverified: recent macOS releases may only bring an application forward on a user's request), then `AXRaise` the beacon window. The raise and the window list need the Accessibility grant, performed by the daemon under Agent Harbor's grant ([DMI-AREQ1](Computer-Use/Computer-Use.md#dmi-areq1-one-grant-to-agent-harbor-makes-ah-desktop-work-from-anywhere)); without it the app is activated and the user is told to run `ah health fix-accessibility`. |
+| Windows              | Walk ancestry to `WindowsTerminal.exe`, `conhost.exe`/`OpenConsole.exe` or another terminal host; `GetConsoleWindow()` for a classic console; `EnumWindows` + `GetWindowThreadProcessId` for the host's top-level windows, choosing by the title beacon when the host has several windows or tabs.                                                                                                                                                                                                                                          | `SetForegroundWindow` is allowed because the handler was just started by a user's click (it then calls `AllowSetForegroundWindow`); if Windows refuses, `FlashWindowEx` and a notification. No elevation.                                                                                                                                                                                                                                                                                                                                                 |
+| Linux, X11           | `$WINDOWID` when set; otherwise match `_NET_WM_PID` of the `_NET_CLIENT_LIST` windows to the ancestry (and the tmux client as on macOS), then the title beacon (`_NET_WM_NAME`).                                                                                                                                                                                                                                                                                                                                                            | `_NET_ACTIVE_WINDOW` client message (what `wmctrl -a` sends); no special permission; some window managers turn a cross-application request into "demands attention".                                                                                                                                                                                                                                                                                                                                                                                      |
+| Linux, Wayland       | A client may not enumerate or raise other windows. Use the compositor or terminal where an interface exists: sway (`swaymsg -t get_tree` has a pid per container; `[pid=N] focus`), Hyprland (`hyprctl clients -j`, `focuswindow pid:N`), kitty (`kitty @ focus-window --match title:ah:<id>`), WezTerm (`wezterm cli activate-pane`); `xdg-activation-v1` with the token the handler received at launch (`XDG_ACTIVATION_TOKEN`) asks the compositor to focus the terminal's surface where the terminal supports it.                       | Compositor-specific and not available on GNOME or KDE for arbitrary windows: there the result is `unsupported` and the user is told ("Your desktop does not let applications raise other windows"). The link is still delivered.                                                                                                                                                                                                                                                                                                                          |
+| Inside a multiplexer | Before the window step, select the dashboard's pane: `tmux select-window -t …` and `select-pane` (as in "TUI Window Reuse"), so the right pane is showing when the window comes forward.                                                                                                                                                                                                                                                                                                                                                    | tmux needs nothing from the OS.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| Over SSH (no window) | `sessionKind = remote`: there is no local window; nothing is searched.                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | None; the link is delivered if the dashboard is on this host's daemon, else reported as unreachable.                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+
+**What exists and what does not** (U6-U8): `ah desktop windows` gives, on
+macOS, the app/title/focus list the beacon match needs, but no pid or window id and
+no raise; it does not exist on Linux or Windows. `ah desktop detect-windows` is a
+pixel-level fallback (it can confirm that a window titled `ah:<id>` is visible on
+screen and where) but has no process identity and needs Screen Recording; it is
+used only to verify a raise, never to choose a window. The design therefore adds:
+`pid` and a stable `windowId` to the window listing (a contract minor for the
+GuiAssert substrate and a field of `WindowInfo`), and a `raise`/`activate` verb
+on a window (`ah desktop focus-window <WINDOW_ID>`; today `focus` takes an
+element path), routed through the daemon on macOS.
+
+**Fail-soft.** The result is one of `focused`, `app-activated` (the right
+window could not be chosen), `not-found`, `refused` (the OS declined),
+`no-permission` (macOS Accessibility missing: names `ah health fix-accessibility`),
+`unsupported` (Wayland without an interface), `skipped-rate-limited`. Whatever it
+is, the link was delivered, and the handler posts one notification saying where it
+went and, if the window did not come forward, why. It never retries a refused
+raise and never raises the wrong window: with two candidate windows and no
+beacon match it activates the application only.
+
+### Security of surface links `(proposed)`
+
+- A web page can fire `agent-harbor://` links repeatedly; the browser's own
+  "open external application" prompt is the first gate (not bypassed). The handler
+  adds: focus is attempted only for a link that arrives by OS activation; at most
+  one raise per 10 s per user (later links are delivered and coalesced, result
+  `skipped-rate-limited`), after three raises in 60 s the notification asks whether
+  to keep raising and defaults to no; identical links within 2 s are dropped;
+  no raise while the screen is locked or an application is full-screen on the same
+  display unless the OS offers an attention request (dock bounce, taskbar flash).
+- The `app` surface is unchanged: the app raises its own window for a link as it
+  does today, and no link can make the app, the handler or the daemon raise any
+  other application's window. Only `surface=tui` ever asks for a host-window
+  raise, and only the dashboard window the registry designates.
+- Links carry no secret; `st` tokens are as before. A TUI-bound link goes through
+  the same validation, allow-list and confirmation rules as every other link
+  (`create` is refused for the TUI; confirmation for `create` is unchanged for the
+  app).
+- The handler asks the daemon to focus; it does not run shell commands built from
+  link text. Window selectors come from the registry, never from the link.
+
+### Test strategy for links `(proposed)`
+
+Hermetic; no browser, display or Mac.
+
+- **Parsing, allow-list and refusals:** table-driven tests in
+  `electron-app/src/main/__tests__/protocol-handler.test.ts` (and the Rust
+  mirror) over every form, every refusal in the list above, the alias
+  `account-limits`, `surface` handling, default surface, contradictory
+  `tui=1`+`surface=tui`, and a property test that no accepted link yields a route
+  that is not exactly a table value or `/tasks/…` or `/shared/…`. A test that
+  every `PORTAL_PAGES` route starts with `/portal/` and has a TUI or app entry.
+- **Door gate:** a Playwright test against the mock server with a gate that returns
+  `303` to sign-in: the link ends at sign-in with a safe `return_to`, no portal
+  markup before it (shares the fixture of the M18 gate tests).
+- **Primary selection** (pure function over a registry table, with a fake clock):
+  earliest local-gui live; remote-only; promotion on exit; lease expiry; pid reuse
+  dropped; explicit claim and release; two uids isolated; claim by a sandboxed or
+  unattested peer refused.
+- **Window location** behind a `HostWindowLocator` trait with a fixture of
+  windows (`pid, ppid, app, windowId, title, focused, bounds`), process-tree
+  fixtures and recorded `tmux list-clients` outputs: terminal app found from a
+  plain shell, from tmux, from nested tmux, from SSH (none), duplicate windows
+  (beacon decides; no beacon means app-only), per-OS table outputs (swaymsg and
+  hyprctl JSON), refused and unsupported results, rate limiting with a fake
+  clock. Mocks are justified in each test header: a real window manager, display
+  and permission cannot be produced in CI; the registry, the selection, the
+  fail-soft reporting and the throttling are real.
+- **NEEDS-LIVE:** real raises on macOS (Terminal, iTerm2, Ghostty, tmux inside
+  each, with and without the Agent Harbor Accessibility grant), Windows
+  Terminal and conhost, X11 (xterm, gnome-terminal), sway and Hyprland, GNOME
+  Wayland (expected `unsupported`), SSH-only host.
+
+### Open design choices for links `(proposed)`
+
+| #   | Choice                           | Recommended default                                                                                       |
+| --- | -------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| L1  | How the surface is spelled       | Query parameter `surface=app\|tui`.                                                                       |
+| L2  | Default surface when omitted     | `app`; configurable by `url-handler.default-surface`.                                                     |
+| L3  | The old `account-limits` link    | Kept as an alias of `portal/account-limits` indefinitely.                                                 |
+| L4  | A target the surface cannot show | Fall back to the other surface with a notification when it exists there; otherwise refuse with a message. |
+| L5  | Who is primary                   | Earliest live dashboard with a local window; `ah tui --primary` claims.                                   |
+| L6  | Where the registry lives         | The user's daemon, in memory, lease-based.                                                                |
+| L7  | Window choice when unsure        | Activate the application only; never raise a guessed window.                                              |
 
 ## End‑to‑end behavior
 
@@ -338,6 +647,7 @@ join`** (the terminal joiner), so `ah open agent-harbor://shared/…` opens the
     joiner rather than only a browser. Optional `owner=` / `scope=` hints are
     carried through to the viewer banner. The session-id validity rule below is
     unchanged; the `host=` value is validated as an absolute origin.
+  - `agent-harbor://account-limits` → open the WebUI account limits dashboard (`/portal/account-limits`); a URL with a path, a query or a fragment after `account-limits` is rejected
   - `agent-harbor://create?spec=<payload>` → optional fast path to create and queue a task from a payload
 - Validation:
   - `<id>` / `<session_id>` MUST be `^[A-Za-z0-9_-]{6,128}$` (ULID/UUID/slug subset). Reject otherwise.
@@ -400,6 +710,10 @@ join`** (the terminal joiner), so `ah open agent-harbor://shared/…` opens the
     `${webuiBase}/shared/<session_id>?st=<token>` — the scoped read-only viewer.
     The viewer resolves the token server-side to a scoped view descriptor; a
     revoked/expired token renders a not-authorized banner rather than the run.
+
+- `account-limits`:
+  - The AH GUI shows its main window on `/portal/account-limits` (starting the
+    app first when it is not running, as for `task/<id>`).
 
 - `task/<id>?tui=1`:
   - Perform the same as `task/<id>`.

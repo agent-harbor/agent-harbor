@@ -8,13 +8,13 @@
 //! rolling back on failure.
 
 use std::collections::BTreeMap;
-// The only `fs::metadata` caller in this file is inside a `#[cfg(unix)]`
-// executable-bit preflight; gate the import to match so Windows clippy doesn't
-// flag it.
+// The `fs` callers in this file are inside `#[cfg(unix)]` code (the
+// executable-bit preflight, the Linux process-environment read); gate the
+// import to match so Windows clippy doesn't flag it.
 #[cfg(unix)]
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command as StdCommand, Stdio};
+use std::process::Command as StdCommand;
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
@@ -302,6 +302,12 @@ pub fn run_activate_installed_version(args: ActivationRequest) -> Result<()> {
     if let Some(version_id) = args.version_id.as_ref() {
         metadata.insert("version_id".to_string(), version_id.clone());
     }
+    // The daemon this activation hands over: clients apply the current build
+    // only to it (`ah_server::current_build::CurrentBuild::governs`).
+    metadata.insert(
+        ah_server::current_build::PID_FILE_METADATA_KEY.to_string(),
+        resolve_pid_file_path(args.pid_file.as_deref()).to_string_lossy().into_owned(),
+    );
 
     let publication = match args.storage_mode {
         InstalledVersionStorageMode::ExternalImmutable => {
@@ -358,6 +364,36 @@ pub fn run_activate_installed_version(args: ActivationRequest) -> Result<()> {
         return Ok(());
     }
 
+    // The daemon already runs this installed version: `home-switch` activates
+    // on every switch, also when the pin did not change, and a hand-over here
+    // would restart the daemon for nothing. Only the pointer is published.
+    if daemon_runs_installed_version(
+        &existing,
+        &installed_version_dir,
+        &daemon_bin,
+        &activation_store,
+    ) {
+        publication.publish(&store)?;
+        info!(
+            pid = existing.pid,
+            installed_version_dir = %installed_version_dir.display(),
+            "activated installed version; the running daemon already runs it, so it is kept"
+        );
+        return Ok(());
+    }
+
+    // Published as soon as the successor commits (the predecessor is then
+    // shutting down and the activation is the successor's), so a coordinator
+    // that stops waiting cannot leave the running daemon and the pointer naming
+    // different versions. Published again below after the takeover; that
+    // second publish is idempotent and keeps the rollback on failure. The
+    // fault hook models a publication that fails, so it fails both.
+    let publish_on_commit = || -> Result<()> {
+        if should_fail_activation_after_successor_before_publication() {
+            bail!("activation fault injection: current pointer publication fails");
+        }
+        publication.publish(&store)
+    };
     spawn_activation_successor(ActivationSuccessor {
         runtime_root: &installed_version_dir,
         daemon_bin: &daemon_bin,
@@ -367,6 +403,7 @@ pub fn run_activate_installed_version(args: ActivationRequest) -> Result<()> {
         pid_file_path: &pid_file_path,
         existing: &existing,
         control_sock_override: args.control_sock.as_deref(),
+        publish_on_commit: Some(&publish_on_commit),
     })?;
     let activation_fault_triggered = should_fail_activation_after_successor_before_publication();
     let publish_result = if activation_fault_triggered {
@@ -394,9 +431,9 @@ pub fn run_activate_installed_version(args: ActivationRequest) -> Result<()> {
         match (current_restore, rollback) {
             (Ok(current_restore), Ok(rollback_pid)) => {
                 bail!(
-                    "activation failed after successor daemon takeover before publishing current pointer: {error}; {current_restore}; daemon rollback succeeded with pid {} and version {}",
+                    "activation failed after successor daemon takeover before publishing current pointer: {error}; {current_restore}; daemon rollback succeeded with pid {} from {}",
                     rollback_pid.pid,
-                    rollback_pid.version
+                    restored_root_display(previous_current_runtime.as_ref())
                 );
             }
             (Ok(current_restore), Err(rollback_error)) => {
@@ -406,9 +443,9 @@ pub fn run_activate_installed_version(args: ActivationRequest) -> Result<()> {
             }
             (Err(current_restore_error), Ok(rollback_pid)) => {
                 bail!(
-                    "activation failed after successor daemon takeover before publishing current pointer: {error}; {current_restore_error}; daemon rollback succeeded with pid {} and version {}",
+                    "activation failed after successor daemon takeover before publishing current pointer: {error}; {current_restore_error}; daemon rollback succeeded with pid {} from {}",
                     rollback_pid.pid,
-                    rollback_pid.version
+                    restored_root_display(previous_current_runtime.as_ref())
                 );
             }
             (Err(current_restore_error), Err(rollback_error)) => {
@@ -528,6 +565,78 @@ fn storage_mode_name(mode: InstalledVersionStorageMode) -> &'static str {
     }
 }
 
+/// Whether the daemon `existing` describes already is what this activation
+/// would start: the daemon binary it would hand over to (`daemon_bin`), from
+/// the installed version at `installed_version_dir`, under the activation
+/// store at `activation_store`.
+///
+/// The PID file's identity is a stamp the daemon was given (`AH_BIN`), not a
+/// reading of the process, so where the process's environment is readable
+/// (Linux, `/proc/<pid>/environ`) it must agree: `AH_RUNTIME_ROOT` names the
+/// installed version and `AH_ACTIVATION_STORE` the store. A daemon of the
+/// right build started without the activation's environment (a shell opened
+/// before the Home Manager module was enabled) records no live reference and
+/// no GC root, and is handed over, which repairs it. Where the environment
+/// cannot be read, the identity decides.
+fn daemon_runs_installed_version(
+    existing: &DaemonPidFile,
+    installed_version_dir: &Path,
+    daemon_bin: &Path,
+    activation_store: &Path,
+) -> bool {
+    let same_file = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    };
+    let Some(identity) = ah_server::current_build::payload_identity_executable(&existing.version)
+    else {
+        return false;
+    };
+    if !same_file(&identity, daemon_bin) {
+        return false;
+    }
+    match process_environment(existing.pid) {
+        Some(environment) => {
+            let names = |key: &str, expected: &Path| {
+                environment
+                    .iter()
+                    .find(|(name, _)| name == key)
+                    .is_some_and(|(_, value)| same_file(Path::new(value), expected))
+            };
+            names("AH_RUNTIME_ROOT", installed_version_dir)
+                && names("AH_ACTIVATION_STORE", activation_store)
+        }
+        None => true,
+    }
+}
+
+/// The environment of process `pid` (`/proc/<pid>/environ`), or `None` when it
+/// cannot be read (another user's process, or not Linux).
+fn process_environment(pid: u32) -> Option<Vec<(std::ffi::OsString, std::ffi::OsString)>> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let environ = fs::read(format!("/proc/{pid}/environ")).ok()?;
+        Some(
+            environ
+                .split(|byte| *byte == 0)
+                .filter_map(|entry| {
+                    let at = entry.iter().position(|byte| *byte == b'=')?;
+                    Some((
+                        std::ffi::OsStr::from_bytes(&entry[..at]).to_os_string(),
+                        std::ffi::OsStr::from_bytes(&entry[at + 1..]).to_os_string(),
+                    ))
+                })
+                .collect(),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 fn validate_installed_version_dir(installed_version_dir: &Path) -> Result<()> {
     if !installed_version_dir.is_dir() {
         bail!(
@@ -559,13 +668,15 @@ fn validate_daemon_binary_runs(daemon_bin: &Path) -> Result<()> {
             );
         }
     }
-    let output = StdCommand::new(daemon_bin)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .with_context(|| format!("executing {} --version", daemon_bin.display()))?;
+    let mut probe = StdCommand::new(daemon_bin);
+    probe.arg("--version");
+    // Bounded: a binary that never answers must fail the activation (and let
+    // the rollback proceed), not hang it.
+    let output = ah_proc_contain::bounded_output::probe_output(
+        probe,
+        crate::tool_probe::VERSION_PROBE_TIMEOUT,
+    )
+    .with_context(|| format!("executing {} --version", daemon_bin.display()))?;
     if output.status.success() {
         Ok(())
     } else {
@@ -615,6 +726,7 @@ fn rollback_to_previous_daemon_generation(
         pid_file_path,
         existing: &current,
         control_sock_override: None,
+        publish_on_commit: None,
     })
     .with_context(|| {
         format!(
@@ -679,4 +791,15 @@ fn previous_runtime_gc_root(current: &ah_activation_store::CurrentRuntime) -> Op
         .get("runtime_gc_root")
         .or_else(|| current.metadata.get("runtime_pin"))
         .map(PathBuf::from)
+}
+
+/// The installed-version root a rollback restored, for its report. The PID
+/// file's `version` would not say which generation it is: it is the payload
+/// identity (`super::own_payload_version`), whose display version is often the
+/// same for both generations and whose rest is hundreds of characters.
+fn restored_root_display(previous_current: Option<&ah_activation_store::CurrentRuntime>) -> String {
+    previous_current.map_or_else(
+        || "an unknown root".to_string(),
+        |current| current.root.display().to_string(),
+    )
 }

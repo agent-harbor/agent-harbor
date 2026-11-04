@@ -24,9 +24,9 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 
 # Reviewed current-release identity, independent of the mutable lock under test.
-PLATFORM_REV = "4426c6935781fbbecbe3dd7a3c17732524252477"
-PLATFORM_NAR = "sha256-JvG3H3r52W1cfFU8o1K1QMHYArAePUPRNdzVkODnEhE="
-PLATFORM_LAST_MODIFIED = 1792994982
+PLATFORM_REV = "cf6e07d2e3567170a1d15c010f516204500a4154"
+PLATFORM_NAR = "sha256-grbyjGbu6R46FrefbcUa6MSnG7la/M3OUB5US/hJmK8="
+PLATFORM_LAST_MODIFIED = 1793776022
 
 WORKFLOW = ROOT / ".github/workflows/cloud-adapter-mocks.yml"
 MOCK_RUNNER = ROOT / "tests/mock-cloud/run.sh"
@@ -46,7 +46,7 @@ LINT_LOG_GLOB = f"{LINT_LOG_DIR}/nix-flake-output-contract.*.log"
 # not merely a few ordered snippets. A future behavioral shim edit must update
 # this digest in a reviewed contract change. Full-line comments are excluded so
 # comment-only copies of required commands cannot authorize an executable path.
-EXPECTED_PLATFORM_SHIM_ACTIVE_SHA256 = "b4d88450e536b8b6fc90c0c3728f9aaa042886fa8ab650f03a4c9fd61af1bfac"
+EXPECTED_PLATFORM_SHIM_ACTIVE_SHA256 = "9bf1c1550ec36819e01d1168c8bc2773370ee1706e0b4cddf31a33d760af1373"
 
 # This wrapper is the required lint CI entrypoint. Its first oracle checks the
 # remaining executable commands here, so a commented, reordered, or masked

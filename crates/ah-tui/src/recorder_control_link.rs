@@ -59,8 +59,12 @@ const VERDICT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Where inbound control frames go in the recorder.
 #[derive(Clone)]
 pub struct InboundRoutes {
-    /// `InjectInput`: bytes to write to the agent's PTY.
-    pub inject: mpsc::UnboundedSender<Vec<u8>>,
+    /// `InjectInput`: bytes to write to the agent's PTY, tagged with where
+    /// they came from ([`crate::record::InjectedInputOrigin`]). Everything
+    /// arriving over this link is `Remote`: the frame is bare bytes, and a
+    /// person typing in the WebUI terminal and Agent Harbor steering the
+    /// session send the same one.
+    pub inject: mpsc::UnboundedSender<crate::record::InjectedInput>,
     /// `Signal`: a signal for the agent process.
     pub signal: mpsc::UnboundedSender<u32>,
     /// `PtyResize`: the task manager's "resize agent to fit".
@@ -411,7 +415,7 @@ async fn read_inbound(
     loop {
         match TaskManagerMessage::read_from(&mut reader).await {
             Ok(TaskManagerMessage::InjectInput(bytes)) => {
-                let _ = routes.inject.send(bytes);
+                let _ = routes.inject.send((crate::record::InjectedInputOrigin::Remote, bytes));
             }
             Ok(TaskManagerMessage::Signal(signal)) => {
                 let _ = routes.signal.send(signal);
@@ -445,7 +449,7 @@ mod tests {
     /// The routes, and the receiving end of each.
     type RoutesUnderTest = (
         InboundRoutes,
-        mpsc::UnboundedReceiver<Vec<u8>>,
+        mpsc::UnboundedReceiver<crate::record::InjectedInput>,
         mpsc::UnboundedReceiver<u32>,
         mpsc::UnboundedReceiver<(u16, u16)>,
     );
@@ -585,7 +589,15 @@ mod tests {
         let injected = tokio::time::timeout(Duration::from_secs(10), inject_rx.recv())
             .await
             .expect("injected input in time");
-        assert_eq!(injected, Some(b"steer\n".to_vec()));
+        assert_eq!(
+            injected,
+            Some((
+                crate::record::InjectedInputOrigin::Remote,
+                b"steer\n".to_vec()
+            )),
+            "everything arriving over this link is Remote: the frame is bare bytes, and a \
+             person at the WebUI terminal and Agent Harbor steering send the same one"
+        );
 
         link.close(Duration::from_secs(5)).await;
     }

@@ -610,6 +610,12 @@ impl AgentLaunchConfig {
                         // Cursor sessions are read (`cursor_session`), but
                         // there is no Cursor session writer to resume from.
                     }
+                    AgentType::Muse => {
+                        // Muse resumes by session id (`muse resume <ref>`,
+                        // `muse exec --session-id <uuid>`), but Agent Harbor
+                        // has no Muse session writer yet (Muse campaign M5/M7),
+                        // so a fork has no session to name here.
+                    }
                     AgentType::CopilotChat | AgentType::Windsurf | AgentType::Zed => {
                         // IDE chat stores Agent Harbor reads
                         // (`copilot_chat_session`, the Windsurf Cascade
@@ -1049,6 +1055,12 @@ pub fn agent_restore_support(agent: &AgentType) -> AgentRestoreSupport {
         AgentType::Cursor => AgentRestoreSupport::Stateless {
             reason: "Agent Harbor has no Cursor session writer to produce a store for \
                      cursor-agent --resume",
+        },
+        // `muse` resumes by session id from `$XDG_DATA_HOME/muse/sessions/`,
+        // but the Muse session writer lands only with its campaign's M5/M7.
+        AgentType::Muse => AgentRestoreSupport::Stateless {
+            reason: "Agent Harbor has no Muse session writer yet to produce a session for \
+                     muse resume",
         },
         // VS Code reopens a Copilot Chat session from its own
         // `chatSessions/<id>.json[l]`, and Windsurf a Cascade from its sealed
@@ -1859,6 +1871,10 @@ impl SessionForker {
             }
             AgentType::Cursor => {
                 return Err(ForkError::UnsupportedAgent(AgentType::Cursor));
+            }
+            AgentType::Muse => {
+                // No Muse session writer until the Muse campaign's M5/M7.
+                return Err(ForkError::UnsupportedAgent(AgentType::Muse));
             }
             AgentType::CopilotChat | AgentType::Windsurf | AgentType::Zed => {
                 return Err(ForkError::UnsupportedAgent(agent_type.clone()));

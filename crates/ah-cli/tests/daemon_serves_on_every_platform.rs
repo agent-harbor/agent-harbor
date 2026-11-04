@@ -31,6 +31,9 @@
 //! breaks Windows pipe-name agreement between the binding daemon and the
 //! connecting client — fails here on the platform it breaks.
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -133,8 +136,9 @@ fn control_socket_only_serve_args(pid_file: &Path, control_sock: &Path) -> Serve
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn unified_daemon_serves_and_answers_control_socket_rpc_on_this_platform() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let log = test_log("unified_daemon_serves_and_answers_control_socket_rpc");
 
     // Isolate every piece of process-global daemon state under one tempdir:

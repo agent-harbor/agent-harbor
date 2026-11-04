@@ -1313,12 +1313,10 @@ mod electron_rpc_timeout_tests {
     #[test]
     #[serial_test::parallel(env)]
     fn dropping_client_kills_the_automation_process_group() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().expect("tempdir");
         let script = dir.path().join("fake-electron.sh");
         let pid_file = dir.path().join("helper.pid");
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &script,
             "#!/bin/sh\n\
              sleep 300 &\n\
@@ -1327,8 +1325,6 @@ mod electron_rpc_timeout_tests {
              exec sleep 300\n",
         )
         .expect("write fake electron");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod fake electron");
 
         let config = ElectronLaunchConfig {
             binary_path: script,

@@ -93,6 +93,41 @@ pub const GEMINI_CLI_ALLOW_LIST: &[AllowedRequest] = &[
     },
 ];
 
+/// Codex's Luna Reserve opt-in, `x-openai-codex-luna-reserve: 1`. Codex sends
+/// it on its usage GET only from a client that will **apply** the reserve
+/// ("Opt in only for clients that can apply Reserve, not for passive account
+/// usage readers", `get_rate_limits_with_luna_reserve` in
+/// `third-party/codex/codex-rs/backend-client/src/client/rate_limit_resets.rs`),
+/// and the backend then records an experiment exposure for the account
+/// (`GetAccountRateLimitsParams.supports_luna_reserve` in
+/// `app-server-protocol/src/protocol/v2/account.rs`). The Codex TUI sets that
+/// opt-in unconditionally (`fetch_account_rate_limits` in
+/// `tui/src/app/background_requests.rs`), so the agent-screen collector's
+/// `/status` route would send it. No passive reader applies the reserve, so
+/// none ever sends it: the API collectors' request builder drops it, and
+/// collection mode strips it from what the driven agent sends
+/// ([`is_passive_read_opt_in`]; `specs/Credentials-Management.md`
+/// `MAS-INV22`; `specs/Account-Limits-Dashboard.md` § Banked resets;
+/// milestone AL27).
+pub const CODEX_LUNA_RESERVE_HEADER: &str = "x-openai-codex-luna-reserve";
+
+/// The request headers by which a client opts an account in to a provider
+/// feature it will act on, which a passive limit read must never send
+/// ([`CODEX_LUNA_RESERVE_HEADER`]). Lower case.
+pub const PASSIVE_READ_OPT_IN_HEADERS: &[&str] = &[CODEX_LUNA_RESERVE_HEADER];
+
+/// Whether the request header `name` (any case) is one of
+/// [`PASSIVE_READ_OPT_IN_HEADERS`]: the API collectors never send it, and
+/// collection mode removes it from every request it forwards, whichever
+/// agent it runs (the names are vendor-specific, so another agent's request
+/// loses nothing). An agent's ordinary session, outside collection mode,
+/// keeps it: there the agent is the client that applies the reserve.
+pub fn is_passive_read_opt_in(name: &str) -> bool {
+    PASSIVE_READ_OPT_IN_HEADERS
+        .iter()
+        .any(|opt_in| name.eq_ignore_ascii_case(opt_in))
+}
+
 /// The collection-mode allow-list of `agent`; `None` for an agent the
 /// collector does not run (the proxy refuses collection mode for it).
 pub fn collection_allow_list(agent: AgentSoftware) -> Option<&'static [AllowedRequest]> {
@@ -245,6 +280,21 @@ mod tests {
             "GET",
             "/api/oauth/usage"
         ));
+    }
+
+    /// AL27: the opt-in is recognised in any case, and nothing else is.
+    #[test]
+    fn the_passive_read_opt_in_is_recognised_in_any_case() {
+        assert!(is_passive_read_opt_in("x-openai-codex-luna-reserve"));
+        assert!(is_passive_read_opt_in("X-OpenAI-Codex-Luna-Reserve"));
+        for other in [
+            "authorization",
+            "chatgpt-account-id",
+            "x-openai-codex-luna",
+            "",
+        ] {
+            assert!(!is_passive_read_opt_in(other), "{other}");
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 ---
 title: Local State Messages and Health Reporting
 status: Draft
-last_updated: 2026-10-25
+last_updated: 2026-10-26
 ---
 
 # Local State Messages and Health Reporting
@@ -29,12 +29,20 @@ whose class is `unrecognized` or `unreadable`:
 ```text
 ah: error: the daemon database ~/.local/share/agent-harbor/daemon.sqlite has a migration history this build does not recognize; it is not used and nothing was written to it:
 ah:   missing from this build: 20261028000100 (applied 2026-10-28T07:12:03Z by 0.7.3-dev+1a2b3c4d5.agents (release, 2026-10-28, channel release))
-ah:   modified: 20261027000300
+ah:   modified: 20261027000300 (applied: session_prompt_snapshots; this build: imported_sessions_recording_generation)
 ah:   back-dated: 20261027000200
 ah: sessions, account selection and everything else that needs this database fail until it is repaired:
 ah:   ah db repair --store daemon
 ah: (the original will be kept in ~/.local/share/agent-harbor/quarantine/; add --dry-run to see what would be imported)
 ```
+
+A `modified` line names, in parentheses, the migration the tracking row
+records (its `description`) and the one this build embeds at that version,
+each written as in its file name (`_` for the spaces the tracking table
+stores). The two differ when two branches used one version for different
+migrations. When they are the same (the file was edited after it was
+applied), the parenthetical is `(session_prompt_snapshots, edited since it was
+applied)`.
 
 For `unreadable`, the first line says `is not a readable SQLite database`, and
 the version lines are omitted. For a database of a newer genesis, the version

@@ -1,0 +1,143 @@
+#+TITLE: =ah gc zfs-snapshots= destroys a clone's dataset but leaks its mount-point directory, because it recomputes the directory name with a sanitizer that drops the hash suffix the daemon used
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-27
+  :observed_in: live ZFS + filesystem state on the development host observed 2026-10-26; source read at `fix/ah-subagent-ux` off `agents` 8e2a93ebc41 (clean worktree, == origin/agents)
+  :area: `crates/ah-cli/src/gc.rs` (`ah gc zfs-snapshots` clone destroy + `remove_zfs_temp_mountpoint`), `crates/ah-domain-types/src/workspace.rs` (`zfs_clone_mount_component`), `crates/ah-fs-snapshots-daemon/src/operations.rs` (daemon mount-dir naming)
+  :END:
+
+* Observed
+
+  On the development host, =zfs list= showed exactly *one* =ah_branch= clone
+  dataset, but =/tmp/ah-zfs-clones/= held ~24 leftover, empty mount-point
+  directories dated across 2026-10-16…25, each named like:
+
+  #+begin_example
+  /tmp/ah-zfs-clones/zfs_root_root_home-ah_branch_branch-<uuid>-<64-hex-sha256>
+  #+end_example
+
+  Each is an empty directory (just =.=/=..=): the clone *dataset* was
+  destroyed and unmounted, but the mount-point *directory* under
+  =DEFAULT_ZFS_MOUNT_ROOT= (=/tmp/ah-zfs-clones=) was never removed, so empty
+  directories accumulate one per destroyed clone.
+
+  The directory names carry a trailing =-<64-hex>= component. That suffix is
+  the signature of the *daemon's* mount-dir naming (a SHA-256 of the dataset
+  name), and it is exactly the part the =gc= cleanup path fails to reproduce —
+  see the root cause.
+
+* Root cause
+
+  The leak is specific to =ah gc zfs-snapshots=, which destroys clone datasets
+  *outside* the daemon and then cleans up the mount-point directory by
+  recomputing its name with a **local sanitizer that does not match the one the
+  daemon used to create it**:
+
+  - The daemon creates the mount-point directory at
+    =zfs_mount_root().join(component)=, where =component= comes from
+    =sanitize_mount_dir_component= (=operations.rs:27=), which delegates to
+    =ah_domain_types::zfs_clone_mount_component= (=workspace.rs:129=). That
+    helper is =format!("{prefix}-{digest:x}")= — a ≤96-char sanitized prefix,
+    a =-=, then the 64-hex SHA-256 of the full dataset name (=workspace.rs:140-142=;
+    the hash disambiguates names that collide after truncation —
+    =zfs_clone_mount_component_separates_a_legacy_hash_collision=,
+    =workspace.rs:569-583=). So the real directory is
+    =/tmp/ah-zfs-clones/{prefix}-{sha256}=.
+
+  - =ah gc zfs-snapshots= destroys the clone dataset with a *direct*
+    =zfs destroy= (=gc.rs:2081=, =runner.zfs_run(&["destroy", &clone.name])=),
+    bypassing the daemon, and then calls =remove_zfs_temp_mountpoint=
+    (=gc.rs:2645-2648=), which builds the path from its *own*
+    =sanitize_zfs_mount_dir_component= (=gc.rs:2632-2643=). That function only
+    replaces non =[A-Za-z0-9-_.]= characters with =_= and truncates to 128 —
+    it appends **no =-{sha256}= suffix**. So it computes
+    =/tmp/ah-zfs-clones/{prefix-no-hash}=, a path that never existed, and
+    =std::fs::remove_dir_all(mountpoint)= (=gc.rs:2647-2648=) succeeds as a
+    no-op, and its result is discarded (a bare =let _ = …=). The real
+    ={prefix}-{sha256}= directory is never touched.
+
+  The daemon's own destroy and unmount paths are *not* affected: they remove
+  the directory through =remove_partial_zfs_mountpoint= (=operations.rs:1006=,
+  called at =:929/:1666/:1723/:1728=) and =remove_temporary_zfs_mountpoint=
+  (=operations.rs:440= → =:441= =remove_temporary_zfs_mountpoint_in(&zfs_mount_root(), dataset)=,
+  called at =:1864/:1893/:1908/:1918/:1924=), both of which use the correct
+  =zfs_mount_root().join(component)= path. The reconciler/reaper path is also
+  unaffected: it destroys through the provider (=reconciler.rs:971=
+  =provider.destroy_all=), and the ZFS provider routes destruction through the
+  daemon over a =DaemonClient= (=crates/ah-fs-snapshots/src/zfs.rs=), so the
+  daemon performs the matching cleanup. Only =gc.rs=, which reimplements both
+  the destroy and the directory removal, mismatches.
+
+* Expected
+
+  [[file:../specs/FS-Snapshots/FS-Snapshots-Overview.md][FS-Snapshots-Overview.md]]
+  §"ZFS resource identity and cleanup": "confirm before terminal: cleanup is
+  complete only after the clone/snapshot is [removed]" (line ~182). Destroying
+  the dataset while leaving its mount-point directory behind is incomplete
+  cleanup. Teardown must be idempotent across process boundaries (the
+  =cleanup_token= rationale, lines ~93-95, 174-176), which requires every code
+  path that destroys a clone to derive the mount-point directory the *same* way
+  the daemon created it — i.e. from the one shared
+  =ah_domain_types::zfs_clone_mount_component= helper, not a private copy.
+
+  (Separately, the same overview specifies that ZFS clone mountpoints should
+  live under =~/.cache/ah/zfs/=, "to persist across boots and avoid =/tmp=
+  cleanup issues" and for "isolation from system tmpfs cleanup policies" —
+  lines ~227, 231, 241 — whereas the implementation uses =/tmp/ah-zfs-clones=.
+  That root-location discrepancy is the shared backdrop of this leak and of
+  [[file:2026-10-25-a-surviving-but-unmounted-zfs-clone-makes-dormant-resume-fail.org][2026-10-25-…unmounted-zfs-clone-makes-dormant-resume-fail]];
+  it is noted there as a separate hardening item and is not what this issue
+  asks to fix.)
+
+* Evidence (code)
+
+  - Daemon mount-dir name = =zfs_mount_root().join(zfs_clone_mount_component(dataset))=:
+    =operations.rs:27=, =operations.rs:335=, =operations.rs:466=;
+    =zfs_clone_mount_component= = =format!("{prefix}-{digest:x}")=,
+    =crates/ah-domain-types/src/workspace.rs:129-142=.
+  - =gc= destroys directly and cleans up with the wrong name:
+    =gc.rs:2081= (=zfs destroy= the clone), =gc.rs:2632-2643=
+    (=sanitize_zfs_mount_dir_component=, no hash suffix), =gc.rs:2645-2648=
+    (=remove_zfs_temp_mountpoint= → =remove_dir_all= on the hashless path,
+    result discarded). =AH_ZFS_TEMP_MOUNT_ROOT = "/tmp/ah-zfs-clones"= at
+    =gc.rs:1810=.
+  - The daemon/reconciler paths clean up correctly:
+    =operations.rs:440-441=, =operations.rs:1006-1010=,
+    =operations.rs:1722-1731=; provider destroy routes via the daemon client,
+    =crates/ah-fs-snapshots/src/zfs.rs:136-140=.
+  - No orphan-mount-dir sweep exists: the only =read_dir= in the daemon mount
+    code is the staging-emptiness check at =operations.rs:379=, not a sweep of
+    =/tmp/ah-zfs-clones= for directories whose dataset is gone.
+  - Observed: one =ah_branch= dataset in =zfs list=; ~24 empty
+    =/tmp/ah-zfs-clones/…-<sha256>= directories (dev host, 2026-10-26).
+
+* Suggested direction
+
+  Minimal, low-risk: in =gc.rs=, delete =sanitize_zfs_mount_dir_component= and
+  have =remove_zfs_temp_mountpoint= build the path from the shared
+  =ah_domain_types::zfs_clone_mount_component= (the same helper the daemon
+  uses), so the computed directory matches the one on disk. A regression test
+  can assert =remove_zfs_temp_mountpoint(dataset)= targets the path the daemon
+  would have created for =dataset= (parameterise over a dataset whose sanitized
+  prefix is identical to another's, so the hash suffix is load-bearing).
+
+  Preferable, if in scope: route =ah gc='s clone teardown through the daemon's
+  destroy op rather than reimplementing =zfs destroy= + directory removal, so a
+  single code path owns the create/destroy naming contract and the two cannot
+  drift again. A defensive =sweep_orphaned_temporary_zfs_mountpoints()= — walk
+  =zfs_mount_root()=, =rmdir= any empty directory whose dataset no longer
+  exists, run from the reconciler's ZFS pass and on daemon startup — would
+  reclaim already-leaked directories and guard against future bypass paths, but
+  is secondary to fixing the naming mismatch.
+
+* Related
+
+  - [[file:2026-10-25-a-surviving-but-unmounted-zfs-clone-makes-dormant-resume-fail.org][2026-10-25-a-surviving-but-unmounted-zfs-clone-makes-dormant-resume-fail.org]]:
+    the other face of the =/tmp= mount-root choice — there the clone dataset
+    survives and only its mount is lost; here the dataset is gone and only the
+    directory survives.
+  - [[file:2026-10-18-zfs-branch-snapshots-with-no-branch-workspace-row-are-never-reaped.org][2026-10-18-zfs-branch-snapshots-with-no-branch-workspace-row-are-never-reaped.org]]:
+    the dataset-leak side (snapshots/clones not reaped); distinct from this
+    directory leak, which is after the dataset is already destroyed.

@@ -13,11 +13,19 @@
 //!   on every tick.
 //! * [`breakage`]: the scheduler's breakage reporting into the daemon's
 //!   outbox (milestone AL22).
+//! * [`agent_output`]: the passive agent-output collector, the session
+//!   output subscriber that records the agents' limit messages in a device
+//!   daemon (milestone AL19b).
 //! * [`retention`]: the timer that prunes the history to the retention
 //!   tiers on every open server (milestone AL18).
+//! * [`relay`]: the device daemon's read-through relay of the account limits
+//!   reads to the hub, with its local copy as the marked fallback (milestone
+//!   AL40).
 
+pub mod agent_output;
 pub mod breakage;
 pub mod manual;
+pub mod relay;
 pub mod retention;
 pub mod scheduler;
 pub mod settings;

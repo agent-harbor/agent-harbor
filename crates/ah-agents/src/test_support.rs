@@ -237,3 +237,75 @@ pub fn assert_reads_leave_store_untouched(
     let _ = std::fs::remove_file(side("-wal"));
     let _ = std::fs::remove_file(side("-shm"));
 }
+
+/// The log output of a test, captured by a thread-local default subscriber
+/// for as long as this value lives.
+///
+/// The output is formatted without timestamps or ANSI styling, so a test can
+/// look for a literal `field=value` substring.
+///
+/// # Why a second dispatcher is kept alive
+///
+/// `tracing` decides once, globally, whether a callsite is interesting, when
+/// the callsite is first hit, and caches the answer until the set of
+/// dispatchers changes. With a single live dispatcher it asks only the
+/// hitting thread's default (`tracing_core::callsite`'s `has_just_one` path,
+/// which also skips the dispatcher lock). Under a plain `cargo test`, another
+/// test's thread with no subscriber can hit the code under test's `info!`
+/// first, while this capture's subscriber is the only dispatcher: the callsite
+/// is then cached as uninteresting for every thread, this one included, and
+/// the expected line never reaches the capture. A second, inert dispatcher
+/// kept alive for the capture's lifetime makes every first hit consult all
+/// live dispatchers, this capture's included, under the dispatcher lock. The
+/// same fix keeps `ah-cli`'s registry-fallback warning test reliable.
+pub struct CapturedLogs {
+    buffer: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    // Field order is drop order: the default is restored before the
+    // companion dispatcher goes away.
+    _default: tracing::subscriber::DefaultGuard,
+    _companion: tracing::Dispatch,
+}
+
+impl CapturedLogs {
+    /// Capture every event at `max_level` or more severe on this thread.
+    pub fn start(max_level: tracing::Level) -> Self {
+        let companion = tracing::Dispatch::new(tracing_subscriber::registry());
+        let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = SharedLogWriter(std::sync::Arc::clone(&buffer));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(max_level)
+            .with_writer(std::sync::Mutex::new(writer))
+            .without_time()
+            .with_ansi(false)
+            .finish();
+        let default = tracing::subscriber::set_default(subscriber);
+        Self {
+            buffer,
+            _default: default,
+            _companion: companion,
+        }
+    }
+
+    /// Everything captured so far.
+    pub fn contents(&self) -> String {
+        let bytes = self.buffer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        String::from_utf8(bytes).expect("captured log output is UTF-8")
+    }
+}
+
+/// The [`CapturedLogs`] sink.
+struct SharedLogWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for SharedLogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}

@@ -397,11 +397,25 @@ consume them through the binding, in `crates/ah-screen-activity`:
   against the last keyframe, exceeds the threshold (the rule `vision-segment`
   applies between frames). A first frame and a frame whose size differs from
   the keyframe's are new states without a comparison. The default threshold is
-  0.1, provisional until the archive's capture cost is measured; a recording
+  0.1, kept after SDS14 measured the archive's capture cost
+  ([Screen-Activity-Archive.md § Capture cost](../Screen-Activity-Archive.md#capture-cost-sds14)),
+  which also found that `guiassert serve` keeps memory per request, so a
+  capture loop restarts it after a bounded number of requests; a recording
   is split under the same threshold with `vision-segment` (`segment_states`).
 - **Pixel window detection** (`detect_windows`): `vision-windows`, with its
   image-pixel boxes mapped to desktop coordinates through the capture's
   `ImageRef` (`desktop = origin + image / scale`).
+- **Accessibility snapshot** (SDS15, `ah desktop snapshot`): `windows`,
+  `tree --window <id>` (with a deadline), `screenshot --window <id>` and
+  `ocr --image` through `GuiAssertSource`, with every exclusion applied in
+  Agent Harbor before the result leaves the building block; the live forms of
+  change and window detection run over its redacted frames
+  (`RedactedChangeDetector`, `detect_windows_redacted`)
+  ([Screen-Activity-Archive.md § Capture building blocks as implemented (SDS15)](../Screen-Activity-Archive.md#capture-building-blocks-as-implemented-sds15)).
+  GuiAssert writes captures to a path, so the building blocks stage them only
+  in a memory-backed directory and point GuiAssert's `TMPDIR` there. The
+  contract's `Window` has no capture-protection field
+  ([issue](../../issues/2026-10-27-guiassert-contract-has-no-capture-protection.org)).
 
 The threshold, the keyframe rule and the coordinate mapping are Agent Harbor
 policy; every pixel computation is GuiAssert's. Agent Harbor has no native

@@ -1,0 +1,774 @@
+# Latency bench for the talker + brain conductor
+
+<!-- cspell:ignore afconvert bargein deepdml nosmart utilisation memorystatus noloop -->
+
+`bench.py` runs the conductor (`../conductor`) in file mode over a matrix of
+named presets, `--repeat N` times each, keeps every run's JSON latency report
+(`--report-json`, see `../conductor/README.md`) and writes a markdown
+summary: median / p90 per stage, measured from the **true end of speech**
+(file mode knows it exactly), plus the serial path from the end of speech to
+the first audible reply, broken down by stage with each stage's share.
+
+Nothing is played aloud and no microphone is opened: the utterances are
+generated with `say -o` + `afconvert` and fed in real time, 20 ms frames.
+
+```bash
+./run.sh --list                                   # presets
+./run.sh --preset baseline --repeat 5             # brain at http://127.0.0.1:8787
+./run.sh --preset all --repeat 5 --brain none     # talker-only (brain presets skip the brain)
+./run.sh --preset all --repeat 5 --stamp <stamp>  # resume: runs already accepted are skipped
+./run.sh --preset all --repeat 5 --export results/<date>-<host>-<talker host>   # also write the results files
+./run.sh --summarize [--stamp <stamp>] [--export STEM]  # rewrite the summary (and export) from saved runs
+./run.sh --preset context --dry-run               # the conductor command lines only
+./run.sh pytest                                   # the bench's tests (tests/)
+./run.sh pytest tests/test_check_results.py        # only the given test files (paths relative to latency/)
+python3 check_results.py results/<stem>.json      # check an export: every case × repeat, load, breakdown
+./run.sh brain --repeat 3 --stamp <stamp> --export results/<date>-<host>-brain   # brain first useful event
+python3 check_brain_results.py results/<date>-<host>-brain.json                  # check that export
+```
+
+Exit status: 0 when every case has an accepted run, 2 when another bench
+holds this host's lock, 3 when the hosts stayed busy past `--idle-wait`
+(default 900 s), 4 when a case was rejected `--attempts` times (default 4).
+After 3 or 4, run the same command with the same `--stamp` to continue.
+
+It reuses the conductor's environment (`../flake.nix` through `../dev-shell.sh`, the
+conductor's venv). Results go to `~/.cache/agent-harbor/voice-poc/latency/`
+(`results/runs/<stamp>-<preset>-<variant>-<utterance>-r<k>.{json,log,wav}`,
+`results/summary.md`; rejected attempts under `results/runs/rejected/`).
+Each run's JSON also records, before and after it, the conductor host's load
+average and memory pressure and the talker host's load average, GPU
+utilisation and GPU processes (ssh, read-only), the talker's client count,
+and how far the conductor's real-time feeding fell behind (`feed_lag_max`).
+Before each run the bench waits (up to 30 min) for the talker to answer, so
+a talker redeploy pauses the bench instead of failing runs. The recordings
+(`--output-wav`, about 1.5 MB a run) are deleted after each run unless
+`--keep-wav`.
+
+## Measurement validity
+
+A latency number is kept only when nothing else competed for the machines
+that produced it. `guard.py` enforces four rules.
+
+**One bench per host.** The bench takes an exclusive `flock(2)` on
+`~/.cache/agent-harbor/voice-poc/latency/bench.lock` and refuses to start
+(exit 2, naming the holder's pid, host and command line) while another bench
+holds it. The kernel drops the lock when its holder exits, however it exits.
+
+**One client per talker.** The talker serves its connections one model job at
+a time, so another client anywhere on the network (a bench on another host,
+`talker/test_client.py --bench`, a live conductor) delays every stage. The
+talker reports its client count (`GET /health`, `session.x_clients`,
+`x.talker.clients`; `../talker/README.md`). The bench waits until the talker
+has no client before a run, and rejects a run during which the conductor saw
+more than one (`meta.talker_clients_max`). A talker that does not report it
+never yields an accepted run.
+
+**Idle hosts** (`guard.IdleThreshold`):
+
+| Host                    | Condition                                                                  | Sampled                         |
+| ----------------------- | -------------------------------------------------------------------------- | ------------------------------- |
+| conductor (m4)          | 1-min load average ≤ 0.25 × logical CPUs (4.0 on m4's 16)                  | before and after the run        |
+| conductor               | macOS memory pressure normal (`kern.memorystatus_vm_pressure_level` = 1)   | before and after                |
+| conductor               | the conductor's real-time feeding fell behind by ≤ 0.1 s (`feed_lag_max`)  | during (the conductor measures) |
+| talker (gpu-server-002) | 1-min load average ≤ 1.0 × its CPUs (24): not oversubscribed               | before and after                |
+| talker                  | every GPU ≤ 10 % busy (`nvidia-smi`; talker and STT are idle between runs) | before                          |
+| talker                  | no client before the run; exactly one (the conductor) during it            | before; during                  |
+
+Why these numbers. The conductor's own work (20 ms frame loop, Silero VAD,
+Smart Turn's ONNX inference, the WebSocket) needs a core or two at once, and
+Smart Turn's inference is the stage the 2026-11-02 m1-mini runs showed most
+sensitive to load. A load average of a quarter of the logical CPUs leaves
+three quarters of m4 (all 12 performance cores' worth) free, and the feed-lag
+bound is the direct evidence that the conductor kept real time. The talker
+runs at nice -20 and is GPU-bound, so its host only has to be not
+oversubscribed; its GPUs must not be running someone else's job. The
+1-minute average lags: a host that just became busy can still pass before a
+run, which is why it is sampled again after.
+
+**A clean talker.** A run that exhausts the talker's GPU memory (the
+8000-token context cases do) leaves it short of memory, and a later run
+then hits CUDA out-of-memory as well: the talker drops its model state
+(`oom_recovery`), rebuilds the conversation (`replay`, 0.2–1.0 s) and answers
+late. `guard.talker_recovery()` counts these `x.talker.timing` events over
+the run's whole event log, and a run that saw one while none of its own
+replies failed for lack of memory is rejected ("talker recovered from an
+earlier run's GPU out-of-memory during the run"). Its rerun starts on the
+talker that the rejected attempt just recovered. A run whose own reply ran
+out of memory is kept: that OOM is the measurement.
+
+A run outside the threshold is moved to `runs/rejected/` with the reasons in
+its JSON (`bench.rejected`) and run again, up to `--attempts` times, after
+waiting for idle (`--idle-wait`). The summary and the export use accepted
+runs only; the export also lists every rejected attempt.
+`check_results.py` re-checks every accepted run's recorded values against
+the threshold, so an export cannot be loosened or edited into passing.
+Resuming a session (`--stamp`) re-checks its accepted runs against the
+current threshold too, so a run accepted before a condition existed is
+rejected and run again; attempt numbers continue after the ones already in
+`runs/rejected/`.
+
+## Talker connections during the 2026-11-02 runs
+
+The talker's log on gpu-server-002 (journald keeps the container's output:
+`journalctl CONTAINER_NAME=voice-talker`, readable by the `systemd-journal`
+group) shows every connection with its client address. From 10:27 to 11:38
+UTC every connection came from m1-mini (10.100.0.1), 18–47 per 10 minutes:
+
+- **The bench itself, by design.** Every run starts a fresh conductor
+  process, so every run is one WebSocket connection (a fresh conversation),
+  at the bench's pace of a run every 13–30 s. That is the 26–30 per
+  10 minutes. Each run was also preceded by a bare TCP connection
+  (`listening()`, waiting for the talker), which the talker logged as
+  "opening handshake failed" with a traceback, 153 times; the bench now asks
+  `GET /health` instead.
+- **A second, overlapping client.** `talker/test_client.py --bench` (commit
+  vs incremental prefill: two connections held open, utterances of 1.3, 3.7
+  and 10.9 s, each reply cancelled at its first audio) ran three times while
+  the bench was running: 10:48:35–10:52:04, 11:00:46–11:05:31 and
+  11:11:51–11:16:53 UTC, plus two short overlaps (10:38, 11:38). Its prefills
+  queued with the bench's ("prefilled 4.20 s after its commit (1 jobs
+  before)", first text 4.95 s), so the bench runs in those windows measured
+  the queue, not the talker.
+- The talker was also redeployed five times during the bench (10:27, 10:29,
+  10:59, 11:00, 11:11 UTC).
+
+Nothing else connected: no health checks (the deploy script reads the
+container log, it does not connect) and nothing from other hosts. Since
+then: the bench lock, the talker's client count, and the rejection of any run
+that did not have the talker to itself (above).
+
+## Utterances and presets
+
+| Utterance   | Text                                                                                                             | Speech      |
+| ----------- | ---------------------------------------------------------------------------------------------------------------- | ----------- |
+| `smalltalk` | "How are you doing today?"                                                                                       | 1.3 s       |
+| `question`  | "Which branch is the platform repo on?"                                                                          | 2.0 s       |
+| `long`      | "I would like you to look at the conductor in the voice mode prototype, find the place…"                         | 11 s        |
+| `bargein`   | "Tell me a long story about a lighthouse keeper." then, 2 s into the reply, "Never mind, tell me a joke please." | 2.4 + 2.3 s |
+
+| Preset                | Variants                                                         | Utterances                |
+| --------------------- | ---------------------------------------------------------------- | ------------------------- |
+| `baseline`            | gpu talker, commit prefill, VAD 0.2 s + Smart Turn, brain on     | all four                  |
+| `vad`                 | VAD stop 0.2 / 0.4 s × Smart Turn on / off                       | smalltalk, question       |
+| `partials`            | STT partials every 0 / 0.5 / 1.0 s                               | question, long            |
+| `brain-early`         | partials 0.5 s, the stable partial to the brain early or not     | question                  |
+| `context`             | ~0 / 500 / 2000 / 8000 tokens of screen text in the instructions | question                  |
+| `context-update`      | ~500 / 2000 / 8000 tokens inserted mid-session as a system item  | question                  |
+| `incremental`         | commit, incremental, incremental + partials 0.5 s                | smalltalk, question, long |
+| `incremental-context` | commit / incremental × 2000 / 8000 tokens of context             | question                  |
+| `local`               | the talker on this Mac (skipped when nothing listens on :8770)   | smalltalk, question       |
+
+The gpu path is the talker at `ws://gpu-server-002.home.arpa:8770`
+(MiniCPM-o 4.5) and STT at `http://gpu-server-002.home.arpa:8771`
+(`deepdml/faster-whisper-large-v3-turbo-ct2`). Screen text is a code file
+(the conductor's own source), a terminal session and the repository's file
+list, cut to ~4 characters per token. Prefill support is detected by
+connecting with `x_prefill: incremental` and checking the echo in
+`session.updated`; incremental presets are skipped when the talker does not
+echo it.
+
+## Measured on an idle conductor host (m4, 2026-11-02)
+
+200 accepted runs (every gpu preset × 5 repeats; `local` skipped: no talker
+on m4), conductor on m4 (16 logical CPUs), talker and STT on gpu-server-002,
+18:27–21:02 local time (15 runs rerun 21:35–21:41, below), `--brain none` (the brain is VMP-M5's subject;
+`baseline` and `brain-early` ran talker-only, so their brain columns are
+empty). Full tables and every run:
+[results/2026-11-02-m4-gpu-server-002.md](results/2026-11-02-m4-gpu-server-002.md)
+and its `.json` (`python3 check_results.py results/2026-11-02-m4-gpu-server-002.json`).
+
+**Load during the accepted runs.** m4: 1-min load average 2.96–3.98 before
+and after each run (median 3.67; threshold 4.0), memory pressure normal,
+78–81 % free; conductor feed lag ≤ 0.031 s. gpu-server-002: load 0.4–22.2
+on 24 CPUs (median 4.6; its CI runners), both GPUs 0 % busy before every
+run, the talker had exactly one client in every run. 61 attempts were
+rejected and run again: 46 for m4's load after the run (it sat just under
+4.0 all evening), 1 of them also for gpu-server-002's, and 15 because the
+talker was still recovering from an 8000-token run's out-of-memory; the bench paused about 20 minutes
+while gpu-server-002's load was 34–38.
+
+### End of speech → first audible reply, per stage
+
+Median seconds from the **true end of speech** (commit prefill, VAD 0.2 s +
+Smart Turn, unless named):
+
+| Step                                              | question | smalltalk | long     | barge-in reply | question, incremental | smalltalk, incremental | long, incremental |
+| ------------------------------------------------- | -------- | --------- | -------- | -------------- | --------------------- | ---------------------- | ----------------- |
+| true end → VAD pause                              | 0.22     | 0.18      | 0.20     | 0.30           | 0.22                  | 0.18                   | 0.20              |
+| VAD pause → turn complete (Smart Turn, on m4)     | 0.04     | 0.04      | 0.03     | 0.03           | 0.04                  | 0.04                   | 0.03              |
+| turn complete → commit sent                       | 0.00     | 0.00      | 0.00     | 0.00           | 0.00                  | 0.00                   | 0.00              |
+| commit sent → `committed`                         | 0.01     | 0.01      | 0.00     | 0.01           | 0.01                  | 0.01                   | 0.00              |
+| `committed` → `response.created`                  | 0.00     | 0.00      | 0.00     | 0.00           | 0.00                  | 0.00                   | 0.00              |
+| `response.created` → first audible audio received | 0.79     | 0.86      | 0.98     | 0.76           | 0.63                  | 0.68                   | 0.74              |
+| received → audible in playback (leading silence)  | 0.17     | 0.42      | 0.28     | 0.31           | 0.38                  | 0.32                   | 0.31              |
+| **end of speech → first audible reply** (median)  | **1.30** | **1.48**  | **1.52** | **1.42**       | **1.36**              | **1.22**               | **1.38**          |
+
+(The first four columns are `baseline`, the last three `incremental`'s
+incremental variant. A step is the median of that step, so the steps need
+not add up exactly to the end-to-end median.)
+
+- **The talker is now almost the whole wait.** From the end of speech, the
+  VAD's stop window (0.18–0.30 s) and Smart Turn (0.03–0.04 s) take
+  0.2–0.3 s; the talker's first audible audio takes 0.6–1.0 s, plus
+  0.2–0.4 s of leading silence in the reply (VMP-M3). On the loaded m1-mini
+  Smart Turn alone took 0.4–0.9 s: that was the Mac's load, not Smart Turn.
+- `committed` and `response.created` arrive within 0.01 s: they are
+  acknowledgements, sent before any model work.
+- The barge-in: the talker stops 0.32 s (p90 0.33) after the user starts
+  speaking over it.
+- Smart Turn split the long request at its commas in all 35 runs that used
+  it; the reply measured is the one to the last turn.
+
+### Comparisons
+
+| Comparison                                   | Variant                      | end → audible (median s) | Notes                                                                                               |
+| -------------------------------------------- | ---------------------------- | ------------------------ | --------------------------------------------------------------------------------------------------- |
+| prefill (smalltalk / question / long)        | commit                       | 1.50 / 1.38 / 1.54       | `commit_prefill` 0.28–0.35 s inside the talker                                                      |
+|                                              | incremental                  | 1.22 / 1.36 / 1.38       | `commit_prefill` 0.04–0.05 s; `prefill_chunk` 0.04 s per second of audio while the user speaks      |
+|                                              | incremental + partials 0.5 s | 1.32 / 1.32 / 1.32       | partials do not slow the talker (another server)                                                    |
+| STT partials (question / long)               | off                          | 1.56 / 1.36              | final STT 0.51 / 0.54 s after the end                                                               |
+|                                              | every 0.5 s                  | 1.34 / 1.50              | a partial equal to the final text 0.04 / 0.18 s after the end of speech; each partial 0.23–0.25 s   |
+|                                              | every 1.0 s                  | 1.46 / 1.40              | long: equal partial at 0.10 s; question: the last partial starts before the end and never covers it |
+| context in the instructions (question)       | 0 tokens                     | 1.34                     | `context_prefill` 0.14 s, `first_audio` 0.78 s                                                      |
+|                                              | ~500                         | 1.62                     | `context_prefill` 0.30 s, `first_audio` 0.97 s                                                      |
+|                                              | ~2000                        | 2.24                     | `context_prefill` 0.74 s, `first_audio` 1.59 s                                                      |
+|                                              | ~8000                        | –                        | CUDA out of memory in 5 of 5 (also with incremental prefill: 1 of 5 answered, 2.48 s)               |
+| context, incremental prefill (question)      | ~2000                        | 1.42                     | commit prefill 2.24: the context's prefill no longer waits for the commit                           |
+| context as a mid-session item (question)     | ~500 / ~2000                 | 1.50 / 1.50              | `first_audio` 0.78 / 0.88 s                                                                         |
+|                                              | ~8000                        | –                        | CUDA out of memory in 5 of 5                                                                        |
+| VAD stop × Smart Turn (question / smalltalk) | 0.2 s, no Smart Turn         | 1.42 / 1.52              | turn complete 0.22 / 0.18 s                                                                         |
+|                                              | 0.2 s + Smart Turn           | 1.44 / 1.44              | turn complete 0.26 / 0.22 s                                                                         |
+|                                              | 0.4 s, no Smart Turn         | 1.70 / 1.72              | turn complete 0.40 / 0.38 s                                                                         |
+|                                              | 0.4 s + Smart Turn           | 1.70 / 1.84              | turn complete 0.44 / 0.42 s                                                                         |
+
+- **Incremental prefill** saves the commit prefill (0.25–0.30 s) and now
+  shows end to end: −0.28 s for small talk, −0.16 s for the long request,
+  −0.02 s for the question (its commit runs varied most). Inside the talker,
+  `first_audio` (response.create → first audio) drops from 0.88–1.20 s to
+  0.62–0.70 s.
+- **STT partials** at 0.5 s give the brain the final words 0.04–0.18 s after
+  the end of speech, about 0.35–0.5 s before the final transcription.
+  They do not change the talker's path (differences here are within the
+  run-to-run spread of ~0.2 s).
+- **Context** in the instructions costs about 0.4 s per 1000 tokens on the
+  first turn; 8000 tokens does not fit beside MiniCPM-o on the 24 GB card
+  (VMP-M6a: the limit is about 4000, "Context limit" below).
+- **VAD and Smart Turn.** On an idle host Smart Turn adds only 0.04 s, so the
+  VAD stop window is the whole turn-detection cost: 0.4 s costs ~0.2–0.3 s
+  more than 0.2 s. VMP-M4 measures false cut-offs, which `say` speech does
+  not exercise.
+- **OOM fallout, removed.** The 8000-token runs exhaust GPU memory (20 of
+  their 20 runs had a reply fail with CUDA OOM; 1 still answered): that is
+  the finding. They also left the talker short of memory, and 15 later runs
+  in the round-robin hit OOM themselves, recovered and replayed their
+  conversation first (`oom_recovery`, `replay` 0.2–1.0 s): 3 of 5 `baseline`
+  small-talk runs, 4 of 5 incremental small-talk commit runs, 4 of 5 `upd500`,
+  1 of 5 `upd2000` and 3 of 5 `incremental-ctx2000` runs. The bench now
+  rejects such runs ("Measurement validity", a clean talker); those 15 were
+  run again (same session stamp, 21:35–21:41, on the talker redeployed at
+  21:24 with the `cancel_received` mark, which touches only cancelled replies) and their medians fell by
+  0.16–0.96 s (small talk 1.80 → 1.48, incremental small-talk commit
+  1.74 → 1.50, `upd500` 1.98 → 1.50, `upd2000` 1.66 → 1.50,
+  `incremental-ctx2000` 2.38 → 1.42). The reruns found gpu-server-002 at load
+  1.0–1.8 (the original runs: median 5.4), well inside the threshold either way.
+
+## Measured on the loaded m1-mini (2026-11-02)
+
+200 runs (5 repeats of every preset; `local` skipped: no local talker),
+M1 Pro conductor, gpu-server-002 talker and STT, brain = Claude Code over
+ACP (`../brain`). Full tables:
+[results/2026-11-02-m1pro-gpu-server-002.md](results/2026-11-02-m1pro-gpu-server-002.md).
+
+**Caveats.** The Mac was badly overloaded by other sessions throughout: load
+average 14–316 on 10 cores (median 138), 19–30 % memory free. The
+conductor's real-time feeding fell behind by up to 4.5 s in some runs
+(median 0.2–2 s per group), which inflates every Mac-side stage (VAD, Smart
+Turn) and their variance; the talker and STT stages (server-side timings)
+are much less affected. The talker was also being redeployed while the bench
+ran (incremental prefill, timing events, OOM recovery), and the 8000-token
+runs ran it out of CUDA memory, which made some of the following runs fail
+too (counted as "talker failed" in the full tables). Numbers are medians of
+3–5 runs; treat differences under ~0.3 s as noise.
+
+### Baseline: where the time goes after the user stops speaking
+
+Median seconds from the true end of speech to the first **audible** talker
+sample (commit prefill, VAD 0.2 s + Smart Turn):
+
+| Step                                               | question    | smalltalk   | long        | barge-in reply |
+| -------------------------------------------------- | ----------- | ----------- | ----------- | -------------- |
+| true end → VAD pause (stop window)                 | 0.22 (11 %) | 0.18 (9 %)  | 0.20 (9 %)  | 0.30 (19 %)    |
+| VAD pause → turn complete (Smart Turn, on the Mac) | 0.61 (30 %) | 0.38 (19 %) | 0.91 (42 %) | 0.14 (9 %)     |
+| turn complete → commit sent                        | 0.00        | 0.00        | 0.00        | 0.00           |
+| commit sent → `committed`                          | 0.12 (6 %)  | 0.02 (1 %)  | 0.07 (3 %)  | 0.02 (1 %)     |
+| `committed` → `response.created`                   | 0.00        | 0.00        | 0.00        | 0.00           |
+| `response.created` → first audible audio received  | 0.74 (37 %) | 0.98 (49 %) | 0.74 (34 %) | 0.79 (51 %)    |
+| received → audible in playback (leading silence)   | 0.32 (16 %) | 0.44 (22 %) | 0.25 (12 %) | 0.30 (20 %)    |
+| **total**                                          | **2.01**    | **2.00**    | **2.17**    | **1.55**       |
+
+- Inside the talker (its `x.talker.timing`): `commit_prefill` 0.25–0.31 s for
+  1.3–3 s of audio, `context_prefill` (instructions, first turn only)
+  0.15–0.19 s, `first_audio` (response.create → first audio out) 0.83–0.97 s.
+  `committed` and `response.created` are acknowledgements sent before that
+  work, so they say nothing about readiness.
+- Every reply starts with 0.25–0.45 s of near-silence: the first chunk
+  arrives on time but the first sample above RMS 300 plays that much later.
+- The talker stops 0.30 s (p90 0.33) after the user starts speaking over it
+  (the VAD's 0.2 s start window plus a frame or two).
+- STT (final, whole turn): 0.67–1.5 s after the end of speech; the brain
+  (Claude Code) answers 8–45 s later, so the brain, not the talker, is what
+  makes "real work" slow; notes become audible 14–17 s after speech end for
+  the question and the long request.
+- Smart Turn often splits the long request at its commas (the talker then
+  answers the first part and is barged in on by the rest), and its CPU
+  inference is what the overloaded Mac struggled with: with Smart Turn off,
+  feed lag was 0.07–0.32 s instead of 0.28–1.13 s.
+
+### VAD and Smart Turn
+
+| Variant (question)       | turn complete | audible | STT final |
+| ------------------------ | ------------- | ------- | --------- |
+| VAD 0.2 s, no Smart Turn | 0.22          | 1.60    | 0.59      |
+| VAD 0.4 s, no Smart Turn | 0.40          | 1.52    | 0.77      |
+| VAD 0.2 s + Smart Turn   | 0.62          | 1.83    | 0.95      |
+| VAD 0.4 s + Smart Turn   | 0.95          | 2.25    | 1.25      |
+
+Smart Turn costs 0.3–0.6 s on this (overloaded) Mac; the VAD window itself
+adds what it says. Without Smart Turn every pause ends the turn, so the
+choice is a latency/false-end-of-turn tradeoff that file-mode `say` speech
+does not exercise well.
+
+### STT partials
+
+| Variant | utterance | partial = final (from true end) | final STT | audible |
+| ------- | --------- | ------------------------------- | --------- | ------- |
+| off     | question  | –                               | 1.66      | 2.52    |
+| 0.5 s   | question  | **0.06**                        | 1.09      | 1.88    |
+| 1.0 s   | question  | –¹                              | 1.12      | 1.71    |
+| off     | long      | –                               | 2.16      | 2.65    |
+| 0.5 s   | long      | **0.17**                        | 1.35      | 2.34    |
+| 1.0 s   | long      | **0.13**                        | 1.07      | 2.00    |
+
+¹ with 1 s spacing the last partial usually starts before the end of speech
+and never covers the whole utterance.
+
+Each partial takes ~0.25 s on gpu-server-002. With partials every 0.5 s a
+transcript identical to the final one exists **0.06–0.17 s after the end of
+speech**, 0.6–1.9 s before the final transcription returns: the brain could
+start ~1 s earlier. Partials did not slow the talker (it is a different
+server); the final STT request can queue behind a partial in flight
+(`partial_in_flight` in the report).
+
+### Brain early
+
+`--brain-early` (partials 0.5 s, stable partial = two in a row agree) sent
+the question to the brain right at the end of speech, but brain done was
+14.2 s (early) against 8.5 s (late) in the median: the agent's own time
+(8–45 s, highly variable, often refused shell commands) swamps the ~1 s it
+gains, and the early request goes without the talker's "let me check", so a
+second request follows with it. Worth it only once the brain is fast; what
+the brain would need is in "Next".
+
+### Screen context size
+
+| Context             | `context_prefill`        | `commit_prefill` | `first_audio` | audible (median) | talker failures |
+| ------------------- | ------------------------ | ---------------- | ------------- | ---------------- | --------------- |
+| none                | 0.14                     | 0.33             | 0.95          | 1.98             | 0/5             |
+| ~500 tokens         | 0.30                     | 0.44             | 0.99          | 1.92             | 0/5             |
+| ~2000 tokens        | 0.75                     | 0.90             | 1.61          | 2.37             | 0/5             |
+| ~8000 tokens        | 2.57                     | 4.57             | 5.15          | 5.68 (1 of 5)    | 3/5 CUDA OOM    |
+| update ~500 tokens  | `text_item_prefill` 0.23 |                  | 0.95          | 1.56             | 0/5             |
+| update ~2000 tokens | `text_item_prefill` 0.73 |                  | 0.88          | 1.60             | 0/5             |
+| update ~8000 tokens | –                        |                  |               | – (0 of 5)       | 4/5 CUDA OOM    |
+
+Context in the instructions is prefilled on the first turn, inside the
+user's wait: ~0.3 s per 1000 tokens, and 8000 tokens does not fit next to
+MiniCPM-o on a 24 GB RTX 3090. Inserted as a mid-session item while the user
+is not speaking, the same text costs nothing on the reply path (the
+prefill happens before the user speaks) up to 2000 tokens.
+
+### Incremental prefill
+
+| Variant                | utterance | `commit_prefill` | `first_audio` | audible |
+| ---------------------- | --------- | ---------------- | ------------- | ------- |
+| commit                 | question  | 0.30             | 0.69          | 1.76    |
+| incremental            | question  | 0.04             | 0.70          | 1.97    |
+| incremental + partials | question  | 0.04             | 0.52          | 1.66    |
+| commit                 | long      | 0.31             | 0.97          | 2.36    |
+| incremental            | long      | 0.04             | 0.76          | 3.03    |
+| commit, 2000 ctx       | question  | 0.95             | 1.61          | 3.14    |
+| incremental, 2000 ctx  | question  | 0.05             | 1.79          | 2.70    |
+
+Incremental prefill does what it should inside the talker (`commit_prefill`
+0.30 → 0.04 s; `prefill_chunk` 0.04 s per second of audio), but end to end
+it did not show a consistent gain here: the Mac-side turn detection noise
+(0.3–1.4 s, load 100–300) and OOM fallout in the same runs are larger than
+the 0.25 s it saves. Rerun on an idle conductor host.
+
+## Brain: first useful event (VMP-M5)
+
+`brain_bench.py` (`./run.sh brain`) measures the time from the true end of
+speech to the brain's **first useful event**: the first `note` event, of a
+brain request that was not superseded, that carries the answer (for "Which
+branch is the platform repo on?" the branch in `platform/.git/HEAD`, read
+when the run starts; for "Which repositories are in this workspace?" at
+least three of them). Acknowledgements (`accepted`), progress (`working`)
+and notes without the answer ("I couldn't check …") are not useful; a run
+whose brain never answers is kept, with no useful event, and counted in
+"answered". Each run is a fresh brain (`../brain/run.sh --responder none
+--trace`, read-only, `~/ah/dev`; its start includes the warm-up turn, so the
+measured turn is a warm session's first question) and one file-mode
+conversation against the gpu talker and STT, partials every 0.5 s. Variants:
+
+| Variant       | What                                                                                          |
+| ------------- | --------------------------------------------------------------------------------------------- |
+| `late`        | the final transcript goes to the brain once the talker's reply is done (or after 2 s)         |
+| `early`       | `--brain-early`: the stable partial goes at once (`../conductor/README.md`, "Early partials") |
+| `early-facts` | early, and the brain started with `--prefetch-facts` (the repositories and their branches)    |
+
+Every run records both hosts' load and is accepted only inside
+`guard.IdleThreshold`, as for `bench.py`; the brain's turn is broken down
+into model, tool, hook and other time from timestamps (`../brain/README.md`,
+"Latency breakdown"). `check_brain_results.py` re-checks every run, the
+recomputed measurements and the summary. The conductor host's load limit may
+be raised to 0.5 × its CPUs (8.0 on m4) for one results file only, by a
+load control recorded in it: a few runs at load 4–8 against reference runs
+under 4, with the criterion fixed before the runs (per metric — first note,
+request sent, the brain's "other" time — the loaded median within the
+reference IQR of the reference median, and an exact two-sided Mann-Whitney
+p ≥ 0.05); the checker recomputes it from the control's raw values.
+
+**Not measured yet (2026-11-03): m4 was never idle.** Its 1-minute load
+average stayed at 17–62 (02:25–03:12) from other sessions' builds and Spotlight, so no run
+could be accepted, and no reference runs under 4 could be taken for a load
+control. What the six pilot turns (m4 load 25–35, so diagnostic only,
+not results) showed, from their timestamps:
+
+- Early partials fire: the stable partial (prefix rule) reached the brain
+  0.03–0.06 s after the end of speech, against 2.2–2.6 s for the late
+  request, which waits for the talker's "let me check".
+- The brain's time is the model's and its tools'. In a 10.1 s turn, three
+  model requests took 9.9 s (time to first token 0.85–0.98 s each, 78–285
+  output tokens; 0.85–1.14 s over all pilot requests), hooks 0.13 s, the rest 0.15 s. In a 57.3 s turn that
+  answered correctly, six model requests took 16.7 s and three `Glob` calls
+  over `~/ah` (the workspace's parent, many checkouts) 40.1 s: each timed
+  out at 20 s. Prompt sent → first `session/update`: 0.93–1.12 s; ACP's own
+  round trips (permission answers) under 1 ms.
+- Read-only, the brain was offered the shell, tried it once or twice per turn, was
+  refused and answered "I couldn't check" in all five such turns; it is no
+  longer offered the shell (`../brain/README.md`).
+
+Ways to cut it, with the estimate and how it was made:
+
+| Cut                                                          | Expected gain                                                                     | Estimated from                                                                          |
+| ------------------------------------------------------------ | --------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| Early partials (built)                                       | ~2.2 s off the first useful event                                                 | request sent at +0.03–0.06 s against +2.2–2.6 s (pilots)                                |
+| Pre-fetched workspace facts (prototyped: `--prefetch-facts`) | all tool time and all but one model request: ~7–57 s → ~2–4 s                     | one request with no tool calls costs 1.7–4.3 s (pilot request durations)                |
+| Keep the brain's searches inside its workspace               | the `Glob` timeouts: 20 s each, 40 s in one turn                                  | `tool_result` durations of the 57 s pilot                                               |
+| A faster model for the thinker                               | about half the generation time (~1 s per request)                                 | 11–23 ms per output token at 47–380 tokens per request; not measured with another model |
+| Warm read-only fork per question                             | little latency (the session is already warm); isolation and parallel partial work | prompt → first update 0.93–1.12 s, before the first model call 0.07–0.08 s              |
+| No user hooks in the brain's session                         | 0.1–0.4 s per turn                                                                | `hook_execution_complete` totals (Stop 0.06–0.35 s, UserPromptSubmit 0.06–0.07 s)       |
+
+## STT prompt: on-screen identifiers (VMP-M6)
+
+<!-- cspell:ignore Wilcoxon mishearings Sergison Reproboiled spawnsession -->
+
+Does passing the identifiers on screen as the STT `prompt` (the conductor's
+`--screen-stt-prompt`) fix how identifiers are transcribed?
+`stt_prompt_bench.py` (`./run.sh stt-prompt --repeat 3 --export
+results/2026-11-03-m4-stt-prompt`) says 40 identifier-heavy utterances
+(`say -o`, Samantha and Daniel; code names, repo, branch and crate names)
+over 10 screens to voice-stt on gpu-server-002 (faster-whisper large-v3
+turbo) through the conductor's `stt.HttpSTT`, with no prompt, with the
+prompt the conductor builds from that screen (`screen.identifiers`, first
+40, `screen.stt_prompt`), and with another screen's prompt (control). The
+metrics were fixed before the runs (the export's `criterion`): exact WER
+keeps `capped_item`, `screen.py` and `voice-campaign` as one token each;
+word WER splits them; identifier recall counts the reference's identifiers
+found exactly. Results:
+[results/2026-11-03-m4-stt-prompt.md](results/2026-11-03-m4-stt-prompt.md),
+checked by `check_stt_prompt_results.py`.
+
+| condition | exact WER (95 % CI) | word WER (95 % CI)  | identifier recall (56) | utterances exact |
+| --------- | ------------------- | ------------------- | ---------------------- | ---------------- |
+| none      | 0.743 (0.648-0.847) | 0.280 (0.204-0.364) | 0.00                   | 0/40             |
+| screen    | 0.486 (0.368-0.611) | 0.146 (0.078-0.228) | 0.27                   | 12/40            |
+| other     | 0.760 (0.650-0.872) | 0.331 (0.231-0.439) | 0.00                   | 1/40             |
+
+- The screen's identifiers cut exact WER by 0.26 (95 % CI 0.15-0.38; 22
+  utterances better, 2 worse, 16 the same; Wilcoxon p = 6e-5) and word WER
+  by 0.13 (0.05-0.22, p = 0.002): the prompt also fixes ordinary
+  mishearings of names ("Sergison", "arrest client", "Reproboiled PM").
+  Without it no identifier comes back as written.
+- Another screen's prompt changes nothing measurable (exact +0.02, CI
+  -0.03 to +0.07, p = 0.41): the gain is the right identifiers, not any
+  prompt.
+- Still missed with the prompt: Whisper often keeps the spoken spacing
+  ("call ID", "gpu server 002", "speech started") or glues words
+  ("spawnsession", "LinkMilestonesFiles.md"), and the prompt sometimes
+  holds only a longer chain (`navigator.mediaDevices.getUserMedia` for a
+  spoken "get user media", which got worse). Recall is 0.27, so the
+  conductor's own correction step (specs/Voice-Channel.md, the
+  vocabulary-matching `DomainErrorCorrector`) is still needed after STT.
+- Transcripts are deterministic: 0 of 240 repeats differed, in each of two
+  runs (04:33 and 04:41 EET), which gave the same WER.
+- Latency: **BLOCKED**. m4's 1-minute load was 7.8-20.1 in the exported
+  run's rounds (20-26 in the first run), against the 4.0 threshold, so no
+  round counts. As diagnostics only, the prompt
+  added a median +0.001 s per request (0.239 s without, 0.240 s with; paired
+  Wilcoxon p = 0.38). gpu-server-002 was at load 5-20 of 24 CPUs, GPUs 0 %
+  busy before each round (the bench waits 5 s first, so the GPU sample does
+  not show its own previous requests). WER does not depend on m4's load (the
+  transcripts are the server's, greedy at temperature 0), so it counts.
+
+## Context limit (VMP-M6a, 2026-11-03)
+
+`./run.sh context-limit --contexts 2000,3000,4000,6000,8000 --repeat 3 --export results/2026-11-03-gpu-server-002-context-limit`
+(`context_limit.py`; checked by `check_context_limit.py`). Each trial is a
+session with the conductor's talker instructions plus the bench's screen
+context of that size (the `ctx<N>` variants' text), commit prefill and the
+"question" utterance, then a follow-up session without context ("smalltalk"),
+as the next bench run would be. Results:
+[results/2026-11-03-gpu-server-002-context-limit.md](results/2026-11-03-gpu-server-002-context-limit.md),
+on the talker deploy started 2026-11-03T04:44:32Z (the VMP-M6a fix,
+`../talker/README.md`, "GPU state after out of memory").
+
+| context | KV tokens | answered | CUDA OOM | failure clean | follow-up clean |
+| ------- | --------- | -------- | -------- | ------------- | --------------- |
+| ~2000   | 2828      | 3 of 3   | 0        | –             | 3 of 3          |
+| ~3000   | 3840      | 3 of 3   | 0        | –             | 3 of 3          |
+| ~4000   | 4824      | 3 of 3   | 0        | –             | 3 of 3          |
+| ~6000   | 6966      | 2 of 3   | 1        | 1 of 1        | 3 of 3          |
+| ~8000   | 9116      | 1 of 3   | 2        | 2 of 2        | 3 of 3          |
+
+- **Limit: about 4000 tokens of context** (every repeat answered, one reply
+  9.8 s long). At 6000 and 8000 the prefill now always fits (in VMP-M2 the
+  8000-token prefill ran out of memory in 20 of 20 runs); the reply runs out
+  instead, after 1.76-1.79 s of audio, when the token2wav flow cache is
+  truncated and needs an 804 MiB copy ("Tried to allocate 804.00 MiB", 280-806
+  MiB free). A shorter reply does not reach that step, which is why some
+  6000- and 8000-token replies answered.
+- **Every failure is clean.** The talker reported `gpu_state_released`
+  (1.05-1.37 GB freed in 0.14-0.18 s), GPU memory was back at its idle level
+  (20 908 MiB allocated, to the byte) after the client left, and the
+  follow-up session answered with no `oom_recovery` or `replay`. That holds
+  for all 15 trials, so an over-long context no longer reaches the runs
+  after it.
+- **Validity.** Each trial waited for the bench's guard: the bench lock,
+  the talker free (0 clients before, 1 during), gpu-server-002 within
+  `guard.IdleThreshold` (load 8.7-16.4 of 24, GPUs idle) and GPU 0 holding
+  only the talker's process. m4's load (17.8-63.9) is recorded but not
+  required: what is measured is GPU memory on gpu-server-002, which the
+  conductor host's CPU cannot change (the client only sends a 2.3 s
+  utterance and reads the reply). The first-audio times in the results file
+  (1.5-3.6 s from response.create, which here includes the context's
+  prefill) are diagnostics, not latency results.
+- **Before the fix**, on the old deploy (04:35Z): an 8000-token session
+  failed in its prefill, and the next normal session recovered and replayed
+  (`oom_recovery`, `context_prefill`, `replay`) before answering. A first
+  fix deploy (04:35:52Z, without the token2wav release) answered 3 of 3 at
+  2000-6000 and 0 of 3 at 8000 (prefill OOM, cleanly released), and its
+  idle allocation moved by about 804 MiB between sessions; with that buffer
+  absent one 8000-token session answered. That deploy's run is superseded
+  and not kept.
+
+## Turn end (VMP-M4)
+
+<!-- cspell:ignore slnc -->
+
+When does the user's turn end, and how often does it end too early?
+`turn_bench.py` drives the conductor's own detector (`../conductor/turns.py`:
+Silero VAD, Smart Turn v3 on its worker thread, the gate / veto / off logic)
+in file mode, in real time, over 50 `say` utterances: 36 with one
+mid-sentence pause (`[[slnc N]]`, 300 / 500 / 800 / 1200 ms, nine of each;
+24 after a word that leaves the sentence unfinished, 12 after a clause that
+could be complete), 4 with two pauses and 10 without. Each WAV is labelled
+from its audio (true end of speech, each pause), which must match the
+inserted silences. Configurations: VAD stop 0.2 / 0.4 / 0.6 s × Smart Turn
+off / gate / veto, each run twice. No talker, STT or brain (a turn decision
+depends on none of them). Results:
+[results/2026-11-03-m4-turn-end.md](results/2026-11-03-m4-turn-end.md)
+(`check_turn_results.py` recomputes every number).
+
+```bash
+./run.sh turn-end --repeat 2 --stamp 20261103-m4-turn --any-load --export results/2026-11-03-m4-turn-end   # decisions, any load
+./run.sh turn-end --repeat 1 --stamp 20261103-m4-turn --idle-wait 600 --export results/2026-11-03-m4-turn-end  # latency, idle m4
+python3 check_turn_results.py results/2026-11-03-m4-turn-end.json   # 0 pass, 3 latency still blocked, 1 problems
+```
+
+Metrics. A **false cut-off** is a turn end at a mid-sentence pause that
+stands (off: every VAD pause; gate: a "complete" verdict; veto: a
+provisional end Smart Turn did not retract), over all 44 mid-sentence
+pauses. **Decision latency** runs from the true end of speech to the turn end
+whose reply the user hears (off: the VAD pause; gate: the verdict; veto: the
+VAD pause when confirmed, else the fallback). A **fallback end** is a turn
+that only the 3 s silence fallback ended (Smart Turn said "not done" at the
+true end). A **retraction** (veto) is cancelled before the user could hear
+anything when it lands sooner than the talker's first audible audio (0.61 s
+after `response.create`, VMP-M3).
+
+Validity. Decisions are a function of the audio and the models' outputs:
+every configuration ran twice, and the export records whether the
+decisions were the same in both. Where they were, they count at any m4
+load (the load is recorded per run). Latency depends on m4's CPU (Smart Turn
+runs on it), so it counts only from runs within `guard.IdleThreshold` (m4
+1-min load ≤ 4.0 before and after, memory pressure normal, feed lag ≤ 0.1 s).
+The bench takes the bench lock; without `--any-load` it waits for an idle
+m4 before each run (`--idle-wait`, then exit 3), reruns a run outside the
+threshold up to `--attempts` times (then exit 4; the rejected attempt still
+counts for decisions), and a `--stamp` resume skips accepted runs and
+re-checks them.
+
+Measured on m4, 2026-11-03, 18 runs (one per configuration and repeat;
+m4 1-min load 3.7-9.1, none of the runs within the idle threshold before
+and after, so **every latency below is diagnostic**; the decisions are
+identical in both runs of every configuration, Smart Turn's probabilities
+to the last digit, so they count):
+
+| Configuration | false cut-offs (of 44) | 300 / 500 / 800 / 1200 ms | hesitation / clause | fallback ends (of 50) | latency median / p90 (diagnostic) | retractions mid / end |
+| ------------- | ---------------------- | ------------------------- | ------------------- | --------------------- | --------------------------------- | --------------------- |
+| vad0.2-off    | 44 (100 %)             | 11 / 11 / 11 / 11         | 32/32 / 12/12       | 0                     | 0.20 / 0.24                       | –                     |
+| vad0.2-gate   | 25 (57 %)              | 7 / 7 / 5 / 6             | 14/32 / 11/12       | 6                     | 0.24 / 3.16                       | –                     |
+| vad0.2-veto   | 25 (57 %)              | 7 / 7 / 5 / 6             | 14/32 / 11/12       | 6                     | 0.21 / 3.16                       | 19 / 6                |
+| vad0.4-off    | 36 (82 %)              | 3 / 11 / 11 / 11          | 27/32 / 9/12        | 0                     | 0.40 / 0.44                       | –                     |
+| vad0.4-gate   | 20 (45 %)              | 2 / 6 / 7 / 5             | 11/32 / 9/12        | 2                     | 0.43 / 0.49                       | –                     |
+| vad0.4-veto   | 20 (45 %)              | 2 / 6 / 7 / 5             | 11/32 / 9/12        | 2                     | 0.40 / 0.46                       | 16 / 2                |
+| vad0.6-off    | 26 (59 %)              | 0 / 4 / 11 / 11           | 20/32 / 6/12        | 0                     | 0.62 / 0.66                       | –                     |
+| vad0.6-gate   | 13 (30 %)              | 0 / 0 / 7 / 6             | 7/32 / 6/12         | 3                     | 0.65 / 0.72                       | –                     |
+| vad0.6-veto   | 13 (30 %)              | 0 / 0 / 7 / 6             | 7/32 / 6/12         | 3                     | 0.62 / 0.68                       | 13 / 3                |
+
+- Gate and veto make the same decisions (the same verdicts on the same
+  audio); veto ends the turn at the VAD pause, so its latency is the VAD's
+  plus nothing, gate's the VAD's plus Smart Turn's step: median 33 ms (p90
+  35-36 ms, max 53 ms at load 4-7; inference 32.5 ms of it).
+- Smart Turn v3 calls many of `say`'s mid-sentence pauses complete: at VAD
+  0.2 s, where every pause reaches it, 11 of 12 after a clause, and even 14
+  of 32 after "the", "to" or "on". With 0.6 s
+  of VAD stop the 300 and 500 ms pauses never reach it, so the remaining
+  cut-offs are all at 800 and 1200 ms pauses. Its "not done" at the true end
+  (fallback ends: 2-6 of 50) costs the 3 s fallback. Of the 11 in the gate
+  runs, 7 are utterances whose mid-sentence pause it had rightly held, 2
+  followed a cut-off (the rest of the sentence judged on its own) and 2 had
+  a pause shorter than the VAD's window.
+- Veto retractions all landed 32-37 ms after the provisional end, never
+  later than the talker's first audible audio (0.61 s): no cancelled reply
+  would have been heard. Each costs one started and cancelled talker
+  response: 16 for the 50 utterances at vad0.6, 25 at vad0.2.
+- The event loop's lag while Smart Turn ran: at most 45 ms in one run (load
+  3.7 before, 7.3 after), 2.9-21 ms in the others; the feed lag at most
+  55 ms.
+- Determinism needed a fix. In the first session the gate's probabilities
+  differed between runs by up to 0.003 (no decision changed): the verdict
+  ended the turn when it arrived, and the next turn's pre-speech audio
+  started there, so a slower inference changed Smart Turn's next input. Now
+  the turn ends at the pause it judged (`turns.TurnDetector._end`): the
+  next turn's audio starts at the frame after that pause, whatever the
+  inference took. (The inline gate's started at the pause frame itself; the
+  judged segments of the two are not the same, `../conductor/README.md`
+  "Turn end: gate or veto".) The gate and veto runs were taken again (the
+  first session's are kept apart, not in the export), and one vad0.4
+  decision changed (19 → 20 cut-offs).
+- The gate measured here is not the inline gate VMP-M2 measured. Offline,
+  on the same Silero VAD states and the real model (`gate_compare.py`),
+  dropping only the pause frame from the judged audio flips 7 of 94
+  verdicts at VAD 0.2 s, 7 of 86 at 0.4 s and 4 of 76 at 0.6 s, and the
+  inline gate makes different decisions in 7, 7 and 5 of the 50 utterances.
+  The offline run of the current gate reproduces this export's verdicts
+  (every probability within 5e-7).
+
+No configuration meets the pre-registered bounds (false cut-offs ≤ 10 %,
+fallback ends ≤ 10 %). By the criterion's rule for that case (lowest false
+cut-off rate plus fallback rate, then the lower median latency, compared
+exactly) the choice is **vad0.6-veto**,
+provisional until its latency is measured on an idle m4
+(`../conductor/README.md` "Turn end: gate or veto"). vad0.6-gate has the
+same rate (0.355): veto wins on its 33 ms lower diagnostic latency alone. `say` speech is not
+real speech, and Smart Turn was trained on real speech: these rates hold
+for this synthetic set; how it does on recorded speech is not measured.
+
+## Browser voice (VMP-M7)
+
+`browser_bench.py` (`./run.sh browser`) speaks the bench's single-turn
+utterances (smalltalk, question, long; the same `say -o` WAVs) into a web
+voice mode through the browser voice-dialogue backend
+(`electron-app/src/main/browser-automation/voice/`), one Chromium launch per
+run (`electron-app/scripts/browser-voice-turn.ts`). The page's microphone is
+Chromium's fake capture device playing the WAV
+(`--use-file-for-fake-audio-capture=<wav>%noloop`, after 1.5 s of silence);
+the reply is recorded inside the page by an audio tap (Web Audio, media
+elements, WebRTC remote streams), and the browser runs with `--mute-audio
+--disable-audio-output`, so nothing reaches the speakers. Every run checks
+that the microphone was the fake device and that no process of the browser
+ran CoreAudio input or output (per process, CoreAudio process objects), and
+rejects it otherwise.
+
+Stages, from the true end of speech (the onset of the speech the page
+received plus its length in the file), with the conductor's "audible" rule
+(20 ms windows above RMS 300): first audible reply, last audible reply, last
+audible microphone window (a cross-check), and the transcripts the page
+shows.
+
+```bash
+./run.sh browser --service local-test --repeat 3 --stamp S --export results/<date>-m4-browser-local
+./run.sh browser --service grok --browser-profile default --repeat 3 --stamp S \
+    --export results/<date>-m4-browser-grok        # a provider: a measurement (idle m4)
+./run.sh browser --service grok --browser-profile default --any-load --repeat 3 --stamp S \
+    --export results/<date>-m4-browser-grok        # diagnostic: any load, not a latency result
+python3 check_browser_results.py results/<stem>.json
+```
+
+`--service local-test` is a **functional** run against the local voice test
+page (it replies 0.6 s after the user stops plus a 0.3 s delay), not a
+measurement, so it neither waits for an idle host nor takes the bench lock;
+the load is recorded anyway. A provider run is a measurement: bench lock,
+guard.IdleThreshold on m4 before and after each run; with `--any-load` it is
+**diagnostic** (bench lock, load recorded, never a reason to reject; the
+export says it is not a latency measurement). A provider run uses the managed
+Agent Browser Profile `ah ask --browser-profile NAME` uses
+(`--browser-profile NAME`; always on a temporary copy) or `--profile-dir DIR`;
+the driver checks the page's login first and never starts voice mode on a
+signed-out page (a run without `login: authenticated` does not count).
+
+Functional run on m4, 2026-11-03 (load 116–180, other sessions' builds):
+[results/2026-11-03-m4-browser-local.md](results/2026-11-03-m4-browser-local.md)
+and its `.json`. All 9 runs accepted; end of speech → first audible reply
+0.88–0.96 s: the page's own 0.6 s silence and 0.3 s delay, counted from
+where its VAD (a higher threshold than the bench's) last heard speech, plus
+its reply's leading silence, as designed; the captured reply matches the page's reply file
+(spectrogram correlation 0.95–0.98).
+
+Grok, diagnostic, on m4, 2026-11-03 (load 8.3–33.5, other sessions' builds;
+headless; managed profile `default`, a copy of the session store `ah ask`'s
+engine uses):
+[results/2026-11-03-m4-browser-grok.md](results/2026-11-03-m4-browser-grok.md)
+and its `.json`. All 9 runs accepted (signed in, fake microphone, no browser
+CoreAudio IO). End of speech → first audible reply, **diagnostic only** (m4
+was above the 4.0 idle threshold): smalltalk 1.28–1.44 s (median 1.34),
+question 1.38–1.66 s (1.46), long 1.28–1.62 s (1.54). Grok plays a short
+chime when voice mode opens (before the speech; not counted). The latency
+result waits for an idle m4. ChatGPT and Gemini were not run: ChatGPT shows
+the voice browser a bot-challenge page headless and its sign-in page headed,
+and Gemini shows Google's consent gate, which the voice path does not answer
+(VMP-M7).
+
+## Next
+
+1. Done on m4 (above): on an idle conductor host the talker is the wait.
+   Keep contexts ≤ 4000 tokens: the talker answers up to about 4000 and its
+   failures above that are now clean, so they no longer reach later runs
+   (VMP-M6a, "Context limit" above).
+2. Done in VMP-M3 (below): the talker trims its replies' leading silence and
+   starts speaking sooner (shorter first audio chunks).
+3. Done in VMP-M4 (above, "Turn end"): Smart Turn runs on a worker thread
+   off the event loop, as a gate or a veto. Still open: its latency on an
+   idle m4, and a turn-end model that does better than Smart Turn v3 on
+   mid-sentence pauses.
+4. Done in VMP-M5 (above): the brain gets the stable partial at once, and
+   `/v1/brain/events` amends or cancels the request in flight when the final
+   transcript differs. Still open: the measurement on an idle m4, and a fast
+   first stage (a quick LLM that decides "work or nothing" in < 1 s before
+   the agent runs).
+5. Done in VMP-M6 (conductor `--screen`): screen context goes to the talker
+   as mid-session items while the user is silent and the talker idle, not in
+   the instructions; the identifiers go to STT as its prompt (above).

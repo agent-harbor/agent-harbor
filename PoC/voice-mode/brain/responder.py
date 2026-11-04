@@ -15,6 +15,11 @@ Backends (`--responder`):
   openai:<model>[@<base>]   any OpenAI-compatible chat API, OPENAI_API_KEY
                             (e.g. openai:gemini-2.5-flash@https://generativelanguage.googleapis.com/v1beta/openai
                              with OPENAI_API_KEY set to a Gemini key)
+  <preset>                  a named fleet endpoint from PRESETS:
+    gpu-server-001          llama.cpp `local-default` on gpu-server-001 :8080, no API key
+    llm-proxy               the same model through the fleet's LLM proxy on macbook-2012
+                            :18081, which balances its backends; no API key (sends
+                            LLM_PROXY_API_KEY as a bearer token only when it is set)
 """
 
 import json
@@ -25,6 +30,34 @@ import urllib.request
 
 DEFAULT_LOCAL = "mlx-community/Qwen3-4B-Instruct-2507-4bit"
 DEFAULT_ANTHROPIC = "claude-haiku-4-5"
+
+# Named OpenAI-compatible fleet endpoints: name -> (model, base URL, the
+# environment variable holding the API key or None when the server takes
+# none, whether that key is required, extra request fields). Hosts are
+# reached by their home.arpa names: the .local (mDNS) names also resolve to
+# a link-local IPv6 address first, which costs about 1 s per connection
+# (speech/README.md).
+#
+# local-default is a hybrid thinking model (Qwen3.6-35B-A3B on 2026-11-02)
+# that thinks first by default, streaming only reasoning_content for a second
+# or more. The live responder must start speaking at once, so thinking is
+# turned off through the chat template, as llama.cpp's server accepts
+# (chat_template_kwargs, tools/server/README.md in ggml-org/llama.cpp).
+NO_THINKING = {"chat_template_kwargs": {"enable_thinking": False}}
+PRESETS = {
+    # llama.cpp's server: OpenAI-compatible, model alias local-default.
+    "gpu-server-001": ("local-default", "http://gpu-server-001.home.arpa:8080/v1", None, False, NO_THINKING),
+    # llm-api-proxy (llm-api-proxy.service on macbook-2012): a health-aware
+    # balancer in front of gpu-server-001 :8080/:8000 and m3 :8080. It does
+    # not authenticate its clients: requests with no Authorization header, or
+    # any bearer, are served (checked 2026-11-02). Its unit's --api-key is the
+    # key it sends to its upstream provider (crates/llm-api-proxy/src/main.rs,
+    # "API key for the target provider"), not a client key. LLM_PROXY_API_KEY
+    # is optional and sent as a bearer only when set, so the preset keeps
+    # working if the proxy starts enforcing client auth.
+    "llm-proxy": ("local-default", "http://macbook-2012.home.arpa:18081/v1", "LLM_PROXY_API_KEY", False,
+                  NO_THINKING),
+}
 
 ROUTE = "Route:"  # every reply begins with it; local and Anthropic models get it pre-filled
 
@@ -158,22 +191,30 @@ class AnthropicResponder:
 
 
 class OpenAIResponder:
-    def __init__(self, model, base_url):
+    def __init__(self, model, base_url, key_env="OPENAI_API_KEY", key_required=True, extra=None):
+        """`key_env` names the environment variable with the API key; None
+        for a server without authentication (llama.cpp on the fleet). When
+        `key_required` is false the key is sent as a bearer only if the
+        variable is set (the fleet's LLM proxy). `extra` holds further
+        request fields, merged into every request."""
         self.model_id = model
+        self.extra = dict(extra or {})
         self.base_url = base_url.rstrip("/")
-        self.key = os.environ.get("OPENAI_API_KEY")
-        if not self.key:
-            raise SystemExit("--responder openai needs OPENAI_API_KEY in the environment")
+        self.key = os.environ.get(key_env) if key_env else None
+        if key_env and key_required and not self.key:
+            raise SystemExit(f"responder {self.base_url} needs {key_env} in the environment")
 
     # OpenAI-compatible APIs cannot pre-fill; the model writes the route line.
     prefills = False
 
     def stream(self, system, messages, max_tokens=160, prefill=""):
         body = {"model": self.model_id, "max_tokens": max_tokens, "stream": True, "temperature": 0.3,
-                "messages": [{"role": "system", "content": system}] + messages}
+                "messages": [{"role": "system", "content": system}] + messages, **self.extra}
+        headers = {"content-type": "application/json"}
+        if self.key:
+            headers["authorization"] = f"Bearer {self.key}"
         request = urllib.request.Request(
-            f"{self.base_url}/chat/completions", data=json.dumps(body).encode(),
-            headers={"authorization": f"Bearer {self.key}", "content-type": "application/json"})
+            f"{self.base_url}/chat/completions", data=json.dumps(body).encode(), headers=headers)
         for data in _sse_lines(request):
             if data == "[DONE]":
                 return
@@ -183,6 +224,9 @@ class OpenAIResponder:
 
 
 def make_responder(spec):
+    if spec in PRESETS:
+        model, base, key_env, key_required, extra = PRESETS[spec]
+        return OpenAIResponder(model, base, key_env, key_required, extra)
     kind, _, rest = spec.partition(":")
     if kind == "local":
         return LocalResponder(rest or DEFAULT_LOCAL)
@@ -191,7 +235,8 @@ def make_responder(spec):
     if kind == "openai":
         model, _, base = rest.partition("@")
         return OpenAIResponder(model, base or "https://api.openai.com/v1")
-    raise SystemExit(f"unknown responder {spec!r}: use local[:model], anthropic[:model] or openai:model[@base]")
+    raise SystemExit(f"unknown responder {spec!r}: use local[:model], anthropic[:model], openai:model[@base] "
+                     f"or one of {', '.join(PRESETS)}")
 
 
 def split_decision(chunks):

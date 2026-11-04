@@ -183,6 +183,10 @@ pub(crate) fn hosted_task_session(
     agent.count = 1;
     let status = SessionStatus::Queued;
     InternalSession {
+        extras_request: crate::models::StoredExtrasRequest::from_task_request(
+            request.extras.as_ref(),
+        ),
+        provisioned_workspace_cleanup: None,
         session: Session {
             id: session_id.clone(),
             org_id: request.org_id.clone(),
@@ -207,6 +211,8 @@ pub(crate) fn hosted_task_session(
                 mount_path: request.workspace_path.clone().unwrap_or_else(|| ".".to_string()),
                 host: None,
                 devcontainer_details: None,
+
+                bound_clone: None,
             },
             vcs: VcsInfo {
                 repo_url: request.repo.url.as_ref().and_then(|url| redact_remote_url(url.as_str())),
@@ -231,12 +237,15 @@ pub(crate) fn hosted_task_session(
             starting_point_fallback_reason: None,
             head_snapshot: None,
             activity: Default::default(),
+            description: None,
+            withheld: Vec::new(),
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{session_id}"),
                 events: format!("/api/v1/sessions/{session_id}/events"),
                 logs: format!("/api/v1/sessions/{session_id}/logs"),
             },
             priority,
+            allowed_tools: request.allowed_tools.clone(),
         },
         logs: Vec::new(),
         events: vec![SessionEvent::status(status, now.timestamp_millis() as u64)],
@@ -518,6 +527,10 @@ async fn create_executor_startup_anchor_session(
     labels.insert("sdk.role".to_string(), "startup".to_string());
 
     let internal_session = InternalSession {
+        extras_request: crate::models::StoredExtrasRequest::from_task_request(
+            request.extras.as_ref(),
+        ),
+        provisioned_workspace_cleanup: None,
         session: Session {
             id: session_id.clone(),
             org_id: request.org_id.clone(),
@@ -542,6 +555,8 @@ async fn create_executor_startup_anchor_session(
                 mount_path: workspace_path,
                 host: None,
                 devcontainer_details: None,
+
+                bound_clone: None,
             },
             vcs: VcsInfo {
                 repo_url: request.repo.url.as_ref().and_then(|url| redact_remote_url(url.as_str())),
@@ -564,12 +579,15 @@ async fn create_executor_startup_anchor_session(
             starting_point_fallback_reason: None,
             head_snapshot: None,
             activity: Default::default(),
+            description: None,
+            withheld: Vec::new(),
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{}", session_id),
                 events: format!("/api/v1/sessions/{}/events", session_id),
                 logs: format!("/api/v1/sessions/{}/logs", session_id),
             },
             priority,
+            allowed_tools: request.allowed_tools.clone(),
         },
         logs: vec![],
         events: vec![status_event],
@@ -880,6 +898,91 @@ fn validate_sub_session_launch(
     envelope.validate().map_err(ServerError::BadRequest)
 }
 
+/// Refuse a tool allow-list the launch could not enforce
+/// (`CreateTaskRequest::allowed_tools`, `specs/REST-Service/API.md` §
+/// "Per-task tool allow-list").
+///
+/// Every agent the task names must have a launcher that maps the list
+/// (`AgentSoftware::supports_tool_allow_list`), and the task must name one:
+/// an empty `agents` list is resolved later to defaults this check cannot
+/// see. A blank entry is refused too. Refusing here, before any row exists,
+/// is what keeps a list from being accepted and then ignored, which would run
+/// the agent with every tool of its CLI.
+pub(crate) fn validate_allowed_tools(
+    request: &CreateTaskRequest,
+    placed_on_executor: bool,
+) -> ServerResult<()> {
+    let Some(tools) = &request.allowed_tools else {
+        return Ok(());
+    };
+    // Only this server's own native launch carries the list to the agent
+    // (`executor::allowed_tools_cli_args`). A session placed on an enrolled
+    // executor is launched there from `PullRpcRequest::ExecuteAgent`, which
+    // has no field for it, and an orchestrated engine (`agent-harbor`,
+    // `manager-harness`) starts its sub-sessions itself; either would run the
+    // agent with every tool, so both are refused until they carry the list.
+    if placed_on_executor {
+        return Err(ServerError::BadRequest(
+            "allowedTools is not supported for a session placed on an enrolled executor: the \
+             executor's launch does not carry it yet, and the agent would run with every tool"
+                .into(),
+        ));
+    }
+    let engine = request.task_executor.as_ref().map(|te| te.engine);
+    if engine.is_some_and(|engine| engine != TaskExecutorEngineConfig::Native) {
+        return Err(ServerError::BadRequest(
+            "allowedTools is supported only for task_executor.engine 'native': an orchestrated \
+             task's sub-sessions do not carry it, and their agents would run with every tool"
+                .into(),
+        ));
+    }
+    if let Some(blank) = tools.iter().find(|tool| tool.trim().is_empty()) {
+        return Err(ServerError::BadRequest(format!(
+            "allowedTools entries must be non-empty tool names (got {blank:?})"
+        )));
+    }
+    if request.agents.is_empty() {
+        return Err(ServerError::BadRequest(
+            "allowedTools needs an explicit agent in agents[] whose launcher enforces it".into(),
+        ));
+    }
+    if let Some(agent) = request
+        .agents
+        .iter()
+        .find(|agent| !agent.agent.software.supports_tool_allow_list())
+    {
+        return Err(ServerError::BadRequest(format!(
+            "allowedTools is not supported for agent '{}': its launcher cannot enforce a tool \
+             allow-list",
+            agent.agent.software.cli_arg()
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse a sandbox posture the launch could not enforce: a read-only
+/// workspace for an agent launched as `ah acp client`, whose flags carry no
+/// sandbox posture (`executor::sandbox_posture_cli_args`). Accepting it would
+/// run the agent with a writable workspace the task asked to be read-only.
+pub(crate) fn validate_sandbox_posture(request: &CreateTaskRequest) -> ServerResult<()> {
+    let read_only_workspace = request
+        .sandbox
+        .as_ref()
+        .is_some_and(|sandbox| sandbox.read_only_workspace == Some(true));
+    if !read_only_workspace {
+        return Ok(());
+    }
+    if let Some(agent) = request.agents.iter().find(|agent| {
+        agent.acp_stdio_launch_command.is_some() || agent.agent.software == AgentSoftware::Acp
+    }) {
+        return Err(ServerError::BadRequest(format!(
+            "sandbox.read-only-workspace is not supported for agent '{}' launched over ACP",
+            agent.agent.software.cli_arg()
+        )));
+    }
+    Ok(())
+}
+
 /// Create a new task and spawn session(s)
 ///
 /// POST /api/v1/tasks
@@ -928,6 +1031,67 @@ pub async fn create_task(
     Ok((status, Json(response)))
 }
 
+/// Give a task that names no repository, no working directory and no
+/// starting point a scratch workspace (Self-Hosted-Fleet M14,
+/// [`ah_core::scratch_workspace`]): `<scratch root>/<task id>`, created now,
+/// run in place (there is nothing to isolate it from). A task that names any
+/// of them is left as it is.
+fn allocate_scratch_workspace(request: &mut CreateTaskRequest, task_id: &str) -> ServerResult<()> {
+    let names_workspace =
+        request.workspace_path.as_deref().is_some_and(|path| !path.trim().is_empty());
+    if names_workspace || request.repo.url.is_some() || request.from_snapshot.is_some() {
+        return Ok(());
+    }
+    let root = ah_core::scratch_workspace::scratch_workspaces_root();
+    let path =
+        ah_core::scratch_workspace::create_scratch_workspace(&root, task_id).map_err(|error| {
+            ServerError::Internal(format!(
+                "could not create a scratch workspace for task {task_id} under {}: {error}",
+                root.display()
+            ))
+        })?;
+    tracing::info!(
+        task_id,
+        workspace = %path.display(),
+        "the task names no repository; it runs in a scratch workspace"
+    );
+    request.workspace_path = Some(path.to_string_lossy().into_owned());
+    request.working_copy_mode = Some("in_place".to_string());
+    Ok(())
+}
+
+/// Create `request` on the connected server `server` through the daemon's
+/// connection to it (Self-Hosted-Fleet M14, [`crate::fleet_upstream`]).
+///
+/// The label naming the server is removed first, so the server sees the task
+/// exactly as a client of its own would send it; the executor label and
+/// `requires` stay, and that server places the task (§3.4). A server with no
+/// connections refuses the task instead of running it here while the caller
+/// believes it runs there.
+async fn create_task_on_connected_server(
+    state: &AppState,
+    server: &str,
+    mut request: CreateTaskRequest,
+) -> ServerResult<(StatusCode, CreateTaskResponse)> {
+    let Some(upstream) = state.config.fleet_upstream.get() else {
+        return Err(ServerError::BadRequest(format!(
+            "this task names the connected server '{server}' ({}), but this server holds no \
+             connections to other servers; send the task to the local daemon that has \
+             '{server}' in its catalog, or to that server directly",
+            ah_rest_api_contract::TASK_SERVER_LABEL
+        )));
+    };
+    request.labels.remove(ah_rest_api_contract::TASK_SERVER_LABEL);
+    let response = upstream.create_task(server, &request).await?;
+    tracing::info!(
+        server,
+        task_id = %response.task_id,
+        sessions = ?response.session_ids,
+        "created a task on a connected server"
+    );
+    Ok((StatusCode::CREATED, response))
+}
+
 /// The `Idempotency-Key` header of a launch (`specs/REST-Service/API.md`
 /// § "API Conventions"): a retry with the same key and request returns the
 /// original task, created under the contract it was admitted with.
@@ -973,6 +1137,7 @@ async fn existing_task_response(
         phase: None,
         executive_summary: None,
         elapsed_ms: None,
+        origins: Vec::new(),
     })
 }
 
@@ -1018,6 +1183,13 @@ pub(crate) async fn create_task_from_body(
         tracing::error!(error = %e, body_len = body_bytes.len(), "Failed to deserialize CreateTaskRequest");
         ServerError::BadRequest(format!("Invalid request body: {e}"))
     })?;
+    // Self-Hosted-Fleet M14: a task whose labels name a connected server is
+    // created THERE, through this daemon's connection, before anything is
+    // admitted or prepared here; its placement is that server's decision.
+    if let Some(server) = crate::fleet_upstream::requested_server(&request.labels) {
+        let server = server.to_string();
+        return create_task_on_connected_server(&state, &server, request).await;
+    }
     reject_tenant_supplied_acp_launch_commands(&request, state.config.deployment_mode)?;
     validate_sub_session_launch(&request, state.config.deployment_mode)?;
 
@@ -1303,6 +1475,8 @@ pub(crate) async fn create_task_from_body(
         })?;
         request.sandbox = Some(sandbox);
     }
+    validate_allowed_tools(&request, hosted_byo_request)?;
+    validate_sandbox_posture(&request)?;
     // Determine the execution mode before any task side effects. Foreground
     // agent executors use `workspace_path` as their working directory; falling
     // back to the server process cwd would expose daemon-local files to tenant
@@ -1573,6 +1747,16 @@ pub(crate) async fn create_task_from_body(
     let active_team = team_ctx.team().cloned();
     let task_store_db =
         TaskStore::for_database(state.db.as_ref(), &tenant_ctx).with_team(active_team.clone());
+    // Self-Hosted-Fleet M14: a native task this server runs itself that names
+    // no repository, no working directory and no starting point gets a scratch
+    // workspace of its own instead of a placeholder path that does not exist.
+    // A placed task is left alone: its executor creates one on its own disk.
+    if session_execution == crate::hosted_placement::SessionExecution::Local
+        && executor_engine == TaskExecutorEngineConfig::Native
+        && hosted_byo_executor_id.is_none()
+    {
+        allocate_scratch_workspace(&mut request, &task_id)?;
+    }
     let workspace_path = request
         .workspace_path
         .clone()
@@ -2215,17 +2399,10 @@ pub(crate) async fn create_task_from_body(
         }
     };
 
-    // EX13/EX14: stash the structured `ExtrasRequest` for each created session so
-    // the executor CONSUMES it (resolve + per-task option threading + per-role
-    // materialization) when it provisions the workspace. The request is not
-    // persisted with the session row, so this in-process registry bridges the
-    // create-task handler and the async executor pickup. A default (empty) request
-    // registers nothing.
-    if let Some(extras) = request.extras.clone() {
-        for session_id in &session_ids {
-            crate::extras_consume::register_task_extras(session_id, extras.clone());
-        }
-    }
+    // EX13/EX14: the structured `ExtrasRequest` is stored with each created
+    // session (`InternalSession::extras_request`, set by the session store from
+    // the request), and the executor consumes it from there on every launch of
+    // the session, a relaunch included.
 
     // Create database records for each session:
     // - SessionRecord: Needed for FK constraint on TaskLaunchParamsRecord
@@ -2439,6 +2616,7 @@ pub(crate) async fn create_task_from_body(
             phase: None,
             executive_summary: None,
             elapsed_ms: None,
+            origins: Vec::new(),
         },
     ))
 }
@@ -5495,6 +5673,92 @@ mod tests {
             acp_stdio_launch_command: None,
             tier: None,
         }
+    }
+
+    /// `allowedTools` is accepted only for agents whose launcher enforces it,
+    /// only with an explicit agent, and only with non-blank entries; a task
+    /// without it is untouched (`validate_allowed_tools`).
+    #[test]
+    fn allowed_tools_are_refused_where_the_launch_could_not_enforce_them() {
+        let mut request = minimal_create_task_request();
+        assert!(
+            validate_allowed_tools(&request, false).is_ok(),
+            "no list, nothing to refuse"
+        );
+
+        request.allowed_tools = Some(vec!["Read".to_string()]);
+        let refused = validate_allowed_tools(&request, false).expect_err("no agent named");
+        assert!(refused.to_string().contains("explicit agent"), "{refused}");
+
+        request.agents = vec![test_agent_choice(AgentSoftware::Claude)];
+        assert!(
+            validate_allowed_tools(&request, false).is_ok(),
+            "claude enforces the list"
+        );
+
+        request.agents.push(test_agent_choice(AgentSoftware::Codex));
+        let refused =
+            validate_allowed_tools(&request, false).expect_err("codex does not enforce it");
+        assert!(refused.to_string().contains("'codex'"), "{refused}");
+
+        request.agents = vec![test_agent_choice(AgentSoftware::Claude)];
+        request.allowed_tools = Some(vec!["Read".to_string(), "  ".to_string()]);
+        assert!(
+            validate_allowed_tools(&request, false).is_err(),
+            "a blank entry is refused"
+        );
+
+        request.allowed_tools = Some(Vec::new());
+        assert!(
+            validate_allowed_tools(&request, false).is_ok(),
+            "an empty list is a list: no tools"
+        );
+
+        // A session placed on an enrolled executor, and an orchestrated
+        // engine's sub-sessions, would launch without the list: refused.
+        request.allowed_tools = Some(vec!["Read".to_string()]);
+        let refused =
+            validate_allowed_tools(&request, true).expect_err("placed on an enrolled executor");
+        assert!(
+            refused.to_string().contains("enrolled executor"),
+            "{refused}"
+        );
+        for engine in [
+            TaskExecutorEngineConfig::AgentHarbor,
+            TaskExecutorEngineConfig::ManagerHarness,
+        ] {
+            request.task_executor = Some(ah_rest_api_contract::TaskExecutorRequest {
+                engine,
+                nodejs_interpreter: None,
+            });
+            let refused = validate_allowed_tools(&request, false).expect_err("orchestrated engine");
+            assert!(refused.to_string().contains("engine 'native'"), "{refused}");
+        }
+        request.task_executor = Some(ah_rest_api_contract::TaskExecutorRequest::native());
+        assert!(
+            validate_allowed_tools(&request, false).is_ok(),
+            "an explicit native engine"
+        );
+    }
+
+    /// A read-only workspace is refused for an agent launched over ACP, whose
+    /// launcher carries no sandbox posture.
+    #[test]
+    fn a_read_only_workspace_is_refused_for_an_acp_launch() {
+        let mut request = minimal_create_task_request();
+        request.agents = vec![test_agent_choice(AgentSoftware::Claude)];
+        request.sandbox = Some(ah_rest_api_contract::SandboxConfig {
+            read_only_workspace: Some(true),
+            ..Default::default()
+        });
+        assert!(validate_sandbox_posture(&request).is_ok());
+        request.agents = vec![test_agent_choice(AgentSoftware::Acp)];
+        assert!(validate_sandbox_posture(&request).is_err());
+        request.sandbox.as_mut().expect("sandbox").read_only_workspace = None;
+        assert!(
+            validate_sandbox_posture(&request).is_ok(),
+            "nothing to enforce"
+        );
     }
 
     fn write_matching_task_config(

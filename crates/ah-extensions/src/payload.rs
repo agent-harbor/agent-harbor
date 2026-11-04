@@ -479,6 +479,11 @@ impl PayloadSnapshot {
         declarations.extend(manifest.readme.as_deref());
         declarations.extend(manifest.ui_plugins.iter().map(|p| p.path.as_str()));
         declarations.extend(manifest.active_proxy_plugins.iter().map(|p| p.manifest.as_str()));
+        // `[[prompt_fragments]]`: a fragment file inside the payload and a
+        // prompt program are payload files like a skill (an `ah-lib://` or
+        // `ah-db://` fragment is resolved at assembly, not captured here).
+        declarations.extend(manifest.prompt_fragments.iter().filter_map(|f| f.payload_path()));
+        declarations.extend(manifest.prompt_fragments.iter().filter_map(|f| f.program.as_deref()));
         // Bound manifest-only work before reading any declared path. A large
         // list must not defer its limit until filesystem capture begins.
         ensure!(
@@ -504,6 +509,33 @@ impl PayloadSnapshot {
             .chain(manifest.readme.as_deref())
         {
             capture.file(root, path)?;
+        }
+        // Fragment text is not an ah-lib prompt asset: an include marker in a
+        // fragment file is refused here, at install-time validation
+        // (`specs/Extensions.md` § "`[[prompt_fragments]]`"), and fragment text
+        // must be UTF-8 because it is prompt text.
+        for fragment in &manifest.prompt_fragments {
+            if let Some(path) = fragment.payload_path() {
+                capture.file(root, path)?;
+                let text = std::str::from_utf8(&capture.files[path]).map_err(|_| {
+                    crate::ExtraError::Validation(format!(
+                        "extra '{}': prompt fragment '{}' file '{path}' is not UTF-8 text",
+                        manifest.name, fragment.id
+                    ))
+                })?;
+                if text.contains(crate::schema::AH_LIB_INCLUDE_MARKER) {
+                    return Err(crate::ExtraError::Validation(format!(
+                        "extra '{}': prompt fragment '{}' file '{path}' contains an \
+                         `<!-- ah-lib:include … -->` marker; include markers are an ah-lib \
+                         prompt-asset mechanism and are not expanded in fragment text",
+                        manifest.name, fragment.id
+                    ))
+                    .into());
+                }
+            }
+            if let Some(program) = fragment.program.as_deref() {
+                capture.file(root, program)?;
+            }
         }
         for plugin in &manifest.ui_plugins {
             let (parent, name) = parent_dir(root, &plugin.path, false)?;
@@ -535,7 +567,11 @@ impl PayloadSnapshot {
             );
         }
         let mut active_proxy_inspection = Vec::new();
-        let mut active_executables = BTreeSet::new();
+        // Executables the payload must carry with execution intent: Active
+        // Proxy entrypoints (below) and prompt programs, which run under the
+        // workflow-command contract by being executed directly.
+        let mut active_executables: BTreeSet<String> =
+            manifest.prompt_fragments.iter().filter_map(|f| f.program.clone()).collect();
         for part in &manifest.active_proxy_plugins {
             capture.file(root, &part.manifest)?;
             let bytes = &capture.files[&part.manifest];
@@ -592,6 +628,7 @@ impl PayloadSnapshot {
         if !manifest.ui_plugins.is_empty()
             || !manifest.active_proxy_plugins.is_empty()
             || manifest.readme.is_some()
+            || !active_executables.is_empty()
         {
             capture.executables = PortableMetadata::resolve(root, &capture, &active_executables)?;
             // Dedicated entrypoints declare portable execution intent even when

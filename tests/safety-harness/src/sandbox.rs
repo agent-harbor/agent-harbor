@@ -255,8 +255,10 @@ pub(crate) fn run_bounded_adopting(
         }
         if Instant::now() >= deadline {
             timed_out = true;
-            // The sandbox's PID 1 is a child of the helper; killing the
-            // helper tears the PID namespace down with it.
+            // The sandbox's PID 1 is the helper's grandchild, behind the
+            // setup helper; both carry a parent-death signal (sbx-helper's
+            // launcher lifecycle), so killing the helper tears the PID
+            // namespace down with it.
             let _ = child.kill();
             break child.wait().ok();
         }

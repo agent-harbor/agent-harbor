@@ -14,9 +14,14 @@
 //! hard bounds is rejected before any child starts.
 //!
 //! Every knob is declared once in [`Knob`]'s table (key, default, hard floor,
-//! hard ceiling, tightening direction, requestability), so the schema, the
-//! defaults, the bounds and the merge cannot drift apart. The table is
-//! rendered in `specs/Plugin-Framework.md` §"Trusted `[plugin-host]` policy".
+//! hard ceiling, tightening direction, requestability, description), which
+//! lives with the other configuration sections in
+//! [`ah_config_types::plugin_host`] — so the configuration schema
+//! (`config_core::SchemaRoot`, `specs/config.schema.expected.json`), the
+//! defaults, the bounds and the merge cannot drift apart. This module
+//! re-exports it. The table is rendered in `specs/Plugin-Framework.md`
+//! §"Trusted `[plugin-host]` policy"; [`crate::config`] loads the table from
+//! the layered configuration, from trusted scopes only.
 //!
 //! ```toml
 //! [plugin-host]
@@ -29,178 +34,8 @@
 use std::fmt;
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
-
-/// Which direction makes a knob stricter for the plugin.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Tighter {
-    /// A smaller value is stricter (ceilings, budgets, deadlines).
-    Lower,
-    /// A larger value is stricter (restart delays, crash window, recovery).
-    Higher,
-}
-
-macro_rules! knobs {
-    ($(
-        $(#[$meta:meta])*
-        $variant:ident => $field:ident, $key:literal, default $default:expr,
-        floor $floor:expr, ceiling $ceiling:expr, $tighter:ident, requestable $req:literal;
-    )+) => {
-        /// One policy knob. The table this enum is generated from is the single
-        /// source of truth for the schema key, default, hard floor/ceiling,
-        /// tightening direction and whether a manifest may request it.
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub enum Knob {
-            $( $(#[$meta])* $variant, )+
-        }
-
-        impl Knob {
-            /// Every knob, in declaration order.
-            pub const ALL: &'static [Knob] = &[ $( Knob::$variant, )+ ];
-
-            /// The `[plugin-host]` key (kebab-case).
-            pub const fn key(self) -> &'static str {
-                match self { $( Knob::$variant => $key, )+ }
-            }
-
-            /// The documented default when the trusted policy omits the key.
-            pub const fn default_value(self) -> u64 {
-                match self { $( Knob::$variant => $default, )+ }
-            }
-
-            /// The hard minimum any policy or request may use.
-            pub const fn floor(self) -> u64 {
-                match self { $( Knob::$variant => $floor, )+ }
-            }
-
-            /// The hard maximum any policy or request may use.
-            pub const fn ceiling(self) -> u64 {
-                match self { $( Knob::$variant => $ceiling, )+ }
-            }
-
-            /// Which direction is stricter for the plugin.
-            pub const fn tighter(self) -> Tighter {
-                match self { $( Knob::$variant => Tighter::$tighter, )+ }
-            }
-
-            /// Whether a plugin manifest may request (tighten) this knob.
-            pub const fn requestable(self) -> bool {
-                match self { $( Knob::$variant => $req, )+ }
-            }
-
-            const fn index(self) -> usize {
-                self as usize
-            }
-        }
-
-        /// The raw, deny-unknown-fields `[plugin-host]` table. Every key is
-        /// optional; omitted keys take [`Knob::default_value`]. The same shape
-        /// is used for a manifest's limit *requests*, which may only tighten.
-        #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-        #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-        pub struct PluginHostPolicyConfig {
-            $(
-                $(#[$meta])*
-                #[serde(default, skip_serializing_if = "Option::is_none")]
-                pub $field: Option<u64>,
-            )+
-        }
-
-        impl PluginHostPolicyConfig {
-            /// The value set for `knob`, if any.
-            pub fn get(&self, knob: Knob) -> Option<u64> {
-                match knob { $( Knob::$variant => self.$field, )+ }
-            }
-
-            /// Set (or clear) the value for `knob`.
-            pub fn set(&mut self, knob: Knob, value: Option<u64>) -> &mut Self {
-                match knob { $( Knob::$variant => self.$field = value, )+ }
-                self
-            }
-        }
-    };
-}
-
-const KIB: u64 = 1024;
-const MIB: u64 = 1024 * KIB;
-const GIB: u64 = 1024 * MIB;
-const SECOND_MS: u64 = 1000;
-const MINUTE_MS: u64 = 60 * SECOND_MS;
-const HOUR_MS: u64 = 60 * MINUTE_MS;
-const DAY_MS: u64 = 24 * HOUR_MS;
-
-knobs! {
-    /// First restart delay after a crash; doubles per consecutive restart.
-    RestartInitialDelayMs => restart_initial_delay_ms, "restart-initial-delay-ms",
-        default 250, floor 10, ceiling MINUTE_MS, Higher, requestable true;
-    /// Cap on the exponential restart delay; also the open-circuit cool-down
-    /// before a half-open probe child is started.
-    RestartMaxDelayMs => restart_max_delay_ms, "restart-max-delay-ms",
-        default 30 * SECOND_MS, floor 10, ceiling HOUR_MS, Higher, requestable true;
-    /// Downward jitter applied to every delay, as a percentage of it.
-    RestartJitterPercent => restart_jitter_percent, "restart-jitter-percent",
-        default 20, floor 0, ceiling 100, Higher, requestable false;
-    /// Sliding window in which crashes are counted toward `max-crashes`.
-    CrashWindowMs => crash_window_ms, "crash-window-ms",
-        default MINUTE_MS, floor 100, ceiling DAY_MS, Higher, requestable true;
-    /// Crashes within `crash-window-ms` that open the circuit and emit the
-    /// persistent crash-loop transition.
-    MaxCrashes => max_crashes, "max-crashes",
-        default 5, floor 1, ceiling 1000, Lower, requestable true;
-    /// Restarts allowed in one crash episode; exhaustion halts the child until
-    /// an explicit reset.
-    RestartBudget => restart_budget, "restart-budget",
-        default 20, floor 0, ceiling 10_000, Lower, requestable true;
-    /// Continuous ready time that ends a crash episode and clears a persistent
-    /// condition.
-    StableRecoveryMs => stable_recovery_ms, "stable-recovery-ms",
-        default MINUTE_MS, floor 10, ceiling DAY_MS, Higher, requestable true;
-    /// Bound on spawn-to-handshake-accepted.
-    HandshakeTimeoutMs => handshake_timeout_ms, "handshake-timeout-ms",
-        default 10 * SECOND_MS, floor 10, ceiling 5 * MINUTE_MS, Lower, requestable true;
-    /// Default and maximum per-request deadline (queueing included).
-    RequestDeadlineMs => request_deadline_ms, "request-deadline-ms",
-        default 30 * SECOND_MS, floor 1, ceiling HOUR_MS, Lower, requestable true;
-    /// Graceful shutdown window before the process tree is force-killed.
-    ShutdownGraceMs => shutdown_grace_ms, "shutdown-grace-ms",
-        default 2 * SECOND_MS, floor 0, ceiling MINUTE_MS, Lower, requestable true;
-    /// Consecutive deadline misses after which the child is treated as hung,
-    /// killed and counted as a crash.
-    DeadlineMissesBeforeKill => deadline_misses_before_kill, "deadline-misses-before-kill",
-        default 3, floor 1, ceiling 1000, Lower, requestable true;
-    /// How long a written request that its owner abandoned (deadline, owner
-    /// cancellation or a dropped request future) may stay unanswered after the
-    /// adapter's cancel notification. The abandoned request keeps its in-flight
-    /// slot meanwhile (the child's declared concurrency is never exceeded); a
-    /// child still sitting on it when the grace ends is killed as unresponsive.
-    AbandonGraceMs => abandon_grace_ms, "abandon-grace-ms",
-        default 5 * SECOND_MS, floor 10, ceiling 5 * MINUTE_MS, Lower, requestable true;
-    /// Bytes of stderr tail retained per child (older bytes are counted and
-    /// discarded; stderr is always drained so a child never blocks on it).
-    StderrMaxBytes => stderr_max_bytes, "stderr-max-bytes",
-        default 64 * KIB, floor 0, ceiling 16 * MIB, Lower, requestable true;
-    /// Maximum NDJSON line in either direction.
-    MaxLineBytes => max_line_bytes, "max-line-bytes",
-        default MIB, floor KIB, ceiling 64 * MIB, Lower, requestable true;
-    /// Maximum JSON array/object nesting of an inbound message.
-    MaxJsonDepth => max_json_depth, "max-json-depth",
-        default 64, floor 2, ceiling 128, Lower, requestable true;
-    /// Requests admitted per child (queued plus in flight); more fail fast.
-    QueueCapacity => queue_capacity, "queue-capacity",
-        default 64, floor 1, ceiling 65_536, Lower, requestable true;
-    /// Requests written to the child but not yet answered. The handshake may
-    /// negotiate it lower, never higher.
-    MaxInFlight => max_in_flight, "max-in-flight",
-        default 8, floor 1, ceiling 4096, Lower, requestable true;
-    /// Child-originated notifications/requests buffered for the owner; an
-    /// owner that subscribed but stops draining trips only that child.
-    InboundQueueCapacity => inbound_queue_capacity, "inbound-queue-capacity",
-        default 1024, floor 1, ceiling 65_536, Lower, requestable true;
-    /// Memory ceiling for the child (Windows: Job committed memory for the whole
-    /// tree; Linux: `RLIMIT_DATA` per process; macOS: not kernel-enforced).
-    MemoryMaxBytes => memory_max_bytes, "memory-max-bytes",
-        default GIB, floor 16 * MIB, ceiling 64 * GIB, Lower, requestable true;
-}
+pub use ah_config_types::plugin_host::{Knob, PluginHostPolicyConfig, Tighter};
+use serde::Deserialize;
 
 /// Why a policy or a manifest request was rejected.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

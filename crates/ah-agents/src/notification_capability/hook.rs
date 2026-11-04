@@ -966,12 +966,11 @@ mod tests {
     /// under a directory whose own name needs quoting.
     #[cfg(unix)]
     fn argv_recorder(dir: &Path) -> (PathBuf, PathBuf) {
-        use std::os::unix::fs::PermissionsExt as _;
         let bin_dir = dir.join("bin dir 'with' $quotes");
         std::fs::create_dir_all(&bin_dir).unwrap();
         let record = dir.join("argv");
         let ah = bin_dir.join("ah");
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &ah,
             format!(
                 "#!/bin/sh\n: > {record}\nfor arg in \"$@\"; do printf '%s\\0' \"$arg\" >> {record}; done\n",
@@ -979,7 +978,6 @@ mod tests {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&ah, std::fs::Permissions::from_mode(0o755)).unwrap();
         (ah, record)
     }
 
@@ -1047,8 +1045,12 @@ mod tests {
                 };
                 let script =
                     install_cline_hook(&hooks, &capability, &cline).unwrap().expect("installed");
-                let status =
-                    std::process::Command::new(&script).current_dir(dir.path()).status().unwrap();
+                // Just written by the code under test: a child another test
+                // thread forked meanwhile may briefly hold it open (ETXTBSY).
+                let status = ah_test_process_tree::retry_while_text_file_busy(|| {
+                    std::process::Command::new(&script).current_dir(dir.path()).status()
+                })
+                .unwrap();
                 assert!(status.success(), "{}", cline_hook_script(&cline));
                 assert_eq!(
                     recorded_argv(&record),

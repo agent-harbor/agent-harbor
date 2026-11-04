@@ -140,10 +140,6 @@ async fn main() -> anyhow::Result<()> {
             terminal_cols: 120,
             terminal_rows: 40,
             scrollback: 1_000_000,
-            gutter: ah_tui::view_model::session_viewer_model::GutterConfig {
-                position: ah_tui::view_model::session_viewer_model::GutterPosition::None,
-                show_line_numbers: false,
-            },
             is_replay_mode: true,
         },
         task_manager: ah_tui_multiplexer::create_session_viewer_task_manager()
@@ -171,6 +167,7 @@ async fn main() -> anyhow::Result<()> {
         backlog_floor_rx: None,
         live_session_event_rx: None,
         shared_view_banner: None,
+        has_native_view: true,
     };
 
     run_session_viewer(deps).await

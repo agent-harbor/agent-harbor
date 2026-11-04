@@ -331,6 +331,18 @@ pub fn render_audit(body: &Value) -> String {
                 }
             }
         }
+        // SDS9: a sync record names the account, its adapter and what it
+        // wrote.
+        if field("verb") == "data-source.sync" {
+            for name in ["account", "platform", "status"] {
+                if let Some(value) = detail.get(name).and_then(Value::as_str) {
+                    line.push_str(&format!("  {name}={value}"));
+                }
+            }
+            if let Some(written) = detail.get("written").and_then(Value::as_u64) {
+                line.push_str(&format!("  written={written}"));
+            }
+        }
         text.push_str(&line);
         text.push('\n');
     }
@@ -414,7 +426,7 @@ impl PassphraseArgs {
 /// Read a passphrase from `file` (its first line) or, without one, from the
 /// terminal with echo off (or from standard input when it is not a terminal).
 #[allow(clippy::disallowed_methods)] // user-facing prompts and results (specs/Logging-Guidelines.md)
-fn read_passphrase(file: Option<&Path>, prompt: &str) -> Result<Zeroizing<String>> {
+pub(crate) fn read_passphrase(file: Option<&Path>, prompt: &str) -> Result<Zeroizing<String>> {
     if let Some(path) = file {
         let text = Zeroizing::new(
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?,
@@ -706,6 +718,7 @@ mod tests {
     /// SDS10: an endpoint record shows its kind, the operation's shape, the
     /// approval and the counts.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_audit_listing_renders_endpoint_records() {
         let body = json!({
             "records": [{

@@ -16,6 +16,7 @@ use ah_domain_types::conversation::{
     Conversation, ConversationTranscript, HistoryAuthorRole, HistoryConversations, HistoryMessage,
     HistorySearchResults, HistorySources, HistoryThread,
 };
+use ah_domain_types::screen_activity::ScreenActivitySearchResults;
 
 /// One line of Markdown: newlines turned into spaces.
 fn inline(text: &str) -> String {
@@ -191,6 +192,55 @@ pub fn search(results: &HistorySearchResults) -> String {
     out
 }
 
+/// `ah history search --source screen-activity` (SDS17): screen-activity
+/// entries, newest first, with the matching text and (when the grant allows
+/// it) a note that a keyframe image is attached.
+pub fn screen_activity(results: &ScreenActivitySearchResults) -> String {
+    let mut out = format!("# Screen activity search: {}\n\n", inline(&results.query));
+    let _ = writeln!(out, "Source: {} (mode: {})", results.source, results.mode);
+    let _ = writeln!(
+        out,
+        "Images: {}\n",
+        if results.images_allowed {
+            "allowed by the grant"
+        } else {
+            "not allowed by the grant"
+        }
+    );
+    if results.entries.is_empty() {
+        out.push_str("No screen activity matches.\n");
+        return out;
+    }
+    for (rank, entry) in results.entries.iter().enumerate() {
+        let window = entry.window_title.as_deref().unwrap_or("");
+        let _ = writeln!(
+            out,
+            "{}. {} — {}{}",
+            rank + 1,
+            entry.captured_at,
+            entry.app_name,
+            if window.is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", inline(window))
+            }
+        );
+        if let Some(url) = &entry.url {
+            let _ = writeln!(out, "   URL: {}", inline(url));
+        }
+        if let Some(session) = &entry.session {
+            let _ = writeln!(out, "   Session: {session}");
+        }
+        if !entry.text.is_empty() {
+            let _ = writeln!(out, "   > {}", inline(&entry.text));
+        }
+        if entry.image_included {
+            let _ = writeln!(out, "   [keyframe image attached]");
+        }
+    }
+    out
+}
+
 /// `ah history show`.
 pub fn transcript(transcript: &ConversationTranscript) -> String {
     let mut out = format!("# {}\n\n", inline(&transcript.conversation.title));
@@ -219,6 +269,49 @@ pub fn thread(thread: &HistoryThread) -> String {
     }
     if thread.more_after {
         out.push_str("_Later messages are not shown._\n");
+    }
+    out
+}
+
+/// `ah history sync`'s outcome: one line per account (SDS9).
+pub fn sync(reports: &super::HistorySyncReports) -> String {
+    let mut out = String::from("# History sync\n\n");
+    if reports.accounts.is_empty() {
+        out.push_str(
+            "No history account is configured. Define one under [history-accounts.<name>] in \
+             your configuration.\n",
+        );
+        return out;
+    }
+    for report in &reports.accounts {
+        let _ = write!(
+            out,
+            "- **{}** ({} → {}",
+            report.account, report.platform, report.source
+        );
+        if let Some(partition) = &report.partition {
+            let _ = write!(out, ", partition {partition}");
+        }
+        out.push_str("): ");
+        match (&report.error_kind, &report.error) {
+            (Some(kind), Some(error)) => {
+                let _ = write!(out, "failed ({kind}): {}", inline(error));
+            }
+            _ => {
+                let _ = write!(
+                    out,
+                    "{} conversations written, {} in all{}",
+                    report.written,
+                    report.synced_conversations,
+                    if report.complete {
+                        ", up to date"
+                    } else {
+                        ", more to fetch"
+                    }
+                );
+            }
+        }
+        out.push('\n');
     }
     out
 }

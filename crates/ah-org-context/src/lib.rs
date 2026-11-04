@@ -40,7 +40,18 @@ pub const SCHEMA_V1: &str = "ah.org-context.v1";
 
 /// The wildcard grant token (`"*"`) — a role that carries it holds every request
 /// category. It is a resolver concept, not a [`RequestCategory`] value.
-const GRANT_WILDCARD: &str = "*";
+pub const GRANT_WILDCARD: &str = "*";
+
+/// Whether `token` names a category of the closed [`RequestCategory`]
+/// vocabulary (`specs/Organizational-Context.md` §"Request categories").
+///
+/// The `"*"` wildcard is **not** a category; callers that accept it test
+/// [`GRANT_WILDCARD`] first. Exposed so other crates that validate org-shaped
+/// input (the workspace-template manifest) share this one membership test rather
+/// than keeping a second category list.
+pub fn is_request_category(token: &str) -> bool {
+    RequestCategory::parse(token).is_some()
+}
 
 /// The parsed `.ah/org/org.toml` document (`ah.org-context.v1`).
 ///
@@ -1943,6 +1954,135 @@ ghost = { monthly_usd = 100 }
             }
             other => panic!("expected UndefinedRole from spend, got {other:?}"),
         }
+    }
+
+    // ── legal.approve (Workspace-Templates interim milestone M1b) ───────────
+
+    /// A finance-and-legal style org: a legal owner holding `legal.approve`
+    /// with a spend envelope too, a plain contributor, and a founder wildcard.
+    const LEGAL_DOC: &str = r#"
+schema = "ah.org-context.v1"
+[[roles]]
+id = "founder"
+grants = ["*"]
+[[roles]]
+id = "legal-owner"
+grants = ["legal.approve", "requirements.change", "publication.approve"]
+[[roles]]
+id = "contributor"
+grants = ["task.create"]
+[[people]]
+id = "grace"
+roles = ["legal-owner"]
+[[people]]
+id = "zed"
+roles = ["founder"]
+[[people]]
+id = "sam"
+roles = ["contributor"]
+[escalation]
+"legal.approve" = ["legal-owner", "founder"]
+"requirements.change" = ["founder"]
+default = ["founder"]
+[spend]
+legal-owner = { monthly_usd = 500 }
+"#;
+
+    #[test]
+    fn legal_approve_is_accepted_in_grants_and_escalation_keys() {
+        let ctx = parse(LEGAL_DOC).expect("legal.approve is a known category");
+
+        // Grants: the legal owner holds it, the contributor does not, and the
+        // founder wildcard holds every category including the new one.
+        assert!(ctx.resolve("grace", None).holds(RequestCategory::LegalApprove));
+        assert!(!ctx.resolve("sam", None).holds(RequestCategory::LegalApprove));
+        assert!(ctx.resolve("zed", None).holds(RequestCategory::LegalApprove));
+
+        // Escalation: the chain and its holders resolve in order.
+        assert_eq!(
+            ctx.escalation_chain(RequestCategory::LegalApprove),
+            vec!["legal-owner", "founder"]
+        );
+        assert_eq!(
+            ctx.escalation_people(RequestCategory::LegalApprove),
+            vec!["grace", "zed"]
+        );
+        // A category without its own key still falls back to `default`.
+        assert_eq!(
+            ctx.escalation_chain(RequestCategory::SpendApprove),
+            vec!["founder"]
+        );
+    }
+
+    #[test]
+    fn legal_approve_suggester_authority_is_not_spend_gated() {
+        // Consent-boundary mapping (Organizational-Context.md §"Consent-boundary
+        // mapping"): `legal.approve` has no auto-answer flag, so a proposal
+        // carries authority exactly when the suggester holds the grant. Unlike
+        // `spend.approve` it ignores the `[spend]` envelope: a legal owner with
+        // an `Amount` envelope (which would defer a spend proposal) is within
+        // authority, and a contributor with no grant is not.
+        let ctx = parse(LEGAL_DOC).unwrap();
+        let grace = ctx.resolve("grace", None);
+        assert!(grace.to_suggester_authority(RequestCategory::LegalApprove).holds_grant);
+        let sam = ctx.resolve("sam", None);
+        assert!(!sam.to_suggester_authority(RequestCategory::LegalApprove).holds_grant);
+        // Holding `legal.approve` confers nothing in a neighbouring category.
+        assert!(!grace.holds(RequestCategory::SpendApprove));
+        assert!(!grace.to_suggester_authority(RequestCategory::SpendApprove).holds_grant);
+    }
+
+    #[test]
+    fn legal_approve_is_accepted_from_config_sections() {
+        let cfg = org_config(
+            r#"
+[[org.roles]]
+id = "legal-owner"
+grants = ["legal.approve"]
+[[org.people]]
+id = "grace"
+roles = ["legal-owner"]
+[org.escalation]
+"legal.approve" = ["legal-owner"]
+"#,
+        );
+        let ctx = OrgContext::from_config(Some(&cfg)).expect("config with legal.approve builds");
+        assert!(ctx.resolve("grace", None).holds(RequestCategory::LegalApprove));
+        assert_eq!(
+            ctx.escalation_people(RequestCategory::LegalApprove),
+            vec!["grace"]
+        );
+    }
+
+    #[test]
+    fn retired_draft_categories_are_still_rejected() {
+        // `requirements.approve` / `release.approve` were spelled by early
+        // template drafts; they stay outside the closed vocabulary (the specs
+        // use `requirements.change` / `publication.approve` instead).
+        for retired in ["requirements.approve", "release.approve"] {
+            let grant = format!(
+                "schema = \"ah.org-context.v1\"\n[[roles]]\nid = \"r1\"\ngrants = [\"{retired}\"]\n"
+            );
+            match parse(&grant) {
+                Err(OrgContextError::MalformedGrant { grant, .. }) => assert_eq!(grant, retired),
+                other => panic!("expected MalformedGrant for {retired}, got {other:?}"),
+            }
+            let escalation = format!(
+                "schema = \"ah.org-context.v1\"\n[[roles]]\nid = \"r1\"\ngrants = []\n\
+                 [escalation]\n\"{retired}\" = [\"r1\"]\n"
+            );
+            match parse(&escalation) {
+                Err(OrgContextError::MalformedEscalationCategory { key }) => {
+                    assert_eq!(key, retired)
+                }
+                other => {
+                    panic!("expected MalformedEscalationCategory for {retired}, got {other:?}")
+                }
+            }
+            assert!(!is_request_category(retired));
+        }
+        assert!(is_request_category("legal.approve"));
+        assert!(!is_request_category(GRANT_WILDCARD));
     }
 
     #[test]

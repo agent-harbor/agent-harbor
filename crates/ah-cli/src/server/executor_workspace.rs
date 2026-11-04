@@ -4118,17 +4118,13 @@ mod tests {
                 "reference-transaction",
             ] {
                 let script = dir.join(hook);
-                std::fs::write(
-                    &script,
-                    format!("#!/bin/sh\ntouch ../mark-{prefix}-hook-{hook}\n"),
-                )
-                .expect("hook");
+                let body = format!("#!/bin/sh\ntouch ../mark-{prefix}-hook-{hook}\n");
+                // Runnable the moment it is written, so a regression that lets
+                // Git run it is seen rather than lost to ETXTBSY.
                 #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-                        .expect("chmod hook");
-                }
+                ah_test_process_tree::write_executable(&script, body).expect("hook");
+                #[cfg(not(unix))]
+                std::fs::write(&script, body).expect("hook");
             }
         }
         let gitdir_pattern = format!(

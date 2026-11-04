@@ -1006,14 +1006,11 @@ async fn a_handoff_that_fails_settles_the_children_it_had_already_registered() {
 fn write_recorder_run_dir(run_dir: &Path, caller: &Path, workspace: &Path, log: &Path) -> PathBuf {
     std::fs::create_dir_all(run_dir).expect("create the run dir");
     let fake_ah = log.with_file_name("workspace-releaser");
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &fake_ah,
         format!("#!/bin/sh\necho \"$@\" >> {}\nexit 0\n", log.display()),
     )
     .expect("write the fake ah");
-    let mut permissions = std::fs::metadata(&fake_ah).expect("stat the fake ah").permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-    std::fs::set_permissions(&fake_ah, permissions).expect("make the fake ah executable");
 
     let base = git(caller, &["rev-parse", "HEAD"]);
     let manifest = serde_json::json!([{
@@ -1079,11 +1076,33 @@ fn kill(pid: u32) {
 /// init is), so an unreaped child stays a zombie — and a zombie is still a
 /// process as far as `review_run_owner_is_alive` is concerned, which would make
 /// the run read as live forever.
+///
+/// The `DetachedChild` that `launch_detached_run` dropped has handed the child
+/// to a reaper thread of this process, which may reap it first: `ECHILD` then
+/// means "exited and reaped" as much as reaping it here does. Polling with
+/// `WNOHANG` rather than blocking keeps the two waits from depending on which
+/// of them the kernel wakes.
 fn wait_for_exit(pid: u32) {
-    let mut status: libc::c_int = 0;
-    // SAFETY: waiting on a pid this test process spawned.
-    let reaped = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) };
-    assert!(reaped == pid as libc::pid_t, "could not reap {pid}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let mut status: libc::c_int = 0;
+        // SAFETY: polling a pid this test process spawned; WNOHANG never blocks.
+        let reaped = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
+        if reaped == pid as libc::pid_t {
+            return;
+        }
+        if reaped < 0 {
+            let error = std::io::Error::last_os_error();
+            assert_eq!(
+                error.raw_os_error(),
+                Some(libc::ECHILD),
+                "could not reap {pid}: {error}"
+            );
+            return;
+        }
+        assert!(Instant::now() < deadline, "{pid} did not exit within 30s");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// An isolated `AH_HOME` with a daemon of its own, a caller repository, and a
@@ -1152,14 +1171,11 @@ impl E2eFixture {
         let bin = self.root.path().join("slow-bin");
         std::fs::create_dir_all(&bin).expect("create the shim dir");
         let shim = bin.join("git");
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &shim,
             format!("#!/bin/sh\nsleep 0.6\nexec {} \"$@\"\n", real_git.display()),
         )
         .expect("write the git shim");
-        let mut permissions = std::fs::metadata(&shim).expect("stat the shim").permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-        std::fs::set_permissions(&shim, permissions).expect("make the shim executable");
     }
 
     /// The `PATH` an `ah` invocation from this fixture gets: the shim directory

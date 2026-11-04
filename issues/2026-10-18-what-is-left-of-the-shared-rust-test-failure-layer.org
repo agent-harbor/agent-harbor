@@ -831,3 +831,457 @@
   capacity -- 19 to 21 of 23 runners busy, a 29-deep queue, a 45-minute timeout with ten
   minutes of headroom, and a linker dying on an ephemeral guest. Those are not fixed by
   editing tests.
+
+* 2026-10-26: the gates that never spoke had one cause, and it was not test logic
+
+  Three required gates had, between them, never produced a single verdict in this campaign.
+  I had been reading that as a capacity story, then as a set of unrelated flukes. It was
+  neither. Every one of them was a *budget or a prerequisite that CI load exposed*, and in
+  each case the test logic underneath was correct and fast.
+
+  | gate / family                 | budget            | real work measured | outcome |
+  |-------------------------------+-------------------+--------------------+---------|
+  | =lint=                        | 120 min, cold guest | 19 min on bare-metal | GREEN |
+  | darwin library-unit shard     | 20 GiB free disk  | needed ~33 GiB     | now runs |
+  | =devshell= tests (x5)         | 60 s nextest      | 0.26 s each        | override |
+  | =rustdesk_provider= (x5)      | 2 s marker poll   | ~0.5 s each        | 30 s deadline |
+  | =sub_session_reporting_...=   | n/a: no =bwrap=   | n/a                | open |
+
+  The measurements, each taken against the budget that killed it:
+
+  - *=lint=*: 120m52s/CANCELLED on =garm-qno8igtdf1nq= versus 19m01s with real errors on
+    =gpu-server-002-agent-harbor-002=. The generic =[self-hosted, linux, x64]= label set
+    also matches the ephemeral guests, whose =CARGO_TARGET_DIR= is empty. Pinned to
+    =bare-metal=; =lint= is now *success* on run 40068765958 -- the first verdict it has
+    ever produced here, and the two one-line failures it had been hiding are fixed.
+
+  - *darwin shard*: see
+    =issues/2026-10-18-the-linux-rust-leg-dies-on-the-runners-cargo-target-disk-floor.org=.
+    The leg now runs: =17081 tests run: 17072 passed (6 slow, 2 leaky), 9 failed=, the first
+    darwin verdict of the campaign.
+
+  - *=devshell= x5*: killed at exactly 60.0 s on the linux leg; the whole =ah-core= family
+    runs in *1.177 s* on a 32-core x86_64 NixOS host in the dev shell. =devshell_names=
+    asks =nix eval= twice before the regex fallback the tests assert on, and a =nix= process
+    cannot start while the store's big GC lock is held -- CI sets min-free/max-free, so
+    auto-GC runs during the suite. 0.26 s of work behind an unbounded wait.
+
+  - *=rustdesk_provider= x5*: =fake host never wrote <path>= after ~3.4 s. =marker_of=
+    polled 100 x 20 ms, i.e. it gave up at *2 s*. All thirteen pass locally in 7.49 s. The
+    marker, not a dead PID, was what was missing, so the process had been spawned and simply
+    had not been scheduled on a leg running 17081 tests.
+
+** Two of my own earlier conclusions were wrong
+
+   1. =the_launched_host_is_told_about_the_sessions_display_or_about_no_display= was filed
+      here as needing \"real work on the spawn path\" after I ruled out the =DISPLAY= gating.
+      =DISPLAY= never enters it: the fake host had not run *yet*. It was one of five victims
+      of a 2-second poll, and the cheap answer -- run the family locally -- would have said
+      so immediately.
+
+   2. The 15 local darwin timeouts I held as \"probably local nix contention, CI will
+      arbitrate\" were *half* right. CI darwin shows them as =SLOW [>30s]= and CI linux kills
+      them at 60 s, so they are not a local artifact: they are genuinely marginal against a
+      60 s budget whenever =nix= start-up blocks. Naming CI as the arbiter was right;
+      concluding \"local only\" would have been wrong.
+
+** What this changes about reading a red gate here
+
+   A red required check on this repository is not evidence of a code defect until the budget
+   it died against has been compared with the work it was doing. Four of the six required
+   gates died against a budget, and in three of those the underlying tests were two to three
+   orders of magnitude faster than the budget they were killed at. The cheap discriminator is
+   to run the family on an unloaded host: 0.26 s versus 60 s is not a flake and not a bug,
+   it is a budget.
+
+** Still open on the linux leg (4 of 11, after the devshell five)
+
+   - =ah-cli agent::start::tests::sub_session_reporting_launch_contract= -- unconditionally
+     execs =bwrap= under =#[cfg(target_os = "linux")]= with no availability guard.
+     Bubblewrap is in neither the dev shell nor the host on a Linux dev machine
+     (=nix/package-sets/tools.nix= ships =pkgs.bubblewrap= only into the *codex wrapper's*
+     =makeBinPath=, not the shell's). So this test has always had an undeclared
+     prerequisite. Either declare it (add =pkgs.bubblewrap= to a group the dev shell
+     imports, keeping the filesystem-boundary coverage) or guard it with
+     =ci_skip_tracker::skip!=, which is the established idiom but loses the assertion.
+   - =ah-command-trace-server anti_halting::...on_stuck_process= -- =left:
+     ExtendDeadline(100ms), right: Kill= for =hang_busyloop_cpu=. A policy verdict, not a
+     timeout; plausibly load-sensitive, not yet characterized.
+   - =ah-proc-contain linux::process_tree::tests::a_stopped_leftover_is_continued...= --
+     panics with a bare duration, =25.009218251s=, at =tests.rs:128=, which is
+     =assert!(started.elapsed() < Duration::from_secs(10))=. The escalation it runs under
+     sets =term_grace: Duration::from_secs(15)=, so the assertion is really "we did NOT have
+     to wait out the grace": the child is =SIGSTOP=ped first, and the point of the test is
+     that =stop= must =SIGCONT= it so its =SIGTERM= trap can run at once.
+
+     What makes this one *not* obviously a budget: =report.killed= and =report.remaining=
+     were both empty and =marker.exists()= held, so the trap *did* run and no =SIGKILL= was
+     needed -- it just took 25 s, i.e. the full 15 s grace and then some. That is consistent
+     with either a real defect (the =SIGCONT= is late or ineffective, which is exactly what
+     the test exists to catch) or with the trap being scheduled late on a saturated host.
+     Run on an unloaded Linux box (32-core x86_64 NixOS, in the dev shell): it passes in
+     *0.03 s*. Against 25.009 s on CI that is a factor of about 800, so the =SIGCONT= path
+     is not defective -- this is the same budget-versus-load story as the rest of this
+     section, and the local run settles it.
+
+     Still NOT changed, deliberately. The bound is load-sensitive by construction: it is a
+     latency assertion sitting in the unit shard. Widening it to clear 25 s would make it
+     assert nothing, and the two obvious reframings both need a judgment I have not earned
+     yet. Worth noting for whoever takes it: a =SIGSTOP=ped process cannot run its =SIGTERM=
+     handler at all, so =marker.exists()= together with =report.killed.is_empty()= may
+     already prove "it was continued so it could act on SIGTERM" without any reference to
+     wall time -- which would make the elapsed bound a pure speed probe that the unit shard
+     is the wrong place for. That is a test-design call, not a timeout tweak, so it should be
+     made deliberately rather than folded into a CI-stabilisation pass.
+   - =ah-proc-contain linux::process_tree::tests::only_processes_in_other_mount_namespaces...=
+     -- panics with a bare =listed= at =tests.rs:434=, which is
+     =listed.iter().find(|d| d.pid == pid).expect("listed")=: a process it had just spawned
+     is absent from =tree.living_descendants()=. That list is derived from =/proc=, and this
+     file already records =answered= that the runners mount =/proc= with
+     =hidepid=invisible=. So this is very probably that same cause rather than a new one --
+     now with the specific evidence, which the earlier note lacked. Note the test *does*
+     carry a =ci_skip_tracker::skip_void!= for unavailable user/mount namespaces, and it did
+     not fire, so namespaces were available: the gap is visibility of the pid, not the
+     ability to create it.
+
+     Confirmed by the same local run: it passes in *0.03 s* on a host whose =/proc= is not
+     =hidepid=. So this is environmental and already answered elsewhere in this file, not a
+     new defect.
+
+   Not mine and already budgeted: =ah-cli vm::recipe::tests::production_derived_layer4_...=
+   timed out at *1800 s*, which is the budget its own override at =.config/nextest.toml=
+   already grants it. That one really is slow, not starved.
+
+** The darwin =ah-agents= four are the same pattern, and this file already said so once
+
+   The other four darwin failures are =ah-agents=: one =amp=, three =codex=. All four hinge
+   on a *fake binary that never got to record anything*:
+
+   | test                                                 | evidence                        |
+   |------------------------------------------------------+---------------------------------|
+   | =no_daemon_probe_asks_for_plain_help_under_clicolor...= | =left: []= -- probe recorded nothing |
+   | =no_daemon_probe_is_redone_when_the_codex_binary_changes= | =left: false, right: true=   |
+   | =interactive_launch_passes_no_daemon_when_codex_supports_it= | \"must pass --no-daemon once\" |
+   | =test_prepare_launch_non_interactive_execute_observes_closed_stdin= | \"fake Amp remained blocked reading stdin instead of observing EOF\" |
+
+   The three =codex= ones took *5.089 s, 5.080 s and 5.084 s*. The constant they are running
+   against is =codex.rs:70=:
+
+   #+begin_src rust
+   const CODEX_HELP_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+   #+end_src
+
+   And the mechanism is already written down in the same file, at =codex.rs:4429=, where a
+   *different* deadline was raised from 5 s to 45 s for exactly this:
+
+   #+begin_quote
+   on macOS that means a cold =posix_spawn= + =execve= of the SIP-protected =/bin/sh=
+   (AMFI/syspolicyd signature validation) plus first-exec evaluation of a script created
+   milliseconds earlier. Under a saturated runner that routinely costs several seconds,
+   which is what made the previous 5s deadline fail here at 5.08s while the supervisor logic
+   was fine.
+   #+end_quote
+
+   Same platform, same 5 s, same 5.08 s. So this is not a new diagnosis -- it is the one
+   this file already made, biting a second constant that was not raised with the first.
+
+*** Why I did not simply raise it
+
+    =CODEX_HELP_PROBE_TIMEOUT= is a *production* bound, and its doc comment gives a real
+    reason to keep it short:
+
+    #+begin_quote
+    A timeout is not cached, so a binary that hangs costs this much on every launch; keep it
+    short.
+    #+end_quote
+
+    Raising it would make every launch behind a wedged =codex= pay the larger bound. The
+    right shape is a test seam, not a looser product default: read an override (defaulting to
+    5 s) and let the fake-binary tests set it, which is an idiom this file already uses --
+    =AH_CODEX_DISABLE_WEBSOCKETS= at =codex.rs:2011=. Three call sites: the constant at
+    =:70=, the =tokio::time::timeout= at =:1237=, and the diagnostic at =:1250=.
+
+    Left undone rather than half-done: it needs the fake-codex test helper to set the
+    override, and I could not verify a macOS-only spawn-latency fix on this machine within
+    this pass -- the local cargo target root went under the 20 GiB floor (exit 78), which is
+    the very condition the CI guard change in this campaign now handles.
+
+** The repository already has a guard for this entire failure class, and no CI job runs it
+
+   While verifying that my =.config/nextest.toml= change had not broken the test that guards
+   that file, I found three pre-existing failures in it. A/B run on the same host, same
+   commit, only the config swapped:
+
+   | variant                     | result                                     |
+   |-----------------------------+--------------------------------------------|
+   | with my override            | 2 failed -- 5.504 s, 9.010 s               |
+   | with the pre-change config  | 2 failed -- 5.453 s, 8.969 s               |
+
+   Identical, so my change did not cause them. (Worth doing rather than assuming: this is
+   the file whose own comments warn that override placement is load-bearing and asserted.)
+
+   What =detected_pty_test_sources_are_accounted_for_by_resource_group= actually says:
+
+   #+begin_example
+   found PTY/terminal-heavy test sources that are not listed in COVERED_PTY_SOURCES and
+   therefore may be missing nextest resource control:
+     crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs
+     crates/ah-background-proc/src/manager.rs
+     crates/ah-cli/tests/direct_session_activity.rs
+     crates/ah-cli/tests/sub_session_reporting.rs
+     crates/sandbox-seccomp/tests/deny_risky_filter_enforcement.rs
+     tests/e2e-tests/acp-client-runs-scenario/tests/claude_safety_prompt_catalogue.rs
+     tests/e2e-tests/launcher-commands/tests/launcher_acp_recorded_route.rs
+   #+end_example
+
+   Read that list against the rest of this file. =ah-background-proc/src/manager.rs= is the
+   crate whose =taken_over_tests= produced sixteen of the twenty-two linux failures measured
+   on 2026-10-20, and =ah-cli/tests/sub_session_reporting.rs= is the neighbour of the launch
+   contract test fixed in this pass. *The guard was already pointing at the failure class
+   this whole campaign has been chasing* -- \"may be missing nextest resource control\" is
+   precisely what a 60 s budget around a =nix= GC lock, or a 2 s poll around a =posix_spawn=,
+   turns into at the gate.
+
+   And it enforces nothing, because nothing runs it: =grep -nE 'cargo-test-catalog' on
+   =.github/workflows/*.yml= matches *zero lines*. It is an integration test, so the
+   library-unit shard (=--lib=) does not reach it either. So seven registrations accumulated
+   silently, and the guard that would have objected has no gate to object from.
+
+*** Why I did not fix it in this pass
+
+    Two reasons, and the first is the real one.
+
+    1. Registering a source is not a one-line edit: =COVERED_PTY_SOURCES= pairs with a
+       filterset in =.config/nextest.toml=, and that file's convention is that every resource
+       entry carries the measurement that justifies its budget and its group. Assigning seven
+       sources to groups without measuring each would put seven unjustified numbers into the
+       file that this campaign has spent its time showing are load-bearing. That is worse
+       than the current honest failure.
+    2. It is outside the gate set this campaign is stabilizing -- it is in no CI job at all,
+       so it cannot turn PR #658 red.
+
+    What should happen, in this order: give the guard a job to run in (it is cheap -- 5.4 s),
+    then register the seven with measurements. Doing it the other way round registers them
+    and then nothing checks the next one.
+
+** =test-matrix= is a five-second job on the critical path of two required gates
+
+   Both =Rust tests | x86_64-linux= and =Rust tests | aarch64-darwin= are matrix expansions
+   of the =test= job, which =needs: [test-matrix]=. =test-matrix= emits JSON and nothing
+   else -- its own comment says \"this job only emits JSON\" -- and it carries
+   =timeout-minutes: 5=. So the two heaviest required gates cannot start until a job whose
+   work is a shell =echo= gets a runner slot.
+
+   On run 40318704437 it sat queued while =lint=, =Commercial platform Postgres tests= and
+   =Sandbox isolation= all ran. A fleet snapshot taken at the same moment: *20 of 23 runners
+   busy*, the three idle ones all =bare-metal= (=gpu-server-002-agent-harbor-001=,
+   =high-mem-server-agent-harbor-001=, =high-mem-server-agent-harbor-002=).
+
+*** The obvious fix is the wrong one
+
+    =test-matrix= runs on the generic =[self-hosted, linux, x64]= set -- the same set this
+    campaign pinned =lint= away from. The reflex is to pin this one too. That would make it
+    worse, and the distinction is worth writing down because the two cases look identical
+    and are not:
+
+    - =lint= needed =bare-metal= for *warmth*. Its cost is a workspace build, so landing on
+      a cold ephemeral guest was fatal regardless of how quickly it got the slot.
+    - =test-matrix= needs *a slot*, nothing else. Five seconds of work is five seconds on any
+      runner in the fleet. Pinning it to =bare-metal= narrows its eligible pool from 23
+      runners to 6 and strictly increases its expected queue time.
+
+    So the generic set is right here, and the queue wait is plain fleet saturation rather
+    than a mislabelled job. What makes it expensive is only its position: it is a trivial job
+    gating two 60-plus-minute gates, so every minute it waits is a minute neither required
+    leg has started. Removing that coupling -- letting the =test= job derive its own matrix,
+    or publishing the matrix as a cheap repository variable -- is a workflow-structure change
+    and a bigger decision than this campaign should make unilaterally.
+
+    Related, and my own doing: each push to the branch cancels the in-flight run and sends
+    =test-matrix= back to the end of that queue. With the fleet at 20/23 that is a real cost,
+    and it is the second time this campaign has paid it. Batch pushes; never push docs
+    separately while a run is measuring.
+
+** =Sandbox isolation | x86_64-linux= also dies on exit 78, and the darwin remedy does not transfer
+
+   On run 40318704437 this required gate failed with =exit code 78= -- the disk pre-flight --
+   after every suite it managed to run had *passed*:
+
+   #+begin_example
+   Summary [  3.443s]   3 tests run:   3 passed, 39 skipped
+   Summary [ 16.185s] 246 tests run: 246 passed,  2 skipped
+   Summary [ 41.704s]  13 tests run:  13 passed,  0 skipped
+   error: Recipe `test-sandboxed-session-suites-linux` failed on line 1193 with exit code 78
+   #+end_example
+
+   So, once again, a red required check that contains no failing test. The four pre-flight
+   readings inside the one step tell the whole story:
+
+   | suite start | free   |
+   |-------------+--------|
+   | 1st         | 74 GiB |
+   | 2nd         | 66 GiB |
+   | 3rd         | 64 GiB |
+   | 4th         | 19 GiB |
+
+   Required is 20 GiB. It missed by *one gibibyte*, and the 64 -> 19 drop means a single
+   suite's build consumed about 45 GiB.
+
+*** Why the fix from this campaign does not apply
+
+    Tempting to conclude \"add the disk-floor guard step here too\" -- =sandbox-isolation=
+    has *zero* such steps, against the =test= job's one. Two reasons that is the wrong
+    conclusion, and both are visible in the numbers above:
+
+    1. *Nothing here is stale.* The path is =/home/runner/.cache/ah/cargo-target/...= on an
+       ephemeral =garm= guest -- a fresh machine, started with 74 GiB free. The darwin remedy
+       works by evicting =deps/= artifacts no build has read in a fortnight; on a guest whose
+       cache is minutes old there is nothing for =sweep-cargo-deps --days 14= to evict. The
+       disk is not dirty, it is *small relative to the work*.
+    2. *The consumption is inside one step, not before it.* All four readings above come from
+       within the single \"Run sandboxed session suites\" step, so a guard placed before that
+       step would measure 74 GiB, find the floor met, and do nothing. To help at all it would
+       have to run *between* suites -- i.e. inside the =test-sandboxed-session-suites-linux=
+       recipe, not in the workflow.
+
+    The honest remedies are a larger ephemeral guest disk (host provisioning, outside this
+    repository) or splitting the 45 GiB suite. Both are decisions with owners; neither is a
+    workflow patch, and patching the workflow would produce a step that logs reassuring
+    numbers and changes nothing.
+
+    What is cheap and worth doing regardless: the gate currently reports this as a test
+    failure. Exit 78 from the resource guard should be distinguishable at a glance from a
+    red suite, because three times in this campaign it has not been.
+
+* 2026-10-26, run 40318704437: what the fixes did, including the one that backfired
+
+  First run carrying all of this campaign's fixes. =lint= *success* for the second run
+  running. =test-matrix= success, so both heavy legs finally expanded and reported.
+
+** Confirmed in CI
+
+   - *rustdesk, 5 -> 0.* The 30 s marker deadline holds; none of the five appear.
+   - *=bwrap=, 1 -> 0.* =sub_session_reporting_launch_contract= is gone from the linux leg.
+     Declaring the prerequisite kept the assertion, which a skip would have dropped.
+   - The darwin =ah-agents= four cleared *without being touched*, which supports reading
+     them as load-dependent rather than deterministic -- and means they will come back.
+
+** The devshell override backfired on darwin, and I sized it from the wrong number
+
+   | leg    | before                                     | after                        |
+   |--------+--------------------------------------------+------------------------------|
+   | linux  | 5 killed at 60 s                           | pass, not even flagged slow  |
+   | darwin | 39.892 s and 52.680 s, PASSING inside 60 s | all four killed at 300.016 s |
+
+   The darwin leg went 666 s -> 1919 s, and the whole +21 min is those four timeouts.
+
+   The cause is the =test-group = { max-threads = 1 }= half, not the budget. Capping the
+   group moved these tests from mid-run (9030, 9357 on darwin; 9673-9676 on linux) to the
+   very end (17076-17080), where store pressure from the completed suite peaks and auto-GC
+   is likeliest to hold the big lock. Serializing them to the worst moment in the run is the
+   opposite of what it was meant to do. The group is removed; the budget stays.
+
+   The deeper error is what I sized the budget from. I measured 0.26 s per test on an
+   unloaded 32-core NixOS host and wrote that these tests "are not slow". The darwin leg
+   had *already* recorded 39.892 s and 52.680 s for two of them, in a log I had read. A
+   local timing plus an inference about GC locks was treated as a measured mechanism; the
+   honest claim was only ever "their assertions are trivial, their wall time is the host's".
+
+** And a caution that undercuts several attributions in this file
+
+   The same linux suite took *2219 s* on run 40068765958 and *421 s* on run 40318704437 --
+   5x, same shard, same filter. Its timeout count went 7 -> 0 in the process, which is far
+   more than any change of mine could do. So the linux devshell "fix" above is not
+   attributable to the override either; it is consistent with a less contended host.
+
+   Single-run before/after pairs on this fleet cannot establish that a timeout change fixed
+   anything. Where this file claims one did, read it as "consistent with", not "caused".
+
+** Corrected: =a_stopped_leftover= is deterministic, not load-dependent
+
+   Three independent runs: *25.009 s, 25.093 s, 25.101 s*, against a 10 s bound, while
+   passing in 0.03 s locally. A 0.1 s spread across three CI runs is not contention -- it
+   reliably waits out the 15 s =term_grace= and then some. Earlier in this file I offered
+   "either a real defect or a saturated host"; the spread rules out the second. It is
+   reproducible on CI and should be debugged there rather than widened.
+
+** Still failing on linux (4)
+
+   =only_processes_in_other_mount_namespaces...= (=/proc hidepid=, answered),
+   =anti_halting::...on_stuck_process= (30 s =check_until_decided= vs a degraded ladder),
+   =a_stopped_leftover...= (above), and =ah-agents
+   agy_session::live_source::tests::presence_lock_is_live_only_while_another_holder_has_it=,
+   which this file already carries as uncharacterized.
+
+** Still failing on darwin (1, new)
+
+   =ah-background-proc control::tests::every_operation_round_trips_over_the_socket=, at
+   =control.rs:780=: =matches!(answers.first(), Some(ControlAnswer::Background { session_id,
+   .. }) if session_id == "ses_control")=. New this run; not investigated.
+
+* 2026-10-28: both `ah-proc-contain` failures are the runner, measured on both sides
+
+  Run 40337148530 left the Linux leg with three failures out of 17829, and the
+  two =ah-proc-contain= ones are now localised to the runner rather than to the
+  code under test. The same two tests, on a NixOS workstation (home-pc), through
+  the same =cargo nextest= profile:
+
+  | Test                                        | home-pc  | runner (gpu-server-001)         |
+  |---------------------------------------------+----------+---------------------------------|
+  | =a_stopped_leftover_..._act_on_sigterm=     | PASS 0.03s | FAIL 25.063s (bound is 10s)   |
+  | =only_processes_in_other_mount_namespaces...= | PASS 0.03s | FAIL + LEAK 0.231s            |
+
+  So neither is a product defect that a workstation can reproduce.
+
+** The 25s is `term_grace + kill_grace`, exactly
+
+   The test overrides =term_grace= to 15s and inherits =kill_grace: 10s= from
+   =quick()=. It panics at =tests.rs:128= with =25.001299642s= -- the sum, to the
+   millisecond, across three runs (25.009s, 25.093s, 25.101s, 25.063s). Both
+   waits elapsed in full.
+
+   Everything else in that test PASSES: =report.killed.is_empty()=,
+   =report.remaining.is_empty()= and =marker.exists()= all hold, so the =SIGCONT=
+   was delivered, the =SIGTERM= trap ran and the shell exited without =SIGKILL=.
+   The behaviour is right; only the notice is late. A full-timeout sleep rather
+   than an early wake is the signature of =wait_for_exit= (=process_tree/mod.rs=)
+   polling with nothing to watch: it watches a member only while
+   =read_stat(pid)= confirms =stat.start == start && !stat.zombie=, and with
+   =wake = NEVER = None= a member it declines to watch leaves =poll= an empty
+   descriptor set and a pure timeout.
+
+   *Not established:* why the runner would decline it. The child is our own, so
+   systemd's =ProtectProc= should not hide it, and the 0.03s pass on home-pc
+   shows the pidfd wake works where =/proc= is ordinary. Do not file this as a
+   zombie-liveness bug on the strength of the arithmetic alone.
+
+** Why neither gets a code change here
+
+   A recorded skip would suppress a signal whose cause is unknown, and the one
+   candidate mechanism above argues for the opposite of a widened bound -- a
+   containment layer that cannot read =/proc= should not infer that a process
+   has exited. Both want one runner-side observation first: whether
+   =read_stat= on a live own-child succeeds on =gpu-server-001=. That is a
+   =/proc= question on the host, like the disk floor in
+   [[file:2026-10-18-the-linux-rust-leg-dies-on-the-runners-cargo-target-disk-floor.org][the cargo-target note]],
+   and not a change to this crate.
+
+* 2026-11-01: the PTY-source guard names a new unregistered source
+
+  =cargo nextest run -p cargo-test-catalog --test nextest_resource_config_tests=
+  (=AH_TEST_RESOURCE_GUARD=1=, inside =scripts/nix-env.sh=) fails one test, 70 of 71
+  passing, on =agents= at cbab8c05a3 plus a change that touches neither the guard nor the
+  file it names (the account-limits campaign's =PrivateDaemon= watchdog):
+
+  #+begin_example
+  detected_pty_test_sources_are_accounted_for_by_resource_group
+  found PTY/terminal-heavy test sources that are not listed in COVERED_PTY_SOURCES (or
+  PTY_SOURCES_IN_SERIALIZED_GROUPS) and therefore may be missing nextest resource control:
+  crates/ah-cli/tests/modified_migration_launch.rs
+  #+end_example
+
+  The source was added by f3bffacd7f (=test(local-db): reproduce the modified-migration
+  launch failures as known failures=, 2026-10-31) and is unchanged since; the guard is a
+  static scan of the tree, so the result on =origin/agents= is the same. Same class as the
+  2026-10-20 list above; not registered here, for the reason given there (a registration
+  needs its own measured budget).
