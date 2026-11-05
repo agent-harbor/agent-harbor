@@ -848,7 +848,7 @@
     - spec: specs/Packaging.md
       sections: WebUI embedding and verification (Build contract)
       summary: States that a release job step evaluating the release-channel Nix outputs runs before the WebUI embed in its job, because git-adding the bundle dirties the tree and those outputs refuse a dirty tree. The Linux packages job therefore builds the Electron x64 app first; its staged `*-portable-release` CLI embeds the bundle the flake builds itself when none is git-tracked, as the dedicated Electron x64 job already did.
-      commits: pending (uncommitted; the review agent commits)
+      commits: c5f0a06d97
       approval: pending
 
 *** Verification
@@ -879,10 +879,10 @@
       status: passing (home-pc, 2026-11-04; each exits 0; cargo registry and devops contracts re-run after the last contract edit; all re-run by the review after merging origin/agents, each exit 0, the five workflow contracts inside the dev shell)
     - test_name: just test-nix-package-channel
       description: Existing channel test; it locks its own snapshot with the dev platform override and never sets AH_BUILD_CHANNEL, so it does not run the changed release branch.
-      status: pending (home-pc; two attempts on 2026-11-04 ended before a result: one terminated by SIGTERM at 10:07, one died with its agent at 13:16 while building the CLIs, its log showing every closure check and negative control passing until then; the review's run on the merged tree started 2026-11-04 23:25 and is still building)
+      status: passing (home-pc, 2026-11-05; the review's run on the merged tree, i.e. the c5f0a06d97 code, ran 2026-11-04 23:25 to 2026-11-05 02:58 under host load 45-120 and exited 0: "ah and agent-harbor are channel dev (checkout 2f287e6a3e9c); ah-release, agent-harbor-release and (by evaluation) agent-harbor-macos-app-release are channel release; release outputs refuse a dirty tree and a source without a revision"; log .result/test-logs/nix-package-channel.jjLkYP.log. Two earlier attempts on 2026-11-04 ended before a result: one terminated by SIGTERM at 10:07, one died with its agent at 13:16)
     - test_name: prek run --files <changed files>
       description: Every applicable changed-file hook, milestone lint included.
-      status: passing (home-pc, 2026-11-04; every hook passed except milestone-lint, which flagged only this entry's then-unfilled status placeholders; milestone-lint re-run after filling them: Passed)
+      status: passing (home-pc, 2026-11-04; every hook passed except milestone-lint, which flagged only this entry's then-unfilled status placeholders; milestone-lint re-run after filling them: Passed; re-run by the review on the merged tree with .cspell.json and the new issue file: cspell failed on words a merge on agents had dropped, passed after restoring them, and every hook passed)
 
 *** Implementation Details
     - Run 41732659870 (agents @ 99132e71e), job "Build Docker image (amd64)":
