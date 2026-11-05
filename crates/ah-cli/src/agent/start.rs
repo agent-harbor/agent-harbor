@@ -4020,6 +4020,17 @@ fn sandbox_parent_env_is_allowed(key: &str) -> bool {
         // `GOPATH`, `XDG_CACHE_HOME`): see
         // specs/Credentials-Management.md § "Developer Caches In An AH-Managed Home".
         || crate::agent::managed_home_env::is_tool_cache_env_var(key)
+        // `CARGO_TARGET_DIR` is the build-output location, not a tool-cache
+        // directory (it is not in `DEFAULT_TOOL_CACHE_DIRS`), so it is listed
+        // separately. A path-preserving branch build MUST inherit the dev
+        // shell's value so it reuses the CoW-inherited warm target instead of a
+        // cold per-directory default; the directory itself already crosses,
+        // since the dev shell keys it under
+        // `${XDG_CACHE_HOME:-$HOME/.cache}/ah/cargo-target/<id>`, inside the
+        // cache root `XDG_CACHE_HOME` already admits. See
+        // specs/FS-Snapshots/FS-Snapshots-Overview.md § "Build-Cache Warmth in
+        // Isolated Branches" (FSS-AREQ-WARM5).
+        || key == "CARGO_TARGET_DIR"
         || key.starts_with("LC_")
         || key.starts_with("AH_CMDTRACE_")
         // The exec-time veto's own switches (`AH_SAFETY_EXEC_VETO` and its
