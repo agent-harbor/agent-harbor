@@ -1451,8 +1451,10 @@ fn event_label(event: &SessionEvent) -> String {
             event.state.as_str()
         ),
         SessionEvent::SessionRepoInventorySample(event) => format!(
-            "Repository inventory: {} code lines, {} doc lines, {} tests",
-            event.tracked_code_loc, event.tracked_doc_loc, event.tracked_test_count
+            "Repository inventory: {} code lines, {} doc lines, {}",
+            event.tracked_code_loc,
+            event.tracked_doc_loc,
+            event.test_count_label()
         ),
         SessionEvent::SessionDeepResearchCompleted(event) => {
             format!("Deep research brief completed: {}", event.provider.as_str())

@@ -328,6 +328,14 @@ fn range_excludes_pre_existing_and_fetched_history_and_counts_lines() {
     // src/lib.rs: 2 non-blank, src/up.rs: 1, old.txt: 1; docs/renamed.md: 3.
     assert_eq!(inventory.tracked_code_loc, 4);
     assert_eq!(inventory.tracked_doc_loc, 3);
+    // No test catalog or runner reported a count: the sample says unknown,
+    // and its JSON carries no `tracked_test_count` (absent, not 0).
+    assert_eq!(inventory.tracked_test_count, None);
+    let sample_json = serde_json::to_value(&inventory).expect("inventory json");
+    assert!(
+        sample_json.get("tracked_test_count").is_none(),
+        "unknown test count must not serialize as a number: {sample_json}"
+    );
 
     // No raw names anywhere in the encoded frames.
     for event in &events {
@@ -407,7 +415,7 @@ fn commits_created_since_stops_at_history_older_than_the_command() {
 }
 
 #[test]
-fn inventory_counts_tests_and_skips_vendored_trees() {
+fn inventory_counts_lines_skips_vendored_trees_and_leaves_tests_unknown() {
     let sandbox = Sandbox::new("inventory");
     let repo = sandbox.init("inv");
     std::fs::create_dir_all(repo.join("src")).expect("mkdir");
@@ -428,8 +436,8 @@ fn inventory_counts_tests_and_skips_vendored_trees() {
     let inventory = git::inventory(&repo, &tree).expect("inventory");
     assert_eq!(inventory.code_loc, 6, "src only; vendor excluded");
     assert_eq!(inventory.doc_loc, 3, "milestones/ and *.org");
-    assert_eq!(
-        inventory.test_count, 3,
-        "two Rust tests and one Python test"
-    );
+    // The tree declares three tests, but no test catalog or test runner
+    // reported a count, so the count is unknown, not three (a guess from the
+    // source text) and not zero.
+    assert_eq!(inventory.test_count, None, "no reported count: unknown");
 }

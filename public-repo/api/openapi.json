@@ -20174,7 +20174,6 @@
           "repo_fingerprint",
           "tracked_code_loc",
           "tracked_doc_loc",
-          "tracked_test_count",
           "timestamp"
         ],
         "properties": {
@@ -20215,9 +20214,12 @@
             "minimum": 0
           },
           "tracked_test_count": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "format": "int64",
-            "description": "Discovered test count.",
+            "description": "The repository's test count as a test catalog or the session's test\nrunner reported it; `None` when neither reported one. Unknown is not\nzero: a reader shows no test count for it rather than `0`, and JSON\nomits the field. SSZ carries it as `Union[None, uint64]`, the\nencoding every other optional field of this crate uses.",
             "minimum": 0
           }
         }
