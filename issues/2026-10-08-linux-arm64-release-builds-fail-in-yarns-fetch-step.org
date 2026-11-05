@@ -159,3 +159,18 @@
   =2026-09-28-m3-mcl-001-loses-job-communication.md= and
   =2026-10-26-codetracer-ci-lanes-time-out-on-cold-ephemeral-garm-slots.md=.
   This file keeps the release-side record.
+
+  *Recurrence: release dry run 41948982353, 2026-11-05, at =c26d46d7a=.* The
+  failures the disposition above covers came back on the same pools. Under that
+  disposition the record gets the evidence and the tree does not change.
+
+  | Job (ID)                                       | Runner             | What happened                                                        |
+  |------------------------------------------------+--------------------+----------------------------------------------------------------------|
+  | Build Electron Linux (arm64) (126999942168)    | =garm-dr64yz8mvvhd= | Yarn's fetch step exited about 14 s after it started (02:19:06 to 02:19:20) |
+  | Build Docker image (arm64) (126999941912)      | =garm-jcacwbpkoucs= | Died in the same fetch step of =build-webui-csr-embed=                 |
+  | Build portable Linux binaries (aarch64) (126999942013) | =garm-e8lhyv0ni0bc= | Died in the same fetch step of =build-webui-csr-embed=         |
+  | Build Windows installers (arm64) (126999942079) | =garm-eyihifs6edt1= | Runner lost communication; its log returns =BlobNotFound= (HTTP 404)  |
+  | Build Docker image (amd64) (126999941860)      | =garm-bkuegsbn9ncj= | Runner shutdown signal; =nix build= killed, exit 137                  |
+
+  The substituter preflight timed out against =cache.metacraft-labs.com= on the
+  arm64 jobs.
