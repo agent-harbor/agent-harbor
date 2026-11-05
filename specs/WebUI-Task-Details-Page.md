@@ -6,7 +6,7 @@
 
 The operator uses the hub WebUI on the real fleet and judged the task details
 page "very user-unfriendly". This spec turns their feedback into numbered
-requirements (`TDP-AREQ1` to `TDP-AREQ14`), each with a design and an observable
+requirements (`TDP-AREQ1` to `TDP-AREQ15`), each with a design and an observable
 check, so a reviewer can tell from a test whether it holds. The quoted words
 are the operator's, verbatim. The Storybook design the operator made in April
 2026 (`Pages.stories.tsx` `TaskDetailsPage` at `c82ebc612f1`, plus the
@@ -407,6 +407,44 @@ stores, above all the sessions list, alive.
   a Playwright test presses Next 40 times and asserts exactly one main-frame
   navigation in total, no aborted list read caused by navigation, and the full
   list in the sidebar on the first frame after each press.
+
+### TDP-AREQ15: No infinite animation runs while the terminal is shown
+
+☐ Planned (the page's own animations are stopped; the terminal cursor is the
+terminal panel's).
+
+While the Terminal view is shown, nothing on the task page runs an infinite CSS
+animation, so a typed key is echoed in the DOM without waiting for the next
+60 Hz frame.
+
+- _Rationale:_ operator request R26: "I can feel a slight lag when interacting
+  with the terminal in the WebUI." The profile in
+  [the latency issue](../issues/2026-11-05-webui-terminal-keystroke-to-echo-latency.org)
+  shows the server path takes under 1 ms and the page adds about 25 to 30 ms:
+  while any infinite CSS animation runs, Chromium delivers the WebSocket
+  message and runs xterm's render on the next frame. Keydown to DOM is 26.4 ms
+  at p50 with the animations and 2.1 ms with them off. Three animations
+  matter, and only all three removed fixes it: the active-status dot
+  (`animate-pulse`), the cyan ring beside it (`animate-ping`), and the xterm
+  cursor blink (`xterm-cursor-blink`).
+- _Design:_ the page root carries `data-center-view` (`activity` or
+  `terminal`). One rule in `app.css` sets `animation: none` for
+  `.animate-pulse`, `.animate-ping` and `.animate-bounce` under
+  `[data-center-view='terminal']`, so every such animation in the page,
+  including those of components added later, stops with no per-component code;
+  the Activity view keeps them. The cursor blink belongs to the terminal panel
+  (`cursorBlink` in `TerminalPanel.tsx`): it must be static, or confined so it
+  does not share the terminal's paint, and that change is the terminal work's.
+  A new infinite animation anywhere in the task page needs the same scoping.
+  The rule moves with the page into the shared View (WTA-AREQ8) and applies to
+  the Storybook story too.
+- _Observed:_ a unit test reads the real stylesheet for the scoped rule and a
+  route test checks the attribute follows the view. The latency itself is
+  measured by `bench_webui_terminal_latency_hub` in
+  `webui/e2e-tests/webui-term/bench_webui_terminal_latency.spec.ts` with
+  `TERMINAL_LATENCY_P95_BUDGET_MS=15`: the keydown-to-DOM p95 must stay under
+  15 ms. The bench needs a built `ah`, Chromium and a hub, so it runs in the
+  terminal work's bench job, not in the unit suite.
 
 ## Re-evaluation against the story design (2026-11-05)
 

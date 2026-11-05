@@ -2515,6 +2515,7 @@ function TaskDetailsPageInner() {
       <div
         class="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-surface-page"
         data-testid="task-details"
+        data-center-view={centerView()}
         data-session-status={focusedSessionStatus() ?? ''}
       >
         {/* Task detail header — SessionBreadcrumbs (with live agents row +
