@@ -549,13 +549,45 @@
   regression through. That is why no =slow-timeout= override was added for the
   four timeouts in the eleventh entry, and it is the same argument.
 
+** A fifth instance, and the clearest of them (run 42014450537)
+
+   =ah-hang-diag progress::macos::tests::test_cpu_delta= failed on darwin:
+
+   #+begin_src rust
+     while started.elapsed() < Duration::from_millis(120) {
+         acc = std::hint::black_box(acc.wrapping_mul(...).wrapping_add(1));
+     }
+     let delta = after.delta_from(&before);
+     assert!((80_000..5_000_000).contains(&delta.cpu_time_us), "...");
+   #+end_src
+
+   It busy-loops for *120 ms of wall time* and then requires the process to
+   have accrued *at least 80 ms of CPU time*. On a host at load 32--69 the
+   thread is descheduled for much of that window, so the CPU accrued falls
+   under the floor and the *lower* bound fails. The quantity measured is CPU
+   time; the quantity bounding the measurement is the wall clock. Nothing
+   about the sampler is wrong.
+
+   The fix is structural and obvious here: loop until =delta.cpu_time_us=
+   reaches the target (with a generous wall-clock backstop to fail rather than
+   hang), instead of looping until the clock says 120 ms. That measures the
+   thing the test is about.
+
+   For the record, since this is in a crate this campaign changed: the EWMA
+   fix touched =progress/scoring.rs= and =progress/window.rs= only, not
+   =progress/macos/mod.rs=, and =test_cpu_delta= was among the 451 that passed
+   locally on aarch64-darwin after that change. Different mechanism, different
+   file, and it fails on load.
+
 ** The question
 
-   Is it worth converting these four to structural assertions? It is more work
+   Is it worth converting these five to structural assertions? It is more work
    than widening a budget and it is the only version that is both quiet and
    truthful. The owners of each test should decide; the measurements above are
-   what they need, and each failure's margin (6.7%, 18%) shows how little
-   headroom the current form has.
+   what they need, and the margins (6.7%, 18%) show how little headroom the
+   current form has. =test_cpu_delta= is the one to start with, because its
+   structural form is a two-line change and it is already measuring the right
+   quantity -- it just lets the wall clock decide when to stop looking.
 
 * Thirteenth entry: a segfaulting linker ended Sandbox isolation's green streak
 
