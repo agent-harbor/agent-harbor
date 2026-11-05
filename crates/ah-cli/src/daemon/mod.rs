@@ -43,6 +43,7 @@ pub mod agent_screen_collector;
 pub mod browser_page_collector;
 pub mod desktop_input;
 pub(crate) mod displacement;
+pub(crate) mod isolated;
 
 /// Declare that this process exits once the daemon it runs returns, so the
 /// shutdown watchdog also covers the runtime teardown after it. The `ah`

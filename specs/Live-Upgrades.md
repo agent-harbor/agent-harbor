@@ -1370,8 +1370,9 @@ cannot be ordered. "Current" is a separate fact, implemented in LU-M2
   the user's primary daemon, which rollouts upgrade, and an installed
   (`release`-channel) `ah` ignores a dev shell's worktree suffix. An
   isolated daemon that nonetheless holds live sessions falls under this
-  spec's upgrade policy like the primary one. How a rollout reaches it is
-  not specified yet (§ Not Yet Covered). _Amended 2026-11-04 per the
+  spec's upgrade policy like the primary one; a rollout's activation
+  reaches it as "A rollout's activation and isolated daemons" below says.
+  _Amended 2026-11-04 per the
   operator's decisions of that day (issue
   `2026-11-04-a-session-launched-inside-an-agent-harbor-dev-shell-is-recorded-by-a-stale-worktree-daemon`,
   § Decisions, 1 and 2; agent-harbor d9e4d8c446, dotfiles 617be7d). The
@@ -1427,6 +1428,50 @@ cannot be ordered. "Current" is a separate fact, implemented in LU-M2
   `2026-11-04-replaced-primary-daemons-keep-running-for-hours`). How their
   coordinates were taken over is not proven. The rule makes a daemon
   leave however it happened._
+
+- **A rollout's activation and isolated daemons.** After it hands the
+  primary over, the activation looks at the user's isolated daemons. A dev
+  shell gave each one a state directory of its own. Its name is the
+  worktree suffix (`<worktree dir name>-<hash>`), and it sits under the
+  default state directory: on Linux,
+  `~/.local/state/agent-harbor/<suffix>/server.pid` with its database at
+  `~/.local/share/agent-harbor/<suffix>/daemon.sqlite`. Every subdirectory
+  whose `server.pid` instance lock is held is looked at. For each one:
+  - It is left alone when it runs a dev build: its PID file's build channel
+    is not `release`, as a dev-build test's daemon has. It is also left
+    alone when it runs the current build, or when its PID file does not
+    name the process that holds its lock (on Linux, from `/proc/locks`, and
+    owned by this user).
+  - Otherwise it is stopped with SIGTERM, its ordinary shutdown, only when
+    it provably holds no session. That means its database (the one the
+    process has open, else the derived path) lists no session in a status
+    other than `stopped`, `completed`, `failed`, `cancelled` or `reclaimed`,
+    and it has no live child process. A `finished` session still holds its
+    resources and counts.
+  - Every doubt leaves it running and reported: a database not found or not
+    readable, children that cannot be counted, a lock holder that cannot be
+    confirmed. Off Linux the last two are always so, and nothing is stopped.
+  - One that holds sessions is reported on standard error with the host,
+    the daemon's pid and its session ids, and left running. The next rollout
+    looks again.
+
+  Isolated daemons are not handed over. A successor would need that
+  daemon's state paths, which a release build no longer derives from a dev
+  shell (`d9e4d8c446`). Their sessions need no hand-over: no operator
+  session starts on one any more, so they end where they run.
+
+  Known limits:
+  - A foreground session's recorder may be registered with the primary
+    rather than the isolated daemon (they share the task-manager socket
+    path), so the isolated daemon's database can omit a session whose
+    client still talks to it.
+  - A stale row (a session whose recorder died) keeps its daemon running
+    and reported on every rollout. No release build starts that daemon
+    again, so an operator stops it.
+
+  The activation's result and exit status are those of the primary's
+  hand-over; this step only reports. _Decided 2026-11-05 by the fleet
+  manager (option A of three), applying the operator's decision 2b._
 
 - **Daemons are started from the current build.** Every spawn of a governed
   daemon runs the current root's `bin/ah`, whatever the spawning process
@@ -1857,12 +1902,11 @@ relays in the sessions reconnect without the agent seeing an error.
 
 Recorded so that no milestone claims them silently:
 
-- **Isolated daemons that hold live sessions.** They fall under the
-  upgrade policy (§ Daemon replacement, "Which daemon it governs"), but a
-  rollout's activation hands over only the daemon whose PID file it
-  records, so nothing upgrades one yet. Since the 2026-11-04 decisions no
-  operator session should start on one, so the case is left for when one
-  is found holding sessions.
+- **Moving an isolated daemon's sessions to the current build.** A rollout
+  stops idle isolated daemons and reports busy ones (§ Daemon replacement,
+  "A rollout's activation and isolated daemons"). Handing one over would
+  need an explicit, channel-independent name for a daemon's state root,
+  which specs/Local-State-Channels.md does not have.
 
 - **Remote, VM and devcontainer sessions.** The executor's own daemon applies
   the policy to the runners on its machine, and the hub shows the states it
