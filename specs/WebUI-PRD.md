@@ -263,6 +263,47 @@ Lines 3-5: **ALWAYS 3 fixed-height activity rows** (never empty, never more, nev
 - **Trigger**: Agent has requested feedback or is paused waiting for user input
 - **Behavior**: Draws attention to tasks requiring user action
 
+#### Sessions beside tasks
+
+Operator decision (2026-11-05): every session the server knows can be listed
+on the dashboard and opens its task-details page, including the sessions that
+have no task on it. On a fleet hub those are most of them: sessions launched
+directly on fleet hosts (`ai --ah-lite`) and registered with the hub by each
+host's daemon, and sessions started from the CLI.
+
+- **What is listed.** The dashboard lists the server's tasks and, below them,
+  every listed session that none of those tasks shows (a task names its
+  sessions in its `loop_state.sessionIds` and `activeSessionId`). This
+  includes the fleet sessions a workstation daemon lists (Self-Hosted-Fleet
+  M15). The dashboard loads the first page of tasks (50), so a session of a
+  task beyond it is listed as a session of its own. Without tasks, the
+  dashboard lists the sessions alone, as before.
+- **The card.** A session card shows the session's status, whether it awaits
+  input, its agent, when it started and, for a session that names one, the
+  host it runs on (a VM session names its VM; a fleet session shows its
+  origin badge instead). Its title is the prompt; for a session whose prompt the
+  server does not know, the operator's description of the launch
+  (`--description`), else, for a fleet session, the server it runs on, else
+  its agent and host ("Claude on nixos-ci-bare-002"). A direct session's
+  registration carries no prompt, working directory or repository
+  (Auto-Daemonization.md, "Daemon as local proxy", item 6), so a default
+  label drawn from the working directory is not shown; that is an open
+  decision (`issues/2026-11-02-a-direct-session-on-the-hub-has-no-label-without-description-and-no-branch-or-commit.org`).
+- **Opening it.** The card's title links to `/tasks/<session id>`.
+- **Paging, filter and order.** The newest 50 sessions are loaded first and
+  "Show more" loads 50 more, up to the newest 1000, with "Loaded the newest N
+  of M sessions". The status filter is applied by the server (`status` on
+  `GET /api/v1/sessions`), so it covers every session, not only the loaded
+  ones; the repository filter still applies to the loaded sessions only.
+  "Inbox order" orders the listed sessions as it does without tasks.
+- **Live activity.** A card follows its session's event stream only while it
+  holds one of four live slots shared by the dashboard's cards; the others
+  wait in order. A browser keeps at most six connections per origin over
+  HTTP/1.1 (how a hub on the LAN is reached), so a stream per running card
+  held all of them and the page's own requests queued behind the streams. A
+  card without a slot shows its status and whether it awaits input from the
+  session list, refreshed every 30 seconds.
+
 #### Human Feedback System
 
 When an agent requests human feedback during a long-running task, the WebUI provides

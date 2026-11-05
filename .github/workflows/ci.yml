@@ -206,6 +206,9 @@ jobs:
       - name: Verify release builds check release-ref ancestry
         run: just test-release-channel-ancestry-contract
 
+      - name: Verify the arm64 release Yarn diagnostic is failure-only
+        run: just test-arm64-yarn-failure-diagnostics-contract
+
       - name: Verify the migration promotion gate
         run: just test-migration-promotion-gate-contract
 

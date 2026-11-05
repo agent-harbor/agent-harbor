@@ -361,6 +361,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     handleScrubberMomentClick,
     handleSessionSelection,
     handleStopFocusedSession,
+    active,
     handleSubmitPrompt,
     handleTimelineBranch,
     healthChips,
@@ -434,6 +435,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     terminalGrid,
     terminalLinkSpans,
     terminalOpened,
+    setTerminalViewerSize,
     terminalReadOnly,
     terminalRecordingUrl,
     terminalViewLayout,
@@ -481,7 +483,11 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             <HamburgerMenu sections={menuSections()} isActive={() => false} />
             <Show when={focusedSessionId()}>
               {sessionId => (
-                <TaskPriorityLight sessionId={sessionId()} priority={task()?.priority} />
+                <TaskPriorityLight
+                  sessionId={sessionId()}
+                  priority={task()?.priority}
+                  active={active()}
+                />
               )}
             </Show>
             <div class="min-w-0 flex-1">
@@ -694,6 +700,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             <div class="hidden sm:contents" data-testid="open-ide-desktop-actions">
               <OpenInIdeButton
                 taskId={taskId() ?? ''}
+                preferencesClient={api}
                 session={task() ?? null}
                 platformMode={capabilities().mode}
               />
@@ -752,7 +759,13 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
         {/* Inbox Prioritization M5: the focused session's priority and
             warmth, and its inbox explanation while it waits. */}
         <Show when={focusedSessionId()} keyed>
-          {sessionId => <InboxItemStrip sessionId={sessionId} cacheWarmth={task()?.cacheWarmth} />}
+          {sessionId => (
+            <InboxItemStrip
+              sessionId={sessionId}
+              cacheWarmth={task()?.cacheWarmth}
+              active={active()}
+            />
+          )}
         </Show>
 
         {/* Semantic search panel overlay */}
@@ -1121,7 +1134,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   </div>
                   <Show when={terminalOpened()}>
                     <div
-                      class="min-h-0 flex-1 overflow-auto"
+                      class="min-h-0 min-w-0 flex-1 overflow-auto"
                       classList={{ hidden: centerView() !== 'terminal' }}
                       ref={hiddenWhen(() => centerView() !== 'terminal')}
                       aria-hidden={centerView() !== 'terminal' ? 'true' : undefined}
@@ -1130,9 +1143,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                       data-terminal-grid-rows={terminalGrid().rows}
                       data-terminal-scroll={terminalViewLayout().scroll ? 'true' : 'false'}
                       data-terminal-letterbox={terminalViewLayout().letterbox ? 'true' : 'false'}
-                      style={{
-                        'min-width': `${terminalViewLayout().desiredCenterWidthPx}px`,
-                      }}
                     >
                       {/* Remounted when the session ends while it is shown (the
                         live socket is replaced by the recording playback) and
@@ -1162,6 +1172,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                           initialCols={terminalGrid().cols}
                           initialRows={terminalGrid().rows}
                           onGrid={grid => setTerminalGrid(grid)}
+                          onViewerSize={setTerminalViewerSize}
+                          inputEnabled={active()}
                           spans={terminalLinkSpans()}
                           onOpenFileLink={handleOpenTerminalFileLink}
                           linkResolver={terminalLinkResolver}

@@ -619,3 +619,23 @@
   failure. If it recurs on the same runner, the next question is memory
   pressure during linking on that host rather than anything in this
   repository.
+
+* Fourteenth entry: a 504 from a third-party release page took the Windows shard
+
+  =Rust tests | windows-x64 (1/3)= in run 42051550984 failed at 13.2 min in
+  =Set up the Reprobuild dev environment= -- not the 90-minute cap, a refusal:
+
+  #+begin_example
+  curl: (22) The requested URL returned error: 504
+  repro exec: error: could not provision the C compiler that compiles the recipe
+  route: the pinned gcc-winlibs@16.1.0 archive
+     https://github.com/brechtsanders/winlibs_mingw/releases/download/...
+  failure: tool-resolution failed: all tarball archive URLs failed for gcc-winlibs@16.1.0
+  #+end_example
+
+  An upstream HTTP 504 while fetching a third-party MinGW-w64 archive. The
+  first network fault in this ledger, and the fourteenth required-gate failure
+  that is not about the tree.
+
+  Nothing on this tree touches it: the only Windows change in the run is the
+  Playwright step's bound, and that step was skipped.

@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+log_dir="${AH_TEST_LOG_DIR:-${root}/.result/test-logs}"
+mkdir -p "$log_dir"
+log_file="$(mktemp "${log_dir}/arm64-yarn-failure-diagnostics-contract.XXXXXX.log")"
+
+fail() {
+  printf 'arm64 Yarn failure diagnostics contract failed; log: %s (%s bytes)\n' \
+    "$log_file" "$(wc -c <"$log_file")" >&2
+  exit 1
+}
+
+python3 "${root}/tests/arm64_yarn_failure_diagnostics_contract.py" >"$log_file" 2>&1 || fail
+
+printf 'ok: the arm64 release jobs diagnose a failed Yarn install only on failure, without changing their result\n'

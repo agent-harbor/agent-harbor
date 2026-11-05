@@ -4716,6 +4716,14 @@ test-publish-release-workflow-contract:
 test-release-channel-ancestry-contract:
     @bash "{{root-dir}}/tests/release-channel-ancestry-contract-test"
 
+# BPP-M2j (temporary): release.yml's three Linux arm64 jobs print the memory,
+# cgroup and kernel-log facts of a failed Yarn install only after it fails,
+# without changing the job's result
+# (issues/2026-10-08-linux-arm64-release-builds-fail-in-yarns-fetch-step.org).
+# Executes the step's script with failing and working stubbed tools.
+test-arm64-yarn-failure-diagnostics-contract:
+    @bash "{{root-dir}}/tests/arm64-yarn-failure-diagnostics-contract-test"
+
 # DBISO-M5: the migration gates of specs/Database-Promotion-Gates.md in
 # synthetic repositories: the range check of the promotion gate (renumber,
 # edit, deletion, back-dated addition, collisions, recomputed manifest lines,

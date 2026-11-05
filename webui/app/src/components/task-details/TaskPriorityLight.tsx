@@ -20,6 +20,8 @@ export interface TaskPriorityLightProps {
   sessionId: string;
   /** The session's level as the session record has it. */
   priority: SessionPriority | undefined;
+  /** Whether the page is on screen; a warm page binds no keys (TDP-AREQ1). */
+  active?: boolean;
 }
 
 export function TaskPriorityLight(props: TaskPriorityLightProps) {
@@ -47,6 +49,7 @@ export function TaskPriorityLight(props: TaskPriorityLightProps) {
 
   onMount(() => {
     const onKey = (event: KeyboardEvent) => {
+      if (props.active === false) return;
       if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
       if (isTextEntry(event.target)) return;
       const index = ['1', '2', '3', '4'].indexOf(event.key);

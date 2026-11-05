@@ -32,9 +32,10 @@ use std::time::Duration;
 
 use ah_local_db::{DirectSessionRecord, DirectSessions, SessionRecord, TenantContext};
 use ah_rest_api_contract::{
-    DAEMON_ANSWER_MAX_BYTES, DAEMON_ATTACH_STREAM_CONTENT_TYPE, DAEMON_CHANNEL_REQUEST_EVENT,
-    DIRECT_SESSION_ORIGIN_HEADER, DaemonDiffAnswer, DirectSessionDaemon, DirectSessionOrigin,
-    DirectSessionRegistered, DirectSessionRegistration, SessionStatus,
+    DAEMON_ANSWER_MAX_BYTES, DAEMON_ATTACH_STREAM_CONTENT_TYPE, DAEMON_CHANNEL_HELLO_EVENT,
+    DAEMON_CHANNEL_REQUEST_EVENT, DIRECT_SESSION_ORIGIN_HEADER, DaemonChannelHello,
+    DaemonDiffAnswer, DirectSessionDaemon, DirectSessionOrigin, DirectSessionRegistered,
+    DirectSessionRegistration, SessionStatus,
 };
 use axum::{
     Extension, Json,
@@ -733,7 +734,16 @@ pub async fn daemon_channel_stream(
             opened: std::time::Instant::now(),
         },
     );
-    let stream = futures::stream::unfold(
+    // First, which hub this is: a daemon that reaches this hub by two
+    // addresses then holds one stream, not two that evict each other.
+    let hello = Event::default()
+        .event(DAEMON_CHANNEL_HELLO_EVENT)
+        .json_data(DaemonChannelHello {
+            hub_id: crate::daemon_channel::hub_instance_id().to_string(),
+            generation,
+        })
+        .unwrap_or_else(|_| Event::default().comment("unencodable hello"));
+    let requests = futures::stream::unfold(
         (opened.requests, guard),
         |(mut requests, guard)| async move {
             let request = requests.recv().await?;
@@ -744,6 +754,8 @@ pub async fn daemon_channel_stream(
             Some((Ok::<Event, Infallible>(event), (requests, guard)))
         },
     );
+    let stream =
+        futures::stream::once(std::future::ready(Ok::<Event, Infallible>(hello))).chain(requests);
     Ok(Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive"))
         .into_response())

@@ -52,9 +52,20 @@ interface SessionContextValue {
   sortOrder: () => SessionSortOrder;
   setSortOrder: (value: SessionSortOrder) => void;
   requestSessionsRefresh: () => void;
+  /**
+   * Load the next page of sessions (the newest are loaded first). Whether
+   * there are more to load is `sessionsData().total` against the loaded
+   * items.
+   */
+  loadMoreSessions: () => void;
   stopSession: (sessionId: string) => Promise<void>;
   cancelSession: (sessionId: string) => void;
 }
+
+/** Sessions loaded per page of the dashboard's list. */
+export const SESSIONS_PAGE_SIZE = 50;
+/** The most sessions the list loads (the server's page limit is 1000). */
+export const SESSIONS_MAX_LOADED = 1000;
 
 /** How the task list is ordered (`Inbox order`: specs/Inbox-Prioritization.md § "WebUI Changes"). */
 export type SessionSortOrder = 'newest' | 'inbox';
@@ -98,6 +109,12 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
   // This signal allows SSR to render sessions immediately without waiting for client-side
   // store initialization. Once the store is ready, it takes over as the source of truth.
   const [ssrSessions, setSsrSessions] = createSignal<SessionsResponse>({ items: [], total: 0 });
+  // How many of the newest sessions are loaded, and how many the server has
+  // for the current status filter. A hub can list hundreds of sessions (the
+  // fleet's direct sessions), so the list grows a page at a time, and the
+  // status filter is the server's, not applied to the loaded page alone.
+  const [sessionsLimit, setSessionsLimit] = createSignal(SESSIONS_PAGE_SIZE);
+  const [sessionsTotal, setSessionsTotal] = createSignal<number | undefined>(undefined);
   // Flag to suppress the first auto-refresh when SSR-provided sessions are being used.
   // Without this, refreshSessions() would immediately overwrite the initial data with
   // an empty result (because the client-side API call doesn't include tenant/project params).
@@ -129,7 +146,7 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
     const items = store()!.listSessions();
     return {
       items,
-      total: items.length,
+      total: Math.max(sessionsTotal() ?? items.length, items.length),
     };
   });
 
@@ -153,6 +170,8 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
     if (!data) return;
     // Set SSR sessions signal - this makes the data available immediately for rendering
     setSsrSessions(data);
+    // The server's count, until the first refresh of the live store reports it.
+    setSessionsTotal(data.total);
     if (store()) {
       // Store is ready — initialize immediately
       store()!.initialize({ sessions: data.items });
@@ -169,7 +188,30 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
     void refetchSessions();
   };
 
-  const refetchSessions = async () => {
+  // One refresh at a time: a request made while one is in flight (the
+  // interval, a new status filter, "Show more") runs once it ends, with the
+  // parameters of that moment, so an older answer never replaces a newer one.
+  let refreshInFlight: Promise<void> | undefined;
+  let refreshAgain = false;
+  const refetchSessions = async (): Promise<void> => {
+    if (refreshInFlight) {
+      refreshAgain = true;
+      return refreshInFlight;
+    }
+    refreshInFlight = (async () => {
+      do {
+        refreshAgain = false;
+        await refetchSessionsOnce();
+      } while (refreshAgain);
+    })();
+    try {
+      await refreshInFlight;
+    } finally {
+      refreshInFlight = undefined;
+    }
+  };
+
+  const refetchSessionsOnce = async () => {
     if (typeof window === 'undefined' || !store()) {
       return;
     }
@@ -184,7 +226,13 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
 
     try {
       // Use LiveStore's refreshSessions method
-      await Effect.runPromise(store()!.refreshSessions());
+      const total = await Effect.runPromise(
+        store()!.refreshSessions({
+          perPage: sessionsLimit(),
+          ...(statusFilter() ? { status: statusFilter() } : {}),
+        }),
+      );
+      setSessionsTotal(total);
       // Trigger recomputation of derived state
       bumpDataVersion();
     } catch (error) {
@@ -192,6 +240,25 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
       addToast('error', 'Failed to refresh session list. Please try again.');
     }
   };
+
+  const loadMoreSessions = () => {
+    if (sessionsLimit() >= SESSIONS_MAX_LOADED) return;
+    setSessionsLimit(limit => Math.min(limit + SESSIONS_PAGE_SIZE, SESSIONS_MAX_LOADED));
+    // An explicit request: never the refresh an SSR hand-over suppresses.
+    suppressNextRefresh = false;
+    void refetchSessions();
+  };
+
+  // A new status filter is the server's to apply: reload from the first page.
+  let lastStatusFilter = statusFilter();
+  createEffect(() => {
+    const status = statusFilter();
+    if (status === lastStatusFilter) return;
+    lastStatusFilter = status;
+    setSessionsLimit(SESSIONS_PAGE_SIZE);
+    suppressNextRefresh = false;
+    void refetchSessions();
+  });
 
   let initialRefreshStarted = false;
   createEffect(() => {
@@ -280,6 +347,7 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
     sortOrder,
     setSortOrder,
     requestSessionsRefresh,
+    loadMoreSessions,
     stopSession,
     cancelSession,
   };

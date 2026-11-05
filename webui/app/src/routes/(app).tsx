@@ -7,7 +7,7 @@ import { Show } from 'solid-js';
 
 import { Navbar } from '../components/layout/Navbar';
 import { InboxNavigation } from '../components/common/InboxNavigation';
-import { Footer } from '../components/layout/Footer';
+import { AppFrame } from '../components/layout/AppFrame';
 import { HostedAuthGate } from '../components/platform/HostedAuthGate';
 import { InboxProvider } from '../contexts/InboxContext';
 import { apiClient } from '../lib/api';
@@ -48,18 +48,18 @@ export default function AppLayout(props: RouteSectionProps) {
   return (
     <HostedAuthGate>
       <InboxProvider>
-        <div class="flex h-screen flex-col bg-surface-page">
-          <Show when={!hasOwnTopBar(location.pathname)}>
-            <Navbar
-              inputRequired={<InboxNavigation />}
-              templatePicker={{ loadTemplates, onSubmit: submitTemplate }}
-            />
-          </Show>
-          <main id="main" class="flex-1 overflow-hidden">
-            {props.children}
-          </main>
-          <Footer />
-        </div>
+        <AppFrame
+          navbar={
+            <Show when={!hasOwnTopBar(location.pathname)}>
+              <Navbar
+                inputRequired={<InboxNavigation />}
+                templatePicker={{ loadTemplates, onSubmit: submitTemplate }}
+              />
+            </Show>
+          }
+        >
+          {props.children}
+        </AppFrame>
       </InboxProvider>
     </HostedAuthGate>
   );

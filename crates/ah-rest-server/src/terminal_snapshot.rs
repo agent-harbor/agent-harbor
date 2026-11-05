@@ -67,6 +67,7 @@ pub async fn resolve(
         offset,
         skip,
         raw,
+        size,
     } = subscription;
     if let Some(backlog) = snapshot {
         return ScreenBacklog {
@@ -96,7 +97,7 @@ pub async fn resolve(
     }
     if let (Some(path), Some(until)) = (recording, until) {
         let backlog = raw.backlog.clone();
-        let rebuilt = tokio::task::spawn_blocking(move || rebuild(path, until, &backlog))
+        let rebuilt = tokio::task::spawn_blocking(move || rebuild(path, until, &backlog, size))
             .await
             .map_err(|join| std::io::Error::other(join.to_string()))
             .and_then(|result| result);
@@ -122,8 +123,16 @@ pub async fn resolve(
             ),
         }
     }
+    // Painted from the retained frames alone: the grid first, unless they
+    // begin with it, so the agent's cursor movements land where it drew them.
+    let mut backlog = raw.backlog;
+    if let Some(size) = size {
+        if !matches!(backlog.first(), Some(TaskManagerMessage::PtyResize(_))) {
+            backlog.insert(0, TaskManagerMessage::PtyResize(size));
+        }
+    }
     ScreenBacklog {
-        backlog: raw.backlog,
+        backlog,
         painted: false,
         offset: None,
         skip: 0,
@@ -142,8 +151,12 @@ fn rebuild(
     recording: PathBuf,
     until: u64,
     backlog: &[TaskManagerMessage],
+    size: Option<(u16, u16)>,
 ) -> std::io::Result<(Vec<TaskManagerMessage>, Option<u64>)> {
-    let mut model = ScreenModel::new(80, 24);
+    // The recording's own resizes set the grid; one that records none (or a
+    // recorder that reported its size only to the hub) keeps the hub's.
+    let (cols, rows) = size.unwrap_or((80, 24));
+    let mut model = ScreenModel::new(cols, rows);
     let mut recorded = crate::pty_stream::stream_recorded_terminal(recording, 0, until);
     let mut read: u64 = 0;
     while let Some(frame) = recorded.blocking_recv() {
@@ -182,5 +195,80 @@ fn apply(model: &mut ScreenModel, frame: &TaskManagerMessage) {
         TaskManagerMessage::CommandChunk(chunk) => model.process(&chunk.data),
         TaskManagerMessage::PtyResize((cols, rows)) => model.resize(*cols, *rows),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::task_socket::TerminalSubscription;
+
+    /// The retained frames of a long-running session no longer hold the
+    /// `PtyResize` its recorder sent at the start, and there is no recording
+    /// to rebuild the screen from: the follower is told the grid before the
+    /// frames, as a terminal of another size would draw them as garbage.
+    #[tokio::test]
+    async fn retained_frames_alone_are_sent_after_the_grid() {
+        let (sender, receiver) = broadcast::channel(4);
+        drop(sender);
+        let subscription = ScreenSubscription {
+            snapshot: None,
+            offset: None,
+            skip: 0,
+            raw: TerminalSubscription {
+                floor: Some(4096),
+                backlog: vec![TaskManagerMessage::PtyData(b"\x1b[42;1Hstatus".to_vec())],
+                receiver,
+            },
+            size: Some((197, 43)),
+        };
+        let painted = resolve("s-grid", subscription, None).await;
+        assert!(!painted.painted);
+        assert_eq!(
+            painted.backlog,
+            vec![
+                TaskManagerMessage::PtyResize((197, 43)),
+                TaskManagerMessage::PtyData(b"\x1b[42;1Hstatus".to_vec()),
+            ]
+        );
+    }
+
+    /// Through the hub: the recorder reported 100×30, the stream then reached
+    /// the hub with a gap (so the model is not trusted and the retained frames
+    /// start after it), and the agent's window grew to 197×43 later. With no
+    /// recording to rebuild from, the follower is told the grid the retained
+    /// frames begin with — not the latest — and the later resize where it
+    /// stands.
+    #[tokio::test]
+    async fn the_grid_sent_first_is_the_one_the_retained_frames_begin_with() {
+        let hub = crate::task_socket::TaskSocketHub::new();
+        let session = "s-gap";
+        for msg in [
+            TaskManagerMessage::BacklogFloor(0),
+            TaskManagerMessage::PtyResize((100, 30)),
+            TaskManagerMessage::PtyData(b"before".to_vec()),
+            // The stream skipped bytes: the hub's model can no longer be trusted.
+            TaskManagerMessage::BacklogFloor(4096),
+            TaskManagerMessage::PtyData(b"drawn at 100x30".to_vec()),
+            TaskManagerMessage::PtyResize((197, 43)),
+            TaskManagerMessage::PtyData(b"drawn at 197x43".to_vec()),
+        ] {
+            hub.record(session, msg).await;
+        }
+        let subscription = hub.subscribe_screen(session).await;
+        assert!(
+            subscription.snapshot.is_none(),
+            "a model with a gap is not trusted"
+        );
+        let painted = resolve(session, subscription, None).await;
+        assert_eq!(
+            painted.backlog,
+            vec![
+                TaskManagerMessage::PtyResize((100, 30)),
+                TaskManagerMessage::PtyData(b"drawn at 100x30".to_vec()),
+                TaskManagerMessage::PtyResize((197, 43)),
+                TaskManagerMessage::PtyData(b"drawn at 197x43".to_vec()),
+            ]
+        );
     }
 }
