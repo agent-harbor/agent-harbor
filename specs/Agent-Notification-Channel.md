@@ -936,7 +936,7 @@ resume with `--since <cursor>` or by the actionable set printed on attach), an
 default format (`--format json` stays available). With no flag inside a session the
 command streams this session's own queue, merged with the sessions it launched,
 transitively. Event ids stay per queue; the global key of an event is its queue, epoch
-and id, assigned once by the origin when the event is written (a reader who may not see the queue's owning session gets an opaque per-reader surrogate instead). Each line carries its
+and id, assigned once by the origin when the event is written (a reader who may not see the queue's owning session gets the event's random `eid` and no queue, epoch or id). Each line carries its
 cursor, any number of monitors may run over one scope (the presence record above
 and the `monitor-delivered` record become per monitor instance, a pending change:
 presence means at least one live monitor, and the Active Proxy note skips at the

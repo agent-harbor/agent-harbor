@@ -2689,16 +2689,29 @@ changes while the monitor is away.
 - **Option A, as specified** (the target). Everything in the table.
 - **Option C, A without the visibility generation on resume.** A resume with a cursor
   always prints the attach output (the actionable set, the `AH ended` line and the
-  snapshot line) as if visibility had changed. This removes `<g>`, the hashed counters,
-  the scope tags, the reader daemon's `cur` key and the applied-generation rule, and
-  makes the snapshot atomic with the position only. A running monitor still needs a way to
-  learn of a flip (the hub can re-send the affected sessions' levels to that connection and
-  the shown-set turns them into `[entered]` and `session.hidden`), so the markers shrink to
-  a signal and the cursor loses its last field. _Gives up:_ a quiet resume. Every re-arm of
-  an `--until-event` loop pays the attach output again (usually one snapshot line when the
-  fleet is quiet, the whole folded set when it is not), and an agent re-reads a menu it has
-  already seen. This is the cut with the best ratio when team-level access rules are not the
-  first target.
+  snapshot line) as if visibility had changed, and continues from the snapshot's cursor.
+  This removes `<g>`, the hashed counters, the scope tags, the reader daemon's `cur` key
+  and the applied-generation rule, and makes the snapshot atomic with the position only.
+  A running monitor still needs a way to learn of a flip (the hub can re-send the
+  affected sessions' levels to that connection and the shown-set turns them into
+  `[entered]` and `session.hidden`), so flip markers, the shown-set and the atomic
+  snapshot all stay for running monitors; only the cursor's last field goes.
+  _Gives up (as defined here):_ a quiet resume **and the events between the old cursor and
+  the snapshot.** Because the resume continues from the snapshot's cursor, what happened
+  in the interval and has already stopped needing action is not replayed: an answered
+  `input`, `info` events, journal entries and the identity of a normal ending. That is
+  the same loss as Option D, limited to the interval of a resume. Every re-arm of an
+  `--until-event` loop also pays the attach output again (usually one snapshot line when
+  the fleet is quiet, the whole folded set when it is not).
+- **Option C′, C plus a replay from the old cursor.** A resume prints the attach output
+  and then replays the events after the old cursor, evaluated under the current rules (as
+  Option A already replays). This keeps exact event continuation, which is what the
+  operator confirmed, and still removes `<g>` and its machinery. _Costs:_ the replay must
+  not print events the attach output already covers (the shown-set and `eid` do that),
+  and a reader who lost access in the interval needs the replay filtered so that it
+  names nothing it may no longer see; a reader who gained access gets no pre-grant
+  history, as in Option A. The preface and the replay together cost more tokens on a
+  re-arm than Option A's quiet resume.
 - **Option D, level only, no cursors beyond the own queue.** `--since` stays the
   own-queue event id it is today. Every attach prints the actionable set, the `AH ended`
   count and the snapshot line; events stream after it. Positions need not be visible to a
@@ -2717,14 +2730,126 @@ changes while the monitor is away.
 the costly parts are built only when they pay**: first the local feed with its cursor
 (the tagged `L` entry with its check value, no hub), which covers the single-executor
 case and the harness that restarts its monitor; then the hub feed with permuted
-positions, the check value, `before` tokens and ingest dedup, which a fleet needs; last
-the visibility generation and flip markers, which matter only where per-session access
-rules are configured (with no rules, every team member observes every session, so `<g>`
-never moves). If the operator wants fewer moving parts in the first release, cut to
-**Option C**: it keeps exact event continuation, which is what the operator confirmed, and
-costs tokens only on a re-arm, not correctness. Option D is not recommended: it trades the
-no-event-lost guarantee for a smaller implementation, and the reviews found the hardest
-problems in the visibility part that C already removes from the resume path.
+positions, the check value, `before` tokens and ingest dedup, which a fleet needs. The
+visibility generation and flip markers **cannot be deferred to a last slice**: `<g>` also
+moves on team-membership changes, on a session turning incognito (FMON-AREQ16), on a
+successor or alias re-point (the rolling-restart re-arm, test 26d) and on key rotation,
+none of which needs per-session access rules. Deferring it costs FMON-AREQ16
+incognito-on-resume and the rolling-restart re-arm, and a rotation then has to force a
+reconcile by another route. So the corrected order is: local cursor; hub feed; then the
+generation together with the first release that has team membership, incognito sessions
+or a manager successor, which is the first multi-user hub. If the operator wants fewer
+moving parts, cut to **Option C′**, not C: C′ keeps exact event continuation, which is
+what the operator confirmed, and costs tokens on a re-arm, not correctness. Plain C
+silently loses edges in the resume interval, so it is not recommended. Option D is not
+recommended either: it trades the no-event-lost guarantee for a smaller implementation,
+and the reviews found the hardest problems in the visibility part that C′ removes from
+the resume path.
+
+## Known issues after review round 10
+
+These are **known and unresolved.** The tenth fresh adversarial review found 0 high and
+8 medium problems, all design-level, and the review cap set for this draft was reached,
+so none of them is fixed here. The operator decides between simplifying the machinery
+(see the section above) and continuing review rounds (D20). Each item gives its location,
+a scenario and the reviewer's suggested fix.
+
+**Medium (design-level, unfixed)**
+
+1. **Empty shown-set after a cursor resume** (§ Snapshot "The shown-set", § Resumption).
+   A process resumed with `--since` and no `reconcile` starts with an empty shown-set, which
+   is every `--until-event --since` re-arm. A later loss flip prints `session.hidden` only
+   for a session "in it", so nothing is printed, yet the `hc` counts as applied and the next
+   cursor carries the new `<g>` and never reconciles: the agent keeps a session it can no
+   longer see. In the other direction a gain flip treats every visible actionable session as
+   new and floods `[entered]`, the re-arm loop the design set out to avoid. _Fix:_ seed the
+   shown-set from the attach snapshot on every resume; or treat an unseeded monitor as unable
+   to apply flips and leave `<g>` at the cursor's value so the next resume reconciles; or
+   have the hub compute the per-reader loss and gain difference.
+2. **Outbox overflow can leave a stale level at the hub** (§ Architecture steps 2-3,
+   § Snapshot). Overflow drops "the oldest non-actionable rows", and the rows that return a
+   session to `ok` are exactly the non-actionable ones. If such a row is the last for its
+   session, the hub keeps `input` forever and a `feed.gap` snapshot is built from that stale
+   level. The claim "correct even when the events behind it are gone" fails, only a hub
+   restore resends levels, and no outbox bound is set in `[monitor]` and no overflow test
+   exists. _Fix:_ after any overflow enqueue a level-only upsert per affected session, define
+   the bound, add a test.
+3. **A restored or recreated daemon database can silently reuse ids** (§ Events "Epoch" and
+   "Dedup", the executor journal). A daemon restored from backup presents its current epoch,
+   which is not below the hub's, so it is accepted unchanged; it reissues ids at or below
+   `accepted_through` for different events, the hub drops them as resends and acknowledges
+   them, and `q`/`a` ids repeat. The executor journal has no registration or floor handshake
+   at all. _Fix:_ registration carries each queue's next id and the hub answers with a floor
+   when `next_id <= accepted_through`; the executor journal gets its own epoch handshake.
+4. **The pending migration amendment can strand a session** (§ Dependencies,
+   Session-Leadership-Migration.md). Supersession happens at step 3, when the local agent
+   exits, but the target registers at step 6. A failure in between (no target provisioned)
+   leaves no current registrant: the old one is superseded and never retries, an in-place
+   resume is refused as `session_exists`, and the old executor's `Dormant` registration and
+   level are rejected, so the session cannot be observed. _Fix:_ supersede atomically with the
+   target's registration at step 6, or give the old registrant a migration-abort
+   re-registration.
+5. **Recorder-based answering: instance identity is only a fingerprint** (§ Acting on events
+   "One instance", steps 1-3, "Dependency"). One passage says the daemon tracks the question
+   from the recorded PTY stream and ends the record; another says the recorder holds the live
+   part and the instance. In step 3 only "same fingerprint, same TUI, named option" is
+   verified, so identical text that reappears as a new instance, while the daemon's record is
+   still `open`, passes the recorder's fingerprint check and the keys go to the new instance.
+   _Fix:_ an instance token minted at the recorder, carried in the daemon's record and in the
+   answer request, compared by the recorder in addition to the fingerprint.
+6. **Option C was described wrongly** (§ Cursor and delivery machinery). It claimed exact event
+   continuation although it prints a fresh attach output and continues from the snapshot's
+   cursor, which loses the edges in the interval. _Partly addressed:_ the section above now
+   says so and defines C′; whether C′ is acceptable is the operator's decision.
+7. **The slicing advice was unsound** (same section). It said `<g>` never moves without
+   access rules, but it also moves on team membership, incognito flips, successor and alias
+   re-points and key rotation. _Partly addressed:_ the corrected order is in the
+   recommendation above. Also still open: the claim that rotation keeps the previous master
+   valid for positions, `before` tokens and check values for one generation is moot, because
+   every rotation also forces a reconcile that discards the position (low item 15).
+8. **Stale text in Agent-Notification-Channel.md** (the many-session paragraph) still named
+   a per-reader surrogate. _Fixed in this change:_ it now says the reader gets the event's
+   random `eid` and no queue, epoch or id.
+
+**Low findings and nits (all unfixed)**
+
+9. After a migration, hub-copy exclusion is by the session's current registrant, so on the
+   old executor the hub's late-drained copies of its own epoch are not excluded and a
+   single-hub monitor prints the event twice from the local and hub feeds with different
+   `c=`. Exclude by event origin; use the current registrant only for levels.
+10. The `eid` dedup bound produces a `feed.gap` instead of evicting the oldest key, although
+    a repeat is within at-least-once; one hour at 2.8 events per second reaches it, so
+    test 50's "steady traffic never reaches the bound" is false at that rate. Evict and accept
+    the repeat.
+11. Outbox retry classification is undefined: no attempt limit (a poison row blocks the
+    executor's whole outbox), unclear per-queue or global ordering, "not the registrant" is
+    called permanent although it can be a race, and a row owed to a removed hub is kept
+    forever.
+12. Hub-sourced `executor.unreachable` and `executor.recovered` events carry each hub's own
+    `eid`, so a reader of two hubs gets two lines for one condition.
+13. Repository claims to correct: `RecorderQuestionPipe` does not use `ParkedQuestion` (that
+    type belongs to the inert `PtyRunningAgent`; the recorder uses `PipeState::Parked`); the
+    session socket already has `TaskManagerMessage::DeliverQuestionAnswer`, which routes to
+    `deliver_answer`, so the answer request should extend it; `InboundRoutes` also carries
+    `resize`.
+14. Lock and writer assumptions: the PTY writer is a per-write `Mutex` and the recorder's
+    `pty.rs` queues input asynchronously (`PTY_INPUT_QUEUE_LIMIT`), so "write returned, then
+    the screen settles" can fire before the key reaches the PTY; DSR replies written through
+    `set_write_reply` bypass any sequence lock. The incremental driver must wait for the writer
+    queue to drain before starting the settle clock, and the spec must say how DSR replies are
+    treated. `CLI/session.md` still says the daemon takes the input lock.
+15. Tests that cannot pass or contradict the text: test 35 (without a cursor nothing is
+    replayed, so a `done` child shows only in the `AH ended` count); test 7 ("no gap and no
+    duplicate" against "resume may repeat"); test 50 (see 10); tests 26 and 55 (a previous
+    master's position that verifies is unobservable, since reconcile replaces the interval).
+    No test covers outbox overflow or the first events of an epoch.
+16. `<g>` computed while a hub is unreachable at attach omits that hub's pairs, so the next
+    resume reconciles spuriously. Safe, but unspecified.
+17. Nits: "the protocol has no watermark" collides with the committed watermark; D10 counts the
+    separator in the hub entry's 22 characters but not in the local entry's; the overflow
+    `feed.gap` "names no session" although the hub-bound form must name queue and id range
+    (readers never see them); test 57's "cursor of one hub entry" ignores the local entry of
+    the default scope inside a session.
 
 ## Open Decisions
 
@@ -3086,6 +3211,12 @@ that does not verify is `feed.gap` and exit 0. (k) **A superseded registrant's l
 events** are informational and never make a session actionable. (l) **Executor events**
 are written to an executor journal that is a queue like any other (epoch, id,
 `accepted_through`), one per `(executor, source)` with source `daemon` or `hub`.
+
+**D20. Resolve the Known issues, or simplify.** Resolve the eight medium items of
+§ Known issues after review round 10 and run further review rounds, or simplify per
+§ Cursor and delivery machinery (the recommendation there is Option A in slices, or
+Option C′ if fewer moving parts are wanted). The review cap set for this draft is
+reached, so the choice is the operator's.
 
 ## Tests to add
 
