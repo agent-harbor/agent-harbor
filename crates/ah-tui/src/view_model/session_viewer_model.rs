@@ -369,11 +369,14 @@ impl TerminalOutputSpan {
 pub struct DisplayStructure {
     /// Terminal output span for all visible lines
     pub terminal_output: TerminalOutputSpan,
-    /// Terminal lines before the task entry (empty if task entry not visible)
+    /// Terminal lines before the task entry: every visible line, since the
+    /// task entry is drawn at the bottom of the pane (`specs/ah-agent-record.md`
+    /// §6.0.1)
     pub before_task_entry: TerminalOutputSpan,
-    /// Height of the task entry (0 if not visible)
+    /// Height of a task entry drawn between terminal lines: always 0, since
+    /// that placement is retired
     pub task_entry_height: usize,
-    /// Terminal lines after the task entry (empty if task entry not visible)
+    /// Terminal lines after a task entry drawn between them: always empty
     pub after_task_entry: TerminalOutputSpan,
 }
 
@@ -968,12 +971,14 @@ impl SessionViewerViewModel {
         state.dimensions()
     }
 
-    /// Calculate the display area rows (terminal height minus status bar, and task entry if in bottom positioning)
+    /// Calculate the display area rows: the terminal height minus the status
+    /// bar and, while it is open, the task entry, which is drawn at the bottom
+    /// of the pane for a selected moment too (`specs/ah-agent-record.md`
+    /// §6.0.1).
     pub fn display_rows(&self) -> u16 {
         let mut rows = self.terminal_rows.saturating_sub(1); // status bar
 
-        // Subtract task entry height if visible in bottom positioning (when current_snapshot_index is None)
-        if self.task_entry_visible && self.current_snapshot_index.is_none() {
+        if self.task_entry_visible {
             rows = rows.saturating_sub(self.task_entry.full_height());
         }
 
@@ -1693,58 +1698,19 @@ impl SessionViewerViewModel {
         }
     }
 
-    /// Scroll to make a snapshot visible in the viewport
+    /// Position the window on a snapshot: it ends at the snapshot's line, so
+    /// that line, drawn as the branch point, sits right above the task entry
+    /// at the bottom of the pane, with the output before it above
+    /// (`specs/ah-agent-record.md` §6.0.1). A snapshot with less than a
+    /// window of output before it leaves the window at the first held line.
     fn scroll_to_snapshot(&mut self, snapshot: &ah_recorder::Snapshot) {
         let viewport_height = self.display_rows() as usize;
         let target_line = snapshot.line.as_usize();
-
-        // Check if target is already visible with enough room for task entry
-        let current_start = self.scroll_offset.as_usize();
-        let current_end = current_start + viewport_height;
-        let task_entry_height = if self.task_entry_visible {
-            self.task_entry.full_height() as usize
-        } else {
-            0
-        };
-
-        // Check if the snapshot is visible and there's enough room for the task entry
-        let has_room_for_task_entry = if self.task_entry_visible {
-            // The task entry is drawn above the snapshot line and needs
-            // task_entry_height rows, and the snapshot line itself (the branch
-            // indicator) must still show below it, as `get_display_structure`
-            // requires; without that row the entry would not be drawn.
-            target_line + task_entry_height < current_start + viewport_height
-        } else {
-            true
-        };
-
-        if target_line >= current_start && target_line < current_end && has_room_for_task_entry {
-            // Already visible with enough room, don't scroll
-            self.auto_follow = false;
-            self.auto_follow_suspended_by_wheel = false;
-            return;
-        }
-
-        // Not visible or not enough room, center the snapshot in the viewport
-        // Account for task entry height when centering
-        let available_height_for_content = if self.task_entry_visible {
-            viewport_height.saturating_sub(task_entry_height)
-        } else {
-            viewport_height
-        };
-
-        let target_scroll = if target_line < available_height_for_content / 2 {
-            0 // Show at top if in first half of available content height
-        } else {
-            target_line.saturating_sub(available_height_for_content / 2)
-        };
+        let (min_scroll, max_scroll) = self.scroll_bounds(viewport_height);
 
         // A moment older than the oldest held line lands on the oldest held line.
-        self.scroll_offset = LineIndex(
-            target_scroll
-                .min(self.total_rows().saturating_sub(viewport_height))
-                .max(self.first_held_line()),
-        );
+        let target_scroll = (target_line + 1).saturating_sub(viewport_height);
+        self.scroll_offset = LineIndex(target_scroll.clamp(min_scroll, max_scroll));
         self.auto_follow = false;
         self.auto_follow_suspended_by_wheel = false;
     }
@@ -2090,16 +2056,15 @@ impl SessionViewerViewModel {
 
     /// Get the display structure describing what should be shown.
     ///
-    /// This method returns a DisplayStructure that describes the layout of the session viewer UI.
-    /// The structure contains:
+    /// This method returns a DisplayStructure that describes the terminal lines of the session
+    /// viewer's pane. The task entry is drawn at the bottom of the pane, below these lines, and
+    /// `display_rows` leaves its rows out, so it is never placed between them:
     /// - `terminal_output`: The complete span of visible terminal lines
-    /// - `before_task_entry`: Terminal lines before the inline task entry (empty if task entry not visible)
-    /// - `task_entry_height`: Height of the task entry widget (0 if not visible)
-    /// - `after_task_entry`: Terminal lines after the inline task entry (empty if task entry not visible)
+    /// - `before_task_entry`: The same lines, all of which are above the task entry
+    /// - `task_entry_height`: Always 0 (no task entry between terminal lines)
+    /// - `after_task_entry`: Always empty
     ///
-    /// The total height of all spans plus task_entry_height is less than or equal to the display height.
-    /// When task_entry is not visible, after_task_entry is empty.
-    /// When task_entry is visible but not in the visible range, before_task_entry and after_task_entry are empty.
+    /// The total height of all spans is the display height.
     pub fn get_display_structure(&mut self) -> DisplayStructure {
         let viewport_height = self.display_rows() as usize;
         let (min_scroll, max_scroll) = self.scroll_bounds(viewport_height);
@@ -2138,20 +2103,6 @@ impl SessionViewerViewModel {
             clamped
         };
 
-        // Get the task entry line position if we're in inline mode
-        let task_entry_line_position = if self.task_entry_visible {
-            self.current_snapshot_index
-                .map(|snapshot_idx| recording_state.snapshot_line_index(snapshot_idx).as_usize())
-        } else {
-            None
-        };
-
-        let task_entry_height = if self.task_entry_visible {
-            self.task_entry.full_height() as usize
-        } else {
-            0
-        };
-
         // The terminal lines from `start` up to `end` (exclusive), or the empty
         // span when none fit (a zero-row viewport, or a task entry filling it).
         let span = |start: usize, end: usize| {
@@ -2165,66 +2116,18 @@ impl SessionViewerViewModel {
             }
         };
 
-        let mut start_line = effective_scroll_offset;
-
-        let (before_task_entry, after_task_entry, task_entry_height_for_structure, end_line) =
-            match task_entry_line_position {
-                // A task entry at least as tall as the viewport fills it from its
-                // top row, which the view draws squeezed or cut off at the
-                // bottom; no terminal lines fit beside it. The window starts at
-                // the moment's line even past the newest full window, so the
-                // entry's top and the row the user types into are shown
-                // (`specs/ah-agent-record.md` §6.0.1).
-                Some(task_entry_pos)
-                    if task_entry_height > 0
-                        && task_entry_height >= viewport_height
-                        && task_entry_pos >= min_scroll =>
-                {
-                    start_line = task_entry_pos;
-                    (
-                        TerminalOutputSpan::empty(),
-                        TerminalOutputSpan::empty(),
-                        viewport_height,
-                        start_line,
-                    )
-                }
-                // The whole task entry fits in the window at the moment's line,
-                // with that line still shown below it: split the terminal output
-                // around it.
-                Some(task_entry_pos)
-                    if task_entry_height > 0
-                        && task_entry_pos >= start_line
-                        && task_entry_pos + task_entry_height < start_line + viewport_height =>
-                {
-                    let terminal_lines_height = viewport_height - task_entry_height;
-                    let end_line = (start_line + terminal_lines_height).min(total_lines);
-                    (
-                        span(start_line, task_entry_pos),
-                        span(task_entry_pos, end_line),
-                        task_entry_height,
-                        end_line,
-                    )
-                }
-                // No task entry, or it is not in the visible range: all terminal
-                // lines are before it.
-                _ => {
-                    let end_line = (start_line + viewport_height).min(total_lines);
-                    (
-                        span(start_line, end_line),
-                        TerminalOutputSpan::empty(),
-                        0,
-                        end_line,
-                    )
-                }
-            };
-
-        let terminal_output = span(start_line, end_line);
+        // The task entry is drawn at the bottom of the pane, below the
+        // window, for a selected moment too (`specs/ah-agent-record.md`
+        // §6.0.1): `display_rows` already leaves its rows out, and all the
+        // terminal lines are before it.
+        let start_line = effective_scroll_offset;
+        let end_line = (start_line + viewport_height).min(total_lines);
 
         let structure = DisplayStructure {
-            terminal_output,
-            before_task_entry,
-            task_entry_height: task_entry_height_for_structure,
-            after_task_entry,
+            terminal_output: span(start_line, end_line),
+            before_task_entry: span(start_line, end_line),
+            task_entry_height: 0,
+            after_task_entry: TerminalOutputSpan::empty(),
         };
 
         // Validate the structure
