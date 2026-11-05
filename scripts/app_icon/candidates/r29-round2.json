@@ -1,0 +1,104 @@
+{
+  "candidates": [
+    {
+      "key": "current",
+      "name": "Shipped (baseline)",
+      "tile": null,
+      "dots": [
+        "#55C9FF",
+        "#00FFF7",
+        "#68CBFF",
+        "#86CFFF",
+        "#40C6FF",
+        "#5ECAFF",
+        "#98D1FE",
+        "#B6D5FE",
+        "#70CCFF",
+        "#8ED0FE",
+        "#ABD3FE",
+        "#A0D2FE"
+      ],
+      "note": "Transparent, full-bleed pastel dots (#40C6FF to #D9D9FE gradient, one #00FFF7)."
+    },
+    {
+      "key": "a-tray-mono",
+      "name": "A  Tray monochrome",
+      "tile": [
+        "#1E293B",
+        "#0F172A"
+      ],
+      "dots": [
+        "#FFFFFF"
+      ],
+      "mark_scale": 0.74,
+      "tile_stroke": "#475569",
+      "note": "White dots on slate-900, as the tray draws in dark appearance; mark 74 % of the tile, slate-600 rim."
+    },
+    {
+      "key": "a2-tray-mono-accent",
+      "name": "A2  Tray mono + cyan dot",
+      "tile": [
+        "#1E293B",
+        "#0F172A"
+      ],
+      "dots": [
+        "#FFFFFF",
+        "#8FF5FF",
+        "#FFFFFF",
+        "#FFFFFF",
+        "#FFFFFF",
+        "#FFFFFF",
+        "#FFFFFF",
+        "#FFFFFF",
+        "#FFFFFF",
+        "#FFFFFF",
+        "#FFFFFF",
+        "#FFFFFF"
+      ],
+      "mark_scale": 0.74,
+      "tile_stroke": "#475569",
+      "note": "A, with the shipped icon's single accent dot (c2) kept in Brand Primary cyan."
+    },
+    {
+      "key": "b-brand-navy",
+      "name": "B  Brand cyan on navy",
+      "tile": [
+        "#12304A",
+        "#0A121C"
+      ],
+      "dots": [
+        "#8FF5FF",
+        "#4FA8FF"
+      ],
+      "mark_scale": 0.74,
+      "tile_stroke": "#2B4A66",
+      "note": "Today's hues, Brand Primary to a deeper Tertiary, on a navy tile with a lighter rim."
+    },
+    {
+      "key": "c2-tray-blue-deep",
+      "name": "C'  Tray blue, deeper",
+      "tile": [
+        "#2563EB",
+        "#1E3A8A"
+      ],
+      "dots": [
+        "#FFFFFF"
+      ],
+      "mark_scale": 0.74,
+      "note": "C darkened (blue-600 to blue-900) to lift the white dots above 4.5:1."
+    },
+    {
+      "key": "f-cyan-tile",
+      "name": "F  Cyan tile, navy dots",
+      "tile": [
+        "#8FF5FF",
+        "#00C8E0"
+      ],
+      "dots": [
+        "#0B1016"
+      ],
+      "mark_scale": 0.74,
+      "note": "Brand Primary tile deepening to cyan, TUI-background dots."
+    }
+  ]
+}

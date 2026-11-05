@@ -403,8 +403,10 @@ its plan, so a re-run gate refreshes the one line.
 `correlation_id` the item, and retracted when the item is resolved, so a reader is
 told once and told again only that it is over. It names the session, the item kind
 and the inbox item id, never the question's text (agent prose), and its
-`follow_up` is `ah session status <id>`. It goes to the session's launcher and to
-the campaign manager responsible for the session, which is what lets a manager answer or
+`follow_up` is `ah session status <id>`. It goes to the session's launcher and,
+transitively, to the sessions that launched that one (the launcher chain of
+[Fleet-Monitoring.md](Fleet-Monitoring.md) § Membership: the campaign manager is the
+launcher, not a second recipient with a relation of its own), which is what lets a manager answer or
 draft without watching screens
 ([Manager-Agent.md → Triggers](Manager-Agent.md#triggers)).
 
@@ -851,11 +853,13 @@ individually defensible ones.
 ☐ Kinds requested by [Fleet-Monitoring.md](Fleet-Monitoring.md) (draft, awaiting
 operator approval; each needs the detector that spec names before it is
 registered): `session.provider_blocked`, `session.idle`, `session.lost`,
-`session.children_lost`, `session.completed`, `session.hidden`, `session.continued`,
+`session.children_lost`, `session.marked_complete`, `session.continued`,
 `executor.problem`, `executor.unreachable` and `executor.recovered` (class 1 and 2), and
 `session.finished` gaining `outcome` and `abnormal`. `session.resumed` (the lifecycle
 event `SessionResumed`, already mirrored in the workspace feed) is relayed to the feed
-unchanged.
+unchanged. `session.hidden` is not a registered kind: it is a line the reader's delivering
+side synthesizes per reader when a session leaves that reader's view, and it is never
+written to a queue, a journal or the feed.
 
 ## The command
 
@@ -932,7 +936,7 @@ resume with `--since <cursor>` or by the actionable set printed on attach), an
 default format (`--format json` stays available). With no flag inside a session the
 command streams this session's own queue, merged with the sessions it launched,
 transitively. Event ids stay per queue; the global key of an event is its queue, epoch
-and id, assigned once by the origin when the event is written (a reader who may not see the queue's owning session gets an opaque per-reader surrogate instead). Each line carries its
+and id, assigned once by the origin when the event is written (a reader who may not see the queue's owning session gets the event's random `eid` and no queue, epoch or id). Each line carries its
 cursor, any number of monitors may run over one scope (the presence record above
 and the `monitor-delivered` record become per monitor instance, a pending change:
 presence means at least one live monitor, and the Active Proxy note skips at the

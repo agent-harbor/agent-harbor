@@ -23,6 +23,13 @@ All commands accept `--server <NAME|URL>` and resolve and authenticate it as
 Mode the local daemon federates the inbox across connected servers, and each item
 names its server.
 
+> **Pending rename.** [Fleet-Observability.md](../Fleet-Observability.md)
+> FOBS-AREQ16 (operator decision, 2026-11-04) calls the central side a **hub** and
+> replaces `--server <NAME|URL>` with `--hub <NAME>` in every command. This page
+> keeps `--server` until that rename is made here;
+> [Fleet-Monitoring.md](../Fleet-Monitoring.md) (draft) already writes `--hub` for
+> `ah agent monitor` and relies on the three commands taking the same option.
+
 ## ah inbox list
 
 ```text

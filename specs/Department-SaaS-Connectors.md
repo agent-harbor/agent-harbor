@@ -214,6 +214,98 @@ skills = true
 credentials = true
 ```
 
+### Manifest Validation Rules
+
+✓ `ExtraManifest::validate` (`crates/ah-extensions/src/schema.rs`) enforces the
+following when a connector or preset is parsed, installed or loaded. Every
+table uses `deny_unknown_fields`, so a misspelled key is a parse error, not a
+silently ignored one.
+
+**Categories travel with their tables.**
+
+- `saas-connector` requires `[connector_policy]`, and only a `saas-connector`
+  may declare `[connector_policy]` or `[[trigger_adapters]]`: the three tool
+  tiers are the consent boundary, so a connector without one has none, and a
+  policy on any other Extension would never be enforced.
+- `department-preset` requires a non-empty `depends_on` (it only bundles) and
+  is mutually exclusive with `saas-connector`.
+
+**`[connector_policy]`.**
+
+| Field                  | Rule                                                                                                                                                     |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `department`           | Required. A lowercase slug (`finance`, `marketing`, `legal`, `ops`): letters, digits, `-`, `_`.                                                          |
+| `allowed_egress_hosts` | Required, non-empty, no duplicates; each entry an exact DNS host name (below).                                                                           |
+| `shield_patterns`      | Optional. Unique lowercase pattern names. Membership in the Outbound Secret Shielding registry is checked where the patterns are applied (M2), not here. |
+| `read_only_tools`      | Optional. Tool names.                                                                                                                                    |
+| `write_gated_tools`    | Optional. Rules `{ tool, approval_category, amount_field?, artifact_dir }`; `tool`, `approval_category` and `artifact_dir` are required.                 |
+| `forbidden_tools`      | Optional. Tool names, or the single catch-all `"*"`.                                                                                                     |
+
+- A **tool name** is one or more dot-separated segments of ASCII letters,
+  digits, `_` and `-` (`stripe.refunds.create`, `cms.publish_post`). No
+  wildcards other than the `forbidden_tools` catch-all.
+- The three tiers are **pairwise disjoint** and each is free of duplicates: a
+  tool in two tiers would have no unambiguous consent rule. The exact tool
+  name is the key; nothing is matched by prefix or glob.
+- `forbidden_tools = ["*"]` forbids every tool the connector does **not** list
+  in `read_only_tools` (this is how `mercury-brex-treasury` is read-only at the
+  protocol floor while still exposing its read tools). Because nothing outside
+  the read tier can run, such a connector must declare no `write_gated_tools`.
+  `"*"` is valid only in `forbidden_tools`.
+- `approval_category` must be a member of the closed request-category
+  vocabulary of [Organizational Context](Organizational-Context.md) **and** one
+  of the three approval routes a connector tool may use: `spend.approve`,
+  `publication.approve`, `legal.approve`. A misspelling, a category that does not
+  exist (`requirements.approve`, `release.approve`) and a real category that is
+  not an approval route (`task.create`) are each refused.
+- `amount_field` is optional and is a field path of the restricted form
+  `$.<key>[.<key>…]` with keys of letters, digits and `_` (`$.amount_usd`,
+  `$.invoice.total_usd`): no array index, wildcard, filter or recursive
+  descent, so the extracted amount is a single unambiguous value. The spend
+  envelope check applies to whichever approval category the rule routes to.
+- `artifact_dir` is a workspace-relative directory: not absolute, no `..`, no
+  empty or non-portable path component.
+
+**`allowed_egress_hosts` entries** are compared by string equality with the TLS
+SNI and HTTP `Host` of an outbound request, so they are deliberately stricter
+than DNS: lowercase ASCII letters, digits and `-` in dot-separated labels of 1
+to 63 bytes that neither start nor end with `-`; the whole name at most 253
+bytes; at least two labels; a last label that is not all digits (no IPv4
+literal; an IP has no SNI). Refused: a URL scheme, a path, query or fragment,
+userinfo, a port or IPv6 literal, an empty label (leading, trailing or doubled
+`.`), an uppercase or non-ASCII character (write an internationalized name in
+its `xn--` form) and **any wildcard**. A wildcard such as `*.stripe.com` would
+release a credential to every subdomain, including one an attacker can
+register. A system whose host varies per tenant (a Salesforce My Domain host,
+`<tenant>.my.salesforce.com`) is not expressed with a wildcard. **Decision
+(agent-proposed, pending human approval):** the connector declares the tenant
+host as an option and lists it as the whole-entry template `${options.<key>}`
+in `allowed_egress_hosts`, next to its fixed hosts (`login.salesforce.com`).
+M1 does not accept such an entry: it is refused like any other non-host
+string, so M1 accepts only exact, fully written host names. The Salesforce
+connector milestone (M5) adds the template, with these rules: the key names a
+declared `string` option; the value comes from the user or organization scope,
+never a workspace file (a workspace file cannot widen where a credential is
+sent); the _resolved_ value must pass the exact-host rule above and end in a
+suffix the manifest declares for that option (`.my.salesforce.com`), so a
+tenant name can never become an unrelated host; and the broker compares the
+resolved host exactly.
+
+**`[[trigger_adapters]]`.**
+
+| Field              | Rule                                                                                                                                                                                |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `id`               | Required. A lowercase slug, unique within the Extension.                                                                                                                            |
+| `source`           | Required, non-empty. A [Trigger Bindings](Trigger-Bindings.md) source adapter, such as `http-webhook`.                                                                              |
+| `signature_header` | HTTP header name (RFC 9110 token). Declared together with `signature_scheme`, and **required when `source = "http-webhook"`**: an unauthenticated webhook delivery is not accepted. |
+| `signature_scheme` | A scheme token (`stripe-v1-hmac-sha256`).                                                                                                                                           |
+| `events`           | Optional. Provider event types: non-empty, without whitespace, no duplicates.                                                                                                       |
+| `default_workflow` | Optional. A lowercase slug naming the workflow accepted events run.                                                                                                                 |
+
+Polling adapters, their schedules and cursors are specified with the milestone
+that implements them (Finance connectors, M4); this schema carries no polling
+field yet.
+
 ## Credential Vault Acquisition and Egress Brokering
 
 ### Vault Sealing & OAuth2 Flows (`ah credentials`)
@@ -364,6 +456,54 @@ ah proposals show <PROPOSAL_ID>
 ah proposals approve <PROPOSAL_ID> [--note <TEXT>]
 ah proposals reject <PROPOSAL_ID> --note <REASON>
 ```
+
+### `--with` Selection
+
+✓ `--with <CONNECTOR>` is the existing per-launch `--with <EXTENSION>` of
+[Extensions](Extensions.md) (repeatable; `name[@version][:key=value,…]`), on
+every surface that takes it: `ah claude|codex|… --with`, `ah agent start
+--with`, `ah task create --with`, the REST `extras.with` of a task, and
+`ah workspace init --template … --with` (also `ah repo init --template`). All
+of them resolve a name through the same layered store (installed Extensions over
+the built-ins) and the same expansion
+(`ah_extensions::with_selection::expand_connector_selection`):
+
+1. **Expansion.** A requested `saas-connector` or `department-preset` Extension
+   brings its **transitive `depends_on` closure**: `--with finance-suite`
+   selects `finance-suite`, `stripe-finance`, `quickbooks-accounting`,
+   `mercury-brex-treasury` and the `accounting-operations` practice, and
+   whatever those depend on in turn. The result is deterministic (the requested
+   references in the order given, then dependencies depth first, each manifest's
+   `depends_on` in declaration order), deduplicated by Extension name (an
+   explicitly requested reference such as `stripe-finance@1.2.0` wins over the
+   bare dependency name) and cycle-safe (a name already visited is not expanded
+   again). `--with` of any other Extension is not expanded: its unmet
+   `depends_on` is still refused by the final enablement-resolution step.
+2. **Fail closed.** A name no store resolves, or a `depends_on` Extension of a
+   requested connector or preset that no store resolves, is refused **before
+   anything is materialized or any credential is injected**, with an error that
+   lists the known Extensions. There is no "ignore unknown connector" mode. At
+   most 64 `--with` entries are accepted per launch or task request (a larger
+   request is refused before any lookup), so an untrusted REST body cannot make
+   the expansion do unbounded work.
+   (`ah workspace init --with` keeps its one pre-existing allowance: a
+   connector the chosen template recommends but that is not installed yet is
+   recorded in `workspace_template.connectors` and not enabled.)
+3. **Then the ordinary pipeline.** The expanded set goes through the unchanged
+   enablement resolution: `--without` still removes a name and wins, the
+   disabled-state and paid-SKU clamps and the monotonic policy floor still
+   apply (a connector holds credentials and an MCP server, so a workspace file
+   cannot self-grant it), and the final step still refuses a preset whose
+   member was removed with `--without`.
+4. **Materialization.** The effective connector's skills, MCP servers and
+   credential declarations are materialized exactly as for any Extension.
+   Enforcement of its `[connector_policy]` (egress lock, secret shielding, the
+   tool gateway and proposals) is delivered by later milestones (M2, M3); until
+   then the policy is validated and carried, not enforced.
+
+The connector and preset Extensions themselves are packaged by M4-M6; before
+that, `--with <connector>` works for any installed Extension of those
+categories.
 
 ### WebUI Surface
 

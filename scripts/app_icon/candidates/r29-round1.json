@@ -1,0 +1,105 @@
+{
+  "candidates": [
+    {
+      "key": "current",
+      "name": "Shipped (baseline)",
+      "tile": null,
+      "dots": [
+        "#55C9FF",
+        "#00FFF7",
+        "#68CBFF",
+        "#86CFFF",
+        "#40C6FF",
+        "#5ECAFF",
+        "#98D1FE",
+        "#B6D5FE",
+        "#70CCFF",
+        "#8ED0FE",
+        "#ABD3FE",
+        "#A0D2FE"
+      ],
+      "note": "Transparent, full-bleed pastel dots (#40C6FF to #D9D9FE gradient, one #00FFF7)."
+    },
+    {
+      "key": "a-tray-mono",
+      "name": "A  Tray monochrome",
+      "tile": [
+        "#1E293B",
+        "#0F172A"
+      ],
+      "dots": [
+        "#FFFFFF"
+      ],
+      "note": "The tray's dark-appearance rendering: white dots on the tray badge's slate-900.",
+      "mark_scale": 0.70
+    },
+    {
+      "key": "b-brand-navy",
+      "name": "B  Brand cyan on navy",
+      "tile": [
+        "#13263A",
+        "#0B1016"
+      ],
+      "dots": [
+        "#8FF5FF",
+        "#65AFFF"
+      ],
+      "note": "Today's hues kept, Brand Primary to Tertiary, on the TUI's deep background.",
+      "mark_scale": 0.70
+    },
+    {
+      "key": "c-tray-blue",
+      "name": "C  Tray blue",
+      "tile": [
+        "#3B82F6",
+        "#1D4ED8"
+      ],
+      "dots": [
+        "#FFFFFF"
+      ],
+      "note": "The tray's aboveTarget blue as the tile, white dots.",
+      "mark_scale": 0.70
+    },
+    {
+      "key": "d-light-deep",
+      "name": "D  Light tile, deep dots",
+      "tile": [
+        "#FFFFFF",
+        "#E6EDF5"
+      ],
+      "dots": [
+        "#0891B2",
+        "#1D4ED8"
+      ],
+      "note": "Darkened brand cyan to blue (cyan-600 to blue-700) on white.",
+      "mark_scale": 0.70
+    },
+    {
+      "key": "e-tray-states",
+      "name": "E  Tray state colours",
+      "tile": [
+        "#1E293B",
+        "#0F172A"
+      ],
+      "dots": [
+        "#22C55E",
+        "#3B82F6"
+      ],
+      "note": "The tray's nearTarget green to aboveTarget blue on slate-900.",
+      "mark_scale": 0.70
+    },
+    {
+      "key": "f-cyan-tile",
+      "name": "F  Cyan tile, navy dots",
+      "tile": [
+        "#8FF5FF",
+        "#00DEEC"
+      ],
+      "dots": [
+        "#0F172A"
+      ],
+      "note": "Inverse of B: Brand Primary to Hover tile with slate-900 dots.",
+      "mark_scale": 0.70
+    }
+  ]
+}

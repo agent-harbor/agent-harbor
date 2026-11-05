@@ -1,0 +1,120 @@
+#+TITLE: Operator-Reviewable Storybook
+
+* Document
+  :PROPERTIES:
+  :next_steps: Human approval of WTA-AREQ1 and WTA-AREQ2, then M1 (failing tests first), M2, M3. Every verification entry is pending until its test exists and has failed first.
+  :last_updated: 2026-11-05
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: The operator can open the current Storybook from their Mac and see in it whether the task-details design is still there; a story that draws overlapping text fails its render test.
+  :related_specs: [[file:../specs/WebUI-Testing-Architecture.md][WebUI-Testing-Architecture.md]] (Operator-Reviewable Storybook), [[file:../specs/WebUI-Task-Details-Page.md][WebUI-Task-Details-Page.md]] (TDP-AREQ9)
+  :END:
+
+  Delivers WTA-AREQ1 and WTA-AREQ2 and operator ledger rows R13 and R21.
+  The served instance of 2026-11-05 (m1-mini.local:6007, a hand-run static
+  server) is the prototype that M2 replaces. Order of work per milestone:
+  failing test, change, adversarial review, push to agents.
+
+* Milestones
+
+** M0: Spec
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [x] WTA-AREQ1 and WTA-AREQ2 drafted with design in WebUI-Testing-Architecture.md (status proposed)
+    - [ ] Approval by a named human
+
+*** Verification
+    - test_name: just lint-specs
+      description: Markdown, spelling and prose lint of the specs passes
+      status: pending
+
+*** Implementation Details
+*** Key Source Files
+*** Outstanding Tasks
+
+** M1: Overlap check in the story render test (WTA-AREQ2)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [ ] =postVisit= overlap check in =webui/app/.storybook/test-runner.ts=, factored into a module usable by Playwright e2e tests
+    - [ ] Fixture story =Testing/OverlapFixture= with a deliberate overlap, tagged =skip-test= for the normal run
+    - [ ] =allow-overlap= tag with a mandatory reason comment
+
+*** Verification
+    - test_name: wta_areq2_checker_flags_the_overlap_fixture
+      description: The checker run on the fixture story reports both elements and their text; run on a non-overlapping story it reports nothing
+      status: pending
+      file: webui/app/.storybook/overlap-check.test.ts
+    - test_name: wta_areq2_pages_task_details_chips_overlap_breadcrumb
+      description: test-storybook on =pages--task-details-page= fails with the status chips and the breadcrumb named. Must be seen failing before the TDP-AREQ9 fix and passing after it
+      status: pending
+      file: webui/app/.storybook/test-runner.ts
+    - test_name: wta_areq2_no_story_overlaps_outside_the_allowlist
+      description: =just test-storybook= over the Task Details group and Pages passes with every =allow-overlap= tag carrying a reason
+      status: pending
+
+*** Implementation Details
+*** Key Source Files
+    - webui/app/.storybook/test-runner.ts
+*** Outstanding Tasks
+
+** M2: Served Storybook (WTA-AREQ1)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [ ] =scripts/storybook-serve= with =build= and =serve= verbs, read-only static server
+    - [ ] =served-from.json= (commit, build time) in every build
+    - [ ] A =just= recipe =webui-storybook-serve= and a runbook paragraph on choosing a reachable host (firewall of nixos hosts passes SSH only; m1-mini port 6007 is the 2026-11-05 choice)
+
+*** Verification
+    - test_name: wta_areq1_build_writes_served_from_matching_head
+      description: =storybook-serve build= to a temp dir; =served-from.json= names =git rev-parse HEAD=
+      status: pending
+      file: scripts/tests/storybook-serve.test.sh
+    - test_name: wta_areq1_server_is_read_only_and_serves_index
+      description: Serve on an ephemeral port; GET and HEAD of =/index.json= are 200, POST, PUT and DELETE are 405, and a path with =..= is refused
+      status: pending
+      file: scripts/tests/storybook-serve.test.sh
+    - test_name: wta_areq1_deep_link_story_renders_from_the_served_build
+      description: Playwright against the served build opens =iframe.html?id=pages--task-details-page= and finds the story root non-empty
+      status: pending
+      file: webui/app/.storybook/served-build.test.ts
+    - test_name: wta_areq1_reachable_from_operator_host
+      description: Manual-evidence entry: GET from m1-mini of the served URL returns 200 (recorded in the ledger row R13, not automated)
+      status: pending
+
+*** Implementation Details
+*** Key Source Files
+*** Outstanding Tasks
+
+** M3: Operator feedback loop (ledger R21)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :END:
+
+*** Deliverables
+    - [ ] Each piece of the operator's Storybook feedback becomes a dated line in the ledger row R21 with its story id, and, if it changes the design, a TDP-AREQ amendment owned by the task-page session
+    - [ ] The served build is refreshed from agents after each landed design change, and =served-from.json= checked
+
+*** Verification
+    - test_name: wta_r21_feedback_items_each_name_a_story_id_and_an_owner
+      description: Review check of the ledger row; no automated test
+      status: pending
+
+*** Implementation Details
+*** Key Source Files
+*** Outstanding Tasks

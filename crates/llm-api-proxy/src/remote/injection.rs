@@ -521,6 +521,18 @@ pub fn google_login_hosts(agent: AgentSoftware) -> Vec<&'static str> {
     }
 }
 
+/// Error code: `[credentials.interventions] substitution = "recorded"` and
+/// the session's agent version records no intervention.
+pub const INTERVENTION_NOT_RECORDED: &str = "remote_proxy_intervention_not_recorded";
+
+/// Error code: `[credentials.interventions] borrowed-logins = false` and the
+/// account is another agent's held login.
+pub const BORROWED_LOGIN_DISABLED: &str = "remote_proxy_borrowed_login_disabled";
+
+/// Error code: `[credentials.interventions] answer-auth = false` and the
+/// account needs the proxy's answers to the agent's auth requests.
+pub const AUTH_ANSWERS_DISABLED: &str = "remote_proxy_auth_answers_disabled";
+
 /// Error code: a request to an identity host
 /// ([`ah_domain_types::REMOTE_PROXY_IDENTITY_HOSTS`]) that is not an identity
 /// lookup. Nothing is forwarded: the host serves every Google API, and the
@@ -636,6 +648,14 @@ impl UpstreamCredential {
             placeholder: None,
             mirror_request_header: audience == CredentialAudience::OpenCodeGateway,
         })
+    }
+
+    /// Whether serving this credential needs the proxy to answer the
+    /// agent's own auth requests: a login the proxy refreshes for the
+    /// device (held or Google, whose placeholder names its token host) or a
+    /// Cursor account (its key exchange is answered for the device).
+    pub fn needs_auth_answers(&self) -> bool {
+        self.refreshed.is_some() || self.provider == ProviderKind::Cursor
     }
 
     /// Whether this is the credential of a login this host holds.
@@ -976,6 +996,45 @@ pub enum InjectionError {
         /// Names the account and the fix.
         message: String,
     },
+    /// `[credentials.interventions] substitution = "recorded"`, and the
+    /// session's agent version records no source study or blessing (ACS-M2
+    /// of `specs/3rd-Party-Agents/Credential-Switching.md`).
+    #[error(
+        "the proxy host substitutes credentials only for agent versions with a recorded source \
+         study or blessing, and {agent} {version} has none"
+    )]
+    InterventionNotRecorded {
+        /// The agent's CLI name.
+        agent: String,
+        /// The version its credential shim reported, or `(unknown version)`.
+        version: String,
+    },
+    /// `[credentials.interventions] borrowed-logins = false`, and the
+    /// account is another agent's held login (a Codex or grok login for an
+    /// OpenCode or Goose session, decisions Q39 and Q57).
+    #[error(
+        "the proxy host's account {account:?} is a held {owner} login, which this host's \
+         configuration does not lend to {agent} sessions (borrowed-logins = false)"
+    )]
+    BorrowedLoginDisabled {
+        /// The account name.
+        account: String,
+        /// The account's own agent.
+        owner: String,
+        /// The session's agent.
+        agent: String,
+    },
+    /// `[credentials.interventions] answer-auth = false`, and the account
+    /// needs the proxy to answer the agent's auth requests (a held login, a
+    /// Google login, a Cursor account).
+    #[error(
+        "the proxy host's account {account:?} needs the proxy to answer the agent's own auth \
+         requests, which this host's configuration turns off (answer-auth = false)"
+    )]
+    AuthAnswersDisabled {
+        /// The account name.
+        account: String,
+    },
     /// The session's repository LLM policy permits no account of the proxy
     /// host for the agent, or not the named one (decision Q36). The message
     /// starts with `disjoint-repository-llm-policy` and names the governed
@@ -1102,6 +1161,9 @@ impl InjectionError {
                 | Self::HostNotServed { .. }
                 | Self::NoInjectionRule { .. }
                 | Self::PolicyRefused { .. }
+                | Self::InterventionNotRecorded { .. }
+                | Self::BorrowedLoginDisabled { .. }
+                | Self::AuthAnswersDisabled { .. }
         )
     }
 
@@ -1115,6 +1177,7 @@ impl InjectionError {
                 | Self::PolicyRefused { .. }
                 | Self::NoInjectionRule { .. }
                 | Self::NoAccount { .. }
+                | Self::InterventionNotRecorded { .. }
         )
     }
 
@@ -1165,6 +1228,9 @@ impl InjectionError {
             Self::HostNotServed { .. } => "remote_proxy_host_not_served_by_account",
             Self::CredentialStoreUnavailable => "remote_proxy_credential_store_unavailable",
             Self::NoInjectionRule { .. } => "remote_proxy_no_injection_rule",
+            Self::InterventionNotRecorded { .. } => INTERVENTION_NOT_RECORDED,
+            Self::BorrowedLoginDisabled { .. } => BORROWED_LOGIN_DISABLED,
+            Self::AuthAnswersDisabled { .. } => AUTH_ANSWERS_DISABLED,
             Self::PolicyRefused { .. } => {
                 ah_credentials::config::DISJOINT_REPOSITORY_LLM_POLICY_CODE
             }
@@ -1305,6 +1371,10 @@ pub trait UpstreamCredentialSource: Send + Sync {
     }
 }
 
+/// The stamp [`RegistryCredentialSource::selection_settings`] caches its
+/// settings under: the file's modification time and length.
+type SettingsStamp = ((Option<std::time::SystemTime>, u64), SelectionSettings);
+
 /// [`UpstreamCredentialSource`] over the proxy host's own `ah-credentials`
 /// registry.
 ///
@@ -1317,6 +1387,11 @@ pub trait UpstreamCredentialSource: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct RegistryCredentialSource {
     config_file: Option<PathBuf>,
+    /// [`SelectionSettings`] of `config_file`, with the modification time and
+    /// length they were read at: requests read the settings (ACS-M2's
+    /// interventions apply to open tunnels), the file is re-parsed only
+    /// when it changed.
+    settings_cache: Arc<std::sync::Mutex<Option<SettingsStamp>>>,
     storage_dir: Option<PathBuf>,
     held: Option<Arc<HeldLogins>>,
     google: Option<Arc<GoogleLogins>>,
@@ -1347,6 +1422,7 @@ impl RegistryCredentialSource {
         };
         Self {
             config_file,
+            settings_cache: Arc::default(),
             storage_dir,
             held,
             google,
@@ -1410,7 +1486,24 @@ impl RegistryCredentialSource {
     /// (`[credentials.selection]`, `[credentials.switching]` of the
     /// configuration file), re-read on every call like the rest of it.
     pub fn selection_settings(&self) -> SelectionSettings {
-        SelectionSettings::from_file(self.config_file.as_deref())
+        let Some(path) = self.config_file.as_deref() else {
+            return SelectionSettings::default();
+        };
+        let Ok(metadata) = std::fs::metadata(path) else {
+            // Unreadable: `from_file` logs it and reads the strictest
+            // interventions; nothing is cached.
+            return SelectionSettings::from_file(Some(path));
+        };
+        let stamp = (metadata.modified().ok(), metadata.len());
+        let mut cache = self.settings_cache.lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Some((cached, settings)) = cache.as_ref() {
+            if *cached == stamp {
+                return *settings;
+            }
+        }
+        let settings = SelectionSettings::from_file(Some(path));
+        *cache = Some((stamp, settings));
+        settings
     }
 
     fn config_or_unavailable(&self) -> Result<CredentialsConfig, InjectionError> {
@@ -1440,13 +1533,9 @@ impl RegistryCredentialSource {
         registry.load().await.map_err(|_| InjectionError::CredentialStoreUnavailable)?;
         // The session's agent's own account, else a held login of a family
         // that serves it (decision Q39).
-        let account = accounts_serving(&registry.all_accounts().await, selection.agent)
-            .into_iter()
-            .find(|account| &account.name == account_name)
-            .ok_or_else(|| InjectionError::AccountNotFound {
-                agent: selection.agent.cli_arg().to_string(),
-                account: account_name.clone(),
-            })?;
+        let borrowed = self.selection_settings().interventions.borrowed_logins;
+        let all = registry.all_accounts().await;
+        let account = named_serving_account(&all, selection.agent, borrowed, account_name)?;
         self.resolve_account(config, account).await
     }
 
@@ -1538,13 +1627,10 @@ impl RegistryCredentialSource {
 
         // The session's agent's accounts, and for OpenCode the held logins of
         // the ChatGPT and grok families, which serve it too (decision Q39).
-        let serving = accounts_serving(&all, agent);
+        let borrowed = self.selection_settings().interventions.borrowed_logins;
+        let serving = serving_accounts(&all, agent, borrowed);
         if let Some(name) = &request.named {
-            let account = serving.iter().find(|account| &account.name == name).cloned();
-            let account = account.ok_or_else(|| InjectionError::AccountNotFound {
-                agent: agent.cli_arg().to_string(),
-                account: name.clone(),
-            })?;
+            let account = named_serving_account(&all, agent, borrowed, name)?;
             match &policy {
                 Some(Err(error)) => return Err(policy_error(error.to_string())),
                 Some(Ok(policy)) if !policy.permits_account(&account) => {
@@ -1715,7 +1801,15 @@ impl RegistryCredentialSource {
         // Decision Q32: a Google login's refresh token does not rotate, so
         // the rotation guard below does not apply to it, whatever kind an
         // earlier release recorded for the account.
+        // `answer-auth = false`: the accounts whose agent the proxy answers
+        // on its auth hosts (a Google login, a Cursor account, a held login)
+        // are not served.
+        let answers_auth = self.selection_settings().interventions.answer_auth;
+        let auth_answers_disabled = |account: &Account| InjectionError::AuthAnswersDisabled {
+            account: account.name.clone(),
+        };
         match GoogleLogin::of(account.agent, &payload) {
+            Some(Ok(_)) if !answers_auth => return Err(auth_answers_disabled(&account)),
             Some(Ok(login)) => return self.resolve_google(account.name, login).await,
             Some(Err(unsupported)) => {
                 tracing::info!(
@@ -1735,10 +1829,16 @@ impl RegistryCredentialSource {
         // never sends a refresh grant, so the refresh token a login carries
         // is never presented and the rotation guard below does not apply.
         if let Some(cursor) = CursorCredential::of(account.agent, &payload) {
+            if !answers_auth {
+                return Err(auth_answers_disabled(&account));
+            }
             return self.resolve_cursor(account, cursor).await;
         }
         if CredentialKind::rotates_on_use(account.credential_kind, &payload) {
             let holdable = HeldLoginShape::of(account.agent, &payload).is_some();
+            if held_here && holdable && !answers_auth {
+                return Err(auth_answers_disabled(&account));
+            }
             return match (&self.held, held_here && holdable) {
                 (Some(held), true) => self.resolve_held(held, config, account).await,
                 (None, true) => Err(InjectionError::held(
@@ -1835,6 +1935,48 @@ impl RegistryCredentialSource {
             account,
         });
         binding.current().await.map(|(credential, _)| credential)
+    }
+}
+
+/// The accounts that may serve a session of `agent` ([`accounts_serving`]),
+/// without the held logins of another agent's family unless `borrowed`
+/// (`[credentials.interventions] borrowed-logins`).
+fn serving_accounts(accounts: &[Account], agent: AgentSoftware, borrowed: bool) -> Vec<Account> {
+    let mut serving = accounts_serving(accounts, agent);
+    if !borrowed {
+        serving.retain(|account| account.agent == agent);
+    }
+    serving
+}
+
+/// The account named `name` among those that may serve a session of
+/// `agent` ([`serving_accounts`]); a borrowed login `borrowed` excludes is
+/// refused as such rather than as unknown.
+fn named_serving_account(
+    accounts: &[Account],
+    agent: AgentSoftware,
+    borrowed: bool,
+    name: &str,
+) -> Result<Account, InjectionError> {
+    if let Some(account) = serving_accounts(accounts, agent, borrowed)
+        .into_iter()
+        .find(|account| account.name == name)
+    {
+        return Ok(account);
+    }
+    match accounts_serving(accounts, agent)
+        .into_iter()
+        .find(|account| account.name == name)
+    {
+        Some(account) => Err(InjectionError::BorrowedLoginDisabled {
+            account: account.name,
+            owner: account.agent.cli_arg().to_string(),
+            agent: agent.cli_arg().to_string(),
+        }),
+        None => Err(InjectionError::AccountNotFound {
+            agent: agent.cli_arg().to_string(),
+            account: name.to_string(),
+        }),
     }
 }
 
@@ -2737,6 +2879,11 @@ impl ConnectionInjection {
         if self.credential().provider() != ProviderKind::Cursor {
             return self.path_refusal(origin_host, method, path);
         }
+        if !self.accounts.source.settings().interventions.answer_auth {
+            return self.refusal(&InjectionError::AuthAnswersDisabled {
+                account: self.credential().account_name().to_string(),
+            });
+        }
         let presented = headers
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
@@ -2816,6 +2963,37 @@ impl ConnectionInjection {
                 account: credential.account_name().to_string(),
                 host: origin_host.to_string(),
             }));
+        }
+        // ACS-M2, read at every request so that an edit of the proxy host's
+        // configuration applies to open tunnels too. Under `substitution =
+        // "recorded"` every request the proxy presents a credential in is a
+        // substitution (the device's agent holds a placeholder), so a
+        // session whose agent version records no source study or blessing is
+        // served nothing.
+        let interventions = self.accounts.source.settings().interventions;
+        if !interventions.borrowed_logins && credential.agent() != self.session.agent() {
+            return Err(self.refusal(&InjectionError::BorrowedLoginDisabled {
+                account: credential.account_name().to_string(),
+                owner: credential.agent().cli_arg().to_string(),
+                agent: self.session.agent().cli_arg().to_string(),
+            }));
+        }
+        if !interventions.answer_auth && credential.needs_auth_answers() {
+            return Err(self.refusal(&InjectionError::AuthAnswersDisabled {
+                account: credential.account_name().to_string(),
+            }));
+        }
+        if interventions.substitution_recorded_only {
+            if let Err(version) = self
+                .accounts
+                .coordinator
+                .intervention_recorded(self.session.id(), self.session.agent())
+            {
+                return Err(self.refusal(&InjectionError::InterventionNotRecorded {
+                    agent: self.session.agent().cli_arg().to_string(),
+                    version: version.unwrap_or_else(|| "(unknown version)".to_string()),
+                }));
+            }
         }
         let (presented, credential_generation) =
             credential.for_request().await.map_err(|error| self.refusal(&error))?;

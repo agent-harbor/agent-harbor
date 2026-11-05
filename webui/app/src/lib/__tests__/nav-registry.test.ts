@@ -8,6 +8,7 @@ import type { PlatformCapabilities } from '~/contexts/PlatformContext';
 import {
   getPortalNavSections,
   getAdminNavSections,
+  getAppMenuSections,
   getHomePinnedPortalNavItems,
   getHomePortalNavItems,
   getHomePortalNavSections,
@@ -300,5 +301,32 @@ describe('home screen portal navigation (AL46, AL47)', () => {
       expect(pinned[0]?.name).toBe('Account limits');
       expect(getHomePortalNavItems(capabilities)).toContainEqual(pinned[0]);
     }
+  });
+});
+
+describe('getAppMenuSections (TDP-AREQ8)', () => {
+  const LOCAL_CAPS = {
+    mode: 'local',
+    auth: false,
+    billing: false,
+    teams: false,
+    managedExecutors: false,
+    pdfExport: false,
+  } as const;
+
+  it('tdp_areq8_app_menu_has_the_app_destinations_then_the_portal_pages', () => {
+    const sections = getAppMenuSections(LOCAL_CAPS);
+    const names = sections.flatMap(section => section.items.map(item => item.name));
+    expect(names.slice(0, 4)).toEqual(['Dashboard', 'Analytics', 'Org & Heartbeat', 'Settings']);
+    expect(names).toContain('Account limits');
+    expect(sections.find(section => section.title === 'Portal')).toBeTruthy();
+  });
+
+  it('tdp_areq8_app_menu_follows_the_portal_navigation_so_a_new_page_appears_without_edits', () => {
+    const portalHrefs = getHomePortalNavItems(LOCAL_CAPS).map(item => item.href);
+    const menuHrefs = getAppMenuSections(LOCAL_CAPS).flatMap(section =>
+      section.items.map(item => item.href),
+    );
+    for (const href of portalHrefs) expect(menuHrefs).toContain(href);
   });
 });

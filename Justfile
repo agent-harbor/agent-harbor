@@ -887,6 +887,17 @@ check-cache-substitution report publisher="unknown" summary="" outputs="":
 test-check-cache-substitution:
     cd "{{root-dir}}" && python3 -m unittest scripts/test_check_cache_substitution.py
 
+# The app-icon master's tests: rendering, the WCAG contrast measurement and
+# the Dock-size legibility of the icon (specs/Brand-Style-Guide.md).
+test-app-icon:
+    cd "{{root-dir}}" && python3 -m unittest scripts/app_icon/test_app_icon.py
+
+# Render an app-icon contact sheet (every colouring x Dock sizes x light and
+# dark Dock) for a visual design review; pass `--neighbour PNG` to place real
+# app icons beside it. See milestones/App-Icon-Dock-Legibility.milestones.org.
+app-icon-contact-sheet candidates out *args:
+    cd "{{root-dir}}" && python3 -m scripts.app_icon.contact_sheet "{{candidates}}" "{{out}}" {{args}}
+
 # Where the dev environment's core tools resolve from: under an activated
 # Reprobuild env, every one should be a store path, not a host install.
 dev-env-tools:
