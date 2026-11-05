@@ -165,6 +165,8 @@ describe('TDP-AREQ10: the terminal keeps its font and reports its size', () => {
     sizePane(560, 700);
     fire();
     expect(reports.at(-1)).toEqual({ cols: 71, rows: 44 });
+    // ...and the pane says so, for anything that watches it (the e2e checks).
+    expect(screen.getByTestId('terminal-panel').getAttribute('data-viewer-size')).toBe('71x44');
 
     // It closes again.
     sizePane(900, 700);

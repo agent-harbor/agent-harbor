@@ -361,6 +361,8 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
   const readOnlyReason = () =>
     props.readOnly === true ? props.readOnlyReason : grantedReadOnly()?.reason;
   // Set once the socket is wired: sends "Fit agent to window".
+  // This viewer's size as `COLSxROWS`, on the pane for anything that watches it.
+  const [viewerSizeAttr, setViewerSizeAttr] = createSignal<string | undefined>(undefined);
   const [fitAgent, setFitAgent] = createSignal<(() => void) | null>(null);
 
   // Terminal links (specs/WebUI-Terminal-Links.md): the hovered link's
@@ -512,7 +514,7 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
         const gridCols = term.cols;
         const gridRows = term.rows;
         const screenEl = host.querySelector<HTMLElement>('.xterm-screen');
-        if (!props.onViewerSize || !gridCols || !gridRows || !screenEl) return;
+        if (!gridCols || !gridRows || !screenEl) return;
         if (!(screenEl.offsetWidth > 0) || !(screenEl.offsetHeight > 0)) return;
         const style = getComputedStyle(host);
         const padding = (a: string, b: string) => (parseFloat(a) || 0) + (parseFloat(b) || 0);
@@ -526,7 +528,8 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
         const key = `${size.cols}x${size.rows}`;
         if (key === lastViewerSize) return;
         lastViewerSize = key;
-        props.onViewerSize(size);
+        setViewerSizeAttr(key);
+        props.onViewerSize?.(size);
       };
       let fitObserver: ResizeObserver | undefined;
       if (typeof ResizeObserver !== 'undefined') {
@@ -869,6 +872,7 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
         class="min-h-0 w-full flex-1 overflow-auto bg-[#0b0f14] p-2"
         data-testid="terminal-panel"
         data-session-id={props.sessionId}
+        data-viewer-size={viewerSizeAttr()}
         data-readonly={readOnly() ? 'true' : 'false'}
       />
       {/* Terminal links. Absolutely placed, so none of them changes the

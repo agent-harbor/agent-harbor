@@ -1385,8 +1385,10 @@ through `redact_secrets`.
   Adoption): `session_id`, `stopped_ms_ago`.
 - `upstream_server_reconnect_failed` (WARN) once per failure streak, when
   a server's connection goes down or its first attempt fails: `server`,
-  `failures`, `error`; its repeats at DEBUG, and no periodic re-WARN while
-  the server stays offline. `upstream_server_online` (INFO) when it
+  `failures`, `error`; its repeats at DEBUG, except that while the server
+  stays offline it is warned again at the first failed attempt at least
+  10 minutes (`offline_report_interval`) after the last WARN, with
+  `outage_ms` ([Fleet-Observability.md](Fleet-Observability.md) FOBS-AREQ14). `upstream_server_online` (INFO) when it
   connects: `server`, `protocol`, `recovered` (whether it ends a streak),
   `outage_ms` and `failures`.
 
