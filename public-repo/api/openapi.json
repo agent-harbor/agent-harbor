@@ -8938,6 +8938,14 @@
         },
         "additionalProperties": false
       },
+      "ExtensionCatalogSource": {
+        "type": "string",
+        "description": "Where a Workspace Template Extension was found.",
+        "enum": [
+          "built-in",
+          "installed"
+        ]
+      },
       "ExtraCredentialInfo": {
         "type": "object",
         "description": "A single credential an Extra requires, summarized for `ExtraInfo`.",
@@ -23852,6 +23860,228 @@
           "cancelled"
         ]
       },
+      "TemplateDirectoryNode": {
+        "type": "object",
+        "description": "A directory the template scaffolds.",
+        "required": [
+          "path",
+          "hasReadme"
+        ],
+        "properties": {
+          "hasReadme": {
+            "type": "boolean",
+            "description": "Whether a starter `README.md` is written when none exists."
+          },
+          "path": {
+            "type": "string",
+            "description": "Workspace-relative path."
+          }
+        }
+      },
+      "TemplateEscalationNode": {
+        "type": "object",
+        "description": "One escalation chain of a template.",
+        "required": [
+          "category",
+          "roles"
+        ],
+        "properties": {
+          "category": {
+            "type": "string",
+            "description": "A dotted request category, or `default`."
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The role ids, in priority order."
+          }
+        }
+      },
+      "TemplateOptionNode": {
+        "type": "object",
+        "description": "One declared `[[options]]` entry of a template (`--set <key>=<value>`).",
+        "required": [
+          "key",
+          "type",
+          "required"
+        ],
+        "properties": {
+          "default": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The default, spelled as `--set` takes it (`true`, `2500`, `ask`)."
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Help text."
+          },
+          "enumValues": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The allowed values of an `enum` option."
+          },
+          "key": {
+            "type": "string",
+            "description": "The option key."
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Form label."
+          },
+          "required": {
+            "type": "boolean",
+            "description": "The template does not resolve without a value."
+          },
+          "type": {
+            "type": "string",
+            "description": "`string`, `bool`, `int`, `enum`, `secret-ref` or `duration`."
+          }
+        }
+      },
+      "TemplateRoleNode": {
+        "type": "object",
+        "description": "A role the template contributes to `[org.roles]`.",
+        "required": [
+          "id",
+          "grants"
+        ],
+        "properties": {
+          "department": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The department the role owns."
+          },
+          "grants": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Granted request categories (dotted), or `*`."
+          },
+          "id": {
+            "type": "string",
+            "description": "The role id."
+          },
+          "monthlySpendUsd": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The monthly spend envelope as written in the manifest: a USD integer,\n`unlimited`, or a `${options.<key>}` reference."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Human-readable title."
+          }
+        }
+      },
+      "TemplateScheduleNode": {
+        "type": "object",
+        "description": "A recurring heartbeat the template installs.",
+        "required": [
+          "id",
+          "cron",
+          "target"
+        ],
+        "properties": {
+          "cron": {
+            "type": "string",
+            "description": "The cron expression as written (may hold a `${options.<key>}`)."
+          },
+          "department": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The department served."
+          },
+          "id": {
+            "type": "string",
+            "description": "The schedule id."
+          },
+          "ownerRole": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The accountable role."
+          },
+          "target": {
+            "type": "string",
+            "description": "What runs it (`@coordinator`)."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Human-readable title."
+          }
+        }
+      },
+      "TemplateTriggerNode": {
+        "type": "object",
+        "description": "An event trigger the template installs.",
+        "required": [
+          "id",
+          "source"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The trigger id."
+          },
+          "mode": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The delivery mode."
+          },
+          "ownerRole": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The accountable role."
+          },
+          "source": {
+            "type": "string",
+            "description": "The source adapter (`http-webhook`)."
+          },
+          "target": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What handles the event."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Human-readable title."
+          }
+        }
+      },
       "TokenUsage": {
         "type": "object",
         "description": "Provider-token-usage superset captured for an LLM API exchange.",
@@ -24743,6 +24973,142 @@
           "ready",
           "error"
         ]
+      },
+      "WorkspaceTemplateCatalogResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/extensions?category=workspace-template`.",
+        "required": [
+          "extensions",
+          "problems"
+        ],
+        "properties": {
+          "extensions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceTemplateExtension"
+            },
+            "description": "The usable templates, sorted by name."
+          },
+          "problems": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "One line per Extension whose manifest could not be read (reported,\nnever dropped)."
+          }
+        }
+      },
+      "WorkspaceTemplateExtension": {
+        "type": "object",
+        "description": "A Workspace Template Extension (`categories = [\"workspace-template\"]`).",
+        "required": [
+          "name",
+          "version",
+          "description",
+          "categories",
+          "source",
+          "autonomyMode",
+          "enabledPractices",
+          "recommendedConnectors",
+          "options",
+          "directories",
+          "roles",
+          "escalation",
+          "schedules",
+          "triggers"
+        ],
+        "properties": {
+          "autonomyMode": {
+            "$ref": "#/components/schemas/OrgAutonomyMode",
+            "description": "The operating model."
+          },
+          "categories": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The Extension's categories."
+          },
+          "description": {
+            "type": "string",
+            "description": "One-line description."
+          },
+          "directories": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TemplateDirectoryNode"
+            },
+            "description": "Directories scaffolded."
+          },
+          "enabledPractices": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Practices the template enables."
+          },
+          "escalation": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TemplateEscalationNode"
+            },
+            "description": "Escalation chains, sorted by category."
+          },
+          "name": {
+            "type": "string",
+            "description": "The Extension name (`--template <name>`)."
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TemplateOptionNode"
+            },
+            "description": "The `--set` options."
+          },
+          "recommendedConnectors": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Connectors suggested for `--with`."
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TemplateRoleNode"
+            },
+            "description": "Roles contributed."
+          },
+          "schedules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TemplateScheduleNode"
+            },
+            "description": "Recurring heartbeats."
+          },
+          "source": {
+            "$ref": "#/components/schemas/ExtensionCatalogSource",
+            "description": "Built in or installed."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Display title."
+          },
+          "triggers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TemplateTriggerNode"
+            },
+            "description": "Event triggers."
+          },
+          "version": {
+            "type": "string",
+            "description": "Extension version."
+          }
+        }
       }
     }
   }

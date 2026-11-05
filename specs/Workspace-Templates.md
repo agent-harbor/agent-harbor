@@ -858,6 +858,80 @@ Key interactive capabilities of the WebUI Org-Chart & Heartbeat View:
    cards with live previews of directories, roles, schedules, and selectable
    `--with <connector>` chips.
 
+#### WebUI Implementation Details
+
+_Added 2026-11-05 during milestone M6 (`webui/app/src/routes/(app)/org-chart.tsx`,
+`webui/app/src/components/org-chart/`,
+`webui/app/src/components/layout/WorkspaceTemplatePicker.tsx`,
+`crates/ah-rest-server/src/handlers/workspace_templates.rs`), where the list
+above is silent or names state that does not exist yet._
+
+- **Data sources.** The view-model (`webui/app/src/viewmodel/org-chart-vm.ts`)
+  reads the team's workspace catalog (`GET /api/v1/workspaces`), then
+  `GET /api/v1/workspaces/{id}/org-chart` for one workspace. The workspace opens
+  from `?workspace=<ws_id>` (else the first of the catalog) and a selector
+  appears when the team has more than one; the WebUI has no ambient "current
+  workspace" for the route to read. The scheduler list (`GET
+/api/v1/scheduled-tasks`) is read only to enable "Run Now"; its failure
+  degrades that button and never hides the chart.
+- **Absent live state is drawn as absent.** A heartbeat without `live` is
+  `Not observed` (never `Healthy`); a persistent agent without `live` says "No
+  live session" (or "Live session state not read" when `liveSources.oracleSessions`
+  is `false`); a breaker without a spend reading is `UNOBSERVED`, drawn as a
+  warning with an empty meter and the sentence that it is not a safe state, never
+  as zero spend; trigger heartbeats say their run state is not available.
+- **What the projection does not carry, the drawer says it does not carry.** The
+  inspection drawer shows granted categories, bound channels, the spend
+  envelope, and the holders of a role from the projection. It cannot show a
+  role's spend _utilization_ (the projection has no per-role spend; only the
+  workspace-level circuit-breaker has spend) or the approval proposals held at
+  an escalation gate (no proposal source is joined into the projection), so
+  those two rows read "Not available" with the reason. Likewise the
+  `Blocked on Approval` health badge and the link to the textual artifacts of the
+  latest tick need data the projection does not have and are not drawn; the
+  link to the latest tick's session transcript (`/tasks/{latestSessionId}`) is.
+- **"Run Now".** It calls `POST /api/v1/scheduled-tasks/{id}/trigger` for the
+  scheduled task whose name equals the schedule id, the same by-name join the
+  projection uses until the Extension-Owned Schedules owner key exists, then
+  re-reads the chart. It is disabled, with the reason as its description, for
+  an event trigger (no trigger-binding store or manual-run API exists), for a
+  disabled schedule, and when no scheduled task of that name exists on the
+  server.
+- **Template catalog: `GET /api/v1/extensions?category=workspace-template`.**
+  The picker lists templates through this endpoint, which serves the same
+  Extensions as `ah workspace templates list` (installed first, a built-in an
+  installed Extension shadows never appears) as `WorkspaceTemplateCatalogResponse`
+  (`extensions[]`: name, title, version, description, `categories`, `source`
+  `built-in` | `installed`, `autonomyMode`, `enabledPractices`,
+  `recommendedConnectors`, `options`, `directories`, `roles`, `escalation`,
+  `schedules`, `triggers`; and `problems[]`, one line per manifest that could not
+  be read). Manifest strings are returned as written, so a `${options.<key>}`
+  reference in a cron expression or spend envelope is left for the client to
+  substitute. The REST API's wider `GET /api/v1/extensions` listing (enablement
+  state across scopes) is not implemented: only `category=workspace-template`
+  is served, and a missing or other category is `400` rather than an empty list.
+- **The dry-run preview is the template's content, not a diff.** The picker's
+  **Dry-run preview** tab shows the selected template with the operator's
+  overrides applied (settings, directories, roles with resolved spend
+  envelopes, escalation, schedules with resolved cron expressions, practices,
+  connectors) and the same refusals `--set` makes for a wrong type, an enum
+  value outside the set, an unknown key or a missing required option. It
+  writes nothing. It cannot say which configuration keys would be added or
+  updated in an existing `.agents/workspace.toml`, or which credentials the vault
+  lacks; that is `ah workspace init --template … --dry-run` in the checkout, and
+  the tab says so and prints the exact invocation.
+- **Submitting does not apply the template.** Applying a template writes
+  `.agents/workspace.toml`, the directory skeleton and starter READMEs of a
+  _checkout_; no server endpoint does that. Submitting the dialog therefore
+  creates the workspace record (`POST /api/v1/workspaces`, the name only) and
+  shows the `ah workspace init --template <name> --name <name> --set k=v --with
+<connector>` invocation that applies the template. The selected template,
+  overrides and connectors are the dialog's request to its host
+  (`WorkspaceTemplateRequest`), but the server persists none of them. Whether the
+  server should apply a template to a workspace's database configuration layer
+  (and how that relates to the identity `ah workspace init` and `ah workspace
+enroll` mint) is an open product decision.
+
 ## Cross-References
 
 - [Workspaces](Workspaces.md) — workspace detection, identity, and `.ah-workspace`

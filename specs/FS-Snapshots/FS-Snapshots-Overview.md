@@ -449,6 +449,28 @@ tests that only need snapshots to exist name `--fs-snapshots git`. A test that
 clears its child's environment clears the markers too, and must pin the socket
 and dataset itself.
 
+Reads that sweep the whole host are restricted too. The `ah` daemon runs two
+**host-wide periodic ZFS passes**: the leak GC's ZFS half (a `zfs get -s local`
+and a `zfs list` over every dataset and snapshot, every
+`AH_LEAK_GC_INTERVAL_SECS`, default 10 minutes; also run opportunistically after
+a retained-snapshot allocation) and the local resource reconciler's ZFS full
+inventory (a `zfs list -t filesystem,snapshot` over the host plus two `zfs get`
+per Agent Harbor object, every `AH_FS_RECONCILE_INTERVAL_SECS`, default 5
+minutes). Under the test harness each runs only when the test turned its switch
+on **explicitly** — `AH_LEAK_GC_ENABLED=1`, `AH_FS_RECONCILE_ENABLED=1` — and
+an unset switch means off
+(`ah_domain_types::test_harness::host_wide_zfs_pass_allowed`). The reconciler's
+ledger-scoped startup passes, which ask only about the substrate names the
+ledger records, still run, so a test's own ZFS intents are still re-established
+and reconciled at startup. Outside the harness both passes keep their default
+(on). The rule exists because leaked test daemons each ran both passes for as
+long as they lived: on 2026-11-05 133 of them on one host left 601 `zfs`
+processes in uninterruptible sleep (load ~11 700) until the OOM killer took the
+user's session
+(`issues/2026-11-05-leaked-test-daemons-poll-host-zfs-and-melt-the-host.org`;
+the daemons' own lifetime is bound to their test run, see
+[Auto-Daemonization.md § Test-run binding](../Auto-Daemonization.md#test-run-binding)).
+
 #### Mount Visibility
 
 Every mount the daemon makes on a client's behalf — a ZFS clone, a Btrfs snapshot, a
