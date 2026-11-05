@@ -180,6 +180,17 @@
     - [ ] The daemon's =GET /api/v1/inbox= includes each connected hub's items (its =GET /api/v1/inbox= over the daemon's connection), tagged with the server, in one order, =degraded= with the server's name when it cannot be asked.
     - [ ] An item of a hub session opens that session through the daemon (M15 routing).
 
+*** Verification
+    - test_name: the daemon inbox merges each connected hub's items with a server tag and a degraded marker
+      file: crates/ah-rest-server/tests/inbox_fleet_relay.rs
+      description: A real server with a stand-in upstream of two hubs (answering, never answering): the answering hub's items appear tagged with its server in the merged order, the silent one is named under degraded, and local items are unchanged. Written with the hub merge the inbox session owns.
+      status: pending
+
+    - test_name: an inbox item of a hub session opens that session through the daemon
+      file: electron-app/tests/packaged-app.spec.ts
+      description: Clicking a hub item in the app's inbox lands on /tasks/<session> served through the daemon's M15 routing.
+      status: pending
+
 ** MAF-M5: OS notifications for items awaiting input (DAPP-AREQ3 item 4)
    :PROPERTIES:
    :status: partially_completed
@@ -208,3 +219,14 @@
 *** Deliverables
     - [ ] The manager pins the pushed revision in dotfiles and re-installs the app on m1-mini through home-switch.
     - [ ] The operator confirms: no black window, clicks work, Account limits opens, the badge counts the hub's executors.
+
+*** Verification
+    - test_name: packaged app smoke on the operator's desktop
+      file: electron-app/tests/packaged-app.spec.ts
+      description: Run on m1 with AH_PACKAGED_APP pointing at the installed app: every window loads with its preload, the top bar's menu opens Account limits, and the executor badge shows the hub's counts.
+      status: pending
+
+    - test_name: the window shows the loading page while ah webui starts (packaged)
+      file: electron-app/tests/startup-timing.spec.ts
+      description: The AH_PACKAGED_APP leg of the startup-timing test against the installed app: the window is visible within 2 s with the loading page, never black.
+      status: pending
