@@ -376,11 +376,29 @@ async fn run() -> Result<()> {
     // Load configuration from all sources (system, user, repo, repo-user, env, CLI)
     // Convert CLI arguments to JSON overrides following TOML naming conventions
     let cli_overrides = cli.to_json_overrides();
-    let mut config_result = config::load_config(
+    let mut config_result = match config::load_config(
         cli.repo.as_deref(),
         cli.config.as_deref(),
         Some(&cli_overrides),
-    )?;
+    ) {
+        Ok(config_result) => config_result,
+        // The startup service's gate reads `daemon.autostart` out of this very
+        // configuration. When it cannot be loaded the setting is unknown, and
+        // the safe reading is "off": exit 0 with the reason, rather than fail
+        // and have the supervisor restart the service forever on a file only
+        // the user can fix (CLI/server.md § `ah server start`).
+        Err(error) if matches!(&cli.command, Some(Commands::Server(args)) if args.is_startup_service()) =>
+        {
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "{}",
+                ah_cli::server::startup_service_unreadable_config_message(&error)
+            );
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
 
     // The configured `fs-snapshots` value (files, `AH_FS_SNAPSHOTS`, the global
     // flag) is one of the two opt-ins to continuous snapshots; launches and

@@ -34,10 +34,12 @@ const DAEMON_SERVE_DEPRECATION_BANNER: &str = "`ah daemon serve` is deprecated; 
 /// Arguments for `ah daemon serve`.
 #[derive(Args, Debug, Clone)]
 pub struct ServeArgs {
-    /// Idle shutdown timer in seconds. The daemon exits after this many
-    /// seconds without any activity on the control socket.
-    #[arg(long, default_value = "86400")]
-    pub idle_timeout: u64,
+    /// Idle shutdown timer in seconds, overriding `daemon.idle-timeout-secs`
+    /// (default 86400; `0` disables idle shutdown). The daemon exits after
+    /// this long without a client, a request or a running session, and never
+    /// while it holds an active fleet enrollment.
+    #[arg(long)]
+    pub idle_timeout: Option<u64>,
 
     /// Internal: marks the process as a detached daemon child spawned by
     /// the auto-daemonize path. Currently a placeholder; M3 wires the
@@ -188,7 +190,9 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         recordings_dir: args.recordings_dir.clone(),
         remote_server: args.remote_server.clone(),
         target_tokens_per_sec,
-        idle_timeout_secs: args.idle_timeout,
+        idle_shutdown: crate::daemon::idle::IdleShutdownPolicy::PerUserDaemon {
+            timeout_override_secs: args.idle_timeout,
+        },
         upgrade_from: args.upgrade_from.clone(),
         // `ah daemon serve` runs the REST stack on its own; there is
         // no peer subsystem in this process that needs to share the

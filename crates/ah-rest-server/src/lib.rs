@@ -116,6 +116,7 @@ pub mod quic_recording_ingest;
 pub mod rate_limit_wake;
 pub mod recording_upload_auth;
 pub mod registry_credentials_provider;
+pub mod request_activity;
 pub mod resume_machinery;
 pub mod safety_fallback;
 pub mod sandbox_defaults;

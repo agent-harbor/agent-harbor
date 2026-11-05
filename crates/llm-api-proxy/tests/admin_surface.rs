@@ -269,7 +269,7 @@ async fn provider_with_limit_headers(dir: &Path) -> (ProviderSim, i64) {
 
 /// Every family `serve-remote` exports (`specs/Remote-LLM-Proxy.md`
 /// § Metrics), without the prefix.
-const SERVE_REMOTE_FAMILIES: [&str; 22] = [
+const SERVE_REMOTE_FAMILIES: [&str; 23] = [
     "requests_total",
     "active_requests",
     "request_duration_seconds",
@@ -288,6 +288,7 @@ const SERVE_REMOTE_FAMILIES: [&str; 22] = [
     "switch_not_adopted_versions",
     "account_switches_total",
     "switch_shim_outcomes_total",
+    "limits_passed_on_total",
     "ingest_buffer_entries",
     "ingest_dropped_total",
     "ingest_rejected_total",
@@ -532,6 +533,11 @@ async fn serve_remote_status_and_metrics_report_the_inner_state() {
         "the document names the service",
     );
     log.check(
+        json["build"]["version"] == env!("CARGO_PKG_VERSION")
+            && json["build"]["commit"].as_str().is_some_and(|commit| !commit.is_empty()),
+        format!("the document names the build: {}", json["build"]),
+    );
+    log.check(
         json["ca"]["sha256"].as_str() == Some(proxy.ca_sha256.as_str()),
         "the CA fingerprint is the one in use",
     );
@@ -622,8 +628,9 @@ async fn serve_remote_status_and_metrics_report_the_inner_state() {
         json["switching"]["attached_shims"] == 0
             && json["switching"]["not_adopted"] == serde_json::json!([])
             && json["switching"]["switches"] == serde_json::json!([])
-            && json["switching"]["shim_outcomes"] == serde_json::json!([]),
-        "no shim, no demoted version, no switch",
+            && json["switching"]["shim_outcomes"] == serde_json::json!([])
+            && json["switching"]["passed_on"] == serde_json::json!([]),
+        "no shim, no demoted version, no switch, no limit passed on",
     );
     log.check(
         json["ingest"].is_null(),

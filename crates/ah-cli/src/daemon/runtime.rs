@@ -100,8 +100,10 @@ pub struct UnifiedServerConfig {
     pub remote_server: Option<String>,
     /// Target tokens-per-second value forwarded to the M8 tray feed.
     pub target_tokens_per_sec: f64,
-    /// Idle timeout in seconds passed to the accept loop.
-    pub idle_timeout_secs: u64,
+    /// Whether this process idles out, and the `--idle-timeout` override of
+    /// `daemon.idle-timeout-secs` when one was given
+    /// (Auto-Daemonization.md §_Activity and idle shutdown_).
+    pub idle_shutdown: crate::daemon::idle::IdleShutdownPolicy,
     /// When `Some(p)` and `p == pid_file_path`, the process performs
     /// the hot-upgrade dance against the existing live daemon.
     pub upgrade_from: Option<PathBuf>,
@@ -855,7 +857,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         recordings_dir,
         remote_server,
         target_tokens_per_sec,
-        idle_timeout_secs,
+        idle_shutdown,
         upgrade_from,
         svid_issuer,
         executor_presence,
@@ -1219,6 +1221,20 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // local when the store behind this daemon's REST API holds it — the store
     // the CLI's local path reads. `None` without a REST server.
     let mut local_session_store: Option<Arc<dyn ah_rest_server::models::SessionStore>> = None;
+    // The REST executor, whose running sessions hold the daemon up past its
+    // idle timer: they end with the daemon. `None` without a REST server.
+    let mut idle_session_controller: Option<Arc<dyn ah_rest_server::dependencies::TaskController>> =
+        None;
+    // The executors this daemon's fleet listener and REST stack track (the
+    // VM-session path starts it with `--fleet-listen`). Fleet traffic never
+    // touches the IPC sockets or the REST middleware, so a tracked executor
+    // holds the idle timer itself. The REST stack's registry is the shared one
+    // when the caller passed one in, and its own otherwise.
+    let mut idle_executor_presence = executor_presence.clone();
+    // Every IPC connection and REST request is recorded here; the idle
+    // watcher (Phase 5) reads it (Auto-Daemonization.md §_Activity and idle
+    // shutdown_).
+    let activity = crate::daemon::idle::DaemonActivity::new();
     startup.step("binding the REST listener and building the REST stack");
     let (rest_endpoint, rest_join, rest_started_at, credential_minters) = if no_rest {
         (None, None, None, None)
@@ -2445,10 +2461,13 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // connected server from this same state (`direct_upstream`).
         direct_upstream_state = Some(state.clone());
         local_session_store = Some(Arc::clone(&state.session_store));
+        idle_session_controller = state.task_controller.clone();
+        idle_executor_presence = Some(state.executor_presence.clone());
         startup.step("constructing the REST server");
         let server = ah_rest_server::Server::with_state(server_config, state)
             .await
-            .context("constructing ah_rest_server::Server")?;
+            .context("constructing ah_rest_server::Server")?
+            .with_request_activity(Arc::new(activity.clone()));
         let join = tokio::spawn(async move {
             let bound_server = server
                 .bind_with_listener(rest_listener)
@@ -2475,8 +2494,6 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     };
 
     let pid_started_at = rest_started_at.clone().unwrap_or_else(|| Utc::now().to_rfc3339());
-
-    let idle_timeout = Duration::from_secs(idle_timeout_secs);
 
     startup.step("constructing the local task manager");
     // Phase 1: construct the LocalTaskManager BEFORE binding sockets
@@ -2561,6 +2578,18 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             None
         }
     };
+    // `daemon.idle-timeout-secs`, unless `--idle-timeout` overrides it; `None`
+    // when this process never idles out. Read from the host's own layers only,
+    // not from a workspace the daemon's working directory may be in
+    // (Configuration.md); the configuration loaded above includes one.
+    let idle_window = match idle_shutdown {
+        crate::daemon::idle::IdleShutdownPolicy::Never => None,
+        policy => policy.window(crate::daemon::idle::host_resolved_config().as_ref()),
+    };
+    match idle_window {
+        Some(window) => info!(window_secs = window.as_secs(), "daemon idle shutdown armed"),
+        None => info!("daemon idle shutdown disabled"),
+    }
     // Self-Hosted-Fleet M20: the M10 uploader below serves an explicit
     // `--remote-server` only. A catalog server is served by `direct_upstream`
     // over the upstream connection pool, which needs no `ah login`; giving
@@ -2622,9 +2651,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         crate::server::enrollment_pool::EnrollmentPool::new(fleet_pool_config),
     );
     // The pool's own idle-shutdown ticker belongs to the enrollment daemon's
-    // lifecycle, not this one: the unified daemon has its own idle timeout and
-    // a second one racing it would tear the fleet down while the daemon still
-    // serves local work.
+    // lifecycle, not this one. In this daemon the dependency runs the other
+    // way: an active enrollment in this pool holds the daemon's own idle timer
+    // off (the `IdleHold` below), so the pool must never end itself for
+    // idleness either.
     fleet_pool
         .set_idle_policy(crate::server::enrollment_pool::IdlePolicy::disabled())
         .await;
@@ -2745,7 +2775,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     if acp_sock_path.is_some() {
         let acp_pre = pre_iter.next().expect("acp pre-bound listener must be present");
         let upstream = remote_server.as_deref().map(crate::acp::parse_upstream);
-        let idle_secs = idle_timeout_secs;
+        let idle_secs = idle_window
+            .map(|window| window.as_secs())
+            .unwrap_or(crate::daemon::idle::DEFAULT_IDLE_TIMEOUT_SECS);
         handlers.push(ah_server::lifecycle::BoundListenerWithHandler::new(
             acp_pre,
             move |stream| {
@@ -2933,17 +2965,17 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // `PreBoundListeners` (so its `SocketCleanup` guards unlink the
     // socket files when the accept loop ends, regardless of how it
     // ended).
-    let daemon_handle = if rest_endpoint.is_some() {
-        tokio::spawn(ah_server::lifecycle::run_bound_with_handlers_without_idle(
-            handlers, pre_bound,
-        ))
-    } else {
-        tokio::spawn(ah_server::lifecycle::run_bound_with_handlers(
-            handlers,
-            pre_bound,
-            idle_timeout,
-        ))
-    };
+    //
+    // The accept loop runs no idle timer of its own: it would see only IPC
+    // accepts. Each connection is recorded as activity for as long as it is
+    // open, and the idle watcher (Phase 5) decides when the daemon is idle.
+    let handlers = handlers
+        .into_iter()
+        .map(|listener| crate::daemon::idle::hold_while_connected(listener, activity.clone()))
+        .collect();
+    let daemon_handle = tokio::spawn(ah_server::lifecycle::run_bound_with_handlers_without_idle(
+        handlers, pre_bound,
+    ));
 
     // Phase 4: write the PID file. At this point all three invariants
     // hold simultaneously:
@@ -3128,10 +3160,16 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // * It runs through `reconcile_never_failing`, so an error is logged and
     //   recorded on the row rather than propagated. A machine with no network
     //   is a fully functional Agent Harbor install.
+    //
+    // The pass counts as activity while it runs: it is what brings up the
+    // enrollment that then holds the daemon up, and a short idle window must
+    // not end the daemon between the two.
     let fleet_startup_pass = fleet_context.clone().map(|ctx| {
         let pool = fleet_pool.clone();
+        let reconciling = activity.begin();
         tokio::spawn(async move {
             crate::fleet::reconcile_never_failing(&ctx, Some(&pool)).await;
+            drop(reconciling);
         })
     });
 
@@ -3168,6 +3206,51 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             .map(super::shutdown::OwnedSocket::bound)
             .collect(),
     };
+    // The idle watcher (Auto-Daemonization.md §_Activity and idle shutdown_).
+    // Open connections and requests are read from `activity`; the holds are
+    // the rest of "not idle": an executor its fleet listener tracks, a running
+    // session this daemon's REST executor launched, and an active fleet
+    // enrollment ("Enrolled stays up", product
+    // owner decision of 2026-11-04). A paused enrollment, or one whose loop has
+    // ended for good, does not hold.
+    let mut idle_holds: Vec<crate::daemon::idle::IdleHold> = Vec::with_capacity(3);
+    if let Some(presence) = idle_executor_presence.take() {
+        idle_holds.push(crate::daemon::idle::idle_hold(move || {
+            let presence = presence.clone();
+            async move {
+                presence
+                    .has_unreaped_executor()
+                    .await
+                    .then_some("an executor connected to the fleet listener")
+            }
+        }));
+    }
+    if let Some(controller) = idle_session_controller.take() {
+        idle_holds.push(crate::daemon::idle::idle_hold(move || {
+            let controller = controller.clone();
+            async move {
+                (controller.running_session_count().await > 0).then_some("a running session")
+            }
+        }));
+    }
+    {
+        let pool = fleet_pool.clone();
+        idle_holds.push(crate::daemon::idle::idle_hold(move || {
+            let pool = pool.clone();
+            async move { pool.has_active_enrollment().await.then_some("an active fleet enrollment") }
+        }));
+    }
+    let idle_activity = activity.clone();
+    let idle_watch = async move {
+        match idle_window {
+            Some(window) => {
+                crate::daemon::idle::wait_until_idle(&idle_activity, window, &idle_holds).await
+            }
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(idle_watch);
+    let mut idled_out = false;
     let mut watchdog: Option<ShutdownWatchdog> = None;
     super::displacement::spawn_test_child_if_requested();
     // A daemon whose coordinates are taken over while it runs leaves once its
@@ -3206,6 +3289,12 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             let _ = daemon_handle.await;
             Ok(())
         }
+        () = &mut idle_watch => {
+            idled_out = true;
+            daemon_handle.abort();
+            let _ = daemon_handle.await;
+            Ok(())
+        }
     };
     // The shutdown has begun: recorders that lose their connection to it from
     // now on lose it because this daemon goes away, not because their session
@@ -3230,6 +3319,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 tokio::time::timeout(Duration::ZERO, shutdown_signals.recv()).await.ok();
             let (reason, exit_code) = match pending_signal {
                 Some(signal) => (signal, 0),
+                None if idled_out => ("idle-timeout", 0),
                 None if result.is_ok() => ("server-exit", 0),
                 None => ("server-failure", 1),
             };
@@ -3520,7 +3610,7 @@ fn resolve_operations_worker_orchestrators_blocking()
 ///   because it could not touch a login item would be trading the floor for a
 ///   convenience.
 fn heal_stale_autostart_registration(config: &crate::config::ConfigResult) {
-    if !autostart_self_heal_intended(&config.resolved_json) {
+    if !run_at_startup_configured(&config.resolved_json) {
         return;
     }
 
@@ -3572,7 +3662,7 @@ fn heal_stale_autostart_registration(config: &crate::config::ConfigResult) {
         );
         return;
     }
-    match engine.enable(&spec) {
+    match engine.enable(&self_heal_spec(spec)) {
         Ok(outcome) => info!(
             action = outcome.action.as_str(),
             registration = ?outcome.status.registration,
@@ -3586,23 +3676,60 @@ fn heal_stale_autostart_registration(config: &crate::config::ConfigResult) {
     }
 }
 
-/// Whether the user asked for the daemon to start at startup.
+/// The registration the daemon-start self-heal writes: `spec`, registered for
+/// the next login but **not started now**.
+///
+/// The process running the heal is itself the serving daemon, so starting the
+/// unit beside it would only find the instance lock held and exit — the
+/// spurious start `ah server autostart enable` no longer makes beside a running
+/// daemon, reached by another path. It matters most on upgrade: every
+/// registration an earlier release wrote lacks `--at-startup` and reads stale,
+/// so the first daemon to start after the upgrade is the one that rewrites it.
+fn self_heal_spec(spec: ah_core::resident::AutostartSpec) -> ah_core::resident::AutostartSpec {
+    spec.with_start_now(false)
+}
+
+/// The "run at startup" setting (`daemon.autostart`): whether the user asked
+/// for the daemon to start at startup.
 ///
 /// Default **false**: a machine that never ran onboarding has not asked for
-/// this (Configuration.md §`daemon.autostart`), and a self-heal that ran on an
-/// absent key would be acting on an intent nobody expressed. A non-boolean
-/// value is a configuration mistake, and the safe reading of a mistake here is
-/// "not asked for".
+/// this (Configuration.md §`daemon.autostart`). A non-boolean value is a
+/// configuration mistake, and the safe reading of a mistake here is "not
+/// asked for".
 ///
-/// Split out from [`heal_stale_autostart_registration`] so the gate is testable
-/// without a daemon: the function it guards resolves the *real* user's login
+/// One reading for every consumer: the startup service's `--at-startup` gate
+/// ([`startup_service_should_exit`]), `ah server autostart status`, and the
+/// daemon-start self-heal ([`heal_stale_autostart_registration`]), which only
+/// rewrites a registration the user asked for. Split out so the gate is
+/// testable without a daemon: the self-heal resolves the *real* user's login
 /// items, which no test may touch.
-fn autostart_self_heal_intended(resolved_json: &serde_json::Value) -> bool {
+pub(crate) fn run_at_startup_configured(resolved_json: &serde_json::Value) -> bool {
     const AUTOSTART_POINTER: &str = "/daemon/autostart";
     resolved_json
         .pointer(AUTOSTART_POINTER)
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false)
+}
+
+/// The startup service's gate (`ah server start --at-startup`, CLI/server.md
+/// § `ah server start`; product-owner decision of 2026-11-04): with run at
+/// startup off, the service must exit 0 before it takes the instance lock,
+/// binds anything or enrolls the machine. Exit 0 is what keeps the supervisor
+/// from restarting it: systemd's `Restart=on-failure` and launchd's
+/// `KeepAlive` both leave a successful exit alone.
+///
+/// Returns the message to print when the service should exit, `None` when it
+/// should start the daemon. Without `--at-startup` (an on-demand spawn, a
+/// hot-upgrade successor) the setting is never consulted.
+pub(crate) fn startup_service_should_exit(
+    at_startup: bool,
+    resolved_json: &serde_json::Value,
+) -> Option<&'static str> {
+    (at_startup && !run_at_startup_configured(resolved_json)).then_some(
+        "run at startup is off (daemon.autostart is not true), so the startup service exits \
+         without starting a daemon; any `ah` command starts one on demand, and \
+         `ah server autostart enable` turns run at startup on",
+    )
 }
 
 /// Whether the observed registration is one the daemon-start self-heal may
@@ -3819,6 +3946,84 @@ mod tests {
         }
     }
 
+    /// The daemon-start self-heal rewrites a stale registration without
+    /// starting it: the daemon running the heal is the one serving, so a start
+    /// would put a second daemon beside it (review of autostart-knob, item 2).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_self_heal_registers_without_starting_the_unit() {
+        let log = create_test_log("the_self_heal_registers_without_starting_the_unit");
+        let spec = ah_core::resident::AutostartSpec::new(
+            ah_core::resident::DAEMON_APP,
+            "/opt/agent-harbor/bin/ah",
+        );
+        assert!(
+            spec.start_now,
+            "the default spec starts; log={}",
+            log.display()
+        );
+        let healed = self_heal_spec(spec.clone());
+        assert!(
+            !healed.start_now,
+            "the self-heal must not start the unit beside itself; log={}",
+            log.display()
+        );
+        assert_eq!(
+            healed.with_start_now(true),
+            spec,
+            "nothing else about the registration changes; log={}",
+            log.display()
+        );
+    }
+
+    /// The startup service's gate: only `--at-startup` consults the setting,
+    /// and only a boolean `true` lets the service start a daemon. Every other
+    /// reading (absent, `false`, the string `"true"`) exits.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn startup_service_exits_unless_run_at_startup_is_true() {
+        let log = create_test_log("startup_service_exits_unless_run_at_startup_is_true");
+        let hint = format!("log={}", log.display());
+        for (at_startup, document, exits) in [
+            (true, serde_json::json!({}), true),
+            (
+                true,
+                serde_json::json!({ "daemon": { "autostart": false } }),
+                true,
+            ),
+            (
+                true,
+                serde_json::json!({ "daemon": { "autostart": "true" } }),
+                true,
+            ),
+            (
+                true,
+                serde_json::json!({ "daemon": { "autostart": true } }),
+                false,
+            ),
+            // An on-demand spawn never reads the setting.
+            (
+                false,
+                serde_json::json!({ "daemon": { "autostart": false } }),
+                false,
+            ),
+            (false, serde_json::json!({}), false),
+        ] {
+            let message = startup_service_should_exit(at_startup, &document);
+            assert_eq!(
+                message.is_some(),
+                exits,
+                "at_startup={at_startup} document={document}; {hint}"
+            );
+            if let Some(message) = message {
+                assert!(
+                    message.contains("run at startup is off"),
+                    "{message}; {hint}"
+                );
+            }
+        }
+    }
+
     /// The daemon-start self-heal acts on exactly one situation, and its three
     /// deliberate non-actions are rules rather than accidents.
     ///
@@ -3861,7 +4066,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                autostart_self_heal_intended(&document),
+                run_at_startup_configured(&document),
                 expected,
                 "{why}; document={document}; {hint}"
             );
@@ -3878,6 +4083,8 @@ mod tests {
             linger: None,
             notes: Vec::new(),
             reason: None,
+            managed_by: None,
+            last_run: None,
         };
         assert!(
             !autostart_self_heal_applies(&status(None, false)),
@@ -3932,7 +4139,9 @@ mod tests {
             recordings_dir: None,
             remote_server: None,
             target_tokens_per_sec: 0.0,
-            idle_timeout_secs: 30,
+            idle_shutdown: crate::daemon::idle::IdleShutdownPolicy::PerUserDaemon {
+                timeout_override_secs: Some(30),
+            },
             upgrade_from: None,
             svid_issuer: None,
             executor_presence: None,

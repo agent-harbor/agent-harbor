@@ -293,7 +293,7 @@ async fn daemon_pools_catalog_servers_and_reports_them_over_the_control_socket()
     let pid_file = tmp.path().join("daemon.pid");
     let control_sock = tmp.path().join("daemon.sock");
     let args = ServeArgs {
-        idle_timeout: 120,
+        idle_timeout: Some(120),
         daemon_child: false,
         pid_file: Some(pid_file.clone()),
         control_sock: Some(control_sock.clone()),
