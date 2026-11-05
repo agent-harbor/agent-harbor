@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1 writes the enforcement check and the parity test and shows them red. M2 and M3 extract the task details page and the dashboard. M4 empties the allowlist and re-evaluates the task details requirements.
+  :next_steps: M1 is in place (enforcement check, allowlist, structural signature). M2 extracts the task details page, M3 the dashboard, M4 re-evaluates the task details requirements.
   :last_updated: 2026-11-05
-  :current_milestone: M0
+  :current_milestone: M1
   :END:
 
 * Introduction
@@ -41,34 +41,35 @@
 
 ** M1: Enforcement check and parity harness, red first
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M0
    :END:
 
 *** Deliverables
-    - [ ] page-architecture test with the three rules, the shrink-only allowlist and one failing fixture per rule
-    - [ ] PageServicesProvider and the parity harness (structural signature of the DOM)
+    - [x] page-architecture test with the three rules, the shrink-only allowlist and one failing fixture per rule
+    - [x] The structural signature of the DOM with its negative controls
+    - [ ] PageServicesProvider (arrives with the first page View, M2)
 
 *** Verification
     - test_name: wta_areq6_route_rule_fails_on_a_route_that_calls_services
       description: A fixture route importing apiClient or using fetch fails rule 1; the allowlist holds only the three current offenders
-      status: pending
+      status: passing
       file: webui/app/src/__tests__/page-architecture.test.ts
     - test_name: wta_areq6_view_rule_fails_on_a_view_that_reaches_services
       description: A fixture page View importing apiClient fails rule 2
-      status: pending
+      status: passing
       file: webui/app/src/__tests__/page-architecture.test.ts
     - test_name: wta_areq6_story_rule_fails_on_a_story_local_layout
       description: A fixture Pages story declaring a layout component fails rule 3, and the current Pages.stories.tsx is on the allowlist
-      status: pending
+      status: passing
       file: webui/app/src/__tests__/page-architecture.test.ts
     - test_name: wta_areq6_allowlist_only_shrinks
       description: The allowlist test fails when it grows or names a file that no longer violates
-      status: pending
+      status: passing
       file: webui/app/src/__tests__/page-architecture.test.ts
     - test_name: wta_areq7_signature_differs_when_a_region_is_mutated
       description: Negative control: the structural signature changes when a region is removed
-      status: pending
+      status: passing
       file: webui/app/src/pages/__tests__/structural-signature.test.ts
 
 *** Implementation Details
@@ -128,19 +129,19 @@
 *** Key Source Files
 *** Outstanding Tasks
 
-** M4: Allowlist empty; task details requirements re-evaluated
+** M4: Task details and dashboard off the allowlist; requirements re-evaluated
    :PROPERTIES:
    :status: planned
    :depends_on: M2, M3
    :END:
 
 *** Deliverables
-    - [ ] The allowlist is empty and the allowlist test asserts it stays so
+    - [ ] Neither the task details page nor the dashboard (route or story) is on the allowlist; the other pages migrate under their owners
     - [ ] Each TDP-AREQ re-evaluated against the shared View and recorded as closed or still open in WebUI-Task-Details-Page.md
 
 *** Verification
-    - test_name: wta_areq6_allowlist_is_empty
-      description: No route, page View or page story violates the three rules
+    - test_name: wta_areq6_allowlist_holds_no_task_details_or_dashboard_entry
+      description: The allowlist names no task details or dashboard route or story
       status: pending
       file: webui/app/src/__tests__/page-architecture.test.ts
 
