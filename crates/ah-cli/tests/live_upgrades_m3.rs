@@ -967,7 +967,6 @@ fn leader_f4_gives_the_terminal_to_the_real_ah_tui() {
 /// leaves behind, and exits. The viewer's own pty is then read with `stty`,
 /// from inside the attached viewer, through a key the stand-in asks for.
 #[test]
-#[ignore = "raw mode after F4 is not re-entered: issues/2026-11-05-the-attached-viewer-stays-in-cooked-mode-after-f4-returns.org"]
 fn raw_mode_is_back_after_the_tui_exits() {
     let mut log = FailureLog::new(SUITE, "raw-mode-after-tui");
     if !tmux_available() {
