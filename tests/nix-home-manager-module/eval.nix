@@ -5,7 +5,7 @@
 #
 # The module is evaluated with nixpkgs' module system and stub declarations of
 # the Home Manager options it sets (`home.*`, `systemd.user.services`,
-# `assertions`, `xdg.stateHome`), plus `lib.hm.dag.entryAfter`. That is enough
+# `assertions`, `xdg.stateHome`, `xdg.configFile`), plus `lib.hm.dag.entryAfter`. That is enough
 # to read what it generates: the activation step's script and whether it
 # declares a systemd user unit. A stub, not Home Manager itself, because the
 # question asked of it is only "what does the module generate for this
@@ -52,6 +52,10 @@ let
         default = home;
       };
       systemd.user.services = lib.mkOption {
+        type = lib.types.attrsOf lib.types.anything;
+        default = { };
+      };
+      xdg.configFile = lib.mkOption {
         type = lib.types.attrsOf lib.types.anything;
         default = { };
       };
