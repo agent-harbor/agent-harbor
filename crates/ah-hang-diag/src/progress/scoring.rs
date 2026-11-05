@@ -357,30 +357,43 @@ impl Default for ProgressScore {
 ///
 /// ```ignore
 /// // 0 maps to 0
-/// assert_eq!(normalize_metric(0, 1000), 0.0);
+/// assert_eq!(normalize_metric(0.0, 1000), 0.0);
 ///
 /// // scale value maps to 1.0
-/// assert_eq!(normalize_metric(1000, 1000), 1.0);
+/// assert_eq!(normalize_metric(1000.0, 1000), 1.0);
 ///
 /// // Values between use logarithmic scaling
-/// let mid = normalize_metric(100, 1000);
+/// let mid = normalize_metric(100.0, 1000);
 /// assert!(mid > 0.0 && mid < 1.0);
 /// ```
-pub fn normalize_metric(value: u64, scale: u64) -> f64 {
-    if value == 0 {
+/// Takes `f64` because every caller passes an EWMA. Truncating one to an
+/// integer first discards the entire signal for a metric whose deltas are
+/// small counts: `ewma_file_changes` with the default alpha of 0.3 and a
+/// steady one changed file per sample runs 0.3, 0.51, 0.657, 0.76 ...
+/// approaching 1.0 without ever reaching it, so an `as u64` was 0 at every
+/// sample and this returned 0.0 for a process that was demonstrably writing.
+/// The file-changes component carries the heaviest weight (0.40), so that zero
+/// decided `Progressing` against a concluded stall -- the opposite of what the
+/// progress-aware diagnosis exists for.
+#[must_use]
+pub fn normalize_metric(value: f64, scale: u64) -> f64 {
+    // A NaN or negative EWMA is not evidence of progress; treat it as none
+    // rather than letting it propagate into the weighted total.
+    if !value.is_finite() || value <= 0.0 {
         return 0.0;
     }
     if scale == 0 {
         return 1.0;
     }
+    let scale = scale as f64;
     if value >= scale {
         return 1.0;
     }
 
     // Use logarithmic scaling for smoother transitions
     // log(1 + value) / log(1 + scale) provides values in [0, 1]
-    let log_value = (1.0 + value as f64).ln();
-    let log_scale = (1.0 + scale as f64).ln();
+    let log_value = (1.0 + value).ln();
+    let log_scale = (1.0 + scale).ln();
     (log_value / log_scale).clamp(0.0, 1.0)
 }
 
@@ -438,31 +451,74 @@ mod tests {
     #[test]
     fn test_normalize_metric() {
         // Zero maps to zero
-        assert!((normalize_metric(0, 1000) - 0.0).abs() < f64::EPSILON);
+        assert!((normalize_metric(0.0, 1000) - 0.0).abs() < f64::EPSILON);
 
         // Scale value maps to 1.0
-        assert!((normalize_metric(1000, 1000) - 1.0).abs() < f64::EPSILON);
+        assert!((normalize_metric(1000.0, 1000) - 1.0).abs() < f64::EPSILON);
 
         // Above scale maps to 1.0
-        assert!((normalize_metric(2000, 1000) - 1.0).abs() < f64::EPSILON);
+        assert!((normalize_metric(2000.0, 1000) - 1.0).abs() < f64::EPSILON);
 
         // Mid values are between 0 and 1
-        let mid = normalize_metric(100, 1000);
+        let mid = normalize_metric(100.0, 1000);
         assert!(mid > 0.0 && mid < 1.0);
 
         // Increasing values give increasing normalized values
-        let low = normalize_metric(10, 1000);
-        let high = normalize_metric(500, 1000);
+        let low = normalize_metric(10.0, 1000);
+        let high = normalize_metric(500.0, 1000);
         assert!(high > low);
+    }
+
+    #[test]
+    fn a_steady_one_file_per_sample_ewma_is_not_normalized_to_zero() {
+        // The regression this guards: `ewma_file_changes as u64`. With the
+        // default alpha of 0.3 and one changed file per sample the EWMA runs
+        // 0.3, 0.51, 0.657, 0.76 ... approaching 1.0 without reaching it, so
+        // the integer cast was 0 forever and the heaviest-weighted component
+        // of the score contributed nothing for a process that was writing.
+        let alpha = ScoringConfig::default().ewma_alpha;
+        let mut value = 0.0_f64;
+        for sample in 1..=8 {
+            value = alpha * 1.0 + (1.0 - alpha) * value;
+            assert!(
+                value < 1.0,
+                "sample {sample}: a steady one-per-sample EWMA must stay below 1.0, \
+                 which is why truncating it to an integer yielded zero (got {value})"
+            );
+            assert!(
+                normalize_metric(value, scales::FILE_CHANGES_SCALE) > 0.0,
+                "sample {sample}: a fractional EWMA must normalize above zero (ewma {value})"
+            );
+            assert!(
+                (normalize_metric(value.trunc(), scales::FILE_CHANGES_SCALE) - 0.0).abs()
+                    < f64::EPSILON,
+                "sample {sample}: truncating first is the defect and must still read zero, \
+                 so this test fails if a cast is ever reintroduced upstream of here"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_metric_rejects_non_finite_and_negative_values() {
+        assert!((normalize_metric(f64::NAN, 100) - 0.0).abs() < f64::EPSILON);
+        // Infinity is not finite, so it is treated as no evidence rather than
+        // as saturation -- an infinite EWMA means the accounting broke.
+        assert!((normalize_metric(f64::INFINITY, 100) - 0.0).abs() < f64::EPSILON);
+        assert!((normalize_metric(f64::NEG_INFINITY, 100) - 0.0).abs() < f64::EPSILON);
+        assert!((normalize_metric(-1.0, 100) - 0.0).abs() < f64::EPSILON);
+        assert!((normalize_metric(0.0, 100) - 0.0).abs() < f64::EPSILON);
+        // At and above the scale the value saturates, as for the integer path.
+        assert!((normalize_metric(100.0, 100) - 1.0).abs() < f64::EPSILON);
+        assert!((normalize_metric(1000.0, 100) - 1.0).abs() < f64::EPSILON);
     }
 
     #[test]
     fn test_normalize_metric_edge_cases() {
         // Zero scale
-        assert!((normalize_metric(100, 0) - 1.0).abs() < f64::EPSILON);
+        assert!((normalize_metric(100.0, 0) - 1.0).abs() < f64::EPSILON);
 
         // Very large values
-        assert!((normalize_metric(u64::MAX, 1000) - 1.0).abs() < f64::EPSILON);
+        assert!((normalize_metric(u64::MAX as f64, 1000) - 1.0).abs() < f64::EPSILON);
     }
 
     #[test]
