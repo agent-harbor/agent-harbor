@@ -313,3 +313,31 @@
   distinct resource faults. None about the tree. Six of the seven rendered as
   a failing test on the checks page; only the seventh, the guard, said what
   was actually wrong -- which is the difference this campaign has been about.
+
+* An eighth, same cause, different step (run 41926765841)
+
+  The =aarch64-darwin= shard failed again at exit *78*, this time on
+  =test-rust-unit-shard= rather than the gosti gate. Same guard, same reason:
+  the host is under the suite's free-disk floor, and the step prints the
+  sweep-and-reclaim guidance instead of running.
+
+  Every suite that *did* run on that shard passed:
+
+  | suite                        | result            |
+  |------------------------------+-------------------|
+  | Extras package tests         | 182 of 182 passed |
+  | plugin-host package tests    | 150 of 150 passed |
+  | (third suite)                | 146 of 146 passed |
+  | (fourth)                     | 27 of 27 passed   |
+  | (fifth)                      | 10 of 10 passed   |
+  | (sixth)                      | 1 of 1 passed     |
+
+  Two consecutive runs now where this shard has *no failing test* and is
+  stopped by free space. =Sandbox isolation | x86_64-linux= passed in the same
+  run, its third consecutive green.
+
+  Eight failures of required gates across six runs, from five resource faults
+  on three hosts. The disk is now the only thing between the darwin shard and
+  a green verdict, and it is the same disk pressure recorded at the top of
+  this file -- which is why these entries are one condition and not eight
+  incidents.
