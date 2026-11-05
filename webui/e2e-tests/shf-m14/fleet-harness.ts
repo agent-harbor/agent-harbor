@@ -459,6 +459,12 @@ export interface Workstation {
   proc: Proc;
   /** A one-time sign-in link to the daemon's WebUI (`ah webui --login-url`). */
   loginUrl: () => Promise<string>;
+  /**
+   * The environment the daemon runs in (its own AH_HOME, sockets, catalog):
+   * an `ah` command run with it reaches this daemon, as a command a user runs
+   * on that machine reaches theirs.
+   */
+  env: Record<string, string>;
 }
 
 /**
@@ -558,7 +564,7 @@ export async function startWorkstation(
     // The link is single-use and is never logged.
     return url;
   };
-  return { restUrl, proc, loginUrl };
+  return { restUrl, proc, loginUrl, env };
 }
 
 /** Remove a temporary root (best effort). */

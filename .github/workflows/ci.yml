@@ -185,6 +185,12 @@ jobs:
       - name: Verify CI collects Nix garbage only when short of space
         run: just test-ci-reclaim-nix-store
 
+      - name: Verify Electron release builds carry every preload and renderer
+        run: just test-electron-build-outputs --contract-only
+
+      - name: Verify release builds hold a GC root until their outputs are copied
+        run: just test-nix-gc-roots
+
       - name: Verify Windows builds compile ggml for a portable CPU
         run: just test-windows-ggml-portable
 
@@ -199,6 +205,9 @@ jobs:
 
       - name: Verify release builds check release-ref ancestry
         run: just test-release-channel-ancestry-contract
+
+      - name: Verify the arm64 release Yarn diagnostic is failure-only
+        run: just test-arm64-yarn-failure-diagnostics-contract
 
       - name: Verify the migration promotion gate
         run: just test-migration-promotion-gate-contract
@@ -273,8 +282,17 @@ jobs:
       - name: Check Cargo.lock satisfies --locked
         run: just check-cargo-lock
 
+      # The pre-commit `clippy` hook lints only the packages a commit touches
+      # (scripts/hooks/clippy-scope.py). CI lints the whole workspace with the
+      # pre-push `clippy-workspace` hook instead, so the general pass skips the
+      # scoped one rather than running clippy twice with two feature
+      # unifications. The scoped hook's own tests run in the general pass
+      # (`verify-clippy-scope`).
       - name: Run Lint
-        run: yarn && prek run --all-files
+        run: >-
+          yarn &&
+          SKIP=clippy prek run --all-files &&
+          prek run --all-files --hook-stage pre-push clippy-workspace
 
       # Binary size tracking - build release binaries and track sizes over time
       - name: Build release binaries

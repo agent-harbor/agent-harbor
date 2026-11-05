@@ -439,9 +439,10 @@ in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inb
 
 ### A fleet's inbox through the local daemon
 
-☐ Proposed (2026-11-05, for DAPP-AREQ3 in
+✓ Implemented (2026-11-05, Inbox Prioritization M11; the operator's expectation R30, DAPP-AREQ3 in
 [Agent-Harbor-GUI.md](Agent-Harbor-GUI.md): the desktop app shows the hub's
-inbox as its own). A daemon connected to fleet servers (`[servers.<name>]`, the
+inbox as its own; the details delegated by the operator through the
+agent-upgrades manager). A daemon connected to fleet servers (`[servers.<name>]`, the
 connections of [Self-Hosted-Fleet.md](Self-Hosted-Fleet.md)) serves one inbox
 on its `GET /api/v1/inbox`: its own items and every connected server's.
 
@@ -469,6 +470,8 @@ on its `GET /api/v1/inbox`: its own items and every connected server's.
   The daemon's own items are served whatever the servers do.
 - **Acting on an item.** Opening it, answering it and changing its priority go
   to its server, as for the server's sessions on the merged session list.
+  As implemented: opening works (the merged session list and the session page
+  serve fleet sessions); a priority change is not yet relayed to the server.
 
 ## Navigation: Prev and Next beside the Bell
 

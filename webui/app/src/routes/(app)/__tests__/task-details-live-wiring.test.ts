@@ -236,10 +236,11 @@ describe('Task details live wiring', () => {
     expect(source, `log: ${logPath}`).toContain('class="min-h-0 flex-1"');
   });
 
-  it('keeps production and Storybook on the shared Task Details shell', () => {
+  it('keeps production and Storybook on the same page View and its shared shell', () => {
     const testDir = dirname(fileURLToPath(import.meta.url));
     const routePath = resolve(testDir, '../tasks/[id].tsx');
-    const storiesPath = resolve(testDir, '../../../stories/Pages.stories.tsx');
+    // Storybook renders the production page View (WTA-AREQ5), not a layout of its own.
+    const storiesPath = resolve(testDir, '../../../stories/pages/TaskDetails.stories.tsx');
     const appShellPath = resolve(testDir, '../../../components/task-details/TaskDetailsShell.tsx');
     // The shell is rendered by the page View (WTA-AREQ8), not by the route module.
     const route = readFileSync(
@@ -255,13 +256,13 @@ describe('Task details live wiring', () => {
         `stories=${storiesPath}`,
         `app_shell=${appShellPath}`,
         `route_uses_shell=${route.includes('<TaskDetailsShell')}`,
-        `storybook_uses_shell=${stories.includes('<TaskDetailsShell')}`,
+        `storybook_uses_page_view=${stories.includes('<TaskDetailsPageView')}`,
         `app_shell_reexports_shared=${appShell.includes('@agent-harbor/webui-shared/components/task-details/TaskDetailsShell')}`,
       ].join('\n'),
     );
 
     expect(route, `log: ${logPath}`).toContain('<TaskDetailsShell');
-    expect(stories, `log: ${logPath}`).toContain('<TaskDetailsShell');
+    expect(stories, `log: ${logPath}`).toContain('<TaskDetailsPageView');
     expect(appShell, `log: ${logPath}`).toContain(
       '@agent-harbor/webui-shared/components/task-details/TaskDetailsShell',
     );

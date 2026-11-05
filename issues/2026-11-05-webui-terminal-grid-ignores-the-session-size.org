@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: partly resolved (2026-11-05): the grid is sent; the sizing rule is pending
   :recorded: 2026-11-05
   :observed_in: fleet hub on macbook-2012, agent-harbor pin8 (f0c31f91); session 16f72087-c262-4b22-8778-51ec0ce4a51d (interactive Claude, =ai --ah-lite claude=, gpu-server-001, tmux pane 197x43)
   :area: WebUI terminal bridge (=/api/v1/sessions/<id>/terminal= WebSocket) and the xterm.js client on =/tasks/<id>=
@@ -56,3 +56,21 @@
   nothing, and does not click "Fit agent to window" (which may resize the
   real pty). A regression test should start an isolated daemon with a
   non-80x24 pty and run the same assertion.
+
+* Resolved in part
+
+  =fix(terminal): always tell a follower the grid before the retained frames=:
+  when the serving daemon cannot paint a follower from its screen model and
+  has no recording to rebuild the screen from, it now sends the grid in
+  effect where the retained frames begin (then each later resize where it
+  stands), so the WebUI's xterm takes the session's grid (197x43 here)
+  instead of its 80x24 default. The host side of a direct session's attach
+  also finds the session's =recording.ahr= where its recorder wrote it (the
+  same lookup as 1322396ec), so on a Linux daemon without AH_HOME it can
+  rebuild the screen after a gap instead of always falling back. Takes effect
+  on a host once its daemon runs the pin with the change; the hub relays what
+  the host sends. Tests: =terminal_snapshot::tests= (the grid was missing,
+  and then the latest instead of the one the frames begin with).
+
+  Still open, tracked as R2: the operator's sizing rule (fixed font; the PTY
+  at the minimum of the active viewers; the panel reports its own size).

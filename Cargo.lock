@@ -1864,6 +1864,7 @@ dependencies = [
  "ah-repo",
  "ah-rest-api-contract",
  "ah-rest-client",
+ "ah-vault",
  "ah-workflows",
  "anyhow",
  "async-stream",

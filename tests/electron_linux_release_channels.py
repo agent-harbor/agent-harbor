@@ -321,6 +321,32 @@ def release_platform_source_is_local(h):
         assert h.git("rev-parse", "HEAD:platform").stdout.strip() == original_revision
 
 
+def release_lock_path_is_canonical(h):
+    # Release dry run 41948982353 (macOS): the shim wrote its reference lock under
+    # TMPDIR, which defaults to /tmp, a symlink on macOS, and Nix refused the path:
+    # `error: path '/tmp' is a symlink`. A symlinked TMPDIR reproduces that on any
+    # host. This drives the Linux CLI stager, whose flake attribute names its system
+    # and so evaluates on every OS, and runs the script rather than a Just recipe so
+    # that a dev-shell entry cannot change TMPDIR before the shim reads it.
+    real = h.snapshot.parent / "real-tmp"
+    real.mkdir()
+    link = h.snapshot.parent / "linked-tmp"
+    link.symlink_to(real)
+    try:
+        environment = {**h.environment, "AH_BUILD_CHANNEL": "release", "TMPDIR": str(link)}
+        result = h.run(["bash", "scripts/stage-linux-cli-binaries.sh", "x64", "--print-derivation"],
+                       env=environment, expected=None)
+        assert "is a symlink" not in result.stderr, result.stderr[-2000:]
+        assert result.returncode == 0, result.stderr[-2000:]
+        attribute, derivation = result.stdout.strip().split("\t")
+        assert attribute == "ah-background-portable-release", attribute
+        assert derivation.startswith("/nix/store/") and derivation.endswith(".drv"), derivation
+        assert not list(real.iterdir()), "the shim left a reference lock behind"
+    finally:
+        link.unlink()
+        shutil.rmtree(real, ignore_errors=True)
+
+
 def release_workflow_jobs(text):
     """Map each release.yml job to (release channel?, [(step name, run text)]).
 
@@ -469,10 +495,17 @@ def main():
     log_root.mkdir(parents=True, exist_ok=True)
     logs = Path(tempfile.mkdtemp(prefix="electron-linux-release-channels-", dir=log_root))
     cases = (clean_recipe_and_closures, background_helper_follows_channel, rejects_old_dev_selection,
-             rejects_unwritten_override, release_platform_source_is_local,
+             rejects_unwritten_override, release_platform_source_is_local, release_lock_path_is_canonical,
              release_staging_runs_before_webui_embed,
              rejects_dirty_tree, rejects_missing_revision, rejects_dirty_platform, rejects_wrong_platform_nar,
              rejects_invalid_channel)
+    # Arguments select cases by name, for a focused local run.
+    if sys.argv[1:]:
+        unknown = set(sys.argv[1:]) - {case.__name__ for case in cases}
+        if unknown:
+            print(f"Unknown cases: {sorted(unknown)}")
+            return 2
+        cases = tuple(case for case in cases if case.__name__ in sys.argv[1:])
     with tempfile.TemporaryDirectory(prefix="bpp-linux-channels-") as temporary:
         try:
             with (logs / "setup.log").open("w") as log:

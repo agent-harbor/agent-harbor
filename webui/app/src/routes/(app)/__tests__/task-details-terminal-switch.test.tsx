@@ -501,8 +501,11 @@ describe('M8 center-panel Activity ⇄ Terminal switch', () => {
     const terminalHost = screen.getByTestId('center-view-terminal');
     expect(terminalHost.getAttribute('data-terminal-grid-cols')).toBe('80');
     expect(terminalHost.getAttribute('data-terminal-grid-rows')).toBe('24');
-    // 80 cols * 8px + 16px padding = 656px min-width (see terminal-layout.ts).
-    expect(terminalHost.getAttribute('style')).toContain('656px');
+    // TDP-AREQ10: the pane takes its column's place and declares no minimum width
+    // (it used to demand the grid's 656px, which pushed it past the column when a
+    // sidebar opened and hid part of the terminal); the panel fits the grid inside.
+    expect(terminalHost.getAttribute('style') ?? '').not.toContain('min-width');
+    expect(terminalHost.className).toContain('min-w-0');
 
     // The agent PTY is never resized to fit the browser: switching views sends
     // no keystroke/resize (no WebSocket opened in jsdom; nothing written back).

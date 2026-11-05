@@ -181,6 +181,7 @@ use utoipa::OpenApi;
             ah_rest_api_contract::InboxSessionSummary,
             ah_rest_api_contract::InboxItem,
             ah_rest_api_contract::InboxResponse,
+            ah_rest_api_contract::InboxDegradedServer,
             ah_rest_api_contract::SessionLlmTrafficEvent,
             ah_rest_api_contract::SessionLlmTrafficCapReachedEvent,
             ah_rest_api_contract::SessionProxySilenceEvent,

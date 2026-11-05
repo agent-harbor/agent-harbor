@@ -1,0 +1,238 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Fake task details page services over fixtures (specs/WebUI-Testing-
+ * Architecture.md, WTA-AREQ5 and WTA-AREQ8). Storybook page stories and tests
+ * render the production `TaskDetailsPageView` through
+ * `createTaskDetailsPageVM(createMockTaskDetailsServices(fixture))`: "StoryBook
+ * is supposed to mock only services used by the ViewModels" (operator,
+ * 2026-11-05), and this module is that mock, the only one.
+ *
+ * Three rules keep it honest:
+ *  - every read the fixture answers returns the same shape the server does;
+ *  - a call the fixture does not answer REJECTS with a message naming the call,
+ *    so a page that starts reading something new fails loudly instead of
+ *    showing an empty panel;
+ *  - nothing touches the network, the browser storage or the router.
+ *
+ * The session event stream replays the fixture's events once, asynchronously,
+ * to each subscriber, as the SSE manager would deliver them.
+ */
+
+import type {
+  AgentHarborFsBranchDiffResponse,
+  Session,
+  SessionEvent,
+  TaskSessionsResponse,
+} from '@agent-harbor/rest-client';
+import { emptyHistoryFacets } from '@agent-harbor/webui-shared/lib/history-completion';
+
+import { createSessionListStore } from '../../state/session-list-store';
+import { createSessionLinkDirectoryStore } from '../../state/session-link-directory-store';
+import type { ChatHistorySessionItemDto } from '../../pages/task-details/history-types';
+import type { CenterView } from '../../viewmodel/center-view-vm';
+import type { PlatformCapabilities } from '../../contexts/PlatformContext';
+import type {
+  SessionEvents,
+  TaskDetailsApi,
+  TaskDetailsServices,
+} from '../../pages/task-details/services';
+import {
+  mockBranchMaintenanceStatus,
+  mockEvents,
+  mockFileDiffs,
+  mockSession,
+  mockStartingPointImageGcStatus,
+  mockTaskList,
+} from '../fixtures/task-details';
+
+/** Everything a story varies: the task, its sessions, its events and its neighbours. */
+export interface TaskDetailsFixture {
+  /** The route's id (a task or a session). */
+  taskId: string;
+  /** The session the page focuses. */
+  session: Session;
+  /** The task's session graph. */
+  sessions: TaskSessionsResponse;
+  /** Events replayed to every subscriber, in order. */
+  events: SessionEvent[];
+  /** The unified diff of each modified file, by path. */
+  fileDiffs: Record<string, string>;
+  /** The left sidebar's other sessions. */
+  sidebar: ChatHistorySessionItemDto[];
+  /** Which centre view opens. */
+  centerView: CenterView;
+  /** Capabilities of the deployment. */
+  capabilities: PlatformCapabilities;
+}
+
+const LOCAL_CAPABILITIES: PlatformCapabilities = {
+  mode: 'local',
+  auth: false,
+  billing: false,
+  teams: false,
+  managedExecutors: false,
+  pdfExport: false,
+};
+
+/** A sidebar item for a coding session, as the history API lists it. */
+function sidebarItem(id: string, title: string, createdAt: string): ChatHistorySessionItemDto {
+  return {
+    id,
+    sessionKind: 'coding',
+    provider: 'agent-harbor',
+    externalId: id,
+    title,
+    createdAt,
+    updatedAt: createdAt,
+    turnCount: 0,
+    encryptedAtRest: false,
+  };
+}
+
+/** The default fixture: the OAuth2 task of the Storybook design, running. */
+export function defaultTaskDetailsFixture(
+  overrides: Partial<TaskDetailsFixture> = {},
+): TaskDetailsFixture {
+  const sessionId = mockSession.id;
+  return {
+    taskId: 'task-oauth2',
+    session: mockSession,
+    sessions: {
+      task_id: 'task-oauth2',
+      total: 1,
+      sessions: [
+        {
+          id: sessionId,
+          role: 'implementation',
+          status: 'running',
+          started_at: mockSession.createdAt,
+          prompt: mockSession.prompt,
+        },
+      ],
+    } as TaskSessionsResponse,
+    events: mockEvents,
+    fileDiffs: mockFileDiffs,
+    sidebar: mockTaskList
+      .filter(entry => entry.sessionId !== sessionId)
+      .map(entry =>
+        sidebarItem(entry.sessionId ?? entry.prompt, entry.prompt, '2026-01-26T09:00:00Z'),
+      ),
+    centerView: 'activity',
+    capabilities: LOCAL_CAPABILITIES,
+    ...overrides,
+  };
+}
+
+/** A promise that rejects with a message naming the call the fixture does not answer. */
+function notProvided(name: string): () => Promise<never> {
+  return () =>
+    Promise.reject(
+      new Error(`mock services: ${name} is not provided by this fixture; add it to the fixture`),
+    );
+}
+
+/**
+ * The fake REST client. Every method the page or its hooks call is answered
+ * from the fixture; any other method rejects (see the module comment).
+ */
+function createMockApi(fixture: TaskDetailsFixture): TaskDetailsApi {
+  const sessionId = fixture.session.id;
+  const answers: Record<string, (...args: never[]) => unknown> = {
+    getTaskSessions: async () => fixture.sessions,
+    getSession: async () => fixture.session,
+    listSessions: async () => ({ items: [fixture.session], total: 1 }),
+    listAgentHarborFsBranches: async () => ({ branches: [] }),
+    getSessionTimeline: async () => ({ sessionId, moments: [], durationSec: 0 }),
+    listSessionFsSnapshots: async () => ({
+      snapshots: [],
+      footprint: { snapshotCount: 0, totalNominalBytes: 0 },
+    }),
+    getTaskMilestones: async () => ({ files: [] }),
+    listFeedback: async () => ({ items: [] }),
+    listSessionFiles: async () => ({ items: [] }),
+    diffSessionFile: async (_id: string, path: string) => ({
+      diff: fixture.fileDiffs[path] ?? '',
+    }),
+    diffAgentHarborFsBranch: async () =>
+      ({ diff: '', files: [], stat: '' }) as unknown as AgentHarborFsBranchDiffResponse,
+    getSemanticSearchStatus: async () => ({ exists: false }),
+    getStartingPointBranchMaintenanceStatus: async () => mockBranchMaintenanceStatus,
+    getStartingPointImageGcStatus: async () => mockStartingPointImageGcStatus,
+    getUserPreferences: async () => ({}),
+    updateUserPreferences: async (preferences: unknown) => preferences,
+    // The hooks the page composes.
+    listSudoApprovals: async () => ({ items: [] }),
+    listDomainApprovals: async () => ({ items: [] }),
+    listSuggestions: async () => ({ items: [] }),
+    listLoginRequests: async () => ({ items: [] }),
+    // URLs are built, not fetched.
+    getSessionTerminalWsUrl: (id: string) => `ws://mock.invalid/api/v1/sessions/${id}/terminal`,
+    getSessionEventsUrl: (id: string) => `/api/v1/sessions/${id}/events`,
+    // Actions a story may trigger; they succeed and change nothing.
+    promptSession: async () => ({ accepted: true }),
+    stopSession: async () => ({}),
+  };
+  return new Proxy({} as TaskDetailsApi, {
+    get(_target, property) {
+      if (typeof property !== 'string') return undefined;
+      // `then` is probed by `await`; a fake client is not a promise.
+      if (property === 'then') return undefined;
+      return answers[property] ?? notProvided(`api.${property}`);
+    },
+  });
+}
+
+/** The fake event subscription: replays the fixture's events once, asynchronously. */
+function createMockEvents(fixture: TaskDetailsFixture): SessionEvents {
+  return (_sessionId, callback) => {
+    let active = true;
+    const timer = setTimeout(() => {
+      for (const event of fixture.events) {
+        if (!active) return;
+        callback(event);
+      }
+    }, 0);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  };
+}
+
+/** Fake services for `createTaskDetailsPageVM`. `navigated` records the page's navigations. */
+export function createMockTaskDetailsServices(
+  fixture: TaskDetailsFixture = defaultTaskDetailsFixture(),
+  navigated: string[] = [],
+): TaskDetailsServices {
+  return {
+    api: createMockApi(fixture),
+    events: createMockEvents(fixture),
+    history: {
+      facets: async () => emptyHistoryFacets(),
+      detail: async () => ({ detail: null, stepUp: null }),
+    },
+    sessionList: createSessionListStore<ChatHistorySessionItemDto>(async () => ({
+      ok: true,
+      items: fixture.sidebar,
+    })),
+    // The sessions terminal links may name; the fixture lists this task's own.
+    terminalLinkDirectory: createSessionLinkDirectoryStore({
+      listSessions: async () => [fixture.session],
+    }),
+    preferences: {
+      readCenterView: () => fixture.centerView,
+      writeCenterView: () => undefined,
+    },
+    router: {
+      routeId: () => fixture.taskId,
+      navigate: path => {
+        navigated.push(path);
+      },
+      searchParams: () => ({}),
+      setSearchParams: () => undefined,
+    },
+    platform: { capabilities: () => fixture.capabilities },
+  };
+}
