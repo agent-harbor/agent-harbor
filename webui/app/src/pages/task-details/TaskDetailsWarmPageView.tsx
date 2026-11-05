@@ -23,6 +23,18 @@ function warmWhen(warm: () => boolean): (element: HTMLElement) => void {
     });
 }
 
+/**
+ * One page. Its ViewModel is built here, below the page's own `<Suspense>`: a
+ * resource registers with the boundary that is above it when it is created, so a
+ * ViewModel built outside would register its resources with the app's root
+ * boundary (`<Suspense>` with no fallback in app.tsx), and every reload of any
+ * page's data would blank the whole app.
+ */
+function WarmEntry(props: { vm: TaskDetailsPagesVM; id: string }) {
+  const page = props.vm.pageFor(props.id);
+  return <TaskDetailsPageView vm={page} />;
+}
+
 export function TaskDetailsWarmPageView(props: { vm: TaskDetailsPagesVM }) {
   // Keyed on the item's id (TDP-AREQ14): each id has its own page, so no
   // resource, terminal or timeline of one session can linger in another
@@ -34,7 +46,6 @@ export function TaskDetailsWarmPageView(props: { vm: TaskDetailsPagesVM }) {
     <For each={props.vm.entries()}>
       {id => {
         const shown = () => props.vm.isShown(id);
-        const page = props.vm.pageFor(id);
         return (
           <div
             class={shown() ? 'contents' : undefined}
@@ -44,7 +55,7 @@ export function TaskDetailsWarmPageView(props: { vm: TaskDetailsPagesVM }) {
             ref={warmWhen(() => !shown())}
           >
             <Suspense fallback={shown() ? <TaskDetailsLoadingPageView taskId={id} /> : null}>
-              <TaskDetailsPageView vm={page} />
+              <WarmEntry vm={props.vm} id={id} />
             </Suspense>
           </div>
         );
