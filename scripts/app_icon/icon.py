@@ -275,6 +275,21 @@ def render(c: Colouring, px: int) -> Image.Image:
     return _downsample(_render_canvas(c, _supersample(px)), px)
 
 
+def render_full_bleed(c: Colouring, px: int) -> Image.Image:
+    """Render `c` with its tile filling the whole `px` x `px` square.
+
+    Apple's 100 px inset on the 1024 grid is a Dock convention. A favicon
+    has no such grid, and at 16 px the inset would waste a fifth of the
+    image, so favicons crop the canvas to the tile."""
+    if c.tile is None:
+        return render(c, px)
+    inner = _supersample(px)
+    full = round(inner * CANVAS / TILE_SIZE)
+    inset = (full - inner) // 2
+    canvas = _render_canvas(c, full).crop((inset, inset, inset + inner, inset + inner))
+    return _downsample(canvas, px)
+
+
 def render_jailed(c: Colouring, px: int, tile_colour: str) -> Image.Image:
     """Approximate macOS 26's treatment of an icon that does not fill the
     grid: the whole icon scaled to `JAIL_SCALE` of a plain grey tile."""

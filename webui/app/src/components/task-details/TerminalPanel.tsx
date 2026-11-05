@@ -46,6 +46,7 @@ import {
   terminalGridLinksForBufferLine,
 } from '@agent-harbor/webui-shared/lib/terminal-links';
 
+import { TERMINAL_FONT_PX, fitFontSizePx } from '../../lib/terminal-layout';
 import {
   describeTerminalLink,
   type ResolvedTerminalLink,
@@ -103,6 +104,10 @@ interface TerminalInstance {
   buffer?: { active: { baseY: number; cursorY: number; viewportY?: number } & Partial<BufferLike> };
   /** Visible rows; present on real xterm. */
   rows?: number;
+  /** Visible columns; present on real xterm. */
+  cols?: number;
+  /** Live options; the font size is changed to fit the pane (TDP-AREQ10). */
+  options?: { fontSize?: number };
 }
 
 /** Minimal `EventSource` surface for the recorded-terminal playback. */
@@ -472,6 +477,37 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
         }
       }
       term.open(host);
+
+      // TDP-AREQ10: the pane takes the place of the activity column, so a sidebar
+      // opening or closing changes its width. The agent's grid is fixed (its pty is
+      // never resized to fit the browser), so the font is fitted: the largest at
+      // which every column and row is inside the pane. Nothing is clipped, covered
+      // or scrolled out of view.
+      const refitFont = () => {
+        const options = term.options;
+        const gridCols = term.cols;
+        const gridRows = term.rows;
+        const screenEl = host.querySelector<HTMLElement>('.xterm-screen');
+        if (!options || !gridCols || !gridRows || !screenEl) return;
+        const fontSize = options.fontSize ?? TERMINAL_FONT_PX;
+        if (!(screenEl.offsetWidth > 0) || !(screenEl.offsetHeight > 0)) return;
+        const style = getComputedStyle(host);
+        const padding = (a: string, b: string) => (parseFloat(a) || 0) + (parseFloat(b) || 0);
+        const next = fitFontSizePx({
+          cols: gridCols,
+          rows: gridRows,
+          widthPx: host.clientWidth - padding(style.paddingLeft, style.paddingRight),
+          heightPx: host.clientHeight - padding(style.paddingTop, style.paddingBottom),
+          cellWidthPerFontPx: screenEl.offsetWidth / (gridCols * fontSize),
+          lineHeightPerFontPx: screenEl.offsetHeight / (gridRows * fontSize),
+        });
+        if (next !== fontSize) options.fontSize = next;
+      };
+      let fitObserver: ResizeObserver | undefined;
+      if (typeof ResizeObserver !== 'undefined') {
+        fitObserver = new ResizeObserver(() => requestAnimationFrame(refitFont));
+        fitObserver.observe(host);
+      }
       // An interactive terminal is ready to type into as soon as it shows.
       if (props.readOnly !== true) term.focus?.();
 
@@ -737,6 +773,7 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
 
       cleanup = () => {
         closedForGood = true;
+        fitObserver?.disconnect();
         if (reconnectTimer !== undefined) clearTimeout(reconnectTimer);
         try {
           socket?.close();

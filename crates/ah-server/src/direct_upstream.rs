@@ -2229,13 +2229,12 @@ impl LocalSessions for AppStateLocalSessions {
             .task_controller
             .as_ref()
             .ok_or_else(|| "this daemon serves no terminals".to_string())?;
-        let recording = match self.state.config.recordings_dir.as_ref() {
-            Some(dir) => {
-                ah_rest_server::handlers::recording_rpc::held_recording_path(dir, session_id)
-                    .map_err(|err| err.to_string())?
-            }
-            None => None,
-        };
+        // Where the session's recorder wrote `recording.ahr`, which need not be
+        // the daemon's `--recordings-dir` (they differ on a daemon without
+        // AH_HOME); without it a gap in the stream cannot be repainted.
+        let recording =
+            ah_rest_server::handlers::recording_rpc::session_recording_on(&self.state, session_id)
+                .map_err(|err| err.to_string())?;
         let painted = ah_rest_server::terminal_snapshot::subscribe_screen(
             controller.as_ref(),
             session_id,

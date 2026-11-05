@@ -4443,10 +4443,10 @@ webui-check:
 electron-install:
     yarn workspace agent-harbor-gui install
 
-# Generate Electron app icons from source assets
+# Generate every app-icon asset (Electron, Linux sizes, favicons) from the
+# master in scripts/app_icon/master.json (BSG-AREQ1 in Brand-Style-Guide.md).
 electron-generate-icons:
-    @echo "Generating Electron app icons..."
-    nix-shell -p imagemagick librsvg --run "./scripts/generate-electron-icons.sh"
+    cd "{{root-dir}}" && python3 -m scripts.app_icon.generate
 
 # Build Node.js mock server for Electron integration tests
 # The electron test fixture spawns this server for mock mode testing
@@ -4715,6 +4715,14 @@ test-publish-release-workflow-contract:
 # (release_workflow_checks_ancestry_against_release_refs).
 test-release-channel-ancestry-contract:
     @bash "{{root-dir}}/tests/release-channel-ancestry-contract-test"
+
+# BPP-M2j (temporary): release.yml's three Linux arm64 jobs print the memory,
+# cgroup and kernel-log facts of a failed Yarn install only after it fails,
+# without changing the job's result
+# (issues/2026-10-08-linux-arm64-release-builds-fail-in-yarns-fetch-step.org).
+# Executes the step's script with failing and working stubbed tools.
+test-arm64-yarn-failure-diagnostics-contract:
+    @bash "{{root-dir}}/tests/arm64-yarn-failure-diagnostics-contract-test"
 
 # DBISO-M5: the migration gates of specs/Database-Promotion-Gates.md in
 # synthetic repositories: the range check of the promotion gate (renumber,

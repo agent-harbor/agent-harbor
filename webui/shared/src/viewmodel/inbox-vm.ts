@@ -231,6 +231,13 @@ export class InboxNavigator {
     return this.order.find(item => item.session.id !== this.currentSession) ?? null;
   }
 
+  /** The item Prev would open: the one visited last. */
+  peekPrev(): InboxItem | null {
+    const back = this.visited[this.visited.length - 1];
+    if (back === undefined) return null;
+    return this.order.find(item => item.session.id === back) ?? this.known.get(back) ?? null;
+  }
+
   canPrev(): boolean {
     return this.visited.length > 0;
   }

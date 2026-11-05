@@ -497,6 +497,7 @@ ah-manager-agent = { workspace = true }
 ah-prompt-assembly = { workspace = true }
 
 # UI and TUI dependencies
+ah-agent-activity = { workspace = true }
 ah-analytics = { workspace = true }
 # `ah agent pty-snapshot|send-keys|kill|list-background`: the recorder control
 # protocol they speak, the key sequences they render, and the crash-recovery

@@ -25,6 +25,8 @@ export interface InboxItemStripProps {
   sessionId: string;
   /** The session's warmth estimate as the session record has it. */
   cacheWarmth: SessionCacheWarmth | undefined;
+  /** Whether the page is on screen; a warm page leaves the inbox's "seen" mark alone (TDP-AREQ1). */
+  active?: boolean;
 }
 
 export function InboxItemStrip(props: InboxItemStripProps) {
@@ -32,6 +34,7 @@ export function InboxItemStrip(props: InboxItemStripProps) {
   const item = () => inbox?.itemFor(props.sessionId) ?? null;
   createEffect(() => {
     // This is the session the page focuses: the item on screen.
+    if (props.active === false) return;
     inbox?.show(props.sessionId);
   });
   const warmth = () => item()?.cacheWarmth ?? props.cacheWarmth;

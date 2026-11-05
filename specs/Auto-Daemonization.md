@@ -1522,6 +1522,11 @@ pre-checked, on one screen ([User-Onboarding.md](User-Onboarding.md)):
 > attach to agent sessions here from the web dashboard or from another machine.
 > Only you can do this, until you choose to share the computer with a team.
 
+☐ Planned (MN-Q13, approved 2026-11-03 by Zahary Karadjov): a later onboarding
+step, the one that names the Manager, also offers always-on voice, unchecked
+([User-Onboarding.md → Manager Name and Voice Setup](User-Onboarding.md#manager-name-and-voice-setup)).
+It is not part of this screen, and the two questions above are unchanged.
+
 The second checkbox is the fleet-enrollment mode. Its wording is deliberate and
 worth stating as a requirement rather than leaving to whoever writes the string:
 

@@ -134,3 +134,17 @@
     § "Configuration and Defaults".
   - specs/Configuration.md, specs/Auto-Daemonization.md § "Resident modes — what
     the user actually chooses".
+
+* Update 2026-11-05
+
+  The always-on half is settled in the specs by VMP-M9 (the operator's
+  Manager-naming answers, approved 2026-11-03 by Zahary Karadjov): the
+  =[voice.desktop]= block in specs/Voice-Channel.md § "Configuration" no longer
+  names =always_on_enabled=, and says always-on listening is the resident-mode
+  key =background.always-on-voice=, as the code, the PRD and Configuration.md
+  already did. The leader half stands: Voice-Channel.md § "Manager Name, Wake
+  Detection and Voice Enrollment" → "Configuration" now requires the
+  Background Process to read the saved =voice.desktop.leader=, resolved per
+  workspace. The leader's built-in =Harbor= default, which that decision also
+  forbids, is recorded separately in
+  =2026-11-05-the-code-still-defaults-the-managers-name-to-harbor.org=.
