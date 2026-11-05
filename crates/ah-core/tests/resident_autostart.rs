@@ -1185,6 +1185,11 @@ fn test_installer_managed_startup_service_is_reported_and_left_alone() {
     #[derive(Debug, Clone, Copy)]
     enum Case {
         LinuxMarker,
+        // The fixture is a Unix symlink (`std::os::unix::fs::symlink`); on
+        // Windows a symlink needs a privilege a test host may lack, and the
+        // case it stands for (Home Manager linking a unit into the Nix store)
+        // exists only on Unix. The other three cases run everywhere.
+        #[cfg(unix)]
         LinuxSymlink,
         LinuxSystemDir,
         MacosMarker,
@@ -1192,6 +1197,7 @@ fn test_installer_managed_startup_service_is_reported_and_left_alone() {
 
     for case in [
         Case::LinuxMarker,
+        #[cfg(unix)]
         Case::LinuxSymlink,
         Case::LinuxSystemDir,
         Case::MacosMarker,
@@ -1225,6 +1231,7 @@ fn test_installer_managed_startup_service_is_reported_and_left_alone() {
                     "home-manager".to_owned(),
                 )
             }
+            #[cfg(unix)]
             Case::LinuxSymlink => {
                 let store = fixture.root.join("store").join(DAEMON_APP.systemd_unit_name);
                 let unit = render_linux_systemd_unit(&installer_spec(None)).expect("render");
