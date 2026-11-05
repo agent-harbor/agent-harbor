@@ -5830,6 +5830,23 @@ export interface ExecutorSummaryResponse {
   available: number;
   /** Per-OS breakdown of executor counts (keys: "linux", "macos", "windows") */
   byOs: Record<string, OsExecutorCount>;
+  /**
+   * On a daemon connected to other servers, each one's own summary, by
+   * catalog name; the counts above include those without `error`
+   * (DAPP-AREQ3, specs/Agent-Harbor-GUI.md). Absent otherwise.
+   */
+  servers?: FleetServerExecutorSummary[];
+}
+
+/** One connected server's executor summary, relayed by the daemon. */
+export interface FleetServerExecutorSummary {
+  /** The `[servers.<name>]` catalog name */
+  server: string;
+  total: number;
+  available: number;
+  byOs: Record<string, OsExecutorCount>;
+  /** Why the server could not be asked; its counts are then not included */
+  error?: string;
 }
 
 // =============================================================================
