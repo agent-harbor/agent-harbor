@@ -165,6 +165,9 @@ fn report_command_supervisor_exit(exit: &ah_proc_contain::command_supervisor::Ex
 /// the tree) it records the hook and returns.
 fn main() -> Result<()> {
     ah_plugin_host::reaper::main_if_requested();
+    // This process ends when a daemon it runs returns: its shutdown watchdog
+    // covers the runtime teardown too.
+    ah_cli::daemon::this_process_exits_after_the_daemon();
     #[cfg(unix)]
     let report_store = std::env::args_os()
         .nth(1)

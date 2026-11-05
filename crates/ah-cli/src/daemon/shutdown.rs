@@ -30,6 +30,7 @@
 //! before this watchdog existed.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -50,6 +51,26 @@ pub(crate) const SHUTDOWN_DEADLINE_ENV: &str = "AH_DAEMON_SHUTDOWN_DEADLINE_SECS
 /// Test hook: stall the shutdown sequence for this many milliseconds, modelling
 /// a subsystem that does not finish draining under load.
 const TEST_STALL_MS_ENV: &str = "AH_DAEMON_TEST_SHUTDOWN_STALL_MS";
+
+/// The status the watchdog ends a process with that goes on after its daemon
+/// (see [`this_process_exits_after_the_daemon`]) when the shutdown is stuck:
+/// `EX_SOFTWARE`, so a test that hits it fails instead of passing.
+const EMBEDDED_SHUTDOWN_STUCK_EXIT_CODE: i32 = 70;
+
+/// Whether this process ends when the daemon it runs returns
+/// ([`this_process_exits_after_the_daemon`]).
+static PROCESS_EXITS_AFTER_THE_DAEMON: AtomicBool = AtomicBool::new(false);
+
+/// Declare that this process exits once the daemon it runs returns, as the
+/// `ah` binary does. The watchdog then also covers the runtime teardown that
+/// follows the shutdown sequence. A process that runs a daemon and goes on
+/// (a test, an embedding) does not declare it, and its watchdog is disarmed
+/// once the sequence has finished. Before, it fired 15 s after the shutdown
+/// began and ended the embedding process with status 0, which made an
+/// in-process daemon test that ran past that point pass without finishing.
+pub(crate) fn this_process_exits_after_the_daemon() {
+    PROCESS_EXITS_AFTER_THE_DAEMON.store(true, Ordering::SeqCst);
+}
 /// Test hook: where to stall — `before-pid-release` (default; the PID file
 /// still names this daemon) or `after-pid-release` (PID file and instance lock
 /// released, process not yet exited, as when runtime teardown hangs).
@@ -96,6 +117,9 @@ struct PhaseState {
 pub(crate) struct ShutdownWatchdog {
     started: Instant,
     phase: Arc<Mutex<PhaseState>>,
+    /// Set when the watchdog must not fire any more: the sequence finished in
+    /// a process that goes on after the daemon.
+    disarmed: Arc<AtomicBool>,
 }
 
 impl ShutdownWatchdog {
@@ -122,6 +146,7 @@ impl ShutdownWatchdog {
             name: "stop-accepting",
             entered: started,
         }));
+        let disarmed = Arc::new(AtomicBool::new(false));
         info!(
             reason,
             deadline_ms = deadline.as_millis() as u64,
@@ -132,10 +157,14 @@ impl ShutdownWatchdog {
             warn!("daemon shutdown watchdog disabled by {SHUTDOWN_DEADLINE_ENV}=0");
         } else {
             let phase = Arc::clone(&phase);
+            let disarmed = Arc::clone(&disarmed);
             let spawned = std::thread::Builder::new()
                 .name("ah-shutdown-watchdog".into())
                 .spawn(move || {
                     std::thread::sleep(deadline);
+                    if disarmed.load(Ordering::SeqCst) {
+                        return;
+                    }
                     let (name, in_phase) = phase
                         .lock()
                         .map(|p| (p.name, p.entered.elapsed()))
@@ -166,13 +195,24 @@ impl ShutdownWatchdog {
                     // systemd Restart=on-failure) start a second daemon racing
                     // a hot-upgrade successor. A shutdown caused by a failure
                     // keeps its failing status.
-                    exit_now(exit_code);
+                    // In a process that goes on after its daemon (a test),
+                    // ending it with 0 would read as success: a stuck
+                    // shutdown there is a failure (EX_SOFTWARE).
+                    exit_now(if PROCESS_EXITS_AFTER_THE_DAEMON.load(Ordering::SeqCst) {
+                        exit_code
+                    } else {
+                        EMBEDDED_SHUTDOWN_STUCK_EXIT_CODE
+                    });
                 });
             if let Err(err) = spawned {
                 warn!(%err, "could not start the shutdown watchdog; shutdown is unbounded");
             }
         }
-        Self { started, phase }
+        Self {
+            started,
+            phase,
+            disarmed,
+        }
     }
 
     /// Enter `name`, logging how long the previous phase took.
@@ -189,10 +229,15 @@ impl ShutdownWatchdog {
         }
     }
 
-    /// Log the end of the in-function shutdown sequence. Runtime teardown
-    /// follows and stays under the watchdog.
+    /// Log the end of the in-function shutdown sequence. In a process that
+    /// exits after the daemon, runtime teardown follows and stays under the
+    /// watchdog; any other process goes on, so the watchdog is disarmed
+    /// ([`this_process_exits_after_the_daemon`]).
     pub(crate) fn finished(&self) {
         self.phase("runtime-teardown");
+        if !PROCESS_EXITS_AFTER_THE_DAEMON.load(Ordering::SeqCst) {
+            self.disarmed.store(true, Ordering::SeqCst);
+        }
         info!(
             elapsed_ms = self.started.elapsed().as_millis() as u64,
             "daemon shutdown sequence complete; tearing the runtime down"
@@ -223,6 +268,19 @@ impl ShutdownWatchdog {
             "test hook: stalling daemon shutdown"
         );
         std::thread::sleep(Duration::from_millis(ms));
+    }
+}
+
+impl Drop for ShutdownWatchdog {
+    /// A watchdog dropped before [`Self::finished`] (the daemon's future was
+    /// dropped mid-sequence, as an embedding process that aborts its daemon
+    /// does) must not end a process that goes on after the daemon. In the
+    /// `ah` binary it stays armed: the process is about to exit, and a stuck
+    /// teardown is what the watchdog is for.
+    fn drop(&mut self) {
+        if !PROCESS_EXITS_AFTER_THE_DAEMON.load(Ordering::SeqCst) {
+            self.disarmed.store(true, Ordering::SeqCst);
+        }
     }
 }
 
@@ -365,5 +423,86 @@ mod tests {
         });
         assert!(pid_path.exists());
         assert!(sock.exists(), "a successor's socket must never be unlinked");
+    }
+
+    /// Status the helper process exits with when the watchdog let it live.
+    const SURVIVED: i32 = 3;
+
+    /// Set by the parent test only: a run that includes ignored tests must
+    /// not have the helper end its process.
+    const WATCHDOG_HELPER_ENV: &str = "AH_TEST_SHUTDOWN_WATCHDOG_HELPER";
+
+    /// In a process that goes on after its daemon (this test binary), a
+    /// shutdown whose sequence finished leaves the process running: the
+    /// watchdog is disarmed. It used to fire anyway, deadline after the
+    /// shutdown began, and end the process with status 0, so an in-process
+    /// daemon test running past that point passed without finishing.
+    /// Run the helper in `mode` (`finish`: the sequence finishes; `drop`: the
+    /// watchdog is dropped mid-sequence) and return its exit status.
+    fn run_watchdog_helper(mode: &str) -> std::process::ExitStatus {
+        std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .env(WATCHDOG_HELPER_ENV, mode)
+            .args([
+                "--exact",
+                "daemon::shutdown::tests::helper_finish_a_shutdown_and_live_on",
+                "--ignored",
+                "--nocapture",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("run the helper")
+    }
+
+    /// A watchdog dropped before the sequence finished (an embedding process
+    /// aborts its daemon mid-shutdown) does not end the process either.
+    #[test]
+    fn a_dropped_watchdog_does_not_end_a_process_that_goes_on() {
+        let status = run_watchdog_helper("drop");
+        assert_eq!(
+            status.code(),
+            Some(SURVIVED),
+            "the watchdog of an aborted shutdown ended a process that goes on: {status:?}"
+        );
+    }
+
+    #[test]
+    fn a_finished_shutdown_does_not_end_a_process_that_goes_on() {
+        let status = run_watchdog_helper("finish");
+        assert_eq!(
+            status.code(),
+            Some(SURVIVED),
+            "the watchdog ended a process whose shutdown had finished: {status:?}"
+        );
+    }
+
+    /// Helper process for
+    /// [`a_finished_shutdown_does_not_end_a_process_that_goes_on`]: arm a 1 s
+    /// watchdog, finish the sequence, outlive the deadline, exit [`SURVIVED`].
+    #[test]
+    #[ignore = "helper process of a_finished_shutdown_does_not_end_a_process_that_goes_on"]
+    fn helper_finish_a_shutdown_and_live_on() {
+        let Some(mode) = std::env::var(WATCHDOG_HELPER_ENV).ok() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let watchdog = ShutdownWatchdog::arm_with_deadline(
+            "test",
+            OwnedEndpoints {
+                owner_pid: std::process::id(),
+                pid_file: dir.path().join("server.pid"),
+                extra_pid_files: Vec::new(),
+                sockets: Vec::new(),
+            },
+            Duration::from_secs(1),
+            0,
+        );
+        if mode == "drop" {
+            drop(watchdog);
+        } else {
+            watchdog.finished();
+        }
+        std::thread::sleep(Duration::from_secs(3));
+        std::process::exit(SURVIVED);
     }
 }

@@ -43,6 +43,14 @@ pub mod agent_screen_collector;
 pub mod browser_page_collector;
 pub mod desktop_input;
 pub(crate) mod displacement;
+
+/// Declare that this process exits once the daemon it runs returns, so the
+/// shutdown watchdog also covers the runtime teardown after it. The `ah`
+/// binary calls it at startup; a process that runs a daemon and goes on (a
+/// test) must not (`shutdown::this_process_exits_after_the_daemon`).
+pub fn this_process_exits_after_the_daemon() {
+    shutdown::this_process_exits_after_the_daemon();
+}
 pub mod footprint;
 pub(crate) mod handover;
 pub mod modes;
