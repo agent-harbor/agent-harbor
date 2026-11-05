@@ -1436,11 +1436,14 @@ fn successor_pid_from(stderr: &str) -> Option<u32> {
 /// every call costs `latency_s` (a loaded pool's control-plane latency) and is
 /// logged with its wall-clock time; every named dataset or snapshot is absent;
 /// a whole-pool listing and the mount table are empty.
-fn fake_substrate_bin(env: &Env, latency_s: &str) -> Result<(PathBuf, PathBuf)> {
+/// A fake `zfs` and `mount` in `dir`, logging every `zfs` call to the returned
+/// log. `dir` is chosen before the predecessor starts, because the successor
+/// runs with the predecessor's `PATH` (specs/Live-Upgrades.md OD-18).
+fn fake_substrate_bin(dir: &Path, latency_s: &str) -> Result<(PathBuf, PathBuf)> {
     use std::os::unix::fs::PermissionsExt as _;
-    let dir = env.root.join("fake-substrate-bin");
+    let dir = dir.to_path_buf();
     std::fs::create_dir_all(&dir)?;
-    let log = env.root.join("fake-zfs-calls.log");
+    let log = dir.join("fake-zfs-calls.log");
     let zfs = format!(
         r#"#!/bin/sh
 echo "$(date +%s.%N) $*" >> '{log}'
@@ -1522,17 +1525,28 @@ fn seed_ledger(env: &Env, count: usize) -> Result<Vec<String>> {
 #[serial_test::serial(daemon_hot_upgrade_handover)]
 fn successor_publishes_its_pid_file_without_waiting_for_ledger_reconciliation() -> Result<()> {
     const ROWS: usize = 120;
-    let mut s = start_scenario(
-        "successor_publishes_its_pid_file_without_waiting_for_ledger_reconciliation",
-        &[],
-    )?;
-    let targets = seed_ledger(&s.env, ROWS)?;
-    let (fake_bin, zfs_log) = fake_substrate_bin(&s.env, "0.1")?;
+    // The successor inherits the predecessor's `PATH`, so the fake substrate
+    // is on it from the start (empty until it is written below; the
+    // predecessor runs no reconciler).
+    let fake_dir = std::env::temp_dir().join(format!(
+        "ahho-fake-substrate-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
     let path = format!(
         "{}:{}",
-        fake_bin.display(),
+        fake_dir.display(),
         std::env::var("PATH").unwrap_or_default()
     );
+    let mut s = start_scenario(
+        "successor_publishes_its_pid_file_without_waiting_for_ledger_reconciliation",
+        &[("PATH", path.as_str())],
+    )?;
+    let targets = seed_ledger(&s.env, ROWS)?;
+    let (_fake_bin, zfs_log) = fake_substrate_bin(&fake_dir, "0.1")?;
     let snapshots_socket = s.env.root.join("run").join("no-snapshots-daemon.sock");
     let (root_np1, version_np1) = (s.root_np1.clone(), s.version_np1.clone());
     let (output, elapsed) = run_activation(
@@ -1590,5 +1604,67 @@ fn successor_publishes_its_pid_file_without_waiting_for_ledger_reconciliation() 
     }
     assert_pid_file_invariant(&s.env, &mut [&mut s.daemon_n], &[successor.pid]);
     stop_successor(&s.env, successor.pid);
+    Ok(())
+}
+
+/// The payload identity fingerprints the host tools the daemon's `PATH`
+/// resolves. An activation hook runs with another `PATH` than the shells the
+/// sessions run in (Home Manager's activation, a systemd unit), so a successor
+/// that took the coordinator's `PATH` published another identity than its
+/// predecessor, and the next strict launch replaced it. The successor takes
+/// the predecessor's `PATH` instead (specs/Live-Upgrades.md OD-18), read from
+/// `/proc/<pid>/environ`.
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::serial(daemon_hot_upgrade_handover)]
+fn successor_inherits_the_predecessors_path() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // A host tool only the predecessor's `PATH` resolves.
+    let tool = match std::env::consts::ARCH {
+        "aarch64" => "qemu-system-aarch64",
+        _ => "qemu-system-x86_64",
+    };
+    let tools = std::env::temp_dir().join(format!("ahho-tools-{}", std::process::id()));
+    std::fs::create_dir_all(&tools)?;
+    let fake_tool = tools.join(tool);
+    std::fs::write(&fake_tool, "#!/bin/sh\nexit 0\n")?;
+    std::fs::set_permissions(&fake_tool, std::fs::Permissions::from_mode(0o755))?;
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let predecessor_path = format!("{}:{base_path}", tools.display());
+
+    let mut s = start_scenario(
+        "successor_inherits_the_predecessors_path",
+        &[("PATH", predecessor_path.as_str())],
+    )?;
+    let (root_np1, version_np1) = (s.root_np1.clone(), s.version_np1.clone());
+    // The coordinator runs with the plain `PATH`, as an activation hook does.
+    let (output, _) = run_activation(
+        &mut s.env,
+        &root_np1,
+        &version_np1,
+        &[("PATH", base_path.as_str())],
+        "activation",
+    )?;
+    assert!(
+        output.status.success(),
+        "activation failed: {}; {}",
+        tail(&String::from_utf8_lossy(&output.stderr), 2000),
+        s.env.hint()
+    );
+    let successor = read_pid_file_opt(&s.env.pid_file)?
+        .with_context(|| format!("no PID file after the hand-over; {}", s.env.hint()))?;
+    let resolved = format!("{tool}={}", fake_tool.canonicalize()?.display());
+    let fingerprint = successor.version.split_once("|runtime-tools:").map(|(_, tools)| tools);
+    let inherited =
+        fingerprint.is_some_and(|tools| tools.split(',').any(|entry| entry == resolved));
+    stop_successor(&s.env, successor.pid);
+    let _ = std::fs::remove_dir_all(&tools);
+    assert!(
+        inherited,
+        "the successor's identity does not resolve {tool} from the predecessor's PATH: {:?}; {}",
+        successor.version,
+        s.env.hint()
+    );
     Ok(())
 }

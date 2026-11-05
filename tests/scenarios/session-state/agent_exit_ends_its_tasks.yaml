@@ -1,0 +1,22 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+# Session-state scenario (specs/Scenario-Format.md § Session-state scenarios).
+name: agent_exit_ends_its_tasks
+agent: claude-code
+description: >-
+  The agent process exits with a sub-agent, a background command and a
+  Monitor in its ledger. They do not survive their process, so they end, and
+  the session is ended (task ledger T6).
+steps:
+  - hook: UserPromptSubmit
+    expect: { state: working }
+  - transcript: { asyncAgentLaunched: { agentId: a1, description: Long job } }
+    expect: { state: working, subAgents: 1 }
+  - transcript: { backgroundCommand: { taskId: b1, command: make all } }
+    expect: { state: working, subAgents: 1, background: 1 }
+  - transcript: { monitor: { taskId: m1, timeoutMs: 1800000 } }
+    expect: { state: working, subAgents: 1, background: 1, watchers: 1 }
+  - hook: Stop
+    expect: { state: waiting_on_background, needsInput: false }
+  - agentExit: {}
+    expect: { state: ended, needsInput: false, subAgents: 0, background: 0, watchers: 0 }

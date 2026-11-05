@@ -23,7 +23,10 @@ pub mod agent;
 pub mod agent_launchers;
 pub mod ask;
 pub mod ask_engine;
+pub mod attach_chrome;
+pub mod attach_screen;
 pub mod auto_answer;
+pub mod auto_answer_timing;
 pub mod autocomplete;
 pub mod branch;
 pub mod branch_context;
@@ -71,6 +74,8 @@ pub(crate) mod headless_sway;
 pub mod health;
 pub mod history_cmd;
 pub mod implement;
+pub mod inbox_cmd;
+pub mod layered_setting;
 /// The leak GC: periodic daemon pass and the read-only view `ah health` shows.
 pub mod leak_sweeper;
 /// The serving half shared by the capability endpoints handed into sandboxes.
@@ -140,6 +145,7 @@ pub mod session_report;
 pub mod session_resume_archived;
 pub mod session_search_cmd;
 pub mod session_settle;
+pub mod session_traffic;
 pub mod session_watch;
 pub mod show_execution;
 pub mod snapshot_cmd;
@@ -165,16 +171,20 @@ pub mod transport;
 pub mod tui;
 #[cfg(test)]
 pub(crate) mod unit_test_log;
+pub mod upgrade_cmd;
 pub mod use_cmd;
 pub mod vm;
 pub mod voice;
 pub mod webui;
+pub mod webui_sign_in;
 pub mod workspace_cmd;
 pub mod workspace_db_layer;
 pub(crate) mod workspace_db_layer_cache;
 pub mod workspace_enrollment;
 pub mod workspace_materialize;
 pub mod workspace_migrate;
+pub mod workspace_org_chart;
+pub mod workspace_template;
 
 /// Run `f` on the stack `ah`'s own `main` parses its command line on
 /// (`ah_core::async_entrypoint::run_on_entrypoint_stack`, 16 MiB), for a
@@ -480,6 +490,9 @@ pub enum Commands {
     Browser(browser::BrowserArgs),
     /// Unified daemon lifecycle commands (`autostart`, `remote-tasks`, `status`).
     Daemon(daemon::DaemonArgs),
+    /// Which Agent Harbor build the daemon and each session's runner run,
+    /// against the installed version (`ah upgrade status`).
+    Upgrade(upgrade_cmd::UpgradeArgs),
     /// Start the Agent Harbor WebUI server
     Webui(webui::WebuiArgs),
     /// Inspect the daemon's audit logs (`ah audit data-sources`)
@@ -556,6 +569,14 @@ pub enum Commands {
     Session {
         #[command(subcommand)]
         subcommand: session_cmd::SessionCommands,
+    },
+    /// The items waiting for you, in the server's inbox order
+    ///
+    /// `specs/CLI/inbox.md` is the reference; the order is the server's
+    /// next-item selector (`specs/Inbox-Prioritization.md`).
+    Inbox {
+        #[command(subcommand)]
+        subcommand: inbox_cmd::InboxCommands,
     },
     /// Inspect and convert native third-party agent session files
     #[command(name = "session-file")]
@@ -964,6 +985,7 @@ impl Cli {
             Some(Commands::BrowserProfiles(_)) => {}
             Some(Commands::Browser(_)) => {}
             Some(Commands::Daemon(_)) => {}
+            Some(Commands::Upgrade(_)) => {}
             Some(Commands::Webui(_)) => {}
             Some(Commands::Audit(_)) => {}
             Some(Commands::BreakageReports(_)) => {}
@@ -987,6 +1009,7 @@ impl Cli {
             Some(Commands::Milestone(_)) => {}
             Some(Commands::StartingPoints(_)) => {}
             Some(Commands::Session { .. }) => {}
+            Some(Commands::Inbox { .. }) => {}
             Some(Commands::SessionFile(_)) => {}
             Some(Commands::System { .. }) => {}
             Some(Commands::Team(_)) => {}

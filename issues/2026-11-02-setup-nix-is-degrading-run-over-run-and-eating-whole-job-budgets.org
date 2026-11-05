@@ -29,7 +29,25 @@
   benchmarks` in 121s on 41006370744. So this is a twenty- to thirty-fold
   slowdown, and it is getting worse rather than varying.
 
-* Why it matters more than the jobs it cancelled
+* Expected
+
+  =AGENTS.md=, Managing dependencies and Testing your changes, requires the
+  declared development environment and normal repository checks. The canonical
+  environment inputs must be available before a check can run. If provisioning
+  prevents the check from starting, record it as not run and retain the actual
+  process result separately. This process expectation specifies no cache timing
+  SLA, backend diagnosis, credential remedy, or particular production fix.
+
+* Evidence
+
+  Editorial format repair, 2026-11-04: added the required Expected/Evidence
+  sections and demoted only the following three historical narrative headings
+  beneath Evidence. All historical prose, dates, tables, questions, claims, and
+  links are retained verbatim; the recovered local incident supplement is
+  unchanged. The before/after byte comparison is retained with the reporting
+  receipts in =.repro/fm1-outside-issues-20261104T061347Z/= at the workspace root.
+
+** Why it matters more than the jobs it cancelled
 
   This is the same cause as three separate gate failures already recorded
   elsewhere, which is why it is worth its own file rather than another entry:
@@ -48,7 +66,7 @@
   Three caches, one shape: when a cache does not serve, the work is unbounded
   and the job's budget is what fails.
 
-* What this is NOT
+** What this is NOT
 
   It is not a budget problem, and raising caps does not fix it. `commitlint`'s
   cap was raised from 15 to 40 minutes on 2026-10-30 from a measurement (a
@@ -58,7 +76,7 @@
   says the cap was reached, not that the cap was wrong, and when the work is
   unbounded because a cache missed, the cache is the subject.
 
-* What would answer it
+** What would answer it
 
   The questions are about the fleet, not the repository, so they are listed
   rather than attempted here:
@@ -118,3 +136,137 @@
 
   Not recorded anywhere before this entry: =git log -i -S'40530772341' -- issues/=
   and =-S'push to Attic'= both return nothing.
+
+* A new worst case: 47.8 minutes, still running (2026-11-04, run 41742045171)
+
+  =Sandbox isolation | x86_64-linux= sat in =Setup Nix= for *47.8 minutes* and
+  was still in it when this was written -- past the 39 minutes this file had as
+  its worst recorded case, and past the point where the step's duration exceeds
+  everything the job then does.
+
+  Two things make it worth adding rather than filing as more of the same.
+
+  It is still climbing. The series this file records is 1-16, then 13-21, then
+  29-39 minutes; 47.8+ continues it in the same direction, which is the
+  argument against reading any single figure as noise.
+
+  And it is now the *only* thing standing between this job and a verdict. The
+  same job passed on runs 41657925477 and 41362274436, both times after a
+  =Setup Nix= of its own; the tests it runs are green and have been for three
+  runs. So this step is not hiding a failure, it is spending a required gate's
+  budget on an action that takes 7-10 minutes when the cache serves.
+
+  For contrast, measured in the same run: the Windows shards' =Set up the
+  Reprobuild dev environment= was at 31.9 and 31.1 minutes and still running
+  under its new 90-minute bound, which is the cost of substituting nothing on
+  those runners (see
+  issues/2026-10-10-windows-ci-test-shards-never-reach-their-test-step.org).
+  Two different gates, two different steps, one shape: a cache that is not
+  serving, charged to a job budget.
+
+  Nothing in this repository can shorten either. Both wait on the operator
+  questions at the top of this file -- whether =cache.metacraft-labs.com= is
+  serving, at what rate, and in which direction.
+
+* 2026-11-04 local incident: canonical AH hook provisioning failed, then recovered
+
+  This is a precise local incident supplement to the existing cache
+  investigation. The cache host also appears in the earlier reports;
+  a common backend cause has not been established. The incident recovered and
+  these 13 missing inputs no longer block FM1. No production fix was attempted.
+
+** Observed attempt and result
+
+  From the AH repository at =4394f8bec38f296c35708e9834c2c7c0d30083ac=:
+
+  #+begin_example
+  ./scripts/nix-env.sh -c 'prek run --files milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org'
+  #+end_example
+
+  Tool session =81770=, owned Nix client PID =1788636=, ran from
+  2026-11-04 03:39:59 UTC until the observed exit at 04:44:23 UTC: 3,864 seconds
+  (64m24s). The configured cache
+  =https://cache.metacraft-labs.com/metacraft-private-infrastructure= returned
+  HTTP 500/504 errors, followed by diagnostics such as:
+
+  #+begin_example
+  error: path '/nix/store/f4aw2yh9qmg6l0kjq1idg4bnnq5mxdp0-claude-code-2.1.288' is required, but there is no substituter that can build it
+  #+end_example
+
+  All exact unavailable outputs from that captured attempt:
+
+  - =/nix/store/f4aw2yh9qmg6l0kjq1idg4bnnq5mxdp0-claude-code-2.1.288=
+  - =/nix/store/gsi79y7lplcg0lkzy2jn0gpqmrcx5yny-claude-code-2.1.289=
+  - =/nix/store/673pskmvgiykmsigwa21i7cnmiw7av5f-claude-code-2.1.296=
+  - =/nix/store/5lrjqkw50irx7z7js6ymihhw3m54xa54-claude-code-2.1.299=
+  - =/nix/store/1435fvyv0chhpka62s3jf3wdiddypp7m-claude-code-2.1.300=
+  - =/nix/store/9wf8fjv39zzg2i5sl7vavf2rsjssd46w-claude-code-2.1.301=
+  - =/nix/store/crnmadj2pzf5pfhpmq5r2xdj7sw9l6r9-claude-code-2.1.302=
+  - =/nix/store/qg969isra6vq4rkmgzqjnp7qrvllsa2k-claude-code-2.1.303=
+  - =/nix/store/nrvrf4rqzhwhc8db7wwpzaxmgr90929h-claude-code-2.1.304=
+  - =/nix/store/n60qb0zj9ghczkfakf7v1gvxmr1xczyc-claude-code-2.1.305=
+  - =/nix/store/y4yahviyhmvi2xyzwxih9ldjbmzcvkxy-claude-code-2.1.306=
+  - =/nix/store/1z8bcrvxx867k6yngry0lwpbjqh6znva-claude-code-2.1.307=
+  - =/nix/store/c5109dba4jxs8v4kfs1s4q1p1kdz0dga-claude-code-2.1.308=
+
+  Nix performed its ordinary built-in retries, temporarily disabled the failing
+  cache for 60 seconds, and ordinary automatic GC freed more than 35 GB. No
+  agent changed retry/cache/GC settings or deleted caches. After the concrete
+  provisioning failures, root sent graceful SIGINT only to the reverified owned
+  client at 04:44:17 UTC. Actual exit was 1 with =error: interrupted by the user=.
+  This was interrupted after provisioning failures, not a natural completion.
+  Prek never ran; no hook or test verdict came from this attempt. No
+  GitHub/Terraform/credential refusal was observed.
+
+** Recovery evidence and attribution
+
+  At 04:47:49 UTC, read-only checks found all 13 paths absent. At
+  04:57:43.988906 UTC, read-only =nix-store --check-validity --print-invalid=
+  over those exact paths returned 0 with empty stdout/stderr: all were
+  registered valid. Neither check performed a build or substitution retry.
+  Agent declarations and eager installed-version lists were unchanged between
+  failed baseline =4394f8bec3= and rechecked =44ad297ec0=; the lock's only change
+  was the unrelated non-flake platform source node.
+
+  The operator separately reported a healthy cache and
+  =nix develop --command true= exiting 0 with 213 substitutions. The retained
+  observed copy of that operator log contains an interruption; the reported
+  success is attributed to the operator, not inferred from those file bytes.
+
+  A subsequent owned normal attempt actually loaded the AH development shell
+  and reached prek. Its dirty-draft fingerprint failure was retained and was
+  not counted as a passing check, but reaching prek proves provisioning had
+  recovered. Later normal signed-commit and pre-push checks passed on the
+  isolated plan change before =f85eb7f22d9a842ce2ec6e2c547c3555d52e7282= was
+  published. That passing evidence is distinct from the original interruption.
+
+** Governing process and retained receipts
+
+  AH =AGENTS.md=, Testing your changes and Managing dependencies, and
+  =docs/contributors/how-to-fix-pre-commit-issues.md= require the canonical
+  declared environment and normal checks. A provisioning interruption cannot
+  be called a hook pass or a hook failure. The cache/backend root cause and its
+  operator ownership remain unconfirmed; no permanent outage, token diagnosis,
+  or particular service repair is inferred here.
+
+  Workspace receipts:
+
+  - =.repro/fm1p-plan-status-20261104T031051Z/checks/independent-review-verdict.json=
+    and =independent-review-scoped-hook-failure-tail.log=: original exact argv,
+    elapsed time, unavailable paths, errors, and authorized interruption.
+  - =.repro/fm1-environment-records-20261104T044855Z/current-declaration-proof.json=
+    and =current-store-registration-proof.json=: static declaration comparison
+    and actual registered-path recovery.
+  - =.repro/fm1p-plan-only-publication-20261104T051113Z/operator-recovery-attribution.json=,
+    =dirty-tree-scoped-hook.log=, =normal-signed-plan-commit-hooks.log=,
+    =normal-agents-push-and-repro-publication.log=, and
+    =landing-verdict-and-remote-verification.json=: separately attributed
+    operator report, resumed actual hooks, and checked publication.
+
+  Read-only source pointers: =nix/devshell.nix:108,250=,
+  =nix/package-sets/tools.nix:239,1126=, and =nix/agent-versions.nix= explain why
+  the declared compatibility window was eagerly needed at entry. The default
+  was 2.1.300 and the window extended through 2.1.316. None of those declarations
+  was changed as a workaround. Any root-cause investigation belongs with the
+  existing cache investigation; this supplement does not add an operational
+  milestone or claim an active FM1 blocker.

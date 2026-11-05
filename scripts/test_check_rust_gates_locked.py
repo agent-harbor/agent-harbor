@@ -20,7 +20,10 @@ pin down what the guard got wrong before:
 * it fed a folded (`>-`) hook entry through line-oriented comment stripping
   *after* the fold, so an entry whose first line is a `#` comment vanished whole;
 * it walked `just` delegations through recipe *headers* only, so the Justfile's
-  dominant idiom -- a `just X` call in a recipe body -- was never followed.
+  dominant idiom -- a `just X` call in a recipe body -- was never followed;
+* it read hook entries only, so a cargo call moved into a Python script the
+  hook runs (the clippy hook's package selector runs `cargo metadata`) left
+  the guard's view.
 """
 
 from __future__ import annotations
@@ -31,6 +34,7 @@ from pathlib import Path
 
 from scripts.check_rust_gates_locked import (
     cargo_commands,
+    delegated_python_scripts,
     delegated_recipes,
     hook_entries,
     just_recipes,
@@ -730,6 +734,72 @@ repos:
         (_, entry), = hook_entries(config)
         self.assertEqual([(call.line, call.subcommand) for call in cargo_commands(entry)],
                          [(2, "clippy")])
+
+    # ------------------------------------------------------------------
+    # Python scripts a hook entry runs.
+    # ------------------------------------------------------------------
+
+    def test_an_unlocked_cargo_call_in_a_hook_script_is_rejected(self) -> None:
+        scripts = {
+            "scripts/hooks/select.py": (
+                "import subprocess\n"
+                "subprocess.run(['cargo', 'metadata', '--format-version', '1'])\n"
+            )
+        }
+        errors = validate_policy(
+            config_with("python3 scripts/hooks/select.py", "exec cargo clippy --locked --workspace"),
+            CLEAN_JUSTFILE,
+            read_script=scripts.get,
+        )
+        self.assertTrue(
+            any(
+                "scripts/hooks/select.py (run by hook 'clippy'), line 2: cargo metadata must use --locked"
+                in error
+                for error in errors
+            ),
+            self.failure_context(errors),
+        )
+
+    def test_a_locked_cargo_call_in_a_hook_script_is_accepted(self) -> None:
+        scripts = {
+            "scripts/hooks/select.py": (
+                "CMD = ('cargo', 'metadata', '--locked', '--no-deps')\n"
+                "OTHER = ['cargo', 'fmt', '--all']\n"
+            )
+        }
+        errors = validate_policy(
+            config_with(
+                'SCOPE="$(python3 scripts/hooks/select.py -- "$@")" || exit 1',
+                "exec cargo clippy --locked $SCOPE",
+            ),
+            CLEAN_JUSTFILE,
+            read_script=scripts.get,
+        )
+        self.assertEqual(errors, [], self.failure_context(errors))
+
+    def test_a_missing_hook_script_is_reported(self) -> None:
+        errors = validate_policy(
+            config_with("python3 scripts/hooks/gone.py", "exec cargo clippy --locked --workspace"),
+            CLEAN_JUSTFILE,
+            read_script=lambda _path: None,
+        )
+        self.assertTrue(
+            any("runs scripts/hooks/gone.py, which does not exist" in error for error in errors),
+            self.failure_context(errors),
+        )
+
+    def test_unittest_and_inline_python_run_no_script(self) -> None:
+        entry = "python3 -m unittest scripts/test_x.py && python3 -c 'print(1)' && python3 -u scripts/run.py"
+        self.assertEqual(delegated_python_scripts(entry), ["scripts/run.py"])
+
+    def test_a_non_literal_subcommand_in_a_script_is_left_alone(self) -> None:
+        scripts = {"scripts/hooks/select.py": "subprocess.run(['cargo', sub])\n"}
+        errors = validate_policy(
+            config_with("python3 scripts/hooks/select.py", "exec cargo clippy --locked --workspace"),
+            CLEAN_JUSTFILE,
+            read_script=scripts.get,
+        )
+        self.assertEqual(errors, [], self.failure_context(errors))
 
 
 if __name__ == "__main__":

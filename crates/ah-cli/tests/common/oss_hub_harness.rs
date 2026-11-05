@@ -178,6 +178,9 @@ pub struct Hub {
     pub rest_port: u16,
     pub fleet_port: u16,
     pub api_key: String,
+    /// Whether the hub is started with `AH_API_KEY`. `false` after
+    /// [`Self::without_api_key`]: a hub with no REST API-key authentication.
+    pub api_key_auth: bool,
 }
 
 impl Hub {
@@ -191,7 +194,14 @@ impl Hub {
             rest_port: reserve_tcp_port()?,
             fleet_port: reserve_udp_port()?,
             api_key: format!("sk-{key_label}-{}", uuid::Uuid::new_v4().simple()),
+            api_key_auth: true,
         })
+    }
+
+    /// Start the hub without `AH_API_KEY`, so it has no API-key authentication.
+    pub fn without_api_key(mut self) -> Self {
+        self.api_key_auth = false;
+        self
     }
 
     pub fn rest_base(&self) -> String {
@@ -251,6 +261,9 @@ impl Hub {
                 )),
             )
             .env("RUST_LOG", "info")
+            // `AH_REST_PORT` outranks `--rest-port`, and the test runner
+            // exports it as 0; the hub must listen on the port reserved here.
+            .env_remove("AH_REST_PORT")
             .args(global_args)
             .args(["server", "start", "--rest-port"])
             .arg(self.rest_port.to_string())
@@ -272,7 +285,6 @@ impl Hub {
             .env("AH_DAEMON_CONTROL_SOCK", self.ah_home.join("daemon.sock"))
             .env("AH_DAEMON_DB_PATH", &self.db_path)
             .env("AH_SOCKET_DIR", self.ah_home.join("sockets"))
-            .env("AH_API_KEY", &self.api_key)
             .env("AH_BYO_EXECUTOR_ENABLED", "1")
             .env("AH_EXECUTOR_GATEWAY_URL", self.fleet_url())
             .env("AH_PREWARM_ENABLED", "false")
@@ -284,6 +296,11 @@ impl Hub {
             .stdin(Stdio::null())
             .stdout(log.stdio()?)
             .stderr(log.stdio()?);
+        if self.api_key_auth {
+            command.env("AH_API_KEY", &self.api_key);
+        } else {
+            command.env_remove("AH_API_KEY");
+        }
         for (key, value) in extra_env {
             command.env(key, value);
         }

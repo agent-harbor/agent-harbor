@@ -39,6 +39,7 @@ test-mocks = []
 agentharborfs-import-fuse = ["dep:fuser"]
 
 [dependencies]
+ah-agent-activity = { workspace = true }
 
 # ACP runtime (vendored)
 agent-client-protocol = { workspace = true }
@@ -111,6 +112,8 @@ ah-fs-snapshots-daemon = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
 # SDS9: the history adapters the daemon runs (`history_sync`).
 ah-history-adapters = { workspace = true }
+# The next-item selector that orders `GET /api/v1/inbox`.
+ah-inbox = { workspace = true }
 ah-ipc = { workspace = true }
 # Base and role prompts resolve through the ah-lib chain; prompt programs run
 # under the workflow-command contract (EP2).
@@ -134,7 +137,11 @@ config-core = { workspace = true }
 
 # Database
 ah-auth = { path = "../../platform/crates/ah-auth" }
+ah-badge-attribution = { workspace = true }
 ah-device-id = { workspace = true }
+# The LLM traffic visualizer's model behind `/sessions/{id}/llm-traffic`
+# (`specs/LLM-Traffic-Visualizer.md`).
+ah-llm-traffic = { workspace = true, features = ["utoipa"] }
 ah-local-db = { workspace = true }
 ah-logging = { workspace = true }
 # Manager-Decision-Making M1: the delivery layer that carries out a Manager
@@ -261,6 +268,7 @@ libc = { workspace = true }
 # sha2 + x509-parser power the IID verifier and SAN parsing; time
 # is rcgen's transitive — surfaced here so we can set NotBefore/After
 # windows on minted leaf certs.
+ciborium = "0.2"
 ed25519-dalek = { version = "2.2", default-features = false, features = [
   "std",
   "rand_core",
@@ -396,6 +404,8 @@ ah-access-pointd = { workspace = true }
 # Phase E.2 integration test for the placement-info REST endpoint
 # constructs a fake adapter manifest via ah-ampa-manifest.
 ah-ampa-manifest = { workspace = true }
+# Step 2b tests: the repo's software ES256 authenticator (a real signer, no mock).
+ah-authenticator = { path = "../ah-authenticator" }
 ah-cli = { workspace = true }
 # The agent-process cancellation barrier regression test needs a real
 # contained process owner (`AgentProcessHandle::spawn_contained_command_for_test`)
@@ -427,6 +437,8 @@ ah-migrate = { path = "../ah-migrate" }
 # handlers run (the rest-server can't impersonate a second tenant via
 # HTTP in single-user mode).
 ah-notification-routing = { workspace = true }
+# NI-M1: the session-state scenario files, replayed through the shipped inbox fold.
+ah-scenario-format = { workspace = true }
 ah-starting-point = { workspace = true, features = ["test-support"] }
 ah-test-paths = { workspace = true }
 # Stand-in executables the tests write and then run are written without the

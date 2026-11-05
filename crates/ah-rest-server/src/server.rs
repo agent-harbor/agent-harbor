@@ -105,6 +105,7 @@ mod task_names {
     pub(super) const HISTORY_RETENTION: &str = "account limits history retention";
     pub(super) const BRANCH_MAINTENANCE: &str = "branch maintenance worker";
     pub(super) const FEEDBACK_DELIVERY_RECOVERY: &str = "feedback delivery recovery";
+    pub(super) const INBOX_CACHE_EXPIRY_NOTIFIER: &str = "inbox cache-expiry notifier";
 }
 
 /// Prefix used when announcing the server's listening port.
@@ -358,6 +359,16 @@ impl Server {
         // boot verifies (`validate_real_hosted_task_operations_posture`).
         let sweeper = crate::handlers::operations::spawn_orphan_sweeper(state.clone());
         dependency_tasks.push(task_names::OPERATION_ORPHAN_SWEEPER, sweeper.abort_handle());
+
+        // Inbox Prioritization M4: `SessionCacheExpiring` before a boosted
+        // cache deadline. Started only when `inbox.notify-before` is set and
+        // a notification store is wired.
+        if let Some(notifier) = crate::inbox::start_cache_expiry_notifier(&state) {
+            dependency_tasks.push(
+                task_names::INBOX_CACHE_EXPIRY_NOTIFIER,
+                notifier.abort_handle(),
+            );
+        }
 
         // Enabled-Practices EP17: the workspace feed's commit sweep. A startup
         // pass, then one per `workspace_feed_sweep_interval`: the tracked
@@ -794,6 +805,7 @@ impl Server {
             hosted_request_pool: hosted_request_pool.clone(),
             sdk_tokens: Some(state.sdk_tokens.clone()),
             recording_upload_tokens,
+            ui_auth: Some(state.ui_auth.clone()),
         };
         let novnc_tenant_config = tenant_config.clone();
 
@@ -975,6 +987,12 @@ impl Server {
             // under `/tasks/:id`. See `handlers::sdk::ask`.
             .route("/ask", post(handlers::sdk::ask))
             // Task management
+            // Workspace Template catalog (Workspace-Templates M6): the one
+            // category of `GET /extensions` that exists today.
+            .route(
+                "/extensions",
+                get(handlers::workspace_templates::list_extensions),
+            )
             // Extras management (EX5) — list/info/add/remove/install/publish
             .route(
                 "/extras",
@@ -1511,6 +1529,9 @@ impl Server {
             .route("/sessions", post(handlers::sessions::create_session))
             // GET /sessions - list sessions
             .route("/sessions", get(handlers::sessions::list_sessions))
+            // GET /inbox - the waiting items in the next-item selector's order
+            // (specs/Inbox-Prioritization.md § "Next-Item Selector")
+            .route("/inbox", get(handlers::inbox::get_inbox))
             // Federated-Remote-Daemon M2: the coarse lifecycle feed a local
             // daemon follows for its index of this server's sessions.
             .route(
@@ -1774,6 +1795,23 @@ impl Server {
                 "/sessions/:id/conversation",
                 get(handlers::sessions::export_conversation),
             )
+            // The LLM traffic visualizer (specs/LLM-Traffic-Visualizer.md).
+            .route(
+                "/sessions/:id/llm-traffic",
+                get(handlers::session_llm_traffic::get_llm_traffic),
+            )
+            .route(
+                "/sessions/:id/llm-traffic/exchanges/:exchange_id",
+                get(handlers::session_llm_traffic::get_llm_traffic_exchange),
+            )
+            .route(
+                "/sessions/:id/llm-traffic/stream",
+                get(handlers::session_llm_traffic::stream_llm_traffic),
+            )
+            .route(
+                "/sessions/:id/llm-traffic/export",
+                get(handlers::session_llm_traffic::export_llm_traffic),
+            )
             // Fleet-Session-Archive FSA5 — search the session index of the
             // caller's tenant, and excerpt one session around a match.
             .route(
@@ -2033,6 +2071,10 @@ impl Server {
             .route(
                 "/workspaces/:id/configuration",
                 get(handlers::workspaces::get_workspace_configuration),
+            )
+            .route(
+                "/workspaces/:id/org-chart",
+                get(handlers::workspaces::get_workspace_org_chart),
             )
             .route(
                 "/workspaces/:id/enrollment",
@@ -2771,6 +2813,34 @@ impl Server {
                 // code minted over the control socket (`ah webui --open`);
                 // nothing on HTTP mints one.
                 .route("/auth/ui-login", get(crate::data_auth::ui_login))
+                // Self-Hosted-Fleet §3.9 (step 2a): the WebUI password sign-in.
+                // It authenticates its own caller, so it is tenant-exempt.
+                .route(
+                    "/auth/password/session",
+                    post(crate::webui_password::password_session),
+                )
+                // Self-Hosted-Fleet §3.9 (step 2b): the passkey sign-in. The sign-in
+                // routes authenticate their own caller; enrolment needs a WebUI session.
+                .route(
+                    "/auth/webui/sign-in",
+                    get(crate::webui_passkey::sign_in_methods),
+                )
+                .route(
+                    "/auth/passkey/sign-in/options",
+                    post(crate::webui_passkey::sign_in_options),
+                )
+                .route(
+                    "/auth/passkey/sign-in/session",
+                    post(crate::webui_passkey::sign_in),
+                )
+                .route(
+                    "/auth/passkey/registration/options",
+                    post(crate::webui_passkey::registration_options),
+                )
+                .route(
+                    "/auth/passkey/registration",
+                    post(crate::webui_passkey::registration),
+                )
                 // SDS6: step-up and the data-source audit view. Human-UI-only
                 // (`crate::data_auth::is_human_ui_route`): the data-auth layer
                 // admits a GUI token or the WebUI cookie and nothing else.
@@ -3170,6 +3240,24 @@ impl Server {
         }
 
         app
+    }
+
+    /// Report every REST request to `observer`, from its arrival until its
+    /// response body has been sent or dropped.
+    ///
+    /// The per-user daemon's idle timer uses this: REST traffic never touches
+    /// its IPC sockets, so without it a daemon serving only REST clients would
+    /// look idle (Auto-Daemonization.md §_Activity and idle shutdown_). The
+    /// layer wraps the whole application, the WebUI assets included.
+    pub fn with_request_activity(
+        mut self,
+        observer: std::sync::Arc<dyn crate::request_activity::RequestActivityObserver>,
+    ) -> Self {
+        self.app = self.app.layer(axum::middleware::from_fn_with_state(
+            observer,
+            crate::request_activity::observe_request,
+        ));
+        self
     }
 
     /// Bind the server to its configured address without starting to serve requests.
@@ -3602,9 +3690,39 @@ async fn real_hosted_healthz() -> &'static str {
 ///
 /// Every boot error maps to [`ServerError`] so the server FAILS CLOSED — it never
 /// finishes constructing (and therefore never binds / serves) on an unsafe or
-/// misconfigured database. `validate_security_config` already guaranteed a
-/// PostgreSQL `database_path`, a non-empty JWT secret/issuer/audience, and a
-/// 32-byte SSO KEK before this runs.
+/// misconfigured database.
+///
+/// # What is already guaranteed here, and where the DSN comes from
+///
+/// The provenance is the counter-intuitive part, and the shorter version of this
+/// comment cost a plan: it said only "`validate_security_config` already
+/// guaranteed a PostgreSQL `database_path`", which sent TPWI M29's bring-up
+/// looking for a `postgres://` `database_path` in a TOML file — where it is a
+/// REFUSAL. Both halves of that are true of different values, so the
+/// distinction is spelled out rather than compressed:
+///
+/// * The three DSNs arrive ONLY through the serving-only `EnvironmentFile`, as
+///   `AH_SERVING_DATABASE_URL`, `AH_WORKER_DATABASE_URL` and
+///   `AH_MAINTENANCE_DATABASE_URL`. `crate::config::resolve_real_hosted_database_urls`
+///   refuses a PostgreSQL `database_path` **in the configuration file**, refuses
+///   any of the three **in TOML**, and has no migration-credential fallback
+///   (`config.rs`'s `real_hosted_database_environment_rejects_owner_visibility_before_resolution`
+///   and `real_hosted_database_environment_requires_both_restricted_urls` cover
+///   every arm).
+/// * All three are PostgreSQL — forced-RLS tenant isolation is a PostgreSQL
+///   mechanism — and `config.database_path` **equals** `AH_SERVING_DATABASE_URL`.
+///   So the RESOLVED `database_path` reaching this function is a PostgreSQL URL,
+///   while a CONFIGURED one is a refusal: the serving process may not retain a
+///   separate owner/migration DSN.
+/// * Exactly-32-byte `AH_ORG_CONTEXT_HMAC_KEY`, SDK-token HMAC key
+///   (`crate::sdk_auth::SDK_TOKEN_HMAC_KEY_ENV`) and executor credential key
+///   (`ah_local_db::EXECUTOR_CREDENTIAL_KEY_ENV`).
+/// * A non-empty JWT secret, at least one issuer and at least one audience.
+/// * A 32-byte enterprise-SSO KEK (`SSO_SECRETS_KEK`).
+///
+/// That is eight guarantees; the superseded sentence named three and left the
+/// one that matters most ambiguous. `real_hosted_config_is_accepted` is the
+/// positive control for the set.
 async fn boot_real_hosted_cell(
     config: &ServerConfig,
 ) -> ServerResult<ah_platform_api::hosted_cell::HostedCell> {

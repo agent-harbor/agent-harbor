@@ -19,6 +19,7 @@ import type { SessionCardViewProps } from '../../../viewmodel/session-card-vm.js
 import { sessionAccountBadges } from '../../../viewmodel/session-account-affinity-vm.js';
 import { getStatusDisplay } from './SessionStatusDisplay.js';
 import { FeedbackBadge } from './FeedbackBadge.js';
+import { PriorityChip, WarmthChip } from '../../inbox/InboxChips.js';
 import { Icon } from '../../common/Icon/index.js';
 import { MilestoneProgressBar } from '../../task-details/MilestoneProgress.js';
 
@@ -41,6 +42,13 @@ export const SessionCardView = (props: SessionCardViewProps) => {
 
   // Determine if the task is paused and waiting for user input
   const isPaused = () => props.sessionStatus === 'paused';
+
+  // The agent is stopped: parked for the user, paused or stopped. Only then
+  // does its prompt cache age.
+  const agentStopped = () =>
+    Boolean(props.awaitingInput) ||
+    props.sessionStatus === 'paused' ||
+    props.sessionStatus === 'stopped';
 
   return (
     <article
@@ -133,6 +141,14 @@ export const SessionCardView = (props: SessionCardViewProps) => {
                   : 'Awaiting input'}
               </span>
             </Show>
+
+            {/* Inbox Prioritization M5: the priority chip (not for normal),
+                and the cache's state while the agent is stopped, the only
+                time it ages (specs/Inbox-Prioritization.md § "Inbox Items"). */}
+            <PriorityChip priority={props.priority} />
+            <Show when={agentStopped()}>
+              <WarmthChip warmth={props.cacheWarmth} serverNowMs={Date.now()} compact />
+            </Show>
             <Show when={props.reportedOutcome}>
               <span
                 class={props.reportedOutcome === 'done' ? 'text-green-600' : 'text-amber-600'}
@@ -146,6 +162,44 @@ export const SessionCardView = (props: SessionCardViewProps) => {
               <span class="text-red-500 truncate" title={props.failureReason}>
                 {props.failureReason}
               </span>
+            </Show>
+            {/* Origin badge: a fleet session's server and executor (M15) */}
+            <Show when={props.origin}>
+              {origin => (
+                <>
+                  <span
+                    data-testid="session-origin"
+                    data-server={origin().server}
+                    data-executor={origin().executorId ?? ''}
+                    class="rounded border border-brand/40 px-1 text-brand truncate"
+                    title={`Runs on the connected server ${origin().server}${
+                      origin().executorId ? `, executor ${origin().executorId}` : ''
+                    }`}
+                  >
+                    {origin().server}
+                    <Show when={origin().executorId}>
+                      {executor => <span class="text-secondary"> / {executor()}</span>}
+                    </Show>
+                  </span>
+                  <span class="text-muted mx-1">·</span>
+                </>
+              )}
+            </Show>
+            {/* Host badge: the machine a session another machine registered
+                runs on (a direct session; a fleet session shows its origin). */}
+            <Show when={!props.origin && props.host}>
+              {host => (
+                <>
+                  <span
+                    data-testid="session-host"
+                    class="rounded border border-default px-1 text-secondary truncate"
+                    title={`Runs on ${host()}`}
+                  >
+                    {host()}
+                  </span>
+                  <span class="text-muted mx-1">·</span>
+                </>
+              )}
             </Show>
             {/* Repo badge */}
             <span class="text-secondary truncate">{props.repoName}</span>

@@ -1,14 +1,15 @@
 ---
 title: Local State Build Channels and State Roots
 status: Draft
-last_updated: 2026-10-28
+last_updated: 2026-11-04
 ---
 
 # Local State Build Channels and State Roots
 
 > **Status:** 🚧 In progress: the build channels, the checkout id and the
-> release refs exist (DBISO-M1, rollout step 1: no resolver reads the channel
-> yet); the state roots, test processes and the handshake refusal are
+> release refs exist (DBISO-M1, rollout step 1: no state-root resolver reads
+> the channel yet; a `release` build ignores `AH_DEV_MODE` when it resolves
+> paths); the state roots, test processes and the handshake refusal are
 > planned. Part of the DBISO initiative: the requirements, the
 > lineages and the store classes are in
 > [Local-State-Isolation.md](Local-State-Isolation.md); the milestones are
@@ -71,9 +72,22 @@ daemon paths in [`ah-server/src/paths.rs`](../crates/ah-server/src/paths.rs),
 the ACP socket in `ah-acp-bridge` and the Windows task-manager pipe name in
 `ah_core::task_manager_wire`, only when `AH_DEV_MODE=1` and the working
 directory is inside a git worktree: a run-time, cwd-dependent heuristic, which
-DBISO-AREQ2 rules out. The checkout id replaces it. `AH_DEV_MODE` keeps its
-other meanings (the FS-snapshots daemon's dev socket and `--unrestricted`
-gate).
+DBISO-AREQ2 rules out. The checkout id replaces it. Until then a `release`
+build ignores the suffix whatever its environment, so an installed `ah` run
+from a shell that loaded a dev environment uses the user's primary daemon and
+state; the suffix is for dev builds and explicit dev-build tests only.
+For the same reason a `release` build resolves the FS-snapshots daemon socket
+as if `AH_DEV_MODE` were unset, in the client and in every daemon it starts.
+`AH_DEV_MODE` keeps one other meaning in both channels: the FS-snapshots
+daemon's `--unrestricted` default, which applies only behind a per-user
+socket, never on the system-wide one a `release` build may now serve.
+
+Decisions of 2026-11-04
+([issue](../issues/2026-11-04-a-session-launched-inside-an-agent-harbor-dev-shell-is-recorded-by-a-stale-worktree-daemon.org)):
+`ai --ah-lite` sessions never use a dev shell's isolated daemon, only the
+user's primary daemon, which rollouts upgrade. Isolated daemons are for
+explicit dev-build tests; upgrading one that holds live sessions falls under
+the [Live-Upgrades](Live-Upgrades.md) policy.
 
 ### Release refs
 
@@ -224,6 +238,16 @@ and a private runtime directory (`AH_SOCKET_DIR`); where it lives is decided
 in DBISO-M2 (`ah-test-paths` is the candidate). If a launcher strips both
 variables anyway, the process is an ordinary build of its channel, and a dev
 build still never reaches release state, because the channel is compiled in.
+
+The REST port is a test-runner default, not a resolver rule. The
+`isolate-rest-port` setup script in `.config/nextest.toml` exports
+`AH_REST_PORT=0` to every test process, so a daemon that a test starts,
+directly or through a command that auto-starts one, binds a port assigned
+by the operating system. It does not probe the
+[REST port range](#state-roots) that every daemon on the host shares. A test
+about that probe removes the variable from the daemon it starts. A test
+that names a port with `--rest-port` removes it too, because `AH_REST_PORT`
+outranks the flag.
 
 ## State roots
 

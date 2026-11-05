@@ -19,7 +19,9 @@
 
 use ah_config_types::session_trust::SessionTrustClass;
 use ah_core::EventStoragePolicy;
-use ah_recorder::format::{EVENT_TAG_SESSION_INFO, RecAgentEvent, Record, session_event_kind_tag};
+use ah_recorder::format::{
+    EVENT_TAG_AGENT_MESSAGE, EVENT_TAG_SESSION_INFO, RecAgentEvent, Record, session_event_kind_tag,
+};
 use ah_recorder::reader::AhrReader;
 use ah_recorder::writer::{AhrWriter, WriterConfig, now_ns};
 use ah_rest_api_contract::SessionEvent;
@@ -1205,12 +1207,19 @@ pub fn visit_session_events(
     Ok(count)
 }
 
-/// Visit only session-info [`SessionEvent`] records in an AHR events file.
+/// Visit only session-info [`SessionEvent`] records in an AHR events file,
+/// and the session's `error` events.
 ///
 /// Session list/status surfaces only need lifecycle and orchestration metadata.
 /// Filtering by the binary event-kind tag before JSON deserialization avoids
 /// replaying large tool/log payloads when a directory contains many historic
 /// recordings. Full event replay should continue using [`visit_session_events`].
+///
+/// An `error` event is tagged as an agent message, among the payloads the tag
+/// filter exists to skip, but it is what a listed session's `failure_reason`
+/// comes from (`specs/REST-Service/API.md` § "List Sessions"), and a session
+/// has few of them. So an agent-message payload is decoded when it begins as
+/// an `error` event does ([`is_error_event_payload`]), and no other one is.
 pub fn visit_session_info_events(
     events_ahr_path: &Path,
     mut visit: impl FnMut(SessionEvent),
@@ -1233,7 +1242,9 @@ pub fn visit_session_info_events(
     let mut session_info_count = 0;
     let agent_event_count = reader
         .visit_agent_event_records(|_ts_ns, _event_idx, event_kind_tag, payload| {
-            if event_kind_tag != EVENT_TAG_SESSION_INFO {
+            if event_kind_tag != EVENT_TAG_SESSION_INFO
+                && !(event_kind_tag == EVENT_TAG_AGENT_MESSAGE && is_error_event_payload(payload))
+            {
                 return Ok(());
             }
             match serde_json::from_slice::<SessionEvent>(payload) {
@@ -1266,6 +1277,16 @@ pub fn visit_session_info_events(
     );
 
     Ok(agent_event_count)
+}
+
+/// Whether an AHR payload is, by its first bytes, a JSON `SessionEvent::Error`.
+///
+/// `SessionEvent` is internally tagged (`#[serde(tag = "type")]`), and serde
+/// writes the tag before the variant's fields, so every payload a writer
+/// serialized from an `error` event starts with exactly this prefix. A cheap
+/// pre-filter, not a decoder: the payload is still deserialized afterwards.
+fn is_error_event_payload(payload: &[u8]) -> bool {
+    payload.starts_with(br#"{"type":"error","#)
 }
 
 /// Count all agent-event records in an AHR events file without decoding their
@@ -1739,6 +1760,50 @@ mod tests {
         .unwrap();
         assert_eq!(count, 2);
         assert_eq!(statuses, vec![SessionStatus::Running]);
+    }
+
+    /// A listed session's `failure_reason` comes from its `error` events
+    /// (`specs/REST-Service/API.md` § "List Sessions"), which are tagged as
+    /// agent messages: the session-info visitor decodes them, and still no
+    /// other agent message (an error-level log included).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn session_info_visitor_also_yields_error_events() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("events.ahr");
+        let events = [
+            SessionEvent::status(SessionStatus::Running, 1),
+            SessionEvent::thought("thinking".into(), None, 2),
+            SessionEvent::log(
+                ah_rest_api_contract::SessionLogLevel::Error,
+                "stderr line".into(),
+                None,
+                3,
+            ),
+            SessionEvent::error("agent exited with status 1".into(), 4),
+            SessionEvent::status(SessionStatus::Failed, 5),
+        ];
+        let mut writer = AhrWriter::create(&path, WriterConfig::default()).unwrap();
+        for (index, event) in events.iter().enumerate() {
+            writer
+                .append_record(Record::AgentEvent(RecAgentEvent::new(
+                    now_ns(),
+                    index as u32,
+                    session_event_kind_tag(event),
+                    serde_json::to_vec(event).unwrap(),
+                )))
+                .unwrap();
+        }
+        writer.finalize().unwrap();
+
+        let mut visited = Vec::new();
+        let count = visit_session_info_events(&path, |event| visited.push(event)).unwrap();
+        assert_eq!(count, events.len());
+        assert_eq!(
+            visited,
+            vec![events[0].clone(), events[3].clone(), events[4].clone()],
+            "the visitor yields lifecycle events and error events, and no other agent message"
+        );
     }
 
     /// Fleet-Session-Archive.md §3: a re-import truncates an imported

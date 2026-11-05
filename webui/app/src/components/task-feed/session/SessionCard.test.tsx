@@ -179,6 +179,66 @@ describe('M7: Session Card Component Tests', () => {
     cleanup();
   });
 
+  describe('Fleet origin badge (Self-Hosted-Fleet M15)', () => {
+    it('shows a fleet session with its server and executor', () => {
+      const session = createSession({
+        id: 'fleet-1',
+        labels: { 'agentHarbor.server': 'hub', 'agentHarbor.executorId': 'exec-a' },
+      });
+      setupMocks({ sessions: [session] });
+
+      render(() => <SessionCard session={session} />);
+
+      const badge = screen.getByTestId('session-origin');
+      expect(badge.getAttribute('data-server')).toBe('hub');
+      expect(badge.getAttribute('data-executor')).toBe('exec-a');
+      expect(badge.textContent).toContain('hub');
+      expect(badge.textContent).toContain('exec-a');
+    });
+
+    it('titles a direct session by its agent and host, and shows the host', () => {
+      // A session another machine registered with the hub (`ai --ah-lite`):
+      // the hub learns its agent, host, times and status, never its prompt.
+      const session = createSession({
+        id: 'direct-1',
+        prompt: '',
+        vcs: {} as Session['vcs'],
+        agent: { type: 'Claude', version: '2.1.312' },
+        workspace: { snapshotProvider: '', mountPath: '', host: 'nixos-ci-bare-002' },
+      });
+      setupMocks({ sessions: [session] });
+
+      render(() => <SessionCard session={session} />);
+
+      expect(screen.getByTestId('task-title-link').textContent).toBe('Claude on nixos-ci-bare-002');
+      expect(screen.getByTestId('session-host').textContent).toContain('nixos-ci-bare-002');
+    });
+
+    it("titles a direct session by the operator's description when it has one", () => {
+      const session = createSession({
+        id: 'direct-2',
+        prompt: '',
+        description: 'fleet upgrade',
+        agent: { type: 'Claude', version: '2.1.312' },
+        workspace: { snapshotProvider: '', mountPath: '', host: 'm4' },
+      });
+      setupMocks({ sessions: [session] });
+
+      render(() => <SessionCard session={session} />);
+
+      expect(screen.getByTestId('task-title-link').textContent).toBe('fleet upgrade');
+    });
+
+    it('shows no origin badge for a session of this machine', () => {
+      const session = createSession();
+      setupMocks({ sessions: [session] });
+
+      render(() => <SessionCard session={session} />);
+
+      expect(screen.queryByTestId('session-origin')).toBeNull();
+    });
+  });
+
   describe('Layout Tests', () => {
     it('test_session_card_merged_compact_layout', () => {
       // Verifies merged sessions use 2-line compact layout (with 🔀 icon)

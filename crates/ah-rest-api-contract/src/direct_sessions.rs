@@ -31,6 +31,28 @@ pub const DAEMON_CHANNEL_PATH: &str = "/daemon-channel";
 /// The SSE event name of every reverse-stream request.
 pub const DAEMON_CHANNEL_REQUEST_EVENT: &str = "request";
 
+/// The SSE event name of the first event of every reverse stream: which hub
+/// process the stream reached ([`DaemonChannelHello`]).
+pub const DAEMON_CHANNEL_HELLO_EVENT: &str = "hello";
+
+/// The data of the [`DAEMON_CHANNEL_HELLO_EVENT`] a hub sends first on every
+/// reverse stream.
+///
+/// A hub keeps one reverse stream per machine. A daemon whose catalog reaches
+/// one hub by two addresses (a LAN name and a VPN address) cannot tell from
+/// the URLs that they are one hub; `hub_id` tells it, so it holds one stream
+/// instead of two that evict each other.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonChannelHello {
+    /// Names the hub process for as long as it runs: every stream that reaches
+    /// it carries the same id.
+    pub hub_id: String,
+    /// This stream's generation for the machine; a newer stream of the
+    /// machine has a larger one.
+    pub generation: u64,
+}
+
 /// The content type of a daemon's attach answer: one length-prefixed JSON
 /// `AttachOk`/`AttachErr`, then follower-protocol frames.
 pub const DAEMON_ATTACH_STREAM_CONTENT_TYPE: &str = "application/vnd.ah.attach-stream";
@@ -43,6 +65,187 @@ pub const MAX_DIRECT_AGENT_DETAIL_LEN: usize = 128;
 pub const MAX_DIRECT_HOST_LEN: usize = 253;
 /// The longest session description, in characters.
 pub const MAX_SESSION_DESCRIPTION_CHARS: usize = 200;
+/// The longest daemon version or instance a registration may carry, in bytes.
+pub const MAX_DAEMON_DETAIL_LEN: usize = 128;
+/// The shortest and longest daemon commit a registration may carry, in
+/// hexadecimal characters: an abbreviated git object name to a full SHA-256.
+pub const DAEMON_COMMIT_LEN: std::ops::RangeInclusive<usize> = 7..=64;
+/// The instance of the user's primary daemon.
+pub const DAEMON_INSTANCE_PRIMARY: &str = "primary";
+/// The instance of a daemon whose state `AH_HOME` or `AH_SOCKET_DIR` sets
+/// apart from the primary daemon's, without a worktree suffix.
+pub const DAEMON_INSTANCE_ISOLATED: &str = "isolated";
+
+/// The daemon that registers a session (`specs/Fleet-Observability.md` D6,
+/// operator decision of 2026-11-04): which build records the session, and
+/// whether it is the machine's primary daemon. A server shows it in the
+/// session's `origin`, so a session recorded by an old or isolated daemon is
+/// told apart from the server. Each field is sent only when the daemon knows
+/// a value the server accepts ([`Self::sanitized`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DirectSessionDaemon {
+    /// What `ah --version` prints for the daemon's binary.
+    #[serde(
+        rename = "daemonVersion",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub version: Option<String>,
+    /// The commit the daemon's binary was built from, when the build embeds
+    /// one: lowercase hexadecimal.
+    #[serde(
+        rename = "daemonCommit",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub commit: Option<String>,
+    /// [`DAEMON_INSTANCE_PRIMARY`], [`DAEMON_INSTANCE_ISOLATED`], or the
+    /// worktree suffix of a daemon a dev shell started ([`daemon_instance`]).
+    #[serde(
+        rename = "daemonInstance",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub instance: Option<String>,
+}
+
+impl DirectSessionDaemon {
+    /// Whether the daemon named nothing: a daemon that predates these fields.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.version.is_none() && self.commit.is_none() && self.instance.is_none()
+    }
+
+    /// Why a server refuses these fields, if it does: the first that breaks
+    /// its rule.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.version.as_deref().is_some_and(|version| !valid_daemon_version(version)) {
+            return Err(format!(
+                "daemonVersion must be 1-{MAX_DAEMON_DETAIL_LEN} ASCII letters, digits, '.', '+', '-' or '_'"
+            ));
+        }
+        if self.commit.as_deref().is_some_and(|commit| !valid_daemon_commit(commit)) {
+            return Err(format!(
+                "daemonCommit must be {}-{} lowercase hexadecimal characters",
+                DAEMON_COMMIT_LEN.start(),
+                DAEMON_COMMIT_LEN.end()
+            ));
+        }
+        if self
+            .instance
+            .as_deref()
+            .is_some_and(|instance| !valid_daemon_instance(instance))
+        {
+            return Err(format!(
+                "daemonInstance must be 1-{MAX_DAEMON_DETAIL_LEN} ASCII letters, digits, '-', '_' \
+                 or '.'"
+            ));
+        }
+        Ok(())
+    }
+
+    /// These fields as a daemon sends them: a value that would not pass
+    /// [`Self::validate`] is dropped, and a commit is lower-cased.
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        Self {
+            version: self
+                .version
+                .map(|version| version.trim().to_string())
+                .filter(|version| valid_daemon_version(version)),
+            commit: self
+                .commit
+                .map(|commit| commit.trim().to_ascii_lowercase())
+                .filter(|commit| valid_daemon_commit(commit)),
+            instance: self.instance.filter(|instance| valid_daemon_instance(instance)),
+        }
+    }
+}
+
+/// Whether `version` is a daemon version a registration may carry: 1 to
+/// [`MAX_DAEMON_DETAIL_LEN`] ASCII letters, digits, `.`, `+`, `-` and `_` —
+/// what `ah --version` prints (`0.6.16-dev+<sha>.<branch>`), and nothing a
+/// log line could take for another field.
+#[must_use]
+pub fn valid_daemon_version(version: &str) -> bool {
+    !version.is_empty()
+        && version.len() <= MAX_DAEMON_DETAIL_LEN
+        && version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-' | '_'))
+}
+
+/// The version a daemon names itself by: `ah --version`'s string
+/// (`0.6.16-dev+<sha>.<branch>`, the branch name included) with every
+/// character a registration may not carry sent as `-`, cut to
+/// [`MAX_DAEMON_DETAIL_LEN`] from its start, where the version number is.
+/// An odd branch name thus costs a character, never the whole version.
+#[must_use]
+pub fn daemon_version(version: &str) -> String {
+    version
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(MAX_DAEMON_DETAIL_LEN)
+        .collect()
+}
+
+/// Whether `commit` is a daemon commit a registration may carry:
+/// [`DAEMON_COMMIT_LEN`] lowercase hexadecimal characters.
+#[must_use]
+pub fn valid_daemon_commit(commit: &str) -> bool {
+    DAEMON_COMMIT_LEN.contains(&commit.len())
+        && commit.chars().all(|c| c.is_ascii_digit() || matches!(c, 'a'..='f'))
+}
+
+/// Whether `instance` is a daemon instance a registration may carry: 1 to
+/// [`MAX_DAEMON_DETAIL_LEN`] ASCII letters, digits, `-`, `_` and `.`, so it
+/// is never a path and never forges a log line.
+#[must_use]
+pub fn valid_daemon_instance(instance: &str) -> bool {
+    !instance.is_empty()
+        && instance.len() <= MAX_DAEMON_DETAIL_LEN
+        && instance
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// The instance a daemon names itself by: the worktree suffix a dev shell
+/// gives it (`<dirname>-<hash>`,
+/// `ah_domain_types::workspace::workspace_identifier`) when it has one,
+/// otherwise [`DAEMON_INSTANCE_ISOLATED`] when `isolated`, otherwise
+/// [`DAEMON_INSTANCE_PRIMARY`].
+///
+/// A character of the suffix a registration may not carry is sent as `_`,
+/// and an over-long suffix keeps its end, where the hash that tells checkouts
+/// apart is. The suffix holds a directory name, never a path.
+#[must_use]
+pub fn daemon_instance(worktree_suffix: Option<&str>, isolated: bool) -> String {
+    match worktree_suffix.filter(|suffix| !suffix.is_empty()) {
+        Some(suffix) => {
+            let safe: Vec<char> = suffix
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let start = safe.len().saturating_sub(MAX_DAEMON_DETAIL_LEN);
+            safe[start..].iter().collect()
+        }
+        None if isolated => DAEMON_INSTANCE_ISOLATED.to_string(),
+        None => DAEMON_INSTANCE_PRIMARY.to_string(),
+    }
+}
 
 /// The body of `PUT /api/v1/sessions/{id}/direct`.
 ///
@@ -78,6 +281,10 @@ pub struct DirectSessionRegistration {
     /// Set once `status` is terminal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<DateTime<Utc>>,
+    /// The daemon that sends this registration (`daemonVersion`,
+    /// `daemonCommit`, `daemonInstance`, inline).
+    #[serde(flatten)]
+    pub daemon: DirectSessionDaemon,
 }
 
 impl DirectSessionRegistration {
@@ -93,6 +300,7 @@ impl DirectSessionRegistration {
             status,
             started_at: None,
             ended_at: None,
+            daemon: DirectSessionDaemon::default(),
         }
     }
 
@@ -128,7 +336,7 @@ impl DirectSessionRegistration {
                 ));
             }
         }
-        Ok(())
+        self.daemon.validate()
     }
 
     /// This registration as a daemon sends it: every optional field that
@@ -154,6 +362,7 @@ impl DirectSessionRegistration {
             .filter(|host| valid_host_name(host));
         self.description =
             self.description.and_then(|text| normalize_session_description(&text).ok());
+        self.daemon = self.daemon.sanitized();
         self
     }
 
@@ -167,6 +376,7 @@ impl DirectSessionRegistration {
             model: self.model.clone(),
             host: self.host.clone(),
             description: self.description.clone(),
+            daemon: self.daemon.clone(),
         }
     }
 }
@@ -179,6 +389,7 @@ pub struct DirectSessionIdentity {
     pub model: Option<String>,
     pub host: Option<String>,
     pub description: Option<String>,
+    pub daemon: DirectSessionDaemon,
 }
 
 /// Whether `agent` is an agent name a registration may carry.
@@ -490,6 +701,221 @@ mod tests {
             ..identified()
         };
         assert_eq!(longest.validate(), Ok(()), "{}", hint(&log));
+    }
+
+    fn daemon_named() -> DirectSessionDaemon {
+        DirectSessionDaemon {
+            version: Some("0.6.16".to_string()),
+            commit: Some("3c6591578f8a0e2b9d1c4f7a6e5b3d2c1a0f9e8d".to_string()),
+            instance: Some(DAEMON_INSTANCE_PRIMARY.to_string()),
+        }
+    }
+
+    /// The daemon that registers a session is named under the spec's wire
+    /// names, beside the identity, and a daemon that predates them still
+    /// registers (Fleet-Observability.md D6).
+    #[test]
+    fn direct_registration_names_the_daemon_that_sends_it() {
+        let log = write_test_log(
+            "direct-registration-daemon",
+            "verifies daemonVersion, daemonCommit and daemonInstance serialize flat in the \
+             registration, are absent when unknown, and read back\n",
+        );
+        let sent = DirectSessionRegistration {
+            daemon: daemon_named(),
+            ..identified()
+        };
+        let json = serde_json::to_value(&sent).expect("serialize");
+        assert_eq!(json["daemonVersion"], "0.6.16", "{json}; {}", hint(&log));
+        assert_eq!(
+            json["daemonCommit"],
+            "3c6591578f8a0e2b9d1c4f7a6e5b3d2c1a0f9e8d",
+            "{json}; {}",
+            hint(&log)
+        );
+        assert_eq!(json["daemonInstance"], "primary", "{json}; {}", hint(&log));
+        let read: DirectSessionRegistration =
+            serde_json::from_value(json.clone()).expect("read back");
+        assert_eq!(read, sent, "{}", hint(&log));
+        // A daemon that names none of them sends none of them.
+        let old: DirectSessionRegistration =
+            serde_json::from_value(serde_json::json!({"status": "running"})).expect("read");
+        assert_eq!(old.daemon, DirectSessionDaemon::default(), "{}", hint(&log));
+        assert!(old.daemon.is_empty(), "{}", hint(&log));
+        assert_eq!(
+            serde_json::to_value(DirectSessionRegistration::bare(SessionStatus::Running))
+                .expect("serialize"),
+            serde_json::json!({"status": "running"}),
+            "{}",
+            hint(&log)
+        );
+        // A different daemon is a different identity: the session is
+        // registered again when its daemon changes.
+        assert_ne!(sent.identity(), identified().identity(), "{}", hint(&log));
+    }
+
+    /// What breaks a daemon field's rule is dropped by the daemon and
+    /// refused by the server, naming the field.
+    #[test]
+    fn direct_registration_daemon_fields_are_bounded() {
+        let log = write_test_log(
+            "direct-registration-daemon-bounded",
+            "verifies invalid daemon version, commit and instance values are dropped by \
+             sanitized() and refused by validate()\n",
+        );
+        let cases = [
+            (
+                DirectSessionDaemon {
+                    version: Some("0.6\u{7}".into()),
+                    ..daemon_named()
+                },
+                "daemonVersion",
+            ),
+            (
+                DirectSessionDaemon {
+                    version: Some("0.6.16 status=failed".into()),
+                    ..daemon_named()
+                },
+                "daemonVersion",
+            ),
+            (
+                DirectSessionDaemon {
+                    commit: Some("abc12".into()),
+                    ..daemon_named()
+                },
+                "daemonCommit",
+            ),
+            (
+                DirectSessionDaemon {
+                    commit: Some("g".repeat(40)),
+                    ..daemon_named()
+                },
+                "daemonCommit",
+            ),
+            (
+                DirectSessionDaemon {
+                    commit: Some("a".repeat(65)),
+                    ..daemon_named()
+                },
+                "daemonCommit",
+            ),
+            (
+                DirectSessionDaemon {
+                    instance: Some("/home/me/agent-harbor".into()),
+                    ..daemon_named()
+                },
+                "daemonInstance",
+            ),
+            (
+                DirectSessionDaemon {
+                    instance: Some("x".repeat(MAX_DAEMON_DETAIL_LEN + 1)),
+                    ..daemon_named()
+                },
+                "daemonInstance",
+            ),
+        ];
+        for (daemon, field) in cases {
+            let registration = DirectSessionRegistration {
+                daemon: daemon.clone(),
+                ..identified()
+            };
+            let refused = registration.validate().expect_err(field);
+            assert!(refused.starts_with(field), "{refused}; {}", hint(&log));
+            let sanitized = registration.sanitized();
+            assert_eq!(sanitized.validate(), Ok(()), "{field}; {}", hint(&log));
+            let kept = sanitized.daemon;
+            let dropped = match field {
+                "daemonVersion" => kept.version.is_none(),
+                "daemonCommit" => kept.commit.is_none(),
+                _ => kept.instance.is_none(),
+            };
+            assert!(dropped, "{field} kept as {kept:?}; {}", hint(&log));
+        }
+        // An upper-case commit is the same commit.
+        let upper = DirectSessionRegistration {
+            daemon: DirectSessionDaemon {
+                commit: Some("3C6591578F".into()),
+                ..daemon_named()
+            },
+            ..identified()
+        }
+        .sanitized();
+        assert_eq!(
+            upper.daemon.commit.as_deref(),
+            Some("3c6591578f"),
+            "{}",
+            hint(&log)
+        );
+        let named = DirectSessionRegistration {
+            daemon: daemon_named(),
+            ..identified()
+        };
+        assert_eq!(named.validate(), Ok(()), "{}", hint(&log));
+        assert_eq!(named.clone().sanitized(), named, "{}", hint(&log));
+    }
+
+    /// The instance names the primary daemon, an isolated one, or the
+    /// worktree suffix of a dev shell's daemon, which never carries a path
+    /// separator or a character the server would refuse.
+    /// A version with a character a registration may not carry keeps the
+    /// rest of itself rather than being dropped.
+    #[test]
+    fn a_daemon_version_keeps_what_a_registration_can_carry() {
+        assert_eq!(daemon_version("0.6.16"), "0.6.16");
+        assert_eq!(
+            daemon_version("0.6.16-dev+3c6591578f.fix#12@home"),
+            "0.6.16-dev+3c6591578f.fix-12-home"
+        );
+        let long = daemon_version(&format!("0.6.16-dev+{}", "b".repeat(300)));
+        assert_eq!(long.len(), MAX_DAEMON_DETAIL_LEN);
+        assert!(long.starts_with("0.6.16-dev+"), "{long}");
+        assert!(valid_daemon_version(&long), "{long}");
+    }
+
+    #[test]
+    fn a_daemon_instance_is_primary_isolated_or_its_worktree_suffix() {
+        let log = write_test_log(
+            "daemon-instance",
+            "verifies daemon_instance() for the primary daemon, an isolated one and worktree \
+             suffixes, including unusual directory names and over-long ones\n",
+        );
+        assert_eq!(daemon_instance(None, false), "primary", "{}", hint(&log));
+        assert_eq!(daemon_instance(None, true), "isolated", "{}", hint(&log));
+        assert_eq!(
+            daemon_instance(Some("agent-harbor-db613607"), true),
+            "agent-harbor-db613607",
+            "{}",
+            hint(&log)
+        );
+        assert_eq!(
+            daemon_instance(Some("my wörk tree-5a3c"), true),
+            "my_w_rk_tree-5a3c",
+            "{}",
+            hint(&log)
+        );
+        let long = format!("{}-583df8bb", "d".repeat(300));
+        let instance = daemon_instance(Some(&long), true);
+        assert!(
+            instance.len() <= MAX_DAEMON_DETAIL_LEN,
+            "{instance}; {}",
+            hint(&log)
+        );
+        assert!(
+            instance.ends_with("-583df8bb"),
+            "{instance}; {}",
+            hint(&log)
+        );
+        for instance in [
+            daemon_instance(None, false),
+            daemon_instance(Some("my wörk tree-5a3c"), true),
+            instance,
+        ] {
+            assert!(
+                valid_daemon_instance(&instance),
+                "{instance}; {}",
+                hint(&log)
+            );
+        }
     }
 
     #[test]

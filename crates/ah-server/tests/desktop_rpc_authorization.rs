@@ -812,3 +812,408 @@ fn the_fake_backend_reports_the_grants_it_was_given() {
     assert_eq!(snapshot.screen_recording, GrantState::Denied);
     assert_eq!(Grant::Accessibility.as_str(), "accessibility");
 }
+
+// ---------------------------------------------------------------------------
+// GA8: the grant prompt the health fix raises, through the daemon
+// ---------------------------------------------------------------------------
+
+/// The user's client asks the daemon to raise the prompt. The request is made
+/// by the daemon's own process (the OS attributes the grant to Agent Harbor),
+/// and a grant given by the answer is reported as `already-granted` next time.
+#[tokio::test(flavor = "multi_thread")]
+async fn grant_prompt_is_raised_by_the_daemon_for_the_users_client() {
+    let backend = FakeBackend::with_grants(GrantState::Denied, GrantState::Granted);
+    backend.grant_on_prompt(Grant::Accessibility);
+    let daemon = Daemon::with_backend(backend.clone(), true);
+    with_socket(Some(daemon.service.clone()), true, |socket| async move {
+        let mut stream = connect(&socket).await;
+        let first = ah_server::rpc::client::desktop_request_grant_on_stream(
+            &mut stream,
+            1,
+            "accessibility",
+        )
+        .await
+        .expect("the daemon answers the grant prompt request");
+        assert!(first.ok, "{first:?}");
+        assert_eq!(String::from_utf8_lossy(&first.outcome), "prompt-raised");
+
+        let second = ah_server::rpc::client::desktop_request_grant_on_stream(
+            &mut stream,
+            2,
+            "accessibility",
+        )
+        .await
+        .expect("the daemon answers again");
+        assert_eq!(String::from_utf8_lossy(&second.outcome), "already-granted");
+    })
+    .await;
+    let requests = backend.grant_requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert!(
+        requests.iter().all(|r| r.caller_pid == std::process::id()),
+        "the OS prompt must be raised by the daemon's process: {requests:?}"
+    );
+}
+
+/// A second request while the grant is still missing does not raise a second
+/// dialog: the answer is `os-suppressed`, which the health fix turns into a
+/// System Settings pane.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_request_for_a_still_missing_grant_is_os_suppressed() {
+    let backend = FakeBackend::with_grants(GrantState::Denied, GrantState::Denied);
+    let daemon = Daemon::with_backend(backend, true);
+    with_socket(Some(daemon.service.clone()), true, |socket| async move {
+        let mut stream = connect(&socket).await;
+        let first = ah_server::rpc::client::desktop_request_grant_on_stream(
+            &mut stream,
+            1,
+            "screen-recording",
+        )
+        .await
+        .expect("answer");
+        assert_eq!(String::from_utf8_lossy(&first.outcome), "prompt-raised");
+        let second = ah_server::rpc::client::desktop_request_grant_on_stream(
+            &mut stream,
+            2,
+            "screen-recording",
+        )
+        .await
+        .expect("answer");
+        assert_eq!(String::from_utf8_lossy(&second.outcome), "os-suppressed");
+    })
+    .await;
+}
+
+/// A sandboxed caller (an agent) cannot make the daemon raise a prompt, and
+/// an unknown grant name is refused. Neither reaches the backend.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sandboxed_caller_cannot_raise_a_grant_prompt() {
+    let backend = FakeBackend::with_grants(GrantState::Denied, GrantState::Denied);
+    let daemon = Daemon::with_backend(backend.clone(), true);
+    with_socket(Some(daemon.service.clone()), true, |socket| async move {
+        let reply = sandboxed::request(
+            &socket,
+            ControlRequest::DesktopRequestGrant(
+                ah_core::control_plane_wire::DesktopRequestGrantRequest {
+                    request_id: 4,
+                    grant: b"accessibility".to_vec(),
+                },
+            ),
+        )
+        .await;
+        match reply {
+            ControlResponse::DesktopRequestGrant(r) => assert!(!r.ok, "{r:?}"),
+            other => panic!("unexpected reply {other:?}"),
+        }
+    })
+    .await;
+    assert!(backend.grant_requests().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_grant_name_is_refused_without_a_prompt() {
+    let backend = FakeBackend::with_grants(GrantState::Denied, GrantState::Denied);
+    let daemon = Daemon::with_backend(backend.clone(), true);
+    with_socket(Some(daemon.service.clone()), true, |socket| async move {
+        let mut stream = connect(&socket).await;
+        let reply =
+            ah_server::rpc::client::desktop_request_grant_on_stream(&mut stream, 1, "terminal")
+                .await
+                .expect("answer");
+        assert!(!reply.ok, "{reply:?}");
+    })
+    .await;
+    assert!(backend.grant_requests().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// GA7 (second slice): the observation and capture classes
+// ---------------------------------------------------------------------------
+//
+// The accessibility-tree and window verbs (class `observe`), and the screenshot
+// and recording verbs (class `capture`), are authorized by the same path as the
+// input verbs: the same caller classification, consent, per-session capability,
+// rate limit, kill switch and audit. Each row checks one rule of the class
+// table (`ah_core::desktop_input::capability_admits`) over the real socket.
+
+mod observation_and_capture {
+    use super::*;
+    use ah_core::desktop_input::{CAPABILITY_CAPTURE, CAPABILITY_OBSERVE, TreeVerb};
+
+    fn tree() -> DesktopOp {
+        DesktopOp::Tree {
+            verb: TreeVerb::Tree,
+            target: ah_core::desktop_input::Target {
+                session: None,
+                force_new: false,
+                endpoint: "http://127.0.0.1:4723".to_string(),
+            },
+            app: None,
+            max_depth: 4,
+        }
+    }
+
+    fn screenshot() -> DesktopOp {
+        DesktopOp::Screenshot {
+            region: None,
+            output: Some("/invented/capture/shot.png".to_string()),
+        }
+    }
+
+    /// Mint one capability for `session` and return its token.
+    async fn mint_for(socket: &Path, session: &str, verbs: &[&str]) -> String {
+        let mut user = connect(socket).await;
+        mint(&mut user, session, verbs, 60).await
+    }
+
+    /// `observe` admits the tree; it does not admit pixels or input.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_observe_capability_admits_the_tree_and_refuses_capture_and_input() {
+        let daemon = Daemon::granted(true);
+        let backend = daemon.backend.clone();
+        with_socket(Some(daemon.service.clone()), true, |socket| async move {
+            let token = mint_for(&socket, "ses-obs", &[CAPABILITY_OBSERVE]).await;
+
+            let reply = sandboxed::desktop(&socket, "ses-obs", &token, &tree()).await;
+            assert!(reply.ok, "{reply:?}");
+
+            let reply = sandboxed::desktop(&socket, "ses-obs", &token, &screenshot()).await;
+            assert_eq!(code_of(&reply), CODE_NOT_AUTHORIZED, "{reply:?}");
+
+            let reply = sandboxed::desktop(&socket, "ses-obs", &token, &click(1.0, 1.0)).await;
+            assert_eq!(code_of(&reply), CODE_NOT_AUTHORIZED, "{reply:?}");
+
+            let performed: Vec<&str> = backend.calls().iter().map(|c| c.op.verb()).collect();
+            assert_eq!(performed, ["tree"], "only the tree was performed");
+        })
+        .await;
+    }
+
+    /// `capture` admits the screenshot; it does not admit the tree.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_capture_capability_admits_the_screenshot_and_refuses_the_tree() {
+        let daemon = Daemon::granted(true);
+        let backend = daemon.backend.clone();
+        with_socket(Some(daemon.service.clone()), true, |socket| async move {
+            let token = mint_for(&socket, "ses-cap", &[CAPABILITY_CAPTURE]).await;
+
+            let reply = sandboxed::desktop(&socket, "ses-cap", &token, &screenshot()).await;
+            assert!(reply.ok, "{reply:?}");
+
+            let reply = sandboxed::desktop(&socket, "ses-cap", &token, &tree()).await;
+            assert_eq!(code_of(&reply), CODE_NOT_AUTHORIZED, "{reply:?}");
+            assert_eq!(backend.calls().len(), 1);
+        })
+        .await;
+    }
+
+    /// The approved umbrella `read` admits both read classes, not input.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_read_umbrella_admits_observation_and_capture_but_not_input() {
+        let daemon = Daemon::granted(true);
+        with_socket(Some(daemon.service.clone()), true, |socket| async move {
+            let token = mint_for(&socket, "ses-read2", &["read"]).await;
+            let tree_reply = sandboxed::desktop(&socket, "ses-read2", &token, &tree()).await;
+            assert!(tree_reply.ok, "{tree_reply:?}");
+            let shot_reply = sandboxed::desktop(&socket, "ses-read2", &token, &screenshot()).await;
+            assert!(shot_reply.ok, "{shot_reply:?}");
+            let input_reply =
+                sandboxed::desktop(&socket, "ses-read2", &token, &click(1.0, 1.0)).await;
+            assert_eq!(
+                code_of(&input_reply),
+                CODE_NOT_AUTHORIZED,
+                "{input_reply:?}"
+            );
+        })
+        .await;
+    }
+
+    /// `input` contains the observation and capture classes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_input_capability_admits_observation_capture_and_input() {
+        let daemon = Daemon::granted(true);
+        with_socket(Some(daemon.service.clone()), true, |socket| async move {
+            let token = mint_for(&socket, "ses-inp", &["input"]).await;
+            for op in [tree(), screenshot(), click(1.0, 1.0)] {
+                let reply = sandboxed::desktop(&socket, "ses-inp", &token, &op).await;
+                assert!(reply.ok, "{}: {reply:?}", op.verb());
+            }
+        })
+        .await;
+    }
+
+    /// A verb name outside the vocabulary is refused at the mint, not later.
+    #[test]
+    fn an_unknown_capability_verb_is_refused_at_the_mint() {
+        let daemon = Daemon::granted(true);
+        let refused = daemon.service.mint_capability(ah_server::desktop_input::CapabilitySpec {
+            session_id: "ses-bad".to_string(),
+            agent: "invented-agent".to_string(),
+            verbs: vec!["teleport".to_string()],
+            apps: Vec::new(),
+            ttl: Duration::from_secs(60),
+        });
+        assert!(refused.is_err(), "{refused:?}");
+    }
+
+    /// An app-scoped observe capability reads only the named application's
+    /// tree. A tree read that names no application is not inside the scope.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_app_scoped_observe_capability_refuses_an_unnamed_tree() {
+        let daemon = Daemon::granted(true);
+        let backend = daemon.backend.clone();
+        with_socket(Some(daemon.service.clone()), true, |socket| async move {
+            let mut user = connect(&socket).await;
+            let token = ah_server::rpc::client::mint_desktop_capability_on_stream(
+                &mut user,
+                "ses-scope",
+                "invented-agent",
+                &[CAPABILITY_OBSERVE],
+                &["Notes".to_string()],
+                60,
+            )
+            .await
+            .expect("the user mints a scoped capability");
+
+            let reply = sandboxed::desktop(&socket, "ses-scope", &token, &tree()).await;
+            assert_eq!(code_of(&reply), CODE_NOT_AUTHORIZED, "{reply:?}");
+            assert!(backend.calls().is_empty());
+
+            let named = DesktopOp::Tree {
+                verb: TreeVerb::Find,
+                target: ah_core::desktop_input::Target {
+                    session: None,
+                    force_new: false,
+                    endpoint: "http://127.0.0.1:4723".to_string(),
+                },
+                app: Some("Notes".to_string()),
+                max_depth: 4,
+            };
+            let reply = sandboxed::desktop(&socket, "ses-scope", &token, &named).await;
+            assert!(reply.ok, "{reply:?}");
+        })
+        .await;
+    }
+
+    /// Observation and capture spend the same per-session budget as input: the
+    /// burst is shared, so reads cannot be used to bypass the input limit.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn observation_spends_the_per_session_budget() {
+        let daemon = Daemon::granted(true);
+        with_socket(Some(daemon.service.clone()), true, |socket| async move {
+            let mut user = connect(&socket).await;
+            for _ in 0..50 {
+                let reply = user_desktop(&mut user, "ses-budget", "", &tree()).await;
+                assert!(reply.ok, "{reply:?}");
+            }
+            let reply = user_desktop(&mut user, "ses-budget", "", &screenshot()).await;
+            assert_eq!(code_of(&reply), CODE_RATE_LIMITED, "{reply:?}");
+        })
+        .await;
+    }
+
+    /// `stop-all` refuses observation and capture as it refuses input.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_all_refuses_observation_and_capture_until_resume() {
+        let daemon = Daemon::granted(true);
+        let backend = daemon.backend.clone();
+        with_socket(Some(daemon.service.clone()), true, |socket| async move {
+            let mut user = connect(&socket).await;
+            let stopped = user_desktop(&mut user, "ses-kill2", "", &DesktopOp::StopAll).await;
+            assert!(stopped.ok, "{stopped:?}");
+            let reply = user_desktop(&mut user, "ses-kill2", "", &tree()).await;
+            assert_eq!(code_of(&reply), CODE_KILL_SWITCH, "{reply:?}");
+            let reply = user_desktop(&mut user, "ses-kill2", "", &screenshot()).await;
+            assert_eq!(code_of(&reply), CODE_KILL_SWITCH, "{reply:?}");
+            assert!(backend.calls().is_empty());
+        })
+        .await;
+    }
+
+    /// A capture with Screen Recording not granted is `grant-missing` naming
+    /// Screen Recording, not Accessibility.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_capture_without_screen_recording_names_that_grant() {
+        let backend = FakeBackend::with_grants(GrantState::Granted, GrantState::Denied);
+        let daemon = Daemon::with_backend(backend.clone(), true);
+        with_socket(Some(daemon.service.clone()), true, |socket| async move {
+            let mut user = connect(&socket).await;
+            let reply = user_desktop(&mut user, "ses-sr", "", &screenshot()).await;
+            assert_eq!(code_of(&reply), CODE_GRANT_MISSING, "{reply:?}");
+            assert_eq!(String::from_utf8_lossy(&reply.grant), "screen-recording");
+            assert!(backend.calls().is_empty());
+        })
+        .await;
+    }
+
+    /// The tree a read returns travels back as the reply's data, not as text.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_read_returns_its_data_in_the_reply() {
+        let backend = FakeBackend::granted();
+        backend.set_output(
+            "tree",
+            serde_json::json!({"role": "window", "name": "Invented"}),
+        );
+        let daemon = Daemon::with_backend(backend, true);
+        with_socket(Some(daemon.service.clone()), true, |socket| async move {
+            let mut user = connect(&socket).await;
+            let reply = user_desktop(&mut user, "ses-data", "", &tree()).await;
+            assert!(reply.ok, "{reply:?}");
+            let data: serde_json::Value =
+                serde_json::from_slice(&reply.result_json).expect("the reply carries JSON");
+            assert_eq!(data["name"], "Invented");
+        })
+        .await;
+    }
+
+    /// An action's value is text for the audit: only its length is recorded.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_action_value_is_audited_by_length_only() {
+        let daemon = Daemon::granted(true);
+        let audit = daemon.audit.clone();
+        let value = "invented-value-42";
+        with_socket(Some(daemon.service.clone()), true, |socket| async move {
+            let mut user = connect(&socket).await;
+            let op = DesktopOp::Action {
+                target: ah_core::desktop_input::Target {
+                    session: None,
+                    force_new: false,
+                    endpoint: "http://127.0.0.1:4723".to_string(),
+                },
+                app: Some("Notes".to_string()),
+                path: "0/2".to_string(),
+                action: "set_value".to_string(),
+                value: Some(value.to_string()),
+            };
+            let reply = user_desktop(&mut user, "ses-act", "", &op).await;
+            assert!(reply.ok, "{reply:?}");
+        })
+        .await;
+        let events = audit.events();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].verb, "action");
+        assert_eq!(events[0].text_len, Some(value.chars().count()));
+        assert!(
+            !format!("{events:?}").contains(value),
+            "the value is never logged"
+        );
+    }
+
+    /// The first observation an agent makes asks the user, as the first input
+    /// does, and the answer is remembered for that session only.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_observation_asks_for_consent_once_per_session() {
+        let daemon = Daemon::granted(true);
+        let consent = daemon.consent.clone();
+        with_socket(Some(daemon.service.clone()), true, |socket| async move {
+            let token = mint_for(&socket, "ses-consent-obs", &[CAPABILITY_OBSERVE]).await;
+            for _ in 0..2 {
+                let reply = sandboxed::desktop(&socket, "ses-consent-obs", &token, &tree()).await;
+                assert!(reply.ok, "{reply:?}");
+            }
+        })
+        .await;
+        assert_eq!(consent.requests().len(), 1, "one question per session");
+    }
+}

@@ -4,7 +4,8 @@
  */
 
 /**
- * Real `ah` processes for the Self-Hosted-Fleet M14 browser tests.
+ * Real `ah` processes for the Self-Hosted-Fleet M14 and M15 browser tests
+ * (`shf-m15/` imports this file).
  *
  * The same shapes as the Rust harnesses (`crates/ah-cli/tests/common/
  * oss_hub_harness.rs`, `workstation_harness.rs`), driven from the spec so the
@@ -22,7 +23,7 @@
  *   is `ah webui --login-url`.
  *
  * Every process writes into the test's log directory
- * (`target/test-logs/webui-e2e/shf-m14/`); a failure names the log and its
+ * (`target/test-logs/webui-e2e/<suite>/`); a failure names the log and its
  * size. Only processes this harness started are ever signalled, by PID.
  */
 
@@ -57,8 +58,8 @@ export class TestLog {
   readonly dir: string;
   readonly path: string;
 
-  constructor(testName: string) {
-    this.dir = path.join(REPO_ROOT, 'target', 'test-logs', 'webui-e2e', 'shf-m14');
+  constructor(testName: string, suite = 'shf-m14') {
+    this.dir = path.join(REPO_ROOT, 'target', 'test-logs', 'webui-e2e', suite);
     fs.mkdirSync(this.dir, { recursive: true });
     this.path = path.join(this.dir, `${testName}-${randomUUID()}.log`);
     fs.writeFileSync(this.path, `test=${testName}\n`);
@@ -161,8 +162,15 @@ function hermeticEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
     'TMUX',
     'TMUX_PANE',
   ]);
+  // Run from inside an agent session (an agent testing its own change), the
+  // environment also names that session and its agent: its id and sockets,
+  // and the agent binaries `ah <agent>` launches. A test process that kept
+  // them would attach what it starts to the outer session and launch the
+  // real agent rather than the test's stand-in.
+  const inheritedSession =
+    /^(AH_SESSION_|AH_RECORDER_|AH_CMDTRACE_|AH_NOTIFICATION_|AH_MONITORING|AH_AGENT_LAUNCHED_BY$|AH_[A-Z_]+_BINARY$|CLAUDE_CODE_|CLAUDECODE$)/;
   const env: NodeJS.ProcessEnv = Object.fromEntries(
-    Object.entries(process.env).filter(([key]) => !removed.has(key)),
+    Object.entries(process.env).filter(([key]) => !removed.has(key) && !inheritedSession.test(key)),
   );
   return { ...env, RUST_LOG: 'info', ...extra };
 }
@@ -315,7 +323,18 @@ export interface Executor {
   executorId: string;
   /** Where its stand-in agent records each run: `<display id>\t<pwd -P>`. */
   marker: string;
+  /** Where its sessions' recorders bind their sockets (`<session id>.sock`). */
+  socketDir: string;
   proc: Proc;
+}
+
+/** How an executor's stand-in agent behaves. */
+export interface ExecutorOptions {
+  /**
+   * Shell run by the stand-in after it records its run (default `exit 0`):
+   * e.g. a program that reads its terminal and answers.
+   */
+  agentBody?: string;
 }
 
 /** The runs an executor's stand-in recorded. */
@@ -330,6 +349,7 @@ export async function enrollExecutor(
   root: string,
   displayId: string,
   log: TestLog,
+  options: ExecutorOptions = {},
 ): Promise<Executor> {
   const base = path.join(root, displayId);
   const home = path.join(base, 'home');
@@ -376,15 +396,21 @@ export async function enrollExecutor(
     log,
   );
 
-  // The stand-in agent: records the executor and directory it ran in.
+  // The stand-in agent: answers a launcher's version probe, records the
+  // executor and directory it ran in, then runs the test's body.
   const binDir = path.join(base, 'bin');
   fs.mkdirSync(binDir, { recursive: true });
   const marker = path.join(root, `${displayId}.ran`);
   fs.writeFileSync(
     path.join(binDir, 'claude'),
-    `#!/bin/sh\nprintf '%s\\t%s\\n' '${displayId}' "$(pwd -P)" >> '${marker}'\nexit 0\n`,
+    `#!/bin/sh\ncase "$1" in --version) echo '1.0.0 (Claude Code)'; exit 0;; esac\n` +
+      `printf '%s\\t%s\\n' '${displayId}' "$(pwd -P)" >> '${marker}'\n` +
+      `${options.agentBody ?? 'exit 0'}\n`,
     { mode: 0o755 },
   );
+  // Short and private: a Unix socket path is at most 108 bytes.
+  const socketDir = path.join(base, 'sock');
+  fs.mkdirSync(socketDir, { recursive: true, mode: 0o700 });
   const proc = spawnAh(
     `enrollment-agent-${displayId}`,
     [
@@ -408,6 +434,7 @@ export async function enrollExecutor(
       AH_EXECUTOR_FEATURES_MANIFEST: path.join(root, `${displayId}.features.yaml`),
       AH_EXECUTOR_WORKSPACE_ROOTS: root,
       AH_SCRATCH_WORKSPACES_DIR: path.join(base, 'scratch'),
+      AH_SOCKET_DIR: socketDir,
     },
     log,
   );
@@ -420,7 +447,7 @@ export async function enrollExecutor(
       : undefined;
   });
   log.record(`executor ${executorId} connected`);
-  return { executorId, marker, proc };
+  return { executorId, marker, socketDir, proc };
 }
 
 // =============================================================================
@@ -432,17 +459,25 @@ export interface Workstation {
   proc: Proc;
   /** A one-time sign-in link to the daemon's WebUI (`ah webui --login-url`). */
   loginUrl: () => Promise<string>;
+  /**
+   * The environment the daemon runs in (its own AH_HOME, sockets, catalog):
+   * an `ah` command run with it reaches this daemon, as a command a user runs
+   * on that machine reaches theirs.
+   */
+  env: Record<string, string>;
 }
 
 /**
  * Start a workstation daemon serving the CSR WebUI. With `hub`, its catalog
  * names the hub (`[servers.hub]`, API key in an `api_key_file`) and it waits
- * until the hub is online.
+ * until the hub is online. `extraEnv` is added to the daemon's environment
+ * (e.g. a `PATH` with a stand-in agent for the sessions it launches itself).
  */
 export async function startWorkstation(
   root: string,
   hub: Hub | undefined,
   log: TestLog,
+  extraEnv: Record<string, string> = {},
 ): Promise<Workstation> {
   const base = path.join(root, 'workstation');
   const ahHome = path.join(base, 'ah-home');
@@ -474,6 +509,7 @@ export async function startWorkstation(
     XDG_RUNTIME_DIR: runtime,
     XDG_CONFIG_HOME: xdgConfig,
     AH_WEBUI_DIR: webuiDir(),
+    ...extraEnv,
   };
   const proc = spawnAh(
     'workstation-daemon',
@@ -528,7 +564,7 @@ export async function startWorkstation(
     // The link is single-use and is never logged.
     return url;
   };
-  return { restUrl, proc, loginUrl };
+  return { restUrl, proc, loginUrl, env };
 }
 
 /** Remove a temporary root (best effort). */

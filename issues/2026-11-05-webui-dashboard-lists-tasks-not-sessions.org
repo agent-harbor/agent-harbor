@@ -1,0 +1,44 @@
+#+TITLE: The WebUI dashboard lists hub tasks, so no direct ai --ah-lite session appears
+
+* Issue
+  :PROPERTIES:
+  :status: resolved (2026-11-05)
+  :recorded: 2026-11-05
+  :observed_in: fleet hub on macbook-2012, agent-harbor pin8 (f0c31f91), WebUI
+  :area: WebUI dashboard task list (=GET /api/v1/tasks= vs =GET /api/v1/sessions=)
+  :owner: webui-term
+  :END:
+
+* Observed
+
+  =GET /api/v1/sessions= returns 579 sessions (68 running); the dashboard
+  renders =GET /api/v1/tasks=, which holds the 3 hub-created test tasks. None
+  of the fleet's =ai --ah-lite= sessions are listed, although the inbox bell
+  counts 78 and =]= navigates to a fleet session's =/tasks/<id>=. Confirmed
+  independently by the manager (2026-11-05).
+
+* Expected
+
+  Every session the hub knows, direct or task-born, is listed (with its
+  status/repo filters), and each row links to =/tasks/<id>=. Check
+  =F1-dashboard-lists-sessions=.
+
+* Reproduction
+
+  =2026-11-05-webui-fleet-qa-repro.mjs= (this folder) drives the real hub in
+  headless Chromium, read-only; it exits non-zero while the finding
+  reproduces. Check ids are named below.
+
+* Resolved
+
+  Fixed by =fix(webui): list every session the hub knows on its dashboard=
+  (operator decision of 2026-11-05, specs/WebUI-PRD.md "Sessions beside
+  tasks"). Below the tasks the dashboard lists every session none of them
+  shows (each task's =loop_state.sessionIds= and active session), so the
+  direct =ai --ah-lite= sessions are listed with their host, titled by
+  =--description= or "<agent> on <host>", each linking to =/tasks/<id>=.
+  The newest 50 load first and "Show more" adds 50, up to 1000; the status
+  filter is applied by the server. Scenario test:
+  =webui/e2e-tests/webui-term/test_hub_dashboard_lists_direct_sessions.spec.ts=
+  (a hub with a task of its own and direct sessions from two hosts; fails on
+  the dashboard before the change). Page layout stays with webui-taskpage.

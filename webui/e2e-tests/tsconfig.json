@@ -21,6 +21,8 @@
     "cred-harness/**/*",
     "tpwi-m22/**/*",
     "shf-m14/**/*",
+    "shf-m15/**/*",
+    "webui-term/**/*",
     "test-helpers/**/*",
     "reporters/**/*",
     "*.spec.ts",

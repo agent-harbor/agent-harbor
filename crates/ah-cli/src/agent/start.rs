@@ -32,7 +32,8 @@ use crate::agent::vm_provisioning;
 
 // Import account resolution
 use super::account_resolution::{
-    AccountResolutionConfig, ResolvedCredentials, effective_agent_for_account, resolve_account,
+    AccountResolutionConfig, ResolvedCredentials, effective_agent_for_account,
+    resolve_account_with_notice,
 };
 // Import snapshot types from parent and traits
 use crate::tui::FsSnapshotsType;
@@ -87,6 +88,11 @@ const RAW_CONNECT_REDIRECT_SHIM_ENV: &str = "AH_CMDTRACE_CONNECT_REDIRECT_SHIM";
 const RAW_CONNECT_HIDE_PRELOAD_SKIP_COUNT_ENV: &str = "AH_CMDTRACE_HIDE_PRELOAD_SKIP_COUNT";
 const VM_SESSION_GUEST_CWD_ENV: &str = "AH_VM_SESSION_GUEST_CWD";
 const RECORD_TASK_PROMPT_ENV: &str = "AH_RECORD_TASK_PROMPT";
+/// How long a launch spends refreshing stale account limit readings before it
+/// chooses an account (`refresh_stale_readings_before_selection`): long enough
+/// for a quota-free usage read, short enough that a launch shows its agent
+/// within seconds when the daemon or a provider does not answer.
+const SELECTION_REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
 const PRESERVE_NATIVE_SESSION_FILES_ENV: &str = "AH_PRESERVE_NATIVE_SESSION_FILES";
 const MAX_REMOTE_CREDENTIAL_FILE_BYTES: u64 = 1024 * 1024;
 const VM_SESSION_DAEMON_PUBLICATION_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
@@ -2845,6 +2851,10 @@ pub struct LaunchAffinityState {
     /// The account a continuation re-bound (its persisted account, or the
     /// permitted fallback), resolved as if passed with `--account`.
     pub rebound_account: Option<String>,
+    /// What the refresh of stale readings before selection did
+    /// (`refresh_stale_readings_before_selection`), for the account notice;
+    /// `None` when no reading was stale or no refresh was made.
+    pub refresh_summary: Option<String>,
     /// The daemon session registry row this launch runs (`RAR5`): the LLM API
     /// proxy re-binds its `associated_account` on a runtime switch, records
     /// the wait-out events and parks it until a rate-limit reset.
@@ -4010,6 +4020,17 @@ fn sandbox_parent_env_is_allowed(key: &str) -> bool {
         // `GOPATH`, `XDG_CACHE_HOME`): see
         // specs/Credentials-Management.md § "Developer Caches In An AH-Managed Home".
         || crate::agent::managed_home_env::is_tool_cache_env_var(key)
+        // `CARGO_TARGET_DIR` is the build-output location, not a tool-cache
+        // directory (it is not in `DEFAULT_TOOL_CACHE_DIRS`), so it is listed
+        // separately. A path-preserving branch build MUST inherit the dev
+        // shell's value so it reuses the CoW-inherited warm target instead of a
+        // cold per-directory default; the directory itself already crosses,
+        // since the dev shell keys it under
+        // `${XDG_CACHE_HOME:-$HOME/.cache}/ah/cargo-target/<id>`, inside the
+        // cache root `XDG_CACHE_HOME` already admits. See
+        // specs/FS-Snapshots/FS-Snapshots-Overview.md § "Build-Cache Warmth in
+        // Isolated Branches" (FSS-AREQ-WARM5).
+        || key == "CARGO_TARGET_DIR"
         || key.starts_with("LC_")
         || key.starts_with("AH_CMDTRACE_")
         // The exec-time veto's own switches (`AH_SAFETY_EXEC_VETO` and its
@@ -8332,6 +8353,7 @@ impl AgentStartArgs {
             });
         }
 
+        let mut account_notice = None;
         // Resolve credentials account if --account specified or defaults available
         let resolved_credentials = match &self.remote_llm_proxy {
             Some(remote) => {
@@ -8362,8 +8384,28 @@ impl AgentStartArgs {
                 }
                 ResolvedCredentials::EnvironmentFallback
             }
-            None => self.resolve_credentials(repo_llm_policy.as_ref()).await?,
+            None => {
+                let (resolved, mut notice) =
+                    self.resolve_credentials_with_notice(repo_llm_policy.as_ref()).await?;
+                // FC10, rule 7: the recorded notice also says what the
+                // refresh of stale readings before the choice did (that line
+                // was printed when the refresh ended).
+                if let (Some(notice), Some(summary)) = (
+                    notice.as_mut(),
+                    self.launch_affinity.refresh_summary.as_ref(),
+                ) {
+                    notice.add_note(&self.agent, summary);
+                }
+                account_notice = notice;
+                resolved
+            }
         };
+        // FC10, rule 5: the launch printed which accounts it considered and
+        // which it picked; the same notice goes on the session's durable log,
+        // where `ah session show`, the hub and the monitor read it.
+        if let (Some(record), Some(notice)) = (session_record.as_ref(), account_notice.as_ref()) {
+            launch_affinity.record_account_notice(record, notice).await;
+        }
         self.launch_affinity.account_chosen = self.remote_llm_proxy.is_none()
             && self.account.is_none()
             && matches!(resolved_credentials, ResolvedCredentials::Account(_));
@@ -8606,11 +8648,24 @@ impl AgentStartArgs {
             }
         }
 
-        // Prepend the directory containing the current `ah` binary to PATH so
-        // agent child processes and their scripts can invoke `ah` subcommands.
+        // Agent child processes and their scripts must be able to invoke
+        // `ah` subcommands. When PATH already reaches this build through a
+        // link (the Home Manager profile), the agent keeps that route and
+        // loses the store directories that pin this build (the Nix wrapper
+        // prepends its own): after the host upgrades, the link reaches the
+        // host's current `ah` (issue
+        // 2026-11-02-an-agent-session-keeps-calling-the-ah-it-was-launched-with-after-the-host-upgrades).
+        // Otherwise the directory of the running `ah` is prepended, as before.
         if let Ok(exe) = std::env::current_exe() {
-            if let Some(exe_dir) = exe.parent() {
-                std::env::set_var("PATH", prepend_path_var("PATH", exe_dir));
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let identity = crate::daemon::identity_executable().ok();
+            match path_reaching_ah_through_a_link(&path, &exe, identity.as_deref()) {
+                Some(unpinned) => std::env::set_var("PATH", unpinned),
+                None => {
+                    if let Some(exe_dir) = exe.parent() {
+                        std::env::set_var("PATH", prepend_path_var("PATH", exe_dir));
+                    }
+                }
             }
         }
 
@@ -13057,6 +13112,26 @@ impl AgentStartArgs {
             .await;
         self.launch_affinity.limit_snapshots =
             std::sync::Arc::new(launch_affinity.limit_snapshots().await);
+        // FC10: stale readings are refreshed before the launch (or the
+        // continuation's re-binding below) chooses, so that a launch does not
+        // choose on an hours-old "room" or pass over an account whose week
+        // has since reset. Bounded, and never for a choice this device does
+        // not make (`--account`, a custom endpoint, the remote proxy).
+        if self.account.is_none()
+            && !self.should_skip_stored_credentials_for_custom_llm_api()
+            && !self.host_home_keeps_its_own_login()
+            && self.remote_llm_proxy.is_none()
+        {
+            if let Some((refreshed, summary)) = self.refresh_stale_readings_before_selection().await
+            {
+                if refreshed {
+                    self.launch_affinity.limit_snapshots =
+                        std::sync::Arc::new(launch_affinity.limit_snapshots().await);
+                }
+                crate::agent::account_resolution::AccountNotice::print_note(&self.agent, &summary);
+                self.launch_affinity.refresh_summary = Some(summary);
+            }
+        }
         let Some(record) = session_record else {
             return Ok(());
         };
@@ -13092,6 +13167,57 @@ impl AgentStartArgs {
             self.launch_affinity.rebound_account = Some(binding.account);
         }
         Ok(())
+    }
+
+    /// Refresh, through the local daemon and within
+    /// [`SELECTION_REFRESH_TIMEOUT`], the readings of this agent's accounts
+    /// that this host can launch and that are stale or missing
+    /// ([`crate::agent::account_resolution::stale_for_selection`]). Nothing
+    /// is refreshed when fewer than two accounts can be launched: there is no
+    /// choice to inform, and a signed-out account's reading never comes back.
+    /// `None` when nothing was refreshed; otherwise whether any refresh
+    /// finished (the caller then reloads the limits it chooses on) and a
+    /// one-line summary for the account notice.
+    /// A failure to refresh is not a failure of the launch: it chooses on the
+    /// readings it has, and says how old they are when that matters
+    /// ([`crate::agent::account_resolution::AccountNotice`]).
+    async fn refresh_stale_readings_before_selection(&self) -> Option<(bool, String)> {
+        let credentials_config = self.load_credentials_config().ok()?;
+        let registry = ah_credentials::AccountRegistry::new(credentials_config.clone());
+        registry.load().await.ok()?;
+        let accounts = registry.accounts_for_agent(&self.agent).await;
+        let (accounts, _) =
+            crate::agent::account_resolution::launch_usable_accounts(&credentials_config, accounts)
+                .await;
+        if accounts.len() < 2 {
+            return None;
+        }
+        let stale = crate::agent::account_resolution::stale_for_selection(
+            &accounts,
+            self.launch_affinity.limit_snapshots.as_ref(),
+            chrono::Utc::now(),
+        );
+        if stale.is_empty() {
+            return None;
+        }
+        tracing::info!(
+            accounts = ?stale,
+            "Refreshing stale account limit readings before choosing an account"
+        );
+        let outcomes =
+            crate::credentials::status::refresh_before_selection(&stale, SELECTION_REFRESH_TIMEOUT)
+                .await;
+        tracing::info!(?outcomes, "Account limit refresh before selection");
+        // Only a refresh that ended `ok` brought a reading back; a refusal
+        // (cool-down, no collector), an error or one still running did not.
+        let finished = outcomes.iter().filter(|(_, outcome)| outcome == "ok").count();
+        let summary = format!(
+            "refreshed {finished} of {} stale or missing readings before choosing (within {}s); \
+             the others count as unknown, not full",
+            stale.len(),
+            SELECTION_REFRESH_TIMEOUT.as_secs()
+        );
+        Some((finished > 0, summary))
     }
 
     /// Project a selected `account` into a host-home launch
@@ -13368,7 +13494,27 @@ impl AgentStartArgs {
         config
     }
 
-    /// Resolve credentials using the M5 priority chain.
+    /// Whether this is a host-home launch without `--account` that no stored
+    /// account can serve (an agent without a host-home carrier, or a
+    /// sandboxed launch), so the agent keeps its own host login and no
+    /// account is chosen.
+    fn host_home_keeps_its_own_login(&self) -> bool {
+        !self.home_isolation.enabled()
+            && self.account.is_none()
+            && (self.sandbox || !host_home_projection::has_host_home_carrier(self.agent))
+    }
+
+    /// [`Self::resolve_credentials_with_notice`] without the account notice.
+    #[cfg(test)]
+    async fn resolve_credentials(
+        &self,
+        repo_llm_policy: Option<&ah_credentials::config::EffectiveRepoLlmPolicy>,
+    ) -> anyhow::Result<ResolvedCredentials> {
+        Ok(self.resolve_credentials_with_notice(repo_llm_policy).await?.0)
+    }
+
+    /// Resolve credentials using the M5 priority chain, and the account
+    /// notice an implicit choice among stored accounts printed ([`crate::agent::account_resolution::AccountNotice`]).
     ///
     /// This method implements the account resolution priority:
     /// 1. Explicit CLI flag (`--account <name>`), else the account a
@@ -13380,10 +13526,13 @@ impl AgentStartArgs {
     ///
     /// A `--home-isolation host` launch without `--account` skips the chain
     /// and keeps the agent's own login (step 5 at once, never step 4).
-    async fn resolve_credentials(
+    async fn resolve_credentials_with_notice(
         &self,
         repo_llm_policy: Option<&ah_credentials::config::EffectiveRepoLlmPolicy>,
-    ) -> anyhow::Result<ResolvedCredentials> {
+    ) -> anyhow::Result<(
+        ResolvedCredentials,
+        Option<crate::agent::account_resolution::AccountNotice>,
+    )> {
         if self.should_skip_stored_credentials_for_custom_llm_api() {
             // A custom `--llm-api` endpoint is neither a configured account nor
             // a known provider, so it cannot carry the content of repositories
@@ -13402,7 +13551,7 @@ impl AgentStartArgs {
                 llm_api = ?self.llm_api,
                 "Skipping stored credential resolution for explicit custom LLM API"
             );
-            return Ok(ResolvedCredentials::EnvironmentFallback);
+            return Ok((ResolvedCredentials::EnvironmentFallback, None));
         }
 
         // A host-home launch without `--account` never prompts for an account
@@ -13415,9 +13564,7 @@ impl AgentStartArgs {
         // projected like an explicit `--account`; otherwise the agent keeps
         // its own host login.
         let host_home_implicit = !self.home_isolation.enabled() && self.account.is_none();
-        if host_home_implicit
-            && (self.sandbox || !host_home_projection::has_host_home_carrier(self.agent))
-        {
+        if self.host_home_keeps_its_own_login() {
             // No projection is possible (an agent without a carrier yet, or a
             // sandboxed launch), so no stored account can be used: the host
             // login it is. Repositories that restrict providers or accounts
@@ -13440,7 +13587,7 @@ impl AgentStartArgs {
                 sandbox = self.sandbox,
                 "Host-home launch without --account and no host-home carrier: the agent keeps its own login"
             );
-            return Ok(ResolvedCredentials::EnvironmentFallback);
+            return Ok((ResolvedCredentials::EnvironmentFallback, None));
         }
 
         // Load credentials configuration
@@ -13484,9 +13631,29 @@ impl AgentStartArgs {
             persisted_affinity: self.launch_affinity.persisted.clone(),
         };
 
-        resolve_account(&credentials_config, &resolution_config)
-            .await
-            .context("Failed to resolve credential account")
+        let (resolved, notice) =
+            resolve_account_with_notice(&credentials_config, &resolution_config)
+                .await
+                .context("Failed to resolve credential account")?;
+        // A continuation's re-bound account resolves like `--account`, which
+        // says nothing; the resume says which account it re-bound and what
+        // the others are (rule 5), as an implicit choice does.
+        let notice = match (
+            &resolved,
+            &self.account,
+            &self.launch_affinity.rebound_account,
+        ) {
+            (ResolvedCredentials::Account(account), None, Some(_)) => {
+                crate::agent::account_resolution::notice_for_rebound(
+                    &credentials_config,
+                    &resolution_config,
+                    account,
+                )
+                .await
+            }
+            _ => notice,
+        };
+        Ok((resolved, notice))
     }
 
     /// The repository LLM policy of this launch's governed repositories: the
@@ -17531,18 +17698,12 @@ fn spawn_temporary_vm_cleanup_watchdog(vm_id: &ah_vm::VmId, orchestrator_id: &st
         }
     };
     let args = temporary_vm_cleanup_watchdog_args(vm_id, orchestrator_id, std::process::id());
-    let mut command = Command::new(executable);
-    command
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    match command.spawn() {
-        Ok(child) => {
+    match crate::agent::vm_session_launcher::spawn_vm_cleanup_watchdog_process(&executable, &args) {
+        Ok(watchdog_pid) => {
             tracing::info!(
                 vm_id = %vm_id,
                 orchestrator_id,
-                watchdog_pid = child.id(),
+                watchdog_pid,
                 "spawned temporary VM cleanup watchdog"
             );
         }
@@ -19047,6 +19208,38 @@ fn propagate_raw_connect_redirect_env(mut config: AgentLaunchConfig) -> AgentLau
     }
 
     config
+}
+
+/// `path` (a `PATH` value) without the entries that pin this build, if
+/// another entry reaches it through a link; `None` when none does.
+///
+/// This build is `exe` (the running binary) or `identity` (`AH_BIN`, the Nix
+/// wrapper that execs it). An entry pins it when its `ah` is this build and
+/// the entry itself is a fixed directory (its canonical path is itself, as a
+/// store path is). An entry reaches it through a link when its `ah` is this
+/// build but the entry is not fixed (`~/.nix-profile/bin`), so it follows the
+/// link when the host moves it.
+fn path_reaching_ah_through_a_link(
+    path: &std::ffi::OsStr,
+    exe: &Path,
+    identity: Option<&Path>,
+) -> Option<std::ffi::OsString> {
+    let this_build: Vec<PathBuf> = [Some(exe), identity]
+        .into_iter()
+        .flatten()
+        .filter_map(|candidate| candidate.canonicalize().ok())
+        .collect();
+    let is_this_build =
+        |dir: &Path| dir.join("ah").canonicalize().is_ok_and(|ah| this_build.contains(&ah));
+    let is_fixed =
+        |dir: &Path| dir.is_absolute() && dir.canonicalize().is_ok_and(|real| real == dir);
+    let entries: Vec<PathBuf> = std::env::split_paths(path).collect();
+    let reaches_through_a_link = entries.iter().any(|dir| is_this_build(dir) && !is_fixed(dir));
+    if !reaches_through_a_link {
+        return None;
+    }
+    let unpinned = entries.into_iter().filter(|dir| !(is_this_build(dir) && is_fixed(dir)));
+    std::env::join_paths(unpinned).ok()
 }
 
 /// Merge a shim path into an existing preload variable, avoiding duplicates.

@@ -58,6 +58,7 @@ pub mod slots;
 pub mod store;
 pub mod update;
 pub mod update_policy;
+pub mod with_selection;
 
 pub use enablement::{
     DisabledExclusion, EntitlementRefusal, ExtensionFacts, ExtraFacts, ResolvedEnablement,
@@ -108,11 +109,15 @@ pub use runtime_grant_projection::{
     UseDecision,
 };
 pub use schema::{
-    AH_LIB_INCLUDE_MARKER, ActiveProxyPlugin, Credential, CredentialKind, Extension,
+    AH_LIB_INCLUDE_MARKER, ActiveProxyPlugin, AutonomyMode, CONNECTOR_APPROVAL_CATEGORIES,
+    ConnectorPolicy, Credential, CredentialKind, DEPARTMENT_PRESET_CATEGORY, Extension,
     ExtensionError, ExtensionManifest, ExtensionOption, Extra, ExtraError, ExtraManifest,
-    ExtraOption, InjectTarget, McpServer, OptionType, OptionValue, PROMPT_TIERS, Plugin, Pricing,
-    ProjectMaterializerPart, PromptFragment, PromptFragmentTarget, Requires, Skill, UiPlugin,
-    VersionIdentity, interpolate_options, load_extension, load_extension_payload, load_extra,
+    ExtraOption, FORBID_ALL_TOOLS, InjectTarget, McpServer, OptionType, OptionValue, PROMPT_TIERS,
+    Plugin, Pricing, ProjectMaterializerPart, PromptFragment, PromptFragmentTarget, Requires,
+    SAAS_CONNECTOR_CATEGORY, Skill, TemplateDirectorySpec, TemplateRoleSpec, TemplateScheduleSpec,
+    TemplateTriggerSpec, TriggerAdapterSpec, UiPlugin, VersionIdentity,
+    WORKSPACE_TEMPLATE_CATEGORY, WorkspaceTemplateSpec, WriteGatedToolRule, interpolate_options,
+    load_extension, load_extension_payload, load_extra, validate_egress_host,
 };
 pub use store::{
     DirExtensionStore, DirExtraStore, ExtensionStore, ExtraStore, extensions_store_root,
@@ -122,3 +127,7 @@ pub use update::{
     InstalledRecordError, PlannedUpdate, UpdateError, apply_update, installed_revision, plan_update,
 };
 pub use update_policy::{ExtensionRevision, ExtraRevision, UpdatePolicy};
+pub use with_selection::{
+    MAX_WITH_SELECTIONS, WithSelectionError, describe_known_extensions, expand_connector_selection,
+    expand_connector_selection_in,
+};

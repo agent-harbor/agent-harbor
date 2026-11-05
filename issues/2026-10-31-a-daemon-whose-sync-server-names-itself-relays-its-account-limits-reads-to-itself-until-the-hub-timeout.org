@@ -61,5 +61,5 @@
 
 * Notes
 
-  Recorded during AL41 (milestones/2026-10-21-Account-Limits-Dashboard.milestones.org),
+  Recorded during AL41 (milestones/2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org),
   from the AL40 review; AL41 does not fix it.

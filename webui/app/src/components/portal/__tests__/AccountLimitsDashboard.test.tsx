@@ -1264,3 +1264,85 @@ describe('AccountLimitsDashboard accounts with no 5-hour limit (AL48)', () => {
     );
   });
 });
+
+describe('AccountLimitsDashboard rolled-over cell (AL51)', () => {
+  const ROLLED_NAME = '5h limit reset at 11:05; not read since';
+
+  it('draws a rolled-over window as its reset time: no meter, no dashed track, no ETA', () => {
+    const accounts = [
+      // The 5-hour window reset at 11:05 and was last read at 09:30 (85 % then).
+      account(
+        'claude:rolled',
+        {
+          availability: {
+            state: 'at',
+            available_at_ms: NOW - 55 * MINUTE,
+            reason: null,
+            stale: false,
+          },
+        },
+        [
+          window({
+            used_percent: 85,
+            status: 'warning',
+            used: 42.5,
+            limit_value: 50,
+            unit: 'messages',
+            reset_at_ms: NOW - 55 * MINUTE,
+            observed_at_ms: NOW - 150 * MINUTE,
+          }),
+          window({
+            window_kind: 'weekly',
+            used_percent: 40,
+            reset_at_ms: NOW + 3 * DAY,
+            window_seconds: 604_800,
+          }),
+        ],
+      ),
+      account('claude:fresh', {}, [window({ used_percent: 30, reset_at_ms: NOW + 2 * HOUR })]),
+    ];
+    renderDashboard(
+      toDashboardModel(accounts, 'underutilization', DEFAULT_FILTERS, NOW, UTC),
+      'underutilization',
+    );
+    const reset = screen.getByTestId('account-limits-5h-claude-rolled-reset');
+    expect(reset.textContent).toBe('reset at 11:05');
+    expect(reset.getAttribute('aria-label')).toBe(ROLLED_NAME);
+    expect(reset.getAttribute('title')).toBe(ROLLED_NAME);
+    expect(screen.getByRole('img', { name: ROLLED_NAME })).toBe(reset);
+    const cell = reset.closest('td')!;
+    expect(cell.querySelector('[role="meter"], [role="progressbar"], meter, progress')).toBeNull();
+    expect(cell.querySelector('[class*="dashed"]')).toBeNull();
+    expect(cell.textContent).not.toMatch(/\d+%|presumed|limit in|ok until reset|idle|limited/);
+    expect(screen.queryByTestId('account-limits-5h-claude-rolled')).toBeNull();
+    expect(screen.queryByTestId('account-limits-5h-claude-rolled-eta')).toBeNull();
+    expect(screen.queryByTestId('account-limits-5h-claude-rolled-marker')).toBeNull();
+    // The weekly bar beside it, and the fresh account's 5-hour bar, are drawn as before.
+    expect(screen.getByTestId('account-limits-weekly-claude-rolled-meter')).toBeTruthy();
+    expect(screen.getByTestId('account-limits-5h-claude-fresh-meter')).toBeTruthy();
+    expect(screen.getByTestId('account-limits-5h-claude-fresh-eta').textContent).not.toBe('');
+    expect(screen.queryByTestId('account-limits-5h-claude-fresh-reset')).toBeNull();
+    // The account is still available now, and first in the 5h underutilization order.
+    const rows = screen
+      .getAllByTestId(/^account-limits-row-claude-/)
+      .map(row => row.dataset['testid']);
+    expect(rows).toEqual(['account-limits-row-claude-rolled', 'account-limits-row-claude-fresh']);
+    // The detail: the reset line, with no share, no count and no meter.
+    screen.getByTestId('account-limits-toggle-claude-rolled').click();
+    expect(screen.getByTestId('account-limits-availability-claude-rolled').textContent).toBe(
+      'Available now',
+    );
+    const meter = screen.getByTestId('limit-window-claude-rolled-rolling_5h-');
+    expect(meter.dataset['freshness']).toBe('rolled_over');
+    expect(screen.getByTestId('limit-window-claude-rolled-rolling_5h--reset').textContent).toBe(
+      'reset 11:05 — not observed since',
+    );
+    expect(meter.querySelector('[role="meter"]')).toBeNull();
+    expect(meter.querySelector('[class*="dashed"]')).toBeNull();
+    expect(screen.queryByTestId('limit-window-claude-rolled-rolling_5h--percent')).toBeNull();
+    expect(meter.textContent).not.toMatch(/\d+%|presumed|42\.5/);
+    expect(screen.getByTestId('limit-window-claude-rolled-weekly--percent').textContent).toBe(
+      '40%',
+    );
+  });
+});

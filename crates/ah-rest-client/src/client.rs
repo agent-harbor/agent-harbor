@@ -602,6 +602,17 @@ impl RestClient {
         Ok(Self::new(base_url, auth))
     }
 
+    /// This client aimed at `base_url`, another address of the same server
+    /// (Self-Hosted-Fleet.md §3.10). The credential, its renewal hook and the
+    /// HTTP settings carry over, so one renewal serves every address. The
+    /// caller is responsible for `base_url` naming the same server.
+    pub fn with_base_url(&self, base_url: &str) -> RestClientResult<Self> {
+        Ok(Self {
+            base_url: Url::parse(base_url)?,
+            ..self.clone()
+        })
+    }
+
     /// Get the base URL
     pub fn base_url(&self) -> &Url {
         &self.base_url
@@ -1969,6 +1980,12 @@ impl RestClient {
         self.get(&url).await
     }
 
+    /// The items waiting for the operator, in the server's next-item
+    /// selector order (`GET /api/v1/inbox`).
+    pub async fn get_inbox(&self) -> RestClientResult<ah_rest_api_contract::InboxResponse> {
+        self.get("/api/v1/inbox").await
+    }
+
     /// Change a session's priority (`PATCH /api/v1/sessions/{id}`).
     ///
     /// The server records a `priority_changed` timeline event when the level
@@ -2726,6 +2743,15 @@ impl RestClient {
         workspace_id: &str,
     ) -> RestClientResult<ah_rest_api_contract::WorkspaceConfiguration> {
         self.get(&format!("/api/v1/workspaces/{workspace_id}/configuration")).await
+    }
+
+    /// Read the Org-Chart & Heartbeat projection of workspace `workspace_id`
+    /// (`GET /api/v1/workspaces/{id}/org-chart`).
+    pub async fn get_workspace_org_chart(
+        &self,
+        workspace_id: &str,
+    ) -> RestClientResult<ah_rest_api_contract::org::WorkspaceOrgChartResponse> {
+        self.get(&format!("/api/v1/workspaces/{workspace_id}/org-chart")).await
     }
 
     /// Preview a launch's execution contract
@@ -3490,7 +3516,19 @@ mod tests {
     async fn requests_via_an_address_stay_within_the_entrys_origins() {
         // A loopback origin outside the set, on a port of its own, whose
         // listener counts what reaches it.
-        let outside = tokio::net::TcpListener::bind("127.0.0.3:0").await.expect("bind");
+        //
+        // 127.0.0.1, not 127.0.0.3: an origin is scheme, host *and* port, and
+        // the set here is 127.0.0.1:9 and 127.0.0.2:9, so an ephemeral port on
+        // 127.0.0.1 is outside it just as surely as another host would be --
+        // and it binds everywhere. Linux puts the whole of 127.0.0.0/8 on the
+        // loopback interface, so 127.0.0.3 binds there; macOS configures only
+        // 127.0.0.1 and needs `ifconfig lo0 alias` for the rest, so this test
+        // failed on every aarch64-darwin run with
+        // `bind: Os { code: 49, kind: AddrNotAvailable }`. The addresses in
+        // the set above are never bound -- port 9 is discard, they are only
+        // origin strings -- so this listener was the only part that needed a
+        // real address.
+        let outside = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let outside_url = format!("http://{}/hub/", outside.local_addr().unwrap());
         let reached = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = Arc::clone(&reached);

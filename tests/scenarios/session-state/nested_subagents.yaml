@@ -1,0 +1,55 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+# Session-state scenario (specs/Scenario-Format.md § Session-state scenarios).
+name: nested_subagents
+agent: claude-code
+description: >-
+  A foreground sub-agent blocks the turn as a tool execution. A background
+  sub-agent starts its own background sub-agent and a background command,
+  written to its own transcript; both outlive it and keep the session waiting
+  on background work after it finishes (task ledger T5).
+steps:
+  - hook: UserPromptSubmit
+    expect: { state: working }
+  - transcript: { toolCall: { toolUseId: toolu_fg, name: Agent } }
+    expect: { state: working, toolExecutions: 1 }
+  - transcript: { toolResult: { toolUseId: toolu_fg } }
+    expect: { state: working, toolExecutions: 0 }
+  - transcript: { asyncAgentLaunched: { agentId: a1, description: Coordinate } }
+    expect: { state: working, subAgents: 1 }
+  - transcript: { in: a1, asyncAgentLaunched: { agentId: a2, description: Nested review } }
+    expect: { state: working, subAgents: 2 }
+  - transcript: { in: a1, backgroundCommand: { taskId: b1, command: cargo nextest run } }
+    expect: { state: working, subAgents: 2, background: 1 }
+  - hook: Stop
+    expect:
+      {
+        state: waiting_on_background,
+        needsInput: false,
+        checkpoint: false,
+        subAgents: 2,
+        background: 1,
+      }
+  - hook: SubagentStop
+    expect: { state: waiting_on_background, subAgents: 2, background: 1 }
+  - transcript: { taskNotification: { taskId: a1, status: completed } }
+    expect: { state: waiting_on_background, subAgents: 1, background: 1, queuedInput: 1 }
+  - transcript: { dequeue: {} }
+    expect: { state: working }
+  - hook: Stop
+    expect:
+      {
+        state: waiting_on_background,
+        needsInput: false,
+        checkpoint: false,
+        subAgents: 1,
+        background: 1,
+      }
+  - transcript: { in: a1, taskNotification: { taskId: a2, status: completed } }
+    expect: { state: waiting_on_background, subAgents: 0, background: 1, queuedInput: 0 }
+  - transcript: { taskNotification: { taskId: b1, status: completed } }
+    expect: { state: waiting_on_background, subAgents: 0, background: 0, queuedInput: 1 }
+  - transcript: { dequeue: {} }
+    expect: { state: working }
+  - hook: Stop
+    expect: { state: waiting_on_operator, needsInput: true, checkpoint: true }

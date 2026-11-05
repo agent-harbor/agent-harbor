@@ -11,18 +11,20 @@ use std::path::{Path, PathBuf};
 
 /// Insert the dev-mode worktree-isolation subdirectory into an app-state dir.
 ///
-/// In dev mode (`AH_DEV_MODE=1`) inside a git worktree, `get_worktree_suffix()`
-/// returns a per-worktree identifier (e.g. `agent-harbor-a1b2c3d4`) and this
-/// yields `<app_dir>/<suffix>/`. That gives each worktree its own daemon PID
-/// file and control socket instead of contending on one shared path under
-/// `${XDG_STATE_HOME}/agent-harbor/` — the contention that surfaced as stale
-/// PID locks and "daemon exited during initialisation before signalling
-/// readiness" when multiple worktrees ran daemons at once.
+/// In a `dev` build in dev mode (`AH_DEV_MODE=1`) inside a git worktree,
+/// `get_worktree_suffix()` returns a per-worktree identifier (e.g.
+/// `agent-harbor-a1b2c3d4`) and this yields `<app_dir>/<suffix>/`. That gives
+/// each worktree its own daemon PID file and control socket instead of
+/// contending on one shared path under `${XDG_STATE_HOME}/agent-harbor/` — the
+/// contention that surfaced as stale PID locks and "daemon exited during
+/// initialisation before signalling readiness" when multiple worktrees ran
+/// daemons at once.
 ///
-/// In production (`AH_DEV_MODE` unset) or outside a worktree it is a no-op, so
-/// the single well-known shared path is preserved. Explicit overrides
-/// (`AH_HOME`, `AH_DAEMON_PID_FILE`, `AH_DAEMON_CONTROL_SOCK`) still take
-/// precedence over this default and are unaffected.
+/// In a `release` build, in production (`AH_DEV_MODE` unset) or outside a
+/// worktree it is a no-op, so the single well-known shared path is preserved.
+/// Explicit overrides (`AH_HOME`, `AH_DAEMON_PID_FILE`,
+/// `AH_DAEMON_CONTROL_SOCK`) still take precedence over this default and are
+/// unaffected.
 pub(crate) fn with_worktree_isolation(app_dir: PathBuf) -> PathBuf {
     match get_worktree_suffix() {
         Some(suffix) => app_dir.join(suffix),

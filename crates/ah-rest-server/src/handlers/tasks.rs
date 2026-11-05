@@ -418,6 +418,7 @@ async fn place_hosted_task_session(
     executor_id: &str,
     execute: PullRpcRequest,
     repo_id: Option<i64>,
+    workspace_uid: Option<&str>,
 ) -> ServerResult<crate::hosted_placement::HostedByoExecutionJob> {
     let priority = crate::models::creation_priority(state.session_store.as_ref(), request)
         .await
@@ -441,6 +442,11 @@ async fn place_hosted_task_session(
             team: team.cloned(),
             executor_id: executor_id.to_string(),
             request: execute,
+            // The task request's Extension selection shapes the session's
+            // assembled prompt, which is assembled and recorded as it is
+            // placed (Enabled-Practices EP2).
+            extras_request: request.extras.clone(),
+            workspace_uid: workspace_uid.map(str::to_string),
         },
     )
     .await
@@ -490,6 +496,42 @@ async fn abandon_hosted_task(
         .await
     {
         tracing::error!(task_id, error = %err, "failed to fail an abandoned hosted task");
+    }
+}
+
+/// The SDK environment (`AH_SDK_TOKEN`, `AH_SDK_BASE_URL`) of a task
+/// executor's launch. The executor runs as its startup anchor session
+/// (`anchor_session_id`, the session its events fan out to), so the token is
+/// minted for that session's launch and carries the session claim
+/// (`specs/Task-Orchestration-SDK.md` § "Authentication and scope", "The
+/// session claim"); a deep-research ask the executor's manager makes is then
+/// attributed to it. With no anchor session the token carries no claim.
+fn executor_launch_sdk_environment(
+    state: &AppState,
+    task_id: &str,
+    tenant_ctx: &TenantContext,
+    anchor_session_id: Option<&str>,
+) -> ServerResult<Vec<(String, String)>> {
+    let sdk_base_url = crate::sdk_auth::sdk_base_url_for_state(state).ok_or_else(|| {
+        ServerError::Internal(
+            "Cannot mint manager SDK token without a resolvable REST server port".to_string(),
+        )
+    })?;
+    let org_id = Some(tenant_ctx.org_id().as_ref());
+    match anchor_session_id {
+        Some(session_id) => crate::sdk_auth::manager_sdk_environment_for_session_launch(
+            &state.sdk_tokens,
+            task_id,
+            org_id,
+            session_id,
+            &sdk_base_url,
+        ),
+        None => crate::sdk_auth::manager_sdk_environment_for_tenant(
+            &state.sdk_tokens,
+            task_id,
+            org_id,
+            &sdk_base_url,
+        ),
     }
 }
 
@@ -1617,11 +1659,23 @@ pub(crate) async fn create_task_from_body(
         } else {
             principal.user_id.clone()
         };
+        // A native task's sessions whose role the server assembles a prompt
+        // for are placed only where the executor delivers it
+        // (Enabled-Practices EP2): the task's `requires` plus that capability.
+        let mut placement_requires = request.requires.clone();
+        if executor_engine == TaskExecutorEngineConfig::Native {
+            if let Some(agent) = request.agents.iter().find(|agent| agent.count > 0) {
+                placement_requires.extend(crate::hosted_placement::prompt_snapshot_requirements(
+                    &request.labels,
+                    &agent.agent.software.to_string(),
+                ));
+            }
+        }
         let query = crate::hosted_placement::PlacementQuery {
             team: active_team_selection.as_deref(),
             required_executor: requested_hosted_executor_id(&request.labels),
             preferred_executor: None,
-            required_features: &request.requires,
+            required_features: &placement_requires,
             owner_user: owner_user.as_deref(),
         };
         let executor_id =
@@ -1865,6 +1919,7 @@ pub(crate) async fn create_task_from_body(
                             executor_id,
                             execute,
                             repository_id,
+                            workspace_uid.as_deref(),
                         )
                         .await;
                         match placed {
@@ -1993,20 +2048,12 @@ pub(crate) async fn create_task_from_body(
                 executor_config = executor_config.llm_provider(llm.clone());
             }
 
-            let sdk_base_url =
-                crate::sdk_auth::sdk_base_url_for_state(&state).ok_or_else(|| {
-                    ServerError::Internal(
-                        "Cannot mint manager SDK token without a resolvable REST server port"
-                            .to_string(),
-                    )
-                })?;
-            executor_config =
-                executor_config.env_vars(crate::sdk_auth::manager_sdk_environment_for_tenant(
-                    &state.sdk_tokens,
-                    &task_id,
-                    Some(tenant_ctx.org_id().as_ref()),
-                    &sdk_base_url,
-                )?);
+            executor_config = executor_config.env_vars(executor_launch_sdk_environment(
+                &state,
+                &task_id,
+                &tenant_ctx,
+                startup_session_ids.first().map(String::as_str),
+            )?);
 
             // Forward the ACP agent command from the first agent config, if present.
             if let Some(acp_cmd) =
@@ -2024,8 +2071,12 @@ pub(crate) async fn create_task_from_body(
             // driver's Manager enforces the boundary the caller requested. Empty
             // / absent leaves the loop driver in its legacy permissive mode.
             if let Some(manager) = request.manager.as_ref() {
-                if !manager.auto_answer.is_empty() {
-                    executor_config = executor_config.auto_answer(manager.auto_answer.clone());
+                let effective = manager.effective_auto_answer();
+                if !effective.is_empty() {
+                    executor_config = executor_config.auto_answer(effective);
+                }
+                if let Some(timing) = manager.auto_answer_timing {
+                    executor_config = executor_config.auto_answer_timing(timing);
                 }
             }
 
@@ -2187,6 +2238,7 @@ pub(crate) async fn create_task_from_body(
                 executor_id,
                 execute,
                 repository_id,
+                workspace_uid.as_deref(),
             )
             .await?;
             hosted_byo_jobs.push(job);
@@ -2285,20 +2337,12 @@ pub(crate) async fn create_task_from_body(
                 executor_config = executor_config.llm_provider(llm.clone());
             }
 
-            let sdk_base_url =
-                crate::sdk_auth::sdk_base_url_for_state(&state).ok_or_else(|| {
-                    ServerError::Internal(
-                        "Cannot mint manager SDK token without a resolvable REST server port"
-                            .to_string(),
-                    )
-                })?;
-            executor_config =
-                executor_config.env_vars(crate::sdk_auth::manager_sdk_environment_for_tenant(
-                    &state.sdk_tokens,
-                    &task_id,
-                    Some(tenant_ctx.org_id().as_ref()),
-                    &sdk_base_url,
-                )?);
+            executor_config = executor_config.env_vars(executor_launch_sdk_environment(
+                &state,
+                &task_id,
+                &tenant_ctx,
+                startup_session_ids.first().map(String::as_str),
+            )?);
 
             // Pass the startup session ID so the manager harness includes it as
             // parentSessionId in all sub-session creation requests.
@@ -2311,8 +2355,12 @@ pub(crate) async fn create_task_from_body(
             // driver's Manager enforces the boundary the caller requested. Empty
             // / absent leaves the loop driver in its legacy permissive mode.
             if let Some(manager) = request.manager.as_ref() {
-                if !manager.auto_answer.is_empty() {
-                    executor_config = executor_config.auto_answer(manager.auto_answer.clone());
+                let effective = manager.effective_auto_answer();
+                if !effective.is_empty() {
+                    executor_config = executor_config.auto_answer(effective);
+                }
+                if let Some(timing) = manager.auto_answer_timing {
+                    executor_config = executor_config.auto_answer_timing(timing);
                 }
             }
 
@@ -2402,7 +2450,9 @@ pub(crate) async fn create_task_from_body(
     // EX13/EX14: the structured `ExtrasRequest` is stored with each created
     // session (`InternalSession::extras_request`, set by the session store from
     // the request), and the executor consumes it from there on every launch of
-    // the session, a relaunch included.
+    // the session, a relaunch included. A session placed on an organization's
+    // executor consumed its selection when it was placed, where its prompt was
+    // assembled and recorded (`hosted_placement::place_session`).
 
     // Create database records for each session:
     // - SessionRecord: Needed for FK constraint on TaskLaunchParamsRecord

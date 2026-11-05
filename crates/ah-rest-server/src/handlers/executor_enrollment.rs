@@ -369,6 +369,7 @@ pub async fn mint_bootstrap_token(
         feature_set_hint: Vec::new(),
         expires_at: Some(expires_at),
         session: None,
+        managed: None,
     }) {
         Ok(minted) => minted,
         Err(error) => {
@@ -998,6 +999,7 @@ pub async fn self_enroll(
         feature_set_hint: Vec::new(),
         expires_at: Some(expires_at),
         session: None,
+        managed: None,
     }) {
         Ok(minted) => minted,
         Err(error) => {
@@ -1560,6 +1562,20 @@ async fn handle_jwt(service: EnrollmentService, req: EnrollRequest) -> axum::res
         }
     };
 
+    // Executor-Enrollment §3.1.1, K2, decision D4: a managed host's class is
+    // the platform-minted token's, never the request's or the host's `Hello`.
+    let managed = match claims.managed_class() {
+        Ok(managed) => managed,
+        Err(error) => {
+            warn!(error = %error, "bootstrap enrollment token rejected");
+            return err(
+                StatusCode::UNAUTHORIZED,
+                "invalid_token",
+                "bootstrap token is invalid",
+            );
+        }
+    };
+
     // OT5: the bootstrap token carries the team scope (NULL ⇒ org-enrolled). The
     // token was minted only after membership verification, so the claim is trusted.
     issue_scoped_svid(
@@ -1570,6 +1586,7 @@ async fn handle_jwt(service: EnrollmentService, req: EnrollRequest) -> axum::res
         claims.owner_user_id.as_deref(),
         claims.project_id.as_deref(),
         session,
+        managed,
     )
     .await
 }
@@ -2160,14 +2177,31 @@ async fn issue_svid_for(
         owner_user_id,
         project_id,
         None,
+        None,
     )
     .await
 }
 
+/// The lifetime of an SVID issued at `now_unix` for `session` (Executor-Enrollment
+/// §3.1.1, K2, decision D5): the ordinary `ttl_secs`, capped at the session's
+/// hard deadline. `None` when the deadline has been reached: no SVID, first or
+/// renewed, is issued for a session past it.
+fn svid_lifetime_secs(
+    ttl_secs: i64,
+    session: Option<&ah_local_db::SvidSessionScope>,
+    now_unix: i64,
+) -> Option<i64> {
+    match session.and_then(|session| session.deadline) {
+        None => Some(ttl_secs),
+        Some(deadline) if deadline <= now_unix => None,
+        Some(deadline) => Some(ttl_secs.min(deadline - now_unix)),
+    }
+}
+
 /// Why a new issuance was not recorded.
 enum IssuanceRefusal {
-    /// The executor id already has a live issuance of the other scope in its
-    /// organization (Executor-Enrollment §3.1.1).
+    /// The executor id already has a live issuance of another kind (scope or
+    /// class) in its organization (Executor-Enrollment §3.1.1).
     ExecutorIdInUse,
     Store(ah_local_db::Error),
 }
@@ -2194,11 +2228,12 @@ async fn record_issued_unless_scope_conflict(
     IssuedSvidStore::lock_identity_on(&mut tx, &row.tenant, &row.vm_id)
         .await
         .map_err(IssuanceRefusal::Store)?;
-    let conflict = IssuedSvidStore::has_live_issuance_of_other_scope_on(
+    let conflict = IssuedSvidStore::has_live_issuance_of_other_kind_on(
         &mut tx,
         &row.tenant,
         &row.vm_id,
         row.session.is_some(),
+        row.managed.is_some(),
         row.issued_at,
     )
     .await
@@ -2222,9 +2257,31 @@ async fn issue_scoped_svid(
     owner_user_id: Option<&str>,
     project_id: Option<&str>,
     session: Option<ah_local_db::SvidSessionScope>,
+    managed: Option<ah_local_db::ManagedExecutorClass>,
 ) -> axum::response::Response {
     let spiffe_id = service.spiffe_id_for_vm(vm_id);
-    let issued = match service.svid_issuer.issue_leaf(&spiffe_id, &[], service.svid_ttl_secs) {
+    // Executor-Enrollment §3.1.1, K2, decision D5: a session-scoped SVID never
+    // outlives its session's deadline, and none is issued past it.
+    let Some(lifetime_secs) = svid_lifetime_secs(
+        service.svid_ttl_secs,
+        session.as_ref(),
+        chrono::Utc::now().timestamp(),
+    ) else {
+        warn!(
+            target: "ah_audit",
+            event = "executor_enrollment_refused",
+            org_id = %org_id,
+            executor_id = %vm_id,
+            reason = "the session's deadline has passed",
+            "refused to issue a session-scoped SVID past its session's deadline"
+        );
+        return err(
+            StatusCode::UNAUTHORIZED,
+            "session_deadline_passed",
+            "the session this token enrolls for has reached its deadline",
+        );
+    };
+    let issued = match service.svid_issuer.issue_leaf(&spiffe_id, &[], lifetime_secs) {
         Ok(s) => s,
         Err(e) => {
             warn!(error = %e, "svid_issuer.issue_leaf failed");
@@ -2252,6 +2309,8 @@ async fn issue_scoped_svid(
         expires_at: issued.not_after_unix,
         revoked_at: None,
         session,
+        // D4: the platform-minted token's class, recorded with the identity.
+        managed,
     };
     match record_issued_unless_scope_conflict(&service, &row).await {
         Ok(()) => {}
@@ -2261,7 +2320,7 @@ async fn issue_scoped_svid(
                 event = "executor_enrollment_refused",
                 org_id = %org_id,
                 executor_id = %vm_id,
-                reason = "the executor id holds a live identity of the other scope",
+                reason = "the executor id holds a live identity of another kind",
                 "refused an enrollment whose executor id is already another kind of identity"
             );
             return err(
@@ -2544,10 +2603,18 @@ async fn rotate_svid_for_identity(
             return Err(RotationError::SessionEnded);
         }
     }
+    // Executor-Enrollment §3.1.1, K2, decision D5: no renewal reaches past the
+    // session's hard deadline, and none is issued once it has passed.
+    let lifetime_secs = svid_lifetime_secs(
+        service.svid_ttl_secs,
+        record.session.as_ref(),
+        chrono::Utc::now().timestamp(),
+    )
+    .ok_or(RotationError::SessionDeadlinePassed)?;
 
     let svid = service
         .svid_issuer
-        .issue_leaf(&record.spiffe_id, &[], service.svid_ttl_secs)
+        .issue_leaf(&record.spiffe_id, &[], lifetime_secs)
         .map_err(|e| RotationError::Internal(e.to_string()))?;
 
     let svid = Arc::new(svid);
@@ -2570,6 +2637,10 @@ async fn rotate_svid_for_identity(
         // Executor-Enrollment §3.1.1: and so does the session scope; losing it
         // would turn a per-session VM into a pool executor.
         session: record.session,
+        // K2, decision D4: and so does the class, unchanged. A renewal never
+        // makes a standard identity managed (nor a managed one standard): the
+        // class is the stored issuance's, and the renewal request carries none.
+        managed: record.managed,
     };
     IssuedSvidStore::record_issued_on(&mut tx, &row)
         .await
@@ -2588,6 +2659,8 @@ pub enum RotationError {
     Expired,
     #[error("the session the svid is bound to has ended")]
     SessionEnded,
+    #[error("the session the svid is bound to has reached its deadline")]
+    SessionDeadlinePassed,
     #[error("internal: {0}")]
     Internal(String),
 }
@@ -2800,6 +2873,7 @@ mod byo_tests {
                     expires_at: i64::MAX,
                     revoked_at: None,
                     session: None,
+                    managed: None,
                 })
                 .await
                 .expect("seed SVID");

@@ -1,0 +1,20 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Inbox Prioritization M6 — scripted Manager steer at a cache-deadline
+# evaluation. The implementation agent is held on its confirmation question
+# ("Delete temp/scratch.tmp?", embedding AQA-M8-MARKER-PARKED); with the
+# category outside --auto-answer the Manager may only continue, and this
+# response is that continue. Served by the LLM API Proxy in test-server mode
+# to the Manager's production HttpManagerLlm.
+name: Manager Continue At Cache Deadline M6
+description: Scripted Manager continue decision for a held question at a cache-deadline evaluation, via the LLM API Proxy
+tags: [manager, manager-decision, inbox-prioritization, m6]
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'AQA-M8-MARKER-PARKED'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: '{"action":"continue","message":"While the deletion waits for the user, update the README section on scratch files."}'

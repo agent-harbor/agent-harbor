@@ -197,13 +197,14 @@ provider at the scope, then `enable` the new one.
 
 ✓ **Category filter.** `ah extensions list --category <CATEGORY>` lists only the
 Extensions whose manifest declares that category; an unregistered category is
-refused. The registered category is `practice`
+refused. The registered categories are `practice`, `workspace-template`,
+`saas-connector` and `department-preset`
 ([Extensions → Categories](../Extensions.md#categories)).
 
 ### Operational Notes
 
 - The offered Marketplace catalog is refreshed as part of the general server configuration reload (`ah config reload`).
-- Per-task overrides on agent-launch commands use `--with <ext>` and `--without <ext>`.
+- Per-task overrides on agent-launch commands use `--with <ext>` and `--without <ext>`; `ah task create` accepts `--with`. A SaaS connector or department preset named by `--with` also enables its transitive `depends_on` Extensions ([Department SaaS Connectors](../Department-SaaS-Connectors.md)).
 
 ---
 

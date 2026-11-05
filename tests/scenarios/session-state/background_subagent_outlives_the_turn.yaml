@@ -1,0 +1,28 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+# Session-state scenario (specs/Scenario-Format.md § Session-state scenarios).
+name: background_subagent_outlives_the_turn
+agent: claude-code
+description: >-
+  One background sub-agent outlives the main turn. The Stop is not a wait on
+  the operator; the sub-agent's notification resumes the agent, and only the
+  Stop after that needs input.
+steps:
+  - hook: UserPromptSubmit
+    expect: { state: working, needsInput: false }
+  - transcript: { asyncAgentLaunched: { agentId: a1, description: Review the change } }
+    expect: { state: working, subAgents: 1 }
+  - transcript: { assistantText: { text: The review runs in the background. } }
+    expect: { state: working, subAgents: 1 }
+  - hook: Stop
+    expect: { state: waiting_on_background, needsInput: false, checkpoint: false, subAgents: 1 }
+  - advance: 3m
+    expect: { state: waiting_on_background, needsInput: false, subAgents: 1 }
+  - transcript: { taskNotification: { taskId: a1, status: completed } }
+    expect: { state: waiting_on_background, needsInput: false, subAgents: 0, queuedInput: 1 }
+  - transcript: { dequeue: {} }
+    expect: { state: working, queuedInput: 0 }
+  - transcript: { userPrompt: { origin: task-notification } }
+    expect: { state: working }
+  - hook: Stop
+    expect: { state: waiting_on_operator, needsInput: true, checkpoint: true, subAgents: 0 }

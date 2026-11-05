@@ -6,12 +6,7 @@ name = "voice-poc-talker"
 version = "0.1.0"
 description = "Throwaway speech-to-speech talker behind an OpenAI Realtime WebSocket subset (local: LFM2.5-Audio on MLX)"
 requires-python = ">=3.12,<3.13"
-dependencies = [
-  "mlx-audio==0.6.0",
-  "websockets>=15",
-  "numpy",
-  "soundfile",
-]
+dependencies = ["mlx-audio==0.6.0", "websockets>=15", "numpy", "soundfile"]
 
 [tool.uv]
 package = false

@@ -21,7 +21,7 @@ import {
   getAhBinaryPath,
 } from './ah-webui-subprocess';
 import { createTrayFeedbackFeed } from './tray-feedback-feed';
-import { ensureBackgroundProcessRunning } from './background-process';
+import { startBackgroundProcess } from './background-process';
 import { appFeedbackEntries, feedbackNotification, LAUNCHER_CHANNEL } from './tray-activity';
 import {
   getWebuiConfig,
@@ -37,6 +37,7 @@ import { registerGlobalShortcuts, unregisterGlobalShortcuts } from './shortcuts'
 import {
   parseAgentHarborUrl,
   getWebuiRoute,
+  isPortalLink,
   ACCOUNT_LIMITS_ROUTE,
   PROTOCOL_SCHEME,
   type TaskUrlAction,
@@ -55,7 +56,9 @@ import {
 // import { buildInfo, longVersionString } from './build-info';
 // NOTE: wizard-window is imported dynamically after userData is set (see below)
 import { createApplicationMenu } from './menu';
+import { openHealthWindow, setupHealthIpcHandlers } from './health/health-window';
 import { routeWindowOpensToBrowser } from './external-links';
+import { showWhenFirstReady } from './window-show';
 import {
   guiTokenWithWebuiUrlEnabled,
   installDaemonAuthorization,
@@ -584,12 +587,9 @@ function createMainWindow(): void {
 
   loadWebUI();
 
-  // Show window when ready to prevent visual flash
-  mainWindow.once('ready-to-show', () => {
-    if (mainWindow) {
-      mainWindow.show();
-    }
-  });
+  // Show the window when it is ready (no visual flash) or, where the hidden
+  // window never paints (Wayland), when its first load ends.
+  showWhenFirstReady(mainWindow);
 
   // Handle window state changes
   mainWindow.on('resize', () => {
@@ -728,8 +728,15 @@ function handleDeepLink(url: string): void {
   const result = parseAgentHarborUrl(url);
   if (!result.success) {
     // Unknown and malformed links open nothing (Handling-AH-URL-Scheme.md
-    // "Reject unknown hosts/components"); the window keeps its view.
-    console.error(`[main] Invalid deep link URL: ${result.error}`);
+    // "Reject unknown hosts/components"); the window keeps its view. A refused
+    // portal link tells the user why (AUL-AREQ1); the notice text is fixed, so
+    // it never echoes the link's own text.
+    console.error(`[main] Invalid deep link URL (${result.code}): ${result.error}`);
+    if (isPortalLink(url)) {
+      showLinkNotice(
+        'Agent Harbor did not open that link. Portal links name one page, for example portal/account-limits.',
+      );
+    }
     return;
   }
 
@@ -738,9 +745,24 @@ function handleDeepLink(url: string): void {
     console.log('[main] TUI launch requested (not yet implemented)');
   }
 
+  // A link that asked for the TUI opens in the app with a notice (AUL-AREQ2,
+  // fail-soft). The notice is shown, never dropped.
+  if (result.notice) {
+    console.log(`[main] Deep link opened in ${result.surface} instead: ${result.notice.message}`);
+    showLinkNotice(result.notice.message);
+  }
+
   const route = getWebuiRoute(result.action);
   console.log(`[main] Parsed deep link -> route: ${route}`);
   navigateToRoute(route);
+}
+
+/** Tell the user about a link event (a fallback or a refusal). */
+function showLinkNotice(body: string): void {
+  const outcome = showNotification({ title: 'Agent Harbor', body });
+  if (!outcome.success) {
+    console.warn(`[main] Could not show link notice: ${outcome.error}`);
+  }
 }
 
 // Test native addon functionality on startup (skip verbose logging in automation mode)
@@ -1006,22 +1028,30 @@ app.whenReady().then(async () => {
     // Normal mode: create the main window
     createMainWindow();
 
-    // Create application menu
-    createApplicationMenu({ openAccountLimits: () => openAccountLimits() });
-    // Turning account limits notifications on or off, or pinning an account,
-    // through the app takes effect at once.
-    onGuiConfigChange(syncAccountLimitsNotifications);
-    console.log('[main] Application menu initialized');
-
     // The tray icon and launcher hotkeys live in the resident Tier-1
-    // launcher; make sure it is registered for login and running.
-    ensureBackgroundProcessRunning({
+    // launcher; make sure it is registered for login and running. A packaged
+    // app also reports a missing, failed or stopped one, and its Help menu
+    // gets "Background Process Status…" (specs/Agent-Harbor-GUI.md §
+    // "Background Process Problems"). This returns without waiting for it.
+    const backgroundProcessStatus = startBackgroundProcess({
       ahBinary: getAhBinaryPath(),
-      registerAutostart: app.isPackaged,
       // An AppImage runs from a temporary mount; relaunch it through the
       // image itself. A development build has no executable of its own.
       appBinary: app.isPackaged ? (process.env['APPIMAGE'] ?? process.execPath) : undefined,
     });
+
+    // Create application menu
+    createApplicationMenu({
+      openAccountLimits: () => openAccountLimits(),
+      openHealth: () => openHealthWindow(),
+      showBackgroundProcessStatus: backgroundProcessStatus
+        ? () => void backgroundProcessStatus.showDialog()
+        : undefined,
+    });
+    // Turning account limits notifications on or off, or pinning an account,
+    // through the app takes effect at once.
+    onGuiConfigChange(syncAccountLimitsNotifications);
+    console.log('[main] Application menu initialized');
 
     // Initialize global keyboard shortcuts (M7)
     // These work even when the app is not focused
@@ -1062,6 +1092,9 @@ app.whenReady().then(async () => {
     const wizardModule = await import('./onboarding-wizard/wizard-window');
     wizardModule.setupWizardIpcHandlers();
     console.log('[main] Onboarding wizard IPC handlers initialized');
+
+    // Health page IPC (M9): the window itself opens from the menu.
+    setupHealthIpcHandlers();
 
     // Check if onboarding wizard should be shown on first launch (M30)
     // This replaces the individual prompts for CLI symlink, FSKit, and daemon

@@ -346,6 +346,12 @@ impl PromptAssembler {
                 context.concurrent_user_sessions.unwrap_or(1).to_string(),
             ),
             (
+                "CACHE_DEADLINE",
+                crate::decision::timing::DeadlineEvaluation::render(
+                    context.cache_deadline.as_ref(),
+                ),
+            ),
+            (
                 "PROJECT_SUMMARY",
                 context.project_summary.clone().unwrap_or_else(|| empty.clone()),
             ),

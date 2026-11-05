@@ -177,8 +177,8 @@ function mixedAccounts(now: number): AccountLimits[] {
       ],
       { availability: { state: 'now', available_at_ms: null, reason: null, stale: true } },
     ),
-    // Open Question 23's subject (the presumed 0 % of a rolled-over window):
-    // drawn as it is today, only checked to keep the layout.
+    // Open Question 23's subject, decided (Option B) and changed by AL51: a
+    // rolled-over window's cell is its reset time, in the same row.
     currentAccount(now, 'claude:rolled-c', [
       window(now, {
         used_percent: 80,
@@ -348,8 +348,10 @@ function expectOneLayout(expected: Expected): void {
     for (const bar of ['5h', 'weekly']) {
       const meter = row.querySelector(`[data-testid="account-limits-${bar}-${id}-meter"]`);
       const noCap = row.querySelector(`[data-testid="account-limits-${bar}-${id}-no-cap"]`);
+      const reset = row.querySelector(`[data-testid="account-limits-${bar}-${id}-reset"]`);
       if (meter !== null) {
         expect(noCap, `${id} ${bar}: a bar or "No 5h cap", never both`).toBeNull();
+        expect(reset, `${id} ${bar}: a bar or its reset time, never both`).toBeNull();
         const eta = row.querySelector(`[data-testid="account-limits-${bar}-${id}-eta"]`);
         expect(eta, `${id} ${bar} eta`).not.toBeNull();
         expect(eta!.getAttribute('title')).toBeTruthy();
@@ -363,6 +365,17 @@ function expectOneLayout(expected: Expected): void {
         expect(noCap.getAttribute('title')).toBe(NO_CAP_NAME);
         expect(row.querySelector(`[data-testid="account-limits-${bar}-${id}-eta"]`)).toBeNull();
         expect(noCap.closest('td')!.querySelector('[role="meter"]')).toBeNull();
+      } else if (reset !== null) {
+        // AL51: a rolled-over window's cell is its reset time, named; no
+        // bar, dashed track, marker, share or ETA line.
+        expect(reset.textContent).toMatch(/^reset (at .+|since)$/);
+        expect(reset.getAttribute('aria-label')).toMatch(
+          / limit reset (at .+|since); not read since$/,
+        );
+        expect(reset.getAttribute('title')).toBe(reset.getAttribute('aria-label'));
+        expect(row.querySelector(`[data-testid="account-limits-${bar}-${id}-eta"]`)).toBeNull();
+        expect(reset.closest('td')!.querySelector('[role="meter"]')).toBeNull();
+        expect(reset.closest('td')!.querySelector('[class*="dashed"]')).toBeNull();
       } else {
         const none = row.querySelector(`[data-testid="account-limits-${bar}-${id}-none"]`);
         expect(none, `${id} ${bar} placeholder`).not.toBeNull();
@@ -586,6 +599,17 @@ const PAGE_CASES: PageCase[] = [
         screen.getByTestId(`account-limits-liveness-${id}`).getAttribute('data-freshness');
       expect(freshness('claude-fresh-a')).toBe('fresh');
       expect(freshness('claude-stale-b')).toBe('stale');
+      // AL51: the rolled-over row keeps the six cells, the reset-only cell
+      // in the 5h column in place of the bar, its weekly bar beside it.
+      const rolled = screen.getByTestId('account-limits-row-claude-rolled-c');
+      expect(rolled.querySelectorAll(':scope > th, :scope > td')).toHaveLength(HEADERS.length);
+      const reset = screen.getByTestId('account-limits-5h-claude-rolled-c-reset');
+      expect(reset.closest('td')!.parentElement).toBe(rolled);
+      expect([...rolled.children].indexOf(reset.closest('td')!)).toBe(1);
+      expect(reset.textContent).toMatch(/^reset at /);
+      expect(screen.queryByTestId('account-limits-5h-claude-rolled-c-meter')).toBeNull();
+      expect(screen.getByTestId('account-limits-weekly-claude-rolled-c-meter')).toBeTruthy();
+      expect(rolled.textContent).not.toMatch(/presumed/);
       // No reading yet: the same row, its cells' placeholders.
       expect(screen.getByTestId('account-limits-5h-codex-unread-d-none')).toBeTruthy();
       expect(screen.getByTestId('account-limits-weekly-codex-unread-d-none')).toBeTruthy();

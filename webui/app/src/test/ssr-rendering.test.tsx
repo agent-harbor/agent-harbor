@@ -176,6 +176,8 @@ describe('M6: SSR Content Validation', () => {
       statusOptions: [],
       repoFilter: () => '',
       setRepoFilter: vi.fn(),
+      sortOrder: () => 'newest' as const,
+      setSortOrder: vi.fn(),
       requestSessionsRefresh,
       setInitialSessions: vi.fn(),
     };
@@ -222,6 +224,7 @@ describe('M6: SSR Content Validation', () => {
       changeAgentSelections: vi.fn(),
       canSubmit: () => true,
       isSubmitting: () => false,
+      interaction: () => ({}),
       submit: vi.fn(),
       removeDraft: vi.fn(),
       launchExtras: () => [],

@@ -626,6 +626,8 @@ fn daemon_endpoints_from_pid_file_uses_rest_and_fleet() {
         acp_sock: None,
         task_manager_sock: None,
         build: None,
+        commit: None,
+        log_file: None,
     };
 
     let endpoints = daemon_endpoints_from_pid_file(Some(&pid), 3999);
@@ -654,6 +656,8 @@ fn daemon_endpoints_from_pid_file_falls_back_to_rest_port_and_brackets_ipv6() {
         acp_sock: None,
         task_manager_sock: None,
         build: None,
+        commit: None,
+        log_file: None,
     };
 
     let endpoints = daemon_endpoints_from_pid_file(Some(&pid), 3999);
@@ -791,6 +795,8 @@ async fn wait_for_vm_session_daemon_endpoints_rejects_live_daemon_without_fleet(
             acp_sock: None,
             task_manager_sock: None,
             build: None,
+            commit: None,
+            log_file: None,
         },
     )
     .expect("write pid file");
@@ -7962,6 +7968,60 @@ fn custom_llm_api_only_skips_implicit_stored_credentials() {
     );
 }
 
+/// The production Nix layout: the wrapper `<out>/bin/ah` (`AH_BIN`) execs
+/// the binary in another store path, prepends `<out>/bin` to `PATH`, and the
+/// user's profile links to `<out>/bin/ah`. The agent keeps the profile route
+/// and loses `<out>/bin`, so after the host upgrades its `ah` is the host's
+/// current one; without a profile route, the launch prepends its own
+/// directory as before (issue
+/// 2026-11-02-an-agent-session-keeps-calling-the-ah-it-was-launched-with-after-the-host-upgrades).
+#[cfg(unix)]
+#[test]
+fn agent_path_reaches_ah_through_the_profile_not_a_pinned_store_path() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let make = |path: &Path| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let out_bin = root.join("store-out").join("bin");
+    let cli_bin = root.join("store-cli").join("bin");
+    let other_out_bin = root.join("store-other-out").join("bin");
+    make(&out_bin.join("ah"));
+    make(&cli_bin.join("ah"));
+    make(&other_out_bin.join("ah"));
+    // ~/.nix-profile -> home-manager-path, whose bin/ah links to <out>/bin/ah.
+    let hm_path = root.join("store-hm-path");
+    std::fs::create_dir_all(hm_path.join("bin")).unwrap();
+    symlink(out_bin.join("ah"), hm_path.join("bin").join("ah")).unwrap();
+    let profile = root.join("profile");
+    symlink(&hm_path, &profile).unwrap();
+    let profile_bin = profile.join("bin");
+    let exe = cli_bin.join("ah");
+    let identity = out_bin.join("ah");
+    let join = |dirs: &[&Path]| std::env::join_paths(dirs).unwrap();
+
+    let path = join(&[&out_bin, &profile_bin, Path::new("/usr/bin")]);
+    assert_eq!(
+        path_reaching_ah_through_a_link(&path, &exe, Some(&identity)),
+        Some(join(&[&profile_bin, Path::new("/usr/bin")])),
+        "the pinned <out>/bin is dropped; the profile route stays"
+    );
+    let no_profile = join(&[&out_bin, Path::new("/usr/bin")]);
+    assert_eq!(
+        path_reaching_ah_through_a_link(&no_profile, &exe, Some(&identity)),
+        None,
+        "without a link to this build the launch prepends as before"
+    );
+    let other_build = join(&[&other_out_bin, Path::new("/usr/bin")]);
+    assert_eq!(
+        path_reaching_ah_through_a_link(&other_build, &exe, Some(&identity)),
+        None
+    );
+}
+
 /// Tests prepend_path_var deduplicates existing paths in LD_PRELOAD.
 #[test]
 #[serial_test::serial(env)]
@@ -9222,6 +9282,8 @@ async fn recorded_acp_daemon_sockets_follow_the_daemon_that_serves_the_launch() 
         acp_sock: None,
         task_manager_sock: Some(custom.clone()),
         build: None,
+        commit: None,
+        log_file: None,
     };
     let observe = |label: &str| {
         let candidates = daemon_task_manager_socket_candidates(&pid_file, cold_start.clone());
@@ -14782,6 +14844,7 @@ async fn the_tui_injection_decision_is_handed_to_the_recorder_over_its_ipc_socke
     let socket = scratch.path().join("recorder.sock");
     let (_server, mut commands) = ah_recorder::ipc::IpcServer::start(
         ah_recorder::ipc::IpcServerConfig {
+            daemon_spawner: None,
             socket_path: socket.clone(),
         },
         std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -16966,5 +17029,127 @@ fn a_sandboxed_launch_dials_a_loopback_llm_endpoint_at_the_slirp_host() {
         "not a url",
     ] {
         assert_eq!(sandbox_reachable_llm_api(unchanged), unchanged);
+    }
+}
+
+/// Continuous snapshots are opt-in for every agent, not only Claude Code
+/// (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Continuous snapshots are
+/// opt-in"): a launch hands its agent a snapshot command only when
+/// `--fs-snapshots` names a provider, never for `disable`, `auto` or no flag,
+/// and never under the orchestrator's `--continuous-snapshots off`. The
+/// turn-boundary activity command is handed over in every case, and the agent
+/// is told the decision in `AH_CONTINUOUS_SNAPSHOTS`.
+///
+/// Each agent that installs a snapshot hook keys it on `snapshot_cmd` alone:
+/// Claude Code's `PostToolUse` hook, OpenCode's
+/// `.opencode/plugin/ah-snapshot.ts`, Muse's hooks and ACP's
+/// `ACP_SNAPSHOT_CMD`. `tests/fs_snapshot_leak_zfs.rs` drives Claude Code and
+/// OpenCode end to end; Muse and ACP are covered here only. The configured
+/// `fs-snapshots` opt-in is process state the `ah` entry point sets, so the
+/// configuration-file cases are in that end-to-end file as well; this unit
+/// test process never sets it, so the configuration cannot decide a case
+/// here.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn only_a_named_provider_hands_any_agent_a_snapshot_command() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    use super::super::account_resolution::ResolvedCredentials;
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    assert_eq!(
+        crate::continuous_snapshots::configured_fs_snapshots(),
+        None,
+        "this test assumes no configured fs-snapshots selector in the unit-test process"
+    );
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let log = create_test_log("only_a_named_provider_hands_any_agent_a_snapshot_command");
+    let _failure_log = FailureLog(log.clone());
+    let _home = EnvVarGuard::set_path("AH_HOME", home.path());
+    let _real_home = EnvVarGuard::set_path("_AH_TEST_HOME", home.path());
+    let _db = EnvVarGuard::set_path("AH_DAEMON_DB_PATH", &home.path().join("daemon.db"));
+    let cwd = work.path().to_string_lossy().into_owned();
+
+    // (launch arguments, the provider the snapshot hook must name, if any)
+    let cases: [(&[&str], Option<&str>); 6] = [
+        (&["--fs-snapshots", "disable"], None),
+        (&[], None),
+        (&["--fs-snapshots", "auto"], None),
+        (&["--fs-snapshots", "zfs"], Some("zfs")),
+        (&["--fs-snapshots", "git"], Some("git")),
+        (
+            &["--fs-snapshots", "zfs", "--continuous-snapshots", "off"],
+            None,
+        ),
+    ];
+    for agent in [
+        AgentSoftware::Claude,
+        AgentSoftware::Opencode,
+        AgentSoftware::Muse,
+        AgentSoftware::Acp,
+    ] {
+        for (launch_args, expected_provider) in cases {
+            let mut argv = vec![
+                "cmd",
+                "--agent",
+                agent.cli_arg(),
+                "--home-isolation",
+                "host",
+                "--working-copy",
+                "in-place",
+                "--cwd",
+                &cwd,
+                "--prompt",
+                "edit a file",
+            ];
+            argv.extend(launch_args);
+            let args = Wrapper::parse_from(&argv).args;
+            let config = args
+                .build_agent_config(agent, &ResolvedCredentials::EnvironmentFallback)
+                .await
+                .unwrap_or_else(|error| panic!("{agent:?} {launch_args:?}: {error:#}"));
+            let continuous: Vec<&str> = config
+                .env_vars
+                .iter()
+                .filter(|(key, _)| key == crate::continuous_snapshots::CONTINUOUS_SNAPSHOTS_ENV)
+                .map(|(_, value)| value.as_str())
+                .collect();
+            let line = format!(
+                "{agent:?} {launch_args:?}: snapshot_cmd={:?} activity_cmd={:?} \
+                 AH_CONTINUOUS_SNAPSHOTS={continuous:?}\n",
+                config.snapshot_cmd, config.activity_cmd
+            );
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&log)
+                .and_then(|mut file| std::io::Write::write_all(&mut file, line.as_bytes()))
+                .unwrap();
+            match expected_provider {
+                None => assert_eq!(config.snapshot_cmd, None, "no snapshot command: {line}"),
+                Some(provider) => assert!(
+                    config.snapshot_cmd.as_deref().is_some_and(|cmd| cmd
+                        .contains(&format!(" agent fs snapshot --fs-snapshots {provider}"))),
+                    "the snapshot command must name its provider: {line}"
+                ),
+            }
+            assert_eq!(
+                continuous,
+                [if expected_provider.is_some() {
+                    "on"
+                } else {
+                    "off"
+                }],
+                "the agent must be told the decision exactly once: {line}"
+            );
+            assert!(
+                config.activity_cmd.as_deref().is_some_and(|cmd| {
+                    cmd.contains(" agent fs snapshot") && !cmd.contains("--fs-snapshots")
+                }),
+                "the activity command must be handed over in every case: {line}"
+            );
+        }
     }
 }

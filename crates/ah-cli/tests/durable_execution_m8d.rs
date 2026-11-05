@@ -233,6 +233,7 @@ async fn read_routing_strong_reads_go_to_primary() {
                 shard_id: None,
                 region: None,
                 attributes: None,
+                expires_at: None,
             })
             .await
             .expect("seed replica-only lease");

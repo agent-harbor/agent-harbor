@@ -9,11 +9,21 @@ import type { SessionsResponse } from '../../../lib/server-data.js';
 
 import { SessionCard } from './SessionCard';
 import { useDrafts } from '../../../contexts/DraftContext';
-import { useSession } from '../../../contexts/SessionContext';
+import { SESSIONS_MAX_LOADED, useSession } from '../../../contexts/SessionContext';
+import { useInbox } from '../../../contexts/InboxContext';
+import { sortByInbox } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
 
 interface TaskFeedSessionsSectionProps {
   /** Initial sessions for SSR rendering - bypasses context for immediate availability */
   initialSessions?: SessionsResponse | undefined;
+  /**
+   * Listed below the dashboard's tasks: the ids of the sessions those tasks
+   * already show. Every other session is listed — the fleet's sessions the
+   * local daemon lists, the direct sessions other machines registered with
+   * this server, sessions started from the CLI — with no empty state of its
+   * own (`specs/WebUI-PRD.md`, "Sessions beside tasks").
+   */
+  besideTasks?: ReadonlySet<string> | undefined;
 }
 
 export const TaskFeedSessionsSection = (props: TaskFeedSessionsSectionProps) => {
@@ -22,14 +32,17 @@ export const TaskFeedSessionsSection = (props: TaskFeedSessionsSectionProps) => 
     filteredSessions: contextFilteredSessions,
     sessionsData: contextSessionsData,
     statusFilter,
+    sortOrder,
+    loadMoreSessions,
   } = useSession();
+  const inbox = useInbox();
 
   const draftsCount = () => drafts().length;
 
   // During SSR, use initialSessions prop directly if available.
   // This avoids the reactive signal update timing issue where the context
   // memos are evaluated before setInitialSessions() is called.
-  const filteredSessions = createMemo<Session[]>(() => {
+  const visibleSessions = createMemo<Session[]>(() => {
     // Prefer prop sessions for SSR (they're available synchronously)
     const propSessions = props.initialSessions?.items ?? [];
     const contextSessions = contextFilteredSessions();
@@ -46,6 +59,14 @@ export const TaskFeedSessionsSection = (props: TaskFeedSessionsSectionProps) => 
 
     // Otherwise use context (client-side with reactive updates)
     return contextSessions;
+  });
+  const filteredSessions = createMemo<Session[]>(() => {
+    const owned = props.besideTasks;
+    const sessions = owned
+      ? visibleSessions().filter(session => !owned.has(session.id))
+      : visibleSessions();
+    // "Inbox order": the waiting sessions first, in the server's order.
+    return sortOrder() === 'inbox' && inbox ? sortByInbox(sessions, inbox.items()) : sessions;
   });
 
   const sessionsInfo = createMemo<SessionsResponse>(() => {
@@ -72,22 +93,41 @@ export const TaskFeedSessionsSection = (props: TaskFeedSessionsSectionProps) => 
               )}
             </For>
           </ul>
+        </div>
+      </Show>
 
-          <Show when={(sessionsInfo().total ?? 0) > filteredSessions().length}>
-            <div class="mt-4 text-center text-sm text-muted" role="status">
-              Showing {filteredSessions().length} of {sessionsInfo().total ?? 0} sessions
-            </div>
+      {/* The newest sessions are loaded first, the rest a page at a time. Shown
+          whether or not any of the loaded ones is listed here: below the
+          tasks, the loaded page may be all task sessions. */}
+      <Show when={(sessionsInfo().total ?? 0) > sessionsInfo().items.length}>
+        <div class="mt-4 flex items-center justify-center gap-3 text-sm text-muted">
+          <span role="status">
+            Loaded the newest {sessionsInfo().items.length} of {sessionsInfo().total ?? 0} sessions
+          </span>
+          <Show when={sessionsInfo().items.length < SESSIONS_MAX_LOADED}>
+            <button
+              type="button"
+              data-testid="sessions-show-more"
+              class="rounded border border-default px-2 py-0.5 text-secondary hover:text-primary"
+              onClick={() => loadMoreSessions()}
+            >
+              Show more
+            </button>
           </Show>
         </div>
       </Show>
 
-      <Show when={sessionsInfo().items.length > 0 && filteredSessions().length === 0}>
+      <Show
+        when={
+          !props.besideTasks && sessionsInfo().items.length > 0 && filteredSessions().length === 0
+        }
+      >
         <div class="py-8 text-center text-sm text-muted" role="status">
           No sessions match the selected filter.
         </div>
       </Show>
 
-      <Show when={sessionsInfo().items.length === 0 && draftsCount() === 0}>
+      <Show when={!props.besideTasks && sessionsInfo().items.length === 0 && draftsCount() === 0}>
         <div class="py-8 text-center" role="status">
           <svg
             class="mx-auto h-12 w-12 text-secondary"

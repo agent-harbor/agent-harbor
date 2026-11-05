@@ -536,6 +536,7 @@ async fn acp_connect(
     State(state): State<Arc<AcpTransportState>>,
     Query(_query): Query<AcpQuery>,
     ws: WebSocketUpgrade,
+    upgrade_activity: Option<axum::Extension<crate::request_activity::UpgradeActivity>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
     // Connection limit
@@ -566,7 +567,13 @@ async fn acp_connect(
     };
 
     let header_clone = headers.clone();
-    ws.on_upgrade(move |socket| handle_socket(socket, state, permit, claims, header_clone))
+    // The upgraded connection is activity of the daemon hosting this server
+    // for as long as it is open (`crate::request_activity`).
+    let held = crate::request_activity::hold_upgraded(upgrade_activity);
+    ws.on_upgrade(move |socket| async move {
+        let _held = held;
+        handle_socket(socket, state, permit, claims, header_clone).await
+    })
 }
 
 fn authenticate(

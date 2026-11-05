@@ -590,6 +590,53 @@ impl AgentStatusArgs {
                 let timestamp = format_timestamp(e.timestamp);
                 println!("[{}] AWAITING INPUT KIND: {:?}", timestamp, e.kind);
             }
+            SessionEvent::SessionActivityObservation(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] {}: {}",
+                    timestamp,
+                    String::from_utf8_lossy(&e.name),
+                    String::from_utf8_lossy(&e.payload)
+                );
+            }
+            SessionEvent::SessionGitCommitAttributed(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] COMMIT ATTRIBUTED: {} +{} -{}",
+                    timestamp,
+                    String::from_utf8_lossy(&e.commit_sha),
+                    e.lines_added,
+                    e.lines_removed
+                );
+            }
+            SessionEvent::SessionPullRequestAttributed(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] PULL REQUEST ATTRIBUTED: {} #{} {}",
+                    timestamp,
+                    e.forge_kind.as_str(),
+                    e.pr_number,
+                    e.state.as_str()
+                );
+            }
+            SessionEvent::SessionRepoInventorySample(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] REPOSITORY INVENTORY: {} code / {} doc lines, {}",
+                    timestamp,
+                    e.tracked_code_loc,
+                    e.tracked_doc_loc,
+                    e.test_count_label()
+                );
+            }
+            SessionEvent::SessionDeepResearchCompleted(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] DEEP RESEARCH COMPLETED: {}",
+                    timestamp,
+                    e.provider.as_str()
+                );
+            }
             SessionEvent::InvestigationVerdict(e) => {
                 let timestamp = format_timestamp(e.timestamp);
                 let verdict = String::from_utf8_lossy(&e.verdict);

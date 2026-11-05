@@ -1,0 +1,895 @@
+{
+  "data": {
+    "r0": null,
+    "r1": {
+      "dev": {
+        "compare": {
+          "aheadBy": 64,
+          "behindBy": 0
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "238a3a5b9fe9346868cc7fab84a8aa54513287dd"
+        }
+      },
+      "a2d": {
+        "nodes": [
+          {
+            "name": "agents-to-dev-2026-10-03",
+            "target": {
+              "oid": "a377df6ddda24afddade5705b0e74caa9c97e034",
+              "committedDate": "2026-10-09T04:30:43Z"
+            },
+            "toDev": {
+              "behindBy": 59
+            }
+          }
+        ]
+      },
+      "prs": {
+        "nodes": [
+          {
+            "number": 15,
+            "headRefName": "dependabot/npm_and_yarn/spike/multi-bf11708b5f",
+            "state": "OPEN",
+            "mergedAt": null,
+            "url": "https://github.com/metacraft-labs/aztec-avm-runtime/pull/15",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 14,
+            "headRefName": "dependabot/npm_and_yarn/probe-mt/follow-redirects-1.16.1",
+            "state": "OPEN",
+            "mergedAt": null,
+            "url": "https://github.com/metacraft-labs/aztec-avm-runtime/pull/14",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 13,
+            "headRefName": "dependabot/npm_and_yarn/drift/multi-57637e47fe",
+            "state": "OPEN",
+            "mergedAt": null,
+            "url": "https://github.com/metacraft-labs/aztec-avm-runtime/pull/13",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 9,
+            "headRefName": "dependabot/npm_and_yarn/spike/fast-copy-4.1.2",
+            "state": "OPEN",
+            "mergedAt": null,
+            "url": "https://github.com/metacraft-labs/aztec-avm-runtime/pull/9",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 7,
+            "headRefName": "dependabot/npm_and_yarn/spike/axios-1.20.0",
+            "state": "OPEN",
+            "mergedAt": null,
+            "url": "https://github.com/metacraft-labs/aztec-avm-runtime/pull/7",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "r2": {
+      "dev": {
+        "compare": {
+          "aheadBy": 26,
+          "behindBy": 0
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "5b7864a631e4f3ca33cddbcce72cd48c07d2a0c5"
+        }
+      },
+      "a2d": {
+        "nodes": [
+          {
+            "name": "agents-to-dev-2026-10-03",
+            "target": {
+              "oid": "18b7eec8e2b3e172b1415f61a14e842046e78739",
+              "committedDate": "2026-10-02T15:39:23Z"
+            },
+            "toDev": {
+              "behindBy": 0
+            }
+          },
+          {
+            "name": "agents-to-dev-2026-10-09",
+            "target": {
+              "oid": "cf69cb9b24672aace86118d3949fa8663f85b49c",
+              "committedDate": "2026-10-09T22:02:21Z"
+            },
+            "toDev": {
+              "behindBy": 0
+            }
+          },
+          {
+            "name": "agents-to-dev-2026-10-20b",
+            "target": {
+              "oid": "4290e8b2272d5be572b6149f3374a08ea1d81411",
+              "committedDate": "2026-10-20T15:02:13Z"
+            },
+            "toDev": {
+              "behindBy": 0
+            }
+          },
+          {
+            "name": "agents-to-dev-2026-10-20",
+            "target": {
+              "oid": "2e0897c6d46b96968a1866c5370e649e3ce4bb93",
+              "committedDate": "2026-10-20T13:55:03Z"
+            },
+            "toDev": {
+              "behindBy": 0
+            }
+          },
+          {
+            "name": "agents-to-dev-2026-10-22b",
+            "target": {
+              "oid": "bbcc8709d0946a5d97a61fcb95e8bbee699398a1",
+              "committedDate": "2026-10-22T19:07:50Z"
+            },
+            "toDev": {
+              "behindBy": 0
+            }
+          },
+          {
+            "name": "agents-to-dev-2026-10-22",
+            "target": {
+              "oid": "34a8641d67a00498ff33a0ec091c0f78a62f8cc7",
+              "committedDate": "2026-10-22T14:28:45Z"
+            },
+            "toDev": {
+              "behindBy": 0
+            }
+          },
+          {
+            "name": "agents-to-dev-2026-10-23-sol",
+            "target": {
+              "oid": "6098f6a51d57c877282abf477e80cca18178693b",
+              "committedDate": "2026-10-23T16:23:41Z"
+            },
+            "toDev": {
+              "behindBy": 0
+            }
+          },
+          {
+            "name": "agents-to-dev-2026-10-23",
+            "target": {
+              "oid": "8c6741e9ab0f41c9d19f283f2cd742f95445b50b",
+              "committedDate": "2026-10-23T04:25:10Z"
+            },
+            "toDev": {
+              "behindBy": 0
+            }
+          },
+          {
+            "name": "agents-to-dev-2026-10-25b",
+            "target": {
+              "oid": "684a53f8f65d7cf81da735ccc83b5a8548f29702",
+              "committedDate": "2026-10-25T09:26:13Z"
+            },
+            "toDev": {
+              "behindBy": 0
+            }
+          },
+          {
+            "name": "agents-to-dev-2026-10-25",
+            "target": {
+              "oid": "9174e44d1c8c55fa8d6300ee5532ec8af9d2cc9b",
+              "committedDate": "2026-10-24T23:59:22Z"
+            },
+            "toDev": {
+              "behindBy": 0
+            }
+          },
+          {
+            "name": "agents-to-dev-2026-10-31b",
+            "target": {
+              "oid": "d4a68d5e446f9e54ab529e5c3039cf063de378c4",
+              "committedDate": "2026-11-01T22:03:48Z"
+            },
+            "toDev": {
+              "behindBy": 0
+            }
+          },
+          {
+            "name": "agents-to-dev-2026-10-31",
+            "target": {
+              "oid": "0992a134f947a878959a5ae3f61a1107b9d26b60",
+              "committedDate": "2026-10-31T01:14:46Z"
+            },
+            "toDev": {
+              "behindBy": 0
+            }
+          },
+          {
+            "name": "agents-to-dev-2026-11-02",
+            "target": {
+              "oid": "23addfba3969dbfb848533e336b61e5727cfa183",
+              "committedDate": "2026-11-02T18:23:38Z"
+            },
+            "toDev": {
+              "behindBy": 0
+            }
+          },
+          {
+            "name": "agents-to-dev-2026-11-03b",
+            "target": {
+              "oid": "6c56aead12f9ad4332ae1b1c32d45209b396b895",
+              "committedDate": "2026-11-03T04:14:59Z"
+            },
+            "toDev": {
+              "behindBy": 0
+            }
+          },
+          {
+            "name": "agents-to-dev-2026-11-03c",
+            "target": {
+              "oid": "b4cea52b4927a638d4dc2a3f08aeef1c2b03f5ec",
+              "committedDate": "2026-11-03T06:58:01Z"
+            },
+            "toDev": {
+              "behindBy": 0
+            }
+          },
+          {
+            "name": "agents-to-dev-2026-11-03",
+            "target": {
+              "oid": "b8b3b3c8c8370eb8e993bb94114a7458251baaee",
+              "committedDate": "2026-11-02T23:53:49Z"
+            },
+            "toDev": {
+              "behindBy": 0
+            }
+          },
+          {
+            "name": "agents-to-dev-2026-11-04",
+            "target": {
+              "oid": "b73c00218ba5ec4cd30ecf33a174ed283e4e10e7",
+              "committedDate": "2026-11-04T04:20:31Z"
+            },
+            "toDev": {
+              "behindBy": 20
+            }
+          }
+        ]
+      },
+      "prs": {
+        "nodes": [
+          {
+            "number": 99,
+            "headRefName": "agents-to-dev-2026-11-03c",
+            "state": "MERGED",
+            "mergedAt": "2026-11-03T08:14:03Z",
+            "url": "https://github.com/metacraft-labs/blocktracer/pull/99",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 97,
+            "headRefName": "agents-to-dev-2026-11-03b",
+            "state": "MERGED",
+            "mergedAt": "2026-11-03T04:23:45Z",
+            "url": "https://github.com/metacraft-labs/blocktracer/pull/97",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 95,
+            "headRefName": "agents-to-dev-2026-11-03",
+            "state": "MERGED",
+            "mergedAt": "2026-11-03T04:04:06Z",
+            "url": "https://github.com/metacraft-labs/blocktracer/pull/95",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 93,
+            "headRefName": "agents-to-dev-2026-11-02",
+            "state": "MERGED",
+            "mergedAt": "2026-11-02T21:59:40Z",
+            "url": "https://github.com/metacraft-labs/blocktracer/pull/93",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 91,
+            "headRefName": "agents-to-dev-2026-10-31b",
+            "state": "MERGED",
+            "mergedAt": "2026-11-01T23:08:39Z",
+            "url": "https://github.com/metacraft-labs/blocktracer/pull/91",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "r3": {
+      "dev": {
+        "compare": {
+          "aheadBy": 186,
+          "behindBy": 0
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "0b83650995cfaab5d931e5128d2805ebe4476da6"
+        }
+      },
+      "a2d": {
+        "nodes": [
+          {
+            "name": "agents-to-dev-2026-11-01",
+            "target": {
+              "oid": "ab17cb5b1935ffacc94c9dd44b59d040347297d8",
+              "committedDate": "2026-11-03T22:34:27Z"
+            },
+            "toDev": {
+              "behindBy": 124
+            }
+          }
+        ]
+      },
+      "prs": {
+        "nodes": [
+          {
+            "number": 910,
+            "headRefName": "ui-design-improvements-part9",
+            "state": "OPEN",
+            "mergedAt": null,
+            "url": "https://github.com/metacraft-labs/codetracer/pull/910",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 903,
+            "headRefName": "agents-to-dev-2026-11-01",
+            "state": "OPEN",
+            "mergedAt": null,
+            "url": "https://github.com/metacraft-labs/codetracer/pull/903",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 902,
+            "headRefName": "ui-design-improvements-part8",
+            "state": "MERGED",
+            "mergedAt": "2026-11-03T11:45:26Z",
+            "url": "https://github.com/metacraft-labs/codetracer/pull/902",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 901,
+            "headRefName": "fix-native-flow-call-entry",
+            "state": "MERGED",
+            "mergedAt": "2026-11-02T13:33:41Z",
+            "url": "https://github.com/metacraft-labs/codetracer/pull/901",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 900,
+            "headRefName": "ui-design-improvements-part7",
+            "state": "MERGED",
+            "mergedAt": "2026-11-02T14:29:58Z",
+            "url": "https://github.com/metacraft-labs/codetracer/pull/900",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "r4": {
+      "dev": {
+        "compare": {
+          "aheadBy": 3,
+          "behindBy": 0
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "3c6390e824a0c54b7a118be5e93192c96cdd3421"
+        }
+      },
+      "a2d": {
+        "nodes": [
+          {
+            "name": "agents-to-dev-2026-10-24",
+            "target": {
+              "oid": "88902d68a18f8b19caf7e538c356145b252011c7",
+              "committedDate": "2026-10-24T07:40:12Z"
+            },
+            "toDev": {
+              "behindBy": 3
+            }
+          }
+        ]
+      },
+      "prs": {
+        "nodes": [
+          {
+            "number": 1,
+            "headRefName": "agents-to-dev-2026-10-03",
+            "state": "MERGED",
+            "mergedAt": "2026-10-03T09:12:53Z",
+            "url": "https://github.com/metacraft-labs/codetracer-agent-evals/pull/1",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "r5": {
+      "dev": {
+        "compare": {
+          "aheadBy": 34,
+          "behindBy": 0
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "3f1045f0d0e60c0c57ed992e41c38f1d081af5f1"
+        }
+      },
+      "a2d": {
+        "nodes": [
+          {
+            "name": "agents-to-dev-2026-10-03",
+            "target": {
+              "oid": "1ca034963f53f3a92d770c213381276545943f45",
+              "committedDate": "2026-10-04T08:16:21Z"
+            },
+            "toDev": {
+              "behindBy": 15
+            }
+          }
+        ]
+      },
+      "prs": {
+        "nodes": [
+          {
+            "number": 15,
+            "headRefName": "relock/trace-format-call-stream",
+            "state": "MERGED",
+            "mergedAt": "2026-09-30T16:49:05Z",
+            "url": "https://github.com/metacraft-labs/codetracer-beam-recorder/pull/15",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 14,
+            "headRefName": "relock/committed-develop-set",
+            "state": "MERGED",
+            "mergedAt": "2026-09-30T15:58:09Z",
+            "url": "https://github.com/metacraft-labs/codetracer-beam-recorder/pull/14",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 13,
+            "headRefName": "fix/toplevel-root-and-cargo-home",
+            "state": "MERGED",
+            "mergedAt": "2026-09-30T11:23:42Z",
+            "url": "https://github.com/metacraft-labs/codetracer-beam-recorder/pull/13",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 12,
+            "headRefName": "ci/cancel-superseded-pr-runs",
+            "state": "MERGED",
+            "mergedAt": "2026-09-29T23:18:33Z",
+            "url": "https://github.com/metacraft-labs/codetracer-beam-recorder/pull/12",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 11,
+            "headRefName": "chore/devops-modules-rename",
+            "state": "MERGED",
+            "mergedAt": "2026-09-14T07:05:52Z",
+            "url": "https://github.com/metacraft-labs/codetracer-beam-recorder/pull/11",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "r6": {
+      "dev": {
+        "compare": {
+          "aheadBy": 4,
+          "behindBy": 0
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "52835ccfc093b4b5aa252ed712df60a58af0f842"
+        }
+      },
+      "a2d": {
+        "nodes": [
+          {
+            "name": "agents-to-dev-2026-11-04",
+            "target": {
+              "oid": "52835ccfc093b4b5aa252ed712df60a58af0f842",
+              "committedDate": "2026-11-04T09:59:56Z"
+            },
+            "toDev": {
+              "behindBy": 4
+            }
+          }
+        ]
+      },
+      "prs": {
+        "nodes": [
+          {
+            "number": 3,
+            "headRefName": "codex/attic-migration-20260622",
+            "state": "MERGED",
+            "mergedAt": "2026-06-22T09:58:37Z",
+            "url": "https://github.com/metacraft-labs/codetracer-browser-extension/pull/3",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 2,
+            "headRefName": "codex/attic-nix-config",
+            "state": "MERGED",
+            "mergedAt": "2026-06-20T20:44:15Z",
+            "url": "https://github.com/metacraft-labs/codetracer-browser-extension/pull/2",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "r7": {
+      "dev": {
+        "compare": {
+          "aheadBy": 44,
+          "behindBy": 0
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "8f0d043534a3e6e6ff9862414c44cd7a68d67682"
+        }
+      },
+      "a2d": {
+        "nodes": [
+          {
+            "name": "agents-to-dev-2026-11-04",
+            "target": {
+              "oid": "0b0b5c2a865cb8355ebe5f9c38c3edcb10554cae",
+              "committedDate": "2026-11-04T08:10:50Z"
+            },
+            "toDev": {
+              "behindBy": 45
+            }
+          }
+        ]
+      },
+      "prs": {
+        "nodes": [
+          {
+            "number": 20,
+            "headRefName": "agents-to-dev-2026-11-04",
+            "state": "OPEN",
+            "mergedAt": null,
+            "url": "https://github.com/metacraft-labs/codetracer-cairo-recorder/pull/20",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 19,
+            "headRefName": "agents-to-dev-2026-10-03",
+            "state": "CLOSED",
+            "mergedAt": null,
+            "url": "https://github.com/metacraft-labs/codetracer-cairo-recorder/pull/19",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 18,
+            "headRefName": "relock/trace-format-call-stream",
+            "state": "MERGED",
+            "mergedAt": "2026-09-30T16:46:09Z",
+            "url": "https://github.com/metacraft-labs/codetracer-cairo-recorder/pull/18",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 17,
+            "headRefName": "relock/committed-develop-set",
+            "state": "MERGED",
+            "mergedAt": "2026-09-30T15:56:15Z",
+            "url": "https://github.com/metacraft-labs/codetracer-cairo-recorder/pull/17",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 16,
+            "headRefName": "fix/dev-shell-git-for-nimble",
+            "state": "MERGED",
+            "mergedAt": "2026-09-30T12:18:59Z",
+            "url": "https://github.com/metacraft-labs/codetracer-cairo-recorder/pull/16",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "errors": [
+    {
+      "type": "NOT_FOUND",
+      "path": [
+        "r0"
+      ],
+      "locations": [
+        {
+          "line": 1,
+          "column": 2
+        }
+      ],
+      "message": "Could not resolve to a Repository with the name 'metacraft-labs/agent-harbor'."
+    }
+  ]
+}

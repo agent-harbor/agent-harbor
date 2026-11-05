@@ -634,6 +634,7 @@ pub mod canonical {
     canonical_feature!(OS_WINDOWS, "os.windows");
     canonical_feature!(OPERATIONS_PROGRAM, "operations.program");
     canonical_feature!(SESSIONS_RESUME, "sessions.resume");
+    canonical_feature!(SESSIONS_PROMPT_SNAPSHOT, "sessions.prompt_snapshot");
 
     /// All canonical feature names, in the order they appear in the
     /// Executor Enrollment §6.8 catalog table.
@@ -666,6 +667,7 @@ pub mod canonical {
             &OS_WINDOWS,
             &OPERATIONS_PROGRAM,
             &SESSIONS_RESUME,
+            &SESSIONS_PROMPT_SNAPSHOT,
         ];
         ALL
     }
@@ -769,12 +771,13 @@ mod tests {
 
     #[test]
     fn canonical_catalog_has_every_documented_name() {
-        // The §6.8 catalog table lists 27 canonical names; verify
-        // all 27 are present and the helper returns them all.
+        // The §6.8 catalog table lists 28 canonical names; verify
+        // all 28 are present and the helper returns them all.
         let names: Vec<&str> = canonical::all().iter().map(|n| n.as_str()).collect();
-        assert_eq!(names.len(), 27);
+        assert_eq!(names.len(), 28);
         assert!(names.contains(&"operations.program"));
         assert!(names.contains(&"sessions.resume"));
+        assert!(names.contains(&"sessions.prompt_snapshot"));
         assert!(names.contains(&"browser.automation"));
         assert!(names.contains(&"messaging.imessage"));
         assert!(names.contains(&"os.linux"));
@@ -1281,9 +1284,11 @@ pub mod capability_vocabulary {
 /// An agent session that can become root on its executor can read the
 /// executor's SVID key, so on a personal, BYO or operator host (where the
 /// session and the identity share one operating system) the label says
-/// whether the agents there can act with the executor's identity. It is
-/// **informational only**: no placement rule reads it, and nothing is
-/// refused because of it (owner decision, 2026-10-26).
+/// whether the agents there can act with the executor's identity. For such
+/// an executor it is **informational only**: no placement rule reads it, and
+/// nothing is refused because of it (owner decision, 2026-10-26). Placement
+/// reads it only for a managed-class executor, whose issuance the platform
+/// minted (Executor-Enrollment §3.1.1, K2, decision D4; Batch K2b).
 ///
 /// The executor reports it in its `Hello`, as the non-canonical feature
 /// [`session_root::FEATURE`] that the enrollment daemon appends after its
@@ -1477,6 +1482,126 @@ pub mod session_root {
                 SessionRootReport::from_features(&[feature]).access,
                 SessionRootAccess::Unknown
             );
+        }
+    }
+}
+
+/// How an executor runs its agent sessions: each in a guest VM of its own, or
+/// on the host's own operating system (Executor-Enrollment §3.1.1, K2,
+/// decisions D2 and D4).
+///
+/// A managed host keeps the executor's identity on the host and runs every
+/// session in a per-session guest, so root inside a session reaches nothing
+/// but that session. Whether a host does so is the host's own claim, carried
+/// in its `Hello` as the non-canonical feature [`session_shape::FEATURE`], and
+/// it is **trusted only from a managed-class issuance** (D4): placement reads
+/// it only for a managed-class executor, and nothing else on the server reads
+/// it. The gateway persists every executor's `Hello` as reported; on a
+/// personal, BYO or operator host the feature means nothing.
+///
+/// An executor that advertises no such feature runs its sessions on the host
+/// ([`session_shape::SessionShape::Bare`]): the fail-closed reading, and the
+/// truth for every executor until the guest-session runtime exists (K2c).
+pub mod session_shape {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Serialize};
+
+    use super::{FeatureDescriptor, FeatureHealth, FeatureName, FeatureScope};
+
+    /// The feature name the shape travels under.
+    pub const FEATURE: &str = "session.shape";
+    /// The version of [`FEATURE`]'s attribute schema.
+    pub const VERSION: &str = "1.0.0";
+    /// The attribute carrying [`SessionShape`].
+    pub const SHAPE_ATTRIBUTE: &str = "shape";
+
+    /// Where an executor runs each agent session.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+    pub enum SessionShape {
+        /// Every session runs in a guest VM of its own (a QEMU/KVM guest or a
+        /// microVM, D1) that shares no credential namespace with the host.
+        Guest,
+        /// Sessions run on the host's own operating system, under the session
+        /// account (Executor-Enrollment §2.3.3). Also what an executor that
+        /// reports no shape, or a shape this server does not know, reads as.
+        #[default]
+        #[serde(other)]
+        Bare,
+    }
+
+    impl SessionShape {
+        /// The wire spelling (`guest`, `bare`).
+        pub fn as_str(self) -> &'static str {
+            match self {
+                SessionShape::Guest => "guest",
+                SessionShape::Bare => "bare",
+            }
+        }
+
+        /// The [`FEATURE`] descriptor an executor advertises in its `Hello`.
+        /// Always `Available` and system-wide: it carries a fact, not a
+        /// capability.
+        pub fn to_feature(self) -> FeatureDescriptor {
+            FeatureDescriptor {
+                name: FeatureName(FEATURE.to_string()),
+                version: VERSION.to_string(),
+                attributes: BTreeMap::from([(
+                    SHAPE_ATTRIBUTE.to_string(),
+                    serde_json::Value::String(self.as_str().to_string()),
+                )]),
+                scope: FeatureScope::SystemWide,
+                health: FeatureHealth::Available,
+            }
+        }
+
+        /// The shape an executor's advertised `features` report:
+        /// [`SessionShape::Guest`] only when the [`FEATURE`] entry says
+        /// exactly `guest`; [`SessionShape::Bare`] otherwise, including when
+        /// it advertises no such feature.
+        pub fn from_features(features: &[FeatureDescriptor]) -> Self {
+            let guest = features.iter().any(|feature| {
+                feature.name.as_str() == FEATURE
+                    && feature.attributes.get(SHAPE_ATTRIBUTE).and_then(serde_json::Value::as_str)
+                        == Some(SessionShape::Guest.as_str())
+            });
+            if guest {
+                SessionShape::Guest
+            } else {
+                SessionShape::Bare
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The shape survives the feature encoding; absence and an unknown
+        /// value read as bare, the fail-closed shape.
+        #[test]
+        fn the_shape_round_trips_and_anything_else_reads_as_bare() {
+            assert_eq!(
+                SessionShape::from_features(&[SessionShape::Guest.to_feature()]),
+                SessionShape::Guest
+            );
+            assert_eq!(
+                SessionShape::from_features(&[SessionShape::Bare.to_feature()]),
+                SessionShape::Bare
+            );
+            assert_eq!(SessionShape::from_features(&[]), SessionShape::Bare);
+            let mut odd = SessionShape::Guest.to_feature();
+            odd.attributes.insert(
+                SHAPE_ATTRIBUTE.to_string(),
+                serde_json::Value::String("Guest ".to_string()),
+            );
+            assert_eq!(SessionShape::from_features(&[odd]), SessionShape::Bare);
+            assert!(FeatureName::new(FEATURE).is_ok(), "a valid feature name");
+            let parsed: SessionShape =
+                serde_json::from_str("\"a_future_shape\"").expect("tolerated");
+            assert_eq!(parsed, SessionShape::Bare);
         }
     }
 }

@@ -2276,11 +2276,37 @@ async fn run_scenario_via_rest_api(
             builder = builder.agent_env_override(name, value);
         }
 
-        // Keep the concrete software identity even when the session supplies
-        // an ACP launch command. AgentExecutor still selects the ACP bridge
-        // from that command, while the REST executor needs the real software
-        // type to publish its provider-specific environment contract (for
-        // example ANTHROPIC_BASE_URL for Claude and OPENAI_HOST for Goose).
+        // Select the concrete software identity. This ALSO makes the session a
+        // NATIVE one, which is the part a previous version of this comment had
+        // backwards: it claimed the ACP bridge was "still selected from that
+        // command" even with this call in place. It is not.
+        // `RestTaskHarness::build_agent_choice` builds `acp_launch_cmd` only
+        // for `AgentSoftware::Acp` (`rest_task_harness.rs:1200`), so the
+        // resulting `AgentChoice` carries `acp_stdio_launch_command: None`
+        // (`:1222`); the operator-pinned server-side injection is gated the
+        // same way (`:1096`), so nothing supplies one from the other side
+        // either. The setter's own doc says it in one line: "Select a native
+        // production agent instead of an ACP launch command" (`:2414`).
+        //
+        // That is wanted here for the reason the old comment's SECOND clause
+        // gave, which was correct: the REST executor branches on the concrete
+        // software to publish its provider-specific environment contract
+        // (`ah-rest-server/src/executor.rs:1904` — for example
+        // ANTHROPIC_BASE_URL for Claude and OPENAI_HOST for Goose), and that
+        // contract is a native-wrapper concern.
+        //
+        // OPEN QUESTION for this matrix's owner, recorded rather than assumed
+        // (agent-harbor-pm
+        // `issues/2026-11-01-sandboxed-matrix-runners-comment-claims-an-acp-launch-command-that-setting-agent-software-suppresses.md`):
+        // whether these real-agent arms are MEANT to exercise the ACP bridge.
+        // They do not. Measured 2026-11-01 on x86_64-linux, same builder, real
+        // `opencode-local acp` command supplied: with this call, the ledger
+        // carried only `status:*` events and the scenario artifact was absent;
+        // with it omitted, the launch was `--agent-software acp` and the ledger
+        // carried `tool_use:write` and `tool_result:write`. Both crossed the API
+        // boundary; only the ACP one emitted tool events. If the arms should go
+        // through the bridge, the fix is a code change here and the honest test
+        // asserts at least one `tool_use` event in such an arm's ledger.
         builder = builder.agent_software(
             AgentSoftware::try_from(agent)
                 .map_err(anyhow::Error::msg)

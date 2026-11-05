@@ -526,6 +526,7 @@
 //! `:1888`) before any of it reaches `HARD_SETTINGS` (`:1946`-`:1953`).
 
 use ah_domain_types::remote_view::*;
+use ah_proc_contain::ReapOnDrop;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -988,7 +989,12 @@ pub struct RustdeskProvider {
     /// must observe the "the host died" branch deterministically.
     startup_settle: Duration,
     state: RemoteViewConnectionState,
-    child: Option<Child>,
+    /// A reap-on-drop handle: once `session_remote_view::start_surface` lets
+    /// the provider go, the host is reaped when a pid-only teardown ends it
+    /// (`specs/Auto-Daemonization.md` § "Reaping what a long-lived process
+    /// spawns"). [`RemoteViewOperations::stop`] still reaps it through the
+    /// handle.
+    child: Option<ReapOnDrop>,
     host_pid: Option<u32>,
     state_dir: Option<PathBuf>,
     /// The display the owning desktop session runs on, when the caller could
@@ -1218,7 +1224,7 @@ impl RemoteViewOperations for RustdeskProvider {
         }
 
         self.host_pid = Some(child.id());
-        self.child = Some(child);
+        self.child = Some(ReapOnDrop::new(child));
         self.state_dir = Some(state_dir);
         self.config = Some(config.clone());
         self.state = RemoteViewConnectionState::Connected;

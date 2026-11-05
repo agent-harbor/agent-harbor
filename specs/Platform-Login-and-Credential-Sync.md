@@ -56,8 +56,8 @@ that can decrypt a secret.
   [Platform-Hosted-Front-Door-and-Identity.md](../platform/specs/Platform-Hosted-Front-Door-and-Identity.md)).
 - The OSS single-user hub's WebUI password and passkey sign-in
   ([Self-Hosted-Fleet.md §3.9](Self-Hosted-Fleet.md#39-browser-access-to-the-hubs-webui-optional)) is
-  not a vault unlock method, and not platform identity.
-  `ah login` _consumes_ it.
+  not a vault unlock method, and not platform identity. `ah login` does not
+  use it: it signs in with the hub's API key (Self-Hosted-Fleet §3.1).
 - Replacing executor enrollment / mTLS identity (`ah enroll`,
   `ah-identity-provider`) — that is machine-to-control-plane PKI, a separate
   concern from user credentials.
@@ -839,6 +839,40 @@ New config keys (under the standard [Configuration](Configuration.md)
 hierarchy) include the selected `unlock-method`, the platform `--server`
 binding, the device id/name, and the background sync interval. Secret material is
 never written in plaintext to config; only wrapped blobs and non-secret metadata.
+
+<a id="voice-profiles"></a>
+
+### Voice profiles
+
+☐ Planned (Manager naming decision MN-Q7, approved 2026-11-03 by Zahary
+Karadjov;
+[Voice-Channel.md → Voice enrollment](Voice-Channel.md#voice-enrollment)).
+
+A voice profile is the speaker embedding built when the user enrolls their
+voice for always-on wake verification, together with the verification
+threshold calibrated from the user's own takes. It is biometric data, so it is
+kept and synced like a credential:
+
+- **Sealed per object.** The profile is one vault object with its own DEK,
+  wrapped under the user's UMK ([Key hierarchy](#key-hierarchy)). The relay
+  stores ciphertext and cannot tell it from a credential object. It is a
+  personal object: it is never wrapped to a Team Key or shared with a team.
+- **Synced to the user's devices.** Sync carries it to every device of the
+  user's vault, so a profile enrolled on one computer verifies the user on the
+  others. Its freshness envelope's `last_refresh` is the enrollment time, so a
+  re-enrollment on any device replaces the older profile.
+- **Deletion.** Deleting the profile (from the onboarding step or Settings →
+  Voice) replaces the object with a deletion tombstone, as deleting an account
+  does
+  ([Credential-Minting-and-Sync.md → Deleting an account across devices](Credential-Minting-and-Sync.md#deleting-an-account-across-devices)),
+  so no device brings it back.
+- **Not signed in.** Without a platform session the profile stays in this
+  computer's credential store, stored as a local credential is under the
+  `credentials.storage` setting, and is sealed into the vault at the next
+  sign-in.
+- **Use.** Only the always-on listener on the user's own devices unseals it,
+  to compare a wake's speaker embedding with it. It is never sent to an agent,
+  a Manager turn or a transcription provider.
 
 ## WebUI Door Gate and App-Brokered Access
 

@@ -422,3 +422,58 @@ async fn test_select_tools_updates_existing_config() {
     assert!(config_content.contains("\"gemini\""));
     assert!(!config_content.contains("\"codex\""));
 }
+
+/// POST /api/onboard/complete records `[onboarding].completed = true` in the
+/// user config, and GET /api/onboard/status reports it from there. The server
+/// runs in-process against an isolated `AH_HOME`, so the file the endpoints
+/// read and write is the real one on disk.
+#[tokio::test]
+#[serial(ah_home)]
+async fn test_rest_onboard_complete_persists_completion_to_user_config() {
+    let (base_url, temp_dir, _handle) = spawn_test_server().await;
+    let client = reqwest::Client::new();
+
+    let status: Value = client
+        .get(format!("{}/api/onboard/status", base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        status["onboarding_completed"], false,
+        "fresh install: {status}"
+    );
+
+    let response = client.post(format!("{}/api/onboard/complete", base_url)).send().await.unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let json: Value = response.json().await.unwrap();
+    assert_eq!(json["success"], true);
+    let completed_at = json["onboarding_completed_at"].as_str().unwrap();
+    chrono::DateTime::parse_from_rfc3339(completed_at).expect("RFC 3339 timestamp");
+
+    let config_content = std::fs::read_to_string(temp_dir.path().join("config.toml")).unwrap();
+    let table: toml::Table = config_content.parse().unwrap();
+    let onboarding = table["onboarding"].as_table().expect("[onboarding] table");
+    assert_eq!(
+        onboarding["completed"].as_bool(),
+        Some(true),
+        "{config_content}"
+    );
+    assert_eq!(onboarding["completed_at"].as_str(), Some(completed_at));
+    assert!(onboarding["version"].as_str().is_some_and(|v| !v.is_empty()));
+
+    let status: Value = client
+        .get(format!("{}/api/onboard/status", base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        status["onboarding_completed"], true,
+        "after complete: {status}"
+    );
+}

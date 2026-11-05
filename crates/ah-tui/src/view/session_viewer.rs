@@ -8,7 +8,7 @@
 //! keeping all presentation logic isolated from event handling and state
 //! updates.
 
-use crate::view::draft_card::render_draft_card;
+use crate::view::draft_card::{DRAFT_CARD_MIN_HEIGHT, render_draft_card_in};
 use crate::view::{HitTestRegistry, Theme};
 use crate::view_model::TaskEntryViewModel;
 use crate::view_model::session_viewer_model::{
@@ -16,8 +16,10 @@ use crate::view_model::session_viewer_model::{
     SessionViewerViewModel, TerminalOutputSpan,
 };
 use ah_mux_ah::cursor::{CursorShape, FrameCursor, OverlayCursor, PaneCursor, PaneViewport};
+use ah_plugin_protocol::compositor::cell_modifiers;
 use ah_recorder::{LineIndex, ScreenLineIndex, TerminalState};
 use ratatui::Frame;
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -90,19 +92,10 @@ fn ansi_content_to_spans(content: &str, default_bg: Color) -> Vec<Span<'static>>
             let bg = cell.bgcolor();
             cell_style = cell_style.bg(map_vt100_bg_color(bg, default_bg));
 
-            // Text modifiers
-            if cell.bold() {
-                cell_style = cell_style.add_modifier(Modifier::BOLD);
-            }
-            if cell.italic() {
-                cell_style = cell_style.add_modifier(Modifier::ITALIC);
-            }
-            if cell.underline() {
-                cell_style = cell_style.add_modifier(Modifier::UNDERLINED);
-            }
-            if cell.inverse() {
-                cell_style = cell_style.add_modifier(Modifier::REVERSED);
-            }
+            // Text attributes, dim included: Claude Code draws its prompt
+            // placeholder and post-turn suggestion dim, and without it they
+            // read as text the user typed.
+            cell_style = cell_style.add_modifier(cell_modifiers(cell));
 
             // If style changed, flush current text as a span
             if cell_style != current_style && !current_text.is_empty() {
@@ -198,75 +191,65 @@ pub fn render_session_viewer_frame(
 
     let status_height = 1u16;
 
-    // Check if task entry should be positioned inline (at a specific line)
-    let inline_task_entry =
-        view_model.task_entry_visible && view_model.current_snapshot_index.is_some();
+    // The task entry is drawn at the bottom, between the terminal lines and
+    // the status row, with or without a selected moment
+    // (`specs/ah-agent-record.md` §6.0.1). A pane too short for it gives it
+    // every row above the status row, as `display_rows` leaves none for
+    // terminal lines.
+    let overlay_height = if view_model.task_entry_visible {
+        Some(
+            view_model
+                .task_entry
+                .full_height()
+                .min(area.height.saturating_sub(status_height)),
+        )
+    } else {
+        None
+    };
+    let has_overlay = overlay_height.is_some();
 
-    let pane_cursor = if inline_task_entry {
-        // Inline positioning: task entry is inserted between terminal lines
-        let chunks = Layout::default()
+    let chunks = if let Some(overlay) = overlay_height {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Min(0),
+                Constraint::Length(overlay),
+                Constraint::Length(status_height),
+            ])
+            .split(area)
+    } else {
+        Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Min(1), Constraint::Length(status_height)])
-            .split(area);
+            .split(area)
+    };
 
-        let (terminal_area, status_area) = (chunks[0], chunks[1]);
-
-        let content =
-            render_terminal_content(frame, terminal_area, view_model, hit_registry, theme);
-        if task_entry_focused {
-            overlay_cursor = content.task_entry_cursor.map(OverlayCursor::at);
-        }
-
-        render_status_bar(frame, status_area, view_model, hit_registry, theme);
-        content.pane_cursor
+    let (terminal_area, draft_card_area, status_area) = if has_overlay {
+        (chunks[0], Some(chunks[1]), chunks[2])
     } else {
-        // Bottom positioning: task entry at bottom (legacy behavior or replay mode)
-        let overlay_height = if view_model.task_entry_visible {
-            Some(view_model.task_entry.full_height())
-        } else {
-            None
-        };
-        let has_overlay = overlay_height.is_some();
+        (chunks[0], None, chunks[1])
+    };
 
-        let chunks = if let Some(overlay) = overlay_height {
-            Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Min(1),
-                    Constraint::Length(overlay),
-                    Constraint::Length(status_height),
-                ])
-                .split(area)
-        } else {
-            Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([Constraint::Min(1), Constraint::Length(status_height)])
-                .split(area)
-        };
+    let content = render_terminal_content(frame, terminal_area, view_model, hit_registry, theme);
 
-        let (terminal_area, draft_card_area, status_area) = if has_overlay {
-            (chunks[0], Some(chunks[1]), chunks[2])
-        } else {
-            (chunks[0], None, chunks[1])
-        };
-
-        let content =
-            render_terminal_content(frame, terminal_area, view_model, hit_registry, theme);
-
-        if let Some(task_entry_area) = draft_card_area {
-            if view_model.task_entry_visible {
-                frame.render_widget(Clear, task_entry_area);
-                let entry_cursor =
-                    render_instruction_entry(frame, task_entry_area, &view_model.task_entry, theme);
-                if task_entry_focused {
-                    overlay_cursor = Some(OverlayCursor::at(entry_cursor));
-                }
+    if let Some(task_entry_area) = draft_card_area {
+        if view_model.task_entry_visible {
+            frame.render_widget(Clear, task_entry_area);
+            let entry_cursor = render_clipped_instruction_entry(
+                frame,
+                task_entry_area,
+                &view_model.task_entry,
+                theme,
+            );
+            if task_entry_focused {
+                overlay_cursor =
+                    Some(entry_cursor.map_or_else(OverlayCursor::hidden, OverlayCursor::at));
             }
         }
+    }
 
-        render_status_bar(frame, status_area, view_model, hit_registry, theme);
-        content.pane_cursor
-    };
+    render_status_bar(frame, status_area, view_model, hit_registry, theme);
+    let pane_cursor = content.pane_cursor;
 
     // The incremental search field is drawn over the status row, so it is
     // drawn after it (drawn before it, the status bar hid it).
@@ -391,14 +374,14 @@ fn render_changes_modal(
     );
 }
 
-/// Draw the instruction entry and return where its text cursor is.
+/// Draw the instruction entry into `buf` and return where its text cursor is.
 fn render_instruction_entry(
-    frame: &mut Frame<'_>,
+    buf: &mut Buffer,
     area: Rect,
     task_entry: &TaskEntryViewModel,
     theme: &Theme,
 ) -> Position {
-    let layout = render_draft_card(frame, area, task_entry, theme, true);
+    let layout = render_draft_card_in(buf, area, task_entry, theme, true);
 
     // Position cursor in the textarea
     let (cursor_row, cursor_col) = task_entry.description.cursor();
@@ -410,6 +393,48 @@ fn render_instruction_entry(
     let cursor_x = inner_rect.x + cursor_col as u16;
     let cursor_y = inner_rect.y + cursor_row as u16;
     Position::new(cursor_x, cursor_y)
+}
+
+/// Draw the instruction entry into `area` and return where its text cursor
+/// is, or `None` when the cursor is in rows the area cuts off.
+///
+/// An area shorter than the entry (a pane too short for it,
+/// `specs/ah-agent-record.md` §6.0.1) gets the draft card's own squeezed
+/// layout, a shorter text area above the action bar, down to the card's
+/// minimum height. The card draws nothing in an area below that, so there the
+/// entry is drawn at its minimum height into a scratch buffer and its top
+/// `area.height` rows are copied into the frame: its title and the row the
+/// user types into stay, and the rest is cut off.
+fn render_clipped_instruction_entry(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    task_entry: &TaskEntryViewModel,
+    theme: &Theme,
+) -> Option<Position> {
+    if area.height >= DRAFT_CARD_MIN_HEIGHT {
+        return Some(render_instruction_entry(
+            frame.buffer_mut(),
+            area,
+            task_entry,
+            theme,
+        ));
+    }
+    if area.is_empty() {
+        return None;
+    }
+
+    let card_area = Rect::new(0, 0, area.width, DRAFT_CARD_MIN_HEIGHT);
+    let mut scratch = Buffer::empty(card_area);
+    let cursor = render_instruction_entry(&mut scratch, card_area, task_entry, theme);
+    let target = frame.buffer_mut();
+    for y in 0..area.height {
+        for x in 0..area.width {
+            if let Some(cell) = target.cell_mut((area.x + x, area.y + y)) {
+                cell.clone_from(&scratch[(x, y)]);
+            }
+        }
+    }
+    (cursor.y < area.height).then(|| Position::new(area.x + cursor.x, area.y + cursor.y))
 }
 
 /// Render a span of terminal lines, one per row, starting at `start_row` of
@@ -483,8 +508,6 @@ struct TerminalContentCursors {
     /// (`specs/ah-agent-record.md` §6.0.6 CUR-AREQ2, CUR-AREQ4), when the
     /// agent's terminal has the focus; hidden otherwise.
     pane_cursor: FrameCursor,
-    /// The text cursor of the inline instruction entry, when it is drawn.
-    task_entry_cursor: Option<Position>,
 }
 
 /// The agent's cursor, as its program last set it.
@@ -628,30 +651,6 @@ fn render_terminal_content(
         theme,
     );
 
-    // Render task entry if visible
-    if display_structure.task_entry_height > 0 {
-        let task_entry_height = display_structure.task_entry_height as u16;
-
-        // Calculate terminal chunk for task entry
-        let terminal_chunk = Rect {
-            x: terminal_area.x,
-            y: terminal_area.y + current_row,
-            width: terminal_area.width,
-            height: task_entry_height,
-        };
-
-        // Render task entry
-        frame.render_widget(Clear, terminal_chunk);
-        cursors.task_entry_cursor = Some(render_instruction_entry(
-            frame,
-            terminal_chunk,
-            &view_model.task_entry,
-            theme,
-        ));
-
-        current_row += task_entry_height;
-    }
-
     // Render after_task_entry lines
     let after_start_row = current_row;
     let _ = render_terminal_lines_span(
@@ -666,8 +665,8 @@ fn render_terminal_content(
 
     // The agent's cursor is the frame's while its terminal has the focus,
     // on the row that shows its grid row (§6.0.6 CUR-AREQ2): the spans are
-    // the viewports, so the scroll position and the inline instruction entry
-    // between them are accounted for, and a cursor scrolled off is hidden.
+    // the viewports, so the scroll position is accounted for, and a cursor
+    // scrolled off is hidden.
     if view_model.focus_element == SessionViewerFocusState::Terminal {
         let state = view_model.recording_terminal_state.borrow();
         cursors.pane_cursor = place_agent_cursor(
@@ -843,10 +842,21 @@ fn render_status_bar(
     }
 
     // The live recorder's relay notice, while its relay is degraded, takes
-    // the left edge (`specs/ah-agent-record.md` § "Relay guarantees").
+    // the left edge (`specs/ah-agent-record.md` § "Relay guarantees"), and so
+    // does the dropped-moment notice after a jump landed on the oldest held
+    // line (§7.7). When both are up they are joined with ` · `, as the relay
+    // joins its own two notices.
+    let notices: Vec<&str> = [
+        view_model.relay_notice.as_deref(),
+        view_model.moment_notice(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     let mut area = area;
-    if let Some(notice) = view_model.relay_notice.as_deref() {
-        area = crate::view::status_bar::render_relay_notice(frame, area, notice, theme);
+    if !notices.is_empty() {
+        let notice = notices.join(" \u{b7} ");
+        area = crate::view::status_bar::render_relay_notice(frame, area, &notice, theme);
     }
 
     // Runtime UI-switch affordance (Session-Viewer-UI-Extensions M2): a clickable

@@ -200,6 +200,7 @@ describe('M8: Draft Card Component Tests', () => {
             draft.agents.length > 0,
         ),
       isSubmitting: () => false,
+      interaction: () => ({}),
       submit,
       removeDraft,
       launchExtras: () => [],

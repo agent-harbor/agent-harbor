@@ -32,77 +32,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use ah_server::client::{EnsureDaemonOptions, ensure_daemon_running};
-use ah_server::pidfile::is_zombie;
 use ah_server::spawn::spawn_detached;
-
-/// How long an exited child may stay unreaped. Reaping follows the exit at
-/// once; the budget only absorbs scheduling on a loaded host. An unreaped
-/// child stays a zombie forever, so it fails at this bound however wide it is.
-const REAP_BUDGET: Duration = Duration::from_secs(10);
-
-/// The pids among `pids` that are, right now, still children of this process
-/// — running, or exited and waiting to be reaped — each paired with whether it
-/// is a zombie.
-///
-/// Read from `/proc/self/task/<tid>/children`: the kernel lists a child under
-/// the thread that forked it, and the launcher forks from whichever Tokio
-/// worker ran the spawn, so every thread's list is read.
-fn unreaped_children_among(pids: &[u32]) -> Vec<(u32, bool)> {
-    let mut children = Vec::new();
-    let tasks = std::fs::read_dir("/proc/self/task").expect("read /proc/self/task");
-    for task in tasks.flatten() {
-        // A thread can exit between the listing and the read; it then has no
-        // children to report.
-        let Ok(list) = std::fs::read_to_string(task.path().join("children")) else {
-            continue;
-        };
-        children.extend(list.split_whitespace().filter_map(|pid| pid.parse::<u32>().ok()));
-    }
-    pids.iter()
-        .copied()
-        .filter(|pid| children.contains(pid))
-        .map(|pid| (pid, is_zombie(pid)))
-        .collect()
-}
-
-/// Whether `pid` is a live (not zombie) child of this process.
-fn is_live_child(pid: u32) -> bool {
-    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-        return false;
-    };
-    // `pid (comm) S ppid ...`: comm may contain spaces, so split after the last ')'.
-    let Some((_, rest)) = stat.rsplit_once(')') else {
-        return false;
-    };
-    let mut fields = rest.split_whitespace();
-    let state = fields.next();
-    let ppid = fields.next().and_then(|ppid| ppid.parse::<u32>().ok());
-    state != Some("Z") && ppid == Some(std::process::id())
-}
-
-/// Wait until every one of `pids` — children that exit, or have exited, of
-/// their own accord — has stopped being a child of this process, which it does
-/// only once it has exited AND been reaped; or fail naming the ones that are
-/// still children. Checking for zombies alone would pass on a child that has
-/// not exited yet; a child that is never reaped stays a zombie forever, so it
-/// fails at this bound however wide the bound is.
-fn assert_reaped_within_budget(pids: &[u32], what: &str) {
-    let deadline = Instant::now() + REAP_BUDGET;
-    loop {
-        let unreaped = unreaped_children_among(pids);
-        if unreaped.is_empty() {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "{what}: {} of {} spawned pid(s) {pids:?} are still children of this process \
-             after {REAP_BUDGET:?} (pid, is_zombie): {unreaped:?}",
-            unreaped.len(),
-            pids.len()
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
+use ah_test_process_tree::children::{assert_reaped_within_budget, is_live_child};
 
 /// The pids the spawn-recording script below appended to `file`.
 fn recorded_pids(file: &Path) -> Vec<u32> {

@@ -13,13 +13,28 @@
 //! executor reads with `404`, and refuses a task whose labels name a server
 //! (`ah_rest_api_contract::TASK_SERVER_LABEL`) with `400` rather than run it
 //! itself while the caller believes it runs elsewhere.
+//!
+//! Self-Hosted-Fleet M15 adds the fleet's sessions: the daemon's index of the
+//! sessions on its connected servers ([`FleetUpstream::sessions`], the
+//! coarse lifecycle index of Federated-Remote-Daemon M2) and its changes
+//! ([`FleetUpstream::session_changes`]), which `GET /api/v1/sessions` merges
+//! into the local list and `GET /api/v1/sessions/{id}/events` follows for a
+//! fleet session; the server's own view of one session
+//! ([`FleetUpstream::session`]); and the session's terminal
+//! ([`FleetUpstream::open_terminal`]), which the terminal WebSocket of a
+//! fleet session bridges to, the session raised to its full stream while it
+//! is open. The defaults describe a daemon with no fleet (nothing listed,
+//! nothing opened), so an implementation only overrides what it serves.
 
 use std::sync::{Arc, RwLock};
 
 use ah_rest_api_contract::{
-    CreateTaskRequest, CreateTaskResponse, ExecutorInventory, FleetServer, ProblemDetails,
+    CreateTaskRequest, CreateTaskResponse, ExecutorInventory, FleetServer, InboxResponse,
+    ProblemDetails, Session, SessionStatus,
 };
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use futures::stream::BoxStream;
 
 use crate::error::ServerError;
 
@@ -69,6 +84,84 @@ impl From<FleetUpstreamError> for ServerError {
     }
 }
 
+/// One session on a connected server, as the daemon's lifecycle index knows
+/// it (Self-Hosted-Fleet M15): with `server` and `executor`, its origin.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FleetSession {
+    /// The catalog name of the server it lives on.
+    pub server: String,
+    pub session_id: String,
+    /// The enrolled executor of `server` it runs on, when known.
+    pub executor: Option<String>,
+    pub status: SessionStatus,
+    /// The agent software (`claude`, `codex`, ...), when the server said.
+    pub agent: Option<String>,
+    /// The repository, credential-free, when the server said.
+    pub repo: Option<String>,
+    pub created_at: Option<DateTime<Utc>>,
+    pub updated_at: Option<DateTime<Utc>>,
+    pub ended_at: Option<DateTime<Utc>>,
+}
+
+/// A change of the daemon's index of fleet sessions.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FleetSessionChange {
+    /// A session was added or its state changed.
+    Upserted(FleetSession),
+    /// A session left the index (deleted on its server, or gone from it).
+    Removed { server: String, session_id: String },
+    /// Sessions changed in bulk (a server's sessions were rebuilt from its
+    /// list, a server left the catalog, or this follower fell behind): read
+    /// [`FleetUpstream::sessions`] again.
+    Rebuilt,
+}
+
+/// One Server-Sent Event of a fleet session's PTY stream on its server
+/// (`GET /api/v1/sessions/{id}/pty`), as the server sent it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FleetPtyFrame {
+    /// The SSE event name (`pty`).
+    pub event: Option<String>,
+    pub data: String,
+}
+
+/// How the terminal of a fleet session is attached: the options of
+/// `GET /api/v1/sessions/{id}/terminal` the daemon passes on to the server.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FleetTerminalOptions {
+    /// Watch without typing (`mode=observer`); enforced by the daemon and
+    /// again by the server and the machine running the session.
+    pub read_only: bool,
+    /// `screen`, a byte count, or `none`; `None`: the server's default.
+    pub backlog: Option<String>,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// An open terminal of a fleet session.
+pub struct FleetTerminal {
+    /// The catalog name of the session's server.
+    pub server: String,
+    /// The session-socket byte stream (length-prefixed `TaskManagerMessage`
+    /// frames: `ServerToFollower` down, `FollowerToServer` up), the stream a
+    /// local attach reads from the recorder's socket.
+    pub stream: ah_ipc::BoxedIpcStream,
+    /// Holds the session raised to its full event and PTY stream on its
+    /// server (Federated-Remote-Daemon M2 elevation) for as long as the
+    /// terminal is open; dropping it lets the session fall back to lifecycle
+    /// tracking.
+    pub elevation: Option<Box<dyn Send + Sync>>,
+}
+
+impl std::fmt::Debug for FleetTerminal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FleetTerminal")
+            .field("server", &self.server)
+            .field("elevated", &self.elevation.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 /// The daemon's connections to its `[servers.<name>]` entries, as the REST
 /// API uses them.
 #[async_trait]
@@ -87,6 +180,58 @@ pub trait FleetUpstream: Send + Sync {
         server: &str,
         request: &CreateTaskRequest,
     ) -> Result<CreateTaskResponse, FleetUpstreamError>;
+
+    /// Every session on the connected servers, from the daemon's lifecycle
+    /// index (one row per catalog name that lists it).
+    fn sessions(&self) -> Vec<FleetSession> {
+        Vec::new()
+    }
+
+    /// The index's changes from now on; ends when the daemon stops.
+    fn session_changes(&self) -> BoxStream<'static, FleetSessionChange> {
+        Box::pin(futures::stream::empty())
+    }
+
+    /// `server`'s own view of `session_id` (its `GET /api/v1/sessions/{id}`),
+    /// read over the daemon's connection.
+    async fn session(&self, server: &str, session_id: &str) -> Result<Session, FleetUpstreamError> {
+        let _ = session_id;
+        Err(FleetUpstreamError::UnknownServer(server.to_string()))
+    }
+
+    /// `server`'s inbox (its `GET /api/v1/inbox`), read over the daemon's
+    /// connection with the catalog entry's credential, for the merged inbox
+    /// (`specs/Inbox-Prioritization.md` § "A fleet's inbox through the local
+    /// daemon").
+    async fn inbox(&self, server: &str) -> Result<InboxResponse, FleetUpstreamError> {
+        Err(FleetUpstreamError::UnknownServer(server.to_string()))
+    }
+
+    /// Follow `server`'s PTY stream of `session_id` (its
+    /// `GET /api/v1/sessions/{id}/pty`), the session raised to its full
+    /// stream for as long as the returned stream is held; the stream ends
+    /// when the server's does (an ended session's replay is over).
+    fn session_pty(
+        &self,
+        server: &str,
+        session_id: &str,
+    ) -> Result<BoxStream<'static, FleetPtyFrame>, FleetUpstreamError> {
+        let _ = session_id;
+        Err(FleetUpstreamError::UnknownServer(server.to_string()))
+    }
+
+    /// Open the terminal of `session_id` on `server` with the catalog
+    /// entry's credential, the session raised to its full stream while the
+    /// returned terminal is held.
+    async fn open_terminal(
+        &self,
+        server: &str,
+        session_id: &str,
+        options: FleetTerminalOptions,
+    ) -> Result<FleetTerminal, FleetUpstreamError> {
+        let _ = (session_id, options);
+        Err(FleetUpstreamError::UnknownServer(server.to_string()))
+    }
 }
 
 /// Where the daemon installs its [`FleetUpstream`]; empty by default. Cloning

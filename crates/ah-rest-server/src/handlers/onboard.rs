@@ -7,7 +7,7 @@
 //! allowing the Electron GUI to use the same backend as the CLI wizard.
 
 use crate::{ServerError, ServerResult, config::DeploymentMode, state::AppState};
-use ah_core::onboard::{DetectedBrowserProfile, OnboardingState, UserSelections};
+use ah_core::onboard::{CredentialSource, DetectedBrowserProfile, OnboardingState, UserSelections};
 use axum::extract::{Json, State};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -107,6 +107,11 @@ pub struct AgentInfo {
     pub installed: bool,
     /// Whether the agent is authenticated
     pub authenticated: bool,
+    /// Whether the credential is already held by Agent Harbor (vault or registry)
+    pub already_synced: bool,
+    /// Provenance of the agent credential
+    #[schema(value_type = String)]
+    pub credential_source: CredentialSource,
     /// Path to agent config (if available)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config_path: Option<String>,
@@ -491,6 +496,8 @@ pub async fn get_status(
             name: a.id.clone(),
             installed: a.available,
             authenticated: a.authenticated,
+            already_synced: a.already_synced,
+            credential_source: a.credential_source,
             config_path: None, // TODO: Add config_path to DetectedAgent
         })
         .collect();
@@ -528,9 +535,9 @@ pub async fn get_status(
         (None, None, None)
     };
 
-    // TODO: Determine if onboarding is completed
-    let onboarding_completed = current_config.is_some()
-        && current_config.as_ref().map(|c| !c.agents.is_empty()).unwrap_or(false);
+    // The `[onboarding].completed` record in the user config, with the
+    // upgrade rule for configs from before it existed (see `is_onboarding_completed`).
+    let onboarding_completed = ah_core::onboard::is_onboarding_completed();
 
     Ok(Json(OnboardStatusResponse {
         platform_connection,
@@ -716,9 +723,10 @@ pub async fn select_tools(
     let pins = ah_core::onboard::user_scope_pins()?;
     select_tools_refusal(&pins)?;
 
-    // Persist selections
+    // Persist selections. Completion is not recorded here: the wizard may still
+    // be abandoned, and only POST /api/onboard/complete marks the run done.
     let config_path = ah_core::onboard::user_config_path();
-    ah_core::onboard::persist_selections_at(&config_path, &selections, &pins)?;
+    ah_core::onboard::persist_selections_at(&config_path, &selections, &pins, false)?;
     let config_path = config_path.to_string_lossy().to_string();
 
     Ok(Json(SelectToolsResponse {
@@ -871,11 +879,12 @@ pub async fn migrate_cookies(
     tag = "onboarding"
 )]
 pub async fn complete() -> ServerResult<Json<CompleteResponse>> {
-    // TODO: Implement marking onboarding as complete in config
-    // For now, just return success with current timestamp
+    // Writes `[onboarding].completed = true` (with its time and version) to the
+    // user config, and reports the time it wrote.
+    let onboarding_completed_at = ah_core::onboard::mark_onboarding_completed()?;
     Ok(Json(CompleteResponse {
         success: true,
-        onboarding_completed_at: chrono::Utc::now().to_rfc3339(),
+        onboarding_completed_at,
     }))
 }
 
@@ -922,6 +931,7 @@ mod tests {
             services: vec![ServiceCookieStatus {
                 service: "ChatGPT".to_string(),
                 has_cookies: true,
+                already_synced: false,
             }],
         }
     }

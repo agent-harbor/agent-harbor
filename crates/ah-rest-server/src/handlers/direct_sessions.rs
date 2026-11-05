@@ -32,8 +32,9 @@ use std::time::Duration;
 
 use ah_local_db::{DirectSessionRecord, DirectSessions, SessionRecord, TenantContext};
 use ah_rest_api_contract::{
-    DAEMON_ANSWER_MAX_BYTES, DAEMON_ATTACH_STREAM_CONTENT_TYPE, DAEMON_CHANNEL_REQUEST_EVENT,
-    DIRECT_SESSION_ORIGIN_HEADER, DaemonDiffAnswer, DirectSessionRegistered,
+    DAEMON_ANSWER_MAX_BYTES, DAEMON_ATTACH_STREAM_CONTENT_TYPE, DAEMON_CHANNEL_HELLO_EVENT,
+    DAEMON_CHANNEL_REQUEST_EVENT, DIRECT_SESSION_ORIGIN_HEADER, DaemonChannelHello,
+    DaemonDiffAnswer, DirectSessionDaemon, DirectSessionOrigin, DirectSessionRegistered,
     DirectSessionRegistration, SessionStatus,
 };
 use axum::{
@@ -110,6 +111,28 @@ fn log_refused(
 fn stored_host(runtime_config: Option<&str>) -> Option<String> {
     let config: serde_json::Value = serde_json::from_str(runtime_config?).ok()?;
     config.get("workspace")?.get("host")?.as_str().map(str::to_string)
+}
+
+/// The key a direct session's `runtime_config` keeps the daemon that last
+/// registered it under (`specs/Fleet-Observability.md` D6).
+const STORED_ORIGIN_KEY: &str = "origin";
+
+/// The origin a stored `runtime_config` names (see [`runtime_config`]):
+/// `None` for a session no daemon registered, or one registered before the
+/// hub kept it. A stored value that no longer validates is not shown.
+pub fn stored_origin(runtime_config: Option<&str>) -> Option<DirectSessionOrigin> {
+    let config: serde_json::Value = serde_json::from_str(runtime_config?).ok()?;
+    let daemon: DirectSessionDaemon =
+        serde_json::from_value(config.get(STORED_ORIGIN_KEY)?.clone()).ok()?;
+    daemon.validate().ok()?;
+    Some(DirectSessionOrigin { daemon })
+}
+
+/// A daemon field as the log shows it. `validate` admitted only ASCII
+/// letters, digits and `.`, `+`, `-` or `_` (a commit only hexadecimal
+/// digits), so it cannot forge another field.
+fn daemon_field(value: &Option<String>) -> &str {
+    value.as_deref().unwrap_or(NOT_REPORTED)
 }
 
 /// The origin a request names in `X-AH-Device-Id`, validated.
@@ -283,6 +306,13 @@ fn runtime_config(registration: &DirectSessionRegistration) -> String {
     if let Some(description) = registration.description.as_deref() {
         config.insert("description".to_string(), json!(description));
     }
+    // The daemon that registered it, `{}` for one that named none: shown as
+    // the session's `origin` (Fleet-Observability.md D6). Replaced by every
+    // registration, so it names the daemon now sending.
+    config.insert(
+        STORED_ORIGIN_KEY.to_string(),
+        serde_json::to_value(&registration.daemon).unwrap_or_else(|_| json!({})),
+    );
     config.insert(
         "withheld".to_string(),
         json!([
@@ -464,6 +494,9 @@ pub async fn register_direct_session(
                 host = %registration.host.as_deref().unwrap_or(NOT_REPORTED),
                 agent = %registration.agent.as_deref().unwrap_or(NOT_REPORTED),
                 status = %stored_status(&registration.status),
+                daemon_version = %daemon_field(&registration.daemon.version),
+                daemon_commit = %daemon_field(&registration.daemon.commit),
+                daemon_instance = %daemon_field(&registration.daemon.instance),
                 "registered a session that runs on another machine"
             );
             true
@@ -555,8 +588,8 @@ async fn update_registered(
 }
 
 /// Log a re-registration against what the hub held before it
-/// (`specs/Fleet-Observability.md` § 3.3): INFO when the status, host or
-/// agent changed, DEBUG when nothing did (a daemon re-registers every session
+/// (`specs/Fleet-Observability.md` § 3.3): INFO when the status, host, agent
+/// or daemon changed, DEBUG when nothing did (a daemon re-registers every session
 /// on each new connection), and a WARN when a host the hub knew is erased,
 /// because `runtime_config` rebuilds the workspace from this registration
 /// alone.
@@ -591,7 +624,19 @@ fn log_re_registration(
         .as_deref()
         .and_then(ah_domain_types::AgentSoftware::from_str_flexible);
     let agent_changed = agent.is_some() && agent != previous_agent;
-    let changed = previous_status != status || previous_host.as_deref() != host || agent_changed;
+    // The daemon now sending, against the one that registered it last: a
+    // change is a hand-over to another daemon or build of the machine. A
+    // record stored before the hub kept the daemon names none, which is not
+    // known to differ, so a hub upgrade does not log every session as changed.
+    let previous_origin = stored.and_then(|record| stored_origin(record.runtime_config.as_deref()));
+    let daemon = &registration.daemon;
+    let daemon_changed =
+        previous_origin.as_ref().is_some_and(|previous| previous.daemon != *daemon);
+    let previous_daemon = previous_origin.map(|origin| origin.daemon).unwrap_or_default();
+    let changed = previous_status != status
+        || previous_host.as_deref() != host
+        || agent_changed
+        || daemon_changed;
     let host = host.unwrap_or(NOT_REPORTED);
     let previous_host = previous_host.as_deref().unwrap_or(NOT_REPORTED);
     let named = |agent: Option<ah_domain_types::AgentSoftware>| {
@@ -610,6 +655,12 @@ fn log_re_registration(
             previous_host = %previous_host,
             agent = %agent,
             previous_agent = %previous_agent,
+            daemon_version = %daemon_field(&daemon.version),
+            previous_daemon_version = %daemon_field(&previous_daemon.version),
+            daemon_commit = %daemon_field(&daemon.commit),
+            previous_daemon_commit = %daemon_field(&previous_daemon.commit),
+            daemon_instance = %daemon_field(&daemon.instance),
+            previous_daemon_instance = %daemon_field(&previous_daemon.instance),
             "a direct session's origin updated it"
         );
     } else {
@@ -624,6 +675,12 @@ fn log_re_registration(
             previous_host = %previous_host,
             agent = %agent,
             previous_agent = %previous_agent,
+            daemon_version = %daemon_field(&daemon.version),
+            previous_daemon_version = %daemon_field(&previous_daemon.version),
+            daemon_commit = %daemon_field(&daemon.commit),
+            previous_daemon_commit = %daemon_field(&previous_daemon.commit),
+            daemon_instance = %daemon_field(&daemon.instance),
+            previous_daemon_instance = %daemon_field(&previous_daemon.instance),
             "a direct session's origin registered it again, unchanged"
         );
     }
@@ -677,7 +734,16 @@ pub async fn daemon_channel_stream(
             opened: std::time::Instant::now(),
         },
     );
-    let stream = futures::stream::unfold(
+    // First, which hub this is: a daemon that reaches this hub by two
+    // addresses then holds one stream, not two that evict each other.
+    let hello = Event::default()
+        .event(DAEMON_CHANNEL_HELLO_EVENT)
+        .json_data(DaemonChannelHello {
+            hub_id: crate::daemon_channel::hub_instance_id().to_string(),
+            generation,
+        })
+        .unwrap_or_else(|_| Event::default().comment("unencodable hello"));
+    let requests = futures::stream::unfold(
         (opened.requests, guard),
         |(mut requests, guard)| async move {
             let request = requests.recv().await?;
@@ -688,6 +754,8 @@ pub async fn daemon_channel_stream(
             Some((Ok::<Event, Infallible>(event), (requests, guard)))
         },
     );
+    let stream =
+        futures::stream::once(std::future::ready(Ok::<Event, Infallible>(hello))).chain(requests);
     Ok(Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive"))
         .into_response())
@@ -890,5 +958,37 @@ mod tests {
             "{}",
             hint(&log)
         );
+    }
+
+    /// The `origin` read back from a stored record is re-validated: a value
+    /// edited in the database that breaks the registration rules is not shown,
+    /// a record without one has none, and `{}` is an origin that named nothing.
+    #[test]
+    fn a_stored_origin_is_shown_only_when_it_still_validates() {
+        let stored = |origin: serde_json::Value| {
+            Some(json!({"workspace": {"host": "build-07"}, "origin": origin}).to_string())
+        };
+        let kept = stored_origin(
+            stored(json!({"daemonVersion": "0.6.16", "daemonInstance": "primary"})).as_deref(),
+        )
+        .expect("a valid origin is shown");
+        assert_eq!(kept.daemon.version.as_deref(), Some("0.6.16"));
+        assert_eq!(
+            stored_origin(stored(json!({})).as_deref()),
+            Some(DirectSessionOrigin::default())
+        );
+        assert_eq!(
+            stored_origin(stored(json!({"daemonInstance": "/home/someone/ws"})).as_deref()),
+            None
+        );
+        assert_eq!(
+            stored_origin(stored(json!({"daemonVersion": "1\u{1b}[2J"})).as_deref()),
+            None
+        );
+        assert_eq!(
+            stored_origin(Some(json!({"workspace": {}}).to_string()).as_deref()),
+            None
+        );
+        assert_eq!(stored_origin(None), None);
     }
 }

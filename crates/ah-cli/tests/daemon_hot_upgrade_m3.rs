@@ -113,6 +113,10 @@ impl M3Env {
             .env("XDG_STATE_HOME", self.root.join("xdg-state"))
             .env("AH_FS_RECONCILE_ENABLED", "0")
             .env("AH_LEAK_GC_ENABLED", "0")
+            // These daemons name their REST port with `--rest-port` (a
+            // reserved one, or the predecessor's on a hot upgrade), which
+            // `AH_REST_PORT` would outrank; the test runner exports it as 0.
+            .env_remove("AH_REST_PORT")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -409,7 +413,8 @@ fn spawn_daemon_with_fault(
         cmd.env("AH_DAEMON_UPGRADE_REBIND_DELAY_MS", "750");
         cmd.arg("--upgrade-from").arg(path);
     }
-    let log_stem = format!("daemon-{version}");
+    // A payload identity may name an executable path (`…|bin:/…`).
+    let log_stem = format!("daemon-{}", version.replace(['/', '|', ':'], "_"));
     cmd.stdout(std::fs::File::create(
         env.evidence_dir.join(format!("{log_stem}.stdout.log")),
     )?);
@@ -1799,5 +1804,369 @@ async fn e2e_hot_upgrade_follower_socket_survives_daemon_handoff() -> Result<()>
         .context("missing post-upgrade follower transcript")?;
     assert_transcript_markers("m3-session-a", pre_upgrade);
     assert_transcript_markers("m3-session-a", post_upgrade);
+    Ok(())
+}
+
+/// A runner killed outright (an OOM kill, a host crash) never removes its live
+/// reference, and the stale reference blocked every later hand-over: on
+/// 2026-11-05 nixos-ci-bare-002's rollout failed with "live runner reference
+/// runner-… points at dead pid 563153", left from the crash that had killed
+/// the host's user systemd hours earlier (`specs/Live-Upgrades.md`
+/// § Daemon replacement). A reference whose process is gone (its pid dead, or
+/// reused by a process that started at another time than the one recorded)
+/// is removed and the hand-over proceeds; a live runner's reference is
+/// adopted as before, and no process is signalled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn e2e_public_activation_reaps_runner_references_whose_process_is_gone() -> Result<()> {
+    let test_name = "e2e_public_activation_reaps_runner_references_whose_process_is_gone";
+    let env = M3Env::new(test_name)?;
+    std::fs::write(env.evidence_dir.join("test-name.txt"), test_name)?;
+
+    let store = ActivationStore::open(&env.activation_store)?;
+    let version_n = VersionId::new("N")?;
+    let version_np1 = VersionId::new("N-plus-1-stale-runner")?;
+    let root_n = stage_activation_payload(&store, &version_n)?;
+    let root_np1 = stage_activation_payload_with_daemon(&store, &version_np1, &env.ah_bin)?;
+    store.activate_version(&version_n)?;
+
+    let rest_port = reserve_rest_port()?;
+    let rest_bridge_url = format!("http://127.0.0.1:{rest_port}");
+    let mut daemon_n = spawn_daemon(&env, "N", None, Some(rest_port), Some(&rest_bridge_url))?;
+    let pid_n = wait_for_pid(&env, "N", None).await?;
+
+    // A live runner, with its reference as the recorder writes it.
+    let runner = spawn_runner_with_options(&env, "m6-stale-ref-live", "N", None, Some(&root_n))?;
+    let runner_pid = runner.pid;
+    wait_for_manifest(&runner.manifest).await?;
+    write_runner_live_reference(
+        &store,
+        &runner,
+        &version_n,
+        &root_n,
+        RUNNER_PROTOCOL_VERSION_CURRENT,
+    )?;
+    wait_for_events(&env, "m6-stale-ref-live", 1).await?;
+
+    // The crash's leftover: a runner reference to a pid that has exited.
+    let mut exited = std::process::Command::new("true").spawn()?;
+    let dead_pid = exited.id();
+    exited.wait()?;
+    let mut dead = LiveReference::activation_runner(
+        format!("runner-crashed-session-{dead_pid}"),
+        dead_pid,
+        version_n.clone(),
+        &root_n,
+    );
+    dead.metadata.insert("session_id".to_string(), "crashed-session".to_string());
+    dead.metadata.insert(
+        "runner_protocol_version".to_string(),
+        RUNNER_PROTOCOL_VERSION_CURRENT.to_string(),
+    );
+    store.write_live_reference(&dead)?;
+
+    // A reference whose pid now belongs to another process: it is alive, but
+    // started at another time than the one the runner recorded.
+    // Killed and reaped on every exit from the test.
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let reuser = KillOnDrop(std::process::Command::new("sleep").arg("120").spawn()?);
+    let reused_pid = reuser.0.id();
+    let mut reused = LiveReference::activation_runner(
+        format!("runner-reused-session-{reused_pid}"),
+        reused_pid,
+        version_n.clone(),
+        &root_n,
+    );
+    reused.metadata.insert("session_id".to_string(), "reused-session".to_string());
+    reused.metadata.insert(
+        "runner_protocol_version".to_string(),
+        RUNNER_PROTOCOL_VERSION_CURRENT.to_string(),
+    );
+    reused.metadata.insert("process_start_ticks".to_string(), "1".to_string());
+    store.write_live_reference(&reused)?;
+
+    let activation_output = run_public_activation_with_fault_env(
+        &env,
+        &root_np1,
+        &version_np1,
+        "AH_TEST_NO_FAULT",
+        "1",
+        "public-activation-stale-runner-references",
+    )
+    .await?;
+    let activation_stderr = String::from_utf8_lossy(&activation_output.stderr).into_owned();
+    let remaining = store.live_references()?;
+    let references: Vec<String> =
+        remaining.iter().map(|reference| reference.reference_id.clone()).collect();
+    // The reference the live runner wrote itself carries its start time.
+    let own_reference_ticks = remaining
+        .iter()
+        .find(|reference| reference.reference_id.starts_with("runner-m6-stale-ref-live-"))
+        .and_then(|reference| {
+            reference
+                .metadata
+                .get(ah_server::session_adoption::RUNNER_PROCESS_START_TICKS)
+                .cloned()
+        });
+    std::fs::write(
+        env.evidence_dir.join("stale-runner-references.json"),
+        serde_json::to_vec_pretty(&json!({
+            "activation_status": activation_output.status.code(),
+            "references_after": references,
+            "dead_pid": dead_pid,
+            "reused_pid": reused_pid,
+        }))?,
+    )?;
+    let reuser_alive = is_pid_alive(reused_pid);
+    drop(reuser);
+    assert!(
+        activation_output.status.success(),
+        "a runner reference whose process is gone must not block the hand-over; stderr: {activation_stderr}; evidence: {}",
+        env.evidence_dir.display()
+    );
+
+    // The predecessor leaves. Its exit status is not this test's subject: it
+    // sometimes exits 1 ("daemon REST server exited unexpectedly") after a
+    // completed hand-over (issue
+    // 2026-11-05-hot-upgrade-m3-runners-do-not-exit-after-their-stop-file).
+    tokio::time::timeout(Duration::from_secs(5), daemon_n.child.wait())
+        .await
+        .context("the predecessor did not exit after the hand-over")??;
+    let successor_identity = ah_cli::daemon::payload_version_for_executable(&env.ah_bin);
+    let successor = wait_for_pid(&env, &successor_identity, Some(pid_n.pid)).await?;
+    assert_ne!(successor.pid, pid_n.pid);
+    assert_eq!(store.current_version()?.as_ref(), Some(&version_np1));
+    assert!(
+        !references.contains(&dead.reference_id),
+        "the dead runner's reference is removed: {references:?}"
+    );
+    assert!(
+        !references.contains(&reused.reference_id),
+        "a reference whose pid was reused is removed: {references:?}"
+    );
+    assert!(
+        references.iter().any(|id| id == &format!("runner-{}", runner.session_id)),
+        "the live runner's reference is kept: {references:?}"
+    );
+    assert!(
+        references.iter().any(|id| id.starts_with("runner-m6-stale-ref-live-")),
+        "the reference the live runner wrote itself, with its start time, is kept: {references:?}"
+    );
+    assert_eq!(
+        own_reference_ticks,
+        ah_server::session_adoption::RecorderProcess::of(runner_pid)
+            .start_ticks
+            .map(|ticks| ticks.to_string()),
+        "the runner records its own start time with its reference"
+    );
+    assert!(
+        reuser_alive,
+        "the process now holding a reused pid is never signalled"
+    );
+    assert!(
+        is_pid_alive(runner_pid),
+        "the live runner survives the hand-over"
+    );
+
+    // Stopped without asserting its exit: on agents today a runner does not exit
+    // after its stop file in any M3 scenario (issue
+    // 2026-11-05-hot-upgrade-m3-runners-do-not-exit-after-their-stop-file); the
+    // drop guard signals it.
+    runner.request_stop()?;
+    drop(runner);
+    let _ = unsafe { libc::kill(successor.pid as libc::pid_t, libc::SIGTERM) };
+    Ok(())
+}
+
+/// `ah upgrade status` (`specs/Live-Upgrades.md` § Display) against a real
+/// daemon and real runners: the installed version is the governing store's
+/// current root, the daemon is `behind` because its identity names an
+/// executable outside that root, and each running session's runner build is
+/// the root its own live reference records, `current` or `runner behind`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn upgrade_status_reports_the_daemon_and_each_runner_against_the_installed_version()
+-> Result<()> {
+    let test_name =
+        "upgrade_status_reports_the_daemon_and_each_runner_against_the_installed_version";
+    let env = M3Env::new(test_name)?;
+    std::fs::write(env.evidence_dir.join("test-name.txt"), test_name)?;
+
+    // Two installed builds: the older one the daemon and one runner run, and
+    // the current one the store names for this daemon.
+    let old_root = env.root.join("build-old");
+    let new_root = env.root.join("build-new");
+    for root in [&old_root, &new_root] {
+        std::fs::create_dir_all(root.join("bin"))?;
+    }
+    let old_root = old_root.canonicalize()?;
+    let new_root = new_root.canonicalize()?;
+    let store = ActivationStore::open(&env.activation_store)?;
+    store.activate_immutable_package_root(
+        "package",
+        &new_root,
+        BTreeMap::from([(
+            ah_server::current_build::PID_FILE_METADATA_KEY.to_string(),
+            env.pid_file.display().to_string(),
+        )]),
+    )?;
+
+    // With no daemon running it says so and starts none (the namespace's
+    // commands may autostart one: `env.command()` leaves autospawn on).
+    let mut cmd = env.command();
+    cmd.args(["upgrade", "status"]).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let idle = cmd.output().await.context("running ah upgrade status with no daemon")?;
+    let idle_stdout = String::from_utf8_lossy(&idle.stdout).into_owned();
+    std::fs::write(
+        env.evidence_dir.join("upgrade-status-idle.stdout.log"),
+        &idle_stdout,
+    )?;
+    assert!(idle.status.success(), "{idle_stdout}");
+    assert_eq!(
+        idle_stdout,
+        format!("installed\t{}\ndaemon\tnot running\n", new_root.display())
+    );
+    assert!(!env.pid_file.exists(), "ah upgrade status started a daemon");
+
+    let daemon_identity = format!("old|bin:{}:1:2:3:4:5", old_root.join("bin/ah").display());
+    let daemon = spawn_daemon(&env, &daemon_identity, None, None, None)?;
+    let daemon_pid = wait_for_pid(&env, &daemon_identity, None).await?.pid;
+
+    let behind = spawn_runner_with_options(&env, "lu-status-behind", "old", None, Some(&old_root))?;
+    let current =
+        spawn_runner_with_options(&env, "lu-status-current", "new", None, Some(&new_root))?;
+    wait_for_events(&env, "lu-status-behind", 1).await?;
+    wait_for_events(&env, "lu-status-current", 1).await?;
+
+    let run_status = |args: &'static [&'static str], label: &'static str| {
+        let mut cmd = env.command();
+        cmd.arg("upgrade").args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let evidence_dir = env.evidence_dir.clone();
+        async move {
+            let output = cmd.output().await.context("running ah upgrade status")?;
+            std::fs::write(
+                evidence_dir.join(format!("{label}.stdout.log")),
+                &output.stdout,
+            )?;
+            std::fs::write(
+                evidence_dir.join(format!("{label}.stderr.log")),
+                &output.stderr,
+            )?;
+            anyhow::Ok(output)
+        }
+    };
+    // The daemon lists a session once its recorder has registered.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        let output = run_status(&["status", "--json"], "upgrade-status-json").await?;
+        let parsed: Option<Value> = serde_json::from_slice(&output.stdout).ok();
+        let listed = parsed
+            .as_ref()
+            .and_then(|value| value["sessions"].as_array())
+            .map_or(0, |sessions| sessions.len());
+        if output.status.success() && listed >= 2 {
+            break parsed.expect("parsed above");
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "ah upgrade status never listed both sessions (exit {:?}); stdout: {}; stderr: {}; evidence: {}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+                env.evidence_dir.display()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+
+    assert_eq!(status["installed"]["root"], json!(new_root), "{status:#}");
+    assert_eq!(status["daemon"]["pid"], json!(daemon_pid), "{status:#}");
+    assert_eq!(
+        status["daemon"]["executable"],
+        json!(old_root.join("bin/ah")),
+        "{status:#}"
+    );
+    assert_eq!(status["daemon"]["build"], json!("behind"), "{status:#}");
+    let session = |id: &str| {
+        status["sessions"]
+            .as_array()
+            .and_then(|sessions| sessions.iter().find(|session| session["session_id"] == json!(id)))
+            .cloned()
+            .unwrap_or_else(|| panic!("{id} is listed: {status:#}"))
+    };
+    let behind_row = session("lu-status-behind");
+    assert_eq!(
+        behind_row["runner"]["root"],
+        json!(old_root),
+        "{behind_row:#}"
+    );
+    assert_eq!(
+        behind_row["runner"]["pid"],
+        json!(behind.pid),
+        "{behind_row:#}"
+    );
+    assert_eq!(
+        behind_row["runner_build"],
+        json!("behind"),
+        "{behind_row:#}"
+    );
+    let current_row = session("lu-status-current");
+    assert_eq!(
+        current_row["runner"]["root"],
+        json!(new_root),
+        "{current_row:#}"
+    );
+    assert_eq!(
+        current_row["runner_build"],
+        json!("current"),
+        "{current_row:#}"
+    );
+
+    let text = run_status(&["status"], "upgrade-status").await?;
+    let stdout = String::from_utf8_lossy(&text.stdout).into_owned();
+    assert!(text.status.success(), "{stdout}");
+    let has_line = |prefix: &str, contains: &str, suffix: &str| {
+        stdout.lines().any(|line| {
+            line.starts_with(prefix) && line.contains(contains) && line.ends_with(suffix)
+        })
+    };
+    assert_eq!(
+        stdout.lines().next(),
+        Some(format!("installed\t{}", new_root.display()).as_str()),
+        "{stdout}"
+    );
+    assert!(
+        has_line("daemon\t", &daemon_pid.to_string(), "\tbehind"),
+        "{stdout}"
+    );
+    assert!(
+        has_line(
+            "lu-status-behind\t",
+            &old_root.display().to_string(),
+            "\trunner behind"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        has_line(
+            "lu-status-current\t",
+            &new_root.display().to_string(),
+            "\tcurrent"
+        ),
+        "{stdout}"
+    );
+
+    // Not asserting the runners' exits (issue
+    // 2026-11-05-hot-upgrade-m3-runners-do-not-exit-after-their-stop-file);
+    // the drop guards signal them and the daemon.
+    drop(behind);
+    drop(current);
+    daemon.stop().await;
     Ok(())
 }

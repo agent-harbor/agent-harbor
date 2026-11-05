@@ -22,9 +22,18 @@
 //! five-hour-risk terms read the account-limits store — and reports what it
 //! returned, with the readings that explain the choice. The hard exclusions
 //! (inactive, expired, in back-off, at the concurrency cap) are that
-//! function's own. A change of policy is a change there, not here.
+//! function's own, and the held-limit rule (`AccountLimits::limited_until`)
+//! is the one `select_assignments` applies. A change of policy is a change
+//! there, not here.
+//!
+//! An account whose 5-hour limit is `absent` (a verified Ultra account,
+//! rule AL48-SEL of `specs/Credentials-Management.md`, milestone AL52) is
+//! ranked on its weekly terms, and its readings name that state instead of
+//! the superseded 5-hour share.
 
 use std::path::{Path, PathBuf};
+
+use ah_account_limits::FiveHourLimitState;
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -205,12 +214,45 @@ pub fn claude_credential_form(payload: &Value) -> ClaudeCredentialForm {
 /// The window readings that explain a pick, as the account-limits store
 /// stated them. `None` means nothing observed that window, which is not the
 /// same as "unused" and is reported as unknown.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PickReadings {
-    /// The five-hour window's used share, 0-100.
+    /// The five-hour window's used share, 0-100. Always `None` when
+    /// [`Self::five_hour_limit`] is `absent`: the stored row is superseded and
+    /// its share describes a limit that no longer applies.
     pub five_hour_used_percent: Option<u8>,
     /// The weekly window's used share, 0-100.
     pub weekly_used_percent: Option<u8>,
+    /// The account's 5-hour limit (`present`, `absent`, `unknown`).
+    pub five_hour_limit: FiveHourLimitState,
+}
+
+impl Default for PickReadings {
+    fn default() -> Self {
+        Self {
+            five_hour_used_percent: None,
+            weekly_used_percent: None,
+            five_hour_limit: FiveHourLimitState::Unknown,
+        }
+    }
+}
+
+impl PickReadings {
+    /// The readings of an account's windows as selection reads them: the
+    /// 5-hour share through [`AccountLimits::five_hour_window`], so a
+    /// superseded row is never reported (AL48-SEL, clause 4).
+    pub fn of(limits: &AccountLimits) -> Self {
+        Self {
+            five_hour_used_percent: limits.five_hour_window().and_then(|info| info.usage_percent),
+            weekly_used_percent: limits.weekly.as_ref().and_then(|info| info.usage_percent),
+            five_hour_limit: limits.five_hour_limit,
+        }
+    }
+
+    /// Whether the account has no 5-hour limit: the report prints
+    /// `no 5h cap` rather than a share.
+    pub fn no_five_hour_cap(&self) -> bool {
+        self.five_hour_limit == FiveHourLimitState::Absent
+    }
 }
 
 /// One scored candidate of a rotation, in rank order.
@@ -234,43 +276,75 @@ pub struct RotationPick {
     /// Every other eligible candidate, highest score first.
     pub runners_up: Vec<ScoredAccount>,
     /// Candidates the policy excluded outright, with no score: inactive,
-    /// expired, in back-off, or at the concurrency cap. Named so the report
-    /// can say why an account the operator expected was not chosen.
+    /// expired, in back-off, or at the concurrency cap; and, while any
+    /// candidate is not, those held at a limit whose reset is still ahead.
+    /// Named so the report can say why an account the operator expected was
+    /// not chosen.
     pub excluded: Vec<String>,
 }
 
 fn readings_of(limits: &AccountLimits) -> PickReadings {
-    PickReadings {
-        five_hour_used_percent: limits.rolling_5h.as_ref().and_then(|info| info.usage_percent),
-        weekly_used_percent: limits.weekly.as_ref().and_then(|info| info.usage_percent),
-    }
+    PickReadings::of(limits)
 }
 
 /// The account the policy ranks first among `candidates`, with the readings
 /// that explain it.
 ///
 /// Scoring is [`score_account`]'s, unchanged: this orders its results and
-/// records which candidates it refused. `None` when no candidate is
-/// eligible.
+/// records which candidates it refused. The held-limit rule is
+/// `select_assignments`' own (`specs/Credentials-Management.md` §
+/// Multi-Account Selection Policy, "Accounts known to be at a limit"): while
+/// any scored candidate is free, one held at a limit
+/// ([`AccountLimits::limited_until`]) is excluded; when every one is held,
+/// the one whose limit lifts first ranks highest. For an account whose
+/// 5-hour limit is `absent`, the superseded 5-hour row holds nothing and
+/// scores nothing (AL48-SEL). `None` when no candidate is eligible.
 pub fn pick_claude_account(
     candidates: &[AccountCandidate],
     weights: &PolicyWeights,
     now: DateTime<Utc>,
     preferred_index: Option<usize>,
 ) -> Option<RotationPick> {
-    let mut scored: Vec<ScoredAccount> = Vec::new();
+    let mut scored: Vec<(ScoredAccount, Option<DateTime<Utc>>)> = Vec::new();
     let mut excluded: Vec<String> = Vec::new();
     for (index, candidate) in candidates.iter().enumerate() {
         match score_account(candidate, weights, now, preferred_index, index) {
-            Some(score) => scored.push(ScoredAccount {
-                account_name: candidate.account.name.clone(),
-                score,
-                readings: readings_of(&candidate.limits),
-                concurrent_sessions: candidate.concurrent_sessions,
-            }),
+            Some(score) => scored.push((
+                ScoredAccount {
+                    account_name: candidate.account.name.clone(),
+                    score,
+                    readings: readings_of(&candidate.limits),
+                    concurrent_sessions: candidate.concurrent_sessions,
+                },
+                candidate.limits.limited_until(now),
+            )),
             None => excluded.push(candidate.account.name.clone()),
         }
     }
+    let mut scored: Vec<ScoredAccount> = if scored.iter().any(|(_, held)| held.is_none()) {
+        scored
+            .into_iter()
+            .filter_map(|(account, held)| match held {
+                None => Some(account),
+                Some(_) => {
+                    excluded.push(account.account_name);
+                    None
+                }
+            })
+            .collect()
+    } else {
+        // Every candidate is held: the one whose limit lifts first wins, as
+        // `select_assignments` ranks them.
+        scored
+            .into_iter()
+            .map(|(mut account, held)| {
+                let wait_secs =
+                    held.map(|until| (until - now).num_seconds().max(0) as f64).unwrap_or_default();
+                account.score = -wait_secs;
+                account
+            })
+            .collect()
+    };
     // Highest score first; ties by name, so one registry orders one way.
     scored.sort_by(|a, b| {
         b.score
@@ -546,5 +620,82 @@ mod tests {
         inactive.account.status = AccountStatus::Inactive;
         assert!(pick_claude_account(&[inactive], &weights, now(), None).is_none());
         assert!(pick_claude_account(&[], &weights, now(), None).is_none());
+    }
+
+    /// AL52 (`specs/Credentials-Management.md` § AL48-SEL, clause 4): a
+    /// verified account (5-hour limit `absent`) whose last 5-hour reading,
+    /// taken before verification, said 93 % is ranked on its light weekly
+    /// window and chosen over a Max account at 40 % of its 5-hour window; its
+    /// readings name the absent state and no 5-hour share; an account held
+    /// at its weekly limit is excluded. Falsified by `readings_of` and the
+    /// score reading the superseded row (the Max account then wins, and the
+    /// verified one reports 93 %).
+    #[test]
+    fn test_al52_rotate_ranks_a_verified_account_on_its_weekly_window() {
+        use crate::account_limits::{InMemoryLimitSnapshots, LimitSnapshotSource};
+        use ah_account_limits::WindowKind;
+
+        let weights = PolicyWeights::default();
+        let window = |used: u8, seconds: u32, reset_in: chrono::Duration| RateLimitInfo {
+            usage_percent: Some(used),
+            window_seconds: Some(seconds),
+            reset_at: Some(now() + reset_in),
+            observed_at: now() - chrono::Duration::minutes(10),
+            ..RateLimitInfo::default()
+        };
+        let five_hour = |used: u8| window(used, 18_000, chrono::Duration::hours(3));
+        let weekly = |used: u8| window(used, 604_800, chrono::Duration::days(4));
+        let agent = AgentSoftware::Claude;
+        let source = InMemoryLimitSnapshots::new()
+            // The verified account: a stale 93 % 5-hour row, a light week.
+            .with_window(agent, "al52-verified", WindowKind::Rolling5h, five_hour(93))
+            .with_window(agent, "al52-verified", WindowKind::Weekly, weekly(12))
+            .with_five_hour_limit(agent, "al52-verified", FiveHourLimitState::Absent)
+            // A Max account: 40 % of its 5-hour window, the same week.
+            .with_window(agent, "al52-max", WindowKind::Rolling5h, five_hour(40))
+            .with_window(agent, "al52-max", WindowKind::Weekly, weekly(12))
+            .with_five_hour_limit(agent, "al52-max", FiveHourLimitState::Present)
+            // Held at its weekly limit, with an empty 5-hour window.
+            .with_window(
+                agent,
+                "al52-weekly-held",
+                WindowKind::Rolling5h,
+                five_hour(0),
+            )
+            .with_window(agent, "al52-weekly-held", WindowKind::Weekly, weekly(100))
+            .with_five_hour_limit(agent, "al52-weekly-held", FiveHourLimitState::Present);
+        let candidates: Vec<AccountCandidate> = ["al52-max", "al52-weekly-held", "al52-verified"]
+            .iter()
+            .map(|name| {
+                let mut account = Account::new((*name).to_string(), agent);
+                account.status = AccountStatus::Active;
+                AccountCandidate {
+                    limits: source.account_limits(&account),
+                    account,
+                    concurrent_sessions: 0,
+                }
+            })
+            .collect();
+
+        let pick = pick_claude_account(&candidates, &weights, now(), None).expect("a pick");
+        assert_eq!(pick.chosen.account_name, "al52-verified", "{pick:?}");
+        assert_eq!(
+            pick.chosen.readings,
+            PickReadings {
+                five_hour_used_percent: None,
+                weekly_used_percent: Some(12),
+                five_hour_limit: FiveHourLimitState::Absent,
+            }
+        );
+        assert!(pick.chosen.readings.no_five_hour_cap());
+        assert_eq!(pick.excluded, vec!["al52-weekly-held"]);
+        let runners: Vec<&str> =
+            pick.runners_up.iter().map(|account| account.account_name.as_str()).collect();
+        assert_eq!(runners, vec!["al52-max"]);
+        assert_eq!(pick.runners_up[0].readings.five_hour_used_percent, Some(40));
+        assert_eq!(
+            pick.runners_up[0].readings.five_hour_limit,
+            FiveHourLimitState::Present
+        );
     }
 }

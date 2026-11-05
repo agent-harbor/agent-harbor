@@ -1258,11 +1258,29 @@ mod tests {
             "a non-interactive launch runs `opencode run`"
         );
         let mut child = cmd.kill_on_drop(true).spawn().expect("spawn the stand-in");
-        let _held_stdin = child.stdin.take();
+
+        // The subject, checked directly: a non-interactive launch hands the
+        // child no stdin pipe at all, so there is nothing a caller could hold
+        // open. This was inferred before from a 10 s race -- hold whatever
+        // stdin exists, and call it piped if the stand-in has not echoed by
+        // then -- which reports a starved child and a piped stdin as the same
+        // failure. It did: this test passed on run 41362274436 and failed on
+        // 41657925477 at exactly 10.088 s with no output, with no change to
+        // the launch path between them (a comment and one `None` field) and
+        // 3/3 passes locally in 0.5 s. `is_none()` cannot be starved.
+        assert!(
+            child.stdin.is_none(),
+            "a non-interactive launch must not hand the child a stdin pipe"
+        );
+
+        // And end to end: the stand-in reads stdin to its end and echoes, as
+        // `opencode run` does when stdin is not a terminal. The bound is only
+        // a backstop against a hang now that it is not the detector, so it is
+        // generous enough not to fire under a shard running 20k tests.
         let mut stdout = child.stdout.take().expect("stdout is piped");
         let mut output = String::new();
         let read = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(60),
             stdout.read_to_string(&mut output),
         )
         .await;

@@ -11,7 +11,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: (1) Every session an operator starts through any AH surface, direct launches (`ah claude`, `ai --ah-lite`) included, appears live to every front-end. (2) A front-end can show the running initiatives, the sessions behind each and their progress, what each branch changed (spec changes, tests, implementation details, code) and the inbox with Prev/Next. (3) The agent knows which front-end the operator is using and how to present to it, and the resources it creates are cited as URLs every front-end can open. (4) Any test of a change can be run and recorded on any platform the fleet offers, with no test work on the front-end's machine, through pluggable execution backends.
-  :related_specs: [[file:../specs/Session-Lifecycle.md][Session-Lifecycle.md]], [[file:../specs/REST-Service/API.md][REST-Service/API.md]], [[file:../specs/Scenario-Format.md][Scenario-Format.md]], [[file:../specs/Manager-Agent.md][Manager-Agent.md]], [[file:../specs/UI-Introspection-and-Steering-Broker.md][UI-Introspection-and-Steering-Broker.md]], [[file:../specs/Communication-Channels.md][Communication-Channels.md]], [[file:../specs/Notification-Routing.md][Notification-Routing.md]], [[file:../specs/Handling-AH-URL-Scheme.md][Handling-AH-URL-Scheme.md]], [[file:../specs/Extensions.md][Extensions.md]], [[file:../specs/Remote-Test-Execution.md][Remote-Test-Execution.md]], [[file:../specs/REST-Service/Direct-Sandbox-Launch.md][REST-Service/Direct-Sandbox-Launch.md]], [[file:../specs/Inbox-Prioritization.md][Inbox-Prioritization.md]], [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]] (Review Record), [[file:2026-10-28-Fleet-and-Campaign-Manager.milestones.org][Fleet-and-Campaign-Manager plan]] (FM5, FM9, FM10), [[file:2026-10-05-UI-Introspection-and-Steering-Broker.milestones.org][UI-Introspection-and-Steering-Broker plan]] (UI-Broker-M1, UI-Broker-M4), [[file:2026-10-14-Inbox-Prioritization.milestones.org][Inbox-Prioritization plan]] (Inbox-M4, Inbox-M5, Inbox-M7), [[file:2026-10-13-Self-Hosted-Fleet.milestones.org][Self-Hosted-Fleet plan]] (SHF-M11), reprobuild-specs =milestones/Distributed-Execution.milestones.org= (Distributed-Execution-M2), reprobuild-specs =milestones/2026-11-03-Remote-Test-Runs-For-Agent-Harbor.milestones.org= (RTR-M1)
+  :related_specs: [[file:../specs/Session-Lifecycle.md][Session-Lifecycle.md]], [[file:../specs/REST-Service/API.md][REST-Service/API.md]], [[file:../specs/Scenario-Format.md][Scenario-Format.md]], [[file:../specs/Manager-Agent.md][Manager-Agent.md]], [[file:../specs/UI-Introspection-and-Steering-Broker.md][UI-Introspection-and-Steering-Broker.md]], [[file:../specs/Communication-Channels.md][Communication-Channels.md]], [[file:../specs/Notification-Routing.md][Notification-Routing.md]], [[file:../specs/Handling-AH-URL-Scheme.md][Handling-AH-URL-Scheme.md]], [[file:../specs/Extensions.md][Extensions.md]], [[file:../specs/Remote-Test-Execution.md][Remote-Test-Execution.md]], [[file:../specs/Input-Commands.md][Input-Commands.md]], [[file:../specs/Federated-Session-Search.md][Federated-Session-Search.md]], [[file:../specs/Slint-Tier1-Launcher-PRD.md][Slint-Tier1-Launcher-PRD.md]], [[file:../specs/REST-Service/Direct-Sandbox-Launch.md][REST-Service/Direct-Sandbox-Launch.md]], [[file:../specs/Inbox-Prioritization.md][Inbox-Prioritization.md]], [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]] (Review Record), [[file:2026-10-28-Fleet-and-Campaign-Manager.milestones.org][Fleet-and-Campaign-Manager plan]] (FM5, FM9, FM10), [[file:2026-10-05-UI-Introspection-and-Steering-Broker.milestones.org][UI-Introspection-and-Steering-Broker plan]] (UI-Broker-M1, UI-Broker-M4), [[file:2026-10-14-Inbox-Prioritization.milestones.org][Inbox-Prioritization plan]] (Inbox-M4, Inbox-M5, Inbox-M7), [[file:2026-10-13-Self-Hosted-Fleet.milestones.org][Self-Hosted-Fleet plan]] (SHF-M11), reprobuild-specs =milestones/Distributed-Execution.milestones.org= (Distributed-Execution-M2), reprobuild-specs =milestones/2026-11-03-Remote-Test-Runs-For-Agent-Harbor.milestones.org= (RTR-M1)
   :END:
 
   These are the Agent Harbor surfaces graphical front-ends need. Front-end
@@ -95,7 +95,7 @@
   | Host              | Milestones, in order                                | Why                                                  |
   |-------------------+-----------------------------------------------------+------------------------------------------------------|
   | nixos-ci-bare-003 | FES-M0, FES-M1, FES-M2, FES-M3, FES-M12, FES-M4      | Linux; lifecycle, initiatives, review record, diff   |
-  | nixos-ci-bare-001 | FES-M13, FES-M5, FES-M6                              | Linux; inbox, front-end presence, trace URLs         |
+  | nixos-ci-bare-001 | FES-M13, FES-M5, FES-M6, FES-M15, FES-M16            | Linux; inbox, presence, trace URLs, input commands, suggested actions |
   | high-mem-server   | FES-M7, FES-M14, FES-M10, FES-M11                    | Linux; test runs, replay, Reprobuild backend, WebUI  |
   | m3                | FES-M8                                              | macOS executor (=:requires: os.macos=)                |
   | eli-gpu-laptop    | FES-M9 (executor under test: eli-pc)                | Windows (=:requires: os.windows=)                     |
@@ -143,6 +143,8 @@
     - [ ] Initiatives (=specs/Manager-Agent.md= or =specs/REST-Service/API.md=): which plans a server knows (which repositories and branches it scans), how a session is tied to a plan (a launch-time field, set by =ah <launcher> --plan <path>= and =ah implement=), and =GET /api/v1/initiatives=, =/initiatives/{id}= and their event stream.
     - [ ] A base-relative diff: =ah session diff --base [<rev>]= and =GET /sessions/{id}/diff?base=<rev>=, against the merge base with the landing branch (committed work included), over all three diff paths.
     - [ ] =specs/Scenario-Format.md=: fleet scenarios (several sessions with their own timelines, plus fleet-level events: a session started elsewhere, status changes, inbox items, initiative progress, test-run events), played by the mock server.
+    - [ ] =specs/Input-Commands.md= (FES-AREQ1..5, committed with this plan as =status: proposed=): get the operator's confirmation and settle its Open Decisions, first D1 (how input commands share the launcher's =/= with workflows).
+    - [ ] Get the operator's confirmation of FES-AREQ6 (suggested UI actions, =specs/UI-Introspection-and-Steering-Broker.md=), FES-AREQ7 (inbox auto-switch, =specs/Inbox-Prioritization.md=), FES-AREQ8 (gaze context, =specs/Voice-Channel.md=) and the Initiative entry of =specs/Glossary.md=.
     - [ ] Record the moves of this plan's Introduction in the FCM file (FM5, FM9: "delivered by FES-M12 / FES-M13"; FM10: reads FES-M3) and the UI-Broker file (M4: =ah agent ui presence --json= delivered by FES-M5). Re-point or retire the moved deliverables' verification entries there (FM5's =test_milestone_parser_all_three_wiki_layouts_and_review_record= becomes FES-M12's =test_milestone_parser_all_three_layouts_and_review_record=; FM9's cursor tests become FES-M13's), so no plan demands a test under a second name.
     - [ ] Every changed spec has a =*** Spec Changes= entry with =approval: approved … (feedback <id>)=, or the milestone stays =partially_completed=.
 
@@ -564,3 +566,78 @@
 *** Modules to Study & Entry Points
     - =webui/app/src/routes/(app)/tasks/[id].tsx= =TaskDetailsPage=; =webui/shared/src/components/task-details/TaskDetailsShell.tsx=.
     - =webui/e2e-tests/= (the Playwright harness).
+
+** FES-M15: Input commands
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FES-M0 FES-M1
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Discovery (=GET /api/v1/input-commands=) and the query stream (=POST /api/v1/input-commands/{id}/query=, SSE and NDJSON, superseded queries cancelled by closing the stream) per =specs/Input-Commands.md=; wire types in =ah-rest-api-contract=.
+    - [ ] Built-in =/search= (=/s=) over federated session search and =/search-chats= (=/sc=) over the chat-history index, streaming results from every connected node, respecting what the server withholds.
+    - [ ] =[[input_commands]]= in =extension.toml=: the server runs a contributed command's executable per query and relays its result frames.
+    - [ ] The launcher (=crates/ah-background=) offers the commands in its autocomplete list per the D1 decision, results replacing the list as the user types; Enter opens the highlighted result through its URL.
+    - [ ] Rich results (FES-AREQ5): the server sanitizes a contributed command's =html=; the launcher renders =html= sandboxed (no scripts unless trusted, no network, height-limited) and every surface without =interactive_html= shows the text form.
+    - [ ] The mock server serves input commands from fleet scenarios (FES-M1), so other front-ends test against it.
+
+*** Verification
+    - test_name: test_input_command_query_streams_and_cancels
+      file: crates/ah-rest-server/tests/input_commands.rs
+      description: A /search query streams results frames then final; a second query for longer text, after the first stream is closed, stops the first query's work and returns only the narrower results.
+      status: pending
+      vacuity_guard: Asserts the first query's provider stops within the timeout after its stream closes.
+    - test_name: test_search_chats_uses_history_filters
+      file: crates/ah-rest-server/tests/input_commands.rs
+      description: /sc with provider:claude returns only chat sessions of that provider.
+      status: pending
+      negative_control: /sc with a provider that has no chats returns final with no results.
+    - test_name: test_contributed_input_command_runs_extension_executable
+      file: crates/ah-rest-server/tests/input_commands.rs
+      description: A fixture extension declaring [[input_commands]] is listed by discovery and its executable's frames reach the client.
+      status: pending
+    - test_name: test_contributed_html_result_is_sanitized
+      file: crates/ah-rest-server/tests/input_commands.rs
+      description: A contributed command's result html containing a script and a remote image reaches the client with both removed and its text form intact.
+      status: pending
+      falsifying_mutation: Passing contributed html through unsanitized makes the script assertion fail.
+    - test_name: test_launcher_shows_input_command_results_as_you_type
+      file: crates/ah-background/src/view_model.rs
+      description: Typing /s and words in the launcher view model replaces the autocomplete list with results, and Enter opens the highlighted result's URL.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =specs/Input-Commands.md=; =specs/Federated-Session-Search.md= (the streaming search it reuses).
+    - =crates/ah-background/src/mentions.rs= =scan_sigil_tokens=; =crates/ah-background/src/view_model.rs= =resolve_token= (the launcher's autocomplete).
+    - =crates/ah-rest-server/src/server.rs= (the =/chat-history/*= and =/search/sessions= routes).
+
+** FES-M16: Suggested UI actions, inbox auto-switch and gaze context
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FES-M5 FES-M13
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] =suggest_actions= in the UI broker (FES-AREQ6): front-end descriptors advertise an action vocabulary; a suggestion is delivered to the active front-end as one approval card; =auto_approve_actions= performs listed actions without the card and records them in the session's activity; an unadvertised action is refused.
+    - [ ] Inbox auto-switch (FES-AREQ7) in the WebUI and the TUI: after the operator's own action takes the item on screen out of its waiting state, move to the next item with its input box focused; never while typing; off by default.
+    - [ ] Gaze context (FES-AREQ8): the REST and voice-call surfaces accept a front-end's semantic gaze records for a span and deliver them with the transcript to the manager.
+
+*** Verification
+    - test_name: test_suggest_actions_approval_and_auto_approve
+      file: crates/ah-rest-server/tests/ui_broker_suggest_actions.rs
+      description: A suggestion of two advertised actions reaches the active front-end as one card; approval performs both; with one of them in auto_approve_actions it is performed without the card and the other still asks; an unadvertised action is refused.
+      status: pending
+      negative_control: With auto_approve_actions empty nothing is performed before approval.
+    - test_name: auto-switch moves to the next item only after the operator's own action
+      file: webui/e2e-tests/tests/inbox-auto-switch.spec.ts
+      description: Against the mock server, sending an instruction to an idle session moves to the next waiting item with its input focused; a session that resumes by itself does not move the page.
+      status: pending
+    - test_name: test_gaze_context_reaches_manager_with_transcript
+      file: crates/ah-rest-server/tests/gaze_context.rs
+      description: Semantic gaze records posted for an utterance's span are delivered with that utterance's transcript; raw coordinates are refused.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =specs/UI-Introspection-and-Steering-Broker.md= (operations, =[ui_broker]=); =specs/Inbox-Prioritization.md= § Navigation; =specs/Voice-Channel.md= (assistant context).

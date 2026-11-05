@@ -178,8 +178,16 @@
     recorder) still positions its cursor itself; with a compositor popup
     over it the cursor cannot be hidden, because ratatui cannot unset a
     frame cursor once set.
+    Filed as
+    [[file:2026-11-03-a-popup-over-the-agent-activity-composer-leaves-its-cursor-showing.org][a popup over the Agent Activity composer leaves its cursor showing]].
   - RIS (=ESC c=) does not reset the tracked shape: the vt100 parser
     handles it without a callback.
+    Filed as
+    [[file:2026-11-03-a-terminal-reset-leaves-the-tracked-cursor-shape-in-place.org][a terminal reset leaves the tracked cursor shape in place]].
+  - The agent's cursor, in the agent's shape, stays shown over a file
+    opened in the viewer in front of the agent's terminal while no running
+    editor has the focus (found in review). Filed as
+    [[file:2026-11-03-the-agents-cursor-and-shape-stay-on-screen-while-an-editor-view-has-it.org][the agent's cursor and shape stay on screen while an editor view has it]].
   - The live recorder's incremental search takes the typed keys but never
     updates its query (=SessionViewerViewModel::update_search= has no
     caller), so the field always shows =/=; the cursor is placed after

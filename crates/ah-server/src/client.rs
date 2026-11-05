@@ -38,6 +38,10 @@ use fs2::FileExt;
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
+use crate::current_build::{
+    CurrentBuild, CurrentLookup, RUNTIME_ROOT_ENV, Replacement, decide_replacement,
+    payload_version_without_binary, runs_this_package,
+};
 use crate::pidfile::{
     daemon_instance_running, is_lock_contention, is_pid_alive, is_zombie, read_pid_file_opt,
 };
@@ -221,6 +225,21 @@ impl Spawner for ProductionSpawner {
         if opts.spawn_args.is_empty() {
             bail!("ensure_daemon_running: spawn_args must not be empty");
         }
+        // Inside an agent session the daemon must not become part of the
+        // session's process tree (`crate::daemon_spawn_route`): the session's
+        // recorder starts it, and readiness is observed by PID-file polling.
+        if let Some(route) =
+            crate::daemon_spawn_route::DaemonSpawnRoute::for_daemon(&opts.pid_file_path)
+        {
+            route.request_spawn()?;
+            return Ok(None);
+        }
+        let prepared = PreparedSpawn::for_options(opts);
+        let opts = &EnsureDaemonOptions {
+            spawn_args: prepared.args,
+            spawn_env: prepared.env,
+            ..opts.clone()
+        };
         // Establish a readiness channel and hand its token to the daemon via the
         // environment. Best-effort: if channel creation fails, spawn without it
         // and let the caller fall back to PID-file polling.
@@ -247,7 +266,11 @@ impl Spawner for ProductionSpawner {
             env.push((READY_TOKEN_ENV.into(), ch.token().into()));
         }
 
-        let child = crate::spawn::spawn_detached(opts.spawn_args.clone(), env)?;
+        let child = if prepared.exact_env {
+            crate::spawn::spawn_detached_exact_env(opts.spawn_args.clone(), env)?
+        } else {
+            crate::spawn::spawn_detached(opts.spawn_args.clone(), env)?
+        };
 
         // After the fork+exec the child has inherited the (Unix) write FD, so we
         // can now drop the launcher's writer copy and hand back the waiter.
@@ -276,6 +299,85 @@ impl Spawner for ProductionSpawner {
         // (`specs/Auto-Daemonization.md` § "Reaping the spawned daemon").
         drop(child);
         Ok(Some(waiter))
+    }
+}
+
+/// Start the daemon `opts` describes, from the host's current build, without
+/// taking the spawn lock and without waiting for it to be ready.
+///
+/// This answers a session process's `EnsureDaemon` request
+/// ([`crate::daemon_spawn_route`]) in the recorder that process asked. The
+/// asking client already holds the per-PID-file spawn lock (it is inside
+/// [`ensure_daemon_running`]) and waits for the daemon's PID file itself, so
+/// taking the lock here would deadlock against it until its budget ran out.
+///
+/// It refuses in the in-process test mode, as this process's own spawner
+/// does, starts nothing when a daemon already holds the instance lock, and
+/// runs one spawn at a time, so a process in the session cannot make it fork
+/// daemons in a loop. `AH_DAEMON_CLIENT_NO_AUTOSPAWN` is the asking
+/// client's to honour: a client with it set never asks
+/// ([`ensure_daemon_running`]), and an operator who sets it for a session sets
+/// it for the whole tree.
+pub fn spawn_daemon_for_session_tree(opts: &EnsureDaemonOptions) -> Result<()> {
+    static IN_FLIGHT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    if opts.spawn_args.is_empty() {
+        bail!("spawn_daemon_for_session_tree: spawn_args must not be empty");
+    }
+    if std::env::var_os(INPROC_ENV_VAR).is_some() {
+        bail!("{INPROC_ENV_VAR} is set: this recorder starts no daemon");
+    }
+    let _one_at_a_time = IN_FLIGHT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if daemon_instance_running(&opts.pid_file_path) {
+        return Ok(());
+    }
+    let prepared = PreparedSpawn::for_options(opts);
+    // No readiness channel: the asking client polls the PID file, and an
+    // inherited token would name a descriptor this process does not hold.
+    let spawn_env = prepared.env.into_iter().filter(|(key, _)| key != READY_TOKEN_ENV).collect();
+    // Dropping the handle hands the child to a reaper thread; the daemon's
+    // life does not depend on this process (`crate::spawn::DetachedChild`).
+    let child = if prepared.exact_env {
+        crate::spawn::spawn_detached_exact_env(prepared.args, spawn_env)?
+    } else {
+        crate::spawn::spawn_detached(prepared.args, spawn_env)?
+    };
+    drop(child);
+    Ok(())
+}
+
+/// The argv and environment a daemon spawn uses: from the host's current
+/// build when one governs this daemon ([`CurrentBuild::daemon_spawn`]; the
+/// environment is then complete and replaces this process's), else as the
+/// caller gave them.
+struct PreparedSpawn {
+    args: Vec<OsString>,
+    env: Vec<(OsString, OsString)>,
+    exact_env: bool,
+}
+
+impl PreparedSpawn {
+    fn for_options(opts: &EnsureDaemonOptions) -> Self {
+        match CurrentBuild::for_daemon(&opts.pid_file_path)
+            .and_then(|current| current.daemon_spawn(&opts.spawn_args, &opts.spawn_env))
+        {
+            Some(spawn) => {
+                tracing::info!(
+                    requested = ?opts.spawn_args.first(),
+                    launcher = ?spawn.args.first(),
+                    "starting the daemon from the host's current build"
+                );
+                Self {
+                    args: spawn.args,
+                    env: spawn.env,
+                    exact_env: true,
+                }
+            }
+            None => Self {
+                args: opts.spawn_args.clone(),
+                env: opts.spawn_env.clone(),
+                exact_env: false,
+            },
+        }
     }
 }
 
@@ -385,9 +487,60 @@ async fn ensure_daemon_running_after_lock<S: Spawner>(
                 }
             }
             let running = instance_running || is_pid_alive(pf.pid);
-            if opts.expected_version.as_deref().is_some_and(|expected_version| {
+            let mismatched = opts.expected_version.as_deref().is_some_and(|expected_version| {
                 !payload_version_matches(&pf.version, expected_version, opts.version_match)
-            }) {
+            });
+            // A live daemon of another build is replaced only when that moves
+            // the host to its current build (`crate::current_build`).
+            let replacement = if mismatched && running {
+                let current = CurrentBuild::lookup_for_daemon(&opts.pid_file_path);
+                if let CurrentLookup::Unreadable(reason) = &current {
+                    warn!(%reason, "cannot read the activation store's current build");
+                }
+                let client_executable = opts.spawn_args.first().map(Path::new);
+                // The package the client would start, whichever of its
+                // launchers each side's identity names: `pf.pid` runs this
+                // binary file under the runtime root the spawn would pass, and
+                // the two identities agree on everything besides the launcher.
+                // A daemon must hold the instance lock; that it is `pf.pid`
+                // and not a reused pid is not proven, but a reused pid running
+                // this package leaves the lock holder serving, which is what
+                // keeping it means.
+                let client_runtime_root = opts
+                    .spawn_env
+                    .iter()
+                    .rev()
+                    .find(|(key, _)| key == RUNTIME_ROOT_ENV)
+                    .map(|(_, value)| value.as_os_str());
+                let same_package = instance_running
+                    && runs_this_package(pf.pid, client_runtime_root).unwrap_or(false)
+                    && opts.expected_version.as_deref().is_some_and(|expected_version| {
+                        payload_version_matches(
+                            &payload_version_without_binary(&pf.version),
+                            &payload_version_without_binary(expected_version),
+                            opts.version_match,
+                        )
+                    });
+                decide_replacement(&current, &pf.version, client_executable, same_package)
+            } else {
+                Replacement::Replace
+            };
+            if mismatched && replacement != Replacement::Replace {
+                warn!(
+                    pid = pf.pid,
+                    pid_version = %pf.version,
+                    expected_version = opts.expected_version.as_deref().unwrap_or_default(),
+                    ?replacement,
+                    "{}",
+                    if replacement == Replacement::KeepSamePackage {
+                        "live daemon names another launcher of this client's own package; using it"
+                    } else {
+                        "live daemon belongs to another build, but replacing it would not move the host to its current build; using it"
+                    }
+                );
+                live_pid_without_socket = Some(pf.pid);
+                false
+            } else if mismatched {
                 let expected_version =
                     opts.expected_version.as_deref().expect("checked Some above");
                 warn!(
@@ -1070,6 +1223,8 @@ mod tests {
             acp_sock: None,
             task_manager_sock: Some(directory.path().join("task-manager.sock")),
             build: None,
+            commit: None,
+            log_file: None,
         };
         crate::pidfile::write_pid_file_atomic(&pid_file, &published).expect("publish");
         assert_eq!(
@@ -1390,6 +1545,8 @@ mod tests {
                 acp_sock: None,
                 task_manager_sock: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .unwrap();
@@ -1461,6 +1618,8 @@ mod tests {
                             acp_sock: None,
                             task_manager_sock: None,
                             build: None,
+                            commit: None,
+                            log_file: None,
                         },
                     )?;
                     Ok(())
@@ -1529,6 +1688,8 @@ mod tests {
                 acp_sock: None,
                 task_manager_sock: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .expect("write pid file");
@@ -1621,6 +1782,8 @@ mod tests {
                 acp_sock: None,
                 task_manager_sock: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .unwrap();
@@ -1660,6 +1823,8 @@ mod tests {
                         acp_sock: None,
                         task_manager_sock: None,
                         build: None,
+                        commit: None,
+                        log_file: None,
                     },
                 )?;
                 Ok(())
@@ -1707,6 +1872,8 @@ mod tests {
                 acp_sock: None,
                 task_manager_sock: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .unwrap();
@@ -1746,6 +1913,8 @@ mod tests {
                         acp_sock: None,
                         task_manager_sock: None,
                         build: None,
+                        commit: None,
+                        log_file: None,
                     },
                 )?;
                 Ok(())
@@ -1795,6 +1964,8 @@ mod tests {
                 acp_sock: None,
                 task_manager_sock: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .unwrap();
@@ -1836,6 +2007,8 @@ mod tests {
                         acp_sock: None,
                         task_manager_sock: None,
                         build: None,
+                        commit: None,
+                        log_file: None,
                     },
                 )?;
                 Ok(())
@@ -1890,6 +2063,8 @@ mod tests {
                 acp_sock: None,
                 task_manager_sock: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .unwrap();
@@ -1929,6 +2104,8 @@ mod tests {
                         acp_sock: None,
                         task_manager_sock: None,
                         build: None,
+                        commit: None,
+                        log_file: None,
                     },
                 )?;
                 Ok(())
@@ -1983,6 +2160,8 @@ mod tests {
                 acp_sock: None,
                 task_manager_sock: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .unwrap();
@@ -2022,6 +2201,8 @@ mod tests {
                         acp_sock: None,
                         task_manager_sock: None,
                         build: None,
+                        commit: None,
+                        log_file: None,
                     },
                 )?;
                 Ok(())

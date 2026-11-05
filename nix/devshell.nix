@@ -357,6 +357,21 @@
           pkgs.btrfs-progs # Btrfs utilities for subvolume snapshots
           # QEMU VM sessions create NoCloud seed ISOs for cloud-init.
           pkgs.cloud-utils # cloud-localds
+          pkgs.patchelf # Verify the packaged Background Process ELF closure.
+          # Isolated AppImage acceptance: a private headless Sway session uses
+          # Waybar's real StatusNotifier host, with no operator desktop involved.
+          pkgs.waybar
+          pkgs.appimage-run
+          pkgs.xkeyboard-config # Data used by the portable GTK/Winit keymap check.
+          pkgs.libxkbcommon
+          pkgs.libxkbcommon.dev
+          # Only expose the static multi-call binary for empty-root tests.
+          # BusyBox's applet links must not shadow real dpkg-deb/coreutils in
+          # the build environment (notably electron-builder's package tools).
+          (pkgs.runCommand "ah-background-test-shell" { } ''
+            mkdir -p "$out/bin"
+            ln -s ${pkgs.pkgsStatic.busybox}/bin/busybox "$out/bin/busybox"
+          '')
           pkgs.qemu # qemu-system-*, qemu-img
           pkgs.openssh # ssh, scp, ssh-keygen
           # System monitoring tools for performance tests
@@ -769,6 +784,22 @@
         export CARGO_HOME="''${CARGO_HOME:-''${XDG_CACHE_HOME:-$HOME/.cache}/ah/cargo-home}"
         mkdir -p "$CARGO_TARGET_DIR" "$CARGO_HOME"
 
+        # Bound the shared cargo-target root: evict whole target dirs, least
+        # recently built first, until the root is under its cap and /home has
+        # its free-space floor, never one a live process holds and never this
+        # shell's own. Detached, niced, at most hourly (5 min below the floor),
+        # one at a time; it logs to <root>/.lru-sweep/sweep.log and never
+        # delays the shell. Without it the root reached 2.5 TB of a 2.9 TB
+        # /home in 74 dirs. CI runners sweep from their workflows instead, and
+        # AH_CARGO_TARGET_LRU=0 opts out. See
+        # docs/contributors/Cargo-Target-Disk-Policy.md § 6.
+        # The CI test is GITHUB_ACTIONS, not CI: a package setup hook in this
+        # shell (hypothesis's) exports CI=1 into every dev shell, so `CI` is
+        # set here on every host and a CI-gated sweep would never run.
+        if [[ -z "''${GITHUB_ACTIONS:-}" && "''${AH_CARGO_TARGET_LRU:-1}" != 0 ]]; then
+          "$_ah_repo_root/scripts/sweep-cargo-target-lru.sh" --background --keep="$CARGO_TARGET_DIR" >/dev/null 2>&1 || true
+        fi
+
         # A caller may deliberately point several worktrees at one target
         # directory. Isolate workspace-member artifacts because they can embed
         # checkout-absolute CARGO_MANIFEST_DIR/include_* data. Cargo includes
@@ -1120,6 +1151,7 @@
           pkgs.cacert
         ]
         ++ pkgs.lib.optionals isLinux [
+          pkgs.patchelf # Linux afterPack checks every Background Process ELF.
           pkgs.fontconfig
           pkgs.fontconfig.dev
           pkgs.freetype

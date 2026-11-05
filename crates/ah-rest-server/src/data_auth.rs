@@ -342,7 +342,12 @@ pub fn is_human_ui_route(path: &str) -> bool {
         path.strip_prefix(prefix)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     });
-    prefixed || is_endpoint_approval_route(path)
+    // Enrolling a passkey is a sign-in factor, so only a human UI credential may
+    // add one. An API key or a login code would otherwise mint a passkey that
+    // signs in to the WebUI without the password (Self-Hosted-Fleet §3.9).
+    let passkey_enrolment = path == crate::webui_passkey::PASSKEY_REGISTRATION_OPTIONS_PATH
+        || path == crate::webui_passkey::PASSKEY_REGISTRATION_PATH;
+    prefixed || is_endpoint_approval_route(path) || passkey_enrolment
 }
 
 /// Whether `path` is under `/api/v1/sessions/{id}/endpoint-approvals`.
@@ -410,7 +415,13 @@ pub enum UiCredentialKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SecretKind {
     LoginCode,
+    /// A `ui-login` session, or the Electron GUI's token.
     UiSession,
+    /// A WebUI session that a correct password sign-in set
+    /// ([`crate::webui_password`]). A kind of its own, not a `UiSession`, so
+    /// that it can reach more routes than a `ui-login` session without widening
+    /// the `ui-login` session.
+    PasswordSession,
 }
 
 struct Outstanding {
@@ -427,6 +438,14 @@ struct Outstanding {
 /// attests the peer; no HTTP route mints.
 pub struct UiAuth {
     secrets: Mutex<HashMap<[u8; 32], Outstanding>>,
+    /// The WebUI password sign-in (`crate::webui_password`): the password's
+    /// hash store and the throttle that guards its endpoint. It mints its
+    /// sessions into `secrets` above.
+    password_sign_in: crate::webui_password::WebuiPasswordSignIn,
+    /// The WebUI passkey sign-in (`crate::webui_passkey`): the sign-in mode, the
+    /// relying party, the enrolled passkeys and the single-use challenges. It
+    /// mints its sessions into `secrets` above.
+    passkey_sign_in: crate::webui_passkey::WebuiPasskeySignIn,
 }
 
 impl std::fmt::Debug for UiAuth {
@@ -444,9 +463,41 @@ impl Default for UiAuth {
 
 impl UiAuth {
     pub fn new() -> Self {
+        Self::with_password_file(None)
+    }
+
+    /// A credential store whose WebUI password is the hash in `password_file`
+    /// (`None`: no password can be set, so password sign-in is refused). The
+    /// daemon builds its store this way; tests that need no password use
+    /// [`Self::new`].
+    pub fn with_password_file(password_file: Option<std::path::PathBuf>) -> Self {
+        Self::with_sign_in(
+            password_file,
+            crate::webui_passkey::WebuiSignInConfig::default(),
+        )
+    }
+
+    /// A credential store whose WebUI sign-in is `sign_in`: its mode, its
+    /// relying party and its passkey file, beside the password in `password_file`.
+    pub fn with_sign_in(
+        password_file: Option<std::path::PathBuf>,
+        sign_in: crate::webui_passkey::WebuiSignInConfig,
+    ) -> Self {
         Self {
             secrets: Mutex::new(HashMap::new()),
+            password_sign_in: crate::webui_password::WebuiPasswordSignIn::new(password_file),
+            passkey_sign_in: crate::webui_passkey::WebuiPasskeySignIn::new(sign_in),
         }
+    }
+
+    /// The WebUI passkey sign-in: its mode, relying party, passkeys and challenges.
+    pub fn passkey_sign_in(&self) -> &crate::webui_passkey::WebuiPasskeySignIn {
+        &self.passkey_sign_in
+    }
+
+    /// The WebUI password sign-in: its store and its throttle.
+    pub fn password_sign_in(&self) -> &crate::webui_password::WebuiPasswordSignIn {
+        &self.password_sign_in
     }
 
     /// Mint a credential of `kind`. The returned string is the only copy of
@@ -457,6 +508,12 @@ impl UiAuth {
             UiCredentialKind::GuiToken => (SecretKind::UiSession, UI_SESSION_TTL),
         };
         self.insert(kind, ttl)
+    }
+
+    /// Mint a password session for a correct password sign-in
+    /// ([`crate::webui_password`]). It lives as long as a `ui-login` session.
+    pub fn open_password_session(&self) -> Result<String, ServerError> {
+        self.insert(SecretKind::PasswordSession, UI_SESSION_TTL)
     }
 
     /// Redeem a login code: it is consumed whether or not it is still valid,
@@ -512,15 +569,39 @@ impl UiAuth {
         self.authenticate_credential(secret).is_some()
     }
 
-    /// The identity of `secret` when it is a live WebUI session or GUI token.
+    /// The identity of `secret` when it is a live `ui-login` session or GUI
+    /// token. A password session is not a GUI token, so the `AhUiToken` scheme
+    /// refuses it.
     pub fn authenticate_credential(&self, secret: &str) -> Option<UiCredentialId> {
+        self.live_secret_of(secret, &[SecretKind::UiSession])
+    }
+
+    /// The identity of `secret` when it is a live WebUI cookie of either kind:
+    /// a `ui-login` session or a password session. Both authenticate the data
+    /// endpoints, which is what the WebUI cookie has always been for.
+    pub fn authenticate_web_session(&self, secret: &str) -> Option<UiCredentialId> {
+        self.live_secret_of(
+            secret,
+            &[SecretKind::UiSession, SecretKind::PasswordSession],
+        )
+    }
+
+    /// Whether `secret` is a live password session. The tenant middleware
+    /// admits only these to the routes beyond the data endpoints
+    /// ([`password_session_admits`]).
+    pub fn authenticate_password_session(&self, secret: &str) -> bool {
+        self.live_secret_of(secret, &[SecretKind::PasswordSession]).is_some()
+    }
+
+    /// The identity of `secret` when it is a live secret of one of `kinds`.
+    fn live_secret_of(&self, secret: &str, kinds: &[SecretKind]) -> Option<UiCredentialId> {
         let mut secrets = self.lock().ok()?;
         let now = Instant::now();
         purge_expired(&mut secrets, now);
         let digest = digest(secret);
         secrets
             .get(&digest)
-            .is_some_and(|entry| entry.kind == SecretKind::UiSession)
+            .is_some_and(|entry| kinds.contains(&entry.kind))
             .then_some(UiCredentialId(digest))
     }
 
@@ -629,6 +710,43 @@ fn ui_session_cookie(headers: &HeaderMap) -> Option<&str> {
             (name == UI_SESSION_COOKIE && !value.is_empty()).then_some(value)
         })
     })
+}
+
+/// The `Set-Cookie` value that hands a WebUI session secret to the browser:
+/// `HttpOnly` (no script reads it), `SameSite=Strict` (no cross-site request
+/// carries it), and the session's lifetime.
+pub(crate) fn web_session_set_cookie(secret: &str) -> Result<HeaderValue, ServerError> {
+    let cookie = format!(
+        "{UI_SESSION_COOKIE}={secret}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
+        UI_SESSION_TTL.as_secs()
+    );
+    HeaderValue::from_str(&cookie)
+        .map_err(|_| ServerError::Internal("the session cookie is not a header value".into()))
+}
+
+/// Whether a request that carries **no** `Authorization` header may reach a
+/// route beyond the data endpoints, on the strength of its WebUI cookie. Only
+/// a password session qualifies ([`UiAuth::authenticate_password_session`]),
+/// and only for a request the WebUI made itself: the same Fetch Metadata check
+/// the data endpoints apply ([`cookie_request_is_same_origin`]), and a request
+/// that changes state must prove `Sec-Fetch-Site: same-origin`, as
+/// [`ui_cookie_principal`] requires. With those two checks a cross-site page
+/// cannot use the cookie to change anything, which stands in for a CSRF token.
+pub(crate) fn password_session_admits(
+    ui_auth: &UiAuth,
+    headers: &HeaderMap,
+    method: &Method,
+) -> bool {
+    let Some(secret) = ui_session_cookie(headers) else {
+        return false;
+    };
+    if !cookie_request_is_same_origin(headers) {
+        return false;
+    }
+    let safe_method = matches!(*method, Method::GET | Method::HEAD);
+    let proven_same_origin =
+        headers.get("sec-fetch-site").and_then(|value| value.to_str().ok()) == Some("same-origin");
+    (safe_method || proven_same_origin) && ui_auth.authenticate_password_session(secret)
 }
 
 /// Whether a cookie-carrying request came from the daemon's own origin.
@@ -811,7 +929,7 @@ fn ui_cookie_principal(
     }
     state
         .ui_auth
-        .authenticate_credential(secret)
+        .authenticate_web_session(secret)
         .map(|credential| DataPrincipal::HumanUi { credential })
         .ok_or_else(|| {
             ServerError::DataAuthRequired(
@@ -1384,21 +1502,12 @@ pub async fn ui_login(
     };
     let mut response = match session {
         Ok(Some(secret)) => {
-            let cookie = format!(
-                "{UI_SESSION_COOKIE}={secret}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
-                UI_SESSION_TTL.as_secs()
-            );
             let mut response = (StatusCode::SEE_OTHER, [(header::LOCATION, "/")]).into_response();
-            match HeaderValue::from_str(&cookie) {
+            match web_session_set_cookie(&secret) {
                 Ok(value) => {
                     response.headers_mut().insert(header::SET_COOKIE, value);
                 }
-                Err(_) => {
-                    return ServerError::Internal(
-                        "the session cookie is not a header value".into(),
-                    )
-                    .into_response();
-                }
+                Err(error) => return error.into_response(),
             }
             tracing::info!(target: "ah_audit", event = "ui_login", "a WebUI signed in");
             response

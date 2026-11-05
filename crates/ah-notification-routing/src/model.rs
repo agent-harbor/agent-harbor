@@ -141,6 +141,13 @@ pub enum NotificationKind {
     /// with a stable `correlation_id` so each reconcile pass updates the
     /// item in place, and `retract_by_correlation`-ed when the set clears.
     ResourceCleanupSuggested,
+
+    // Inbox-driven
+    /// A boosted inbox item's prompt cache is about to expire: its cache
+    /// deadline minus the reach margin is within `inbox.notify-before`
+    /// (`specs/Inbox-Prioritization.md` § "Notifications"), so the operator
+    /// can be told on another channel while answering still saves the cache.
+    SessionCacheExpiring,
 }
 
 impl NotificationKind {
@@ -989,6 +996,7 @@ mod tests {
             ExecutorUnhealthy,
             QuotaExceeded,
             ResourceCleanupSuggested,
+            SessionCacheExpiring,
         ]
     }
 

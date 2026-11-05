@@ -33,7 +33,10 @@
  * Between updates the view applies the two transitions time alone causes
  * (spec § Staleness and presumed resets): a window whose reset passed rolls
  * over (presumed 0 %, status unknown), and an account held until a time that
- * has passed is available. Staleness itself is left to the server: its
+ * has passed is available. The presumed 0 % decides the availability, the
+ * pacing and the orders only; it is never shown (AL51, Open Question 23
+ * Option B): a rolled-over window's cell is its reset time,
+ * {@link rolledOverCellLabel}. Staleness itself is left to the server: its
  * budget depends on scheduler state the client does not see.
  *
  * **Never a secret.** As in `credentials-vm.ts`, the render model is a
@@ -1791,13 +1794,17 @@ export interface WindowMeterModel {
   /** `<window_kind>:<scope>`, unique within an account; for test ids and keys. */
   key: string;
   label: string;
-  /** `meter` draws a percent bar; `balance` draws a credits balance. */
-  display: 'meter' | 'balance';
+  /**
+   * `meter` draws a percent bar; `balance` draws a credits balance; `reset`
+   * (AL51) is a rolled-over window, drawn as its reset line only: no share,
+   * no bar and no status badge.
+   */
+  display: 'meter' | 'balance' | 'reset';
   freshness: WindowFreshness;
   tone: LimitTone;
   /** Used share 0-100 for the bar width (clamped), or `null` when not reported. */
   barPercent: number | null;
-  /** `72%`, `0% (presumed)`, `—`. */
+  /** `72%`, `—`; empty for a `balance` or a `reset` (rolled-over) window. */
   percentLabel: string;
   /** `36 / 50 messages`, when the provider gives counts. */
   usedLabel: string | null;
@@ -2121,8 +2128,9 @@ export function toWindowMeterModel(
     }
   }
 
+  // AL51: a rolled-over window shows no share, not the presumed 0 %.
   let percentLabel = '—';
-  if (rolledOver) percentLabel = '0% (presumed)';
+  if (rolledOver) percentLabel = '';
   else if (used !== null) percentLabel = `${Math.round(used)}%`;
 
   // An overage the provider rejected: extra usage is not available, which
@@ -2149,13 +2157,16 @@ export function toWindowMeterModel(
     usedLabel = `${formatNumber(window.used)} / ${formatNumber(window.limit_value)}${unit}`;
   }
 
+  let display: WindowMeterModel['display'] = 'meter';
+  if (balance) display = 'balance';
+  else if (rolledOver) display = 'reset';
   return {
     key: `${window.window_kind}:${window.scope}`,
     label: windowLabel(window),
-    display: balance ? 'balance' : 'meter',
+    display,
     freshness,
     tone: balance ? 'ok' : statusTone(windowStatusAt(window, nowMs)),
-    barPercent: balance || used === null ? null : Math.min(100, Math.max(0, used)),
+    barPercent: display !== 'meter' || used === null ? null : Math.min(100, Math.max(0, used)),
     percentLabel: balance ? '' : percentLabel,
     usedLabel,
     balanceLabel: balance ? formatBalance(window) : null,
@@ -2175,19 +2186,31 @@ export type PaceTone = 'under' | 'over' | 'depleted' | 'unknown';
  * One limit bar of the dense table's row (AL28, AL-WEBUI-DENSE): the used
  * share with the ideal-burn marker at the elapsed share of the window, and
  * the compact time to its reset.
+ *
+ * AL51 (Open Question 23, Option B): a window whose reset passed since it
+ * was last read is a reset-only cell, `kind` `reset`: its {@link
+ * rolledOverCellLabel} (`reset at 14:05`) and nothing else, so `percent`,
+ * `percentLabel`, `expectedPercent` and `eta` are `null`. Its presumed 0 %
+ * still decides the availability and the orders ({@link availabilityAt},
+ * {@link pacingOf}, {@link compareAccounts}).
  */
 export interface LimitBarModel {
+  /** `bar`: the meter; `reset`: a rolled-over window, its reset time only (AL51). */
+  kind: 'bar' | 'reset';
   /** `rolling_5h` or `weekly`. */
   key: 'rolling_5h' | 'weekly';
   /** `5h`, `Weekly`. */
   label: string;
-  /** Bar width 0-100 (clamped); 100 for a depleted window; `null` with no share. */
+  /** Bar width 0-100 (clamped); 100 for a depleted window; `null` with no share or `reset`. */
   percent: number | null;
   /**
-   * `42%`, `0% (presumed)`, `—`: the share in words for the meter's value
-   * and hover text. AL44: the table prints no percentage beside the bar.
+   * `42%`, `—`: the share in words for the meter's value and hover text;
+   * `null` for a `reset` cell. AL44: the table prints no percentage beside
+   * the bar.
    */
-  percentLabel: string;
+  percentLabel: string | null;
+  /** The cell's text of a `reset` cell, `reset at 14:05`; `null` for a bar. */
+  resetLabel: string | null;
   /** The ideal-burn marker's position, 0-100: `elapsed / length × 100`; `null` when unknown. */
   expectedPercent: number | null;
   pace: PaceTone;
@@ -2197,10 +2220,31 @@ export interface LimitBarModel {
   resetIn: string | null;
   /** The reset as a clock time (`14:05`, `Oct 23, 09:00`), for the hover text. */
   resetAt: string | null;
-  /** The bar in words, for assistive technology and the hover text. */
+  /**
+   * The bar in words, for assistive technology and the hover text; for a
+   * `reset` cell, `5h limit reset at 14:05; not read since`.
+   */
   description: string;
-  /** The window's ETA to its limit (AL44), shown under the bar. */
-  eta: LimitEtaModel;
+  /** The window's ETA to its limit (AL44), shown under the bar; `null` for a `reset` cell. */
+  eta: LimitEtaModel | null;
+}
+
+/**
+ * The cell of a rolled-over window (AL51): `reset at 14:05`, the reset as a
+ * friendly clock time ({@link formatClockTime}); `reset since` when a server
+ * said `rolled_over` without a reset time. The terminal surfaces say the
+ * same (`ah_account_limits_hub::dense::rolled_over_cell`).
+ */
+export function rolledOverCellLabel(resetClock: string | null): string {
+  return resetClock === null ? 'reset since' : `reset at ${resetClock}`;
+}
+
+/**
+ * The accessible name and hover text of a rolled-over window's cell (AL51):
+ * `5h limit reset at 14:05; not read since`.
+ */
+export function rolledOverDescription(label: string, resetClock: string | null): string {
+  return `${label} limit ${rolledOverCellLabel(resetClock)}; not read since`;
 }
 
 /**
@@ -2283,7 +2327,26 @@ export function toLimitBarModel(
   const window = accountWideWindow(windows, kind);
   if (!window) return null;
   const label = kind === 'rolling_5h' ? '5h' : 'Weekly';
-  const rolledOver = windowFreshnessAt(window, nowMs) === 'rolled_over';
+  const reset = window.reset_at_ms;
+  const resetAt = reset === null ? null : formatClockTime(reset, nowMs, options.clock);
+  if (windowFreshnessAt(window, nowMs) === 'rolled_over') {
+    // AL51: the reset time only; no share, bar, marker or ETA.
+    return {
+      kind: 'reset',
+      key: kind,
+      label,
+      percent: null,
+      percentLabel: null,
+      resetLabel: rolledOverCellLabel(resetAt),
+      expectedPercent: null,
+      pace: 'unknown',
+      tone: 'unknown',
+      resetIn: null,
+      resetAt,
+      description: rolledOverDescription(label, resetAt),
+      eta: null,
+    };
+  }
   const used = windowUsedPercentAt(window, nowMs);
   const depleted = isWindowDepletedAt(window, nowMs);
   const expected = expectedFractionAt(window, nowMs);
@@ -2295,19 +2358,18 @@ export function toLimitBarModel(
   }
   const percent = depleted ? 100 : used === null ? null : Math.min(100, Math.max(0, used));
   let percentLabel = '—';
-  if (rolledOver) percentLabel = '0% (presumed)';
-  else if (used !== null) percentLabel = `${Math.round(used)}%`;
+  if (used !== null) percentLabel = `${Math.round(used)}%`;
   else if (depleted) percentLabel = 'limited';
-  const reset = window.reset_at_ms;
   const resetAhead = reset !== null && reset > nowMs;
-  const resetAt = reset === null ? null : formatClockTime(reset, nowMs, options.clock);
   const ideal =
     expectedPercent === null ? '' : `, ideal burn ${Math.round(expectedPercent)}% by now`;
   return {
+    kind: 'bar',
     key: kind,
     label,
     percent,
     percentLabel,
+    resetLabel: null,
     expectedPercent,
     pace,
     tone: statusTone(windowStatusAt(window, nowMs)),
@@ -3883,9 +3945,13 @@ export function toLimitsSummaryModel(
   let worstWindow: SummaryWindowModel | null = null;
   if (window !== null) {
     const meter = toWindowMeterModel(window, nowMs, options);
+    let percentLabel = meter.percentLabel;
+    if (meter.display === 'balance') percentLabel = meter.balanceLabel ?? '';
+    // AL51: a rolled-over window reads its reset time, not a presumed share.
+    else if (meter.display === 'reset') percentLabel = rolledOverCellLabel(meter.resetClock);
     worstWindow = {
       label: meter.label,
-      percentLabel: meter.display === 'balance' ? (meter.balanceLabel ?? '') : meter.percentLabel,
+      percentLabel,
       tone: meter.tone,
       resetLabel: meter.resetLabel,
     };

@@ -30,11 +30,11 @@
 //! that the session ran on the chosen machine, not merely that a row says so.
 //! Each placed session must also end `completed` on the hub. The executors
 //! hold no REST credential for the hub, exactly as a daemon enrolled through
-//! `ah enroll install` does. This hub has no session signing secret (no token
-//! key, no `AH_JWT_SECRET`); its in-process gateway signs the executor's
-//! recording-upload token with a per-process key its REST stack shares, so the
-//! first placed session's recording must reach the hub (Self-Hosted-Fleet.md
-//! §3.5, "A hub without a session secret").
+//! `ah enroll install` does. This hub is API-key authenticated with no
+//! `AH_JWT_SECRET` and no `--server-token-key`, so it provisions its default
+//! token-signing key (Self-Hosted-Fleet.md §3.3) and its in-process gateway
+//! signs the executor's recording-upload token with the session secret derived
+//! from it. The first placed session's recording must reach the hub.
 //! * `test_placed_session_recording_reaches_oss_hub` (Self-Hosted-Fleet M5) —
 //!   a hub with a token key issues the executor a recording-upload token over
 //!   its SVID-authenticated fleet connection, and the placed session's
@@ -509,10 +509,10 @@ async fn test_single_user_executor_placement() -> Result<()> {
     );
     wait_for_run(&exec_a, 1, &exec_b, 0, &log).await?;
     wait_for_completed(&hub, &session, &mut log).await?;
-    // Self-Hosted-Fleet M5 review: this hub has no session signing secret
-    // (no token key, no `AH_JWT_SECRET`), and its in-process gateway still
-    // issues the executor a recording-upload token, signed with a
-    // per-process key its REST stack shares, so the recording reaches the hub.
+    // Self-Hosted-Fleet M5 review: this API-key hub signs the executor's
+    // recording-upload token with the session secret derived from its default
+    // token-signing key, which its REST stack verifies with, so the recording
+    // reaches the hub.
     wait_for_recording_finalized(&hub, &session, &mut log).await?;
 
     let (placed, session) =

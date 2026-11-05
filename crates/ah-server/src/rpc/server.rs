@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ah_core::control_plane_wire::{
     CleanupArenaWorkspaceResponse, CleanupWorkspaceResponse, ClearTaskResponse, ControlRequest,
-    ControlResponse, DesktopGrantsRequest, DesktopGrantsResponse, DesktopRequest, DesktopResponse,
+    ControlResponse, DesktopGrantsRequest, DesktopGrantsResponse, DesktopRequest,
+    DesktopRequestGrantRequest, DesktopRequestGrantResponse, DesktopResponse,
     GetFleetTargetsResponse, GetInitialTasksResponse, GetRemoteSessionsResponse,
     GetServerConnectionsResponse, LaunchCommandsResponse, LaunchTaskResponse,
     MintDesktopCapabilityRequest, MintDesktopCapabilityResponse, MintSessionCapabilityRequest,
@@ -776,13 +777,19 @@ async fn answer_desktop(request: &DesktopRequest, control_peer: &ControlPeer) ->
     };
     let facts = crate::desktop_input::PeerFacts::of_peer(&control_peer.peer, control_peer.attested);
     match service.handle(&facts, &session, &capability, op).await {
-        Ok(message) => DesktopResponse {
+        Ok(output) => DesktopResponse {
             request_id: request.request_id,
             ok: true,
             code: Vec::new(),
             grant: Vec::new(),
-            message: message.into_bytes(),
-            result_json: Vec::new(),
+            message: output.message.into_bytes(),
+            // The data of a read travels as JSON in its own field. An encoding
+            // failure of a value that was decoded from JSON cannot happen, and
+            // an empty field is what a verb without data sends anyway.
+            result_json: output
+                .data
+                .map(|data| serde_json::to_vec(&data).unwrap_or_default())
+                .unwrap_or_default(),
         },
         Err(refusal) => {
             let grant = refusal
@@ -824,6 +831,50 @@ fn answer_desktop_grants(
             error: Vec::new(),
         },
         Err(error) => refuse(format!("the grant status does not encode: {error}")),
+    }
+}
+
+/// GA8 / DMI-AREQ1: raise the OS prompt for one grant, for the user's own
+/// client only. The daemon makes the request, so the OS attributes the grant to
+/// the daemon's identity whatever process asked.
+fn answer_desktop_request_grant(
+    request: &DesktopRequestGrantRequest,
+    control_peer: &ControlPeer,
+) -> DesktopRequestGrantResponse {
+    let refuse = |error: String| DesktopRequestGrantResponse {
+        request_id: request.request_id,
+        ok: false,
+        outcome: Vec::new(),
+        error: error.into_bytes(),
+    };
+    let facts = crate::desktop_input::PeerFacts::of_peer(&control_peer.peer, control_peer.attested);
+    match crate::desktop_input::classify(&facts) {
+        Ok(crate::desktop_input::Caller::User) => {}
+        Ok(crate::desktop_input::Caller::Agent) => {
+            return refuse("the grant prompt is for the user's own client".to_string());
+        }
+        Err(refusal) => return refuse(refusal.message),
+    }
+    let Some(grant) = std::str::from_utf8(&request.grant)
+        .ok()
+        .and_then(ah_core::desktop_input::Grant::parse)
+    else {
+        return refuse("the grant is not one of accessibility or screen-recording".to_string());
+    };
+    let Some(service) = control_peer.desktop.as_ref() else {
+        return refuse(crate::desktop_input::backend_unavailable().message);
+    };
+    let outcome = service.request_grant(grant);
+    tracing::info!(
+        grant = grant.as_str(),
+        outcome = outcome.as_str(),
+        "desktop grant prompt requested by the user's client"
+    );
+    DesktopRequestGrantResponse {
+        request_id: request.request_id,
+        ok: true,
+        outcome: outcome.as_str().as_bytes().to_vec(),
+        error: Vec::new(),
     }
 }
 
@@ -1138,6 +1189,11 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
         if let ControlRequest::DesktopGrants(r) = &req {
             let response = answer_desktop_grants(r, &control_peer);
             send(&writer, ControlResponse::DesktopGrants(response)).await;
+            continue;
+        }
+        if let ControlRequest::DesktopRequestGrant(r) = &req {
+            let response = answer_desktop_request_grant(r, &control_peer);
+            send(&writer, ControlResponse::DesktopRequestGrant(response)).await;
             continue;
         }
         if let ControlRequest::MintDesktopCapability(r) = &req {
@@ -1578,6 +1634,7 @@ fn steering_request(req: &ControlRequest) -> Option<(u64, SteeringKind)> {
         // session-steering rule; the three are answered before the dispatcher.
         ControlRequest::Desktop(_)
         | ControlRequest::DesktopGrants(_)
+        | ControlRequest::DesktopRequestGrant(_)
         | ControlRequest::MintDesktopCapability(_) => None,
         // Per-connection state: the subscription ids live in this
         // connection's own `SessionSubscriptions`, so a peer can only cancel
@@ -2354,6 +2411,18 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
                     ok: false,
                     grants_json: Vec::new(),
                     error: b"the grant status is answered by the connection loop".to_vec(),
+                }),
+            )
+            .await;
+        }
+        ControlRequest::DesktopRequestGrant(r) => {
+            send(
+                &writer,
+                ControlResponse::DesktopRequestGrant(DesktopRequestGrantResponse {
+                    request_id: r.request_id,
+                    ok: false,
+                    outcome: Vec::new(),
+                    error: b"grant prompts are raised by the connection loop".to_vec(),
                 }),
             )
             .await;
@@ -3287,12 +3356,15 @@ mod session_subscription_tests {
 
     /// Answer one `SubscribeSessionEvents` with no upstream configured.
     ///
-    /// The writer is the real `ControlWriter` type — a split half of a live
-    /// socket — rather than a buffer, because that is what the production
-    /// signature takes. Nothing is ever written to it here: both cells end
-    /// in a refusal, and only the success path spawns the task that owns it.
+    /// The writer is the real `ControlWriter` type — a split half of a boxed
+    /// IPC stream — because that is what the production signature takes. The
+    /// stream is an in-memory duplex pipe rather than a Unix socket pair, so
+    /// these cells also run on Windows, where the daemon's control channel is
+    /// a named pipe behind the same `BoxedIpcStream`. Nothing is ever written
+    /// to it here: both cells end in a refusal, and only the success path
+    /// spawns the task that owns it.
     fn subscribe(session_id: &str) -> SubscribeSessionEventsResponse {
-        let (stream, _peer) = tokio::net::UnixStream::pair().expect("a socket pair");
+        let (stream, _peer) = tokio::io::duplex(64);
         let boxed: BoxedIpcStream = Box::new(stream);
         let (_reader, writer) = tokio::io::split(boxed);
         let writer = Arc::new(Mutex::new(writer));

@@ -869,6 +869,16 @@ impl AgentExecutor {
             }
         }
 
+        // Extensions (`--with`): handed to the launched agent verbatim, so the
+        // launch resolves them in its own configuration: a connector or
+        // department preset expands to its `depends_on` stack, an unknown name
+        // fails closed before the agent starts, and a per-task
+        // `name:key=value` option override reaches the Extension.
+        for selection in params.with_extensions() {
+            agent_args.push("--with".to_string());
+            agent_args.push(selection.clone());
+        }
+
         // Add advanced launch options that are actually supported by the CLI
 
         // Web search capability
@@ -2124,6 +2134,112 @@ else:
             !args.iter().any(|a| a == "--sandbox"),
             "no --sandbox flag should be present when sandbox is not requested, got args={args:?}"
         );
+    }
+
+    /// `ah task create --with <connector>` reaches the launched agent command:
+    /// each selection becomes a `--with <selection>` pair on the launcher, in
+    /// order, with any per-task `:key=value` option suffix intact. Without a
+    /// selection the command carries no `--with` at all.
+    #[test]
+    #[serial_test::serial(env)]
+    fn task_with_extensions_become_with_flags_on_the_launched_agent() {
+        use crate::task_manager::TaskLaunchParams;
+        use ah_domain_types::{
+            AgentChoice, AgentOutputConfig, AgentSoftware, AgentSoftwareBuild, AgentUiStyle,
+            OutputFormat,
+        };
+
+        let _env_guard = ENV_LOCK.blocking_lock();
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let ah_path = create_fake_ah(&temp);
+        let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
+        let executor = AgentExecutor::new(AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        });
+
+        let build = |selections: Option<Vec<String>>| {
+            let mut builder = TaskLaunchParams::builder()
+                .repository("https://github.com/test/repo".to_string())
+                .branch("main".to_string())
+                .working_copy_mode(WorkingCopyMode::InPlace)
+                .description("reconcile the ledger".to_string())
+                .agents(vec![AgentChoice {
+                    agent: AgentSoftwareBuild {
+                        software: AgentSoftware::Codex,
+                        version: "latest".to_string(),
+                    },
+                    model: "gpt-5-codex".to_string(),
+                    count: 1,
+                    settings: std::collections::HashMap::new(),
+                    display_name: None,
+                    acp_stdio_launch_command: None,
+                    tier: None,
+                }])
+                .agent_type(AgentSoftware::Codex)
+                .task_id("test-task-id".to_string())
+                .record(false)
+                .output_config(AgentOutputConfig {
+                    output_format: OutputFormat::Text,
+                    agent_ui_style: AgentUiStyle::Native,
+                    non_interactive: false,
+                });
+            if let Some(selections) = selections {
+                builder = builder.with_extensions(selections);
+            }
+            builder.build().expect("params build")
+        };
+        let command_for = |params: &TaskLaunchParams| {
+            let model = params.models()[0].clone();
+            executor
+                .get_agent_command_with_options(
+                    params,
+                    &model,
+                    AgentCommandContext {
+                        session_id: "sess",
+                        cwd: Some(temp.path()),
+                        snapshot_id: None,
+                        task_manager_socket_path: None,
+                        session_socket_path: None,
+                    },
+                )
+                .expect("command args")
+        };
+
+        let none = build(None);
+        assert!(none.with_extensions().is_empty());
+        assert!(!command_for(&none).iter().any(|arg| arg == "--with"));
+
+        let some = build(Some(vec![
+            "finance-suite".to_string(),
+            "stripe-finance:access_mode=read-only".to_string(),
+        ]));
+        assert_eq!(
+            some.with_extensions(),
+            ["finance-suite", "stripe-finance:access_mode=read-only"]
+        );
+        let args = command_for(&some);
+        let pairs: Vec<&str> = args
+            .windows(2)
+            .filter(|pair| pair[0] == "--with")
+            .map(|pair| pair[1].as_str())
+            .collect();
+        assert_eq!(
+            pairs,
+            ["finance-suite", "stripe-finance:access_mode=read-only"],
+            "{args:?}"
+        );
+
+        // The selections survive the daemon control-plane's JSON hop, and a
+        // payload from before the field existed still deserializes.
+        let round_trip: TaskLaunchParams =
+            serde_json::from_str(&serde_json::to_string(&some).unwrap()).unwrap();
+        assert_eq!(round_trip.with_extensions(), some.with_extensions());
+        let mut legacy: serde_json::Value = serde_json::to_value(&none).unwrap();
+        legacy.as_object_mut().unwrap().remove("with_extensions");
+        let legacy: TaskLaunchParams = serde_json::from_value(legacy).unwrap();
+        assert!(legacy.with_extensions().is_empty());
     }
 
     /// Muse campaign M4: with `ah muse` in place, `has_direct_launcher()` is

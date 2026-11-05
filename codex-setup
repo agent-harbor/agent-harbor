@@ -24,29 +24,11 @@ fi
 
 # Create AGENTS.md file if we can write to the parent directory
 if [ -w "$(dirname "$AH_DIR")" ]; then
-  cat >../AGENTS.md <<EOF
-When you a given a task description or developer instructions that
-just state "go", execute the shell command \`${GET_TASK_CMD}\` under
-the repository root and follow the instructions provided in the output.
-
-When the task description or developer instructions are not "go", before
-you do anything else, record a verbatim copy of them with the following
-shell command:
-
-start-work --branch-name "<TASK_BRANCH_NAME>" --task-description "<message>"
-
-<TASK_BRANCH_NAME> should be an appropriate short branch name that describes
-well the task description or developer instructions. "<message>" should be
-a verbatim copy of the task description or developer instructions (including
-new line characters and other punctuation). When running the shell commands,
-make sure to escape any characters that may cause issues, such as quotes,
-backslashes, and dollar signs.
-
-I REPEAT: THE start-work COMMAND SHOULD BE EXECUTED ONLY IF THE TASK
-DESCRIPTION OR DEVELOPER INSTRUCTIONS ARE NOT "go" AND IT SHOULD BE
-EXECUTED IMMEDIATELY UNDER THE REPOSITORY ROOT.
-
-EOF
+  . "$AH_DIR/common-agent-instructions"
+  {
+    ah_render_agent_instructions "$GET_TASK_CMD"
+    echo
+  } >../AGENTS.md
 else
   echo "Warning: Cannot write to parent directory, skipping AGENTS.md creation"
 fi

@@ -1675,7 +1675,9 @@ pub struct FleetServerIdentityArgs {
     /// Persistent token-signing key file. Bootstrap tokens (and, on an
     /// API-key server without `AH_JWT_SECRET`, exchanged login sessions)
     /// are signed with keys derived from it, so they stay valid across
-    /// restarts. Generated on first start (mode 0600) when absent.
+    /// restarts. Generated on first start (mode 0600) when absent. Without
+    /// this flag, an API-key server uses `token-signing.key` in its state
+    /// directory instead (Self-Hosted-Fleet.md §3.3).
     #[arg(long = "server-token-key")]
     pub server_token_key: Option<PathBuf>,
 
@@ -1692,6 +1694,23 @@ pub struct FleetServerIdentityArgs {
     /// Expected SPIFFE ID for the access point's own SVID (spiffe mode).
     #[arg(long = "server-spiffe-id")]
     pub spiffe_server_id: Option<String>,
+}
+
+/// File name of the token-signing key an API-key hub provisions when
+/// `--server-token-key` is absent (Self-Hosted-Fleet.md §3.3).
+const DEFAULT_TOKEN_SIGNING_KEY_FILE: &str = "token-signing.key";
+
+/// The default token-signing key path: [`DEFAULT_TOKEN_SIGNING_KEY_FILE`] in
+/// the agent-harbor state directory, resolved by the same
+/// `ah_domain_types::ah_state_base_dir` that places the state database
+/// (State-Persistence.md). `$AH_HOME` is honoured, so a test or a relocated
+/// hub keeps its key with its database.
+fn default_token_signing_key_path() -> Result<PathBuf> {
+    let base = ah_domain_types::ah_state_base_dir().context(
+        "no agent-harbor state directory to hold the default token-signing key; set AH_HOME or \
+         pass --server-token-key <PATH>",
+    )?;
+    Ok(base.join(DEFAULT_TOKEN_SIGNING_KEY_FILE))
 }
 
 #[derive(Debug, Clone, Args, Default)]
@@ -1927,12 +1946,13 @@ pub struct AccessPointArgs {
     #[arg(long = "no-access-point-loop", hide = true)]
     pub no_access_point_loop: bool,
 
-    /// Idle-shutdown timer in seconds, forwarded to the unified
-    /// server's accept loop (matches `ah daemon serve --idle-timeout`).
-    /// Hidden — only the auto-daemonization spawner sets this; end
-    /// users hit the 24-hour default.
-    #[arg(long = "idle-timeout", default_value = "86400", hide = true)]
-    pub idle_timeout: u64,
+    /// Idle-shutdown timer in seconds of the per-user daemon
+    /// (`--no-access-point-loop`), overriding `daemon.idle-timeout-secs`
+    /// (matches `ah daemon serve --idle-timeout`; `0` disables idle
+    /// shutdown). Ignored by the full server, which never idles out.
+    /// Hidden — `ah acp --idle-timeout` and tests set it.
+    #[arg(long = "idle-timeout", hide = true)]
+    pub idle_timeout: Option<u64>,
 
     /// Upstream URL the daemon's ACP gateway forwards to when
     /// `--no-access-point-loop` is set (matches
@@ -1945,6 +1965,14 @@ pub struct AccessPointArgs {
     /// the auto-daemonize path or hot upgrade.
     #[arg(long = "daemon-child", hide = true)]
     pub daemon_child: bool,
+
+    /// Internal: set only by the per-user startup service (`ah server
+    /// autostart`). The run-at-startup setting (`daemon.autostart`) is read
+    /// first, and unless it is true the process exits 0 without starting a
+    /// daemon (CLI/server.md § `ah server start`). On-demand spawns and
+    /// hot-upgrade successors never pass it.
+    #[arg(long = "at-startup", hide = true)]
+    pub at_startup: bool,
 
     /// Override the PID file path (test/dev helper). When unset, the
     /// platform-specific default from `ah_server::paths` is used.
@@ -2450,7 +2478,7 @@ impl AccessPointArgs {
             recordings_dir: self.recordings_dir.clone(),
             remote_server: self.remote_server.clone(),
             target_tokens_per_sec,
-            idle_timeout_secs: self.idle_timeout,
+            idle_shutdown: self.idle_shutdown_policy(),
             upgrade_from: self.upgrade_from.clone(),
             svid_issuer: shared_svid_issuer,
             executor_presence: shared_executor_presence,
@@ -2570,7 +2598,7 @@ impl AccessPointArgs {
             recordings_dir: self.recordings_dir.clone(),
             remote_server: self.remote_server.clone(),
             target_tokens_per_sec,
-            idle_timeout_secs: self.idle_timeout,
+            idle_shutdown: self.idle_shutdown_policy(),
             upgrade_from: self.upgrade_from.clone(),
             svid_issuer: shared_svid_issuer,
             executor_presence: shared_executor_presence,
@@ -3198,7 +3226,8 @@ impl AccessPointArgs {
     }
 
     /// Load (or, on first start, generate) the persistent token-signing key
-    /// named by `--server-token-key`. `None` without the flag.
+    /// named by `--server-token-key`, or the default one on an API-key hub
+    /// ([`Self::token_signing_key_path`]). `None` when the server has none.
     /// The signer of enrolled executors' recording-upload tokens
     /// (Self-Hosted-Fleet.md §3.5), resolved on first use and then shared by
     /// the fleet gateway and the in-process REST stack.
@@ -3251,12 +3280,58 @@ impl AccessPointArgs {
             .clone()
     }
 
+    /// The token-signing key file this server uses, or `None` when it has none.
+    ///
+    /// An explicit `--server-token-key` always wins. Without it, an API-key
+    /// hub with no `AH_JWT_SECRET` uses [`default_token_signing_key_path`], so
+    /// its exchanged sessions are signed with a key that survives restarts
+    /// (Self-Hosted-Fleet.md §3.3). A hub with no API-key authentication gets
+    /// no file. The executor gateway never provisions the default: it never
+    /// generates identity material.
+    fn token_signing_key_path(&self) -> Result<Option<PathBuf>> {
+        if let Some(path) = self.fleet_identity.server_token_key.clone() {
+            return Ok(Some(path));
+        }
+        if self.fleet_identity.require_existing_identity
+            || crate::daemon::runtime::nonempty_env("AH_JWT_SECRET").is_some()
+            || !crate::daemon::runtime::api_key_auth_configured_from_env()
+        {
+            return Ok(None);
+        }
+        default_token_signing_key_path().map(Some)
+    }
+
+    /// Whether this process idles out (Auto-Daemonization.md §_Activity and
+    /// idle shutdown_).
+    ///
+    /// The per-user daemon (`--no-access-point-loop`) does, after
+    /// `--idle-timeout` or `daemon.idle-timeout-secs`, with or without
+    /// `--fleet-listen` (the VM-session path adds it); a tracked executor on
+    /// its fleet listener holds it up instead. Only the full server, the fleet
+    /// access point, never idles out, and an `--idle-timeout` given to it is
+    /// reported as ignored rather than silently dropped.
+    fn idle_shutdown_policy(&self) -> crate::daemon::idle::IdleShutdownPolicy {
+        if self.no_access_point_loop {
+            return crate::daemon::idle::IdleShutdownPolicy::PerUserDaemon {
+                timeout_override_secs: self.idle_timeout,
+            };
+        }
+        if let Some(secs) = self.idle_timeout {
+            warn!(
+                idle_timeout_secs = secs,
+                "--idle-timeout is ignored without --no-access-point-loop: the full server \
+                 never idles out"
+            );
+        }
+        crate::daemon::idle::IdleShutdownPolicy::Never
+    }
+
     async fn load_token_signing_key(
         &self,
     ) -> Result<Option<Arc<ah_rest_server::enrollment::persistent::TokenSigningKey>>> {
         use ah_rest_server::enrollment::persistent::{MaterialOrigin, TokenSigningKey};
 
-        let Some(path) = self.fleet_identity.server_token_key.clone() else {
+        let Some(path) = self.token_signing_key_path()? else {
             return Ok(None);
         };
         let policy = self.fleet_identity.generation_policy();
@@ -3265,7 +3340,14 @@ impl AccessPointArgs {
             move || TokenSigningKey::load_or_generate(&path, policy)
         })
         .await
-        .context("join token-signing key loader")??;
+        .context("join token-signing key loader")?
+        .with_context(|| {
+            format!(
+                "token-signing key {} could not be loaded or generated; pass \
+                 --server-token-key <PATH> to use another file",
+                path.display()
+            )
+        })?;
         if origin == MaterialOrigin::Generated {
             info!(path = %path.display(), "generated a persistent token-signing key (first start)");
         } else {
@@ -7364,6 +7446,8 @@ mod tests {
             acp_sock: None,
             task_manager_sock: None,
             build: None,
+            commit: None,
+            log_file: None,
         };
         crate::daemon::write_pid_file_atomic(&pid_file, &contents).unwrap();
         let endpoint = crate::daemon::RestEndpoint {
@@ -7398,6 +7482,8 @@ mod tests {
             acp_sock: None,
             task_manager_sock: None,
             build: None,
+            commit: None,
+            log_file: None,
         };
         crate::daemon::write_pid_file_atomic(&pid_file, &contents).unwrap();
         let endpoint = crate::daemon::RestEndpoint {
@@ -7571,6 +7657,50 @@ mod tests {
         }
     }
 
+    /// The full server never idles out, whatever `--idle-timeout` says; the
+    /// per-user daemon (`--no-access-point-loop`, with or without a fleet
+    /// listener) takes the flag as its override, and without it reads
+    /// `daemon.idle-timeout-secs`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn only_the_per_user_daemon_idles_out() {
+        use crate::daemon::idle::IdleShutdownPolicy;
+        let policy = |args: &[&str]| {
+            let mut argv = vec!["test"];
+            argv.extend_from_slice(args);
+            TestCli::parse_from(argv).args.idle_shutdown_policy()
+        };
+        assert_eq!(policy(&[]), IdleShutdownPolicy::Never);
+        assert_eq!(policy(&["--idle-timeout", "5"]), IdleShutdownPolicy::Never);
+        assert_eq!(
+            policy(&["--no-access-point-loop"]),
+            IdleShutdownPolicy::PerUserDaemon {
+                timeout_override_secs: None
+            }
+        );
+        assert_eq!(
+            policy(&["--no-access-point-loop", "--idle-timeout", "5"]),
+            IdleShutdownPolicy::PerUserDaemon {
+                timeout_override_secs: Some(5)
+            }
+        );
+        // The VM-session path starts the per-user daemon with a fleet
+        // listener; it is still the per-user daemon and still idles out (its
+        // tracked executors hold it instead).
+        assert_eq!(
+            policy(&[
+                "--no-access-point-loop",
+                "--fleet-listen",
+                "127.0.0.1:0",
+                "--idle-timeout",
+                "5"
+            ]),
+            IdleShutdownPolicy::PerUserDaemon {
+                timeout_override_secs: Some(5)
+            }
+        );
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn test_parse_acp_uds_with_fleet() {
@@ -7640,9 +7770,10 @@ mod tests {
             rest_port: None,
             no_rest: true,
             no_access_point_loop: false,
-            idle_timeout: 86_400,
+            idle_timeout: None,
             remote_server: None,
             daemon_child: false,
+            at_startup: false,
             pid_file: None,
             control_sock: None,
             webui_pid_file: None,
@@ -7697,9 +7828,10 @@ mod tests {
             rest_port: None,
             no_rest: true,
             no_access_point_loop: false,
-            idle_timeout: 86_400,
+            idle_timeout: None,
             remote_server: None,
             daemon_child: false,
+            at_startup: false,
             pid_file: None,
             control_sock: None,
             webui_pid_file: None,

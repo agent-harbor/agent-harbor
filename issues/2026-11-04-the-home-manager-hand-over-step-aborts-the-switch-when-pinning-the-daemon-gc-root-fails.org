@@ -1,0 +1,59 @@
+#+TITLE: The Home Manager hand-over step aborts the whole switch when pinning the daemon's GC root fails
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-04
+  :observed_in: code read of =nix/home-manager-module.nix= at agents @ 3b2543e60 (unchanged since a96e98985); found in review of a dotfiles step ordered after =agentHarborActivateInstalledVersion=. Not reproduced.
+  :area: =nix/home-manager-module.nix= =home.activation.agentHarborActivateInstalledVersion=
+  :END:
+
+* Observed
+
+  Code read; not reproduced.
+
+  The three commands that prepare the hand-over run unguarded in Home
+  Manager's activation shell, which runs under =set -eu -o pipefail=:
+
+  #+begin_example
+  mkdir -p <activationStore> <gcRootsDir>
+  rm -f <daemonGcRoot>
+  <nix-store> --add-root <daemonGcRoot> --indirect --realise <package>
+  #+end_example
+
+  If any of them fails (for example, an unwritable state directory, or
+  =--add-root= refused for a GC-roots directory the user cannot write), the
+  activation script exits there. Every later activation step is skipped,
+  including other modules' steps ordered after it, and the switch fails, even
+  though the hand-over itself would only have been reported. =rm -f= has
+  already removed the previous daemon GC root at that point.
+
+* Expected
+
+  The step's own comment states the intent: a failed hand-over "is reported,
+  not allowed to abort the rest of the switch: the new package is installed
+  either way, and the next activation retries". Its =ah server
+  activate-installed-version= call is guarded accordingly (=if ! … ; then echo
+  … >&2; fi=). =specs/Daemon-Hot-Upgrades.md= (§ Home Manager and the failure
+  table) has activation failures reported through events and the activation
+  result, with the previous daemon left serving.
+
+* Evidence
+
+  =nix/home-manager-module.nix= lines 85-87 at agents @ 3b2543e60 (the
+  unguarded commands) and lines 95-107 (the guarded hand-over and the comment
+  quoted above). Home Manager runs activation scripts with =set -eu -o
+  pipefail=, so a non-zero exit from line 85, 86 or 87 ends the script.
+
+* Suggested direction
+
+  Treat the preparation like the hand-over: on failure, report it on stderr
+  and skip the hand-over for this switch, leaving the previous daemon
+  serving. Add a module test that makes the GC-roots directory unwritable and
+  checks that activation continues.
+
+* Related
+
+  - a96e98985, which added the GC-root pinning to this step.
+  - =specs/Daemon-Hot-Upgrades.md=, the Home Manager paragraph and the
+    activation failure table.

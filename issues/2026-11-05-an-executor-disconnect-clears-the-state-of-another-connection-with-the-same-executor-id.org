@@ -1,0 +1,54 @@
+#+TITLE: An executor's disconnect clears the placement, features and session routes of another live connection with the same executor id
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-05
+  :observed_in: code reading during the displaced-daemon fix (Live-Upgrades LU-M2), agents at d742a99c6
+  :area: crates/ah-cli/src/agent/access_point.rs (the per-connection teardown after the executor's QUIC connection ends)
+  :related: [[file:2026-11-04-replaced-primary-daemons-keep-running-for-hours.org][2026-11-04-replaced-primary-daemons-keep-running-for-hours]]
+  :END:
+
+* Observed
+
+  When an executor's connection to the access point ends, the teardown
+  removes its registry entry only if it is this connection's
+  (=registry.remove_if_connection_matches(&executor_id, &tenant, &connection)=).
+  The presence registry is guarded the same way. The cleanups after it are
+  keyed by the executor id alone:
+
+  - =hosts.unregister(&executor_id)=: the executor stops being a placement
+    target;
+  - =clear_for_executor_of_org(&executor_id, &tenant)=: its feature
+    inventory is cleared;
+  - =forget_routes_for_executor(&executor_id, &tenant)=: the routes of the
+    sessions dispatched to it are dropped.
+
+  Two daemons of one user share the enrollment credentials and so the
+  executor id. When one of them disconnects while the other is connected,
+  the hub forgets the live connection's placement, features and session
+  routes until it re-announces them. Cases where that happens:
+  - a daemon that leaves after being displaced
+    (specs/Live-Upgrades.md § Daemon replacement, "A displaced daemon
+    leaves"), whose successor is already connected;
+  - a stale daemon killed with SIGTERM while its successor runs;
+  - any reconnect where the new connection is registered before the old
+    one's teardown runs.
+
+  A hot-upgrade predecessor normally disconnects before its successor
+  connects, so a hand-over rarely hits this. That ordering is timing, not a
+  guarantee.
+
+* Expected
+
+  A connection's teardown removes only state that belongs to that
+  connection. It is guarded by the connection as the registry and presence
+  cleanups already are, or it is skipped when another connection for the
+  same executor and tenant is live.
+
+* Evidence
+
+  The teardown in =crates/ah-cli/src/agent/access_point.rs=, right after
+  the =M5: released executor-gateway ownership on disconnect= branch: the
+  guarded =remove_if_connection_matches= call, then the three unguarded
+  calls above.

@@ -4,6 +4,64 @@
 
 ---
 
+## Planned Changes
+
+☐ Planned. Operator decisions of 2026-11-04
+([Fleet-Observability.md](../Fleet-Observability.md) FOBS-AREQ7, FOBS-AREQ8,
+FOBS-AREQ16; plan
+[2026-11-04-Fleet-Observability.milestones.org](../../milestones/2026-11-04-Fleet-Observability.milestones.org)).
+The rest of this page describes the commands as they are today.
+
+`ah daemon` names this machine's own per-user daemon, and `ah hub` runs a
+hub, the central Agent Harbor server machines connect to. Both run the one
+consolidated process described below (§ 10); the command says which role the
+machine plays. This reverses the direction of SC2, which made
+`ah server start` the canonical spelling and `ah daemon serve` the deprecated
+one. The `ah server` group is removed, and no subcommand exists under both
+`ah daemon` and `ah hub`. This resolves issue
+`2026-11-02-resident-mode-commands-exist-as-ah-daemon-and-ah-server-but-specs-name-only-ah-server`.
+
+| Today                                                                                                                                                               | Planned                                                              |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| `ah server start` on a workstation (loopback, no fleet port)                                                                                                        | `ah daemon start`                                                    |
+| `ah daemon serve` (the on-demand spawn)                                                                                                                             | `ah daemon start` (hidden `serve` kept for the spawn)                |
+| `ah server autostart`, `ah daemon autostart`                                                                                                                        | `ah daemon autostart`                                                |
+| `ah server remote-tasks`, `ah daemon remote-tasks`                                                                                                                  | `ah daemon remote-tasks`                                             |
+| `ah server status`, `ah daemon status`                                                                                                                              | `ah daemon status` (adds `version`, `commit`, `log_file`)            |
+| —                                                                                                                                                                   | `ah daemon logs [--follow] [--since <DURATION>]`                     |
+| —                                                                                                                                                                   | `ah daemon metrics`                                                  |
+| `ah server footprint`, `ah daemon footprint`                                                                                                                        | `ah daemon footprint`                                                |
+| `ah server activate-installed-version` / `cleanup-installed-version` and the `ah daemon` duplicates                                                                 | `ah daemon activate-installed-version` / `cleanup-installed-version` |
+| `ah server install` (macOS LaunchAgent/LaunchDaemon)                                                                                                                | `ah daemon install`                                                  |
+| `ah server enrollment-agent` (the per-host enrollment daemon)                                                                                                       | `ah daemon enrollment-agent`                                         |
+| hidden `ah server drop-privs-exec`, `run-as-user`, `native-session-events`, `collect-output-files`, `read-workspace-file`, `workspace-op`, `bootstrap-from-carrier` | the same, hidden, under `ah daemon`                                  |
+| `ah server start` with the fleet or public listeners (a hub)                                                                                                        | `ah hub start`                                                       |
+| `ah server executor-gateway`, `ah server set-password`                                                                                                              | `ah hub executor-gateway`, `ah hub set-password`                     |
+| `ah servers …` (the hubs this machine connects to)                                                                                                                  | `ah hubs …`                                                          |
+| `ah servers proxy`                                                                                                                                                  | `ah hubs proxy`                                                      |
+| `--server <NAME\|URL>` on every command                                                                                                                             | `--hub <NAME\|URL>`                                                  |
+| `[servers.<name>]` in the configuration                                                                                                                             | `[hubs.<name>]`, old entries migrated when loaded                    |
+
+The commands that act on this machine (its daemon, its service units, its
+enrollment daemon, the in-VM helpers) are under `ah daemon` whatever role the
+machine plays, executor host and VM included (operator decision, 2026-11-04).
+
+Service units and package hooks that start a workstation daemon (the
+home-manager and nix-darwin modules, the macOS LaunchAgent) move to
+`ah daemon start`; those that run a hub move to `ah hub start`; the
+enrollment and carrier units move to `ah daemon enrollment-agent` and
+`ah daemon bootstrap-from-carrier`.
+
+`ah hubs` gains `ah hubs origins <NAME>` and `ah hubs metrics <NAME>` and
+shows no per-session state ([Fleet-Observability.md](../Fleet-Observability.md)
+§ 4). The LLM proxy's state is read by a new `ah proxy status [--hub <NAME>]`
+(FOBS-AREQ13).
+
+The decisions name the split, the `hub` term and where the machine's own
+commands go; the mapping of each remaining subcommand in the table,
+`ah daemon metrics`, `ah hubs origins`, `ah hubs metrics` and the `--hub`
+option of `ah proxy status` are this spec's proposal.
+
 ## 10) Server & Executor
 
 The `ah server` command group hosts the single per-host long-lived Agent
@@ -285,7 +343,14 @@ OPTIONS (server identity — fleet QUIC TLS)
                               the API-key session exchange signs its
                               sessions with another key derived from
                               it, so `ah login` sessions survive
-                              restarts as well.
+                              restarts as well. Without the flag, such
+                              a server uses the file `token-signing.key`
+                              in the agent-harbor state directory
+                              (`$AH_HOME`, else the platform default),
+                              generated the same way on first start. An
+                              unreadable default file, or one that cannot be created, is
+                              a startup error naming its path and this
+                              flag.
                               `ah server executor-gateway` never
                               generates identity material: absent
                               files are an error there.
@@ -362,13 +427,27 @@ OPTIONS (hidden / internal — used by the auto-daemonization spawner)
                               auto-daemonization spawn target so the
                               spawned process behaves identically to
                               the pre-SC2 `ah daemon serve`.
-  --idle-timeout <SECS>       Idle-shutdown timer forwarded to the
-                              unified server's accept loop.
-                              Default: 86400 (24 h).
+  --idle-timeout <SECS>       Idle-shutdown timer of the per-user
+                              daemon (`--no-access-point-loop`);
+                              overrides `daemon.idle-timeout-secs`
+                              for this process. `0` disables it.
+                              Default: the key, else 86400 (24 h).
+                              Ignored, with a warning, without
+                              `--no-access-point-loop`: only the full
+                              server never idles out.
   --remote-server <URL>       Upstream URL the daemon's ACP gateway
                               forwards to when `--no-access-point-loop`
                               is set. Matches `ah daemon serve
                               --remote-server`.
+  --at-startup                Set only by the per-user startup service
+                              (`ah server autostart`). Reads the "run at
+                              startup" setting (`daemon.autostart`) first:
+                              unless it is true, exits with status 0 at
+                              once, without taking the instance lock or
+                              starting a daemon. Beside a daemon that holds
+                              the instance lock it also exits 0, not 3.
+                              On-demand spawns and hot-upgrade successors
+                              never pass it.
 ```
 
 BEHAVIOR:
@@ -389,6 +468,47 @@ BEHAVIOR:
   pre-SC2 clients that hard-coded the legacy path keep working.
 - All advertised UDS paths (ACP, control socket, task-manager) must be
   bound before the PID file is written.
+- When another daemon holds the instance lock for the same PID file
+  (Auto-Daemonization.md § _The instance lock: one daemon per PID file_),
+  `ah server start` waits for it briefly, then reports "another daemon is
+  already running", naming the PID file, and exits with status **3**. A
+  hot-upgrade successor that finds the lock taken by another daemon after its
+  predecessor drained exits the same way. A start that fails with any other
+  error exits with status 1. The distinct status lets a
+  supervisor tell "a daemon is already serving" from "the daemon could not
+  start". **Under `--at-startup` the same condition exits with status 0**,
+  after the same message: the startup service has nothing left to start, and
+  exit 0 is the only status launchd's `KeepAlive = { SuccessfulExit = false; }`
+  leaves alone, as launchd has no counterpart of systemd's
+  `SuccessExitStatus=`. Every deliberate end of the startup service is
+  therefore 0, and its supervisor restarts it only after a failure: a crash,
+  or a start that could not complete. The systemd
+  unit still lists 3 in `SuccessExitStatus=`, for units an earlier release
+  wrote, whose `ExecStart` lacks `--at-startup`.
+- With `--at-startup` and the "run at startup" setting off
+  (`daemon.autostart` unset or not `true`), `ah server start` prints
+  "run at startup is off" to standard error and exits with status **0**
+  before it takes the instance lock (product-owner decision of 2026-11-04).
+  The supervisor counts that exit as a success and does not restart the
+  service; on Linux the unit ends `inactive`. The setting is read from the
+  same configuration every `ah` command resolves.
+- With `--at-startup` and a configuration that cannot be loaded at all (a
+  value the typed configuration refuses; a malformed file is only dropped
+  with a warning, which leaves the setting unset), the setting is unknown and
+  is read as **off**: `ah server start` prints that run at startup is treated
+  as off and why, and exits with status **0**, before anything else. Only the
+  user can fix the file, so a failing exit would only make the supervisor
+  retry a start that cannot succeed.
+- With `--at-startup` and the setting on, a start that then fails (a
+  configured REST port that is already taken, for example) is a
+  real failure and exits with status 1, so `status` reports it. The startup
+  service bounds the retries it causes: the `systemd --user` unit sets
+  `StartLimitIntervalSec=300` and `StartLimitBurst=5`, after which systemd
+  stops restarting it (`Result=start-limit-hit`), and the LaunchAgent sets
+  `ThrottleInterval` to 300 seconds. launchd has no start limit, so a start
+  that keeps failing is retried every five minutes instead of every ten
+  seconds, while a crash of a daemon that ran longer than that is restarted
+  at once.
 - When `--server-identity dev` is in effect, dev-mode TLS bypass on the
   client side is gated by `AH_INSECURE_TLS=1` (see ENVIRONMENT below).
 
@@ -452,6 +572,82 @@ OPTIONS
 
 - `--json`: Format footprint metrics as structured JSON (default true).
 
+### ah server set-password
+
+```text
+ah server set-password [--password-file <PATH>]
+```
+
+DESCRIPTION
+
+Sets, or replaces, the password the hub's WebUI signs in with
+(`Self-Hosted-Fleet.md` §3.9, step 2a). The password is read from:
+
+- the first line of `--password-file`, when given;
+- otherwise the terminal, with echo off, asked twice; or
+- otherwise standard input, one line, when standard input is not a terminal.
+
+It is never read from an argument or an environment variable: no flag or
+variable takes it. The command refuses a password under 12 characters or over
+1024 bytes.
+
+The hash is written to `webui-password.json` beside the daemon database
+(`daemon.sqlite`), owner-only (`0600`), replacing any earlier hash. The plaintext
+is never written, logged or echoed. A running hub reads the file at each
+sign-in, so no restart is needed. Sessions already signed in stay valid until
+they expire (12 hours) or the hub restarts.
+
+OPTIONS
+
+- `--password-file <PATH>`: Read the password from the first line of this file.
+- `--server <NAME|URL>`: Set the password on that hub, over its admin API
+  (`PUT /api/v1/auth/webui-password`), with the catalog entry's credential.
+- `--db-path <PATH>`: Store the hash beside this daemon database.
+
+#### SETPW-AREQ1: The command names the hub it sets the password for `[status:proposed]`
+
+Operator request R4, 2026-11-05: the operator ran `set-password` on their Mac
+and the hash went to the Mac's own state, which no hub reads; the hub then
+refused every sign-in. The command says which server the password is for
+before and after it writes: the hub it reached with `--server`, else the
+hub running on this machine for this environment (its pid file names its
+database), else the database named by `--db-path`, `AH_DAEMON_DB_PATH` or
+`AH_HOME`. When none applies — no hub runs here and nothing names a
+database — it refuses and says how to target the hub (run it on the hub's
+machine with the hub's `AH_HOME`, or `--server <name>`), instead of writing
+a hash nothing reads. Check: `set_password_targets_the_running_hub` and
+`set_password_without_a_hub_refuses` (`crates/ah-cli/tests`).
+
+#### SETPW-AREQ2: `--server` sets the password over the hub's admin API `[status:proposed]`
+
+`PUT /api/v1/auth/webui-password` with `{"password": "…"}` sets the hash on
+the hub. It needs an `Authorization` credential of the hub's owner (an API
+key or bearer token; a browser cookie is refused) and REST authentication
+configured on the server, so a workstation daemon without authentication
+does not offer it. It answers `200 {"status":"set"}`, never the hash or the
+password, and is audited. Over plain HTTP to a non-loopback hub the command
+warns that the password crosses the network in the clear. Check:
+`webui_password_set_over_the_admin_api` (`crates/ah-rest-server/tests`).
+
+#### SETPW-AREQ3: Sign-in says why it failed `[status:proposed]`
+
+Operator request, 2026-11-05: "no password is set on this hub" is told apart
+from "wrong password". `POST /api/v1/auth/password/session` answers `401
+password_not_set` when the hub has no usable password (none set, or its file
+unreadable), saying how to set one, and `401 invalid_password` for a wrong
+one; only the latter counts against the throttle. This supersedes
+Self-Hosted-Fleet.md §3.9's "the same 401 … whether or not a password is
+set". The form shows the reason. Check: `password_sign_in_tells_unset_from_wrong`.
+
+#### SETPW-AREQ4: The one-time link signs the whole WebUI in, at an address that opens `[status:proposed]`
+
+`ah webui --login-url` on a hub prints a link another machine can open: the
+hub's address as the user configuration names it (`webui.assigned-name`, else
+the machine's host name), never `0.0.0.0`. A session redeemed from the link
+admits the WebUI's routes as a password session does, since the link is
+minted only through the owner's control socket on that machine. Check:
+`login_url_names_a_reachable_host` and `ui_login_session_reaches_the_dashboard`.
+
 ### ah server autostart / ah server remote-tasks
 
 ```text
@@ -467,8 +663,9 @@ DESCRIPTION
   Neither command installs software. Service artifacts are laid down once by
   the installer or the OS package, with the privileges that step already has
   (see Packaging.md). These commands activate *modes* of already-installed
-  software: `autostart` writes a per-user login registration, `remote-tasks`
-  writes a config key and reconciles a data row. Neither prompts for a
+  software: `autostart` writes a config key (and the per-user startup service
+  registration where no installer wrote one), `remote-tasks` writes a config
+  key and reconciles a data row. Neither prompts for a
   password. The full mode model — including the modes onboarding does not ask
   about, quick-launch shortcuts and always-on voice — is in Auto-Daemonization.md
   §"Resident modes".
@@ -476,20 +673,61 @@ DESCRIPTION
 ah server autostart
   "Start Agent Harbor automatically when this computer starts."
 
-  Activates the per-user login registration so the server, and the Tier-1
-  launcher and tray it hosts, come up without the user asking. With it off,
-  every `ah` command still spawns the server on demand — that is the floor, not
-  a degraded mode.
+  The "run at startup" setting, `daemon.autostart`. The per-user startup
+  service is always registered (by the installer, or by the first `enable` or
+  `disable` where no installer did); the setting decides whether that service
+  starts the server, and the Tier-1 launcher and tray it hosts, at login, or
+  exits at once (product-owner decision of 2026-11-04). With it off, every
+  `ah` command still spawns the server on demand — that is the floor, not a
+  degraded mode. Signing in (`ah login`) does not change it.
 
-  Registration per platform, through the same three backends
-  `crates/ah-background/src/autostart.rs` already implements:
-    macOS    ~/Library/LaunchAgents/<label>.plist + launchctl bootstrap gui/<uid>
-    Linux    $XDG_CONFIG_HOME/systemd/user/<unit> + systemctl --user enable --now
-    Windows  HKCU\Software\Microsoft\Windows\CurrentVersion\Run
+  enable   Sets `daemon.autostart = true` in the user configuration.
+           Registers the startup service if there is no registration, or
+           rewrites in place one AH registered that has gone stale. Starts it
+           now only when no daemon is running; beside a running daemon it
+           leaves that daemon serving and the service starts at the next login.
+  disable  Sets `daemon.autostart = false`. Registers the service the same way
+           if there is no registration, and leaves it registered; it does not
+           stop a running daemon. At the next login the service exits with
+           status 0 without starting one.
+  status   Reports the setting and the registration separately.
+
+  A write the configuration pins forbid (a system-scope pin on
+  `daemon.autostart` or on `[daemon]`) is refused with the pin's message, and
+  nothing is registered or written.
+
+  Registration per platform, one identity on every channel, through the same
+  backends `crates/ah-background/src/autostart.rs` already implements:
+    macOS    ~/Library/LaunchAgents/com.agent-harbor.daemon.plist
+             + launchctl bootstrap gui/<uid>
+    Linux    $XDG_CONFIG_HOME/systemd/user/agent-harbor-daemon.service
+             + systemctl --user enable --now (or the system-wide user unit of
+             the same name the NixOS module installs)
+    Windows  HKCU\Software\Microsoft\Windows\CurrentVersion\Run, value
+             "Agent Harbor"
+
+  A registration whose environment carries `AH_STARTUP_SERVICE_MANAGER`
+  (the Nix modules set `home-manager`, `nixos` or `nix-darwin`) belongs to
+  that installer: `enable` and `disable` change only the setting, and report
+  `managed_by` instead of rewriting or removing it.
 
   On Linux with user lingering disabled the command reports that Agent Harbor
   will start at login rather than at boot and prints the `loginctl enable-linger`
   command; it never runs it, because lingering is a system-level policy change.
+
+  The JSON report carries `run_at_startup` (the setting), `state` (the
+  registration: enabled | disabled | unmanaged | unsupported), `registration`,
+  `managed_by` (absent when AH owns the registration), `stale`, `last_run`
+  (what the supervisor last recorded for the service, when it answers: on
+  Linux `systemctl --user show`'s `ActiveState`, `Result` and
+  `ExecMainStatus`, omitted unless `LoadState` is `loaded`, since systemd
+  reports a unit it never loaded as inactive with result success; on macOS
+  `launchctl print`'s state and last exit code, whose leading integer is read
+  from forms such as `78: EX_CONFIG`, with a `last terminating signal`
+  reported as a failed run)
+  and `mode_status`, whose `enabled` is true only when the setting is on and
+  the registration is enabled. When the last run failed, the text output and
+  `notes` say so, with the result and exit status.
 
 ah server remote-tasks
   "Let me start tasks on this computer from anywhere."
@@ -524,12 +762,14 @@ SHARED NOTES
     place on the next `enable` or daemon start.
   - `status` reports what the platform supervisor and the daemon actually say,
     not what AH last wrote — a registration removed behind AH's back reads
-    `disabled`, and a build whose package ships no resident unit reads
-    `unmanaged`.
+    `disabled`, a build whose package ships no resident unit reads
+    `unmanaged`, and a service whose last run failed is reported as failed.
   - Both off is a supported configuration. Nothing in the product treats it as
     an error state to nag about.
-  - `autostart` is orthogonal to `daemon.idleTimeoutSecs`: a machine may start
-    the daemon at login and still let it idle out.
+  - `autostart` is orthogonal to `daemon.idle-timeout-secs`: a machine may
+    start the daemon at login and still let it idle out once it holds no
+    active fleet enrollment. An enrolled daemon does not idle out
+    (Auto-Daemonization.md § Activity and idle shutdown).
 ```
 
 ### ah server enrollment-agent

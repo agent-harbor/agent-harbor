@@ -407,6 +407,7 @@ impl SubstrateBackend for CloudVmSubstrateBackend {
                 attributes: Some(
                     serde_json::json!({ LEASE_ATTR_SANDBOX_JOB: spec.job_id }).to_string(),
                 ),
+                expires_at: None,
             })
             .await
             .context("recording the instance lease before the provider create")?;

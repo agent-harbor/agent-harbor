@@ -106,7 +106,7 @@ pub async fn remove_refs(value: String) -> Result<()> {
                 std::fs::canonicalize(&repo)?.starts_with(&workspace),
                 "inspection repository escaped workspace"
             );
-            for endpoint in ["start", "end"] {
+            for endpoint in ["start", "end", "stat"] {
                 let mut command = Command::new("git");
                 for (name, _) in std::env::vars_os() {
                     if name.to_string_lossy().starts_with("GIT_") {

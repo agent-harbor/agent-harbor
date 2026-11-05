@@ -4,6 +4,9 @@
 
 """Exercise the real x64 portable selector, Nix wrapper and derivation closures.
 
+The Linux CLI stager's Background Process selection is checked the same way,
+for x64 and arm64 (BPP-M2).
+
 An isolated, genuinely committed Git snapshot includes the current working-tree
 changes and the exact platform gitlink/checkout. No source revision, Nix command,
 derivation, channel-bearing Cargo graph or recipe is mocked. Inspection uses the
@@ -11,6 +14,26 @@ production selector's non-building mode; it does not claim release binaries were
 compiled or executed. All Git writes are confined to the disposable snapshot.
 It is a separate git-init repository, not a product worktree. Its fixture-only
 commits use an owned empty hooks directory; product Git hooks are unchanged.
+
+BPP-M2h adds two cases for the regressions release dry run 41732659870 found:
+
+* `release_platform_source_is_local` commits a fixture platform revision that
+  GitHub cannot serve and evaluates the release selection with every proxy
+  variable pointing at a closed local port. It needs one fault injector: a
+  `nix` executable placed first on PATH that, before the first non-prefetch
+  Nix call, deletes the fixture's freshly authenticated, unrooted source path
+  from the store with `nix-store --delete`, then runs the real Nix unchanged.
+  This models what the dry run's ephemeral runner showed (the source was not
+  valid when the release evaluation started) on a host whose store would
+  otherwise still hold it; nothing else can make this host's store lose one
+  path without a store-wide garbage collection. It deletes only the
+  fixture's unique path and fails the case if it cannot.
+* `release_staging_runs_before_webui_embed` replays every release.yml job
+  that stages the Electron x64 CLI, in workflow order. A WebUI embed step is
+  modelled by its index effect alone: one file in webui/app/dist/client/ and
+  the exact `git add --force` line read from scripts/build-webui-csr-embed.sh.
+  Building the real bundle takes minutes and network, and only the index
+  change reaches the release guard. Staging runs the real recipe.
 """
 
 from __future__ import annotations
@@ -25,6 +48,7 @@ import subprocess
 import sys
 import tempfile
 import traceback
+import uuid
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -32,6 +56,40 @@ BASE_OUTPUTS = ("ah-portable", "ah-fs-snapshots-daemon-portable", "llm-api-proxy
 SELECTOR = "scripts/stage-electron-linux-portable-cli.sh"
 SHIM = "scripts/nix-override-shim.sh"
 RECIPE = "stage-electron-linux-portable-cli-x64"
+WORKFLOW = ".github/workflows/release.yml"
+EMBED_SCRIPT = "scripts/build-webui-csr-embed.sh"
+# Recipes whose step embeds the WebUI (`release-docker-image` depends on the
+# embed) and recipes whose step stages the release portable CLI.
+EMBED_RECIPES = ("build-webui-csr-embed", "release-docker-image")
+STAGING_RECIPES = ("build-electron-linux-x64", RECIPE)
+# Every proxy variable curl reads, pointed at the discard port, which nothing
+# listens on: any download Nix attempts fails at once and never leaves the host.
+NO_NETWORK = {name: "http://127.0.0.1:9" for name in
+              ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")}
+COLLECTOR = """#!/usr/bin/env bash
+# Test-only fault injector (see the test header): collect the fixture source
+# once, before the first flake evaluation or build that is neither the shim's
+# fetchTree prefetch nor Just's `nix develop` entry into the dev shell.
+# The path arrives split in two: Nix's collector treats a store path found in
+# any live process environment as a root, and would refuse to delete it.
+set -euo pipefail
+collect="$AH_TEST_STORE_DIR/$AH_TEST_COLLECT_BASENAME"
+case " $* " in
+*" --impure --expr "* | *" develop "*) ;;
+*" eval "* | *" build "*)
+  if [[ ! -e "$AH_TEST_COLLECTED" ]]; then
+    "$AH_TEST_NIX_STORE" --check-validity "$collect"
+    "$AH_TEST_NIX_STORE" --delete "$collect" >&2
+    if "$AH_TEST_NIX_STORE" --check-validity "$collect" 2>/dev/null; then
+      echo "fixture source is still valid after collection" >&2
+      exit 70
+    fi
+    echo "$collect" >"$AH_TEST_COLLECTED"
+  fi
+  ;;
+esac
+exec "$AH_TEST_REAL_NIX" "$@"
+"""
 
 
 class Harness:
@@ -152,6 +210,223 @@ def clean_recipe_and_closures(h):
     assert not h.git("status", "--porcelain").stdout, "evaluation changed the committed source/lock"
 
 
+HELPER_STAGER = "scripts/stage-linux-cli-binaries.sh"
+HELPER_OUTPUT = "ah-background-portable"
+
+
+def helper_selection(h, architecture, channel=None):
+    """The Background Process output the real Linux CLI stager selects."""
+    environment = h.environment.copy()
+    if channel is not None:
+        environment["AH_BUILD_CHANNEL"] = channel
+    output = h.run(["bash", HELPER_STAGER, architecture, "--print-derivation"], env=environment).stdout
+    records = [line.split("\t") for line in output.splitlines() if line.startswith(HELPER_OUTPUT)]
+    assert len(records) == 1 and len(records[0]) == 2, "the stager must select exactly one helper output"
+    attribute, derivation = records[0]
+    assert derivation.startswith("/nix/store/") and derivation.endswith(".drv")
+    return attribute, derivation
+
+
+def background_helper_follows_channel(h):
+    # BPP-M2: build-cli-linux-{x64,arm64} stage the portable Background Process
+    # beside the BPP-M2c CLI outputs, so a release installer must not bundle a
+    # dev-channel helper. The closure check reads .drv files only, so the
+    # arm64 selection is checked here too, although this host cannot build it.
+    for architecture in ("x64", "arm64"):
+        attribute, derivation = helper_selection(h, architecture, "release")
+        assert attribute == HELPER_OUTPUT + "-release"
+        h.check_closure(f"{attribute} ({architecture})", derivation, "release")
+        dev_attribute, dev_derivation = helper_selection(h, architecture)
+        assert dev_attribute == HELPER_OUTPUT
+        assert helper_selection(h, architecture, "dev") == (dev_attribute, dev_derivation), "default dev selection changed"
+        h.check_closure(f"{dev_attribute} ({architecture})", dev_derivation, "dev")
+    with h.changed(HELPER_STAGER, lambda source: source.replace("channel_suffix=-release", "channel_suffix=", 1)):
+        attribute, derivation = helper_selection(h, "x64", "release")
+        assert attribute == HELPER_OUTPUT
+        failure = h.check_closure(attribute, derivation, "release", expected=1)
+        assert "a release output must build it with AH_BUILD_CHANNEL=release" in failure.stdout
+    assert not h.git("status", "--porcelain").stdout, "evaluation changed the committed source/lock"
+
+
+def platform_git(h, *arguments):
+    return h.git("-C", str(h.snapshot / "platform"), *arguments)
+
+
+def release_platform_source_is_local(h):
+    # BPP-M2h, regression 1 (run 41732659870, Docker amd64): a release
+    # evaluation must take platform from the authenticated local checkout,
+    # never from GitHub or from whatever the store happens to hold.
+    platform = h.snapshot / "platform"
+    original_revision = platform_git(h, "rev-parse", "HEAD").stdout.strip()
+    lock_file = h.snapshot / "flake.lock"
+    original_lock = lock_file.read_text()
+    marker = platform / "bpp-m2h-offline-release-fixture"
+    marker.write_text(f"{uuid.uuid4()}\n")
+    platform_git(h, "add", marker.name)
+    platform_git(h, "commit", "--quiet", "-m", "Fixture platform revision GitHub cannot serve")
+    revision = platform_git(h, "rev-parse", "HEAD").stdout.strip()
+    tools = h.snapshot.parent / "collector"
+    try:
+        # The same fetchTree the shim authenticates with, so the fixture lock
+        # carries the identity the shim and Nix both verify.
+        fetched = json.loads(h.run([
+            "nix", "eval", "--json", "--impure", "--expr",
+            'let tree = builtins.fetchTree { type = "git"; url = "file://" + builtins.getEnv "AH_PLATFORM_DIR"; '
+            'rev = builtins.getEnv "AH_PLATFORM_REV"; shallow = true; }; '
+            'in { narHash = tree.narHash; lastModified = tree.lastModified; path = tree.outPath; }',
+        ], env={**h.environment, "AH_PLATFORM_DIR": str(platform), "AH_PLATFORM_REV": revision}).stdout)
+        lock = json.loads(original_lock)
+        lock["nodes"]["platform"]["locked"].update(
+            rev=revision, narHash=fetched["narHash"], lastModified=fetched["lastModified"])
+        lock_file.write_text(json.dumps(lock, indent=2) + "\n")
+        h.commit("Fixture: lock platform to a revision GitHub cannot serve")
+        assert h.git("rev-parse", "HEAD:platform").stdout.strip() == revision
+
+        tools.mkdir()
+        collector = tools / "nix"
+        collector.write_text(COLLECTOR)
+        collector.chmod(0o755)
+        collected = tools / "collected"
+        real_nix = shutil.which("nix", path=h.environment["PATH"])
+        nix_store = shutil.which("nix-store", path=h.environment["PATH"])
+        assert real_nix and nix_store and Path(real_nix).resolve() != collector.resolve()
+        environment = {
+            **h.environment, **NO_NETWORK, "AH_BUILD_CHANNEL": "release",
+            "PATH": f"{tools}{os.pathsep}{h.environment['PATH']}",
+            "AH_TEST_REAL_NIX": real_nix, "AH_TEST_NIX_STORE": nix_store,
+            "AH_TEST_STORE_DIR": str(Path(fetched["path"]).parent),
+            "AH_TEST_COLLECT_BASENAME": Path(fetched["path"]).name, "AH_TEST_COLLECTED": str(collected),
+        }
+        environment.pop("NO_PROXY", None)
+        environment.pop("no_proxy", None)
+        result = h.run(["just", RECIPE, "--print-derivations"], env=environment, expected=None)
+        # Vacuity guard: the release evaluation really started without the
+        # source in the store, behind a dead proxy, for a revision only the
+        # local checkout has.
+        assert collected.is_file() and collected.read_text().strip() == fetched["path"], \
+            "the fault injector never collected the fixture source"
+        assert result.returncode == 0, (
+            "release evaluation needed a platform source the local checkout does not serve: "
+            + result.stderr[-2000:])
+        selected = h.records(result.stdout)
+        assert set(selected) == {name + "-release" for name in BASE_OUTPUTS}
+        for label, derivation in selected.items():
+            h.check_closure(label, derivation, "release")
+        assert not h.git("status", "--porcelain").stdout, "evaluation changed the committed source/lock"
+    finally:
+        shutil.rmtree(tools, ignore_errors=True)
+        platform_git(h, "checkout", "--quiet", "--detach", original_revision)
+        lock_file.write_text(original_lock)
+        h.commit("Restore production platform pin")
+        assert h.git("rev-parse", "HEAD:platform").stdout.strip() == original_revision
+
+
+def release_lock_path_is_canonical(h):
+    # Release dry run 41948982353 (macOS): the shim wrote its reference lock under
+    # TMPDIR, which defaults to /tmp, a symlink on macOS, and Nix refused the path:
+    # `error: path '/tmp' is a symlink`. A symlinked TMPDIR reproduces that on any
+    # host. This drives the Linux CLI stager, whose flake attribute names its system
+    # and so evaluates on every OS, and runs the script rather than a Just recipe so
+    # that a dev-shell entry cannot change TMPDIR before the shim reads it.
+    real = h.snapshot.parent / "real-tmp"
+    real.mkdir()
+    link = h.snapshot.parent / "linked-tmp"
+    link.symlink_to(real)
+    try:
+        environment = {**h.environment, "AH_BUILD_CHANNEL": "release", "TMPDIR": str(link)}
+        result = h.run(["bash", "scripts/stage-linux-cli-binaries.sh", "x64", "--print-derivation"],
+                       env=environment, expected=None)
+        assert "is a symlink" not in result.stderr, result.stderr[-2000:]
+        assert result.returncode == 0, result.stderr[-2000:]
+        attribute, derivation = result.stdout.strip().split("\t")
+        assert attribute == "ah-background-portable-release", attribute
+        assert derivation.startswith("/nix/store/") and derivation.endswith(".drv"), derivation
+        assert not list(real.iterdir()), "the shim left a reference lock behind"
+    finally:
+        link.unlink()
+        shutil.rmtree(real, ignore_errors=True)
+
+
+def release_workflow_jobs(text):
+    """Map each release.yml job to (release channel?, [(step name, run text)]).
+
+    A narrow reader for this workflow's layout (jobs at two spaces, steps at
+    six), not general YAML: PyYAML is not in this test's interpreter. The
+    vacuity checks in the caller fail if the layout stops matching.
+    """
+    jobs = {}
+    lines = text[text.index("\njobs:\n"):].splitlines()[2:]
+    current = None
+    for line in lines:
+        if line.startswith("  ") and not line.startswith("   ") and line.rstrip().endswith(":") \
+                and not line.lstrip().startswith("#"):
+            current = jobs.setdefault(line.strip()[:-1], {"release": False, "steps": []})
+        elif current is None:
+            continue
+        elif line.strip() == "AH_BUILD_CHANNEL: release":
+            current["release"] = True
+        elif line.startswith("      - "):
+            current["steps"].append([line.strip()[2:], ""])
+        elif current["steps"] and line.startswith("        ") and not line.lstrip().startswith("#"):
+            step = current["steps"][-1]
+            if line.strip().startswith("name:") and not step[0].startswith("name:"):
+                step[0] = line.strip()
+            step[1] += line.strip() + "\n"
+    return jobs
+
+
+def runs_recipe(step, recipes):
+    text = step[0] + "\n" + step[1]
+    return any(f"just {recipe}" in text for recipe in recipes)
+
+
+def release_staging_runs_before_webui_embed(h):
+    # BPP-M2h, regression 2 (run 41732659870, Build Linux packages): replay
+    # each job that stages the release portable CLI in workflow order. The
+    # WebUI embed dirties the index, and the release outputs must refuse that.
+    embed_lines = [line.strip() for line in (h.snapshot / EMBED_SCRIPT).read_text().splitlines()
+                   if line.strip().startswith("git add --force ")]
+    assert embed_lines == ["git add --force webui/app/dist/client/"], "embed index effect changed; update the model"
+    jobs = release_workflow_jobs((h.snapshot / WORKFLOW).read_text())
+    staging_jobs = {name: job for name, job in jobs.items()
+                    if any(runs_recipe(step, STAGING_RECIPES) for step in job["steps"])}
+    # Vacuity guard: both jobs that ship the x64 installer payload are found,
+    # and the reader sees the embed step the dry run tripped on.
+    assert {"build-linux", "build-electron-linux-x64"} <= set(staging_jobs), sorted(staging_jobs)
+    assert any(runs_recipe(step, EMBED_RECIPES) for step in staging_jobs["build-linux"]["steps"])
+    client = h.snapshot / "webui/app/dist/client"
+    for name, job in sorted(staging_jobs.items()):
+        assert job["release"], f"{name}: stages the release CLI without AH_BUILD_CHANNEL=release"
+        assert not client.exists() and not h.git("status", "--porcelain").stdout
+        staged = 0
+        try:
+            for step in job["steps"]:
+                if runs_recipe(step, EMBED_RECIPES):
+                    client.mkdir(parents=True, exist_ok=True)
+                    (client / "index.html").write_text("<!doctype html><title>BPP-M2h embed model</title>\n")
+                    h.run(["bash", "-euo", "pipefail", "-c", embed_lines[0]])
+                    assert h.git("status", "--porcelain").stdout, "embed model did not change the index"
+                elif runs_recipe(step, STAGING_RECIPES):
+                    result = h.inspect("release", expected=None)
+                    assert result.returncode == 0, (
+                        f"{name}: {step[0]!r} evaluates the release portable CLI after the WebUI embed "
+                        f"dirtied the tree: {result.stderr[-1500:]}")
+                    selected = h.records(result.stdout)
+                    assert set(selected) == {base + "-release" for base in BASE_OUTPUTS}
+                    # Staged before the embed, the release `ah` must still
+                    # embed the WebUI: the flake builds the bundle itself when
+                    # none is git-tracked (nix/packages.nix webuiClientDir).
+                    closure = h.run(["nix-store", "--query", "--requisites", selected["ah-portable-release"]])
+                    assert any(line.endswith("-ah-webui-csr.drv") for line in closure.stdout.splitlines()), \
+                        f"{name}: the staged release ah does not embed the Nix-built WebUI"
+                    staged += 1
+        finally:
+            h.git("reset", "--quiet", "--", "webui/app/dist")
+            shutil.rmtree(h.snapshot / "webui/app/dist", ignore_errors=True)
+        assert staged >= 1, f"{name}: no staging step replayed"
+    assert not h.git("status", "--porcelain").stdout, "replay left the snapshot dirty"
+
+
 def rejects_old_dev_selection(h):
     with h.changed(SELECTOR, lambda source: source.replace("suffix=-release", "suffix=", 1)):
         selected = h.records(h.inspect("release").stdout)
@@ -219,9 +494,18 @@ def main():
     log_root = Path(os.environ.get("AH_TEST_LOG_DIR", ROOT / ".result/test-logs"))
     log_root.mkdir(parents=True, exist_ok=True)
     logs = Path(tempfile.mkdtemp(prefix="electron-linux-release-channels-", dir=log_root))
-    cases = (clean_recipe_and_closures, rejects_old_dev_selection, rejects_unwritten_override,
+    cases = (clean_recipe_and_closures, background_helper_follows_channel, rejects_old_dev_selection,
+             rejects_unwritten_override, release_platform_source_is_local, release_lock_path_is_canonical,
+             release_staging_runs_before_webui_embed,
              rejects_dirty_tree, rejects_missing_revision, rejects_dirty_platform, rejects_wrong_platform_nar,
              rejects_invalid_channel)
+    # Arguments select cases by name, for a focused local run.
+    if sys.argv[1:]:
+        unknown = set(sys.argv[1:]) - {case.__name__ for case in cases}
+        if unknown:
+            print(f"Unknown cases: {sorted(unknown)}")
+            return 2
+        cases = tuple(case for case in cases if case.__name__ in sys.argv[1:])
     with tempfile.TemporaryDirectory(prefix="bpp-linux-channels-") as temporary:
         try:
             with (logs / "setup.log").open("w") as log:

@@ -141,8 +141,8 @@ impl SelectionReason {
 }
 
 /// The selection and switching settings of the proxy host's configuration
-/// file (`serve-remote --credentials-config`): `[credentials.selection]`
-/// and `[credentials.switching]`.
+/// file (`serve-remote --credentials-config`): `[credentials.selection]`,
+/// `[credentials.switching]` and `[credentials.interventions]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SelectionSettings {
     /// `max-concurrent-per-account` (at least 1).
@@ -152,6 +152,46 @@ pub struct SelectionSettings {
     /// `auth-failure-persists-for` and `auth-failure-min-count`: when `401`s
     /// mark an account unhealthy (decision Q95).
     pub health: HealthSettings,
+    /// `[credentials.interventions]`, the keys the proxy host reads.
+    pub interventions: InterventionSettings,
+}
+
+/// The remote proxy host's `[credentials.interventions]`
+/// (`specs/3rd-Party-Agents/Credential-Switching.md` § Configuration flags
+/// (ACS-M2)). The default is today's behaviour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InterventionSettings {
+    /// `substitution = "recorded"`: substitute only for an agent version
+    /// whose strategy row records an intervention.
+    pub substitution_recorded_only: bool,
+    /// `borrowed-logins`: OpenCode and Goose sessions may be served by held
+    /// Codex and grok logins.
+    pub borrowed_logins: bool,
+    /// `answer-auth`: the proxy answers the agent's auth requests, so the
+    /// accounts that need them are served.
+    pub answer_auth: bool,
+}
+
+impl InterventionSettings {
+    /// What an unreadable configuration file, or a malformed table, is read
+    /// as: recorded substitution only, no borrowed logins, no auth answers.
+    pub fn strictest() -> Self {
+        Self {
+            substitution_recorded_only: true,
+            borrowed_logins: false,
+            answer_auth: false,
+        }
+    }
+}
+
+impl Default for InterventionSettings {
+    fn default() -> Self {
+        Self {
+            substitution_recorded_only: false,
+            borrowed_logins: true,
+            answer_auth: true,
+        }
+    }
 }
 
 impl Default for SelectionSettings {
@@ -160,6 +200,7 @@ impl Default for SelectionSettings {
             max_concurrent_per_account: PolicyWeights::default().max_concurrent_per_account,
             wait_out_up_to: crate::rate_limit_wait::DEFAULT_WAIT_OUT_SESSION_LIMIT_UP_TO,
             health: HealthSettings::default(),
+            interventions: InterventionSettings::default(),
         }
     }
 }
@@ -202,6 +243,32 @@ impl SelectionSettings {
                 ),
             }
         }
+        if let Some(value) = table("interventions") {
+            match value.try_into::<ah_credentials::config::CredentialInterventionsConfig>() {
+                Ok(interventions) => {
+                    let defaults = InterventionSettings::default();
+                    settings.interventions = InterventionSettings {
+                        substitution_recorded_only: interventions.substitution
+                            == Some(ah_credentials::config::SubstitutionPolicy::Recorded),
+                        borrowed_logins: interventions
+                            .borrowed_logins
+                            .unwrap_or(defaults.borrowed_logins),
+                        answer_auth: interventions.answer_auth.unwrap_or(defaults.answer_auth),
+                    };
+                }
+                // Fail closed: an operator who wrote the table meant to
+                // restrict something, and a misspelling must not read as
+                // "restrict nothing".
+                Err(_) => {
+                    tracing::warn!(
+                        "[credentials.interventions] of the proxy host's configuration is \
+                         invalid; substituting for recorded versions only, without borrowed \
+                         logins or auth answers"
+                    );
+                    settings.interventions = InterventionSettings::strictest();
+                }
+            }
+        }
         settings
     }
 
@@ -220,9 +287,14 @@ impl SelectionSettings {
                 tracing::warn!(
                     path = %path.display(),
                     "cannot read the proxy host's configuration; using the default selection \
-                     settings"
+                     settings, and the strictest [credentials.interventions]"
                 );
-                Self::default()
+                // A half-written edit must not lift a restriction the file
+                // was meant to keep (open tunnels read these per request).
+                Self {
+                    interventions: InterventionSettings::strictest(),
+                    ..Self::default()
+                }
             }
         }
     }
@@ -778,6 +850,47 @@ mod tests {
         );
     }
 
+    /// The fleet's mix of 2026-11-04 (issue
+    /// `2026-11-04-a-launch-with-every-account-at-its-limit-hangs-blank-and-never-says-why`)
+    /// on the proxy host: two accounts the limit book or the custodian's view
+    /// holds as limited (full), an account at 2 % of its week read hours ago
+    /// (stale: unknown) and one with no data. A capture session never ranks a
+    /// full account ahead of an unknown one: not when the unknown accounts
+    /// are at the per-account cap, not when their access token's recorded
+    /// expiry has passed (both hard exclusions of the scored policy), and not
+    /// when the full accounts are the less loaded.
+    #[test]
+    fn a_full_account_never_ranks_ahead_of_a_stale_or_unobserved_one() {
+        let mut fixture = Fixture::new(&["full-soon", "full-late", "stale-2pct", "no-data"], 2);
+        fixture.limited.extend(["full-soon".to_string(), "full-late".to_string()]);
+        let first_two = |fixture: &Fixture| {
+            let order = candidate_order(&fixture.inputs(None, None)).expect("order");
+            let mut first: Vec<String> = order.iter().take(2).map(|(n, _)| n.clone()).collect();
+            first.sort();
+            (first, order)
+        };
+        let unknown = vec!["no-data".to_string(), "stale-2pct".to_string()];
+
+        let (first, order) = first_two(&fixture);
+        assert_eq!(first, unknown, "{order:?}");
+
+        // The unknown accounts at the cap, the full ones idle.
+        fixture.live.insert("stale-2pct".into(), 3);
+        fixture.live.insert("no-data".into(), 2);
+        let (first, order) = first_two(&fixture);
+        assert_eq!(first, unknown, "at the cap: {order:?}");
+
+        // Their recorded access-token expiry passed (unused for hours).
+        fixture.live.clear();
+        for account in &mut fixture.accounts {
+            if !account.name.starts_with("full-") {
+                account.telemetry.expires_at = Some(now() - chrono::Duration::hours(1));
+            }
+        }
+        let (first, order) = first_two(&fixture);
+        assert_eq!(first, unknown, "past the recorded expiry: {order:?}");
+    }
+
     #[test]
     fn the_policy_filters_before_everything_and_ranks_preferred_first() {
         let fixture = Fixture::new(&["a", "b", "c"], 2);
@@ -875,6 +988,46 @@ mod tests {
             "every account of a large fleet is tried"
         );
         assert_eq!(replay_bound(usize::MAX), u32::MAX);
+    }
+
+    /// ACS-M2: `[credentials.interventions]` is read; unset keys keep
+    /// today's behaviour, and a malformed table restricts everything rather
+    /// than nothing.
+    #[test]
+    fn settings_read_the_intervention_flags_and_fail_closed() {
+        let read = |text: &str| {
+            SelectionSettings::from_document(&toml::from_str(text).expect("toml")).interventions
+        };
+        assert_eq!(read(""), InterventionSettings::default());
+        assert_eq!(
+            read("[credentials.interventions]\ncloaking = \"off\"\n"),
+            InterventionSettings::default(),
+            "the device's keys change nothing here"
+        );
+        assert_eq!(
+            read(
+                "[credentials.interventions]\nsubstitution = \"recorded\"\n\
+                 borrowed-logins = false\nanswer-auth = false\n"
+            ),
+            InterventionSettings {
+                substitution_recorded_only: true,
+                borrowed_logins: false,
+                answer_auth: false,
+            }
+        );
+        assert_eq!(
+            read("[credentials.interventions]\nsubstitution = \"unrestricted\"\n"),
+            InterventionSettings::default()
+        );
+        let strict = InterventionSettings::strictest();
+        assert_eq!(
+            read("[credentials.interventions]\nsubstitution = \"recordd\"\n"),
+            strict
+        );
+        assert_eq!(
+            read("[credentials.interventions]\nborowed-logins = false\n"),
+            strict
+        );
     }
 
     #[test]

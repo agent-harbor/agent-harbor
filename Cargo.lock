@@ -871,6 +871,7 @@ name = "ah-agent-activity"
 version = "0.6.16"
 dependencies = [
  "ah-credentials",
+ "ah-scenario-format",
  "regex",
  "serde",
  "serde_json",
@@ -1018,6 +1019,7 @@ dependencies = [
 name = "ah-analytics"
 version = "0.6.16"
 dependencies = [
+ "ah-badge-attribution",
  "ah-command-trace-server",
  "ah-domain-types",
  "ah-hang-diag",
@@ -1027,6 +1029,7 @@ dependencies = [
  "llm-api-proxy",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 1.0.69",
 ]
 
@@ -1173,6 +1176,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-badge-attribution"
+version = "0.6.16"
+dependencies = [
+ "ah-rest-api-contract",
+ "chrono",
+ "regex",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "ah-billing"
 version = "0.0.1"
 dependencies = [
@@ -1297,6 +1313,7 @@ dependencies = [
  "ah-account-limits-hub",
  "ah-acp-bridge",
  "ah-activation-store",
+ "ah-agent-activity",
  "ah-agents",
  "ah-ampa-ui-adapter-sdk",
  "ah-analytics",
@@ -1304,6 +1321,7 @@ dependencies = [
  "ah-automation-pacing",
  "ah-automation-sessions",
  "ah-background-proc",
+ "ah-badge-attribution",
  "ah-bot-manager",
  "ah-breakage-report",
  "ah-browser-detect",
@@ -1345,6 +1363,7 @@ dependencies = [
  "ah-key-custody",
  "ah-lib-loader",
  "ah-llm-cost",
+ "ah-llm-traffic",
  "ah-local-db",
  "ah-logging",
  "ah-m15-substrate",
@@ -1356,6 +1375,7 @@ dependencies = [
  "ah-mux-core",
  "ah-native-root",
  "ah-notification-routing",
+ "ah-org-context",
  "ah-passthrough-protocol",
  "ah-platform-api",
  "ah-plugin-host",
@@ -1514,6 +1534,7 @@ dependencies = [
  "unicode-width 0.2.0",
  "ureq 2.12.1",
  "url",
+ "urlencoding",
  "uuid",
  "vt100",
  "wait-timeout",
@@ -1700,6 +1721,7 @@ name = "ah-command-trace-server"
 version = "0.6.16"
 dependencies = [
  "ah-background-proc",
+ "ah-badge-attribution",
  "ah-cmdtrace-allowlist",
  "ah-command-trace-proto",
  "ah-hang-diag",
@@ -1843,6 +1865,7 @@ dependencies = [
  "ah-repo",
  "ah-rest-api-contract",
  "ah-rest-client",
+ "ah-vault",
  "ah-workflows",
  "anyhow",
  "async-stream",
@@ -2671,6 +2694,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-inbox"
+version = "0.6.16"
+dependencies = [
+ "ah-domain-types",
+ "ah-llm-cost",
+ "chrono",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ah-ipc"
 version = "0.6.16"
 dependencies = [
@@ -2734,6 +2768,18 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "toml 0.8.2",
+]
+
+[[package]]
+name = "ah-llm-traffic"
+version = "0.6.16"
+dependencies = [
+ "ah-credentials",
+ "ah-rest-api-contract",
+ "chrono",
+ "serde",
+ "serde_json",
+ "utoipa",
 ]
 
 [[package]]
@@ -3122,8 +3168,12 @@ name = "ah-org-context"
 version = "0.6.16"
 dependencies = [
  "ah-config-types",
+ "ah-domain-types",
+ "ah-extensions",
+ "ah-lib-loader",
  "ah-rest-api-contract",
  "serde",
+ "serde_json",
  "thiserror 1.0.69",
  "toml 0.8.2",
 ]
@@ -3532,6 +3582,7 @@ dependencies = [
  "ci-skip-tracker",
  "thiserror 1.0.69",
  "tracing",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -3631,11 +3682,14 @@ dependencies = [
  "ah-account-limits",
  "ah-account-limits-hub",
  "ah-acp-bridge",
+ "ah-agent-activity",
  "ah-agents",
  "ah-ampa-manifest",
  "ah-ampa-placement",
  "ah-analytics",
  "ah-auth",
+ "ah-authenticator",
+ "ah-badge-attribution",
  "ah-bot-manager",
  "ah-breakage-report",
  "ah-cli",
@@ -3661,9 +3715,11 @@ dependencies = [
  "ah-fs-snapshots-daemon",
  "ah-fs-snapshots-traits",
  "ah-history-adapters",
+ "ah-inbox",
  "ah-ipc",
  "ah-lib-loader",
  "ah-llm-cost",
+ "ah-llm-traffic",
  "ah-local-db",
  "ah-logging",
  "ah-manager-agent",
@@ -3711,6 +3767,7 @@ dependencies = [
  "cfdkim",
  "chrono",
  "ci-skip-tracker",
+ "ciborium",
  "clap",
  "config-core",
  "dashmap 6.2.1",
@@ -4063,6 +4120,7 @@ dependencies = [
 name = "ah-server"
 version = "0.6.16"
 dependencies = [
+ "ah-activation-store",
  "ah-config-types",
  "ah-connectivity",
  "ah-core",
@@ -4071,12 +4129,14 @@ dependencies = [
  "ah-ipc",
  "ah-local-db",
  "ah-passthrough-protocol",
+ "ah-proc-contain",
  "ah-proc-inspect",
  "ah-recorder",
  "ah-rest-api-contract",
  "ah-rest-client",
  "ah-rest-server",
  "ah-server",
+ "ah-test-process-tree",
  "ah-vault-sync-client",
  "anyhow",
  "async-trait",
@@ -4132,6 +4192,7 @@ dependencies = [
 name = "ah-snapshot-service"
 version = "0.6.16"
 dependencies = [
+ "ah-domain-types",
  "ah-fs-snapshots",
  "ah-local-db",
  "ah-recorder",
@@ -4318,6 +4379,7 @@ dependencies = [
  "ah-account-limits-hub",
  "ah-acp-bridge",
  "ah-activation-store",
+ "ah-agent-activity",
  "ah-agents",
  "ah-analytics",
  "ah-client-api",
@@ -4332,6 +4394,7 @@ dependencies = [
  "ah-hang-diag",
  "ah-ipc",
  "ah-llm-cost",
+ "ah-llm-traffic",
  "ah-local-db",
  "ah-logging",
  "ah-mux",
@@ -4349,6 +4412,7 @@ dependencies = [
  "ah-scenario-format",
  "ah-server",
  "ah-sudo-broker",
+ "ah-test-process-tree",
  "ah-test-scenarios",
  "ah-tui-multiplexer",
  "ah-workflows",
@@ -4408,6 +4472,7 @@ dependencies = [
  "unicode-segmentation",
  "unicode-width 0.2.0",
  "url",
+ "urlencoding",
  "uuid",
  "vt100",
  "which 7.0.3",
@@ -4606,7 +4671,9 @@ dependencies = [
 name = "ah-vm-recipe"
 version = "0.6.16"
 dependencies = [
+ "ah-proc-contain",
  "ah-source-snapshot",
+ "ah-test-process-tree",
  "ah-vm",
  "anyhow",
  "chrono",

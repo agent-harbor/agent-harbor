@@ -117,6 +117,46 @@ impl AutonomyCurve {
         raw.clamp(0.0, 1.0)
     }
 
+    /// The first whole millisecond of elapsed time at which [`bias_at`]
+    /// reaches `bias`: the delay of the elapsed-time evaluation for a Manager
+    /// that acts at that bias (`decision::timing`). `None` when the curve never
+    /// reaches it, including for a non-finite bias or curve, or a time beyond
+    /// `Duration`'s range.
+    ///
+    /// [`bias_at`]: Self::bias_at
+    pub fn time_to_reach(&self, bias: f64) -> Option<Duration> {
+        if !(bias.is_finite() && self.initial.is_finite() && self.plateau.is_finite()) {
+            return None;
+        }
+        let initial = self.initial.clamp(0.0, 1.0);
+        let plateau = self.plateau.clamp(0.0, 1.0);
+        if initial >= bias {
+            return Some(Duration::ZERO);
+        }
+        if plateau < bias {
+            return None;
+        }
+        // On the ramp: initial + (plateau - initial) * t = bias, with t in
+        // (0, 1], so the product cannot overflow the ramp.
+        let on_ramp = if self.ramp.is_zero() {
+            Duration::ZERO
+        } else {
+            self.ramp.mul_f64((bias - initial) / (plateau - initial))
+        };
+        // `bias_at` holds `initial` through the end of the defer window, and
+        // the closed form rounds: start at the whole millisecond at or below
+        // it and step to the first one that has reached the bias (a step or
+        // two at most).
+        let mut ms = u64::try_from(self.defer_for.checked_add(on_ramp)?.as_millis()).ok()?;
+        for _ in 0..8 {
+            if self.bias_at_ms(ms) >= bias {
+                return Some(Duration::from_millis(ms));
+            }
+            ms = ms.checked_add(1)?;
+        }
+        None
+    }
+
     /// The effective bias for `elapsed_ms` milliseconds of elapsed time (the
     /// wire form the per-request decision state carries).
     pub fn bias_at_ms(&self, elapsed_ms: u64) -> f64 {

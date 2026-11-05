@@ -112,13 +112,23 @@ try:
         if line.startswith('{') and 'session_id' in line
     )
     deadline = time.monotonic() + 60
+    pid_lines = []
     while time.monotonic() < deadline:
         if (root / 'pids').exists():
-            pids = [int(line.split()[0]) for line in (root / 'pids').read_text().splitlines()]
+            pid_lines = (root / 'pids').read_text().splitlines()
+            pids = [int(line.split()[0]) for line in pid_lines]
         if len(pids) == 3:
             break
         time.sleep(0.02)
-    assert len(pids) == 3, 'agent did not start'
+    # Say which of the three is missing, not just that one is. The caller
+    # cannot read this fixture's retained artifacts -- they sit under
+    # CARGO_TARGET_TMPDIR on the runner, which CI does not upload -- so a bare
+    # 'agent did not start' is all a CI failure ever showed. Run 41886276407
+    # spent its whole 60 s here and reported exactly that.
+    assert len(pids) == 3, (
+        'agent did not start: after %.0fs the pids file holds %d of 3 entries %r'
+        % (60.0, len(pids), pid_lines)
+    )
     assert all(alive(pid) for pid in pids), 'fixture exited before stop'
     print('fixture', pids, flush=True)
     result = subprocess.run(

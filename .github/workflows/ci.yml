@@ -185,17 +185,29 @@ jobs:
       - name: Verify CI collects Nix garbage only when short of space
         run: just test-ci-reclaim-nix-store
 
+      - name: Verify Electron release builds carry every preload and renderer
+        run: just test-electron-build-outputs --contract-only
+
+      - name: Verify release builds hold a GC root until their outputs are copied
+        run: just test-nix-gc-roots
+
       - name: Verify Windows builds compile ggml for a portable CPU
         run: just test-windows-ggml-portable
 
       - name: Verify private submodule checkouts
         run: just test-private-submodule-checkout-contract
 
+      - name: Verify workflows pass repro no `..` paths
+        run: just test-workflow-reprobuild-paths-contract
+
       - name: Verify release publisher least privilege
         run: just test-publish-release-workflow-contract
 
       - name: Verify release builds check release-ref ancestry
         run: just test-release-channel-ancestry-contract
+
+      - name: Verify the arm64 release Yarn diagnostic is failure-only
+        run: just test-arm64-yarn-failure-diagnostics-contract
 
       - name: Verify the migration promotion gate
         run: just test-migration-promotion-gate-contract
@@ -270,8 +282,17 @@ jobs:
       - name: Check Cargo.lock satisfies --locked
         run: just check-cargo-lock
 
+      # The pre-commit `clippy` hook lints only the packages a commit touches
+      # (scripts/hooks/clippy-scope.py). CI lints the whole workspace with the
+      # pre-push `clippy-workspace` hook instead, so the general pass skips the
+      # scoped one rather than running clippy twice with two feature
+      # unifications. The scoped hook's own tests run in the general pass
+      # (`verify-clippy-scope`).
       - name: Run Lint
-        run: yarn && prek run --all-files
+        run: >-
+          yarn &&
+          SKIP=clippy prek run --all-files &&
+          prek run --all-files --hook-stage pre-push clippy-workspace
 
       # Binary size tracking - build release binaries and track sizes over time
       - name: Build release binaries
@@ -1737,7 +1758,7 @@ jobs:
       # Same step and same measured 21.3 min of uncached preparation as
       # `test-rust-windows`; 50 stays inside this job's 120 min budget.
       - name: Set up the Reprobuild dev environment
-        timeout-minutes: 50
+        timeout-minutes: 75
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: reprobuild
@@ -2024,15 +2045,26 @@ jobs:
       # the issue file). That leaves ~9 min, in which the witness `repro exec`
       # writes 0 bytes to stdout and does not return.
       #
-      # 60 min keeps the cap well inside the 240 min job budget while giving
-      # the witness a real window, so the step reports the witness's verdict
-      # rather than the clock. See
+      # Run 41657925477 measured the rest of it. Shard 3/3 *passed this step*
+      # in 51.4 min -- the first time it has ever passed -- and went five
+      # steps further than any Windows shard had before (the pinned-CLI check,
+      # sibling junctions and JS dependencies all succeeded) until the matrix
+      # cancelled it because its siblings had failed. So the step divides into
+      # ~22 min of uncached preparation (`ready in 1344.4s` there) plus ~29
+      # min of witness, and 30 never had room for either half.
+      #
+      # Shards 1/3 and 2/3 stopped at 60.1 min in that same run: two shards
+      # racing each other need more than the ~51 min the one that ran with
+      # less contention took. 90 min covers that and still leaves 150 of the
+      # 240 min job budget for the tests themselves. The point is unchanged --
+      # the step should report the witness's verdict rather than the clock --
+      # and 3/3 shows that it can. See
       # issues/2026-10-10-windows-ci-test-shards-never-reach-their-test-step.org,
       # which also records the second, independent blocker this run surfaced:
       # Strawberry Perl is absent, so the build fails in openssl-sys once it
       # reaches ah-local-db.
       - name: Set up the Reprobuild dev environment
-        timeout-minutes: 60
+        timeout-minutes: 90
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: reprobuild
@@ -2250,9 +2282,91 @@ jobs:
         shell: bash
         run: dev-exec yarn install --immutable
 
+      # Measured across the 25 most recent `ci.yml` runs: this step has NEVER
+      # completed on a Windows shard. It was reached ten times and cancelled
+      # every one of them, at 24.2, 36.2, 39.5, 55.2, 98.1, 98.4, 111.9, 122.6,
+      # 134.3 and 135.4 minutes; every other occurrence reports `skipped`,
+      # because a step ahead of it had already failed. Standing where it does --
+      # before the Cargo cache, the test-binary build and the tests themselves
+      # -- it consumed whatever was left of the job and the 240-minute cap
+      # killed the shard. That is the whole reason the Windows gate has never
+      # run a Rust test, and it is not a test failure.
+      #
+      # The cause is not the size of the download. `repro.nim` points
+      # PLAYWRIGHT_BROWSERS_PATH under the worktree
+      # (`.repro/playwright-browsers`) on the stated premise that a browser set
+      # is "cheap to re-fetch", while `scripts/run-test-suite.sh` pins its six
+      # sibling caches -- npm, yarn, pip, uv, go, the repro store -- to the
+      # PERSISTENT `%LOCALAPPDATA%`. That file's own Playwright pin never fires:
+      # `_pin_tool_dir` exports only when the variable is unset, and repro.nim
+      # has already set it. CI checks out fresh, so a worktree-local cache
+      # starts from zero on every run, on a host whose link makes that cost
+      # tens of minutes. The premise is what the measurements refute. Moving
+      # that path is a dev-env decision -- repro.nim's env applies on every
+      # platform, and the `reprobuild` pin available here cannot validate a
+      # change to it -- so it is handed over rather than guessed at, and this
+      # job carries its own cache instead.
+      # Restore and save are SPLIT deliberately. A single `actions/cache` step
+      # saves whenever its key missed, including when the install below is cut
+      # off by its timeout -- which would store a half-downloaded browser
+      # directory under the `yarn.lock` key, and every later run would restore
+      # that and skip the save, turning a slow step into a permanently broken
+      # one. The save therefore runs only when the install reports success.
+      - name: Restore cached Playwright browsers
+        id: playwright-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .repro/playwright-browsers
+          key: playwright-windows-v1-${{ runner.arch }}-${{ hashFiles('yarn.lock') }}
+          restore-keys: |
+            playwright-windows-v1-${{ runner.arch }}-
+
+      # Two guards, so a slow fetch can no longer cost the gate:
+      #   - `timeout-minutes` bounds the step far inside the job cap. 45 is
+      #     above four of the ten observed durations, so a fetch that is merely
+      #     slow still populates the cache above and every later run restores
+      #     it; a fetch that is pathological is cut off while the shard still
+      #     has hours of budget.
+      #   - `continue-on-error` lets the shard proceed when it does not finish.
+      #     The one test that needs a real browser,
+      #     `browser-credentials-migration`'s `e2e_migration`, is already built
+      #     for that: `require_playwright_browser!` falls through to
+      #     `skip_void!`, which calls `record_skipped_test`, so the browser's
+      #     absence is reported as a tracked skip naming it rather than as a
+      #     passing test. One recorded skip is worth incomparably more than a
+      #     shard that dies in setup, which is what this step has produced on
+      #     every run so far.
+      # 45 was chosen to be above four of the ten observed durations, so a
+      # merely-slow fetch would still populate the cache above. Two runs that
+      # reached this step (41980483455, 42014450537) then timed out at exactly
+      # 45.1 min, leaving the browsers absent and `e2e_migration` recording its
+      # tracked skip -- so those 45 minutes bought no coverage at all, twice.
+      #
+      # They are not free: the job cap is 240 min and the rest of it goes
+      # 45.6 setup + 27.9 JS deps + a cold `Build test binaries`, which is the
+      # step that has to fit. Spending 45 min on a fetch that has never once
+      # finished is spending the budget the tests need.
+      #
+      # 12 is enough for the cache above to RESTORE and this to confirm the
+      # browsers are present (then it exits in seconds), and short enough that
+      # a cold miss costs a quarter of what it did. It does not fix the
+      # bootstrap -- a cold fetch still cannot finish, so the cache stays empty
+      # and the skip stays recorded -- and the issue file states the question
+      # that does: whether Windows should have browser coverage at all, in a
+      # job with the budget to fetch a browser set once and save it.
       - name: Install Playwright browsers
+        id: playwright-install
         shell: bash
+        timeout-minutes: 12
+        continue-on-error: true
         run: dev-exec node ./node_modules/playwright/cli.js install chromium firefox
+
+      - name: Save cached Playwright browsers
+        if: steps.playwright-install.outcome == 'success' && steps.playwright-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .repro/playwright-browsers
+          key: playwright-windows-v1-${{ runner.arch }}-${{ hashFiles('yarn.lock') }}
 
       - name: Cache Cargo build artifacts
         uses: actions/cache@v4
@@ -2263,7 +2377,23 @@ jobs:
             ~\.cargo\git\db
             ~\.cargo\git\checkouts
             target
-          key: cargo-windows-v3-${{ runner.arch }}-${{ hashFiles('**/Cargo.lock') }}
+          # `hashFiles('**/Cargo.lock')` fails here, and fails the whole job with
+          # "The template is not valid ... couldn't finish within 120 seconds".
+          # The `**` walks the entire worktree, which by this point holds
+          # `node_modules` (yarn install runs just above it) and `target`
+          # -- over 177,000 files between them -- on a filesystem where that
+          # traversal does not finish inside GitHub's 120 s cap for hashFiles.
+          # It was invisible for a month because `Install Playwright browsers`
+          # always consumed the job before this step was reached; run
+          # 41980483455 is the first that got here.
+          #
+          # Naming the lock files removes the traversal, and is also more
+          # correct: `**` additionally matched `PoC/voice-mode/*/Cargo.lock`
+          # and a test fixture's lock under `crates/cargo-test-catalog`, none
+          # of which this cache's contents depend on, so unrelated edits to
+          # them churned the key. The `v3` prefix and its `restore-keys` are
+          # kept so an existing cache still restores by prefix.
+          key: cargo-windows-v3-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'platform/Cargo.lock') }}
           restore-keys: |
             cargo-windows-v3-${{ runner.arch }}-
 
@@ -2668,9 +2798,11 @@ jobs:
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
-      # The unified packages include the Electron app. Match the release
-      # workflow's prerequisite order so this job validates a hermetic package
-      # build instead of relying on stale runner output.
+      # The unified packages include the Electron app. Build the WebUI embed
+      # and the Electron app here so this job validates a hermetic package
+      # build instead of relying on stale runner output. Unlike release.yml's
+      # build-linux, this dev-channel job may embed first: only the
+      # release-channel outputs refuse the tree the embed's `git add` dirties.
       - name: Build WebUI CSR assets for embedding
         run: just build-webui-csr-embed
 

@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M3 Claude Code status-line source (agent-reported warmth outranking capture, fed into crates/ah-rest-server/src/cache_warmth.rs); then M4 selector over CacheWarmthTracker::estimate (stake) and cacheWarmth; M2 leftovers in its Outstanding Tasks (no model/effort/tool-set change events fed to the estimate, Claude capture reports 127.0.0.1 as provider host, cross-process plan-state changes picked up at the next request, tracker sessions never evicted and the first list's sequential history loads); M1 and M0 leftovers in their Outstanding Tasks
-  :last_updated: 2026-10-24
-  :current_milestone: M3
-  :executive_summary: M0 done: user-set session priority on every surface. M1 done: surface catalog and the pure ah_llm_cost::warmth estimate. M2 done: the REST server keeps every session's estimate (cacheWarmth on list/detail, cache_warmth SSE with timed expiring/cold, injectable clock, activity-only fallback with a 60 s catalog margin, persisted learned samples, no stake on the wire); the executor's passthrough recorder now forwards captured requests. Deviations: one wake-up at the next transition, separate SSE event type, one-turn e2e. Next: M3 status line.
+  :next_steps: M7 TUI parity; M3 Claude Code status-line source. M6 is blocked only on a Manager scheduler that fires evaluations at a computed time (issues/2026-11-05-manager-has-no-evaluation-scheduler.org, a design decision for specs/Manager-Agent.md). With hub-session-identity: an end cause on direct-session registrations so the inbox can drop sessions of crashed hosts (issues/2026-11-05-the-hub-inbox-offers-sessions-of-crashed-hosts-as-waiting-for-the-user.org), and the fleet inputs for warmth on the hub. M4/M5 leftovers in their Outstanding Tasks; M0-M2 leftovers in theirs
+  :last_updated: 2026-11-05
+  :current_milestone: M7
+  :executive_summary: M0 done: user-set session priority. M1 done: surface catalog and warmth function. M2 done: server-side warmth estimate. M4 done: the ah-inbox selector (boosts, reach margin, explanations without money), GET /api/v1/inbox from a server-side wait fold, SessionCacheExpiring, the inbox.* keys, ah inbox list. M5 done: Prev / Next and the bell's list replace the Input Required Modal; priority and warmth chips, live explanation strip with priority keys on the task page; card chips; "Inbox order" sort. M6 landed except firing: --auto-answer-timing on every surface, the deadline schedule and fire margin, the deadline evaluation that never steers a held question, {{CACHE_DEADLINE}} in the Manager prompt. Next: M7, M3.
   :END:
 
 * Introduction
@@ -801,40 +801,105 @@
 
 ** M4: Next-item selector
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0 M2
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] A selector crate (ah-inbox) implementing the order in Inbox-Prioritization.md: effective priority with one-level boosts (cache warm with stake at or above inbox.boost-threshold; recent within inbox.recency-window), never to urgent; boosted items by earliest deadline; stopped before async feedback; larger stake; oldest.
-    - [ ] Reach margin (auto: 60 s for lifetimes of 10 minutes or less, 3 minutes above); an item past it is expiring and loses its cache boost.
-    - [ ] An explanation line per item, without money.
-    - [ ] GET /api/v1/inbox serving the ordered items with priority, boost reasons, deadlines and explanations, so the WebUI and the TUI render one order; OpenAPI updated.
-    - [ ] SessionCacheExpiring raised through notification routing when inbox.notify-before is set.
-    - [ ] Configuration keys inbox.cache-boost, inbox.boost-threshold, inbox.local-boost-threshold, inbox.recency-window, inbox.reach-margin and inbox.notify-before, documented in Configuration.md and the inventory.
+    - [x] A selector crate (ah-inbox) implementing the order in Inbox-Prioritization.md: effective priority with one-level boosts (cache warm with stake at or above inbox.boost-threshold; recent within inbox.recency-window), never to urgent; boosted items by earliest deadline; stopped before async feedback; larger stake; oldest.
+    - [x] Reach margin (auto: 60 s for lifetimes of 10 minutes or less, 3 minutes above); an item past it is expiring and loses its cache boost.
+    - [x] An explanation line per item, without money.
+    - [x] GET /api/v1/inbox serving the ordered items with priority, boost reasons, deadlines and explanations, so the WebUI and the TUI render one order; OpenAPI updated.
+    - [x] SessionCacheExpiring raised through notification routing when inbox.notify-before is set.
+    - [x] Configuration keys inbox.cache-boost, inbox.boost-threshold, inbox.local-boost-threshold, inbox.recency-window, inbox.reach-margin and inbox.notify-before, documented in Configuration.md and the inventory.
 
 *** Verification
     - test_name: test_selector_order_rules
-      description: Unit, crates/ah-inbox. Table-driven over mixed priority, warmth, stop time and item kind; asserts the full order and each item's boost reasons.
-      status: pending
-      falsifying_mutation: Letting a boost reach urgent, or ordering boosted items by age instead of deadline, fails the test
+      file: crates/ah-inbox/src/selector_tests.rs
+      description: Unit, crates/ah-inbox. Table-driven over mixed priority, warmth, stop time and item kind (14 items, every level and kind; warm / expiring / cold / neutral / unknown / none; stakes above and below the threshold); asserts the full order, each item's effective level and boost reasons, the boost deadlines (the later of two reasons) and that the order does not depend on the input order.
+      status: passing 2026-11-05
+      falsifying_mutation: Letting a boost reach urgent (a high to urgent arm) fails it and test_selector_explanation_lines; ordering boosted items by age instead of deadline fails it (both applied 2026-11-04: red; reverted)
+    - test_name: test_selector_explanation_lines
+      file: crates/ah-inbox/src/selector_tests.rs
+      description: Unit. Each line of the order table, a learned estimate ("cache likely warm"), a lifetime over an hour (h:mm:ss), a neutral surface and a just-stopped item.
+      status: passing 2026-11-05
     - test_name: test_selector_reach_margin_drops_cache_boost
-      description: A warm item one second inside the reach margin is expiring and unboosted; the same item one second outside it is boosted; a recent item keeps its recency boost either way.
-      status: pending
+      file: crates/ah-inbox/src/selector_tests.rs
+      description: A warm item one second inside the reach margin is expiring and unboosted; the same item one second outside it is boosted; a recent item keeps its recency boost either way. For both automatic margins (1 and 60 minute lifetimes), a fixed margin, and past the deadline (cold).
+      status: passing 2026-11-05
     - test_name: test_selector_neutral_surface_gets_recency_but_no_cache_boost
-      description: A just-stopped session on a request-billed surface is boosted for recency, and after the window ends is ordered by priority and age alone.
-      status: pending
+      file: crates/ah-inbox/src/selector_tests.rs
+      description: A just-stopped session on a request-billed surface is boosted for recency, and after the window ends is ordered by priority and age alone; with the window off nothing is boosted for recency, with inbox.cache-boost off a warm cache earns nothing.
+      status: passing 2026-11-05
+    - test_name: test_selector_local_inference_threshold_is_prefill_time
+      file: crates/ah-inbox/src/selector_tests.rs
+      description: Local inference is gated by prefill time; a capacity surface's open-ended boost sorts after timed ones.
+      status: passing 2026-11-05
     - test_name: test_selector_explanations_contain_no_money
-      description: Over every case of the order table, no explanation line contains a currency symbol, "cost", "saved" or "price".
-      status: pending
+      file: crates/ah-inbox/src/selector_tests.rs
+      description: Over every case of the order table at five times, and the neutral and learned cases, no explanation line contains a currency symbol, "cost", "saved", "price", "token", "stake" or a stake's figure (more than 70 lines, asserted).
+      status: passing 2026-11-05
+    - test_name: test_selector_next_change_is_the_earliest_timed_transition
+      file: crates/ah-inbox/src/selector_tests.rs
+      description: next_change is the earliest boost end, warm-to-expiring instant (deadline - margin + 1 ms) or deadline; none when nothing is timed.
+      status: passing 2026-11-05
+    - test_name: test_wait_fold_parks_and_releases
+      file: crates/ah-rest-server/src/inbox_tests.rs
+      description: Unit, ah-rest-server. Parks (ended turn, question in either order and out of time order, pending-question refinement, login) and releases (resume, final statuses; not running, not stopped: inbox-on-stop); a second wait is a new item; replaying the last events is idempotent.
+      status: passing 2026-11-05
+    - test_name: test_inbox_tracker_hydrates_then_follows_live_events
+      file: crates/ah-rest-server/src/inbox_tests.rs
+      description: Unit. An unwired tracker folds each read's history; a wired one keeps nothing before its first read, buffers a resume that races its history load and applies it after, then follows live events without reloading.
+      status: passing 2026-11-05
+    - test_name: test_inbox_settings_resolve_from_config
+      file: crates/ah-rest-server/src/inbox_tests.rs
+      description: Unit. Defaults, every key, auto / off keywords, and a malformed value of each duration key refused naming its key.
+      status: passing 2026-11-05
     - test_name: e2e_rest_inbox_orders_sessions
-      description: Crate integration, crates/ah-rest-server/tests/inbox_order_rest.rs (new), real server and database. Sessions of mixed priority, warmth and stop time come back from GET /api/v1/inbox in the specified order with explanations; advancing the clock past a deadline reorders them.
-      status: pending
+      file: crates/ah-rest-server/tests/inbox_order_rest.rs
+      description: Crate integration (new), real server and database (RestHarness), events pushed through the session store as recorders report them. Nine sessions: six waiting of mixed priority, warmth (a captured 5-minute cache write) and stop time, a question, and three not waiting (working, resumed, completed). GET /api/v1/inbox serves the six in the specified order with positions, kind, effectivePriority, boost reasons and deadline, explanations, enteredAt, question and cacheWarmth, and no stake / cost / price key anywhere; the warmth clock moved 10 minutes reorders them (the warm session cold, first among normals by its stake; the raised low one back to low).
+      status: passing 2026-11-05
       allowed_mocks: The server's injectable clock
     - test_name: e2e_rest_inbox_raises_session_cache_expiring
-      description: Extends crates/ah-rest-server/tests/notification_inbox.rs. With inbox.notify-before set, a boosted session approaching its deadline produces exactly one SessionCacheExpiring delivery; with it off, none.
-      status: pending
+      file: crates/ah-rest-server/tests/notification_inbox.rs
+      description: Extends notification_inbox.rs (production dependencies and server boot, ManualWarmthClock installed before the server starts its tasks). With inbox.notify-before = 2 min, a boosted session approaching its deadline produces exactly one SessionCacheExpiring (read from the notification store, recipient the operator role); a later pass of the notifier, proven by a second session's notice raised after it, raises nothing more for the first.
+      status: passing 2026-11-05
+    - test_name: e2e_rest_inbox_raises_no_session_cache_expiring_when_off
+      file: crates/ah-rest-server/tests/notification_inbox.rs
+      description: Same scaffolding with notify-before off: the session is cache-boosted in GET /api/v1/inbox past the point a notice would be due (vacuity guard), and none is raised.
+      status: passing 2026-11-05
+    - test_name: e2e_cli_inbox_list_prints_the_server_order
+      file: crates/ah-cli/tests/inbox_list_cli.rs
+      description: Higher layer, the real ah binary with --server against a RestHarness and an isolated home. ah inbox list prints the server's order with explanations and the question line; --json the items as served; --kind keeps matching items with their overall positions; an unknown kind is refused naming it.
+      status: passing 2026-11-05
+
+*** Implementation Details
+    - Selector: crates/ah-inbox (pure, no I/O). =rank(candidates, &SelectorConfig, now)= places each =InboxCandidate= (id, session, kind, priority, entered_at, the tracker's full =CacheWarmth=), sorts by effective priority, boosted first by the boost deadline (an open-ended local-inference boost last), stopped before async feedback, stake (token equivalents, then prefill time, a total key), oldest, then id; =next_change= gives the next instant a boost ends or a cache changes state (warm to expiring 1 ms after deadline - margin, the tracker's convention). The warm / expiring boundary is =ah_llm_cost::deadline_state=, factored out of =warmth= so the estimate and the selector share one definition. Explanations (explain.rs): level, ", raised", then the cache's state and "stopped … ago" while recent, else "waiting …" or "agent still working"; no currency, cost, price, token or stake.
+    - Server: crates/ah-rest-server/src/inbox.rs. =WaitFold= decides what a session waits on from its timeline (parks: session_awaiting_input, its _kind refinement, agent_question, login_required; releases: resume, user input, tool use, a final status). =stopped= is not final (Agent-Question-Automation inbox-on-stop: a session that stops on a question stays in the inbox). =InboxTracker= keeps the fold per session as the warmth tracker keeps its estimate: a store observer, hydration from the full history on first read, live events buffered (latest 32) before hydration; a tracker the store does not report to folds the history on every read. =inbox_for= lists the caller's sessions with the session list's scoping (=list_sessions_for_team=, org/team, unscoped in single-user mode, =org_id= / =project_id= filters), folds each non-final one, attaches the warmth estimate (one history load serves both trackers) and ranks at the warmth clock's now. GET /api/v1/inbox (handlers/inbox.rs) serves =InboxResponse= (items with kind, session summary, priority, effectivePriority, boost {reason, reasons, deadline}, position, explanation, enteredAt, question, cacheWarmth; generatedAt; nextChangeAt). Both ApiDocs register it.
+    - SessionCacheExpiring: =NotificationKind::SessionCacheExpiring= (wire "SessionCacheExpiring", agent-session sink "session.cache_expiring"). =start_cache_expiry_notifier= (a server dependency task, started only when inbox.notify-before is set and a notification store is wired) re-reads the default organization's inbox on inbox changes (=InboxTracker::changed=), warmth updates and the next due instant on the warmth clock, and publishes once per wait (the item id) to the =operator= role, with the item id as idempotency key, and retries a failed publish 30 s later. The tracker wakes it only when what some session waits on changes, not on every tool call.
+    - Configuration: =InboxConfig= gains the six keys (strings for durations, validated by =InboxSettings::from_config=, naming the key); the daemon (and `ah server`, same =ServerConfig= site) resolves them at start (=configured_inbox_settings=), logging an unusable value and using the defaults. The warmth tracker takes the inbox's reach margin.
+    - CLI: `ah inbox list [--status] [--kind]... [--json] [--server]` (inbox_cmd.rs) over =RestClient::get_inbox=, pulled forward from FM9 so the operator can read the inbox from a terminal; --executor and --launched-by are NOT IMPLEMENTED notes in specs/CLI/inbox.md.
+    - Mock server: =/__mock__/push-events= appends timeline events to a seeded session, so WebUI E2E tests drive the real inbox fold.
+    - Review (adversarial, 2026-11-05) fixes: the fold keeps the earliest start of a wait (live events arrive in delivery order); only a load in flight buffers events (nothing is kept for sessions nobody reads); the notifier wakes only on a change of a wait; the cache boost holds exactly while the cache reads warm; one notice per wait; failed publishes retried.
+    - Test runs (2026-11-05, scripts/run-test-suite.sh wrappers): ah-inbox 7/7, ah-llm-cost 39/39, ah-config-types 337/337, ah-notification-routing 274/274, ah-rest-api-contract 364/364 (OpenAPI golden regenerated), ah-rest-server lib + inbox_order_rest + notification_inbox + openapi_spec_test + cache_warmth_rest filtered to inbox|openapi|warmth|cache 44/44, ah-cli inbox_list_cli 1/1. cli_doc_flag_parity fails on `ah session attach --launched` (03e88e29f on agents adds the flag undocumented), not on the inbox commands.
+
+*** Deviations
+    - "and the inbox is not open": the server has no signal of an open inbox until the inbox stream and cursors (FES-M13) exist; SessionCacheExpiring is raised regardless. Only the cache boost's end counts (a recency boost saves no cache).
+    - Permission gates are not told apart: a native agent's permission prompt reaches the server as a pending question and is listed as a blocked question. Async feedback requests are not collected yet (the kind and its rule 4 ordering are implemented and tested in the selector).
+    - The spec's example "timing does not change cost" became "timing does not matter": the no-money test forbids "cost".
+    - `ah inbox list` (FM9) shipped here.
+    - The notifier watches the default organization only (the local daemon and the fleet hub keep every session there).
+    - session.label (2026-11-05, from the first look at the real hub): the server names each item's session for every client, the title with the host or else agent, host and short id; a placeholder prompt ("Unknown task") is no title. specs/REST-Service/API.md documents it.
+
+*** Outstanding Tasks
+    - [ ] Collect async feedback requests (FeedbackRequestStore pending rows) and pending sudo / domain approvals as items.
+    - [ ] The first inbox read after a server start hydrates each non-final session from its whole history, sequentially; the trackers never evict.
+    - [ ] Fleet sessions on the hub carry no title (issues/2026-11-02-a-direct-session-on-the-hub-has-no-label-without-description-and-no-branch-or-commit.org, needs a product decision): items are labelled by host and session id.
+    - [ ] Stale "running" sessions on the hub whose last event is a park stay in the inbox until their row settles.
+    - [ ] Sessions of crashed hosts and dead daemons read `stopped` and stay as inbox-on-stop items (78 items on the hub on 2026-11-05, most waiting for days). Needs an end cause on registrations from hub-session-identity; the inbox filter lands with it. issues/2026-11-05-the-hub-inbox-offers-sessions-of-crashed-hosts-as-waiting-for-the-user.org.
+    - [x] A ToolUse releases a wait (closed 2026-11-05: the operator confirmed the spec governs; specs/Inbox-Prioritization.md § How the server serves it, "released by a resume, user input, a tool call or a final status". test_wait_fold_parks_and_releases now asserts the tool call and the user input as well). A transcript watcher that reports the parked question's own tool call after the park would release it early; the spec rule stands, and such a report is the watcher's defect to fix where it lives.
+    - [ ] Next does not yet scroll the task-details page to the question card.
 
 *** Modules to Study & Entry Points
     - webui/app/src/components/common/AgentQuestionInbox.tsx - the current inbox: which session statuses count as dormant and how pending questions are collected; the server-side selector replaces this collection
@@ -845,7 +910,7 @@
 
 ** M5: WebUI
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M4
    :complexity: medium
    :END:
@@ -861,35 +926,62 @@
    FM9's header =‹ Prev= / =Next ›= navigation consume.
 
 *** Deliverables
-    - [ ] An inbox view model that consumes GET /api/v1/inbox and SSE, with a clock-driven countdown.
-    - [ ] Retire the standalone InputRequiredModal and Auto-show inbox toggle; render priority chip, warmth chip with countdown (exact and estimated confidence; "likely warm" for learned), explanation line, and priority control (keys 1 to 4) on the item's task-details session view and header indicator.
-    - [ ] Header =‹ Prev= and =Next ›= buttons beside the notifications bell step through the server order onto each item's task-details page; the visible item is never replaced while shown; Prev walks visited items.
-    - [ ] Session cards: priority chip except for normal; warmth indicator on stopped sessions.
-    - [ ] Dashboard sort option "Inbox order".
-    - [ ] The mock server serves /api/v1/inbox and cacheWarmth in the shape the Rust server's OpenAPI defines.
-    - [ ] Storybook stories for the new chips and states.
+    - [x] An inbox view model that consumes GET /api/v1/inbox and SSE, with a clock-driven countdown. (No inbox stream exists yet: the order is re-read on session-list changes, at nextChangeAt and after actions; see Deviations.)
+    - [x] Retire the standalone InputRequiredModal and Auto-show inbox toggle; render priority chip, warmth chip with countdown (exact and estimated confidence; "likely warm" for learned), explanation line, and priority control (keys 1 to 4) on the item's task-details session view and header indicator.
+    - [x] Header =‹ Prev= and =Next ›= buttons beside the notifications bell step through the server order onto each item's task-details page; the visible item is never replaced while shown; Prev walks visited items.
+    - [x] Session cards: priority chip except for normal; warmth indicator on stopped sessions.
+    - [x] Dashboard sort option "Inbox order".
+    - [x] The mock server serves /api/v1/inbox and cacheWarmth in the shape the Rust server's OpenAPI defines.
+    - [x] Storybook stories for the new chips and states.
 
 *** Verification
     - test_name: inbox view model keeps the visible item while the order changes
-      description: Vitest unit, webui/shared/src/viewmodel (new inbox-vm.test.ts) with TestClock. A reorder while an item is shown leaves it current; Next then moves to the new top; Prev walks visited items.
-      status: pending
+      file: webui/shared/src/viewmodel/inbox-vm.test.ts
+      description: Vitest unit with TestClock. A reorder while an item is shown leaves it current; Next then moves to the new top (excluding the item on screen); Prev walks visited items; an item that left the inbox stays shown while on screen; opening a page some other way makes it current. Companion cases: Prev walks inbox items only and leave() (the dashboard) clears the screen; the end of the inbox.
+      status: passing 2026-11-05
+      falsifying_mutation: current() returning the top of the order instead of the pinned item fails it (applied 2026-11-05: red; reverted)
     - test_name: inbox view model counts down and drops the countdown for learned confidence
-      description: Vitest unit with TestClock. Exact and estimated items show mm:ss that decreases as the clock advances; a learned item shows "likely warm".
-      status: pending
+      file: webui/shared/src/viewmodel/inbox-vm.test.ts
+      description: Vitest unit with TestClock and a server 5 s ahead. Exact and estimated items show m:ss that decreases as the clock advances; a learned item shows "likely warm"; the explanation's countdown is brought to the clock; past the deadline cold.
+      status: passing 2026-11-05
     - test_name: inbox prioritization scenario
-      description: Vitest scenario, webui/app/src/test/__tests__ (new inbox-prioritization-scenario.test.ts), YAML timeline. Sessions arrive, stop and expire; the header Next/Prev order, chips and explanations on the task-details view follow each step.
-      status: pending
+      file: webui/app/src/test/__tests__/inbox-prioritization-scenario.test.ts
+      description: Vitest scenario over tests/scenarios/webui-inbox/inbox-prioritization.yaml (YAML timeline of server responses, operator actions and clock moves). Sessions arrive, stop and expire; the Next / Prev order, the position, the chips and the explanation the task-details strip shows follow each step.
+      status: passing 2026-11-05
     - test_name: inbox follows the server order and explains it
-      description: Playwright, webui/e2e-tests/tests (new inbox-prioritization.spec.ts) against the mock server. Asserts header Next/Prev navigation order, explanation lines, countdown, priority chips on cards, and that no currency symbol appears anywhere on the page.
-      status: pending
+      file: webui/e2e-tests/tests/inbox-prioritization.spec.ts
+      description: Playwright against the mock server (its real router, inbox fold and warmth estimate; sessions seeded and events pushed through /__mock__/push-events). The bell counts and lists the items in order; Next / Prev and ] / [ walk them onto each task-details page with position, explanation and a countdown that decreases; priority chips on the cards (none for normal), a warmth chip; "Inbox order" sorts the list; no modal and no currency symbol on any page.
+      status: passing 2026-11-05
       allowed_mocks: WebUI mock server, the established WebUI E2E harness
     - test_name: priority keys set the shown session's priority
-      description: Playwright, same file. Keys 1 to 4 change the priority and the card chip updates over SSE.
-      status: pending
-      negative_control: Digits typed into the answer field change nothing
+      file: webui/e2e-tests/tests/inbox-prioritization.spec.ts
+      description: Playwright, same file. Key 2 sets high (one PATCH, the control and the chip follow, the dashboard card shows it).
+      status: passing 2026-11-05
+      negative_control: Digits typed into the answer field change nothing and send no PATCH
     - test_name: mock server inbox matches the server contract
-      description: Extends webui/e2e-tests/tests/api-contract.spec.ts. The mock server's /api/v1/inbox and cacheWarmth responses validate against the Rust server's OpenAPI schema.
-      status: pending
+      file: webui/e2e-tests/tests/api-contract.spec.ts
+      description: The mock server's /api/v1/inbox and a session's cacheWarmth validate against the server's /api/v1/openapi.json (a small validator of $ref, types, enum, required, properties, items, composition), with negative controls on a required enum and inside a nullable object.
+      status: passing 2026-11-05
+
+*** Implementation Details
+    - View model: webui/shared/src/viewmodel/inbox-vm.ts (=InboxNavigator= keyed by session: update, current, position, peekNext, next, prev, show, leave; visited history holds inbox items only; server/client offset from generatedAt; =warmthChip=, =priorityChip=, =liveExplanation=, =sortByInbox=). Chips: webui/shared/src/components/inbox/InboxChips.tsx.
+    - App: =InboxProvider= (webui/app/src/contexts/InboxContext.tsx) fetches the order with the page's scope, on session-list changes, at nextChangeAt and after a priority change; ] / [ outside text fields (no key repeat); one-second tick. =InboxNavigation= (Prev, the bell with a dropdown list of the items, Next) replaces the modal in the header. =InboxItemStrip= under the task-details header: priority chip and control (1-4), warmth chip, live explanation and "n of m" when arrived by navigation; it reports the page's focused session as the item on screen. Cards (SessionCardView) show the chips; the feed header has a Sort select ("Newest", "Inbox order").
+    - Retired: InputRequiredModal (shared and app), AgentQuestionInbox, the DashboardContent auto-show toggle; InputRequiredIndicator lost its watching props. The AQA M6 inbox-on-stop Playwright test now walks the bell, Next and the item page's question card.
+    - Client: js-libs/rest-client getInbox and updateSessionPriority (both scoped like listSessions), Inbox* and SessionCacheWarmth types, Session.priority / cacheWarmth.
+    - Inbox-on-stop on the task page: with the modal gone, a question of a stopped (dormant) session is answered on its page, so the inline card (AgentQuestionLifecycle, both ActivityTimelines) and the owner-route answer guard no longer treat `stopped` as final (regression: agent-question-m6-resolution "keeps a stopped session question answerable"). The AQA M6 Playwright test walks the bell, Next, the Activity tab and the card.
+    - Task page between two sessions: reused across two unrelated session routes, the task-details page kept the first one's resources through the router's transition and never showed the second (a keyed remount instead crashed on disposed memos). Prev / Next from one task page to another therefore load the page afresh, the navigator's place carried in sessionStorage (=InboxNavigator.place/restore=); from any other page they navigate in the app. Defensive guards added where a session without timeline moments or task sessions crashed the page.
+    - Test runs (2026-11-05): webui-shared 162/162; webui-app 6249 passed, 10 failed, the same 10 that fail on the base tree (ssr-rendering 6, local-mode-shell 1, task-details-route-loading 1, task-details-activity-timeline-integration 2; issues/2026-11-02-two-webui-suites-fail-...); Playwright inbox-prioritization 2/2, api-contract inbox 1/1, agent-question-m6-inbox-on-stop 1/1 on retry (its first attempt is the dev server's cold compile of the task page). Type-check, eslint and prettier clean.
+    - Review (adversarial, 2026-11-05) fixes: Next from the last item is the top again (spec rule), not disabled; the PATCH carries the page's scope; Prev never targets a non-inbox page; the task page (not the route id) names the item on screen; the dashboard clears it; navigation keeps the scope query; the llm_request fixture uses the contract's camelCase usage keys; the OpenAPI validator's null rule; per-test session ids; the strip keeps the confirmed level of a session that does not wait.
+
+*** Deviations
+    - No inbox SSE (Front-End-Surfaces FES-M13 builds GET /api/v1/inbox/events): a new item reaches the bell with the session list's refresh (30 s) at worst. The card chip updates when the list is re-read, not over SSE.
+    - The bell lists the waiting items in a dropdown (WebUI-PRD) rather than doing Next.
+    - Next does not scroll to the question card yet; the item's page opens on the native terminal for coding sessions (webui-term's e0deb90fd), Activity otherwise.
+    - Next is the top of the order excluding the item on screen (the spec's rule): an operator who presses Next without answering alternates between the top two items. Closed 2026-11-05: the operator confirmed the spec governs (specs/Inbox-Prioritization.md § Stability, "Next goes to the top of the recomputed order, excluding the current item"), so Next does not skip visited items; "Next does not skip visited items" in webui/shared/src/viewmodel/inbox-vm.test.ts asserts it (skipping visited items turns it red).
+
+*** Outstanding Tasks
+    - [ ] Push updates once the inbox stream exists; tick card countdowns.
+    - [ ] Scroll to the question card; arrow-key navigation in the bell's list.
 
 *** Modules to Study & Entry Points
     - webui/shared/src/components/InputRequiredIndicator.tsx and TaskDetailsSessionView.tsx - header indicator and session task-details view
@@ -902,33 +994,67 @@
 
 ** M6: Cache-deadline auto-answer timing
    :PROPERTIES:
-   :status: planned
+   :status: blocked
    :depends_on: M2
    :complexity: medium
    :END:
 
+   Blocked on deliverable 2's firing half only: no Manager scheduler exists to
+   act at a computed time (see Outstanding Tasks). Everything else is landed
+   and tested.
+
 *** Deliverables
-    - [ ] --auto-answer-timing <elapsed|cache-deadline|earliest>, env AH_AUTO_ANSWER_TIMING, [manager] auto-answer-timing, REST manager.autoAnswerTiming; default elapsed, applied after merge.
-    - [ ] The Manager schedules an evaluation at deadline minus fire margin (the larger of 60 s and 10% of the lifetime, plus the observed 90th percentile of its decision time) for warm sessions with exact or estimated confidence and a stake at or above the threshold; other surfaces fall back to elapsed.
-    - [ ] At that evaluation a permitted category may be answered; otherwise only the continue action is allowed, and nothing happens when there is no independent work.
-    - [ ] Configuration.md, Agent-Question-Automation.md and the inventory document the option.
+    - [x] --auto-answer-timing <elapsed|cache-deadline|earliest>, env AH_AUTO_ANSWER_TIMING, [manager] auto-answer-timing, REST manager.autoAnswerTiming; default elapsed, applied after merge. (The flag is on =ah task=, the command that carries a Manager; the direct launchers run the native engine. Carried to =ExecutorConfig::auto_answer_timing=.)
+    - [ ] The Manager schedules an evaluation at deadline minus fire margin (the larger of 60 s and 10% of the lifetime, plus the observed 90th percentile of its decision time) for warm sessions with exact or estimated confidence and a stake at or above the threshold; other surfaces fall back to elapsed. (The schedule is done: =ah_manager_agent::decision::timing::evaluation_at=, =fire_margin=, =DecisionTimes=, =AutonomyCurve::time_to_reach=. Nothing fires it: see Outstanding Tasks.)
+    - [x] At that evaluation a permitted category may be answered; otherwise only the continue action is allowed, and nothing happens when there is no independent work. (=deadline_step=; a session held on its question has no independent work, so it receives only a permitted answer: see Deviations.)
+    - [x] Configuration.md, Agent-Question-Automation.md and the inventory document the option.
 
 *** Verification
     - test_name: test_evaluation_schedule_per_timing_mode
       description: Unit, crates/ah-manager-agent/src/decision. For elapsed, cache-deadline and earliest, the scheduled evaluation times for a given curve, deadline, lifetime and decision-time percentile; neutral, learned and capacity surfaces produce the elapsed schedule under every mode.
-      status: pending
-      falsifying_mutation: Omitting the decision-time percentile from the fire margin fails the test
+      status: passing 2026-11-05
+      falsifying_mutation: Omitting the decision-time percentile from the fire margin fails the test (applied 2026-11-05: red; reverted)
     - test_name: test_auto_answer_timing_resolution_precedence
       description: Unit, the resolver in crates/ah-cli/src. Flag over env over TOML layers; default elapsed; an invalid value is an error naming its layer.
-      status: pending
+      status: passing 2026-11-05
+      falsifying_mutation: Returning the flag before the layers are validated fails it (applied 2026-11-05: red; reverted)
     - test_name: e2e_manager_answers_before_cache_deadline
-      description: Higher layer, extends tests/e2e-tests/acp-client-runs-scenario/tests/manager_golden_snapshot_e2e.rs. A real agent behind the LLM API Proxy asks a question in a permitted category; with cache-deadline timing and the clock advanced to the fire time, the answer is delivered before the deadline and the golden prompt shows the deadline context.
-      status: pending
-      allowed_mocks: LLM API Proxy scenario mock for the LLM; paused clock
+      description: Higher layer, extends tests/e2e-tests/acp-client-runs-scenario/tests/manager_golden_snapshot_e2e.rs. A real agent behind the LLM API Proxy asks a question in a permitted category; with cache-deadline timing and the Manager deciding at the computed fire time (fixed times, no clock is read), the answer is delivered before the deadline and the golden prompt shows the deadline context.
+      status: passing 2026-11-05
+      allowed_mocks: LLM API Proxy scenario mock for the LLM
     - test_name: e2e_manager_only_steers_when_category_not_permitted
-      description: Same scaffolding with the category outside --auto-answer; at the fire time the Manager takes only the continue action and no answer is delivered.
-      status: pending
-      falsifying_mutation: Bypassing ConsentBoundary at the deadline evaluation delivers an answer and fails the test
+      description: Same scaffolding with the category outside --auto-answer. The Manager proposes an answer (deferred by the boundary) and then a continue (allowed, but the agent is held on its question, so any message would be its reply); deadline_step's result is carried out through the production delivery seam, and nothing reaches the session: the request stays open and the agent held.
+      status: passing 2026-11-05
+      falsifying_mutation: Bypassing ConsentBoundary at the deadline evaluation delivers an answer and fails the test (applied 2026-11-05: red; reverted). Dropping the held-session guard fails it too (applied 2026-11-05: red; reverted).
+    - test_name: test_deadline_step_delivers_only_what_the_boundary_permits
+      description: Unit, crates/ah-manager-agent/src/decision. A permitted answer is delivered held or not; a deferred one never; a steer reaches a session that can take it but not one held on its question.
+      status: passing 2026-11-05
+      falsifying_mutation: Delivering every allowed action regardless of the hold fails it (applied 2026-11-05: red against the stub that did so, and again as a mutation; reverted)
+    - test_name: test_time_to_reach_is_the_first_millisecond_at_the_bias
+      description: Unit, crates/ah-manager-agent/src/decision. For curves with and without a defer window or ramp, time_to_reach is the first whole millisecond at which bias_at has reached the bias; a non-finite bias or curve, or a time past Duration's range, is never reached.
+      status: passing 2026-11-05
+      falsifying_mutation: Returning the closed form's millisecond without checking it fails it (applied 2026-11-05: red; reverted)
+    - test_name: test_schedule_and_percentile_edges
+      description: Unit, crates/ah-manager-agent/src/decision. An earliest tie goes to the deadline; the nearest rank of five times is the fifth; only the latest window counts.
+      status: passing 2026-11-05
+      falsifying_mutation: Each of < for <= in the tie, integer division for div_ceil, and no window fails it (applied 2026-11-05: red; reverted)
+    - test_name: test_auto_answer_timing_ranks_layers_by_scope / test_priority_ranks_layers_by_scope
+      description: Unit, crates/ah-cli/src. The --config file sits above the environment, and a file's bare top-level key does not pose as the environment, for --auto-answer-timing and for --priority (both resolve through crate::layered_setting).
+      status: passing 2026-11-05
+    - test_name: renderAnswerQuestionPrompt fills every placeholder of the shipped ah-lib template
+      file: packages/loop-driver/tests/smart-loop-manager.test.ts
+      description: Vitest. The loop driver renders the real Answer-Implementer-Question.md with no {{VAR}} left, so a placeholder the Rust Manager fills is not sent literally by the TS one.
+      status: passing 2026-11-05 (red with {{CACHE_DEADLINE}} unfilled before the fix)
+
+*** Outstanding Tasks
+    - No Manager scheduler fires an evaluation at a computed time: the TS loop driver's ManagerHeartbeatRunner runs after each phase, and DecisionFramework::decide has no production caller. The mode is resolved, validated and carried to the executor, but changes no running session yet. Where the scheduler lives is a design decision for specs/Manager-Agent.md. issues/2026-11-05-manager-has-no-evaluation-scheduler.org also records what it must settle: a second evaluation after a deferred deadline one, when warmth is judged, and the bias the elapsed schedule waits for.
+    - A Manager steer to a session held on an approval gate approves the gated operation, and a permitted answer always approves whatever it says; =questions= alone also permits answering a permission gate. The deadline evaluation avoids the first; the delivery seam must fix all three. issues/2026-11-05-a-manager-steer-to-a-session-held-on-an-approval-gate-approves-it.org.
+
+*** Deviations
+    - specs/Inbox-Prioritization.md § Deadline-anchored timing: a session held on its question has no independent work (any message would be its reply), so it receives nothing at a deadline evaluation unless the category is permitted. An elaboration of "nothing happens when there is no independent work", which the code had to decide.
+    - specs/Agent-Question-Automation.md § The answering timeline: "under cache-deadline or earliest the answer fires at the cache deadline … when that comes first" now reads as the Inbox-Prioritization table: cache-deadline waits for the deadline, earliest takes whichever comes first.
+    - --priority (M0) shared the env-over-file ranking bug found in review: the environment ranked above the --config file, and a file's top-level key posed as the environment. Both resolvers now rank by layer through crate::layered_setting.
+    - The request carries autoAnswerTiming only when it is not the default, as an execution profile without the key does; the contract reads absent as elapsed.
 
 *** Modules to Study & Entry Points
     - crates/ah-manager-agent/src/decision/autonomy.rs - AutonomyCurve::bias_at, the elapsed-time schedule
@@ -1032,6 +1158,79 @@
     - tests/e2e-tests/claude-code-fork/ - Claude Code fork tests
     - specs/Persistent-Agents.md, section How a fork is made
     - docs/research/Prompt-Cache-Lifetimes/ - Fork-Keep-Warm.md and the three experiment files
+
+** M10: Instant Next, the inbox side of TDP-AREQ1
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5
+   :complexity: small
+   :END:
+
+   Operator request R9 (2026-11-05), shared with the task-details page:
+   [[file:2026-11-05-WebUI-Task-Details-Page.milestones.org][2026-11-05-WebUI-Task-Details-Page.milestones.org]]
+   M5 builds the =WarmItemCache= and owns the Playwright check
+   =tdp_areq1_next_click_issues_no_request=. This milestone gives it the items
+   to warm and stops Next from loading a page. Its spec section was approved
+   by the operator on 2026-11-05. Which item Next picks is not this
+   milestone's: it is specs/Inbox-Prioritization.md § Order and § Stability, as
+   the operator confirmed for R16 on 2026-11-05.
+
+*** Deliverables
+    - [ ] =InboxNavigator.peek()=: the items Next and Prev would open now, without moving; a change of answer is observable so the cache re-warms.
+    - [ ] Next and Prev between task pages move the navigator and show the cached entry, with =history.pushState=; =window.location.assign= remains only for an item the cache does not hold. The =ah.inbox.place= round trip through sessionStorage stays for full page loads.
+    - [ ] specs/Inbox-Prioritization.md § Navigation, Instant Next (done with this milestone's plan).
+
+*** Verification
+    - test_name: inbox navigator peek reports what Next and Prev would open
+      file: webui/shared/src/viewmodel/inbox-vm.test.ts
+      description: Vitest with TestClock. peek() equals the item next() then opens, excludes the item on screen, changes when the order changes, and does not move the navigator.
+      status: pending
+    - test_name: inbox_next_swaps_without_rerender
+      file: webui/app/src/test/__tests__/inbox-instant-next.test.tsx
+      description: Component test of the header's Next with the task-details route and its warm cache, the inbox served by a fake selector. Clicking Next makes the hidden entry visible and hides the shown one; the newly visible page's root is the same DOM node that existed before the click, the task page component mounts no new instance, no fetch is issued and window.location is not assigned (pushState is).
+      status: pending
+      falsifying_mutation: Opening the next item with window.location.assign (today's path) fails it
+      allowed_mocks: a fake selector in place of GET /api/v1/inbox; the warm cache is the real one
+
+*** Modules to Study & Entry Points
+    - webui/shared/src/viewmodel/inbox-vm.ts - InboxNavigator (place, restore, leave, show)
+    - webui/app/src/components/common/InboxNavigation.tsx - the Next and Prev buttons and the full page load they do today
+    - specs/WebUI-Task-Details-Page.md, TDP-AREQ1 - the warm cache's design
+
+** M11: A fleet's inbox through the local daemon
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M4
+   :complexity: small
+   :END:
+
+   Operator expectation R30 (2026-11-05): the desktop app shows the
+   configured hub's inbox as its own (DAPP-AREQ3 in specs/Agent-Harbor-GUI.md,
+   macos-app on m1). Details delegated by the operator through the
+   agent-upgrades manager. Split agreed with macos-app: this milestone is the
+   daemon's merged GET /api/v1/inbox; macos-app relays the executor summary
+   and raises the OS notifications, keyed on (item.server, item.id).
+
+*** Deliverables
+    - [x] specs/Inbox-Prioritization.md § A fleet's inbox through the local daemon.
+    - [x] FleetUpstream::inbox, read by the daemon's connection pool (UpstreamBroker::fleet_inbox) with the catalog entry's credential.
+    - [x] The merge: each server's items tagged item.server, the servers' ordered lists merged by the rules the items show, positions renumbered, the earliest nextChangeAt; an unreachable server (an error, or no answer within 5 s) in degraded; a filtered read is the daemon's own.
+    - [x] ah inbox list names an item's server; the TS client types carry server and degraded.
+
+*** Verification
+    - test_name: test_fleet_inbox_merge_order
+      file: crates/ah-rest-server/src/inbox_tests.rs
+      description: Unit. Rules 1-4 across servers, each server's order kept where a mixed comparator could loop, ties to the local item then servers by name, renumbered positions, the earliest next change, and an unreachable server degraded.
+      status: passing 2026-11-05
+      falsifying_mutation: Merging by concatenation (local first, then servers) instead of taking the best first item fails it (applied 2026-11-05: red; reverted)
+    - test_name: e2e_daemon_inbox_merges_the_hub_inbox
+      file: crates/ah-rest-server/tests/inbox_fleet_merge_rest.rs
+      description: Higher layer. A real hub server with waiting sessions and a real daemon server with one; the daemon reads the hub over HTTP with the real RestClient. Its inbox serves its own item and the hub's tagged, in the merged order; a filtered read is its own; with the hub shut down, its own item and the hub as degraded.
+      status: passing 2026-11-05 (red under the same mutation)
+      allowed_mocks: the daemon's connection pool is a FleetUpstream holding a RestClient for the hub (justified in the file header); fleet_webui_m15 covers the pool against a real hub process
+
+*** Outstanding Tasks
+    - A priority change on a relayed item is not relayed to its server (PATCH /api/v1/sessions/{id} on the daemon does not forward fleet sessions).
 
 * References
   - docs/research/Prompt-Cache-Lifetimes/README.md - evidence index

@@ -69,7 +69,7 @@ impl TestEnv {
 
     fn serve_args(&self, idle_timeout: u64) -> ServeArgs {
         ServeArgs {
-            idle_timeout,
+            idle_timeout: Some(idle_timeout),
             daemon_child: false,
             pid_file: Some(self.pid_file.clone()),
             control_sock: Some(self.control_sock.clone()),
@@ -456,6 +456,8 @@ async fn live_pid_file_is_rejected() {
         acp_sock: None,
         task_manager_sock: None,
         build: None,
+        commit: None,
+        log_file: None,
     };
     write_pid_file_atomic(&env.pid_file, &bogus).expect("seed PID file");
 
@@ -499,6 +501,8 @@ async fn stale_pid_file_is_replaced() {
         acp_sock: None,
         task_manager_sock: None,
         build: None,
+        commit: None,
+        log_file: None,
     };
     write_pid_file_atomic(&env.pid_file, &stale).expect("seed stale PID file");
 

@@ -26,6 +26,7 @@ The `ah webui` command uses a PID file to enable process sharing and port discov
 - macOS: `~/Library/Application Support/agent-harbor/webui.pid`
 - Linux: `~/.local/share/agent-harbor/webui.pid`
 - Windows: `%APPDATA%\agent-harbor\webui.pid`
+- Any platform, when `AH_HOME` is set: `$AH_HOME/webui.pid`. The daemon writes the shim beside its `server.pid`, which `AH_HOME` relocates ([Auto-Daemonization.md](Auto-Daemonization.md) §_PID file_), and the GUI, whose `userData` also follows `AH_HOME`, reads it there.
 
 **PID File Format** (JSON):
 
@@ -284,7 +285,7 @@ specified once in
 [WebUI-PRD.md § Portal navigation from the home screen](WebUI-PRD.md#portal-navigation-from-the-home-screen),
 built from the single nav registry the portal sidebar uses
 (Account-Limits-Dashboard AL47; done in that campaign at the operator's
-request, and open to reassignment). The application menu and the tray keep
+request, and kept there by the operator's decision of 2026-11-04). The application menu and the tray keep
 their single "Account limits" entry (AL21) and are not required to list
 every portal page: the main process does not know the deployment's
 capabilities, and a menu entry it cannot gate could be a dead link.
@@ -594,15 +595,18 @@ Playwright test of the page against a fake `ah` script that prints the fixtures
 daemon-mismatch fixture and with no daemon at all. NEEDS-LIVE: a real prompt from
 the packaged app on a Mac.
 
-## Background Process Problems `(proposed)`
+## Background Process Problems
 
-> **Status:** ☐ Proposed, awaiting operator approval. Nothing below is
-> implemented. It is deliverable 1 of BPP-M3 in
+> **Status:** ✓ Implemented (BPP-M3, 2026-11-03), with the interim Help-menu
+> dialog (Option A). Approved on 2026-11-03 by Zahary Karadjov (operator), who
+> chose Option A ([Decision](#open-questions-for-background-process-problems)).
+> ☐ NEEDS-LIVE: a person sees the banner and the dialog once on m4 (end of
+> [Tests](#tests)). This is BPP-M3 in
 > [2026-11-02-Background-Process-Packaging.milestones.org](../milestones/2026-11-02-Background-Process-Packaging.milestones.org),
 > whose initiative goal is that "a build that lacks it is visible rather than
-> silent". It is implemented only after the operator approves it. The decision
-> in [Open questions](#open-questions-for-background-process-problems) must be
-> settled first.
+> silent". Code: `electron-app/src/main/background-process.ts` (detection,
+> output capture) and `background-process-status.ts` (the record, the
+> notification, the dialog).
 
 A packaged GUI build tells the user when the Background Process (`ah-background`,
 the Tier-1 launcher of [Auto-Daemonization.md](Auto-Daemonization.md) §_Tier 1_)
@@ -614,18 +618,18 @@ shown once, and a **diagnostics entry** that stays until the process runs again.
 
 ### Current behavior (2026-11-02)
 
-| #   | Fact                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | Where                                                                                                                                                    |
-| --- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| B1  | In normal mode, after the main window is created, the app calls `ensureBackgroundProcessRunning` once per launch. Automation mode never calls it. It passes `registerAutostart: app.isPackaged`.                                                                                                                                                                                                                                                                                  | `electron-app/src/main/index.ts` (`app.whenReady` handler)                                                                                               |
-| B2  | A packaged app expects the binary in the macOS LoginItems bundle (`Contents/Library/LoginItems/Agent Harbor Background Process.app/Contents/MacOS/ah-background`) or in `<resourcesPath>/cli/ah-background[.exe]` on Linux and Windows. An unpackaged run uses `AH_BACKGROUND_BIN` or the cargo target directory.                                                                                                                                                                 | `background-process.ts` `getBackgroundProcessBinaryPath`                                                                                                 |
-| B3  | When the binary is missing, the app writes one `console.warn` (`[background] ah-background not found; the tray icon and launcher hotkeys are unavailable`) and returns. The main process's console goes only to stdout and stderr, and no log file captures it (only the renderer's messages go to `<userData>/logs/renderer.log`), so the user never sees it.                                                                                                                    | `background-process.ts` `ensureBackgroundProcessRunning`                                                                                                 |
-| B4  | The child is spawned with `detached: true` and `stdio: 'ignore'`, then `unref()`'d. A spawn `error` is only `console.warn`ed. There is no `exit` listener and no restart. Its output goes nowhere.                                                                                                                                                                                                                                                                                | `background-process.ts`                                                                                                                                  |
-| B5  | A second copy finds the instance lock taken, writes `ah-background is already running (instance lock …)` to stderr and exits with code 0. The tray's "Quit Agent Harbor" also ends the process with code 0. A returned error exits with code 1, after Rust prints it to stderr. Release builds use `panic = "abort"`, so a panic ends the process with `SIGABRT` on Unix.                                                                                                         | `crates/ah-background/src/lib.rs` `run_until_quit`, `TrayAction::Quit`; `Cargo.toml` `[profile.release]`                                                 |
-| B6  | Each packaged launch also runs `ah-background install --binary <path>`. This writes the login registration: a LaunchAgent `com.agent-harbor.background` (`RunAtLoad`, `KeepAlive` false), a `systemd --user` unit `agent-harbor-background.service` (`Restart=on-failure`, `RestartSec=5s`) or the `HKCU\…\Run` value "Agent Harbor Background Process". A failure is only logged.                                                                                                | `background-process.ts`; `crates/ah-core/src/resident/autostart.rs`                                                                                      |
-| B7  | The app has no setting that turns the Background Process off. The onboarding toggle "Start Agent Harbor automatically when this computer starts" is `daemon.autostart`, the daemon's registration, a separate one.                                                                                                                                                                                                                                                                | `electron-app/src/main/onboarding-wizard/fleet-steps.ts`; `crates/ah-core/src/resident/mod.rs`                                                           |
-| B8  | `showNotification` checks `Notification.isSupported()`, returns `{ success, error }`, never throws, and logs `[notifications] Notification shown: <title>` when the OS shows one. The GUI's notifications come from the app's own bundle, so they still work when the Background Process bundle is missing.                                                                                                                                                                       | `electron-app/src/main/notifications.ts`                                                                                                                 |
-| B9  | The app has no diagnostics surface yet. The Help menu has Documentation, Run Setup Wizard and Report Issue. The [Health Page](#health-page-proposed) is proposed (GUI plan M9, `planned`, depends on GA8).                                                                                                                                                                                                                                                                        | `electron-app/src/main/menu.ts`; `milestones/Agent-Harbor-GUI.plan.org`                                                                                  |
-| B10 | The electron-builder builds (DMG, `.pkg`, AppImage, `.deb`, `.rpm`, Windows installers) flip the hardened Electron fuses in `afterPack.cjs`, which turn off the Node inspector. Playwright's `_electron.launch` needs the inspector, so it cannot drive those builds. The Nix-built macOS app is assembled without electron-builder and does not flip the fuses. The existing Electron E2E fixture runs the unpackaged `dist-electron/index.js`, where `app.isPackaged` is false. | `electron-app/build-resources/fuses.config.cjs`, `afterPack.cjs`; `scripts/assemble-macos-app.py`; `electron-app/tests/fixtures/electron-app.fixture.ts` |
+| #   | Fact                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | Where                                                                                                                                                    |
+| --- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| B1  | In normal mode, after the main window is created, the app calls `ensureBackgroundProcessRunning` once per launch. Automation mode never calls it. It passes `registerAutostart: app.isPackaged`.                                                                                                                                                                                                                                                                                                                                                                                                                      | `electron-app/src/main/index.ts` (`app.whenReady` handler)                                                                                               |
+| B2  | A packaged app expects the binary in the macOS LoginItems bundle (`Contents/Library/LoginItems/Agent Harbor Background Process.app/Contents/MacOS/ah-background`) or in `<resourcesPath>/cli/ah-background[.exe]` on Linux and Windows. An unpackaged run uses `AH_BACKGROUND_BIN`, then the cargo target directory, then, on Linux, the `ah-background` beside the selected `ah` CLI: in its directory when `getAhBinaryPath` returns an absolute path, or, when it returns the bare `ah` PATH fallback, beside the first executable `ah` on `PATH` and only there. That is where the Nix Linux packages install it. | `background-process.ts` `getBackgroundProcessBinaryPath`                                                                                                 |
+| B3  | When the binary is missing, the app writes one `console.warn` (`[background] ah-background not found; the tray icon and launcher hotkeys are unavailable`) and returns. The main process's console goes only to stdout and stderr, and no log file captures it (only the renderer's messages go to `<userData>/logs/renderer.log`), so the user never sees it.                                                                                                                                                                                                                                                        | `background-process.ts` `ensureBackgroundProcessRunning`                                                                                                 |
+| B4  | The child is spawned with `detached: true` and `stdio: 'ignore'`, then `unref()`'d. A spawn `error` is only `console.warn`ed. There is no `exit` listener and no restart. Its output goes nowhere.                                                                                                                                                                                                                                                                                                                                                                                                                    | `background-process.ts`                                                                                                                                  |
+| B5  | A second copy finds the instance lock taken, writes `ah-background is already running (instance lock …)` to stderr and exits with code 0. The tray's "Quit Agent Harbor" also ends the process with code 0. A returned error exits with code 1, after Rust prints it to stderr. Release builds use `panic = "abort"`, so a panic ends the process with `SIGABRT` on Unix.                                                                                                                                                                                                                                             | `crates/ah-background/src/lib.rs` `run_until_quit`, `TrayAction::Quit`; `Cargo.toml` `[profile.release]`                                                 |
+| B6  | Each packaged launch also runs `ah-background install --binary <path>`. This writes the login registration: a LaunchAgent `com.agent-harbor.background` (`RunAtLoad`, `KeepAlive` false), a `systemd --user` unit `agent-harbor-background.service` (`Restart=on-failure`, `RestartSec=5s`) or the `HKCU\…\Run` value "Agent Harbor Background Process". A failure is only logged.                                                                                                                                                                                                                                    | `background-process.ts`; `crates/ah-core/src/resident/autostart.rs`                                                                                      |
+| B7  | The app has no setting that turns the Background Process off. The onboarding toggle "Start Agent Harbor automatically when this computer starts" is `daemon.autostart`, the daemon's registration, a separate one.                                                                                                                                                                                                                                                                                                                                                                                                    | `electron-app/src/main/onboarding-wizard/fleet-steps.ts`; `crates/ah-core/src/resident/mod.rs`                                                           |
+| B8  | `showNotification` checks `Notification.isSupported()`, returns `{ success, error }`, never throws, and logs `[notifications] Notification shown: <title>` when the OS shows one. The GUI's notifications come from the app's own bundle, so they still work when the Background Process bundle is missing.                                                                                                                                                                                                                                                                                                           | `electron-app/src/main/notifications.ts`                                                                                                                 |
+| B9  | The app has no diagnostics surface yet. The Help menu has Documentation, Run Setup Wizard and Report Issue. The [Health Page](#health-page-proposed) is proposed (GUI plan M9, `planned`, depends on GA8).                                                                                                                                                                                                                                                                                                                                                                                                            | `electron-app/src/main/menu.ts`; `milestones/Agent-Harbor-GUI.plan.org`                                                                                  |
+| B10 | The electron-builder builds (DMG, `.pkg`, AppImage, `.deb`, `.rpm`, Windows installers) flip the hardened Electron fuses in `afterPack.cjs`, which turn off the Node inspector. Playwright's `_electron.launch` needs the inspector, so it cannot drive those builds. The Nix-built macOS app is assembled without electron-builder and does not flip the fuses. The existing Electron E2E fixture runs the unpackaged `dist-electron/index.js`, where `app.isPackaged` is false.                                                                                                                                     | `electron-app/build-resources/fuses.config.cjs`, `afterPack.cjs`; `scripts/assemble-macos-app.py`; `electron-app/tests/fixtures/electron-app.fixture.ts` |
 
 ### Scope
 
@@ -633,17 +637,18 @@ The rules apply only when `app.isPackaged` is true and the app is in normal
 mode, which is where the app already calls `ensureBackgroundProcessRunning`
 with `registerAutostart: true`. They cover every packaged layout:
 
-| Platform | Packaged builds                                                                                          | Expected path                                                                                        | Login registration (B6)                     |
-| -------- | -------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- | ------------------------------------------- |
-| macOS    | DMG and `.pkg` (electron-builder), Nix-built app ([Packaging.md](Packaging.md) §_Nix-Built macOS App_)   | `<app>/Contents/Library/LoginItems/Agent Harbor Background Process.app/Contents/MacOS/ah-background` | LaunchAgent, not restarted by launchd       |
-| Linux    | AppImage, `.deb`, `.rpm` (electron-builder); the Nix Linux packages, once BPP-M2 places the binary there | `<resourcesPath>/cli/ah-background`, which for an AppImage is inside its temporary mount             | `systemd --user` unit, restarted on failure |
-| Windows  | electron-builder installers                                                                              | `<resourcesPath>\cli\ah-background.exe`                                                              | `HKCU\…\Run` value, no supervisor           |
+| Platform | Packaged builds                                                                                                                | Expected path                                                                                        | Login registration (B6)                     |
+| -------- | ------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------- | ------------------------------------------- |
+| macOS    | DMG and `.pkg` (electron-builder), Nix-built app ([Packaging.md](Packaging.md) §_Nix-Built macOS App_)                         | `<app>/Contents/Library/LoginItems/Agent Harbor Background Process.app/Contents/MacOS/ah-background` | LaunchAgent, not restarted by launchd       |
+| Linux    | AppImage, `.deb`, `.rpm` (electron-builder). The Nix Linux packages have no GUI; they install `ah-background` beside `ah` (B2) | `<resourcesPath>/cli/ah-background`, which for an AppImage is inside its temporary mount             | `systemd --user` unit, restarted on failure |
+| Windows  | electron-builder installers                                                                                                    | `<resourcesPath>\cli\ah-background.exe`                                                              | `HKCU\…\Run` value, no supervisor           |
 
 The expected path is the one `getBackgroundProcessBinaryPath` returns. These
-rules do not add a second resolver. Linux packages do not ship the binary until
-BPP-M2 is done (`TODO(linux-background-package)` in
-`electron-app/electron-builder.yml`). A Linux packaged build released before
-then reports `missing`. That report is correct.
+rules do not add a second resolver. The Linux electron-builder packages ship
+the binary from BPP-M2 on: `resources/cli/ah-background` is a launcher that runs
+the helper and its bundled runtime in `resources/lib/ah-background/`
+([Packaging.md](Packaging.md) §_Linux_ binary verification). A Linux packaged
+build made before BPP-M2 reports `missing`. That report is correct.
 
 Unpackaged and development runs are unchanged: they write the existing console
 warning and nothing else. They show no notification, keep no record and have no
@@ -654,17 +659,20 @@ menu item.
 The app starts `ah-background` as it does today (B1, B4), with two changes.
 It listens for `spawn`, `error` and `exit` on the child. It sends the child's
 stdout and stderr to a log file (below) instead of discarding them. The GUI does
-not wait for the outcome, and starting up never waits on it.
+not wait for the outcome, and starting up never waits on it. `index.ts` calls
+`startBackgroundProcess`, which creates the status (packaged builds only) and
+then calls `ensureBackgroundProcessRunning`; the application menu is built
+after it, so the Help-menu item can open that status.
 
 The **startup window** is 10 seconds from the child's `spawn` event. This is the
 same window the GUI uses for the WebUI subprocess
 ([Error Recovery and Restart](#error-recovery-and-restart)).
 
-| State             | Detected when                                                                                                                                                                                                                                                                             | Recorded                                       |
-| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
-| `missing`         | No file exists at the expected path. Nothing is spawned and `install` is not run, as today.                                                                                                                                                                                               | expected path                                  |
-| `failed-to-start` | The child emits `error`, so the OS did not run it (for example `EACCES`, `ENOEXEC`, `ENOENT`). Or the child exits within the startup window with a non-zero code or a signal. This covers a binary whose libraries fail to load, such as the `@rpath/libonnxruntime` defect BPP-M1 found. | error code and message, or exit code or signal |
-| `exited`          | The child exits after the startup window with a non-zero code or a signal, while the app is running.                                                                                                                                                                                      | exit code or signal; how long it ran           |
+| State             | Detected when                                                                                                                                                                                                                                                                                                                      | Recorded                                       |
+| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| `missing`         | No file exists at the expected path. Nothing is spawned and `install` is not run, as today.                                                                                                                                                                                                                                        | expected path                                  |
+| `failed-to-start` | The child emits `error` before `spawn`, so the OS did not run it (for example `EACCES`, `ENOEXEC`, `ENOENT`), or `spawn` itself throws. Or the child exits within the startup window with a non-zero code or a signal. This covers a binary whose libraries fail to load, such as the `@rpath/libonnxruntime` defect BPP-M1 found. | error code and message, or exit code or signal |
+| `exited`          | The child exits after the startup window with a non-zero code or a signal, while the app is running.                                                                                                                                                                                                                               | exit code or signal; how long it ran           |
 
 These outcomes are **healthy**:
 
@@ -692,8 +700,8 @@ a file of 1 MiB or more to `ah-background.log.1`, replacing any previous one.
 It then records the file's size as the start of this spawn's output. The **last
 output** of a failure is the last 20 lines written after that offset, each cut
 to 500 characters. If the file cannot be opened, the child is spawned with
-`stdio: 'ignore'` as today, and the last output reads "unavailable" with the
-reason. The file is under `userData` rather than Electron's `logs` path. On
+`stdio: 'ignore'` as today, and the last output is the one line
+`unavailable: <reason>`; so is it when the file cannot be read back. The file is under `userData` rather than Electron's `logs` path. On
 macOS the `logs` path is `~/Library/Logs/<name>` whatever `userData` is, and
 keeping the file under `userData` lets a test or an `AH_HOME` run isolate it.
 
@@ -724,16 +732,19 @@ entry and the tests all read this one record:
 }
 ```
 
-`problem` is `null` while there is none. `spawnError` is `{ code, message }`
+`problem` is `null` while there is none. `lastHealthyAt` is `null` until the
+GUI first sees a healthy start. `spawnError` is `{ code, message }`
 for an `error` event. `appVersion` is `longVersionString`
 (`electron-app/src/main/build-info.ts`). Timestamps are ISO 8601 with the local
 offset. The rules for the file:
 
-- It is written with `fs/promises` and is never on the startup path.
+- It is written with `fs/promises` and is never on the startup path. It is
+  written to a temporary file and renamed over the record, so a reader never
+  sees half of it.
 - A write failure is logged, and the in-memory record still drives this
   session.
-- A file that is unreadable, not valid JSON or of another `schemaVersion` is
-  treated as empty and overwritten.
+- A file that is unreadable, not valid JSON, of another `schemaVersion` or not
+  of this shape is treated as empty and overwritten.
 
 **Clearing.** A healthy outcome sets `problem` to `null`, resets the failure
 count and sets `lastHealthyAt`. The entry then reads as clear. If the GUI's
@@ -797,8 +808,11 @@ The entry shows the current record. In this order:
 
 With no problem, it reads "No Background Process problem recorded. Last
 healthy start: `<lastHealthyAt>`." It reads "… not yet checked" when the GUI
-has never seen a healthy start. The remedy is text: "Reinstall Agent Harbor"
-for `missing`, and "Report the details below" for the other states. The entry
+has never seen a healthy start. The remedy is text: "Reinstall Agent Harbor."
+for `missing`, and "Report the details below." for the other states. It is the
+first line of the dialog's detail, followed by a blank line and then the
+fields. "Last output" with output is its label alone on a line, followed by the
+lines; without output it is the one line `Last output: No output`. The entry
 has no Fix button. It shows the path and the output only as text, and no action
 takes a path or a command from what it displays. The details stay on the
 machine and are sent nowhere.
@@ -813,14 +827,16 @@ The Health page is not implemented (B9), so until it is, the entry is a
 Help-menu item, **Background Process Status…**, placed above "Report Issue" in
 packaged builds only. It opens an asynchronous `dialog.showMessageBox`:
 
-- the message is the state heading;
-- the detail is the fields above, one `Label: value` line each;
+- the message is the state heading, or "No Background Process problem
+  recorded." when there is none (the detail is then the one line
+  `Last healthy start: <lastHealthyAt or "not yet checked">.`);
+- the detail is the remedy line, a blank line and the fields above, one
+  `Label: value` line each;
 - the buttons are **Copy Details** (`clipboard.writeText` of exactly that text),
   **Report Issue** (the existing issues URL) and **Close**.
 
 When the Health page ships, the menu item opens it instead, and the dialog is
-removed. Whether BPP-M3 builds this interim surface or waits for the Health
-page is the decision below.
+removed. BPP-M3 builds this interim surface (the decision below, Option A).
 
 ### Interaction with the login registration and with turning the process off
 
@@ -859,7 +875,11 @@ Electron runtime, and Playwright cannot drive the electron-builder builds
 
 - **The stub.** It provides `app.isPackaged`, `app.getPath('userData')` and
   `before-quit`, and it records `Notification`, `dialog.showMessageBox`,
-  `clipboard.writeText` and `Menu` calls.
+  `clipboard.writeText`, `shell.openExternal` and `Menu` calls. `menu.ts` is
+  bundled too, with an inert stub for `onboarding-wizard/wizard-window` (it
+  needs electron-store and a running Electron). `execFile` is a recorder that
+  never runs, so no case runs `install` against the user's login
+  registration; `spawn` is the real one.
 - **What is real.** Layout resolution takes `platform` and `resourcesPath` as
   injectable inputs. The test builds real directory trees in a temporary
   directory: a macOS app with its LoginItems bundle, and a `resources/cli/`
@@ -919,14 +939,23 @@ does the following:
    own signature.
 2. It runs `Contents/MacOS/Agent Harbor` directly, with `AH_HOME` set to a
    temporary directory, so `userData` is isolated (`index.ts`) and stdout is
-   captured.
+   captured. It also sets `WEBUI_URL` to a loopback port nothing listens on,
+   so the copy starts no `ah webui` and reaches no daemon, and
+   `PLAYWRIGHT_TEST=1` (the app's test mode), so the copy does not register
+   itself as the `agent-harbor://` handler. The check must not disturb the
+   user's daemon, sessions or running app.
 3. It waits up to 30 s for
    `$AH_HOME/.config/agent-harbor-gui/background-process-status.json`.
 4. It asserts `state: "missing"` and the copy's LoginItems path. It asserts the
    line `[notifications] Notification shown: Agent Harbor Background Process is missing`
    in stdout (B8).
-5. It quits the app and removes the copy. It never touches the user's login
-   registration, because a missing binary skips `install`.
+5. It quits the app by its pid (never by bundle id, which would also quit the
+   user's running Agent Harbor), fails if any process from the copy is left,
+   and removes the copy. It never touches the user's login registration,
+   because a missing binary skips `install`.
+
+The recipe is `just check-gui-reports-missing-background-process <app>`. It
+launches the GUI, so it is not a commit hook.
 
 NEEDS-LIVE: the banner in Notification Center and the status dialog, seen once
 by a person on m4. On Linux, the same check on an extracted AppImage
@@ -935,14 +964,176 @@ is added when BPP-M2 ships the binary.
 
 ### Open questions for Background Process problems
 
-> **Decision Needed:** Where does the diagnostics entry live for BPP-M3?
+> **Decided (2026-11-03, Zahary Karadjov, operator): Option A.** BPP-M3 builds
+> the interim Help-menu item and dialog now, and it is folded into the Health
+> page when GUI plan M9 lands. The alternative, Option B, would have shown the
+> entry only on the Health page, which made BPP-M3 depend on GUI plan M9 (and
+> GA8) and left the notification pointing at a page that did not exist yet.
+
+## Background Process Login Start From an AppImage `(proposed)`
+
+> **Status:** ☐ Proposed, awaiting operator approval. Nothing below is
+> implemented. It is deliverable 1 of BPP-M2i in
+> [2026-11-02-Background-Process-Packaging.milestones.org](../milestones/2026-11-02-Background-Process-Packaging.milestones.org),
+> filed as
+> [the AppImage login registration issue](../issues/2026-11-03-an-appimage-registers-the-background-process-for-login-at-a-path-inside-its-temporary-mount.org).
+> It is implemented only after the operator approves it and settles the
+> [Decision Needed](#open-questions-for-appimage-login-start).
+
+When the GUI runs from an AppImage, its login registration for the Background
+Process (B6) must name a program that still exists at the next login. Today it
+names a path inside the image's temporary mount, which is gone once the app
+quits.
+
+### Why the approved specs do not decide it
+
+- [Auto-Daemonization.md](Auto-Daemonization.md) §_Tier 1_ makes Tier 1 the
+  always-alive process, and §_The mode matrix_ makes "Start at startup" on by
+  default. §_Toggling afterwards_ requires a registration "pointing at a stale
+  binary path" to be rewritten on the next `enable` or daemon start. None of
+  them says what an AppImage, whose path is new on every launch, registers.
+- [Native OS Integration](#native-os-integration) says the GUI "ensures Tier 1
+  is installed and running" and passes "the AppImage path for an AppImage" as
+  `AH_BACKGROUND_APP_BIN`. That is the app Tier 1 opens, not the program the
+  registration starts.
+- [Background Process Problems](#background-process-problems) §_Scope_ records
+  that the expected path "for an AppImage is inside its temporary mount", and
+  §_Interaction with the login registration_ puts a registration that points
+  at a missing path out of its scope.
+- [Packaging.md](Packaging.md) §_Canonical Locations_ gives the AppImage channel
+  a side-by-side root under `~/.local/share/agent-harbor/versions/<version>/`
+  that exposes `bin/ah`. That row belongs to the CLI's hot-upgrade activation
+  store, does not list `ah-background`, and the electron-builder AppImage
+  creates no such root.
+
+### Facts (2026-11-05)
+
+| #   | Fact                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | Source                                                                                               |
+| --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| A1  | Each packaged launch runs `<resourcesPath>/cli/ah-background install --binary <resourcesPath>/cli/ah-background` (B6). For an AppImage, `resourcesPath` is inside the image's mount. `render_linux_systemd_unit` writes that path into `ExecStart=` verbatim.                                                                                                                                                                                                                                                                                              | `background-process.ts` `ensureBackgroundProcessRunning`; `crates/ah-core/src/resident/autostart.rs` |
+| A2  | The AppImage runtime mounts the image at a new directory, `/tmp/.mount_<name><random>/`, on every launch, and removes the mount when the app's main process exits ([AppImage runtime](https://github.com/AppImage/type2-runtime), [AppImage specification](https://github.com/AppImage/AppImageSpec/blob/master/draft.md)).                                                                                                                                                                                                                                | AppImage documentation                                                                               |
+| A3  | The unit has `Restart=on-failure` and `RestartSec=5s`. systemd counts an `ExecStart=` it cannot execute (status `203/EXEC`) as a failure, and its default start limit is 5 starts in 10 s, so it retries such a unit every 5 s for the whole session ([systemd.service(5)](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#Restart=), [systemd.unit(5)](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#StartLimitIntervalSec=interval)). This is read from the documentation and was not observed. | `render_linux_systemd_unit`                                                                          |
+| A4  | The copy the GUI spawns also runs from the mount, and it gets `AH_BACKGROUND_AH_BIN=<resourcesPath>/cli/ah`. Whether it keeps working after the GUI quits depends on how long the runtime keeps serving the mount. That was not measured: home-pc cannot run the type-2 runtime, because `/lib64/ld-linux-x86-64.so.2` is a stub loader on NixOS.                                                                                                                                                                                                          | `background-process.ts`; `electron-app/src/main/index.ts`                                            |
+| A5  | A Tier 1 started at login has no `AH_BACKGROUND_AH_BIN`, so it starts the daemon with the `ah` it finds on `PATH`. An AppImage puts nothing on `PATH`.                                                                                                                                                                                                                                                                                                                                                                                                     | `crates/ah-background/src/lib.rs` `submit_task_to_daemon`                                            |
+| A6  | On NixOS an AppImage runs through `appimage-run`, which extracts it into `$XDG_CACHE_HOME/appimage-run/<sha256>/` and keeps that directory. The registration then works until that cache is removed. `$APPIMAGE` itself cannot be executed there.                                                                                                                                                                                                                                                                                                          | BPP-M2 smoke evidence (`login_registration_exec_start`)                                              |
+| A7  | electron-builder's `AppRun` is a bash script whose `EXIT` trap `exec`s the image's `agent-harbor-gui` with its own arguments. Every start of the image therefore starts the Electron main process. Electron 33 ships Node 20, which has no `process.execve` (added in Node 22.15 and 23.11), so the main process cannot replace itself with the launcher.                                                                                                                                                                                                  | `AppRun` of `Agent Harbor-0.6.16.AppImage`                                                           |
+| A8  | The Linux helper is `resources/cli/ah-background`, an 807-byte launcher, plus `resources/lib/ah-background/`, 429 files and 106 MiB for x64 0.6.16. The launcher finds its runtime at `../lib/ah-background` relative to itself. `runtime.json` lists the SHA-256 of every runtime file.                                                                                                                                                                                                                                                                   | `linux-unpacked/resources/` of the 0.6.16 x64 build; [Packaging.md](Packaging.md) §_Linux_           |
+| A9  | The AppImage's file name carries its version (`Agent Harbor-<version>.AppImage`), so a downloaded update is a new file at a new path. Agent Harbor ships no in-app updater. [AppImageLauncher](https://github.com/TheAssassin/AppImageLauncher) moves an image it integrates into its applications directory (`~/Applications` by default), and its "Remove" action deletes the file. It does not know about Agent Harbor's registration.                                                                                                                  | `electron-app/electron-builder.yml`; AppImageLauncher documentation                                  |
+
+### Options
+
+**Option 1: register the AppImage itself.** The registration is
+`ExecStart=$APPIMAGE --background-process`. The main process sees the flag
+before it takes the single-instance lock, starts the launcher from the new
+mount and stays alive while it runs, because the mount lasts only as long as
+the main process (A2, A7). The GUI's own spawn could go the same way.
+
+**Option 2: copy the helper to a stable per-user directory.** The GUI copies
+the launcher and its runtime to
+`$XDG_DATA_HOME/agent-harbor/background/<id>/{cli/ah-background,lib/ah-background/}`
+(`$XDG_DATA_HOME` defaults to `~/.local/share`). `<id>` is the SHA-256 of the
+packaged launcher followed by `runtime.json`. The GUI registers and spawns
+that copy. It removes other copies that are neither registered nor in use.
+
+**Option 3: register nothing from an AppImage.** The GUI starts Tier 1 on each
+launch as today, writes no login registration and removes one that points
+into an AppImage mount. It tells the user once that the tray and shortcuts
+start with the app, and that the `.deb` or `.rpm` starts them at login.
+
+| Situation                                             | Option 1: `$APPIMAGE` with a flag                                                                                                                                          | Option 2: stable copy                                                                                                     | Option 3: no login start                                       |
+| ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| App quits, next login                                 | Starts                                                                                                                                                                     | Starts                                                                                                                    | Nothing starts; this is stated                                 |
+| Resident cost at login                                | An Electron main process for the whole session, plus a FUSE mount. Tier 1's sub-50 MiB budget (Auto-Daemonization.md §_Tier 1_) was set to exclude Electron. Not measured. | Tier 1 only                                                                                                               | None                                                           |
+| New version downloaded (new file, A9)                 | The old file keeps starting at login until the new one is launched once; then the registration is rewritten                                                                | A new `<id>`. The old copy keeps starting until the new version is launched once, then it is removed when nothing uses it | Nothing to update                                              |
+| Image moved or renamed (AppImageLauncher integration) | `203/EXEC` every 5 s at login (A3) until the app is launched from the new place                                                                                            | Unaffected                                                                                                                | Unaffected                                                     |
+| Image deleted (AppImageLauncher "Remove")             | `203/EXEC` every 5 s at every login until the user removes the unit by hand                                                                                                | The copy keeps starting Tier 1 for an app that is gone, unless the rule in [Recommendation](#recommendation) removes it   | Nothing left behind                                            |
+| NixOS with `appimage-run` (A6)                        | Does not start: `$APPIMAGE` cannot be executed directly; the unit would have to name `appimage-run`                                                                        | Starts: the runtime brings its own loader                                                                                 | Nothing starts                                                 |
+| What the GUI's own spawn runs from (A4)               | A second mount, if routed through the flag                                                                                                                                 | The copy, which does not depend on the GUI's mount                                                                        | The mount, as today                                            |
+| Disk                                                  | None                                                                                                                                                                       | About 106 MiB for each version kept                                                                                       | None                                                           |
+| Conflicts with an approved spec                       | Tier 1's memory budget                                                                                                                                                     | None                                                                                                                      | "Start at startup" is on by default and Tier 1 is always alive |
+
+A5 is the same in all three options. A Tier 1 started at login can open the
+app, but it can start the daemon only when an `ah` is on `PATH`. Copying the
+242 MB bundled `ah` as well is the variant that Packaging.md's side-by-side
+AppImage root describes. That variant needs that root to exist, so it is a
+change to Packaging.md, not to this section.
+
+### Recommendation
+
+Option 2, with these rules:
+
+1. **When.** On every packaged launch with `APPIMAGE` set, and before
+   `install`, the GUI makes sure the copy for this image's `<id>` exists. A copy
+   is made in `<id>.tmp-<pid>` beside the final directory, every file is checked
+   against `runtime.json` and the launcher against the packaged one, and then
+   the directory is renamed to `<id>`. An existing `<id>` is reused after
+   checking that each file listed in `runtime.json` exists with the right size.
+   Startup does not wait for the copy.
+2. **What is registered and spawned.** `<copy>/cli/ah-background` is both the
+   `install --binary` argument and the program the GUI spawns. Background
+   Process Problems applies to it unchanged, with this path as `expectedPath`.
+3. **Failure.** If the copy cannot be made, the GUI logs why, leaves the
+   existing registration alone and spawns the launcher from the mount, as it
+   does today.
+4. **Cleanup.** After registering, the GUI removes every other directory under
+   `background/` that is not the registered copy and that no running process
+   maps (any `/proc/<pid>/maps` entry under it). It also removes stale
+   `*.tmp-<pid>` directories whose process is gone.
+5. **A deleted image.** A Tier 1 started at login (no `AH_BACKGROUND_APP_BIN` in
+   its environment) whose recorded app path (`ah-background-app-path`) no
+   longer exists removes its login registration, removes its own copy, and
+   exits with code 0. The next launch of the app from anywhere registers it
+   again. The cost is that a moved image that is not launched again stops
+   starting the tray at login. In that state the tray could not open the app
+   anyway.
+
+Option 2 is the only option that starts Tier 1 at login without an Electron
+process, survives moves, works on NixOS, and also gives the GUI's own spawn a
+home that does not depend on the GUI's mount.
+
+### Tests
+
+These are the tests BPP-M2i needs once an option is approved. They are written
+for Option 2.
+
+- **AppImage smoke** (`tests/linux_appimage_background_smoke.py`, which now
+  asserts today's registration). It asserts that `ExecStart=` names
+  `<private XDG_DATA_HOME>/agent-harbor/background/<id>/cli/ah-background`,
+  that `<id>` matches the image, and that the copy's files match the image's
+  `runtime.json`. After the GUI quits, it deletes the `appimage-run`
+  extraction directory, which stands in for the vanished mount. It then runs
+  the registered `ExecStart=` and requires a new Active tray item from that
+  copy. The negative control is today's code: the registered path is inside
+  the extraction directory, so the run fails.
+- **Main-process test** (unit project, real filesystem). A fake AppImage
+  layout is copied. A second launch reuses the copy. A tampered file aborts
+  the copy and leaves the registration unchanged. A stale `<id>` is removed.
+  A stale `<id>` that a live process maps is kept. An interrupted
+  `*.tmp-<pid>` is cleaned up.
+- **Tier 1 test** (Rust, real files). A login start whose recorded app is
+  missing removes the registration and its copy and exits 0. One whose app
+  exists starts normally. A start with `AH_BACKGROUND_APP_BIN` set never
+  removes anything.
+- **Real runtime** (NEEDS-HOST: a Linux desktop with an FHS loader and FUSE 2).
+  It runs the image through its own runtime, quits it, logs out and in, and
+  sees the tray.
+
+### Open questions for AppImage login start
+
+> **Decision Needed:** What does an AppImage register to start the Background
+> Process at login?
 >
-> - Option A (recommended): build the interim Help-menu item and dialog now,
->   and fold it into the Health page when GUI plan M9 lands. BPP-M3 can then
->   finish on its own. The cost is a small dialog that is removed later.
-> - Option B: show the entry only on the Health page. BPP-M3's second
->   deliverable then depends on GUI plan M9, which depends on GA8. The
->   notification still ships, but it points at a page that does not exist yet.
+> - Option 1: `$APPIMAGE --background-process`, keeping an Electron main
+>   process resident.
+> - Option 2 (recommended): a verified copy under
+>   `$XDG_DATA_HOME/agent-harbor/background/<id>/`, with cleanup and the
+>   deleted-image rule above.
+> - Option 3: no login start from an AppImage, and the user is told so.
+>
+> With Option 2, two smaller choices are also needed. Keep the deleted-image
+> rule (5), or leave the copy running until the user removes it? And should
+> the login instance's missing `ah` (A5) be recorded as its own issue, or
+> folded into Packaging.md's side-by-side AppImage root?
 
 ## CLI Tool Integration
 
@@ -1123,7 +1314,7 @@ Integration tests require a mock server that simulates the `ah webui` backend wi
 [pretest]
     |
     v
-Build Electron app (vite build, copy native addon)
+Build Electron app (yarn build:dev: libraries, main, preloads, renderers, output check)
     |
     v
 [test:electron]

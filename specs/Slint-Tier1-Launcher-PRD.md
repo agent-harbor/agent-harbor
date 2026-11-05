@@ -146,13 +146,27 @@ pipeline.
 
 ### Always-On Leader Keyword
 
-- Always-on audio is opt-in and disabled by default.
-- When enabled, the listener waits for a configurable leader phrase of the form
-  `<leader>, please ...`. The default leader is `Harbor`, producing
-  `Harbor, please ...`.
-- Users can configure the leader token to match the name they use for their
-  Manager Agent, for example `Jarvis, please ...`. The spoken prefix is removed
+☐ The wake phrase, the keyword spotter and the per-workspace names below are
+planned (Manager naming decisions MN-Q1, MN-Q2 and MN-Q8, approved 2026-11-03 by
+Zahary Karadjov;
+[Voice-Channel.md → Manager Name, Wake Detection and Voice Enrollment](Voice-Channel.md#manager-name-and-voice-enrollment)).
+Today the listener waits for `<leader>, please ...` with the built-in leader
+`Harbor` and transcribes every utterance.
+
+- Always-on audio is opt-in and disabled by default. Onboarding offers it,
+  unchecked, after the user names the Manager.
+- When enabled, the listener waits for the Manager's name at the start of an
+  utterance, `{name}, ...` (for example, a user who named the Manager Vega
+  says `Vega, run the tests`). The name is the leader token the user chooses
+  in onboarding; there is no default leader, and `Harbor` is never one.
+  Until a name is chosen the listener does not run. An optional leader
+  suffix (empty by default) makes the listener require a word after the name,
+  such as `Vega, please ...`. The spoken prefix is removed
   before the remainder is sent to the Manager Agent.
+- Each workspace may give its Manager its own name. The listener listens for
+  every workspace's name at once and sends an utterance to the Manager of the
+  workspace whose name opened it; two workspaces may not share a name
+  ([Voice-Channel.md → Several Manager names](Voice-Channel.md#several-manager-names)).
 - The system captures from leader-keyword detection until end-of-transmission:
   explicit silence timeout, max-duration bound, user cancellation, or transport
   failure.
@@ -160,24 +174,39 @@ pipeline.
   microphone listener is enabled, and the active audio overlay appears after
   keyword detection until the transmission has been acknowledged, failed, or
   cancelled.
-- The tray menu's **Listen for "<leader>, please"** check item turns the
+- The tray menu's **Listen for "<leader>"** check item turns the
   listener on and off at runtime. The choice is the resident-mode key
   `background.always-on-voice` in the user's configuration, so it survives
   restarts; a system-enforced value pins the item (shown as "managed").
   `--always-on-audio` / `AH_BACKGROUND_ALWAYS_ON_AUDIO` override the saved
-  choice for one run.
-- Detection: voice activity splits the microphone stream into utterances, and
-  each utterance is handed to `ah task create --voice-prompt-file <wav>
---voice-required-leader "<leader>, please"`, which transcribes it with the
-  shared pipeline and creates a task only when the transcript opens with the
-  phrase. The background process itself loads no ASR model. Matching
+  choice for one run. While no workspace has a Manager name, the item reads
+  **Listen for your Manager's name**, is shown disabled, and clicking it opens
+  the naming step (Settings → Voice) instead of switching the listener on; the
+  mode reports `ModeUnavailable::NoManagerName`, rendered "Name your Manager
+  first" (MN-Q14, decided 2026-11-04 by Zahary Karadjov;
+  [Voice-Channel.md → Before a name is chosen](Voice-Channel.md#before-a-name-is-chosen)).
+- Detection: voice activity splits the microphone stream into utterances. An
+  open-vocabulary keyword spotter (sherpa-onnx KWS, the 3.3M-parameter
+  gigaspeech model, in the prototypes) checks each utterance for the names, and
+  a hit counts only when the name starts within 0.5 s of the utterance's speech
+  onset (the onset rule). Only an utterance that passes both is handed to
+  `ah task create --voice-prompt-file <wav> --voice-required-leader "<leader>"`,
+  which transcribes it with the shared pipeline and creates a task only when
+  the transcript opens with the name. The background process loads the
+  spotter but no ASR model. Matching
   (`ah_voice::leader`) ignores case and punctuation, skips up to two leading
   filler words ("Hey", "OK"), and lets a word of five or more letters differ
-  by one edit, so transcription variants such as "Harbour. Please" count.
+  by one edit, so transcription variants such as "Wiggle." for "Wiggles," count.
 - The normal resident Tier-1 memory budget applies with always-on disabled.
   Always-on mode must report its additional RSS, idle CPU, thread, and audio
   device costs separately and must not load ASR/TTS or large semantic-index
-  models into the baseline resident launcher.
+  models into the baseline resident launcher. The keyword spotter's share of
+  the always-on budget is about 6 MB resident and about 1.7% of one core while
+  listening, as the prototype measured
+  (`PoC/voice-mode/wake-and-voice-id/README.md`).
+- When the user has enrolled their voice, an accepted wake is also checked
+  against the enrolled voice profile; a rejected wake shows a subtle
+  "heard, not acting" cue in the tray and sends nothing.
 
 ### Audio Tray State
 
@@ -284,6 +313,12 @@ state, so editing or deleting the token changes the chip.
   from prompt mentions, its text uses the accent color. In Task mode the
   effective agents are visible as mention chips and in the options panel.
 - The chip's remove button deletes the token from the prompt.
+
+Besides these sigils, the launcher offers Agent Harbor's
+[input commands](Input-Commands.md), such as `/search` (`/s`) and
+`/search-chats` (`/sc`), whose results replace the autocomplete list as the
+user types (FES-AREQ1). How they share `/` with workflows is open decision D1
+of that spec.
 
 These sigils are specific to the launcher. The TUI uses `/` for filesystem
 paths (see [Task-Entry-TUI-PRD.md](Task-Entry-TUI-PRD.md)); aligning `/` across
@@ -423,8 +458,9 @@ the dedicated [Slint design brief](Design-System/Slint-Tier1-Launcher-Design-Bri
 ## Configuration and Defaults
 
 - Direct mode shortcuts are configurable.
-- Hold-to-talk shortcut, always-on enabled/disabled state, leader token, leader
-  suffix, silence timeout, max capture duration, microphone device, and
+- Hold-to-talk shortcut, always-on enabled/disabled state, leader token (the
+  Manager's name, with no default), leader suffix (empty by default), silence
+  timeout, max capture duration, microphone device, and
   audio-save policy are configurable. Microphone selection uses explicit
   `default`, `id:<device-id>`, or `name:<device-name>` forms.
 - Last-used coding selections and web chat selections are remembered separately.

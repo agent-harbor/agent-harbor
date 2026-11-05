@@ -1,0 +1,98 @@
+#+TITLE: A closing Markdown fence leaves inline-property suppression enabled
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-03
+  :observed_in: agent-harbor @ 867bbc96ea76941dfb0af631738154526461ec1d (origin/agents); installed ah 0.6.16-dev (channel release)
+  :area: crates/ah-cli/src/lint/parser.rs (is_in_code_block), crates/ah-cli/src/lint/rules.rs (check_no_inline_properties)
+  :END:
+
+* Observed
+
+  A =#+PROPERTY: demo forbidden= directive outside any example fails plain
+  =ah lint= with exit 1. Adding a closed Markdown example immediately before
+  the same directive makes lint exit 0 with no issues. The directive remains
+  outside the closed example.
+
+  The synced =is_in_code_block= helper checks =starts_with("```")= in its
+  opening-marker branch before checking =trimmed == "```"= in its closing
+  branch. A closing fence therefore sets =in_block = true= again. Subsequent
+  inline property directives are filtered out by =StatusFile::parse=.
+
+* Expected
+
+  =ah-lib/specs/Milestones-Files.md=, section =Property Syntax Validation=,
+  prohibits =#+PROPERTY:= directives outside code blocks. A closed example
+  must not suppress diagnostics for later directives. The helper's own
+  documented contract is to identify lines inside an Org or Markdown example.
+
+* Evidence
+
+  Measured with =/home/zahary/.nix-profile/bin/ah=, version =0.6.16-dev=,
+  after fetching and rebasing the clean checkout onto the recorded
+  =origin/agents= commit. Open and resolved issue history searches for
+  =is_in_code_block= and =closing fence= found no existing record.
+
+  The two fixture files differ only by a closed example before the directive:
+
+  #+begin_src text
+  ```org
+  Example.
+  ```
+  ,#+PROPERTY: demo forbidden
+  #+end_src
+
+  Actual unfenced output:
+
+  #+begin_src text
+  [ERROR] Line:2: Found '#+PROPERTY: demo' - must use :PROPERTIES: block syntax instead
+  1 error(s), 0 warning(s) in 1 file(s)
+  #+end_src
+
+  Actual fenced output:
+
+  #+begin_src text
+  ✓ 1 file(s) checked, no issues found
+  #+end_src
+
+  Self-contained reproduction from the repository root:
+
+  #+begin_src javascript
+  const fs = require('node:fs');
+  const cp = require('node:child_process');
+  const os = require('node:os');
+  const path = require('node:path');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ah-fence-'));
+  const body = [
+    '* Document', ':PROPERTIES:', ':next_steps: Check fixture',
+    ':last_updated: 2026-11-03', ':current_milestone: T1', ':END:',
+    '* Introduction', ':PROPERTIES:', ':initiative_goals: Verify directive linting',
+    ':related_specs: fixture', ':END:', '* Milestones', '** T1: Check',
+    ':PROPERTIES:', ':status: planned', ':END:', '*** Deliverables',
+    '- [ ] Check the file.', '*** Verification', '- test_name: test_fixture',
+    '  description: Planned fixture test', '  status: pending', '',
+  ].join('\n');
+  for (const [name, example] of [
+    ['unfenced', ''], ['fenced', '```org\nExample.\n```\n'],
+  ]) {
+    const file = path.join(directory, name + '.milestones.org');
+    fs.writeFileSync(file, '#+TITLE: Fixture Milestones\n' + example +
+      '#+PROPERTY: demo forbidden\n' + body);
+    const result = cp.spawnSync('ah', ['lint', file], { encoding: 'utf8' });
+    console.log(name, result.status, result.stdout, result.stderr);
+  }
+  fs.rmSync(directory, { recursive: true });
+  #+end_src
+
+  Full measured output is retained in
+  =.repro/fm1-ah-fence-repro.log= in the discovery workspace. The source
+  condition is independently inspectable at the recorded commit.
+
+* Related
+
+  - =ah-lib/specs/Milestones-Files.md=, =Property Syntax Validation=.
+  - =crates/ah-cli/src/lint/parser.rs=,
+    =test_inline_property_in_code_block_ignored= covers a directive inside a
+    fenced example; the missing rejection twin is after its closing fence.
+  - =ah-lib/specs/Issue-Files.md= governs this issue artifact.

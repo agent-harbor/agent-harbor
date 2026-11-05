@@ -4,6 +4,41 @@
 
 ---
 
+## Planned Changes
+
+☐ Planned. Operator decision of 2026-11-04: `ah enroll` is retired and folded
+into `ah login`, so one command connects a machine to a server, whether a
+person signs in or an operator enrolls a host unattended. Plan:
+[2026-10-22-Login-First-Onboarding-and-Vault-Sync.milestones.org](../../milestones/2026-10-22-Login-First-Onboarding-and-Vault-Sync.milestones.org).
+
+Nothing `ah enroll` does is lost:
+
+| `ah enroll` today ([server.md § ah enroll](server.md#ah-enroll))                        | Planned                                                                                                                                            |
+| --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ah enroll install --bootstrap-token[-file]` (unattended, `ah executors mint-token`)    | `ah login --bootstrap-token[-file] <TOKEN>`                                                                                                        |
+| `--identity-provider spiffe\|files\|vault\|exec` and its socket and certificate options | the same options on `ah login`                                                                                                                     |
+| `--fleet-url`                                                                           | `ah login --fleet-url`                                                                                                                             |
+| `--unless-enrolled` (idempotent re-runs; the NixOS `enrollments` option)                | `ah login --unless-enrolled`                                                                                                                       |
+| promoting an automatic enrollment to an operator one                                    | `ah login --bootstrap-token[-file]` against a hub that has the automatic one promotes it, as `install` does                                        |
+| `ah enroll list`, `status` (with why a row is disconnected)                             | `ah login list`, `ah login status`                                                                                                                 |
+| `ah enroll pause`, `resume`, `set-default`, `reload`, `share --team`                    | `ah login pause`, `resume`, `set-default`, `reload`, `share --team`                                                                                |
+| `ah enroll uninstall` (wipes the identity)                                              | `ah logout --enrollment <NAME>` (removes that operator enrollment and wipes its identity; plain `ah logout` keeps removing only the automatic one) |
+| `ah enroll daemon enable\|disable\|status\|restart\|set`                                | `ah login service enable\|disable\|status\|restart\|set`                                                                                           |
+| the `ah-enroll-admin` Unix group                                                        | unchanged: it gates the operator forms of `ah login`                                                                                               |
+
+The names in the right-hand column are this spec's proposal; the decision is
+that every capability moves to `ah login`.
+
+`ah login --server <NAME|URL>` and `ah logout --server` become `--hub`, as on
+every command ([Fleet-Observability.md](../Fleet-Observability.md)
+FOBS-AREQ16).
+
+The semantics stay [Executor-Enrollment.md](../Executor-Enrollment.md)'s
+(§ 2.3, § 2.4). `ah login status` also reports each enrollment's dialed
+address, connection attempt and identity expiry
+([Fleet-Observability.md](../Fleet-Observability.md) § 4.2). The NixOS
+`ah-enrollment-daemon` module moves to `ah login` in the same change.
+
 ## Authentication Commands (`ah login`, `ah logout`)
 
 The authentication command group connects a machine to a central Agent Harbor control plane, manages developer credentials, and synchronizes fleet platform sessions. Under the **CLI Specifications vs. Domain Specifications Principle**, this document defines the command interface, terminal flows, exit codes, and flag precedence. For platform security, token vaults, and daemon sync mechanisms, see the authoritative domain specifications:

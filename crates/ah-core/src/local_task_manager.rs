@@ -2669,8 +2669,23 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::InvestigationVerdict(_) => {
                             "InvestigationVerdict".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::SessionActivityObservation(_) => {
+                            "SessionActivityObservation".to_string()
+                        }
                         ah_rest_api_contract::types::SessionEvent::SessionAwaitingInputKind(_) => {
                             "SessionAwaitingInputKind".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::SessionGitCommitAttributed(_) => {
+                            "SessionGitCommitAttributed".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::SessionPullRequestAttributed(_) => {
+                            "SessionPullRequestAttributed".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::SessionRepoInventorySample(_) => {
+                            "SessionRepoInventorySample".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::SessionDeepResearchCompleted(_) => {
+                            "SessionDeepResearchCompleted".to_string()
                         }
                     };
                     tracing::trace!(
@@ -4200,7 +4215,13 @@ fn convert_api_session_event(
         | ApiSessionEvent::ProxySilence(_)
         // Its verdict (HD-AREQ3) travels the same way.
         | ApiSessionEvent::SessionAwaitingInputKind(_)
-        | ApiSessionEvent::InvestigationVerdict(_) => None,
+        | ApiSessionEvent::SessionActivityObservation(_)
+        | ApiSessionEvent::InvestigationVerdict(_)
+        // Badge attribution facts feed analytics, not the timeline.
+        | ApiSessionEvent::SessionGitCommitAttributed(_)
+        | ApiSessionEvent::SessionPullRequestAttributed(_)
+        | ApiSessionEvent::SessionRepoInventorySample(_)
+        | ApiSessionEvent::SessionDeepResearchCompleted(_) => None,
         // Bridged 1:1 so in-process consumers (the TUI) see priority changes
         // the same way the REST SSE stream does.
         // The contract stamps this event in milliseconds; decode it with the

@@ -12,7 +12,9 @@
 //! # What is real
 //!
 //! * The `ah` binary (`CARGO_BIN_EXE_ah`) and its `desktop click`, `type`,
-//!   `desktop stop-all` and `desktop resume` parsing, output and exit codes.
+//!   `tree`, `find`, `element`, `text`, `wait`, `windows`, `list-apps`,
+//!   `action`, `focus`, `screenshot`, `record`, `stop-all` and `resume` parsing,
+//!   output and exit codes.
 //! * The daemon's control socket, connection loop, peer attestation, wire
 //!   codec and the thin client's connect path (`AH_DAEMON_INPROC`, the warm
 //!   path of `ah_server::ensure_daemon_running`, which connects to the daemon
@@ -127,6 +129,8 @@ impl HostedDaemon {
                 acp_sock: None,
                 task_manager_sock: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .expect("write the daemon PID file");
@@ -308,4 +312,232 @@ async fn stop_all_and_resume_are_the_kill_switch_over_the_daemon() {
     .await;
     assert!(again.status.success(), "stderr: {}", stderr(&again));
     assert_eq!(backend.calls().len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// GA7 (second slice): the observation, accessibility-action and capture verbs
+// ---------------------------------------------------------------------------
+//
+// Before this slice `tree`, `find`, `element`, `text`, `wait`, `windows`,
+// `list-apps`, `action`, `focus`, `screenshot` and `record` ran their OS calls
+// in the `ah` child process on macOS. Each of them must now be one request to
+// the daemon, which performs it under its own grant. These tests run the real
+// `ah` binary with the routing seam (`AH_DESKTOP_INPUT_VIA_DAEMON=1`) and check
+// that the fake backend recorded exactly one action, under the daemon's pid.
+// Without the routing, the child runs its own (Linux) path, the backend records
+// nothing, and the test fails.
+
+/// Run `ah desktop <args>` against a fresh hosted daemon and return the child's
+/// output with the calls the daemon's backend recorded.
+async fn run_routed(
+    backend: Arc<FakeBackend>,
+    args: &[&str],
+) -> (
+    std::process::Output,
+    Vec<ah_server::desktop_input::FakeCall>,
+) {
+    let daemon = HostedDaemon::start(backend.clone()).await;
+    let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+    let output = ah_async(daemon.home.clone(), args).await;
+    (output, backend.calls())
+}
+
+/// Assert that exactly one action reached the backend and that the daemon's
+/// process performed it, not the `ah` child.
+fn assert_one_call_by_the_daemon(
+    label: &str,
+    output: &std::process::Output,
+    calls: &[ah_server::desktop_input::FakeCall],
+) {
+    assert_eq!(
+        calls.len(),
+        1,
+        "{label}: exactly one desktop request reached the daemon's backend; \
+         stderr: {}",
+        stderr(output)
+    );
+    assert_eq!(
+        calls[0].caller_pid,
+        std::process::id(),
+        "{label}: the daemon's process performed the verb, not the ah child"
+    );
+}
+
+/// An invented accessibility tree: one window holding one button. The fake
+/// backend answers every tree read with it, as the native read would answer
+/// with the application's own tree.
+fn invented_tree() -> serde_json::Value {
+    serde_json::json!({
+        "path": "0",
+        "role": "window",
+        "name": "Invented Window",
+        "states": [],
+        "actions": [],
+        "children": [{
+            "path": "0/0",
+            "role": "button",
+            "name": "Invented Button",
+            "states": ["enabled"],
+            "actions": ["press"],
+            "children": []
+        }]
+    })
+}
+
+/// A granted fake backend that answers every tree read with `invented_tree`.
+fn backend_with_invented_tree() -> Arc<FakeBackend> {
+    let backend = FakeBackend::granted();
+    for verb in ["tree", "find", "element", "text", "wait"] {
+        backend.set_output(verb, invented_tree());
+    }
+    backend
+}
+
+/// The accessibility-tree verbs: `tree` reads it, and `find`, `element`, `text`
+/// and `wait` filter the same read in the CLI. Each is one daemon read, and the
+/// CLI prints the result it filtered from the daemon's tree.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_cli_tree_and_tree_filtering_verbs_are_performed_by_the_daemon() {
+    let cases: [(&[&str], &str); 5] = [
+        (&["desktop", "tree"], "Invented Button"),
+        (
+            &["desktop", "find", "--role", "button"],
+            "1 element(s) found.",
+        ),
+        (&["desktop", "element", "0/0"], "Role:    button"),
+        (&["desktop", "text", "0/0"], ""),
+        (
+            &["desktop", "wait", "role:button", "--timeout", "1"],
+            "Condition met",
+        ),
+    ];
+    for (args, expected) in cases {
+        let (output, calls) = run_routed(backend_with_invented_tree(), args).await;
+        let label = args.join(" ");
+        assert_one_call_by_the_daemon(&label, &output, &calls);
+        assert!(
+            output.status.success(),
+            "{label}: stderr: {}",
+            stderr(&output)
+        );
+        assert!(
+            stdout(&output).contains(expected),
+            "{label}: the CLI prints what it filtered from the daemon's tree: {}",
+            stdout(&output)
+        );
+    }
+}
+
+/// `windows` and `list-apps` are observations of the window server. The CLI
+/// prints the lists the daemon answered with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_cli_windows_and_list_apps_are_performed_by_the_daemon() {
+    let windows = FakeBackend::granted();
+    windows.set_output(
+        "windows",
+        serde_json::json!([{
+            "app": "Invented App",
+            "title": "Invented Title",
+            "document": null,
+            "focused": true,
+            "bounds": null
+        }]),
+    );
+    let (output, calls) = run_routed(windows, &["desktop", "windows"]).await;
+    assert_one_call_by_the_daemon("desktop windows", &output, &calls);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    assert!(
+        stdout(&output).contains("Invented App: \"Invented Title\" *focused*"),
+        "{}",
+        stdout(&output)
+    );
+
+    let apps = FakeBackend::granted();
+    apps.set_output(
+        "list-apps",
+        serde_json::json!([{"name": "Invented App", "pid": 4242}]),
+    );
+    let (output, calls) = run_routed(apps, &["desktop", "list-apps"]).await;
+    assert_one_call_by_the_daemon("desktop list-apps", &output, &calls);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    assert!(
+        stdout(&output).contains("Invented App (pid 4242)"),
+        "{}",
+        stdout(&output)
+    );
+}
+
+/// `action` and `focus` drive an element, so they are input and go through the
+/// daemon like `click`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_cli_action_and_focus_are_performed_by_the_daemon() {
+    let (output, calls) =
+        run_routed(FakeBackend::granted(), &["desktop", "action", "0", "click"]).await;
+    assert_one_call_by_the_daemon("desktop action", &output, &calls);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    assert!(
+        stdout(&output).contains("performed click on 0"),
+        "{}",
+        stdout(&output)
+    );
+
+    let (output, calls) = run_routed(FakeBackend::granted(), &["desktop", "focus", "0"]).await;
+    assert_one_call_by_the_daemon("desktop focus", &output, &calls);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    assert!(stdout(&output).contains("focused 0"), "{}", stdout(&output));
+}
+
+/// `screenshot` and `record` capture the screen. The output path is resolved in
+/// the CLI, because the daemon's working directory is not the caller's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_cli_screenshot_and_record_are_performed_by_the_daemon() {
+    let scratch = tempfile::tempdir().expect("scratch output dir");
+    let shot = scratch.path().join("shot.png");
+    let shot_arg = shot.to_string_lossy().into_owned();
+    let (output, calls) = run_routed(
+        FakeBackend::granted(),
+        &["desktop", "screenshot", "--output", &shot_arg],
+    )
+    .await;
+    assert_one_call_by_the_daemon("desktop screenshot", &output, &calls);
+
+    let movie = scratch.path().join("movie.mov");
+    let movie_arg = movie.to_string_lossy().into_owned();
+    let (output, calls) = run_routed(
+        FakeBackend::granted(),
+        &[
+            "desktop",
+            "record",
+            "--duration",
+            "0.1",
+            "--output",
+            &movie_arg,
+        ],
+    )
+    .await;
+    assert_one_call_by_the_daemon("desktop record", &output, &calls);
+}
+
+/// A capture without Screen Recording is the structured `grant-missing` naming
+/// Screen Recording, not Accessibility, and nothing is captured in the CLI.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_capture_without_screen_recording_is_grant_missing_and_nothing_is_done_in_the_cli() {
+    let backend = FakeBackend::with_grants(GrantState::Granted, GrantState::Denied);
+    let scratch = tempfile::tempdir().expect("scratch output dir");
+    let shot = scratch.path().join("denied.png");
+    let shot_arg = shot.to_string_lossy().into_owned();
+    let (output, calls) =
+        run_routed(backend, &["desktop", "screenshot", "--output", &shot_arg]).await;
+    assert!(
+        !output.status.success(),
+        "a missing grant must fail the capture"
+    );
+    let err = stderr(&output);
+    assert!(
+        err.contains("Screen Recording"),
+        "the grant is named: {err}"
+    );
+    assert!(err.contains("ah health fix-screen-recording"), "{err}");
+    assert!(calls.is_empty(), "nothing is captured: {calls:?}");
+    assert!(!shot.exists(), "no file is written by the CLI");
 }

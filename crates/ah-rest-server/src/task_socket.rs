@@ -8,6 +8,7 @@ use std::{
 };
 
 use ah_core::task_manager_wire::TaskManagerMessage;
+use ah_recorder::screen_snapshot::ScreenModel;
 use tokio::sync::broadcast;
 use tracing::debug;
 
@@ -58,6 +59,12 @@ struct SessionTerminal {
     /// PTY byte offset just past the last `PtyData` recorded.
     next_offset: Option<u64>,
     sender: broadcast::Sender<TaskManagerMessage>,
+    /// The grid the recorder last reported (`PtyResize`).
+    last_size: Option<(u16, u16)>,
+    /// The grid in effect where `frames` begin ([`ScreenSubscription::size`]):
+    /// the last size when the frames were cleared, then each resize the
+    /// backlog evicts.
+    start_size: Option<(u16, u16)>,
     recorder_attached: bool,
     /// When the stream ended (its `PtyExit`), or its recorder left.
     ended_at: Option<Instant>,
@@ -66,6 +73,95 @@ struct SessionTerminal {
     /// new frame evicts one, so the session is counted in
     /// `sessions_with_eviction` and logged only on its first eviction.
     ever_evicted: bool,
+    /// The terminal model attaching followers are painted from. Unlike the
+    /// frames it is never evicted while the session is kept: it is what
+    /// stays correct after the start of the stream left the backlog.
+    screen: ScreenTracker,
+    /// The session's `PtyExit`, once seen: a follower painted from the
+    /// snapshot after the exit still has to learn it. A new stream (a floor
+    /// that moves the position) clears it.
+    exit: Option<TaskManagerMessage>,
+}
+
+/// The hub's [`ScreenModel`] of one session, aligned to the PTY stream by
+/// byte offset.
+///
+/// A recorder that reconnects announces with `BacklogFloor` where its resent
+/// output starts, which is usually before where the stream already stands
+/// (it resends what `recording.ahr` may lack); those bytes are already in the
+/// model and are skipped. A floor beyond the model's position means bytes the
+/// model never saw — the server joined the stream late, or the recorder
+/// dropped output — and the model no longer holds the whole stream
+/// (`complete` is false): a follower is then painted from `recording.ahr`
+/// instead (`crate::terminal_snapshot`).
+struct ScreenTracker {
+    model: ScreenModel,
+    /// PTY offset just past the last byte in `model`, once a position is known.
+    offset: Option<u64>,
+    /// Resent bytes still to skip.
+    skip: u64,
+    /// Whether `model` holds the stream from its first byte.
+    complete: bool,
+}
+
+impl ScreenTracker {
+    fn new() -> Self {
+        Self {
+            // The recorder announces the real size after its first floor.
+            model: ScreenModel::new(80, 24),
+            offset: None,
+            skip: 0,
+            complete: true,
+        }
+    }
+
+    fn floor(&mut self, floor: u64) {
+        match self.offset {
+            None => {
+                // Output modelled before any position is known cannot be
+                // aligned with the stream that follows.
+                if floor != 0 || self.model.has_output() {
+                    self.complete = false;
+                }
+                self.offset = Some(floor);
+                self.skip = 0;
+            }
+            Some(at) if floor < at => self.skip = at - floor,
+            Some(at) if floor > at => {
+                self.complete = false;
+                self.offset = Some(floor);
+                self.skip = 0;
+            }
+            Some(_) => self.skip = 0,
+        }
+    }
+
+    fn data(&mut self, bytes: &[u8]) {
+        let skipped = usize::try_from(self.skip).unwrap_or(usize::MAX).min(bytes.len());
+        self.skip -= skipped as u64;
+        let fresh = &bytes[skipped..];
+        self.model.process(fresh);
+        if let Some(offset) = self.offset.as_mut() {
+            *offset += fresh.len() as u64;
+        }
+    }
+
+    /// Whether the model shows what the session's terminal shows. Besides
+    /// `complete`, the model must have seen the stream at all: an entry made
+    /// for a follower before any recorder spoke to this server (it just
+    /// restarted, or the entry was swept) is blank, not the session's screen.
+    fn trustworthy(&self) -> bool {
+        self.complete && (self.offset.is_some() || self.model.has_output())
+    }
+}
+
+/// A [`ScreenModel`]'s snapshot as follower frames: the agent's grid, then the
+/// bytes that paint it.
+pub fn snapshot_frames(model: &ScreenModel) -> Vec<TaskManagerMessage> {
+    vec![
+        TaskManagerMessage::PtyResize(model.size()),
+        TaskManagerMessage::PtyData(model.snapshot()),
+    ]
 }
 
 impl SessionTerminal {
@@ -76,16 +172,21 @@ impl SessionTerminal {
             floor: None,
             next_offset: None,
             sender: broadcast::channel(HUB_BROADCAST_CAPACITY).0,
+            last_size: None,
+            start_size: None,
             recorder_attached: false,
             ended_at: None,
             last_frame_at: now,
             ever_evicted: false,
+            screen: ScreenTracker::new(),
+            exit: None,
         }
     }
 
     /// Drop every retained frame; the floor moves up to the stream position.
     fn clear_frames(&mut self) {
         self.frames.clear();
+        self.start_size = self.last_size;
         self.total_bytes = 0;
         self.floor = self.next_offset;
     }
@@ -103,9 +204,20 @@ impl SessionTerminal {
             if let (TaskManagerMessage::PtyData(bytes), Some(floor)) = (&frame, self.floor) {
                 self.floor = Some(floor + bytes.len() as u64);
             }
+            if let TaskManagerMessage::PtyResize(size) = frame {
+                self.start_size = Some(size);
+            }
             evicted += 1;
         }
         evicted
+    }
+
+    fn raw_subscription(&self) -> TerminalSubscription {
+        TerminalSubscription {
+            floor: self.floor,
+            backlog: self.frames.iter().map(|(frame, _)| frame.clone()).collect(),
+            receiver: self.sender.subscribe(),
+        }
     }
 }
 
@@ -124,14 +236,84 @@ pub struct TerminalSubscription {
     pub receiver: broadcast::Receiver<TaskManagerMessage>,
 }
 
+/// What a follower painted from a screen snapshot subscribes to
+/// ([`TaskSocketHub::subscribe_screen`]).
+pub struct ScreenSubscription {
+    /// The frames that paint the current screen — the grid, the snapshot and,
+    /// after the session's exit, its `PtyExit` — when the hub's model shows
+    /// the session's terminal. `None` when it does not; the caller then
+    /// paints from `recording.ahr` up to [`Self::raw`]'s floor and
+    /// [`Self::raw`]'s backlog, or, without a recording, from the backlog
+    /// alone.
+    pub snapshot: Option<Vec<TaskManagerMessage>>,
+    /// PTY offset the snapshot stands at, when known: the offset of the first
+    /// live byte that follows it (after [`Self::skip`]).
+    pub offset: Option<u64>,
+    /// Bytes of `PtyData` at the front of the live stream the snapshot
+    /// already holds: output a reconnecting recorder is resending. The
+    /// follower drops them ([`ResentFilter`]).
+    pub skip: u64,
+    /// The live stream, and — only when there is no snapshot — the retained
+    /// frames. Taken under the same lock as the snapshot, so the first live
+    /// frame follows the snapshot exactly.
+    pub raw: TerminalSubscription,
+    /// Without a snapshot: the PTY's grid where [`Self::raw`]'s retained
+    /// frames begin, when the recorder has reported one. The frames may no
+    /// longer hold that report (the backlog evicted it, or a gap in the stream
+    /// cleared it), so a follower painted from them alone is told the grid
+    /// first: without it the agent's cursor movements land on the follower's
+    /// default grid, and a 197×43 screen is drawn as garbage on 80×24. A later
+    /// resize the frames hold applies from where it stands.
+    pub size: Option<(u16, u16)>,
+}
+
+/// Drops the `PtyData` bytes at the front of a live stream that a snapshot
+/// already painted ([`ScreenSubscription::skip`]).
+#[derive(Debug, Default)]
+pub struct ResentFilter {
+    skip: u64,
+}
+
+impl ResentFilter {
+    pub fn new(skip: u64) -> Self {
+        Self { skip }
+    }
+
+    /// `msg` with what the snapshot already holds removed; `None` when
+    /// nothing of it is left.
+    pub fn admit(&mut self, msg: TaskManagerMessage) -> Option<TaskManagerMessage> {
+        match msg {
+            TaskManagerMessage::PtyData(bytes) if self.skip > 0 => {
+                let skipped = usize::try_from(self.skip).unwrap_or(usize::MAX).min(bytes.len());
+                self.skip -= skipped as u64;
+                (skipped < bytes.len())
+                    .then(|| TaskManagerMessage::PtyData(bytes[skipped..].to_vec()))
+            }
+            other => Some(other),
+        }
+    }
+}
+
+/// One session's terminal state, behind its own lock.
+type SharedTerminal = std::sync::Arc<std::sync::Mutex<SessionTerminal>>;
+
 /// In-memory buffer + broadcaster for PTY streams coming from the task-manager socket.
 pub struct TaskSocketHub {
-    /// One lock for both the backlogs and the broadcasters: recording a frame
-    /// and taking a subscription are atomic with respect to each other.
-    sessions: std::sync::Mutex<HashMap<String, SessionTerminal>>,
+    /// The sessions. Each has its own lock, held for both recording a frame
+    /// (backlog, terminal model, broadcast) and taking a subscription, so the
+    /// two are atomic with respect to each other; the map's lock is held only
+    /// to find or add a session, so one session's output — parsed into its
+    /// terminal model as it arrives — never delays another's.
+    sessions: std::sync::Mutex<HashMap<String, SharedTerminal>>,
     last_sweep: std::sync::Mutex<Instant>,
     evicted_frames: AtomicU64,
     evicted_sessions: AtomicU64,
+}
+
+/// Lock `terminal`. A panic while holding the lock leaves plain data behind;
+/// keep serving.
+fn lock_terminal(terminal: &SharedTerminal) -> std::sync::MutexGuard<'_, SessionTerminal> {
+    terminal.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl TaskSocketHub {
@@ -144,9 +326,18 @@ impl TaskSocketHub {
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, SessionTerminal>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, SharedTerminal>> {
         // A panic while holding the lock leaves plain data behind; keep serving.
         self.sessions.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// `session`'s terminal state, added if this is the first that is heard
+    /// of it.
+    fn terminal(&self, session: &str) -> SharedTerminal {
+        let now = Instant::now();
+        std::sync::Arc::clone(self.lock().entry(session.to_string()).or_insert_with(|| {
+            std::sync::Arc::new(std::sync::Mutex::new(SessionTerminal::new(now)))
+        }))
     }
 
     /// Record an incoming PTY message and broadcast to followers.
@@ -160,19 +351,20 @@ impl TaskSocketHub {
     pub async fn record(&self, session: &str, msg: TaskManagerMessage) {
         self.sweep_if_due();
         let now = Instant::now();
-        let mut sessions = self.lock();
-        let terminal =
-            sessions.entry(session.to_string()).or_insert_with(|| SessionTerminal::new(now));
+        let shared = self.terminal(session);
+        let mut terminal = lock_terminal(&shared);
         terminal.last_frame_at = now;
 
         match &msg {
             TaskManagerMessage::BacklogFloor(offset) => {
+                terminal.screen.floor(*offset);
                 if terminal.next_offset == Some(*offset) {
                     return;
                 }
                 terminal.next_offset = Some(*offset);
                 terminal.clear_frames();
                 terminal.ended_at = None;
+                terminal.exit = None;
                 let _ = terminal.sender.send(msg);
                 return;
             }
@@ -180,9 +372,21 @@ impl TaskSocketHub {
                 if let Some(next) = terminal.next_offset.as_mut() {
                     *next += bytes.len() as u64;
                 }
+                terminal.screen.data(bytes);
+            }
+            // A command's output is drawn into the same terminal by every
+            // follower (`pty_to_ws_message`), so it is part of the screen.
+            // It carries no PTY offset.
+            TaskManagerMessage::CommandChunk(chunk) => {
+                terminal.screen.model.process(&chunk.data);
+            }
+            TaskManagerMessage::PtyResize((cols, rows)) => {
+                terminal.last_size = Some((*cols, *rows));
+                terminal.screen.model.resize(*cols, *rows);
             }
             TaskManagerMessage::PtyExit(_) => {
                 terminal.ended_at = Some(now);
+                terminal.exit = Some(msg.clone());
             }
             _ => {}
         }
@@ -223,23 +427,52 @@ impl TaskSocketHub {
     /// [`Self::subscribe`] with the stream position of the backlog's start.
     pub async fn subscribe_from_floor(&self, session: &str) -> TerminalSubscription {
         self.sweep_if_due();
-        let now = Instant::now();
-        let mut sessions = self.lock();
-        let terminal =
-            sessions.entry(session.to_string()).or_insert_with(|| SessionTerminal::new(now));
-        TerminalSubscription {
-            floor: terminal.floor,
-            backlog: terminal.frames.iter().map(|(frame, _)| frame.clone()).collect(),
-            receiver: terminal.sender.subscribe(),
+        let shared = self.terminal(session);
+        let terminal = lock_terminal(&shared);
+        terminal.raw_subscription()
+    }
+
+    /// Subscribe to the live stream, painted first from the hub's screen
+    /// model (`specs/REST-Service/API.md` § "Attach Session Terminal",
+    /// backlog `screen`).
+    pub async fn subscribe_screen(&self, session: &str) -> ScreenSubscription {
+        self.sweep_if_due();
+        let shared = self.terminal(session);
+        let terminal = lock_terminal(&shared);
+        if !terminal.screen.trustworthy() {
+            return ScreenSubscription {
+                snapshot: None,
+                offset: None,
+                skip: 0,
+                raw: terminal.raw_subscription(),
+                size: terminal.start_size,
+            };
+        }
+        let mut frames = snapshot_frames(&terminal.screen.model);
+        if terminal.last_size.is_none() {
+            // No size was ever reported: the model's grid is its default, not
+            // the agent's, and the follower keeps its own.
+            frames.retain(|frame| !matches!(frame, TaskManagerMessage::PtyResize(_)));
+        }
+        frames.extend(terminal.exit.clone());
+        ScreenSubscription {
+            snapshot: Some(frames),
+            offset: terminal.screen.offset,
+            skip: terminal.screen.skip,
+            // The retained frames are not needed beside a snapshot.
+            raw: TerminalSubscription {
+                floor: terminal.floor,
+                backlog: Vec::new(),
+                receiver: terminal.sender.subscribe(),
+            },
+            size: None,
         }
     }
 
     /// A recorder control connection for `session` was registered.
     pub async fn recorder_attached(&self, session: &str) {
-        let now = Instant::now();
-        let mut sessions = self.lock();
-        let terminal =
-            sessions.entry(session.to_string()).or_insert_with(|| SessionTerminal::new(now));
+        let shared = self.terminal(session);
+        let mut terminal = lock_terminal(&shared);
         terminal.recorder_attached = true;
         terminal.ended_at = None;
     }
@@ -248,7 +481,9 @@ impl TaskSocketHub {
     /// kept for [`HUB_ENDED_RETENTION`] in case it reconnects, then evicted.
     pub async fn recorder_detached(&self, session: &str) {
         let now = Instant::now();
-        if let Some(terminal) = self.lock().get_mut(session) {
+        let shared = self.lock().get(session).cloned();
+        if let Some(shared) = shared {
+            let mut terminal = lock_terminal(&shared);
             terminal.recorder_attached = false;
             terminal.ended_at.get_or_insert(now);
         }
@@ -270,26 +505,35 @@ impl TaskSocketHub {
     }
 
     /// The eviction policy, with an explicit clock for tests.
+    ///
+    /// Lock order is the map, then a session; nothing takes the map while
+    /// holding a session's lock. A frame recorded into a session in the
+    /// instant it is evicted (it ended, or nobody followed it) is lost with
+    /// it, as a frame arriving just after would start a fresh entry anyway.
     fn sweep(&self, now: Instant) {
         let mut sessions = self.lock();
         // A session whose stream ended goes entirely once the retention has
         // passed; dropping its broadcaster ends every live follower's stream.
         // So does one no recorder ever attached to — a follower subscribed to
         // a session that never streamed — once nobody follows it any more.
-        sessions.retain(|_, terminal| match terminal.ended_at {
-            Some(ended) => {
-                terminal.recorder_attached || now.duration_since(ended) < HUB_ENDED_RETENTION
-            }
-            None => {
-                terminal.recorder_attached
-                    || terminal.sender.receiver_count() > 0
-                    || now.duration_since(terminal.last_frame_at) < HUB_ENDED_RETENTION
+        sessions.retain(|_, shared| {
+            let terminal = lock_terminal(shared);
+            match terminal.ended_at {
+                Some(ended) => {
+                    terminal.recorder_attached || now.duration_since(ended) < HUB_ENDED_RETENTION
+                }
+                None => {
+                    terminal.recorder_attached
+                        || terminal.sender.receiver_count() > 0
+                        || now.duration_since(terminal.last_frame_at) < HUB_ENDED_RETENTION
+                }
             }
         });
         // A live session nobody follows keeps its position but not its frames
         // — when it has a position: without one, the frames are the only
         // backlog a follower could be served.
-        for terminal in sessions.values_mut() {
+        for shared in sessions.values() {
+            let mut terminal = lock_terminal(shared);
             if !terminal.frames.is_empty()
                 && terminal.next_offset.is_some()
                 && terminal.sender.receiver_count() == 0
@@ -621,5 +865,184 @@ mod tests {
         drop(follower);
         hub.sweep(now + HUB_ENDED_RETENTION + Duration::from_secs(1));
         assert_eq!(hub.session_count(), 0, "an unfollowed one is evicted");
+    }
+
+    /// The screen a snapshot paints, as a fresh terminal of its grid shows it.
+    fn painted(snapshot: &[TaskManagerMessage]) -> ScreenModel {
+        let mut terminal = ScreenModel::new(80, 24);
+        for frame in snapshot {
+            match frame {
+                TaskManagerMessage::PtyResize((cols, rows)) => terminal.resize(*cols, *rows),
+                TaskManagerMessage::PtyData(bytes) => terminal.process(bytes),
+                _ => {}
+            }
+        }
+        terminal
+    }
+
+    /// A follower that attaches after the start of the stream left the
+    /// backlog is still painted the whole screen, on the agent's grid, with
+    /// the modes the agent set at its start; and the first live frame is the
+    /// one after the snapshot.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_late_follower_is_painted_the_whole_screen() {
+        let hub = TaskSocketHub::new();
+        let session = "sess-snapshot";
+        hub.record(session, TaskManagerMessage::BacklogFloor(0)).await;
+        hub.record(session, TaskManagerMessage::PtyResize((100, 30))).await;
+        hub.record(
+            session,
+            TaskManagerMessage::PtyData(b"\x1b[?2004h\x1b[?1049h\x1b[HHEADER".to_vec()),
+        )
+        .await;
+        // Enough incremental redraws to evict the header from the backlog.
+        for i in 0..(HUB_MAX_FRAMES + 50) {
+            hub.record(
+                session,
+                TaskManagerMessage::PtyData(format!("\x1b[10;5Htick {i:06}").into_bytes()),
+            )
+            .await;
+        }
+        let raw = hub.subscribe(session).await.0;
+        assert!(
+            !raw.iter().any(
+                |frame| matches!(frame, TaskManagerMessage::PtyData(bytes) if bytes.windows(6).any(|w| w == b"HEADER"))
+            ),
+            "the premise: the header left the backlog"
+        );
+
+        let subscription = hub.subscribe_screen(session).await;
+        let snapshot = subscription.snapshot.expect("the model holds the whole stream");
+        assert_eq!(snapshot[0], TaskManagerMessage::PtyResize((100, 30)));
+        let screen = painted(&snapshot);
+        let text = screen.screen().contents();
+        assert!(text.contains("HEADER"), "{text}");
+        assert!(
+            text.contains(&format!("tick {:06}", HUB_MAX_FRAMES + 49)),
+            "{text}"
+        );
+        assert!(screen.screen().bracketed_paste());
+        assert!(screen.screen().alternate_screen());
+
+        let mut live = subscription.raw.receiver;
+        hub.record(session, TaskManagerMessage::PtyData(b"next".to_vec())).await;
+        assert_eq!(
+            live.recv().await.unwrap(),
+            TaskManagerMessage::PtyData(b"next".to_vec())
+        );
+    }
+
+    /// A recorder that reconnects resends output the model already holds; it
+    /// is not drawn twice. A floor past the model's position (bytes it never
+    /// saw) leaves no snapshot to trust, and neither does a stream that
+    /// starts past offset 0 (this server joined it late).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_model_follows_the_stream_by_offset() {
+        let hub = TaskSocketHub::new();
+        let session = "sess-offsets";
+        hub.record(session, TaskManagerMessage::BacklogFloor(0)).await;
+        hub.record(session, TaskManagerMessage::PtyData(b"abc".to_vec())).await;
+        hub.record(session, TaskManagerMessage::PtyData(b"def".to_vec())).await;
+        // Reconnect: resend from 2 ("cdef"), then new output.
+        hub.record(session, TaskManagerMessage::BacklogFloor(2)).await;
+        hub.record(session, TaskManagerMessage::PtyData(b"cd".to_vec())).await;
+        hub.record(session, TaskManagerMessage::PtyData(b"efGH".to_vec())).await;
+        let snapshot = hub.subscribe_screen(session).await.snapshot.expect("complete");
+        assert_eq!(
+            painted(&snapshot).screen().contents().trim_end(),
+            "abcdefGH"
+        );
+
+        // A gap: bytes 8..20 never reached this server.
+        hub.record(session, TaskManagerMessage::BacklogFloor(20)).await;
+        hub.record(session, TaskManagerMessage::PtyData(b"late".to_vec())).await;
+        assert!(hub.subscribe_screen(session).await.snapshot.is_none());
+
+        let joined_late = "sess-late";
+        hub.record(joined_late, TaskManagerMessage::BacklogFloor(4096)).await;
+        hub.record(joined_late, TaskManagerMessage::PtyData(b"tail".to_vec())).await;
+        let late = hub.subscribe_screen(joined_late).await;
+        assert!(late.snapshot.is_none());
+        assert_eq!(
+            late.raw.floor,
+            Some(4096),
+            "the caller rebuilds up to the floor"
+        );
+    }
+
+    /// A follower painted after the session exited learns the exit too.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_snapshot_after_the_exit_carries_it() {
+        let hub = TaskSocketHub::new();
+        let session = "sess-exited";
+        hub.record(session, TaskManagerMessage::BacklogFloor(0)).await;
+        hub.record(session, TaskManagerMessage::PtyData(b"done".to_vec())).await;
+        hub.record(session, TaskManagerMessage::PtyExit(3)).await;
+        let snapshot = hub.subscribe_screen(session).await.snapshot.expect("complete");
+        assert_eq!(snapshot.last(), Some(&TaskManagerMessage::PtyExit(3)));
+    }
+
+    /// A follower that subscribes while a reconnecting recorder is resending
+    /// output is told how much of the live stream its snapshot already
+    /// holds, and with [`ResentFilter`] it draws every byte once.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_follower_attached_mid_resend_draws_each_byte_once() {
+        let hub = TaskSocketHub::new();
+        let session = "sess-resend";
+        hub.record(session, TaskManagerMessage::BacklogFloor(0)).await;
+        hub.record(session, TaskManagerMessage::PtyData(b"abcdef".to_vec())).await;
+        // Reconnect: resend from 2; part of it has arrived.
+        hub.record(session, TaskManagerMessage::BacklogFloor(2)).await;
+        hub.record(session, TaskManagerMessage::PtyData(b"cd".to_vec())).await;
+
+        let subscription = hub.subscribe_screen(session).await;
+        assert_eq!(subscription.skip, 2, "\"ef\" is still to be resent");
+        assert_eq!(subscription.offset, Some(6));
+        assert!(
+            subscription.raw.backlog.is_empty(),
+            "no retained frames beside a snapshot"
+        );
+        let mut screen = painted(&subscription.snapshot.expect("complete"));
+        let mut live = subscription.raw.receiver;
+        let mut filter = ResentFilter::new(subscription.skip);
+
+        hub.record(session, TaskManagerMessage::PtyData(b"efGH".to_vec())).await;
+        if let Some(TaskManagerMessage::PtyData(bytes)) = filter.admit(live.recv().await.unwrap()) {
+            screen.process(&bytes);
+        }
+        assert_eq!(screen.screen().contents().trim_end(), "abcdefGH");
+    }
+
+    /// An entry made for a follower before any recorder spoke to this server
+    /// (it restarted, or the entry was swept) offers no snapshot: it would be
+    /// a blank screen, not the session's.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn an_entry_no_recorder_spoke_to_offers_no_snapshot() {
+        let hub = TaskSocketHub::new();
+        let subscription = hub.subscribe_screen("sess-unheard").await;
+        assert!(subscription.snapshot.is_none());
+        assert_eq!(subscription.raw.floor, None);
+        hub.record("sess-unheard", TaskManagerMessage::BacklogFloor(0)).await;
+        assert!(hub.subscribe_screen("sess-unheard").await.snapshot.is_some());
+    }
+
+    /// A stream that starts again after an exit (the recorder came back)
+    /// does not carry the old exit into new snapshots.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_new_stream_clears_the_old_exit() {
+        let hub = TaskSocketHub::new();
+        let session = "sess-again";
+        hub.record(session, TaskManagerMessage::BacklogFloor(0)).await;
+        hub.record(session, TaskManagerMessage::PtyData(b"one".to_vec())).await;
+        hub.record(session, TaskManagerMessage::PtyExit(0)).await;
+        hub.record(session, TaskManagerMessage::BacklogFloor(1)).await;
+        let snapshot = hub.subscribe_screen(session).await.snapshot.expect("complete");
+        assert!(!snapshot.iter().any(|frame| matches!(frame, TaskManagerMessage::PtyExit(_))));
     }
 }

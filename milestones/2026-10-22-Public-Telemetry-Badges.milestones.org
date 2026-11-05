@@ -2,16 +2,16 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1 Agent Harbor session Git, PR, and deep-research attribution in AHR and ah-analytics
-  :last_updated: 2026-10-22
-  :current_milestone: M1
+  :next_steps: M2 per-user badge rollup store, cross-session deduplication, and opt-in privacy configuration, including the partial test total (sum the repositories with a reported count, flag it tests_partial, render it as a lower bound)
+  :last_updated: 2026-11-05
+  :current_milestone: M2
   :executive_summary: Serve live, server-generated SVG telemetry badges at /badges/users/<handle>/telemetry.svg backed exclusively by work executed inside Agent Harbor sessions (LLM token capture, autonomous session runs, anti-halting recoveries, deep research briefs, and session-attributed Git commits/PRs/LOC deltas), with default-off granular privacy controls and ETag/Cache-Control edge caching.
   :END:
 
 * Introduction
   :PROPERTIES:
   :initiative_goals: Record session-attributed Git commits, pull requests, diffstat LOC, workspace inventory, and deep-research briefs inside .ahr session streams; never scrape general non-Agent-Harbor GitHub activity; deduplicate commits and PRs per user across sessions in ah-local-db and ah-analytics; optionally confirm PR merge status via forge webhooks only for commits/PRs already attributed to Agent Harbor sessions; enforce default-off per-category privacy opt-in; serve deterministic 880x232 dark/light SVG cards at GET /badges/users/:handle/telemetry.svg with ETag and stale-while-revalidate caching; expose CLI (ah profile badge) and WebUI badge configuration.
-  :related_specs: [[file:../specs/Public-Telemetry-Badges.md][Public-Telemetry-Badges.md]], [[file:../specs/Session-Analytics.md][Session-Analytics.md]], [[file:../specs/Self-Hosted-Fleet.md][Self-Hosted-Fleet.md]], [[file:../specs/ah-agent-record.md][ah-agent-record.md]]
+  :related_specs: [[file:../specs/Public-Telemetry-Badges.md][Public-Telemetry-Badges.md]], [[file:../specs/Session-Analytics.md][Session-Analytics.md]], [[file:../specs/Self-Hosted-Fleet.md][Self-Hosted-Fleet.md]], [[file:../specs/ah-agent-record.md][ah-agent-record.md]], [[file:../specs/Task-Orchestration-SDK.md][Task-Orchestration-SDK.md]]
   :END:
 
   Every metric on a user's telemetry badge must originate exclusively from work
@@ -38,36 +38,160 @@
 
 ** M1: Agent Harbor session Git, PR, and deep-research attribution in AHR and ah-analytics
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Extend =ah-rest-api-contract= and =ah-recorder= with =SessionGitCommitAttributed=, =SessionPullRequestAttributed=, =SessionRepoInventorySample=, and =SessionDeepResearchCompleted= events carrying privacy-preserving =repo_fingerprint= and =project_fingerprint= SHA-256 digests.
-    - [ ] Hook =session_git= (=crates/ah-rest-server/src/session_git.rs=) and =ah-command-trace-server= so commits, =+additions / -deletions= numstats, and =gh pr= / =glab mr= references created inside an Agent Harbor session are recorded in =events.ahr= and uploaded via =AhrUploader= (=crates/ah-server/src/uploader.rs=).
-    - [ ] Add =Metric::SessionCommits=, =Metric::SessionPullRequests=, =Metric::LinesAdded=, =Metric::LinesRemoved=, =Metric::DeepResearchBriefs=, and =Metric::WorkspaceInventory= plus =GitThroughputDerivation= and =DeepResearchDerivation= to =crates/ah-analytics=.
+    - [X] Extend =ah-rest-api-contract= and =ah-recorder= with =SessionGitCommitAttributed=, =SessionPullRequestAttributed=, =SessionRepoInventorySample=, and =SessionDeepResearchCompleted= events carrying privacy-preserving =repo_fingerprint= and =project_fingerprint= SHA-256 digests.
+    - [X] Hook =session_git= (=crates/ah-rest-server/src/session_git.rs=) and =ah-command-trace-server= so commits, =+additions / -deletions= numstats, and =gh pr= / =glab mr= references created inside an Agent Harbor session are recorded in =events.ahr= and uploaded via =AhrUploader= (=crates/ah-server/src/uploader.rs=).
+    - [X] Add =Metric::SessionCommits=, =Metric::SessionPullRequests=, =Metric::LinesAdded=, =Metric::LinesRemoved=, =Metric::DeepResearchBriefs=, and =Metric::WorkspaceInventory= plus =GitThroughputDerivation= and =DeepResearchDerivation= to =crates/ah-analytics=.
+
+*** Spec Changes
+    - spec: specs/Public-Telemetry-Badges.md
+      sections: Session-Level Git & PR Attribution in .ahr Recordings (items 3–6); Analytics Store & Rollup Extensions
+      summary: Defines the canonical remote form, which remote identifies a repository, the project fingerprint (ah-badge-project-v1:), the payloads' timestamp fields and the SSZ encoding of doc_lines_delta; specifies which commits and requests are the session's (range at finalization excluding every launch ref tip and commits older than the session, the traced git/gh/glab commands, line-count rules) and the derivations' validation and per-session dedup; adds item 6, deep-research briefs recorded by ah ask --deep-research through the recorder IPC with brief_id = SHA256("ah-badge-brief-v1:" || brief), and states that SDK asks (POST /api/v1/ask) are not attributed by this version.
+      commits: 7cc1fcec7
+      approval: approved 2026-11-04 by operator (relayed by fm-mgr)
+    - spec: specs/ah-agent-record.md
+      sections: 8. Snapshot IPC
+      summary: Adds the DeepResearchCompleted recorder IPC request (provider, blinded brief_id, completed_at), refused unless brief_id is 64 lowercase hex, recorded as SessionDeepResearchCompleted under the recorder's own session id.
+      commits: 7cc1fcec7
+      approval: approved 2026-11-04 by operator (relayed by fm-mgr)
+    - spec: specs/Public-Telemetry-Badges.md
+      sections: Session-Level Git & PR Attribution in .ahr Recordings (item 4, SessionRepoInventorySample); Analytics Store & Rollup Extensions (Tracked Code & Tests); Privacy & Redaction Rules (items 3–4); SVG Visual Layout Specification (Card 8)
+      summary: Operator decisions of 2026-11-04. tracked_test_count becomes optional — only a count cargo-test-catalog or the session's test runner reported, never one inferred from source lines; unknown is not 0 (absent in JSON, Union[None, uint64] in SSZ, no field=tests sample; when no repository has a reported count the test total is unknown and the card and telemetry-badge.json omit it rather than show 0). project_fingerprint and repo_fingerprint are unsalted hashes of guessable names and never appear in any public output or endpoint, including ETag inputs.
+      commits: db2a7960b
+      approval: approved 2026-11-04 by operator (relayed by fm-mgr)
+    - spec: specs/Public-Telemetry-Badges.md
+      sections: Analytics Store & Rollup Extensions (Tracked Code & Tests)
+      summary: When some repositories have a reported test count and others do not, the test total sums those that have one and is partial; a later sample with no count leaves an earlier reported count in place. Operator decision of 2026-11-05 ("Sum, marked partial"), superseding the implementer's earlier unflagged-sum rule. Not exercised until a producer reports counts and M2's rollup sums them.
+      commits: db2a7960b 474d027e1
+      approval: approved 2026-11-05 by operator (relayed by fm-mgr)
+    - spec: specs/Public-Telemetry-Badges.md
+      sections: Analytics Store & Rollup Extensions (Tracked Code & Tests); HTTP Endpoints & Caching Contract (2. GET /api/v1/users/:handle/telemetry-badge.json); SVG Visual Layout Specification (Card 8)
+      summary: Operator decision of 2026-11-05, "Sum, marked partial". A partial test total is a lower bound: telemetry-badge.json carries it as tests with tests_partial true (false when every counted repository reported a count; both fields absent when the total is unknown), and Card 8 renders it with a + after the number (1,204+ tests). An unknown total is still omitted, never 0.
+      commits: 474d027e1
+      approval: approved 2026-11-05 by operator (relayed by fm-mgr)
+    - spec: specs/Public-Telemetry-Badges.md
+      sections: Session-Level Git & PR Attribution in .ahr Recordings (item 6, Deep research briefs)
+      summary: Operator decision of 2026-11-05, "Session claim in token". SDK deep-research asks (POST /api/v1/ask) are attributed to the session named by the SDK token's signed sessionId claim when that session belongs to the token's task and tenant: one SessionDeepResearchCompleted per completed brief, same brief_id and provider mapping as ah ask, computed server-side, into that session's durable log and events.ahr, never the brief. Tokens without the claim, a claim naming another task's or tenant's session, and instant / deep-think asks record nothing; never fails the ask. Replaces the statement that SDK asks are not attributed.
+      commits: 474d027e1
+      approval: approved 2026-11-05 by operator (relayed by fm-mgr)
+    - spec: specs/Task-Orchestration-SDK.md
+      sections: Authentication and scope (The session claim); Asking a model
+      summary: Operator decision of 2026-11-05, "Session claim in token". Adds the optional signed sessionId claim, minted only for one session's launch (the task executor's launch naming its startup anchor session, and a placed manager-harness session's dispatch), absent from the sdk-token route's and operation executions' tokens; it grants nothing, old tokens verify unchanged, and its one reader, POST /api/v1/ask, re-checks the session against the token's task and tenant before attributing a deep-research ask to it.
+      commits: 474d027e1
+      approval: approved 2026-11-05 by operator (relayed by fm-mgr)
 
 *** Verification
     - test_name: test_session_git_commit_and_pr_attribution_derivations
       file: crates/ah-analytics/tests/badge_attribution.rs
       description: Recorded SessionGitCommitAttributed, SessionPullRequestAttributed, and SessionDeepResearchCompleted events derive exact session-tier counters and ignore unattributed external commits
-      status: pending
+      status: passing
     - test_name: test_session_finalize_emits_attributed_git_commits_with_blinded_repo_fingerprint
       file: crates/ah-rest-server/tests/badge_session_git_attribution.rs
       description: Commits created inside an Agent Harbor session emit SessionGitCommitAttributed frames with SHA-256 repo_fingerprint and zero raw repository names or commit messages
-      status: pending
+      status: passing
+    - test_name: traced_git_commit_attributes_only_the_commits_it_created
+      file: crates/ah-command-trace-server/tests/badge_attribution.rs
+      description: The command-trace observer attributes only the commits a traced git command created (git -C honoured), once, and nothing for a command that created none; frames carry no names or messages
+      status: passing
+    - test_name: range_excludes_pre_existing_and_fetched_history_and_counts_lines
+      file: crates/ah-badge-attribution/tests/git_attribution.rs
+      description: Against real repositories, the start..end range never attributes launch-time branch history or fetched pre-session commits, counts numstat lines (binary excluded, renames detected, merges zero) and samples the inventory
+      status: passing
+    - test_name: inventory_counts_lines_skips_vendored_trees_and_leaves_tests_unknown
+      file: crates/ah-badge-attribution/tests/git_attribution.rs
+      description: A real tree that declares tests is measured with no test count (unknown, neither the source-line guess nor 0), while code and documentation lines are still counted with vendored paths excluded
+      status: passing 2026-11-05
+    - test_name: unknown_test_count_is_not_zero_from_payload_to_metric
+      file: crates/ah-analytics/tests/badge_attribution.rs
+      description: An unreported test count travels producer -> durable JSON payload (field absent) -> GitThroughputDerivation and leaves no tests sample, while a reported 0 is the number 0 in the payload and a tests sample of 0
+      status: passing 2026-11-05
+    - test_name: unknown_test_count_round_trips_ssz_distinct_from_zero
+      file: crates/ah-rest-api-contract/tests/badge_inventory_test_count.rs
+      description: SessionRepoInventorySample with an unknown and with a zero test count encode to different SSZ bytes, round-trip losslessly, and keep union index 46
+      status: passing 2026-11-05
+    - test_name: unknown_test_count_is_absent_in_json_and_zero_is_present
+      file: crates/ah-rest-api-contract/tests/badge_inventory_test_count.rs
+      description: The JSON form omits an unknown test count, carries a reported 0, and decodes a payload without the field as unknown
+      status: passing 2026-11-05
+    - test_name: sdk_deep_research_ask_is_attributed_to_the_token_s_session
+      file: crates/ah-rest-server/tests/badge_sdk_ask_attribution.rs
+      description: A deep-research POST /api/v1/ask with a session-claimed SDK token records exactly one SessionDeepResearchCompleted for that session (events.ahr and the durable log agree), with brief_id = SHA256("ah-badge-brief-v1:" || brief) and the chatgpt_pro provider, no brief text in any frame, the database or the recordings, and nothing for the task's other sessions
+      status: passing 2026-11-05
+    - test_name: a_token_without_the_claim_and_a_non_deep_research_ask_record_nothing
+      file: crates/ah-rest-server/tests/badge_sdk_ask_attribution.rs
+      description: A token minted over POST /tasks/{id}/sdk-token (the ah exec path, no claim) and instant / deep-think asks with a claimed token succeed and record nothing
+      status: passing 2026-11-05
+    - test_name: a_claim_naming_another_task_s_session_records_nothing_and_the_ask_succeeds
+      file: crates/ah-rest-server/tests/badge_sdk_ask_attribution.rs
+      description: A validly signed token of task A whose claim names task B's session gets its answer and attributes nothing to either session
+      status: passing 2026-11-05
+    - test_name: a_claim_naming_another_tenant_s_session_records_nothing_and_the_ask_succeeds
+      file: crates/ah-rest-server/tests/badge_sdk_ask_attribution.rs
+      description: On a multi-tenant server a tenant-A token claiming tenant B's session gets its answer and records nothing (and is not redirected to its own session), while the same tenant's own session is attributed
+      status: passing 2026-11-05
+    - test_name: a_token_minted_before_the_claim_existed_still_verifies_and_asks
+      file: crates/ah-rest-server/tests/badge_sdk_ask_attribution.rs
+      description: A token signed in the pre-claim shape (no sessionId) verifies with no session claim, asks successfully and records nothing
+      status: passing 2026-11-05
+    - test_name: the_session_claim_is_signed_like_every_other_claim
+      file: crates/ah-rest-server/tests/badge_sdk_ask_attribution.rs
+      description: The minted sessionId claim verifies; rewriting it without re-signing is refused; manager and operation tokens carry no claim; an empty session id is refused at minting
+      status: passing 2026-11-05
+    - test_name: e2e_complete_rest_m19_agent_harbor_executor_returns_startup_session
+      file: crates/ah-rest-server/tests/complete_rest_m19_sdk.rs
+      description: The AgentHarbor executor's real launched loop driver receives an AH_SDK_TOKEN that verifies under the server's issuer and whose sessionId claim names the task's startup anchor session
+      status: passing 2026-11-05
+    - test_name: e2e_complete_rest_m19_sdk_token_inside_manager_agent
+      file: crates/ah-rest-server/tests/complete_rest_m19_sdk.rs
+      description: The ManagerHarness executor's real launched harness receives an AH_SDK_TOKEN whose sessionId claim names the task's startup anchor session, and the token still reaches only the SDK surface
+      status: passing 2026-11-05
+    - test_name: hosted_byo_task_engines_run_on_the_orgs_executor_or_are_refused
+      file: crates/ah-rest-server/tests/hosted_boot_pg.rs
+      description: Against a real ephemeral PostgreSQL hosted cell, the SDK token a placed manager-harness session's executor redeems verifies, is scoped to the org and task, and its sessionId claim names the placed session
+      status: passing 2026-11-05
 
 *** Implementation Details
-    - Canonicalize repository remotes before hashing with domain prefix =ah-badge-repo-v1:= so SSH and HTTPS URLs for the same repository map to one =repo_fingerprint= without storing the URL or repository name.
-    - Only commits in the session's =start..end= range or observed via the session's command-trace process tree are attributed; pre-existing history in the repository is never counted.
+    - New crate =ah-badge-attribution= holds every producer-side rule so the producers attribute identically: =identity= canonicalizes remotes (=host/path=, scheme/user/port dropped, lowercased, =.git= stripped) and hashes =ah-badge-repo-v1:= / =ah-badge-project-v1:=; =git= reads Git through hardened plumbing (no system/global config, hooks, fsmonitor, replace objects or caller =GIT_*=) and returns only ids, dates and counts; =forge= recognizes =gh pr= / =glab mr= mutating commands and parses the request they report; =research= computes the blinded =brief_id= and maps the answering service to the provider enum.
+    - =session_git= records at launch every ref tip and the start time; at the finalization that wins the inspection's CAS it emits a commit event per =start..end= commit not reachable from any launch tip and committed at or after the start, plus one inventory sample per repository. The store's =add_session_event= puts them in =session_events= and =events.ahr= (the file =AhrUploader= streams); =ah review= runs (=RunSessions=) append them to the durable log.
+    - The command-trace bridge (=ah-agents=) feeds every trace notification to =BadgeAttributionObserver=; at a successful commit-creating =git= command's end it attributes =HEAD='s first-parent chain back to the first commit older than the command, and at a successful forge command's end the request it reports. Git reads run on the blocking pool; shutdown waits up to 10 s for them. Events go through the live anti-halting monitor's session-event sink, so they are recorded with the session.
+    - Deep research: =ah ask --deep-research= (and =ah research=, which delegates) sends the recorder one =DeepResearchCompleted= IPC request per completed brief when =AH_RECORDER_IPC_SOCKET= is set; the IPC server refuses a non-digest =brief_id=; both recorder loops (=ah-tui/src/record.rs=) record =SessionDeepResearchCompleted= under the recorder's own session id. Best effort, 3 s deadline, never fails the ask.
+    - =GitThroughputDerivation= / =DeepResearchDerivation= count only events whose =session_id= is the replayed session and whose fingerprints/ids are well-formed digests; per-session dedup on =(repo, commit)=, =(repo, forge, number, state)= and =brief_id=; =updated= requests are recorded, not counted. They are not yet registered in the server's =GET /api/v1/analytics= processor (M2's rollup consumes them).
+    - The four =SessionEvent= variants, and the =DeepResearchCompleted= IPC request, are appended after every earlier variant so existing SSZ union indices are unchanged.
+    - SDK deep-research asks (operator decision 2026-11-05, "Session claim in token"): =SdkTokenClaims= gains the optional =sessionId= JWT claim (=session_id: Option<String>=, serde =default= + =skip_serializing_if=, so a token minted before it verifies unchanged; HS256 covers it like every claim), carried into =SdkAuthContext::session_id=. =SdkTokenIssuer::mint_session_launch_token= is its only minter, called from exactly the session-launch minters: =handlers/tasks.rs= =executor_launch_sdk_environment= (the =AgentHarbor= and =ManagerHarness= executor launches, naming the startup anchor session the executor runs as and fans its events out to) and =hosted_placement::dispatch_request= (a placed manager-harness session, naming =job.session_id=). =POST /tasks/{id}/sdk-token= (=ah exec=), =mint_operation_token= and =mint_token_for_role= stay claim-free. =handlers/sdk.rs= =record_sdk_deep_research_briefs= runs after a =deep-research= ask: it re-checks the claim with =sdk_auth::session_belongs_to_task= (the token's task's sessions listed through the token's tenant), then adds one =SessionDeepResearchCompleted= per completed result via =session_store.add_session_event= (durable log + =events.ahr=), using =ah_badge_attribution::research::{brief_id, provider_for}= over the returned content; every failure is logged and never fails the ask. The launch tokens are checked where they are delivered, not at the minting helper: the M19 executor e2e tests have the real launched loop driver and manager harness report the =AH_SDK_TOKEN= they received, and the hosted P1 placement test (=hosted_boot_pg=, real ephemeral PostgreSQL) verifies the token the executor redeems for a placed manager-harness session; each decodes it with the server's issuer and asserts the claim names the expected session.
+    - Test count (operator decision 2026-11-04): =SessionRepoInventorySampleEvent.tracked_test_count= is =Option<u64>= (serde =default= + =skip_serializing_if = "Option::is_none"=, SSZ =Union[None, uint64]=, the encoding =TokenUsage='s optional counts already use); only the struct's layout changed, the variant keeps union index 46. =git::inventory= no longer counts test-looking source lines (=TEST_MARKER_PATTERN= removed) and reports =None=, since no test catalog or runner reports a count yet; =GitThroughputDerivation= writes no =field=tests= sample for =None=; the text renderings (REST event label, ACP bridge, =ah agent status=) use =test_count_label()=, which prints =tests unknown= rather than =0 tests=, and the ACP JSON carries =null=.
 
 *** Key Source Files
-    - crates/ah-analytics/src/store.rs
-    - crates/ah-analytics/src/processor.rs
-    - crates/ah-rest-server/src/session_git.rs
-    - crates/ah-server/src/recorder.rs
-    - crates/ah-server/src/uploader.rs
+    - crates/ah-badge-attribution/src/lib.rs - Event builders and =finalize_repository= (range + inventory for one repository)
+    - crates/ah-badge-attribution/src/identity.rs - Remote canonicalization and domain-separated fingerprints
+    - crates/ah-badge-attribution/src/git.rs - Hardened Git reads: ref tips, range commits, commits created by a command, numstat, inventory
+    - crates/ah-badge-attribution/src/forge.rs - =gh pr= / =glab mr= command recognition and output reference parsing
+    - crates/ah-badge-attribution/src/paths.rs - Documentation and vendored path classification
+    - crates/ah-badge-attribution/src/research.rs - Blinded deep-research brief id and provider mapping
+    - crates/ah-rest-api-contract/src/types.rs - The four event types, enums and the =ssz_i64= codec
+    - crates/ah-rest-server/src/session_git.rs - Launch baseline and finalization attribution
+    - crates/ah-command-trace-server/src/badge_attribution.rs - The command-trace observer
+    - crates/ah-agents/src/command_trace_bridge.rs - Wiring the observer into the session's trace bridge
+    - crates/ah-recorder/src/ipc.rs - The =DeepResearchCompleted= IPC request
+    - crates/ah-tui/src/record.rs - Recording deep-research briefs under the recorder's session
+    - crates/ah-cli/src/ask.rs - =ah ask --deep-research= brief notification
+    - crates/ah-analytics/src/badge.rs - =GitThroughputDerivation= and =DeepResearchDerivation=
+    - crates/ah-analytics/src/store.rs - The six new =Metric= variants and =set_latest_sample=
+    - crates/ah-rest-server/src/sdk_auth.rs - The =sessionId= SDK token claim, =mint_session_launch_token= and =session_belongs_to_task=
+    - crates/ah-rest-server/src/handlers/sdk.rs - =record_sdk_deep_research_briefs=: attributing an SDK deep-research ask to the claimed session
+    - crates/ah-rest-server/src/handlers/tasks.rs - =executor_launch_sdk_environment=: the executor launch's session-claimed token
+    - crates/ah-rest-server/src/hosted_placement.rs - The placed manager-harness session's session-claimed token
+
+*** Outstanding Tasks
+    - [X] Operator approval of the two original =*** Spec Changes= entries above: approved 2026-11-04 by the operator (relayed by fm-mgr), with the constraint that =project_fingerprint= never appears in public badge output or a public endpoint (now Privacy & Redaction Rules item 4 of the spec).
+    - [X] Decide whether deep-research asks made through =POST /api/v1/ask= (SDK =ask()=) are attributed to the calling session: the operator decided (2026-11-04) that they count, attributed to the calling session when it is identifiable, and that nothing is recorded when it is not.
+    - [X] Operator approval of the formerly =approval: pending= Spec Changes entry above (partial test totals): the operator decided "Sum, marked partial" (2026-11-05, relayed by fm-mgr); the spec now flags a partial total in =telemetry-badge.json= (=tests_partial=) and renders it as a lower bound (=1,204+ tests=) on Card 8. M1 computes no test total, so this is a spec change only; M2's rollup implements it.
+    - [X] Implement that decision (SDK asks attributed to the calling session): the operator chose "Session claim in token" (2026-11-05, relayed by fm-mgr); implemented as described under Implementation Details and verified by =crates/ah-rest-server/tests/badge_sdk_ask_attribution.rs=. It had been blocked because no credential then identified the session calling =POST /api/v1/ask=: SDK token claims named a task, never a session, and the =ah exec= workflow loop runs in no session; tokens minted for that loop still carry no claim and record nothing.
+    - [X] Recorded (not M1 work): failures seen in the package suites of the changed crates on this host (2026-11-04, merged with =origin/agents=), all in code M1 does not touch or failing identically on =origin/agents=; none blocks M1: =ah-recorder= =every_enumerated_settings_source_is_still_in_the_pinned_claude_code= (issues/2026-10-22-settings-source-test-requires-the-mdm-domain-in-the-pinned-linux-claude-code.org); =ah-tui= =snapshot_indicator_*=, =test_grok_monitoring_capability_full= and model-default/question-followup tests (fail the same on =origin/agents=); =ah-agents= grok proxy env, PTY and sandbox-network tests (ambient command-trace =LD_PRELOAD=, issues/2026-11-04-the-command-trace-shim-replaces-a-childs-ld-preload-dropping-every-other-preloaded-library.org); =ah-rest-server= =acp_session_new_includes_model_catalog=, =devcontainer_oci_image_task_launch_live_*=, =rest_session_releases_its_git_workspace_*=, =a_multi_tenant_sweeps_git_processes_carry_no_ambient_credentials=; =ah-cli= about 190 e2e/integration failures of a partial full-package run (5216 of 5790 tests run; the serial e2e tail was stopped), among them =task::tests::integration_test_*=, =login_gemini_refuses_a_browser_signed_in_as_another_account= and =test_cli_renews_oss_session_with_refresh_token=. The M1 tests of every changed crate pass. 2026-11-05 (SDK ask attribution): the ah-rest-server subsets the change drives (lib tests of sdk_auth, hosted_placement, handlers::sdk, handlers::tasks, ask_service, middleware::tenant, data_auth, and the sdk_*, badge_*, complete_rest_m19_sdk, complete_rest_m2_task_lifecycle, data_endpoint_auth, tenant_isolation, wa5_admission, gw_operations and login_mailboxes_api binaries) ran 312 tests, all passing; clippy -D warnings is clean for ah-rest-server and its tests. Review rerun (2026-11-05): the six badge_sdk_ask_attribution tests, complete_rest_m19_sdk, managed_executor_placement and the whole Postgres-gated hosted_boot_pg binary under scripts/with-ephemeral-postgres.sh (73 tests, all passing, none skipped); the ah-rest-server lib modules sdk_auth, hosted_placement, handlers::sdk, handlers::tasks, ask_service, middleware::tenant, data_auth with the badge_*, sdk_*, complete_rest_m2_task_lifecycle, data_endpoint_auth, tenant_isolation, wa5_admission, gw_operations, login_mailboxes_api and allowed_tools_task_refusals binaries (293 tests, all passing); the M1 tests of ah-analytics, ah-command-trace-server, ah-badge-attribution and ah-rest-api-contract (33, all passing); clippy -D warnings clean.
 
 ** M2: Per-user badge rollup store, cross-session deduplication, and opt-in privacy configuration
    :PROPERTIES:

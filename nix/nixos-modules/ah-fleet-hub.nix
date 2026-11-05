@@ -198,6 +198,21 @@ in
       '';
     };
 
+    maxSessionLifetime = lib.mkOption {
+      # 1 s .. 366 days (`ah_local_db::MAX_SESSION_LIFETIME_CEILING_SECS`).
+      type = lib.types.ints.between 1 31622400;
+      default = 86400;
+      example = 43200;
+      description = ''
+        Maximum lifetime of a session instance, in seconds
+        (`AH_MAX_SESSION_LIFETIME_SECS`; Executor-Enrollment §3.1.1, K2,
+        decision D5). A per-session VM's instance lease ends at its launch plus
+        this, its session-scoped SVID never outlives that deadline, and the
+        reaper terminates the lease and revokes the session's SVIDs past it.
+        Defaults to 24 hours; at most 366 days.
+      '';
+    };
+
     identity = {
       caCertPath = lib.mkOption {
         type = lib.types.str;
@@ -349,6 +364,7 @@ in
         XDG_RUNTIME_DIR = runtimeDir;
         AH_SOCKET_DIR = runtimeDir;
         AH_BYO_EXECUTOR_ENABLED = if cfg.byoExecutors then "1" else "0";
+        AH_MAX_SESSION_LIFETIME_SECS = toString cfg.maxSessionLifetime;
         RUST_LOG = lib.mkDefault "info";
       }
       // lib.optionalAttrs (cfg.gatewayUrl != null) { AH_EXECUTOR_GATEWAY_URL = cfg.gatewayUrl; }

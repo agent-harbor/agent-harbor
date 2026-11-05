@@ -6,8 +6,8 @@
 //! its redaction and its per-class observability.
 
 use ah_agent_activity::{
-    ActivityItem, ActivityRecord, AgentIdentity, CaptureInput, CaptureSources, Draft, Observed,
-    RestartCapture, RestartCause, Ui,
+    ActivityItem, ActivityRecord, AgentIdentity, AgentReportCapture, CaptureInput, CaptureSources,
+    Draft, Observed, RestartCapture, RestartCause, Ui,
 };
 
 const GITHUB_TOKEN: &str = "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";
@@ -36,7 +36,12 @@ fn input(sources: CaptureSources) -> CaptureInput {
             version: "2.1.312".into(),
         },
         sources,
+        agent_report: AgentReportCapture {
+            available: true,
+            detail: "task list".into(),
+        },
         discrepancies: 0,
+        stale_age_ms: None,
     }
 }
 
@@ -81,7 +86,7 @@ fn capture_lists_background_watchers_schedules_menus_queue_claude_code() {
     }]);
     record.watchers = Observed::Known(vec![ActivityItem {
         source: "agent-child".into(),
-        kind: Some("Monitor".into()),
+        agent_kind: Some("Monitor".into()),
         command: Some("until grep -q RC= out; do sleep 5; done".into()),
         ..Default::default()
     }]);
@@ -110,10 +115,11 @@ fn capture_lists_background_watchers_schedules_menus_queue_claude_code() {
         "just test-rust-package-focused ah-cli"
     );
     assert_eq!(json["background"][0]["cwd"], "~/work");
-    assert_eq!(json["watchers"][0]["kind"], "Monitor");
+    assert_eq!(json["watchers"][0]["agent_kind"], "Monitor");
+    assert_eq!(json["agent_report"]["available"], true);
     assert_eq!(json["schedules"], "unobservable");
     assert_eq!(json["ui"]["menu"], "rate-limit");
-    assert_eq!(json["queued_input"][0]["text"], "next prompt");
+    assert_eq!(json["queued_input"][0], "next prompt");
 }
 
 /// A class the declaration observes, but the record could not read, is also
@@ -157,4 +163,25 @@ fn capture_redacts_keyword_assignments() {
         assert!(!redacted.contains(secret), "{redacted}");
         assert!(redacted.contains("[redacted]"), "{redacted}");
     }
+}
+
+/// A schedule is written with the spec's names: its `kind`, `at` and `prompt`.
+#[test]
+fn schedule_items_use_the_spec_field_names() {
+    let mut record = ActivityRecord::idle();
+    record.schedules = Observed::Known(vec![ActivityItem {
+        source: "agent-report".into(),
+        schedule_kind: Some("wakeup".into()),
+        at: Some("10:40".into()),
+        text: Some("check the CI run".into()),
+        ..Default::default()
+    }]);
+    let sources = CaptureSources {
+        schedules: true,
+        ..claude_code_sources()
+    };
+    let json = to_json(&RestartCapture::capture(&record, &input(sources)));
+    assert_eq!(json["schedules"][0]["kind"], "wakeup");
+    assert_eq!(json["schedules"][0]["at"], "10:40");
+    assert_eq!(json["schedules"][0]["prompt"], "check the CI run");
 }

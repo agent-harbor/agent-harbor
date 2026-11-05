@@ -52,6 +52,10 @@ pub mod queued_writer;
 /// agent's own safety confirmation for a destructive command.
 /// @spec specs/Agent-Safety-Prompts.md § "Auto-accepting safety prompts"
 pub mod safety_prompt_gate;
+/// The terminal model and screen snapshot a late-attaching follower is
+/// painted from.
+/// @spec specs/REST-Service/API.md § "Attach Session Terminal"
+pub mod screen_snapshot;
 #[cfg(unix)]
 pub mod session_moments;
 pub mod snapshot_association;
@@ -59,6 +63,7 @@ pub mod snapshot_payload;
 pub mod snapshots;
 pub mod terminal_size;
 pub mod terminal_state;
+pub mod viewer_grid;
 pub mod writer;
 
 // Re-export key types for convenience
@@ -139,8 +144,9 @@ pub mod replay;
 pub use ahr_events::{AhrEvent, AhrSnapshot};
 pub use reader::AhrReader;
 pub use replay::{
-    BranchPointsResult, InterleavedItem, ReplayResult, create_branch_points,
-    interleave_with_terminal_state, replay_ahr_events, replay_ahr_file,
+    BranchPointsResult, InterleavedItem, ReplayResult, TerminalMoment, create_branch_points,
+    interleave_with_terminal_state, replay_ahr_events, replay_ahr_file, terminal_lines,
+    terminal_state_at,
 };
 
 #[cfg(all(test, unix))]

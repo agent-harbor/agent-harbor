@@ -15,6 +15,12 @@
 //! - [`reconcile_running`]: an activity discrepancy between the generic
 //!   signals and the agent's report, logged and resolved conservatively.
 //!
+//! - [`SessionState`] / [`session_state`]: the session activity state whose
+//!   `waiting_on_operator` is "needs input" (Session-Activity-States.md,
+//!   NI-AREQ1), read from the same record as the checkpoint.
+//! - [`ClaudeTaskLedger`]: Claude Code's sub-agents and background work, read
+//!   from its transcripts (rules T1 to T9).
+//!
 //! This crate holds only the rules. The runner feeds it the signals and writes
 //! the events it produces.
 //!
@@ -23,17 +29,40 @@
 
 mod capture;
 mod checkpoint;
+mod claude_ledger;
+mod declaration;
 mod discrepancy;
 mod draft;
+mod probe;
 mod record;
+mod snapshot;
+mod state;
+mod subagent;
+mod tracker;
 
 pub use capture::{
-    AgentIdentity, CaptureInput, CaptureSources, Captured, RestartCapture, RestartCause,
-    redact_text,
+    AgentIdentity, AgentReportCapture, CaptureInput, CaptureSources, Captured, RestartCapture,
+    RestartCause, redact_text,
 };
 pub use checkpoint::{
     Blocker, QUIET_PERIOD_MS, QuietPeriod, checkpoint_blockers, is_safe_checkpoint,
 };
+pub use claude_ledger::{ClaudeTaskLedger, parse_rfc3339_ms};
+pub use declaration::declaration_for_software;
+pub use declaration::{
+    DECLARATIONS, LiveUpgradeDeclaration, Measured, ResumeBehavior, declaration_for,
+};
 pub use discrepancy::{ActivityDiscrepancy, reconcile_running};
 pub use draft::{DraftStore, bracketed_paste, read_screen_draft};
+pub use probe::{ProbeCache, ProbeCheck, ProbeObservation, ProbeOutcome, ProbeRunner, evaluate};
 pub use record::{ActivityItem, ActivityRecord, Draft, Observed, Turn, Ui};
+pub use snapshot::{
+    CAPTURE_EVENT, DISCREPANCY_EVENT, SNAPSHOT_EVENT, record_from_snapshot, recovery_capture,
+    snapshot_json,
+};
+pub use state::{SessionState, has_self_resuming_work, session_state};
+pub use subagent::{AGENT_TOOL, tool_use_id_for_agent};
+pub use tracker::{
+    ActivityTracker, BACKGROUND_PRESUMED_ENDED_AFTER_MS, Observability, ParkKind,
+    QUEUED_INPUT_TAKEN_AFTER_STOP_MS, Signal,
+};

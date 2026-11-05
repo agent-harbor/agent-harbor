@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M1: Add workspace-template category and [workspace_template] manifest schema to crates/ah-extensions/src/schema.rs
-  :last_updated: 2026-10-22
-  :current_milestone: M1
+  :next_steps: M6 remainder (status in_progress; the org-chart view, inspection drawer, template picker, stories and tests are delivered): (1) a product decision on what submitting the New Workspace dialog should do - no server endpoint applies or dry-runs a template (the planner and materializer live in ah-cli and work on a checkout), so the dialog creates the workspace record and shows the `ah workspace init --template` command; if the server should apply a template to the DB workspace layer, specify the REST contract first; (2) when M5 fills oracles[].live, trigger live state and the spend ledger, the view needs no change, but the drawer's per-role spend utilization and held approval proposals (shown as "Not available") need a per-role ledger rollup and an approval-proposal read joined into project_org_chart, and "Run Now" for event triggers needs a manual-run API on trigger bindings. The agent-proposed amendments to Workspace-Templates.md ("WebUI Implementation Details") and REST-Service/API.md (the category-filtered GET /api/v1/extensions) await human review. M5 remainder (status in_progress): the endpoint projects oracles, trigger heartbeats and spend from configuration only until the persistent-session store, a TriggerBindingStore and the Spend-Circuit-Breakers ledger exist; when they land, fill OracleHeartbeatNode.live, the trigger heartbeats live and the circuit-breaker spend (SpentSoFar into project_org_chart via OrgChartLive), and replace the name-based scheduled-task join with the Extension-Owned Schedules owner key. M4 remainder (status in_progress): (1) the server-side cumulative spend enforcement (task-dispatch and branch-promotion freeze, tripped transition, escalation alert) waits for Spend-Circuit-Breakers M2 (SpendLedgerStore and daily/monthly rollups) and M4 (SpendEnforcer::check_dispatch_admission) on origin/agents - feed the ledger totals into OrgContext::circuit_breaker_status and gate dispatch on CircuitBreakerPolicy::admit_spend_proposal, building no second ledger; (2) forking the @spec-index and @coordinator oracle sessions and tallying min_consensus_vendors needs persistent oracle sessions that do not exist yet (the mode already keeps questions out of the human Inbox; the Manager answers them meanwhile). Open: the practice names the templates use are still not defined by Enabled-Practices.md (see issues/2026-11-04-workspace-templates-name-practices-the-standard-practice-set-does-not-define.org), so no practice is enabled by ah workspace init until that is aligned.
+  :last_updated: 2026-11-05
+  :current_milestone: M6
   :executive_summary: Workspace Templates (ah workspace init --template) with 4 Department-Owner and 2 Zero-Human built-in templates in ah-lib, parameter overrides, dry-run preview, and the WebUI Org-Chart & Heartbeat view rendered from [org.roles], [org.escalation], [org.spend], and scheduled tasks.
   :status: active
   :END:
@@ -51,32 +51,36 @@
 
 ** M1: Workspace Template Extension Schema and BuiltinCatalog Support
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Add `"workspace-template"` to `REGISTERED_CATEGORIES` in `crates/ah-extensions/src/schema.rs`.
-    - [ ] Define `WorkspaceTemplateSpec`, `AutonomyMode` (`DepartmentOwner`, `ZeroHuman`), `TemplateDirectorySpec`, `TemplateRoleSpec`, `TemplateScheduleSpec`, and `TemplateTriggerSpec` in `crates/ah-extensions/src/schema.rs` with `#[serde(deny_unknown_fields)]`.
-    - [ ] Validate relative directory paths (rejecting `..` traversal or absolute paths), role ID uniqueness, escalation category references, and `${options.<key>}` interpolation across template fields in `ExtraManifest::validate`.
-    - [ ] Expose `BuiltinCatalog::workspace_templates()` and `LayeredExtensionStore::list_by_category("workspace-template")` in `crates/ah-extensions/src/builtin.rs` and `crates/ah-extensions/src/store.rs`.
+    - [X] Add `"workspace-template"` to `REGISTERED_CATEGORIES` in `crates/ah-extensions/src/schema.rs`.
+    - [X] Define `WorkspaceTemplateSpec`, `AutonomyMode` (`DepartmentOwner`, `ZeroHuman`), `TemplateDirectorySpec`, `TemplateRoleSpec`, `TemplateScheduleSpec`, and `TemplateTriggerSpec` in `crates/ah-extensions/src/schema.rs` with `#[serde(deny_unknown_fields)]`.
+    - [X] Validate relative directory paths (rejecting `..` traversal or absolute paths), role ID uniqueness, escalation category references, and `${options.<key>}` interpolation across template fields in `ExtraManifest::validate`.
+    - [X] Expose `BuiltinCatalog::workspace_templates()` and `LayeredExtensionStore::list_by_category("workspace-template")` in `crates/ah-extensions/src/builtin.rs` and `crates/ah-extensions/src/store.rs`.
+
+*** Spec Changes
+    - specs/Workspace-Templates.md, new subsection "Manifest Schema and Validation Rules": field tables for the `[workspace_template]` tables (including `[[triggers]]`, which the spec left undefined), the validation rules, the interpolating fields, and the listing/shadowing semantics.
+    - Known gap recorded there (the `RequestCategory` vocabulary) was settled by interim milestone M1b below.
 
 *** Verification
     - test_name: test_workspace_template_manifest_parses_and_validates_all_sections
       file: crates/ah-extensions/src/schema.rs
       description: Verifies that an extension.toml with categories = ["workspace-template"] and [workspace_template] roles, directories, schedules, escalation, and options parses cleanly and interpolates ${options.<key>} defaults
-      status: pending
+      status: passed
 
     - test_name: test_workspace_template_rejects_traversal_and_unknown_fields
       file: crates/ah-extensions/src/schema.rs
       description: Verifies that directory paths containing .. or absolute roots and unknown TOML keys in [workspace_template] fail validation with clear diagnostics
-      status: pending
+      status: passed
 
     - test_name: test_layered_store_filters_workspace_template_category
       file: crates/ah-extensions/src/builtin.rs
       description: Verifies that BuiltinCatalog and LayeredExtensionStore return all workspace-template extensions and allow installed overrides to shadow built-ins
-      status: pending
+      status: passed
 
 *** Implementation Details
     Extend `ExtraManifest` with `pub workspace_template: Option<WorkspaceTemplateSpec>`.
@@ -84,39 +88,184 @@
     `[workspace_template.practice_options]`, `[[workspace_template.roles]]`
     spend caps, and `[[workspace_template.schedules]]` cron expressions.
 
+    Implemented: `ExtraManifest::resolve_workspace_template(overrides)` validates
+    overrides against the option schema and interpolates the three fields
+    (practice option values, role `monthly_spend_usd`, schedule `cron`), then
+    re-checks the results; `resolve_options` itself is unchanged.
+    `ExtensionStore` gained a defaulted `extension_names()` (implemented by
+    `DirExtensionStore`) so `LayeredExtensionStore::list_by_category` can
+    enumerate installed Extensions; it returns a `CategoryListing` with
+    unreadable manifests as `problems`. Escalation and grant categories were
+    validated for shape only here (tightened to the closed vocabulary in M1b); the closed `RequestCategory` vocabulary gap is
+    recorded in `issues/2026-11-03-request-category-vocabulary-lacks-legal-requirements-release-approve.org`.
+    Verified: `just test-rust-package ah-extensions` (178 passed).
+
 *** Key Source Files
     - crates/ah-extensions/src/schema.rs - Extension manifest types and validation
     - crates/ah-extensions/src/builtin.rs - Built-in extension discovery and category filtering
     - crates/ah-extensions/src/store.rs - Layered extension store lookup
 
+** M1b: Request-Category Vocabulary for Workspace Templates (interim M1.5)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M1
+   :complexity: small
+   :END:
+
+   Interim milestone inserted between M1 and M2 (PM-6; the ID is =M1b= because
+   the milestone ID grammar in =ah-lib/specs/Milestones-Files.md= has no
+   =M1.5= form). It settles the =RequestCategory= vocabulary gap that M1 left
+   open, because M2 ships built-in templates that route these categories and
+   would otherwise fail when their =[org]= blocks are applied (M3).
+
+*** Deliverables
+    - [X] Add =legal.approve= to the closed =RequestCategory= vocabulary in =specs/Organizational-Context.md= § Request categories, with its Manager Agent consent-boundary mapping entry; do NOT add =requirements.approve= or =release.approve=.
+    - [X] Rewrite =specs/Workspace-Templates.md= onto the vocabulary: =requirements.approve= becomes =requirements.change= and =release.approve= becomes =publication.approve= (example manifest, per-template table, org-chart projection, escalation highlighter); replace the known-gap note with the resolved vocabulary. =specs/Department-SaaS-Connectors.md= only names =legal.approve= and needed no rewrite.
+    - [X] Add =RequestCategory::LegalApprove= (=legal.approve=) to =crates/ah-rest-api-contract/src/org.rs= (variant, =ALL=, =as_str=, =parse=); =ah-org-context= accepts it in grants and escalation keys and keeps rejecting unknown categories.
+    - [X] Tighten the =ah-extensions= workspace-template validation from shape-only to membership in the closed vocabulary, through a single shared test (=ah_org_context::is_request_category=), without a new crate dependency.
+    - [X] Close the vocabulary issue (=issues/2026-11-03-request-category-vocabulary-lacks-legal-requirements-release-approve.org=) by deleting its file in the fixing commit, per the issue-recording policy; the resolution is recorded here.
+
+*** Spec Changes
+    - spec: specs/Organizational-Context.md
+      sections: Request categories; Consent-boundary mapping; Implementation (RequestCategory enum)
+      summary: Adds the =legal.approve= request category (legal sign-off: contracts, MSAs/DPAs, compliance filings) and a consent-boundary mapping table stating that it, like =publication.approve= and =spend.approve=, has no auto-answer flag and is never exercised by the Manager on its own authority, and that it has no spend-envelope gate.
+      commits: d4a968ee1c
+      approval: approved 2026-11-03 by operator (human decision recorded in the task assignment for this milestone)
+
+    - spec: specs/Configuration.md
+      sections: org configuration (grant vocabulary)
+      summary: The fixed grant vocabulary list includes =legal.approve=.
+      commits: d4a968ee1c
+      approval: approved 2026-11-03 by operator (human decision recorded in the task assignment for this milestone)
+
+    - spec: specs/Workspace-Templates.md
+      sections: Manifest Schema and Validation Rules; The Six Built-In Workspace Templates; Org-Chart projection; Escalation Path Highlighter
+      summary: Templates route only categories of the closed vocabulary (=requirements.approve= becomes =requirements.change=, =release.approve= becomes =publication.approve=), and manifest validation checks grants and escalation keys against that vocabulary instead of shape only.
+      commits: d4a968ee1c
+      approval: approved 2026-11-03 by operator (human decision recorded in the task assignment for this milestone)
+
+*** Verification
+    - test_name: every_category_string_round_trips
+      file: crates/ah-rest-api-contract/src/org.rs
+      description: Verifies that all nine categories, including legal.approve, round-trip between as_str and parse and that ALL lists nine
+      status: passed
+
+    - test_name: legal_approve_is_a_category_and_serializes_kebab_case
+      file: crates/ah-rest-api-contract/src/org.rs
+      description: Verifies that legal.approve parses, is listed in ALL, and round-trips through serde as legal-approve
+      status: passed
+
+    - test_name: retired_draft_categories_are_not_in_the_vocabulary
+      file: crates/ah-rest-api-contract/src/org.rs
+      description: Verifies that requirements.approve, release.approve and other near-miss spellings do not parse
+      status: passed
+
+    - test_name: all_lists_each_category_once_and_matches_parse
+      file: crates/ah-rest-api-contract/src/org.rs
+      description: Verifies that ALL has no duplicates, every entry round-trips through parse, and the vocabulary has nine members
+      status: passed
+
+    - test_name: legal_approve_is_accepted_in_grants_and_escalation_keys
+      file: crates/ah-org-context/src/lib.rs
+      description: Verifies that ah-org-context accepts legal.approve as a role grant and an [escalation] key, resolves the holder, the founder wildcard and the escalation chain and people in order
+      status: passed
+
+    - test_name: legal_approve_suggester_authority_is_not_spend_gated
+      file: crates/ah-org-context/src/lib.rs
+      description: Verifies the consent-boundary mapping for legal.approve - a proposal carries authority exactly when the suggester holds the grant, with no spend-envelope gate
+      status: passed
+
+    - test_name: legal_approve_is_accepted_from_config_sections
+      file: crates/ah-org-context/src/lib.rs
+      description: Verifies that the kebab-case [org] configuration sections accept legal.approve through OrgContext::from_config
+      status: passed
+
+    - test_name: retired_draft_categories_are_still_rejected
+      file: crates/ah-org-context/src/lib.rs
+      description: Verifies that requirements.approve and release.approve are still rejected as grants (MalformedGrant) and escalation keys (MalformedEscalationCategory)
+      status: passed
+
+    - test_name: test_workspace_template_categories_are_checked_against_the_closed_vocabulary
+      file: crates/ah-extensions/src/schema.rs
+      description: Verifies that a workspace-template manifest accepts legal.approve and rejects requirements.approve, release.approve and other well-shaped but unknown categories as grants and escalation keys
+      status: passed
+
+*** Implementation Details
+    The vocabulary is a single closed enum, =RequestCategory=, in
+    =ah-rest-api-contract::org=; every consumer (=ah-org-context= grant and
+    escalation validation, =OrgContextAuthority2::unrestricted=, the REST
+    server's wildcard expansion in =cross_agent_human.rs=) iterates
+    =RequestCategory::ALL= or calls =RequestCategory::parse=, so adding the
+    variant there extended them with no further code. No webui type, OpenAPI
+    schema or generated doc enumerates the categories (the wire field is a
+    free string); the only other list was the one in
+    =specs/Configuration.md=, now updated.
+
+    Consent-boundary mapping: the Manager's =ConsentBoundary= has four flags
+    (continue, async feedback, answer-blocking, product decision) and no
+    per-=RequestCategory= table in code, so the mapping is specified, not coded.
+    =legal.approve= maps to no flag: the Manager never exercises it on its own
+    authority and a proposal in it carries authority only when the suggester
+    holds the grant (=OrgContextAuthority2::to_suggester_authority=), with no
+    spend-envelope gate. This is covered by
+    =legal_approve_suggester_authority_is_not_spend_gated=.
+
+    =ah-extensions= template validation now calls
+    =ah_org_context::is_request_category= (new, public, a thin wrapper over
+    =RequestCategory::parse=; =GRANT_WILDCARD= became public). =ah-extensions=
+    already depended on =ah-org-context=, which depends on
+    =ah-rest-api-contract=, so there is no new edge and no cycle.
+
+    Deviation: the plan asked for =M1.5=; the milestone ID grammar admits
+    =M1b= but not =M1.5=, so the heading uses =M1b=. =M2= now depends on =M1b=.
+
+*** Key Source Files
+    - crates/ah-rest-api-contract/src/org.rs - The closed RequestCategory vocabulary (gains LegalApprove)
+    - crates/ah-org-context/src/lib.rs - Grant and escalation validation against the vocabulary; is_request_category
+    - crates/ah-extensions/src/schema.rs - Workspace-template manifest validation now checks the closed vocabulary
+    - specs/Organizational-Context.md - Request categories table and consent-boundary mapping
+    - specs/Workspace-Templates.md - Templates rewritten onto the vocabulary
+
 ** M2: Six Built-In Workspace Templates in ah-lib
    :PROPERTIES:
-   :status: planned
-   :depends_on: M1
+   :status: completed
+   :depends_on: M1, M1b
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Author built-in template manifests and starter README payloads under `ah-lib/extensions/solo-full-company/`, `ah-lib/extensions/engineering-department/`, `ah-lib/extensions/marketing-and-docs/`, and `ah-lib/extensions/finance-and-legal/`.
-    - [ ] Author built-in Zero-Human template manifests and governance payloads under `ah-lib/extensions/zero-human-company/` and `ah-lib/extensions/zero-human-maintainer/`.
-    - [ ] Wire each template's `enabled_practices`, `recommended_connectors`, `[workspace_template.roles]`, `[workspace_template.escalation]`, and `[[workspace_template.schedules]]` to match `specs/Workspace-Templates.md`.
-    - [ ] Add an embedded-catalog integrity test in `crates/ah-extensions/src/builtin.rs` asserting all 6 built-in templates load and pass `ExtraManifest::validate` with zero problems.
+    - [X] Author built-in template manifests and starter README payloads under `ah-lib/extensions/solo-full-company/`, `ah-lib/extensions/engineering-department/`, `ah-lib/extensions/marketing-and-docs/`, and `ah-lib/extensions/finance-and-legal/`.
+    - [X] Author built-in Zero-Human template manifests and governance payloads under `ah-lib/extensions/zero-human-company/` and `ah-lib/extensions/zero-human-maintainer/`.
+    - [X] Wire each template's `enabled_practices`, `recommended_connectors`, `[workspace_template.roles]`, `[workspace_template.escalation]`, and `[[workspace_template.schedules]]` to match `specs/Workspace-Templates.md`.
+    - [X] Add an embedded-catalog integrity test in `crates/ah-extensions/src/builtin.rs` asserting all 6 built-in templates load and pass `ExtraManifest::validate` with zero problems.
 
 *** Verification
     - test_name: test_all_six_builtin_workspace_templates_load_and_validate
       file: crates/ah-extensions/src/builtin.rs
       description: Verifies that BuiltinCatalog::discover(&AhLib::embedded()) resolves solo-full-company, engineering-department, marketing-and-docs, finance-and-legal, zero-human-company, and zero-human-maintainer with zero validation errors
-      status: pending
+      status: passed
 
     - test_name: test_builtin_templates_declare_expected_autonomy_modes_and_roles
       file: crates/ah-extensions/src/builtin.rs
       description: Verifies that the 4 department-owner templates declare AutonomyMode::DepartmentOwner and the 2 zero-human templates declare AutonomyMode::ZeroHuman with non-empty escalation chains and schedules
-      status: pending
+      status: passed
 
 *** Implementation Details
     Place each built-in template under `ah-lib/extensions/<template-name>/extension.toml`
     with an accompanying `README.md`. Update `specs/ah-lib/ah-lib-file-inventory.md`
-    if required by the ah-lib inventory check.
+    if required by the ah-lib inventory check. No such inventory file or check
+    exists in this repository, so none was updated. A third test,
+    =test_builtin_templates_org_blocks_pass_ah_org_context_validation= (same
+    file), feeds every template's roles, escalation and spend through
+    =ah_org_context::parse=. Adding the templates changed the embedded built-in
+    set, so =test_layered_store_filters_workspace_template_category= now looks
+    only at its =tpl-*= fixtures.
+
+*** Spec Changes
+    - spec: specs/Workspace-Templates.md
+      sections: Extension Manifest example (spend-cap label); new "Shipped Manifests and Their Option Contract"
+      summary: Records what the shipped manifests decide where the spec was silent (practices of the templates without a bundled list, extra roles and grants, schedule targets, the maintainer trigger and sweep ids, the zero-human option contract, and that a spend cap of 0 is not unlimited).
+      approval: pending human review (agent-proposed amendment; report lists it)
 
 *** Key Source Files
     - ah-lib/extensions/solo-full-company/extension.toml - Full-company 1-human-per-department template
@@ -129,140 +278,507 @@
 
 ** M3: CLI Workspace Init, Template Listing, Overrides, and Dry-Run Materializer
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1, M2
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] Add `WorkspaceCommands::Init(InitArgs)` and `WorkspaceCommands::Templates(TemplatesArgs)` (`list` and `show`) to `crates/ah-cli/src/workspace_cmd.rs`.
-    - [ ] Support `--template <NAME>`, `--list-templates`, `--dry-run`, `--set <KEY=VALUE>`, `--with <CONNECTOR>`, and `--name <NAME>` on `ah workspace init`.
-    - [ ] Implement `WorkspaceTemplatePlan` computation and idempotent materialization: write/preserve `.ah-workspace`, merge template configuration into `.agents/workspace.toml` (`Scope::WorkspaceFile`), create missing `[[workspace_template.directories]]` and starter `README.md` files without overwriting existing files, and emit missing connector credential setup hints.
-    - [ ] Add `ah repo init --template <NAME>` alias forwarding in `crates/ah-cli/src/repo.rs` for single-repo workspaces.
+    - [X] Add `WorkspaceCommands::Init(InitArgs)` and `WorkspaceCommands::Templates(TemplatesArgs)` (`list` and `show`) to `crates/ah-cli/src/workspace_cmd.rs`.
+    - [X] Support `--template <NAME>`, `--list-templates`, `--dry-run`, `--set <KEY=VALUE>`, `--with <CONNECTOR>`, and `--name <NAME>` on `ah workspace init`.
+    - [X] Implement `WorkspaceTemplatePlan` computation and idempotent materialization: write/preserve `.ah-workspace`, merge template configuration into `.agents/workspace.toml` (`Scope::WorkspaceFile`), create missing `[[workspace_template.directories]]` and starter `README.md` files without overwriting existing files, and emit missing connector credential setup hints.
+    - [X] Add `ah repo init --template <NAME>` alias forwarding in `crates/ah-cli/src/repo.rs` for single-repo workspaces.
 
 *** Verification
     - test_name: test_workspace_init_template_scaffolds_directories_and_workspace_toml
       file: crates/ah-cli/src/workspace_cmd.rs
       description: Verifies that ah workspace init --template solo-full-company writes .ah-workspace, .agents/workspace.toml with enabled practices and org roles, and creates starter README.md files in specs/, milestones/, issues/, and departments/*
-      status: pending
+      status: passed
 
     - test_name: test_workspace_init_dry_run_leaves_disk_untouched
       file: crates/ah-cli/src/workspace_cmd.rs
       description: Verifies that ah workspace init --template finance-and-legal --dry-run prints the planned configuration keys, roles, schedules, and directories while creating no files on disk
-      status: pending
+      status: passed
 
     - test_name: test_workspace_init_is_idempotent_and_preserves_existing_readmes
       file: crates/ah-cli/src/workspace_cmd.rs
       description: Verifies that re-running ah workspace init --template marketing-and-docs on an existing workspace preserves its ws_<ULID> identity and never overwrites user-modified README.md files
-      status: pending
+      status: passed
 
     - test_name: test_workspace_init_set_override_validates_and_interpolates
       file: crates/ah-cli/src/workspace_cmd.rs
       description: Verifies that --set promote_target=main and --set monthly_spend_cap_usd=1000 override template defaults in .agents/workspace.toml, while an unknown --set key fails closed
-      status: pending
+      status: passed
+
+    - test_name: test_workspace_init_maps_the_zero_human_option_contract
+      file: crates/ah-cli/src/workspace_cmd.rs
+      description: Added in M3. Verifies that a zero-human template writes question_automation.mode, types min_review_vendors and the daily/monthly spend caps as template options, maps the monthly cap to the autonomous role's [org.spend] envelope, and writes the maintainer's trigger and sweep schedule
+      status: passed
+
+    - test_name: test_workspace_init_enables_resolvable_practices_and_types_their_options
+      file: crates/ah-cli/src/workspace_cmd.rs
+      description: Added in M3. Verifies that a practice whose Extension is installed is enabled with options typed by its own schema (string promote_target, int min_vendors from "${options.min_review_vendors}"), that a nested --set is validated by that schema, and that only the uninstalled practices appear in the setup hint
+      status: passed
+
+    - test_name: test_workspace_init_with_connector_reports_credential_setup_hints
+      file: crates/ah-cli/src/workspace_cmd.rs
+      description: Added in M3. Verifies that --with enables an installed connector and reports its vault credential as an ah credentials add hint without failing, records an uninstalled recommended connector, and rejects an unknown name with nothing written
+      status: passed
+
+    - test_name: test_workspace_init_refuses_an_invalid_merged_organization
+      file: crates/ah-cli/src/workspace_cmd.rs
+      description: Added in M3. Verifies that a workspace file whose merged [org] sections do not validate is refused before anything is written
+      status: passed
+
+    - test_name: test_workspace_init_refuses_pinned_keys
+      file: crates/ah-cli/src/workspace_cmd.rs
+      description: Added in M3. Verifies that a key pinned below the workspace-file scope is refused by the dry run and the real run, with nothing written
+      status: passed
+
+    - test_name: test_workspace_init_refuses_a_directory_symlinked_out_of_the_workspace
+      file: crates/ah-cli/src/workspace_cmd.rs
+      description: Added in M3. Verifies that a template directory that is a symlink leaving the workspace is refused and nothing is written through it
+      status: passed
+
+    - test_name: test_workspace_init_refuses_managed_paths_symlinked_out_of_the_workspace
+      file: crates/ah-cli/src/workspace_cmd.rs
+      description: Added in M3 follow-up. Verifies that .agents, .agents/workspace.toml and .ah-workspace (a symlink leaving the workspace, and a dangling .ah-workspace) are refused by the dry run and the real run before any write, leaving the workspace and the link target untouched
+      status: passed
+
+    - test_name: test_workspace_init_accepts_a_managed_path_symlinked_inside_the_workspace
+      file: crates/ah-cli/src/workspace_cmd.rs
+      description: Added in M3 follow-up. Verifies that a .agents symlink that stays inside the workspace is accepted, matching the template-directory rule
+      status: passed
+
+    - test_name: test_workspace_init_without_template_creates_only_the_marker
+      file: crates/ah-cli/src/workspace_cmd.rs
+      description: Added in M3. Verifies that ah workspace init without --template creates only .ah-workspace, once, and keeps an existing one
+      status: passed
+
+    - test_name: test_workspace_templates_list_and_show
+      file: crates/ah-cli/src/workspace_cmd.rs
+      description: Added in M3. Verifies ah workspace templates list and show (text and JSON) over the six built-ins, that --list-templates is the same listing, and that an unknown name lists the available templates
+      status: passed
+
+    - test_name: test_workspace_init_arguments_parse_and_conflict_as_specified
+      file: crates/ah-cli/src/workspace_cmd.rs
+      description: Added in M3. Verifies that the init and templates flags parse as specified, that --set and --with require --template, that --list-templates conflicts with it, and that clap's argument definitions are consistent
+      status: passed
+
+    - test_name: repo_init_template_alias_forwards_to_workspace_init
+      file: crates/ah-cli/src/repo.rs
+      description: Added in M3. Verifies that ah repo init --template forwards path, --set and --dry-run to workspace init and that the forwarded invocation scaffolds the repository
+      status: passed
+
+    - test_name: repo_init_template_flag_conflicts_with_the_agent_flow
+      file: crates/ah-cli/src/repo.rs
+      description: Added in M3. Verifies that --template conflicts with the project description and --agent, that --set and --with require it, and that the agent flow still parses
+      status: passed
 
 *** Implementation Details
-    Implement `run_workspace_init` and `run_workspace_templates` in
-    `crates/ah-cli/src/workspace_cmd.rs`. Use `config_core::workspace_file` to
-    read/merge `.agents/workspace.toml` cleanly so existing workspace keys are
-    preserved while template-managed keys are updated deterministically.
+    =crates/ah-cli/src/workspace_template.rs= (new) holds the library:
+    =list_templates=, =find_template=, =plan_workspace_template= (reads the
+    disk, writes nothing), =apply_plan=, =render_plan= and the
+    =CredentialProbe= seam (=VaultCredentialProbe= lists sealed vault object ids
+    without unlocking the vault). =workspace_cmd.rs= holds the clap types and
+    =run_workspace_init= / =run_workspace_templates= (thin wrappers that resolve
+    this machine's store and vault) over =init_with= / =templates_with=, which
+    take every input explicitly and write to a =Write=, so the tests drive the
+    real code over real tempdirs. =ah repo init --template= builds the same
+    =InitArgs= (=RepoInitArgs::workspace_init_args=) and calls
+    =run_workspace_init=.
+
+    The workspace file is merged as a format-preserving patch through
+    =config_core::writer::commit_patch_cas= (comments, ordering and every key
+    the template does not manage survive; an edit made in the race window is
+    kept). The merged text must still load as a workspace-file layer and its
+    =[org]= sections must pass =OrgContext::from_config=, both checked while
+    planning, so a dry run reports the same refusal the real run would. A key
+    pinned below the workspace-file scope is refused as =ah config set= refuses
+    it. =ah-extensions= gained =LayeredExtensionStore::manifest= and
+    =InstalledWithBuiltins::layered= so a practice or connector is resolved by
+    name without materializing an embedded built-in to disk. The existing
+    =test_layered_store_filters_workspace_template_category= (M1, same file)
+    was extended to cover =manifest= (installed copy shadows the built-in, a
+    built-in answers alone, an unknown name is =None=, an unreadable installed
+    manifest is an error); the package run =just test-rust-package
+    ah-extensions= passed (182 tests).
+
+    Verification runs (command-trace shim variables =LD_PRELOAD= and
+    =AH_CMDTRACE_*= unset): the 15 M3 tests above pass
+    (=binary_id(ah-cli) & (test(workspace_init_) | test(workspace_templates_list) | test(repo_init_template))=),
+    and =just test-rust-package ah-extensions= passes (182 tests).
+    A full =cargo nextest run -p ah-cli= (5804 tests, 354 binaries) with the
+    change failed 110 tests (93 failed, 17 timed out). Each was re-run on the
+    unmodified tree (the M3 patch reverted) and fails there too, except three
+    flaky ones that do not exercise code M3 touches:
+    =oss_session_commands_m5::test_cli_renews_oss_session_with_refresh_token=
+    (passed on one of four runs with the change and on the unmodified tree),
+    =live_upgrades_m3::foreground_launch_exit_status_is_the_agents= (passed on
+    a serial re-run with the change) and
+    =daemon_rest::session_list_reconciles_running_recordings_after_daemon_restart=
+    (fails alone on the unmodified tree as well). The failures are
+    host-environment ones (a ZFS home that rejects non-UTF-8 names, no
+    fs-snapshots daemon, no real agent CLIs or network for the live agent
+    matrices, the ambient Agent Harbor session variables) plus the
+    =cli_doc_flag_parity= failures about =ah health fix-*= and
+    =ah session attach --launched=, already recorded in
+    =issues/2026-10-31-the-cli-specs-document-commands-and-flags-the-ah-binary-lacks-so-both-cli-doc-flag-parity-tests-fail.org=.
+    Neither parity test reports anything about =ah workspace init=,
+    =ah workspace templates= or =ah repo init=. The CLI help snapshots and
+    the WA1/WA2 workspace end-to-end binaries pass.
+    =cargo clippy -p ah-cli -p ah-extensions --tests -- -D warnings= is clean,
+    the changed files are =rustfmt=-clean, and =ah lint --check-tests= reports
+    no error for M3 (its two remaining errors are the not-yet-written M6
+    =org-chart.test.tsx= files).
+
+    Because no practice named by the six templates exists as an Extension yet
+    (see =issues/2026-11-04-workspace-templates-name-practices-the-standard-practice-set-does-not-define.org=),
+    =extensions.<practice>.enabled= is written only for a practice that
+    resolves; the rest are recorded in =workspace_template.enabled_practices=
+    and reported as one setup hint, so re-running the command after the
+    practice exists enables it. Writing the key for a missing Extension would
+    make every launch in the workspace refuse. The issue stays open: aligning
+    the names is still a human decision.
+
+    Deviations and notes for later milestones: (1) =[[org.roles]]= has no
+    =title= or =department= field; the role title becomes its description and
+    the department tag is not written to the workspace file (M5 reads it from
+    the template manifest named by =workspace_template.name=, or =OrgRole=
+    gains the field). (2) =question_automation.mode= is written as the spec
+    says, but no configuration schema or consumer for that key exists yet
+    (Agent Question Automation uses =--auto-answer=); M4 owns the consumer.
+    (3) =[schedules.<id>]= / =[triggers.<id>]= keyed tables are a shape this
+    milestone chose (Workspace-Templates.md only said =[schedules]=); the
+    server-side reconciliation of these into scheduled tasks and trigger
+    bindings, and of the persistent agents, is not part of M3 (the CLI writes
+    configuration only). (4) The daily spend ceiling is carried as the
+    =extensions.<template>.options.daily_spend_cap_usd= option until
+    =[org.spend]= gains a daily key, as the spec already said.
+
+*** Spec Changes
+    - spec: specs/Workspace-Templates.md
+      sections: CLI Surface and Materialization Semantics (=ah repo init --template= bullet; new "Materialization Details")
+      summary: Records what the materializer writes and decides where the spec was silent - the configuration keys and their sources, merge-by-id semantics and pin refusal, that an unresolved practice or connector is recorded and reported as a setup hint but not enabled, =--set= and =--with= resolution rules, =.ah-workspace= created without an identity or kept untouched, README =create_new= semantics, and symlink refusal (template directories, =.agents=, =.agents/workspace.toml= and =.ah-workspace=).
+      approval: pending human review (agent-proposed amendment; report lists it)
+
+    - spec: specs/CLI/workspace.md
+      sections: ah workspace init; ah workspace templates
+      summary: Documents the new commands in the CLI reference.
+      approval: pending human review (agent-proposed amendment; report lists it)
+
+    - spec: specs/CLI/repo.md
+      sections: ah repo init
+      summary: Documents =--template=, =--set= and =--with=, the alias for =ah workspace init --template= that runs no agent.
+      approval: pending human review (agent-proposed amendment; report lists it)
 
 *** Key Source Files
-    - crates/ah-cli/src/workspace_cmd.rs - `ah workspace init` and `ah workspace templates` implementation
-    - crates/ah-cli/src/repo.rs - `ah repo init` integration with workspace templates
-    - crates/config-core/src/workspace_file.rs - `.agents/workspace.toml` read/write helpers
+    - crates/ah-cli/src/workspace_template.rs - Plan, merge, materialization and rendering library
+    - crates/ah-cli/src/workspace_cmd.rs - =ah workspace init= and =ah workspace templates= implementation and their tests
+    - crates/ah-cli/src/repo.rs - =ah repo init --template= alias forwarding
+    - crates/ah-extensions/src/builtin.rs - =LayeredExtensionStore::manifest= and =InstalledWithBuiltins::layered=
+    - crates/config-core/src/workspace_file.rs - =.agents/workspace.toml= path constant (the merge itself uses =config_core::writer=)
 
 ** M4: Zero-Human Governance, Oracle Question Consensus, and Spend Circuit-Breakers
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M2, M3
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] Extend `crates/ah-org-context/src/lib.rs` with `AutonomyMode` and `CircuitBreakerPolicy` (`daily_ceiling_usd`, `monthly_ceiling_usd`, `min_consensus_vendors`, `escalation_target_role`).
+    - [X] Extend `crates/ah-org-context/src/lib.rs` with `AutonomyMode` and `CircuitBreakerPolicy` (`daily_ceiling_usd`, `monthly_ceiling_usd`, `min_consensus_vendors`, `escalation_target_role`).
     - [ ] Wire `autonomy_mode = "zero-human"` in `crates/ah-cli/src/auto_answer.rs` and `crates/ah-rest-server/` so clarifying questions route to `oracle-consensus` (forking `@spec-index` and `@coordinator`) instead of blocking in the human Inbox.
+      - [X] Routing: `question_automation.mode` is read from the merged configuration (`auto_answer::question_automation_mode_from_config`), travels on the task request (`manager.questionAutomation`), and `oracle-consensus` widens the auto-answer set to cover `questions` in both the CLI and the server (`QuestionAutomationMode::apply_to`, `ManagerRequest::effective_auto_answer`), so no clarifying question waits in the human Inbox; when the mode replaces an explicit `--auto-answer` choice that did not cover `questions` (for example `none`), `ah task` logs a warning (`auto_answer::question_mode_override_notice`). `auto_answer::route_blocking_question` is the pure decision (human Inbox, Manager, or oracle consensus with the `min_review_vendors` count).
+      - [ ] Deferred until persistent oracle sessions exist: forking `@spec-index` and `@coordinator` and tallying the `min_consensus_vendors` agreement. Nothing in the tree can fork those sessions yet (no `@spec-index` or `@coordinator` runtime outside the template manifests; M5 is the first milestone that projects persistent oracle sessions). Until then the Manager Agent answers the question the mode has taken out of the Inbox.
     - [ ] Enforce cumulative daily/monthly spend circuit-breakers in `crates/ah-rest-server/`: when a workspace or role exceeds its `[org.spend]` envelope or trips a policy gate, freeze branch promotion / task dispatch, transition circuit-breaker state to `tripped`, and dispatch an escalation alert to `OrgContext::escalation_chain("spend.approve")`.
+      - [X] The policy-evaluation half, with no ledger: `CircuitBreakerPolicy::evaluate` and `admit_spend_proposal` (armed / tripped / unlimited over a caller-supplied spent-so-far amount) and `OrgContext::circuit_breaker_escalation_chain` / `circuit_breaker_escalation_people` (the `spend.approve` chain).
+      - [ ] Deferred until Spend-Circuit-Breakers M2 (the =SpendLedgerStore= and the daily and monthly =spend_window_rollups= that supply the spent-so-far numbers) and M4 (=SpendEnforcer::check_dispatch_admission= in =crates/ah-rest-server/src/budget.rs=, which is the task-dispatch freeze and the =PausedByBudget= campaign pause) land on origin/agents; branch-promotion freezing and the escalation alert dispatch hook onto Spend M3 and M5 (the trip event and Smart Inbox escalation). This milestone must not add a second ledger, rollup or enforcement point. When M2 and M4 land: feed the ledger's daily and monthly org totals into `OrgContext::circuit_breaker_status`, and have the dispatch gate consult `CircuitBreakerPolicy::admit_spend_proposal` (or replace it with the Spend plan's effective ceilings populating the same policy).
 
 *** Verification
     - test_name: test_zero_human_template_routes_questions_to_oracle_consensus
       file: crates/ah-org-context/src/lib.rs
       description: Verifies that a workspace initialized with zero-human-company resolves question_automation.mode = oracle-consensus and requires 3-vendor review consensus
-      status: pending
+      status: passing
 
     - test_name: test_spend_circuit_breaker_trips_and_escalates_on_envelope_exhaustion
       file: crates/ah-org-context/src/lib.rs
       description: Verifies that exceeding the configured daily or monthly USD spend cap transitions the circuit breaker from armed to tripped, blocks further autonomous spend proposals, and resolves the human_trustee escalation chain
-      status: pending
+      status: passing
 
 *** Implementation Details
-    Connect `OrgContext::spend_envelope` in `crates/ah-org-context/src/lib.rs` to
-    a running workspace/role spend ledger in `crates/ah-local-db/` and
-    `crates/ah-rest-server/`, and surface the circuit-breaker state (`armed`,
-    `tripped`, `unlimited`) for both enforcement and the Org-Chart API.
+    Scope: the spend engine (ledger, rolling windows, hierarchical policy
+    schema, proxy and dispatch gates) belongs to the Spend-Circuit-Breakers
+    plan (=milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org=), which
+    another driver implements; at the time of this work only its M0 is on
+    origin/agents. M4 therefore delivers everything that does not depend on it
+    and defers the ledger-driven enforcement (see the deferred sub-bullets).
+
+    =CircuitBreakerPolicy= is deliberately a thin, consumer-facing projection
+    of the two ceilings a workspace template configures, not a second spend
+    schema: it does not overlap the Spend plan's =SpendPolicyConfig= (daily,
+    weekly, monthly, per-campaign and per-branch caps in microdollars and
+    tokens, with =soft_warn_percent= and layered monotonic tightening). When
+    Spend M1 lands its effective org-level daily and monthly ceilings should
+    populate this policy rather than introduce another ceiling type. The state
+    names =unlimited= / =armed= / =tripped= are the Org-Chart vocabulary and map
+    onto the Spend spec's =ok= / =warning= / =tripped= status (=armed= is =ok=
+    or =warning=). Ceilings are USD floats here; the Spend plan's integer
+    microdollars are a unit change for whoever wires the two together.
+
+    =AutonomyMode= has one definition, in =ah-org-context=; =ah-extensions=
+    re-exports it as the manifest type (it previously had its own copy).
+    =OrgContext::with_governance_from_config= reads the keys M3 writes
+    (=workspace_template.autonomy_mode=, =question_automation.mode=,
+    =extensions.<template>.options.{min_review_vendors, daily_spend_cap_usd,
+    monthly_spend_cap_usd}=) from the merged configuration as JSON, with the
+    monthly ceiling falling back to the first =spend.approve= approver's
+    =[org.spend]= envelope and the escalation target being the last role of the
+    =spend.approve= chain. It fails closed (unknown modes, malformed ceilings,
+    a zero-human workspace with a non-oracle question mode or with nobody to
+    page). =QuestionAutomationMode= (=manager=, =oracle-consensus=) lives in
+    =ah-domain-types= beside =AutoAnswerCategory=, so the CLI, the REST contract
+    and the server share one type; =ManagerRequest= gained an optional
+    =questionAutomation= field (omitted when unset, so older payloads are
+    unchanged). Not wired: =ah execution-profile= launches build the same task
+    request without reading the workspace mode (they carry their own
+    auto-answer set).
+
+    The two named tests run against the REAL embedded =zero-human-company= and
+    =solo-full-company= manifests (=ah-extensions= is a dev-dependency; the
+    cycle is allowed for dev-dependencies and no type crosses it, hence
+    =AutonomyMode= is compared by token in the test helper). A small helper
+    reproduces the keys the materializer writes; the real materializer's output
+    is separately asserted to drive the same consumers in
+    =ah-cli= (=test_workspace_init_output_drives_governance_and_question_routing=).
+
+    Verification runs (command-trace shim variables =LD_PRELOAD= and
+    =AH_CMDTRACE_*= unset; the =platform= submodule directory temporarily
+    symlinked to the sibling checkout and restored empty afterwards):
+    =just test-rust-package ah-org-context= passes (39 tests, including the two
+    named tests and =governance_defaults_and_monthly_envelope_fallback=);
+    =just test-rust-package ah-extensions= passes (182 tests, after
+    =AutonomyMode= became a re-export);
+    =just test-rust-package-focused ah-domain-types -E 'test(question_automation)'=
+    and =... ah-rest-api-contract -E 'test(manager_request)'= pass (1 test
+    each); =just test-rust-package-focused ah-cli -E 'test(auto_answer) |
+    test(workspace_init_) | test(workspace_templates_list) |
+    test(repo_init_template)'= passes (26 tests, including the three new
+    =auto_answer= routing tests (the override-notice test among them) and
+    =test_workspace_init_output_drives_governance_and_question_routing=). The
+    full =ah-cli= suite was not run; a wider =ah-cli= run on =task= tests showed four failures in code this change does not touch, recorded here rather than fixed: =integration_test_agent_start_fs_snapshots= (ZFS dataset mount needs root on this host), =integration_test_dirty_starting_point_preserves_staged_changes=, =test_no_repo_task_gets_scratch_workspace= (the hub session's agent process exits unsuccessfully) and =scenario_task_follow_up_append= (its scenario file =tests/scenarios/task-workflows/task_follow_up_append.yaml= is not in the tree). =ah-rest-server= and =ah-execution-profiles=
+    compile with the change (their only edits are one new field and the
+    effective-set call). Clippy (=-D warnings=, =--tests=) over =ah-org-context=,
+    =ah-domain-types=, =ah-rest-api-contract=, =ah-cli= and =ah-extensions=, and
+    =rustfmt= over the changed files, are clean.
+
+*** Spec Changes
+    - spec: specs/Workspace-Templates.md
+      sections: How =zero-human= Mode Adapts the Workspace Lifecycle (new subsection "How the Zero-Human Keys Are Consumed")
+      summary: Records which configuration keys feed =CircuitBreakerPolicy= and the question-automation mode, the =unlimited= / =armed= / =tripped= states and the trip rule (=spent >= ceiling=, a zero ceiling is exhausted, invalid amounts trip), the fail-closed loading rules, and that the policy is a projection owned apart from the Spend plan's ledger.
+      approval: pending human review (agent-proposed amendment; report lists it)
+
+    - spec: specs/Agent-Question-Automation.md
+      sections: new "Question automation mode: who answers" (after "Interaction with the autonomy curve")
+      summary: Defines =question_automation.mode= (=manager= | =oracle-consensus=) and =manager.questionAutomation= as the orthogonal "who answers" knob, the rule that =oracle-consensus= forces =questions= into the effective auto-answer set (replacing an explicit =none=), and a note that the oracle fork and vendor tally are not implemented.
+      approval: pending human review (agent-proposed amendment; report lists it)
 
 *** Key Source Files
-    - crates/ah-org-context/src/lib.rs - OrgContext spend envelope and circuit-breaker evaluation
+    - crates/ah-org-context/src/lib.rs - OrgContext governance, =AutonomyMode=, =CircuitBreakerPolicy= and circuit-breaker evaluation
+    - crates/ah-domain-types/src/task.rs - =QuestionAutomationMode= and =ORACLE_CONSENSUS_ORACLES=
     - crates/ah-cli/src/auto_answer.rs - Oracle-consensus question routing for zero-human mode
-    - crates/ah-rest-server/src/handlers/ - Server-side spend ledger check and escalation dispatch
+    - crates/ah-cli/src/task.rs - reads the mode from the resolved configuration onto the task request
+    - crates/ah-rest-api-contract/src/types.rs - =ManagerRequest.question_automation= and =effective_auto_answer=
+    - crates/ah-rest-server/src/handlers/tasks.rs - applies the effective set when forwarding to the Manager
+    - crates/ah-rest-server/src/handlers/ - (deferred) server-side spend ledger check and escalation dispatch
 
 ** M5: Server Org-Chart & Heartbeat Projection REST API
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M3, M4
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Define `WorkspaceOrgChartResponse`, `OrgRoleNode`, `OrgPersonNode`, `EscalationChainProjection`, `OracleHeartbeatNode`, `DepartmentScheduleHeartbeat`, and `CircuitBreakerStatus` in `crates/ah-rest-api-contract/src/org.rs`.
+    - [X] Define `WorkspaceOrgChartResponse`, `OrgRoleNode`, `OrgPersonNode`, `EscalationChainProjection`, `OracleHeartbeatNode`, `DepartmentScheduleHeartbeat`, and `CircuitBreakerStatus` in `crates/ah-rest-api-contract/src/org.rs`.
     - [ ] Implement `GET /api/v1/workspaces/{id}/org-chart` in `crates/ah-rest-server/` joining the workspace's resolved `[org.roles]`, `[[org.people]]`, `[org.escalation]`, `[org.spend]`, persistent agent sessions (`@coordinator`, `@spec-index`), and scheduled tasks / trigger bindings.
-    - [ ] Add `ah workspace org-chart [--json]` CLI subcommand in `crates/ah-cli/src/workspace_cmd.rs` rendering the ASCII/styled org-chart and heartbeat table in the terminal.
+      - [X] The handler, the pure projection (`ah_org_context::org_chart::project_org_chart`, shared with the CLI), the scheduler-state join, the OpenAPI registration, the published `public-repo/api/openapi.json` golden, the `RestClient::get_workspace_org_chart` client method and the REST/Workspace-Templates spec text.
+      - [ ] Deferred until the stores exist: projected from configuration only (the response says so in `liveSources`): live persistent-session state (`oracles[].live`; no persistent-session store exists, the same gap as the M4 oracle-fork remainder), trigger-binding run state (`TriggerBindingStore` does not exist), and the spend ledger (`circuitBreaker` spend fields and the per-role accumulated spend / remaining-envelope percentage the spec lists, which need the same ledger; Spend-Circuit-Breakers M2 has not landed, so the breaker reads `unobserved` while a ceiling is configured). Each fills in with no change to the response shape when its store lands; see the M4 remainder.
+    - [X] Add `ah workspace org-chart [--json]` CLI subcommand in `crates/ah-cli/src/workspace_cmd.rs` rendering the ASCII/styled org-chart and heartbeat table in the terminal.
 
 *** Verification
     - test_name: test_workspace_org_chart_endpoint_projects_roles_escalation_and_heartbeats
       file: crates/ah-rest-api-contract/src/org.rs
-      description: Verifies that GET /api/v1/workspaces/{id}/org-chart returns the complete role topology, category escalation chains, spend utilization, persistent oracle statuses, and scheduled task heartbeats
-      status: pending
+      description: Verifies the wire contract of GET /api/v1/workspaces/{id}/org-chart (WorkspaceOrgChartResponse): the complete role topology, category escalation chains, spend utilization, persistent oracle statuses and scheduled task heartbeats in the documented camelCase/kebab-case spelling, absent-not-zero live fields, and closed enums. This test is in the contract crate, as the plan placed it, so it pins the contract only; the endpoint over a real server is the next entry
+      status: passed
+
+    - test_name: test_get_workspace_org_chart_endpoint_projects_roles_escalation_and_heartbeats
+      file: crates/ah-rest-server/tests/workspace_org_chart.rs
+      description: Added in M5. Verifies over a real server, workspace catalog row, workspace-layer configuration fragment (built from the real zero-human-company manifest) and scheduled-task rows that the endpoint returns the role topology with manifest departments, the category escalation chains with their people, the persistent oracles as consensus voters, every declared schedule with live run state only on the schedule whose task matches (a same-named task aimed at another workspace is not matched), and an unobserved circuit-breaker with the configured ceilings; the typed REST client reads the same document
+      status: passed
+
+    - test_name: test_get_workspace_org_chart_empty_missing_and_invalid_workspaces
+      file: crates/ah-rest-server/tests/workspace_org_chart.rs
+      description: Added in M5. Verifies that a workspace with no configuration renders an empty department-owner chart, an unknown workspace is 404, a malformed identity 400, and a configuration the organization resolver refuses (a dangling escalation role, a schedule without a cron) is 422
+      status: passed
+
+    - test_name: every_shipped_template_projects_offline_with_declared_cadences
+      file: crates/ah-org-context/src/org_chart.rs
+      description: Added in M5. Verifies that each of the six shipped templates projects offline (no server, scheduler, session or ledger) to its full role topology, declared schedules and both persistent oracles, with every live field absent and the projection deterministic
+      status: passed
 
     - test_name: test_cli_workspace_org_chart_renders_text_and_json
       file: crates/ah-cli/src/workspace_cmd.rs
-      description: Verifies that ah workspace org-chart and ah workspace org-chart --json output matches the workspace's configured roles, escalation paths, and schedules
-      status: pending
+      description: Verifies that ah workspace org-chart and ah workspace org-chart --json output matches the workspace's configured roles, escalation paths, schedules and circuit-breaker ceilings (from the real ah workspace init output), groups roles by manifest department, follows an edited workspace file, notes a template that is not installed, and refuses a schedule without a cron
+      status: passed
 
 *** Implementation Details
     Build the projection deterministically from the merged workspace configuration
-    plus live session/schedule state from `ScheduledTaskStore` so that even an
+    plus live session/schedule state from `ScheduledTasksStore` so that even an
     offline or newly initialized workspace renders its complete structural
     org-chart and declared schedule cadences.
 
+    One pure function, =ah_org_context::org_chart::project_org_chart=, builds
+    the response from the merged configuration JSON, the applied template's
+    manifest data (=ExtraManifest::org_chart_template_info=) and an
+    =OrgChartLive= of whatever the caller could read. The REST handler
+    (resolved database layers + scheduler state) and the offline CLI (the
+    configuration the machine resolves, no live state) call it, so they cannot
+    disagree. It resolves =OrgContext= exactly as the authority consumers do and
+    fails closed on a configuration they would refuse.
+
+    Decision (the M3 carry-over): the role's department tag and title are read
+    from the template manifest named by =workspace_template.name=. =OrgRole=
+    gains no field, so =Organizational-Context.md= and the configuration schema
+    are unchanged; a role the template does not declare, or a template that is
+    not installed, has no department. The Workspace-Templates "Materialization
+    Details" note already said this is where the Org-Chart reads it.
+
+    Spend: the Spend-Circuit-Breakers ledger (=SpendLedgerStore=,
+    =SpendEnforcer=) had not landed on origin/agents (checked 2026-11-05), so
+    the projection takes spend as optional. Ceilings, the reviewer count and
+    the page target come from =CircuitBreakerPolicy=; with no reading the
+    breaker is =unobserved= (a fourth state beside unlimited/armed/tripped, so
+    "no data" can never be drawn as "armed"), and a caller that has a reading
+    passes it as =SpentSoFar= and gets =CircuitBreakerPolicy::evaluate=. No
+    second ledger is built.
+
+    Spec amendments made here (Workspace-Templates.md, "Projection Details"):
+    camelCase wire shape; dotted request categories with =grantsAll=; the
+    =unobserved= state; the heartbeat run statuses gain =skipped= and
+    =cancelled=; escalation chains cover every category plus =default= with a
+    =source=; the heartbeat-to-scheduled-task join is by task name until the
+    Extension-Owned Schedules owner key lands (scheduled tasks carry no
+    workspace column); the server resolves database layers only while the CLI
+    adds the workspace file; per-role accumulated spend is not projected.
+    =specs/REST-Service/API.md= lists the endpoint; =specs/CLI/workspace.md=
+    documents =ah workspace org-chart=; =cli_doc_flag_parity= pins its flags.
+
 *** Key Source Files
     - crates/ah-rest-api-contract/src/org.rs - REST contract types for Org-Chart & Heartbeat projection
+    - crates/ah-org-context/src/org_chart.rs - the shared deterministic projection
     - crates/ah-rest-server/src/handlers/workspaces.rs - `GET /api/v1/workspaces/{id}/org-chart` handler
-    - crates/ah-cli/src/workspace_cmd.rs - `ah workspace org-chart` CLI command
+    - crates/ah-rest-server/src/handlers/workspace_org_chart.rs - scheduler-state join and template manifest lookup
+    - crates/ah-cli/src/workspace_cmd.rs - `ah workspace org-chart` command
+    - crates/ah-cli/src/workspace_org_chart.rs - text rendering and offline projection
 
 ** M6: WebUI Org-Chart & Heartbeat View and New-Workspace Template Picker
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M5
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] Create `webui/app/src/routes/(app)/org-chart.tsx` rendering the interactive Department & Role Topology Graph, Escalation Path Highlighter, Spend & Circuit-Breaker Gauge, and Recurring Heartbeats Timeline.
+    - [X] Create `webui/app/src/routes/(app)/org-chart.tsx` rendering the interactive Department & Role Topology Graph, Escalation Path Highlighter, Spend & Circuit-Breaker Gauge, and Recurring Heartbeats Timeline.
+      - [X] Route, view-model (`org-chart-vm.ts`), the four panels and the Navbar "Org & Heartbeat" link, bound to `GET /api/v1/workspaces/{id}/org-chart`. Live fields the projection leaves absent render as absent: a heartbeat without `live` is "Not observed", an oracle without `live` says no live session (or that session state was not read), and a breaker without a spend reading is `UNOBSERVED` (a warning with an empty meter, never zero spend).
+      - [X] "Run Now" calls the existing `POST /api/v1/scheduled-tasks/{id}/trigger` for the scheduled task whose name equals the schedule id (the same by-name join the projection uses), then re-reads the chart; the latest tick's session is linked at `/tasks/{latestSessionId}`.
+      - [ ] Deferred (no API): "Run Now" for an event trigger. No `TriggerBindingStore` and no manual-run endpoint for trigger bindings exist, so the button is disabled with that reason. Deferred with it: trigger run state (`live` absent on trigger heartbeats, M5) and the spec's `Blocked on Approval` health badge and the artifact link of the latest tick (the projection carries neither held proposals nor artifacts).
+      - [ ] Deferred (M5 live sources): live oracle status, the spend gauge's spend figures and the per-role accumulated spend appear as soon as the endpoint fills `oracles[].live` and `circuitBreaker` spend (persistent-session store, Spend-Circuit-Breakers ledger); the view already renders them (`DepartmentOwnerLive` story and the first route test run with a fully live projection) and needs no change.
     - [ ] Add a role/person inspection drawer showing granted `RequestCategory` permissions, bound communication channels, spend envelope utilization, and held approval proposals.
+      - [X] Drawer with the granted categories (a `*` role lists all nine), the people holding a role and their bound channels, a person's roles/channels, and the spend envelope.
+      - [ ] Deferred: spend-envelope _utilization_ and held approval proposals. The projection has no per-role spend (only the workspace-level breaker) and joins no approval-proposal source, so the drawer states "Not available" with the reason for both rather than showing a number or an empty list. They need a per-role ledger rollup (Spend-Circuit-Breakers) and an approval-proposal read joined into `project_org_chart`.
     - [ ] Add the **Workspace Template Picker** modal to the WebUI New/Enroll Workspace flow (`webui/app/src/components/layout/WorkspaceSwitcher.tsx`), grouped into **Department-Owner (1 Human Per Department)** and **Zero-Human Autonomous** cards with `--with <connector>` chips and a dry-run preview tab.
-    - [ ] Add Storybook stories and Vitest component tests for the Org-Chart & Heartbeat view and Template Picker.
+      - [X] Picker modal (`WorkspaceTemplatePicker.tsx` + `workspace-template-picker-vm.ts`) opened from "Create Workspace" in the switcher: grouped cards, per-template directories/roles/schedules/triggers, `--with` chips, `--set` option fields validated like the CLI, a Dry-run preview tab, and a submit that hands `{name, template, overrides, connectors, command}` to its host. The app layout wires the switcher to it.
+      - [X] Server support the spec's `GET /api/v1/extensions?category=workspace-template` needed and the code did not have: new `handlers/workspace_templates.rs` (route `/api/v1/extensions`, `WorkspaceTemplateCatalogResponse` and its node types in `ah-rest-api-contract/src/org.rs`, OpenAPI registration, the regenerated `public-repo/api/openapi.json` golden, `RestClient` methods `getWorkspaceOrgChart` and `listWorkspaceTemplates` in `js-libs/rest-client`).
+      - [ ] Deferred (needs a human product decision): applying the template on submit and a server-computed dry-run diff. No server endpoint applies or dry-runs a template: `ah workspace init --template` plans and writes a _checkout_ (`.agents/workspace.toml`, directories, READMEs; `plan_workspace_template` lives in `ah-cli` and works on the filesystem), and the spec defines no REST contract for it. Submitting therefore creates the workspace record (`POST /api/v1/workspaces`, name only) and shows the exact `ah workspace init --template ...` command; the "dry run" is the template content with the overrides applied, labelled as such. Open question: should the server apply a template to a workspace's database configuration layer, and how does that relate to the identity `ah workspace init` and `ah workspace enroll` mint (a record created here has a `ws_` identity the later `init` does not necessarily adopt).
+    - [X] Add Storybook stories and Vitest component tests for the Org-Chart & Heartbeat view and Template Picker.
 
 *** Verification
     - test_name: renders department role nodes, escalation chains, and schedule heartbeats
       file: webui/app/src/routes/(app)/__tests__/org-chart.test.tsx
       description: Verifies that the WebUI Org-Chart & Heartbeat view renders role authority badges, highlights category escalation chains on selection, displays circuit-breaker spend gauges, and lists recurring schedule statuses
-      status: pending
+      status: passed
 
     - test_name: workspace template picker groups department-owner and zero-human templates with dry-run preview
       file: webui/app/src/routes/(app)/__tests__/org-chart.test.tsx
       description: Verifies that selecting a template card in the New Workspace modal displays its directories, roles, schedules, and connector chips and submits the selected template and overrides
-      status: pending
+      status: passed
+
+    - test_name: draws absent live state as not observed instead of fabricating it
+      file: webui/app/src/routes/(app)/__tests__/org-chart.test.tsx
+      description: Added in M6. Verifies that a projection with no live source renders the breaker as UNOBSERVED with an alert and no meter (never $0), heartbeats as "Not observed" and oracles as "Live session state not read"
+      status: passed
+
+    - test_name: inspects a role and a person, saying what the projection does not carry
+      file: webui/app/src/routes/(app)/__tests__/org-chart.test.tsx
+      description: Added in M6. Verifies the inspection drawer for a role, a person and a wildcard role, and that spend utilization and held proposals read "Not available"
+      status: passed
+
+    - test_name: shows live oracle status and keeps Run Now honest where it cannot run
+      file: webui/app/src/routes/(app)/__tests__/org-chart.test.tsx
+      description: Added in M6. Verifies live oracle status, Run Now disabled with a reason for an event trigger and for a schedule with no scheduled task of its name, and enabled for a matching task
+      status: passed
+
+    - test_name: reports a failed Run Now and a failed chart load
+      file: webui/app/src/routes/(app)/__tests__/org-chart.test.tsx
+      description: Added in M6. Verifies a scheduler refusal and a 422 chart load are shown as alerts
+      status: passed
+
+    - test_name: opens the workspace named by ?workspace= and lets the operator switch
+      file: webui/app/src/routes/(app)/__tests__/org-chart.test.tsx
+      description: Added in M6. Verifies workspace selection from the query string and by the selector, and the empty-catalog state
+      status: passed
+
+    - test_name: refuses an override the template does not accept and keeps the dialog open
+      file: webui/app/src/routes/(app)/__tests__/org-chart.test.tsx
+      description: Added in M6. Verifies a wrong-typed override shows the CLI's refusal in the preview and blocks submit
+      status: passed
+
+    - test_name: reports a submit failure and a catalog failure instead of closing silently
+      file: webui/app/src/routes/(app)/__tests__/org-chart.test.tsx
+      description: Added in M6. Verifies a rejected submit and a failed template load are shown
+      status: passed
+
+    - test_name: closes on Escape, and without a picker "Create Workspace" keeps calling onCreate
+      file: webui/app/src/routes/(app)/__tests__/org-chart.test.tsx
+      description: Added in M6. Verifies the modal's keyboard close and that the switcher without a picker is unchanged
+      status: passed
+
+    - test_name: never turns a missing reading into a number
+      file: webui/app/src/viewmodel/__tests__/org-chart-vm.test.ts
+      description: Added in M6. One of 13 unit tests of the gauge tones, heartbeat health mapping, Run Now resolution and relative times; verifies an unobserved breaker has no percentage on either window
+      status: passed
+
+    - test_name: submits the selection and keeps the dialog state on failure
+      file: webui/app/src/viewmodel/__tests__/workspace-template-picker-vm.test.ts
+      description: Added in M6. One of 10 unit tests of override validation and interpolation, CLI command quoting and the picker state machine; verifies a failed submit keeps the selection and a retry sends the template, overrides, connectors and command
+      status: passed
+
+    - test_name: test_list_extensions_by_workspace_template_category_serves_the_builtin_templates
+      file: crates/ah-rest-server/tests/workspace_template_catalog.rs
+      description: Added in M6. Verifies over a real server that the endpoint lists the six built-in templates sorted by name with their roles, schedules, directories, options, connectors and operating model equal to the embedded manifests
+      status: passed
+
+    - test_name: test_list_extensions_refuses_a_missing_or_unserved_category
+      file: crates/ah-rest-server/tests/workspace_template_catalog.rs
+      description: Added in M6. Verifies that a missing category and `category=practice` are 400, not an empty list
+      status: passed
+
+    - test_name: workspace_template_catalog_wire_shape_round_trips
+      file: crates/ah-rest-api-contract/src/org.rs
+      description: Added in M6. Verifies the catalog's camelCase/kebab-case wire shape and that its types are in the generated OpenAPI schema (with the golden test in tests/public_contract_tests.rs)
+      status: passed
 
 *** Implementation Details
     Follow the WebUI MVVM pattern (`webui/app/src/routes/(app)/`): bind the view
@@ -270,8 +786,87 @@
     `GET /api/v1/extensions?category=workspace-template`, and provide one-click
     "Run Now" schedule triggering and session transcript navigation.
 
+    Layout: pure view-models (=org-chart-vm.ts=, =workspace-template-picker-vm.ts=
+    in =webui/app/src/viewmodel/=, no SolidJS imports) hold the state, the
+    derivations and the actions; the route and the components in
+    =components/org-chart/= and =components/layout/WorkspaceTemplatePicker.tsx=
+    are presentational. The topology graph is HTML/CSS (department columns of
+    role cards with people chips), not SVG edges: the escalation order is shown as
+    numbered badges ("#1 in escalation") so it is readable without colour and by
+    assistive technology.
+
+    The route has no ambient "current workspace" to read (the WebUI has none), so
+    it opens =?workspace=<ws_id>= or the first workspace of the team's catalog
+    (=GET /api/v1/workspaces=) and shows a selector when there are several.
+
+    The template picker is portalled to =document.body=: the Navbar's backdrop
+    blur makes it the containing block of fixed descendants, which would clip the
+    modal to the header. =Navbar= takes a =templatePicker= prop (loader +
+    submit); =(app).tsx= supplies them, so a Navbar without it is unchanged.
+
+    The extensions endpoint serves only =category=workspace-template= (a missing
+    or other category is 400): the unfiltered =GET /api/v1/extensions= of REST
+    API.md (enablement state across scopes) does not exist yet, and the Extension
+    store is exposed as =/api/v1/extras=. Manifest strings are returned as
+    written, with =${options.<key>}= intact, so the preview can show an override's
+    effect without a round trip.
+
+    Spec amendments made here (agent-proposed; approval pending human review):
+    =specs/Workspace-Templates.md=, new subsection "WebUI Implementation Details"
+    (after "WebUI Surface"): the route's data sources and workspace selection,
+    absent live state drawn as absent, what the drawer cannot show (per-role
+    utilization, held proposals, the Blocked-on-Approval badge, artifact links),
+    how Run Now resolves its task, the catalog endpoint, that the dry-run preview
+    is the template content and not a diff, and that submitting does not apply
+    the template. =specs/REST-Service/API.md=, "Extensions": adds
+    =GET /api/v1/extensions?category=workspace-template= with its response and
+    errors and marks the unfiltered listing as not implemented.
+
+    Test environment: the route tests replace =~/lib/api= (the REST client, which
+    needs a running server and database; its endpoints are tested over a real
+    server in =workspace_org_chart.rs= and =workspace_template_catalog.rs=), the
+    transport (=globalThis.fetch=) of the real =ScheduledTasksClient=, and the
+    router; the justification is in the test file header.
+
+    Results: =yarn vitest run= over the new test files and the existing
+    =components/layout=, =viewmodel/__tests__/workspace-vm= and =lib= tests
+    passes except two =Navbar-portal-menu= tests that timed out at 5 s while a
+    cargo build loaded the host and passed on re-run (22/22); =just
+    webui-type-check= passes; =eslint= over the changed WebUI sources is clean;
+    =prettier= is applied; =just webui-test-storybook= over the three story files
+    passes (15 tests, one new story file each for the view and the picker plus
+    =WithTemplatePicker=). Not run: the WebUI e2e/Playwright matrix (nothing in
+    it covers this route; the mock server has no workspace or scheduler routes).
+    Pre-existing failures recorded, not fixed: =just webui-knip= reports 66
+    unused exports and 188 unused types and 61 unused files in code this change
+    does not touch (the new component =*Props= interfaces are listed like their
+    siblings'); =just webui-type-coverage= and the shared half of =webui-knip=
+    fail at =yarn workspace shared= because the workspace is named
+    =@agent-harbor/webui-shared= (recorded in issues/2026-11-05-just-webui-knip-and-webui-type-coverage-name-a-yarn-workspace-that-does-not-exist.org). Rust: =just test-rust-package-focused
+    ah-rest-server -E 'binary(workspace_template_catalog)'= passes (2 tests).
+
+*** Spec Changes
+    - spec: specs/Workspace-Templates.md
+      sections: WebUI Implementation Details (new subsection after "WebUI Surface")
+      summary: Records the route's data sources and workspace selection, that absent live state is drawn as absent (including the UNOBSERVED breaker), what the drawer and timeline cannot show because the projection lacks it, how Run Now resolves its scheduled task, the workspace-template catalog endpoint and its response, that the dry-run preview is template content with overrides applied (not the configuration diff of `ah workspace init --dry-run`), and that submitting creates the workspace record but does not apply the template.
+      approval: pending human review (agent-proposed amendment; report lists it)
+
+    - spec: specs/REST-Service/API.md
+      sections: Extensions (new entry `GET /api/v1/extensions?category=workspace-template`)
+      summary: Documents the implemented, category-filtered listing (`WorkspaceTemplateCatalogResponse`, `problems`, 400 for a missing or other category) and marks the unfiltered `GET /api/v1/extensions` listing as not implemented yet.
+      approval: pending human review (agent-proposed amendment; report lists it)
+
 *** Key Source Files
-    - webui/app/src/routes/(app)/org-chart.tsx - WebUI Org-Chart & Heartbeat route and components
+    - webui/app/src/routes/(app)/org-chart.tsx - WebUI Org-Chart & Heartbeat route
+    - webui/app/src/components/org-chart/ - topology graph, escalation highlighter, spend gauge, heartbeat timeline, inspection drawer and the view
+    - webui/app/src/viewmodel/org-chart-vm.ts - org-chart view-model and pure derivations
+    - webui/app/src/viewmodel/workspace-template-picker-vm.ts - picker view-model, override validation, preview, CLI command
     - webui/app/src/routes/(app)/__tests__/org-chart.test.tsx - Component and interaction tests
-    - webui/app/src/components/layout/WorkspaceSwitcher.tsx - New/Enroll Workspace template picker dialog
-    - webui/app/src/components/layout/Navbar.tsx - Navigation link to Org & Heartbeat view
+    - webui/app/src/test/fixtures/org-chart.ts - contract-typed projection and catalog fixtures
+    - webui/app/src/components/layout/WorkspaceTemplatePicker.tsx - New Workspace template picker dialog
+    - webui/app/src/components/layout/WorkspaceSwitcher.tsx - opens the picker from "Create Workspace"
+    - webui/app/src/components/layout/Navbar.tsx - Navigation link to Org & Heartbeat view and the picker prop
+    - webui/app/src/routes/(app).tsx - wires the picker to the REST client
+    - crates/ah-rest-server/src/handlers/workspace_templates.rs - `GET /api/v1/extensions?category=workspace-template`
+    - crates/ah-rest-api-contract/src/org.rs - catalog wire types
+    - js-libs/rest-client/src/ - TypeScript contract types and `getWorkspaceOrgChart` / `listWorkspaceTemplates`

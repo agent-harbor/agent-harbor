@@ -1,0 +1,84 @@
+#+TITLE: A Mac daemon handed over over SSH loses the LAN hub when the SSH session ends
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-05
+  :observed_in: m3 (macOS 26.5.1), pin-8 rollout (dotfiles 08a2916, agent-harbor f0c31f91), daemon pid 17982 (5jb4qz70)
+  :area: the macOS hand-over (crates/ah-cli/src/daemon/activate.rs, upgrade.rs), crates/ah-server/src/server_pool.rs (reporting)
+  :specs: [[file:../specs/Live-Upgrades.md][Live-Upgrades.md]] § Daemon replacement, "macOS Local Network access"; OD-21
+  :END:
+
+* Observed
+
+  The pin-8 rollout handed m3's daemon over at 08:40:52Z (pid 1886 -> 17982,
+  no session lost). The successor connected to the hub
+  (=macbook-2012.local:39030=, QUIC and HTTP/2) and registered its sessions.
+  At 08:42:37Z:
+
+  #+begin_example
+  WARN ah_server::server_pool: upstream server offline; retrying ... event="upstream_server_reconnect_failed"
+       server=macbook-2012 failure=ProbeFailed error=request failed: client error (SendRequest):
+       connection error: stream closed because of a broken pipe
+  #+end_example
+
+  then account-limits sync =unreachable= every round, vault sync "error
+  sending request", and session ed978753 "owed" to the hub. A shell on m3
+  reaches the hub at every address (curl, =nc=).
+
+  The macOS unified log (=/usr/bin/log show=; note that =log= is a zsh
+  builtin over SSH; its times are m3's local time, UTC+2, so 10:42 is
+  08:42Z) shows the cause:
+
+  #+begin_example
+  10:42:33.776 launchd: [system/com.openssh.sshd.… [81279]] exited due to exit(255), ran for 459378ms
+  10:42:37.504 UserEventAgent [com.apple.networkextension] Failed to get the signing identifier for 81279: No such process
+  10:42:37.504 kernel [necp] necp_socket_find_policy_match: Marking socket in state 258 as defunct
+               process: .ah-wrapped:17982 (the open hub connections, FIN_WAIT_1)
+  10:42:37.762 tccd: Service kTCCServiceDeveloperTool does not allow prompting; returning denied.
+  10:42:38.009 kernel: process: .ah-wrapped:17982 t_state: SYN_SENT ... error: 65 ... reason: NECP
+  #+end_example
+
+  =tccd= had attributed the daemon to =com.apple.sshd-keygen-wrapper=,
+  pid 81279: the =sshd-session= of the SSH login that ran the rollout's
+  activation. The successor is started inside that session, so macOS charges
+  its Local Network access to the session, which is exempt while it lives.
+  Four seconds after the session exited, NECP re-evaluated the daemon, found
+  no process to charge, cut its open flows (the broken pipe) and refuses
+  every new connection to the LAN hub with =EHOSTUNREACH= (error 65). A
+  background daemon cannot be prompted. The old daemon worked for days
+  because =ah= had started it from a terminal app.
+
+  The daemon does not give up after the broken pipe: it keeps opening new
+  connections, and the kernel refuses each one. Only the first failure was
+  logged at WARN; the repeats are DEBUG, so nothing said why.
+
+  m1 and m4 reconnected after the same rollout. Both have SSH sessions open
+  since 2026-11-02/03 (shared connections) and iTerm running; whether their
+  daemons are charged to a session that is still alive was not confirmed.
+  If so, they lose the hub the same way when it closes.
+
+* Expected
+
+  A hand-over keeps the daemon's access to the hub, or says loudly that it
+  cannot and what to do.
+
+* Fix (partial)
+
+  The server pool now recognizes the refusal (macOS, =HostUnreachable= in
+  the connect error's cause chain, on the probe and on every address of the
+  reconnect walk, which ends as =AllAddressesRefused= or
+  =DeadlineExhausted=), names it in the server's =last_error=,
+  and logs it once per outage at ERROR as
+  =upstream_server_local_network_refused= with the remedy: hand the daemon
+  over again from a terminal window in the Mac's GUI session. Tests:
+  =a_no_route_connect_failure_on_macos_reads_as_a_local_network_refusal=
+  (=crates/ah-server/src/server_pool.rs=, the detection) and
+  =a_local_network_refusal_is_reported_once_at_error_with_its_remedy=
+  (=crates/ah-server/tests/server_pool_logging.rs=, the reconnect walk and
+  the report, with the refusal stood in by a refused connect). Keeping the permission across
+  upgrades is OD-21 in Live-Upgrades.md, awaiting the operator.
+
+  Recovery for m3 today: run the hand-over (or restart the daemon) from a
+  terminal window in m3's GUI session; a later SSH-run hand-over loses it
+  again.

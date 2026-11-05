@@ -1,0 +1,343 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+/**
+ * The inbox's view model (specs/Inbox-Prioritization.md § "Navigation: Prev
+ * and Next beside the Bell", § "Stability", § "Explanation").
+ *
+ * The server orders the inbox (`GET /api/v1/inbox`); nothing here computes an
+ * order. This module keeps what a front end adds on top of the server's
+ * order:
+ *
+ * - **Navigation** ({@link InboxNavigator}): the item on screen is never
+ *   replaced while it is shown, whatever the order does; Next goes to the top
+ *   of the current order excluding the item on screen; Prev walks back
+ *   through the items visited, not through the order.
+ * - **Countdown**: deadlines are server times, so the navigator keeps the
+ *   offset between the server's clock and this one, read from the response's
+ *   `generatedAt`, and counts down against the server's now. Time is read
+ *   through an injected `now()` (the Clock service's in tests), never sampled
+ *   behind the caller's back.
+ * - **Chips**: the priority chip (none for `normal`) and the warmth chip
+ *   ("warm 3:12", "likely warm" for a learned estimate, "expiring", "cold",
+ *   nothing for neutral or unknown surfaces). Nothing here shows money: the
+ *   server never sends a stake.
+ *
+ * Pure TypeScript with no framework imports, like the other view models.
+ */
+
+import type {
+  InboxItem,
+  InboxResponse,
+  SessionCacheWarmth,
+  SessionPriority,
+} from '@agent-harbor/rest-client';
+
+/** A clock reading in milliseconds since the epoch. */
+export type NowFn = () => number;
+
+/** `m:ss` below an hour, `h:mm:ss` from one; never negative. */
+export function formatCountdown(leftMs: number): string {
+  const secs = Math.max(0, Math.floor(leftMs / 1000));
+  const hours = Math.floor(secs / 3600);
+  const minutes = Math.floor(secs / 60) % 60;
+  const seconds = secs % 60;
+  const ss = String(seconds).padStart(2, '0');
+  return hours > 0 ? `${hours}:${String(minutes).padStart(2, '0')}:${ss}` : `${minutes}:${ss}`;
+}
+
+/** `12m`, or `1h05m` from an hour, for the compact card indicator. */
+export function formatMinutesLeft(leftMs: number): string {
+  const minutes = Math.max(0, Math.floor(leftMs / 60_000));
+  if (minutes < 60) return `${minutes}m`;
+  return `${Math.floor(minutes / 60)}h${String(minutes % 60).padStart(2, '0')}m`;
+}
+
+export type PriorityTone = 'urgent' | 'high' | 'low';
+
+export interface PriorityChip {
+  level: SessionPriority;
+  label: string;
+  tone: PriorityTone;
+}
+
+/** The priority chip, or `null` for `normal` (and for a session without one). */
+export function priorityChip(level: SessionPriority | undefined): PriorityChip | null {
+  switch (level) {
+    case 'urgent':
+      return { level, label: 'Urgent', tone: 'urgent' };
+    case 'high':
+      return { level, label: 'High', tone: 'high' };
+    case 'low':
+      return { level, label: 'Low', tone: 'low' };
+    default:
+      return null;
+  }
+}
+
+export type WarmthTone = 'warm' | 'expiring' | 'cold';
+
+export interface WarmthChip {
+  tone: WarmthTone;
+  /** The chip's text: "warm 3:12", "likely warm", "expiring 0:41", "cold". */
+  label: string;
+  /** The countdown alone, when the chip has one. */
+  countdown?: string;
+}
+
+/**
+ * The warmth chip at the server's `serverNowMs`, or `null` when there is
+ * nothing to say (no estimate, a neutral or unknown surface).
+ *
+ * `compact` renders a card's indicator ("warm 12m"); otherwise the item
+ * page's countdown ("warm 3:12"). An `exact` or `estimated` deadline counts
+ * down; a `learned` one is a fitted lifetime, not a timer, and shows no
+ * seconds.
+ */
+export function warmthChip(
+  warmth: SessionCacheWarmth | undefined,
+  serverNowMs: number,
+  compact = false,
+): WarmthChip | null {
+  if (!warmth) return null;
+  const deadlineMs = warmth.deadline ? Date.parse(warmth.deadline) : Number.NaN;
+  const timed = Number.isFinite(deadlineMs) && warmth.confidence !== 'learned';
+  const left = deadlineMs - serverNowMs;
+  // The server's state was computed at its read; past the deadline the cache
+  // is cold whatever it said.
+  if ((warmth.state === 'warm' || warmth.state === 'expiring') && timed && left <= 0) {
+    return { tone: 'cold', label: 'cold' };
+  }
+  switch (warmth.state) {
+    case 'warm': {
+      if (!timed) return { tone: 'warm', label: 'likely warm' };
+      const countdown = compact ? formatMinutesLeft(left) : formatCountdown(left);
+      return { tone: 'warm', label: `warm ${countdown}`, countdown };
+    }
+    case 'expiring': {
+      if (compact || !timed) return { tone: 'expiring', label: 'expiring' };
+      const countdown = formatCountdown(left);
+      return { tone: 'expiring', label: `expiring ${countdown}`, countdown };
+    }
+    case 'cold':
+      return { tone: 'cold', label: 'cold' };
+    default:
+      return null;
+  }
+}
+
+/**
+ * How an inbox item names its session: the server's `label` (the title with
+ * its host, else the agent, host and short id, computed once on the server
+ * for every client). An older server sends none; then the title, else the
+ * short id with the host, so a row never shows a bare full session id.
+ */
+export function inboxSessionLabel(session: InboxItem['session']): string {
+  if (session.label) return session.label;
+  const host = session.host;
+  if (session.title) return host ? `${session.title} (${host})` : session.title;
+  const first = session.id.split('-')[0] ?? '';
+  const short = first.length >= 6 ? first : session.id;
+  return host ? `${short} on ${host}` : short;
+}
+
+/**
+ * The item's explanation with its countdown brought to `serverNowMs`: the
+ * server wrote "cache warm, 4:40 left" when it ordered the inbox, and the
+ * line must not stand still while it is shown.
+ */
+export function liveExplanation(item: InboxItem, serverNowMs: number): string {
+  const deadline = item.cacheWarmth?.deadline;
+  if (!deadline || item.cacheWarmth?.confidence === 'learned') return item.explanation;
+  const left = Date.parse(deadline) - serverNowMs;
+  if (!Number.isFinite(left)) return item.explanation;
+  return item.explanation.replace(
+    /cache warm, \d+(?::\d{2}){1,2} left/,
+    left > 0 ? `cache warm, ${formatCountdown(left)} left` : 'cache cold',
+  );
+}
+
+/** The operator's place in the inbox, as {@link InboxNavigator.place} saves it. */
+export interface NavigatorPlace {
+  current: string | null;
+  visited: string[];
+  /** The last copy of the items `current` and `visited` name. */
+  items: InboxItem[];
+}
+
+/**
+ * Prev / Next over the server's order (module docs).
+ *
+ * Items are keyed by their session: an item's page is its session's
+ * task-details page, so the session is what the operator is "on".
+ */
+export class InboxNavigator {
+  private order: InboxItem[] = [];
+  private offsetMs = 0;
+  private currentSession: string | null = null;
+  /** The last copy of each item seen, so an item that left still shows. */
+  private known = new Map<string, InboxItem>();
+  private visited: string[] = [];
+
+  constructor(private readonly now: NowFn) {}
+
+  /** Take a fresh order from the server. The item on screen stays. */
+  update(response: InboxResponse): void {
+    this.order = [...response.items].sort((a, b) => a.position - b.position);
+    for (const item of this.order) this.known.set(item.session.id, item);
+    const generated = Date.parse(response.generatedAt);
+    if (Number.isFinite(generated)) this.offsetMs = generated - this.now();
+  }
+
+  /** The server's now, by this clock and the last response's offset. */
+  serverNow(): number {
+    return this.now() + this.offsetMs;
+  }
+
+  /** The order as the server last sent it. */
+  items(): readonly InboxItem[] {
+    return this.order;
+  }
+
+  count(): number {
+    return this.order.length;
+  }
+
+  /** The item on screen: fresh when it is still in the order. */
+  current(): InboxItem | null {
+    if (this.currentSession === null) return null;
+    return (
+      this.order.find(item => item.session.id === this.currentSession) ??
+      this.known.get(this.currentSession) ??
+      null
+    );
+  }
+
+  /** Whether the item on screen still waits. */
+  currentWaits(): boolean {
+    return this.order.some(item => item.session.id === this.currentSession);
+  }
+
+  /** "2 of 5": the current item's place in the order, when it is in it. */
+  position(): { index: number; total: number } | null {
+    const index = this.order.findIndex(item => item.session.id === this.currentSession);
+    return index < 0 ? null : { index: index + 1, total: this.order.length };
+  }
+
+  /** The item Next would open: the top of the order but the one on screen. */
+  peekNext(): InboxItem | null {
+    return this.order.find(item => item.session.id !== this.currentSession) ?? null;
+  }
+
+  /** The item Prev would open: the one visited last. */
+  peekPrev(): InboxItem | null {
+    const back = this.visited[this.visited.length - 1];
+    if (back === undefined) return null;
+    return this.order.find(item => item.session.id === back) ?? this.known.get(back) ?? null;
+  }
+
+  canPrev(): boolean {
+    return this.visited.length > 0;
+  }
+
+  /** Move to the top of the order (excluding the item on screen). */
+  next(): InboxItem | null {
+    const target = this.peekNext();
+    if (!target) return null;
+    this.remember();
+    this.currentSession = target.session.id;
+    return target;
+  }
+
+  /** Walk back to the previously visited item. */
+  prev(): InboxItem | null {
+    const back = this.visited.pop();
+    if (back === undefined) return null;
+    this.currentSession = back;
+    return this.current();
+  }
+
+  /**
+   * The operator opened `sessionId`'s page some other way (a link, a card):
+   * that is the item on screen now, and Prev comes back to the one before.
+   * Opening the item already on screen changes nothing.
+   */
+  show(sessionId: string): void {
+    if (sessionId === this.currentSession) return;
+    this.remember();
+    this.currentSession = sessionId;
+  }
+
+  /**
+   * The operator left the item pages (the dashboard, another screen):
+   * nothing is on screen, so Next considers the whole order; Prev still
+   * comes back to the item that was.
+   */
+  leave(): void {
+    this.remember();
+    this.currentSession = null;
+  }
+
+  /**
+   * Put the item on screen into the visited history, if it is an inbox
+   * item: Prev walks inbox items only, so it always has a page to open.
+   */
+  private remember(): void {
+    const current = this.currentSession;
+    if (current === null || !this.known.has(current)) return;
+    if (this.visited[this.visited.length - 1] !== current) this.visited.push(current);
+  }
+
+  /**
+   * The operator's place (the item on screen, the visited history and the
+   * items they name), to carry across a page load.
+   */
+  place(): NavigatorPlace {
+    const ids = new Set([...this.visited, ...(this.currentSession ? [this.currentSession] : [])]);
+    return {
+      current: this.currentSession,
+      visited: [...this.visited],
+      items: [...ids].flatMap(id => {
+        const item = this.known.get(id);
+        return item ? [item] : [];
+      }),
+    };
+  }
+
+  /** Take up a place saved by {@link place}. */
+  restore(place: NavigatorPlace): void {
+    for (const item of place.items) {
+      if (!this.known.has(item.session.id)) this.known.set(item.session.id, item);
+    }
+    this.visited = place.visited.filter(id => this.known.has(id));
+    this.currentSession = place.current;
+  }
+
+  /** The session on screen, as far as the inbox knows. */
+  currentSessionId(): string | null {
+    return this.currentSession;
+  }
+}
+
+/**
+ * The session list in inbox order (the dashboard's "Inbox order" sort):
+ * waiting sessions first in the server's order, then the others in the order
+ * given.
+ */
+export function sortByInbox<T extends { id: string }>(
+  sessions: readonly T[],
+  inbox: readonly InboxItem[],
+): T[] {
+  const place = new Map(inbox.map(item => [item.session.id, item.position]));
+  return sessions
+    .map((session, index) => ({ session, index, position: place.get(session.id) }))
+    .sort((a, b) => {
+      if (a.position !== undefined && b.position !== undefined) return a.position - b.position;
+      if (a.position !== undefined) return -1;
+      if (b.position !== undefined) return 1;
+      return a.index - b.index;
+    })
+    .map(entry => entry.session);
+}

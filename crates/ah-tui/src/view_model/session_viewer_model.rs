@@ -89,6 +89,12 @@ pub static SNAPSHOT_MANAGEMENT_MODE: crate::view_model::input::InputMinorMode =
         KeyboardOperation::DismissOverlay,
     ]);
 
+/// What the status row says after a moment jump lands on the oldest held line
+/// because the moment's own line has dropped off the top of the scrollback
+/// (`specs/ah-agent-record.md` §7.7). A jump never lands there silently.
+pub const DROPPED_MOMENT_NOTICE: &str =
+    "this moment's output is no longer held; showing the oldest line kept";
+
 /// Deep-link navigation intent produced by activating a status-bar indicator.
 ///
 /// The Analytics session view itself is delivered by Session-Analytics M5; this
@@ -174,12 +180,17 @@ pub fn switch_to_dashboard_window() {
     let socket = ah_mux::tmux::resolve_tmux_socket();
     // Build the switch command with explicit client discovery via list-clients.
     let cmd = build_dashboard_switch_command(&socket);
-    let _ = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(&cmd)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    // Not waited for here, so the viewer never blocks on tmux; dropping the
+    // handle hands the shell to a reaper thread, so it does not stay a zombie
+    // of the viewer once the switch is done (`specs/Auto-Daemonization.md`
+    // § "Reaping what a long-lived process spawns").
+    let _ = ah_proc_contain::ReapOnDrop::spawn(
+        std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&cmd)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()),
+    );
 }
 
 /// Synchronous variant of [`switch_to_dashboard_window`].
@@ -358,11 +369,14 @@ impl TerminalOutputSpan {
 pub struct DisplayStructure {
     /// Terminal output span for all visible lines
     pub terminal_output: TerminalOutputSpan,
-    /// Terminal lines before the task entry (empty if task entry not visible)
+    /// Terminal lines before the task entry: every visible line, since the
+    /// task entry is drawn at the bottom of the pane (`specs/ah-agent-record.md`
+    /// §6.0.1)
     pub before_task_entry: TerminalOutputSpan,
-    /// Height of the task entry (0 if not visible)
+    /// Height of a task entry drawn between terminal lines: always 0, since
+    /// that placement is retired
     pub task_entry_height: usize,
-    /// Terminal lines after the task entry (empty if task entry not visible)
+    /// Terminal lines after a task entry drawn between them: always empty
     pub after_task_entry: TerminalOutputSpan,
 }
 
@@ -515,6 +529,16 @@ pub struct SessionViewerViewModel {
     /// guarantees"), e.g. `agent not reading input (12.0 KiB held)`, shown at
     /// the left of the status row while the relay is degraded. `None` otherwise.
     pub relay_notice: Option<String>,
+
+    /// The dropped-moment notice ([`DROPPED_MOMENT_NOTICE`]) while the last
+    /// moment jump landed on the oldest held line in place of a moment whose
+    /// line has dropped off (`specs/ah-agent-record.md` §7.7). Transient like
+    /// the exit confirmation: the next key clears it on every path a key
+    /// takes (`handle_key_event`, the live recorder's `run_operation`,
+    /// `handle_instruction_key`, closing the overlay, `refocus_on_agent_input`
+    /// before input written to the agent), as does a wheel scroll; the next
+    /// jump sets it again or clears it. `None` otherwise.
+    moment_notice: Option<&'static str>,
 
     /// Terminal file-link source map (Session-Viewer-UI-Extensions M5): the
     /// `SPAN_TERMINAL` [`LinkSpan`]s produced by the executor's eager resolver
@@ -691,6 +715,7 @@ impl SessionViewerViewModel {
             switch_affordance_label: String::new(),
             live_status: None,
             relay_notice: None,
+            moment_notice: None,
             link_spans: Vec::new(),
             click_to_open_enabled: false,
             last_terminal_area: ratatui::layout::Rect::default(),
@@ -946,12 +971,14 @@ impl SessionViewerViewModel {
         state.dimensions()
     }
 
-    /// Calculate the display area rows (terminal height minus status bar, and task entry if in bottom positioning)
+    /// Calculate the display area rows: the terminal height minus the status
+    /// bar and, while it is open, the task entry, which is drawn at the bottom
+    /// of the pane for a selected moment too (`specs/ah-agent-record.md`
+    /// §6.0.1).
     pub fn display_rows(&self) -> u16 {
         let mut rows = self.terminal_rows.saturating_sub(1); // status bar
 
-        // Subtract task entry height if visible in bottom positioning (when current_snapshot_index is None)
-        if self.task_entry_visible && self.current_snapshot_index.is_none() {
+        if self.task_entry_visible {
             rows = rows.saturating_sub(self.task_entry.full_height());
         }
 
@@ -991,6 +1018,10 @@ impl SessionViewerViewModel {
     /// Clear the task entry overlay contents without modifying the underlying model
     pub fn clear_task_entry_overlay(&mut self) {
         self.task_entry_visible = false;
+        // The dropped-moment notice belongs to the jump that opened the
+        // overlay; closing it (the recorder's `Esc`, a launched task) is the
+        // next key.
+        self.moment_notice = None;
     }
 
     /// Check if the session is in live recording mode
@@ -1087,6 +1118,10 @@ impl SessionViewerViewModel {
 
     /// Handle keyboard events
     fn handle_key_event(&mut self, key: KeyEvent) -> Vec<super::Msg> {
+        // The dropped-moment notice lasts until the next key; a key that jumps
+        // to another moment sets it again if that moment has dropped off too.
+        self.moment_notice = None;
+
         // The recorded-changes management modal captures all input while open.
         if self.changes_modal.is_some() {
             return self.handle_changes_modal_key(key);
@@ -1337,6 +1372,10 @@ impl SessionViewerViewModel {
     /// (`specs/ah-agent-record.md` §6.0.5). Operations the viewer has no
     /// handling for do nothing.
     pub fn run_operation(&mut self, operation: KeyboardOperation) -> Vec<super::Msg> {
+        // The live recorder runs its leader commands here without
+        // `handle_key_event`; the dropped-moment notice lasts until the next
+        // one, and a moment jump sets it again.
+        self.moment_notice = None;
         match operation {
             KeyboardOperation::MoveToNextSnapshot | KeyboardOperation::MoveToNextLine => {
                 debug!(operation = ?operation, "Resolved keyboard operation in session viewer");
@@ -1457,6 +1496,7 @@ impl SessionViewerViewModel {
     }
 
     fn handle_mouse_scroll_up(&mut self) -> Vec<super::Msg> {
+        self.moment_notice = None;
         // Scroll up by 3 lines (typical mouse wheel scroll amount)
         let viewport_height = self.display_rows() as usize;
         let total_lines = self.total_rows();
@@ -1491,6 +1531,7 @@ impl SessionViewerViewModel {
     }
 
     fn handle_mouse_scroll_down(&mut self) -> Vec<super::Msg> {
+        self.moment_notice = None;
         // Scroll down by 3 lines (typical mouse wheel scroll amount)
         let viewport_height = self.display_rows() as usize;
 
@@ -1634,10 +1675,15 @@ impl SessionViewerViewModel {
     fn land_on_moment(&mut self, moment: &Snapshot) {
         if self.moment_source.is_rpc() && moment.anchor_byte < self.earliest_buffered_byte {
             self.pending_seek = Some(moment.clone());
+            self.moment_notice = None;
         } else {
             self.scrub_grid = None;
             self.pending_seek = None;
             self.scroll_to_snapshot(moment);
+            // A moment whose line has dropped off the top lands on the oldest
+            // held line (`scroll_to_snapshot` clamps there); say so (§7.7).
+            self.moment_notice =
+                (moment.line.as_usize() < self.first_held_line()).then_some(DROPPED_MOMENT_NOTICE);
         }
     }
 
@@ -1652,55 +1698,19 @@ impl SessionViewerViewModel {
         }
     }
 
-    /// Scroll to make a snapshot visible in the viewport
+    /// Position the window on a snapshot: it ends at the snapshot's line, so
+    /// that line, drawn as the branch point, sits right above the task entry
+    /// at the bottom of the pane, with the output before it above
+    /// (`specs/ah-agent-record.md` §6.0.1). A snapshot with less than a
+    /// window of output before it leaves the window at the first held line.
     fn scroll_to_snapshot(&mut self, snapshot: &ah_recorder::Snapshot) {
         let viewport_height = self.display_rows() as usize;
         let target_line = snapshot.line.as_usize();
-
-        // Check if target is already visible with enough room for task entry
-        let current_start = self.scroll_offset.as_usize();
-        let current_end = current_start + viewport_height;
-        let task_entry_height = if self.task_entry_visible {
-            self.task_entry.full_height() as usize
-        } else {
-            0
-        };
-
-        // Check if the snapshot is visible and there's enough room for the task entry
-        let has_room_for_task_entry = if self.task_entry_visible {
-            // The task entry starts at the snapshot line and needs task_entry_height lines
-            target_line + task_entry_height <= current_start + viewport_height
-        } else {
-            true
-        };
-
-        if target_line >= current_start && target_line < current_end && has_room_for_task_entry {
-            // Already visible with enough room, don't scroll
-            self.auto_follow = false;
-            self.auto_follow_suspended_by_wheel = false;
-            return;
-        }
-
-        // Not visible or not enough room, center the snapshot in the viewport
-        // Account for task entry height when centering
-        let available_height_for_content = if self.task_entry_visible {
-            viewport_height.saturating_sub(task_entry_height)
-        } else {
-            viewport_height
-        };
-
-        let target_scroll = if target_line < available_height_for_content / 2 {
-            0 // Show at top if in first half of available content height
-        } else {
-            target_line.saturating_sub(available_height_for_content / 2)
-        };
+        let (min_scroll, max_scroll) = self.scroll_bounds(viewport_height);
 
         // A moment older than the oldest held line lands on the oldest held line.
-        self.scroll_offset = LineIndex(
-            target_scroll
-                .min(self.total_rows().saturating_sub(viewport_height))
-                .max(self.first_held_line()),
-        );
+        let target_scroll = (target_line + 1).saturating_sub(viewport_height);
+        self.scroll_offset = LineIndex(target_scroll.clamp(min_scroll, max_scroll));
         self.auto_follow = false;
         self.auto_follow_suspended_by_wheel = false;
     }
@@ -1923,6 +1933,13 @@ impl SessionViewerViewModel {
         self.status_bar.error_message = message;
     }
 
+    /// The dropped-moment notice the status row shows after a moment jump
+    /// landed on the oldest held line in place of a moment whose line has
+    /// dropped off the scrollback (`specs/ah-agent-record.md` §7.7).
+    pub fn moment_notice(&self) -> Option<&'static str> {
+        self.moment_notice
+    }
+
     /// Set status message
     pub fn set_status_message(&mut self, message: Option<String>) {
         self.status_bar.status_message = message;
@@ -2039,16 +2056,15 @@ impl SessionViewerViewModel {
 
     /// Get the display structure describing what should be shown.
     ///
-    /// This method returns a DisplayStructure that describes the layout of the session viewer UI.
-    /// The structure contains:
+    /// This method returns a DisplayStructure that describes the terminal lines of the session
+    /// viewer's pane. The task entry is drawn at the bottom of the pane, below these lines, and
+    /// `display_rows` leaves its rows out, so it is never placed between them:
     /// - `terminal_output`: The complete span of visible terminal lines
-    /// - `before_task_entry`: Terminal lines before the inline task entry (empty if task entry not visible)
-    /// - `task_entry_height`: Height of the task entry widget (0 if not visible)
-    /// - `after_task_entry`: Terminal lines after the inline task entry (empty if task entry not visible)
+    /// - `before_task_entry`: The same lines, all of which are above the task entry
+    /// - `task_entry_height`: Always 0 (no task entry between terminal lines)
+    /// - `after_task_entry`: Always empty
     ///
-    /// The total height of all spans plus task_entry_height is less than or equal to the display height.
-    /// When task_entry is not visible, after_task_entry is empty.
-    /// When task_entry is visible but not in the visible range, before_task_entry and after_task_entry are empty.
+    /// The total height of all spans is the display height.
     pub fn get_display_structure(&mut self) -> DisplayStructure {
         let viewport_height = self.display_rows() as usize;
         let (min_scroll, max_scroll) = self.scroll_bounds(viewport_height);
@@ -2087,91 +2103,31 @@ impl SessionViewerViewModel {
             clamped
         };
 
-        // Get the task entry line position if we're in inline mode
-        let task_entry_line_position = if self.task_entry_visible {
-            self.current_snapshot_index
-                .map(|snapshot_idx| recording_state.snapshot_line_index(snapshot_idx).as_usize())
-        } else {
-            None
-        };
-
-        let task_entry_height = if self.task_entry_visible {
-            self.task_entry.full_height() as usize
-        } else {
-            0
-        };
-
-        let start_line = effective_scroll_offset;
-
-        let (before_task_entry, after_task_entry, task_entry_height_for_structure, end_line) =
-            if let Some(task_entry_pos) = task_entry_line_position {
-                if task_entry_pos >= start_line
-                    && task_entry_pos < start_line + (viewport_height - task_entry_height)
-                    && task_entry_height > 0
-                {
-                    // TaskEntry is visible, split terminal output around it
-                    let terminal_lines_height = viewport_height - task_entry_height;
-                    let end_line = (start_line + terminal_lines_height).min(total_lines);
-
-                    let before_start = start_line;
-                    let before_end = task_entry_pos;
-                    let after_start = task_entry_pos;
-                    let after_end = end_line;
-
-                    let before_span = if before_start < before_end {
-                        TerminalOutputSpan {
-                            first_line: LineIndex(before_start),
-                            last_line: LineIndex(before_end - 1),
-                        }
-                    } else {
-                        TerminalOutputSpan::empty()
-                    };
-
-                    let after_span = if after_start < after_end {
-                        TerminalOutputSpan {
-                            first_line: LineIndex(after_start),
-                            last_line: LineIndex(after_end - 1),
-                        }
-                    } else {
-                        TerminalOutputSpan::empty()
-                    };
-
-                    (before_span, after_span, task_entry_height, end_line)
-                } else {
-                    // TaskEntry is not in visible range, treat all as before
-                    let terminal_lines_height = viewport_height;
-                    let end_line = (start_line + terminal_lines_height).min(total_lines);
-
-                    let before_span = TerminalOutputSpan {
-                        first_line: LineIndex(start_line),
-                        last_line: LineIndex(end_line.saturating_sub(1)),
-                    };
-
-                    (before_span, TerminalOutputSpan::empty(), 0, end_line)
+        // The terminal lines from `start` up to `end` (exclusive), or the empty
+        // span when none fit (a zero-row viewport, or a task entry filling it).
+        let span = |start: usize, end: usize| {
+            if start < end {
+                TerminalOutputSpan {
+                    first_line: LineIndex(start),
+                    last_line: LineIndex(end - 1),
                 }
             } else {
-                // No task entry, treat all as before
-                let terminal_lines_height = viewport_height;
-                let end_line = (start_line + terminal_lines_height).min(total_lines);
-
-                let before_span = TerminalOutputSpan {
-                    first_line: LineIndex(start_line),
-                    last_line: LineIndex(end_line.saturating_sub(1)),
-                };
-
-                (before_span, TerminalOutputSpan::empty(), 0, end_line)
-            };
-
-        let terminal_output = TerminalOutputSpan {
-            first_line: LineIndex(start_line),
-            last_line: LineIndex(end_line.saturating_sub(1)),
+                TerminalOutputSpan::empty()
+            }
         };
 
+        // The task entry is drawn at the bottom of the pane, below the
+        // window, for a selected moment too (`specs/ah-agent-record.md`
+        // §6.0.1): `display_rows` already leaves its rows out, and all the
+        // terminal lines are before it.
+        let start_line = effective_scroll_offset;
+        let end_line = (start_line + viewport_height).min(total_lines);
+
         let structure = DisplayStructure {
-            terminal_output,
-            before_task_entry,
-            task_entry_height: task_entry_height_for_structure,
-            after_task_entry,
+            terminal_output: span(start_line, end_line),
+            before_task_entry: span(start_line, end_line),
+            task_entry_height: 0,
+            after_task_entry: TerminalOutputSpan::empty(),
         };
 
         // Validate the structure
@@ -2210,6 +2166,9 @@ impl SessionViewerViewModel {
         if !self.task_entry_visible {
             return false;
         }
+        // A key in the overlay is the next key for the dropped-moment notice;
+        // its moment keys set it again if they land on a dropped moment.
+        self.moment_notice = None;
 
         struct NoOpAutocompleteManager;
         impl AutocompleteManager for NoOpAutocompleteManager {
@@ -2309,6 +2268,9 @@ impl SessionViewerViewModel {
     /// so `total_rows()` may not increase. Without this refocus, the user can type while scrolled
     /// up and never see their own input until they manually return to the bottom.
     pub fn refocus_on_agent_input(&mut self) {
+        // Input written to the agent ends the dropped-moment notice: the user
+        // has moved on, and the window is about to leave the oldest held line.
+        self.moment_notice = None;
         if self.session_mode != SessionViewerMode::LiveRecording {
             return;
         }

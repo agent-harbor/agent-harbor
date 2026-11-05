@@ -1,0 +1,39 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+# Session-state scenario (specs/Scenario-Format.md § Session-state scenarios).
+name: queued_notifications
+agent: claude-code
+description: >-
+  Notifications queue while the agent works. A dequeue takes the item enqueued
+  just before it, a remove the item it names; either one starts the turn. An
+  item no record takes counts as taken a minute after the Stop that left it
+  queued (task ledger T9), so a lost record cannot hide the session.
+steps:
+  - hook: UserPromptSubmit
+    expect: { state: working }
+  - transcript: { asyncAgentLaunched: { agentId: a1, description: One } }
+    expect: { state: working, subAgents: 1 }
+  - transcript: { asyncAgentLaunched: { agentId: a2, description: Two } }
+    expect: { state: working, subAgents: 2 }
+  - hook: Stop
+    expect: { state: waiting_on_background, subAgents: 2 }
+  - transcript: { taskNotification: { taskId: a1, status: completed } }
+    expect: { state: waiting_on_background, subAgents: 1, queuedInput: 1 }
+  - transcript: { taskNotification: { taskId: a2, status: completed } }
+    expect: { state: waiting_on_background, subAgents: 0, queuedInput: 2 }
+  - transcript: { dequeue: {} }
+    expect: { state: working, queuedInput: 1 }
+  - transcript: { dequeue: { reason: absorbed_mid_turn } }
+    expect: { state: working, queuedInput: 0 }
+  - hook: Stop
+    expect: { state: waiting_on_operator, needsInput: true }
+  - hook: UserPromptSubmit
+    expect: { state: working }
+  - transcript: { backgroundCommand: { taskId: b1, command: make } }
+    expect: { state: working, background: 1 }
+  - transcript: { taskNotification: { taskId: b1, status: completed } }
+    expect: { state: working, background: 0, queuedInput: 1 }
+  - hook: Stop
+    expect: { state: waiting_on_background, needsInput: false, queuedInput: 1 }
+  - advance: 61s
+    expect: { state: waiting_on_operator, needsInput: true, queuedInput: 0 }

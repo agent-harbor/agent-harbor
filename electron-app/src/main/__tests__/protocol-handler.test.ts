@@ -15,6 +15,9 @@
  * - URL forms: agent-harbor://task/<id> and agent-harbor://task/<id>?tui=1
  * - Shared-session deep link: agent-harbor://shared/<session_id>?st=<token>
  * - Chat-history session ids on task links: agent-harbor://task/<provider>:<profile>:<thread>
+ * - Portal pages (`agent-harbor://portal/<page>`), the account-limits alias,
+ *   the `surface=app|tui` parameter and the structured refusals (M10,
+ *   AUL-AREQ1 and AUL-AREQ2)
  *
  * Milestone test-name anchor (Session-Sharing M10). The `ah lint --check-tests`
  * verifier matches a Rust-style `fn <name>(` signature; this Playwright suite
@@ -33,6 +36,7 @@ import {
   PROTOCOL_SCHEME,
   ACCOUNT_LIMITS_ROUTE,
   TASK_ID_PATTERN,
+  PORTAL_PAGES,
   type ParsedUrl,
   type TaskUrlAction,
   type SharedSessionUrlAction,
@@ -882,6 +886,459 @@ test.describe('parseAgentHarborUrl - account limits (AL21)', () => {
     ]) {
       const result = parseAgentHarborUrl(url);
       expect(result.success, url).toBe(false);
+    }
+  });
+});
+
+// ============================================================================
+// Portal pages and target surfaces (M10: AUL-AREQ1, AUL-AREQ2)
+// ============================================================================
+//
+// Justification for the absence of fakes: the parser is a pure function of the
+// link text and an options object, so every case here runs against the real
+// code. The refusal and surface tables are data; the only randomness is a
+// seeded generator for the property test, so the run is deterministic.
+
+const PORTAL_PREFIX = 'agent-harbor://portal/';
+
+function refusalOf(url: string, options?: { defaultSurface?: 'app' | 'tui' }): string {
+  const result = parseAgentHarborUrl(url, options);
+  if (result.success) {
+    throw new Error(`expected a refusal for ${url}, got ${JSON.stringify(result.action)}`);
+  }
+  return result.code;
+}
+
+function successOf(url: string, options?: { defaultSurface?: 'app' | 'tui' }) {
+  const result = parseAgentHarborUrl(url, options);
+  if (!result.success) {
+    throw new Error(`expected ${url} to parse, refused: ${result.error}`);
+  }
+  return result;
+}
+
+test.describe('PORTAL_PAGES table', () => {
+  test('every route is under /portal/ and every page is a slug', () => {
+    expect(PORTAL_PAGES.length).toBeGreaterThan(0);
+    for (const entry of PORTAL_PAGES) {
+      expect(entry.route.startsWith('/portal/'), entry.route).toBe(true);
+      expect(/^[a-z][a-z0-9-]{0,63}$/.test(entry.page), entry.page).toBe(true);
+      expect(entry.route).toBe(`/portal/${entry.page}`);
+      expect(typeof entry.tui).toBe('boolean');
+    }
+  });
+
+  test('lists account-limits, whose route is the existing constant', () => {
+    const entry = PORTAL_PAGES.find(p => p.page === 'account-limits');
+    expect(entry?.route).toBe(ACCOUNT_LIMITS_ROUTE);
+  });
+
+  test('has no duplicate pages', () => {
+    const pages = PORTAL_PAGES.map(p => p.page);
+    expect(new Set(pages).size).toBe(pages.length);
+  });
+});
+
+test.describe('portal/<page> - every allow-listed page', () => {
+  for (const entry of PORTAL_PAGES) {
+    test(`opens portal/${entry.page} at ${entry.route}`, () => {
+      const url = `${PORTAL_PREFIX}${entry.page}`;
+      const result = successOf(url);
+      expect(result.action).toEqual({ type: 'portal', page: entry.page });
+      expect(getWebuiRoute(result.action)).toBe(entry.route);
+      expect(result.surface).toBe('app');
+      expect(result.notice).toBeUndefined();
+    });
+
+    test(`accepts a single trailing slash on portal/${entry.page}`, () => {
+      expect(getRouteFromUrl(`${PORTAL_PREFIX}${entry.page}/`)).toBe(entry.route);
+    });
+  }
+
+  test('a page absent from the table is refused as an unknown page', () => {
+    for (const page of ['tasks', 'settings', 'constructor', 'valueof-like']) {
+      expect(refusalOf(`${PORTAL_PREFIX}${page}`), page).toBe('unknown-page');
+    }
+  });
+
+  test('a prototype-style name is never a page, whatever its case', () => {
+    // A capital letter fails the slug pattern before the table is consulted.
+    for (const page of ['toString', 'hasOwnProperty']) {
+      expect(refusalOf(`${PORTAL_PREFIX}${page}`), page).toBe('malformed-page');
+    }
+  });
+
+  test('the route comes from the table, never from the link text', () => {
+    // Only the table's routes are reachable, whatever the link says.
+    const routes = new Set(PORTAL_PAGES.map(p => p.route));
+    for (const entry of PORTAL_PAGES) {
+      const route = getRouteFromUrl(`${PORTAL_PREFIX}${entry.page}`);
+      expect(routes.has(route as string)).toBe(true);
+    }
+  });
+
+  test('getWebuiRoute refuses a portal action whose page is not in the table', () => {
+    expect(() => getWebuiRoute({ type: 'portal', page: 'not-a-page' })).toThrow();
+  });
+});
+
+test.describe('account-limits alias (L3)', () => {
+  test('the alias and portal/account-limits open the same route', () => {
+    const alias = successOf('agent-harbor://account-limits');
+    const canonical = successOf(`${PORTAL_PREFIX}account-limits`);
+    expect(getWebuiRoute(alias.action)).toBe(getWebuiRoute(canonical.action));
+    expect(getWebuiRoute(alias.action)).toBe('/portal/account-limits');
+  });
+
+  test('regression: the old account-limits link still opens the same page', () => {
+    // The action shape and the route are exactly those of AL21.
+    const result = successOf('agent-harbor://account-limits');
+    expect(result.action).toEqual({ type: 'account-limits' });
+    expect(getRouteFromUrl('agent-harbor://account-limits')).toBe('/portal/account-limits');
+    expect(getRouteFromUrl('agent-harbor://account-limits/')).toBe('/portal/account-limits');
+  });
+
+  test('accepts the surface parameter like the portal form', () => {
+    const result = successOf('agent-harbor://account-limits?surface=app');
+    expect(getWebuiRoute(result.action)).toBe('/portal/account-limits');
+    expect(result.surface).toBe('app');
+  });
+
+  test('a tui surface on the alias falls back to the app with a notice', () => {
+    const result = successOf('agent-harbor://account-limits?surface=tui');
+    expect(result.surface).toBe('app');
+    expect(result.notice?.code).toBe('tui-unavailable');
+    expect(getWebuiRoute(result.action)).toBe('/portal/account-limits');
+  });
+});
+
+test.describe('surface parameter', () => {
+  test('defaults to the app surface without a notice', () => {
+    const result = successOf('agent-harbor://task/abc123');
+    expect(result.surface).toBe('app');
+    expect(result.notice).toBeUndefined();
+  });
+
+  test('surface=app is the app surface', () => {
+    const result = successOf('agent-harbor://task/abc123?surface=app');
+    expect(result.surface).toBe('app');
+    expect(result.notice).toBeUndefined();
+  });
+
+  test('surface=tui falls back to the app with a notice on every target that exists in the app', () => {
+    const links = [
+      'agent-harbor://task/abc123?surface=tui',
+      'agent-harbor://task/abc123?feedback=fb-1&surface=tui',
+      'agent-harbor://shared/session-abc-123?st=tok-1&surface=tui',
+      `${PORTAL_PREFIX}account-limits?surface=tui`,
+    ];
+    for (const url of links) {
+      const result = successOf(url);
+      expect(result.surface, url).toBe('app');
+      expect(result.notice?.code, url).toBe('tui-unavailable');
+      expect(result.notice?.message.length ?? 0, url).toBeGreaterThan(0);
+      expect(result.notice?.message, url).toMatch(/app/);
+    }
+  });
+
+  test('the fallback keeps the route of the app form', () => {
+    const app = successOf('agent-harbor://task/abc123');
+    const tui = successOf('agent-harbor://task/abc123?surface=tui');
+    expect(getWebuiRoute(tui.action)).toBe(getWebuiRoute(app.action));
+  });
+
+  test('a fallback is never silent: the notice is present for every tui link', () => {
+    for (const url of [
+      'agent-harbor://task/abc123?surface=tui',
+      `${PORTAL_PREFIX}account-limits?surface=tui`,
+    ]) {
+      expect(successOf(url).notice, url).toBeDefined();
+    }
+  });
+
+  test('the default surface is app; the option can name tui, which also falls back with a notice', () => {
+    expect(successOf('agent-harbor://task/abc123', { defaultSurface: 'app' }).surface).toBe('app');
+    const viaDefault = successOf('agent-harbor://task/abc123', { defaultSurface: 'tui' });
+    expect(viaDefault.surface).toBe('app');
+    expect(viaDefault.notice?.code).toBe('tui-unavailable');
+  });
+
+  test('an explicit surface=app overrides a tui default', () => {
+    const result = successOf('agent-harbor://task/abc123?surface=app', { defaultSurface: 'tui' });
+    expect(result.surface).toBe('app');
+    expect(result.notice).toBeUndefined();
+  });
+
+  test('tui=1 keeps its meaning (app plus follow view) even under a tui default', () => {
+    const result = successOf('agent-harbor://task/abc123?tui=1', { defaultSurface: 'tui' });
+    expect(result.surface).toBe('app');
+    expect(result.notice).toBeUndefined();
+    expect((result.action as TaskUrlAction).launchTui).toBe(true);
+  });
+
+  test('tui=0 with surface=tui is a tui request, not a contradiction', () => {
+    const result = successOf('agent-harbor://task/abc123?tui=0&surface=tui');
+    expect(result.surface).toBe('app');
+    expect(result.notice?.code).toBe('tui-unavailable');
+  });
+
+  test('refuses surface=tui together with tui=1 as contradictory', () => {
+    for (const url of [
+      'agent-harbor://task/abc123?tui=1&surface=tui',
+      'agent-harbor://task/abc123?surface=tui&tui=true',
+    ]) {
+      expect(refusalOf(url), url).toBe('surface-contradiction');
+    }
+  });
+
+  test('refuses any surface other than app or tui as malformed', () => {
+    for (const value of ['file', '', 'TUI', 'App', 'browser', 'tui%20', 'tui+']) {
+      const url = `agent-harbor://task/abc123?surface=${value}`;
+      expect(refusalOf(url), url).toBe('invalid-surface');
+    }
+  });
+
+  test('refuses a repeated surface parameter', () => {
+    expect(refusalOf('agent-harbor://task/abc123?surface=app&surface=tui')).toBe('invalid-surface');
+    expect(refusalOf(`${PORTAL_PREFIX}account-limits?surface=app&surface=app`)).toBe(
+      'invalid-surface',
+    );
+  });
+
+  test('refuses an invalid surface on the portal and on shared links', () => {
+    expect(refusalOf(`${PORTAL_PREFIX}account-limits?surface=file`)).toBe('invalid-surface');
+    expect(refusalOf('agent-harbor://shared/session-abc-123?st=t&surface=file')).toBe(
+      'invalid-surface',
+    );
+  });
+
+  test('a portal link accepts only the surface parameter', () => {
+    expect(refusalOf(`${PORTAL_PREFIX}account-limits?tui=1`)).toBe('query-not-allowed');
+    expect(refusalOf(`${PORTAL_PREFIX}account-limits?surface=tui&tui=1`)).toBe('query-not-allowed');
+  });
+});
+
+test.describe('open-redirect and malformed shapes are refused (AUL-AREQ1)', () => {
+  // Each row: the link, and the structured code it is refused with.
+  const refusals: Array<[string, string]> = [
+    // Absolute URLs, schemes and empty segments in place of a page name.
+    [`${PORTAL_PREFIX}https:%2f%2fevil.example`, 'redirect-shape'],
+    [`${PORTAL_PREFIX}https%3A%2F%2Fevil.example`, 'redirect-shape'],
+    ['agent-harbor://portal//evil.example', 'redirect-shape'],
+    [`${PORTAL_PREFIX}%2F%2Fevil.example`, 'redirect-shape'],
+    [`${PORTAL_PREFIX}https://evil.example`, 'redirect-shape'],
+    ['agent-harbor://portal/account-limits//', 'redirect-shape'],
+    ['agent-harbor://https://evil.example', 'unknown-command'],
+    // Dot segments, plain and encoded.
+    [`${PORTAL_PREFIX}..%2f..%2fadmin`, 'redirect-shape'],
+    [`${PORTAL_PREFIX}..`, 'redirect-shape'],
+    [`${PORTAL_PREFIX}.`, 'redirect-shape'],
+    [`${PORTAL_PREFIX}%2e%2e`, 'redirect-shape'],
+    [`${PORTAL_PREFIX}%2e`, 'redirect-shape'],
+    [`${PORTAL_PREFIX}account-limits/..`, 'redirect-shape'],
+    [`${PORTAL_PREFIX}x/../account-limits`, 'redirect-shape'],
+    // Encoded slash or control character after decoding.
+    [`${PORTAL_PREFIX}account-limits%2f..`, 'redirect-shape'],
+    [`${PORTAL_PREFIX}account-limits%00`, 'redirect-shape'],
+    // Backslash, whitespace and control characters.
+    [`${PORTAL_PREFIX}account-limits\\..`, 'redirect-shape'],
+    [`${PORTAL_PREFIX}account%20limits`, 'redirect-shape'],
+    [`${PORTAL_PREFIX}account limits`, 'redirect-shape'],
+    [`${PORTAL_PREFIX}account-limits%09`, 'redirect-shape'],
+    // Extra path segments.
+    [`${PORTAL_PREFIX}account-limits/extra`, 'extra-segments'],
+    [`${PORTAL_PREFIX}account-limits/claude%3Awork-a`, 'extra-segments'],
+    [`${PORTAL_PREFIX}account-limits/%2F`, 'extra-segments'],
+    // Query, fragment and empty query or fragment.
+    [`${PORTAL_PREFIX}account-limits?next=https://evil.example`, 'query-not-allowed'],
+    [`${PORTAL_PREFIX}account-limits?`, 'query-not-allowed'],
+    [`${PORTAL_PREFIX}account-limits?surface=app&`, 'query-not-allowed'],
+    [`${PORTAL_PREFIX}account-limits#frag`, 'fragment-not-allowed'],
+    [`${PORTAL_PREFIX}account-limits#`, 'fragment-not-allowed'],
+    // Unicode look-alikes and case.
+    [`${PORTAL_PREFIX}ACCOUNT-LIMITS`, 'malformed-page'],
+    [`${PORTAL_PREFIX}account‐limits`, 'malformed-page'],
+    [`${PORTAL_PREFIX}%61ccount-limits%25`, 'malformed-page'],
+    [`${PORTAL_PREFIX}account-limits%`, 'malformed-page'],
+    [`${PORTAL_PREFIX}accéunt-limits`, 'malformed-page'],
+    [`${PORTAL_PREFIX}${'a'.repeat(65)}`, 'malformed-page'],
+    [`${PORTAL_PREFIX}__proto__`, 'malformed-page'],
+    // No page at all.
+    ['agent-harbor://portal', 'malformed-page'],
+    ['agent-harbor://portal/', 'malformed-page'],
+    // Authority: port and credentials.
+    ['agent-harbor://portal:8080/account-limits', 'malformed'],
+    ['agent-harbor://user@portal/account-limits', 'malformed'],
+    ['agent-harbor://user:pass@portal/account-limits', 'malformed'],
+    // Pages on the allow-list of nothing: unknown pages.
+    [`${PORTAL_PREFIX}tasks`, 'unknown-page'],
+    [`${PORTAL_PREFIX}constructor`, 'unknown-page'],
+  ];
+
+  for (const [url, code] of refusals) {
+    test(`refuses ${JSON.stringify(url)} as ${code}`, () => {
+      expect(refusalOf(url)).toBe(code);
+    });
+  }
+
+  test('a refusal carries a human-readable message', () => {
+    const result = parseAgentHarborUrl(`${PORTAL_PREFIX}https:%2f%2fevil.example`);
+    expect(result.success).toBe(false);
+    if (!result.success) {
+      expect(result.error.length).toBeGreaterThan(0);
+    }
+  });
+
+  test('alias forms follow the same refusal rules', () => {
+    expect(refusalOf('agent-harbor://account-limits/claude%3Awork-a')).toBe('extra-segments');
+    expect(refusalOf('agent-harbor://account-limits/..')).toBe('redirect-shape');
+    expect(refusalOf('agent-harbor://account-limits?account=claude%3Awork-a')).toBe(
+      'query-not-allowed',
+    );
+    expect(refusalOf('agent-harbor://account-limits#claude%3Awork-a')).toBe('fragment-not-allowed');
+  });
+
+  test('a refusal never yields a route', () => {
+    for (const [url] of refusals) {
+      expect(getRouteFromUrl(url), url).toBeNull();
+    }
+  });
+});
+
+test.describe('property: accepted portal links yield only table routes', () => {
+  // A seeded linear congruential generator, so the same 2000 links are tried
+  // on every run. The alphabet mixes slug characters, separators, encodings
+  // and look-alikes so the generator reaches every refusal class.
+  test('no accepted link routes outside PORTAL_PAGES', () => {
+    const alphabet = [
+      'a',
+      'c',
+      'o',
+      'u',
+      'n',
+      't',
+      '-',
+      'l',
+      'i',
+      'm',
+      'i',
+      't',
+      's',
+      '/',
+      '.',
+      '%',
+      '2',
+      'f',
+      'e',
+      '?',
+      '#',
+      '=',
+      '&',
+      ':',
+      '\\',
+      ' ',
+      'S',
+      '‐',
+      '0',
+      '3',
+      '@',
+    ];
+    const tableRoutes = new Set(PORTAL_PAGES.map(p => p.route));
+    let seed = 20261104;
+    const next = (): number => {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      return seed;
+    };
+    // Half the links start from a form that is accepted, so the accepted
+    // class is reached; the other half are random text.
+    const bases = [
+      'account-limits',
+      'account-limits/',
+      'account-limits?surface=app',
+      'account-limits?surface=tui',
+      'account-limits/?surface=tui',
+    ];
+    let accepted = 0;
+    for (let i = 0; i < 2000; i++) {
+      const length = 1 + (next() % 24);
+      let tail = '';
+      if (i % 2 === 0) {
+        tail = bases[next() % bases.length];
+        if (next() % 3 === 0) tail += alphabet[next() % alphabet.length];
+      } else {
+        for (let j = 0; j < length; j++) tail += alphabet[next() % alphabet.length];
+      }
+      const url = `${PORTAL_PREFIX}${tail}`;
+      const result = parseAgentHarborUrl(url);
+      if (result.success) {
+        accepted++;
+        const route = getWebuiRoute(result.action);
+        expect(tableRoutes.has(route), url).toBe(true);
+      }
+    }
+    // The generator must reach the accepted class too, or the property is vacuous.
+    expect(accepted).toBeGreaterThan(0);
+  });
+});
+
+test.describe('backward compatibility of fs, shared and task links', () => {
+  test('task links keep their exact action shape and route', () => {
+    const plain = successOf('agent-harbor://task/abc123');
+    expect(plain.action).toEqual({ type: 'task', taskId: 'abc123', launchTui: false });
+    expect(getWebuiRoute(plain.action)).toBe('/tasks/abc123');
+
+    const follow = successOf('agent-harbor://task/abc123?tui=1');
+    expect(follow.action).toEqual({ type: 'task', taskId: 'abc123', launchTui: true });
+    expect(follow.surface).toBe('app');
+    expect(follow.notice).toBeUndefined();
+
+    const feedback = successOf('agent-harbor://task/abc123?feedback=fb-1');
+    expect(getWebuiRoute(feedback.action)).toBe('/tasks/abc123?feedback=fb-1');
+  });
+
+  test('task links still ignore unknown query parameters', () => {
+    const result = successOf('agent-harbor://task/abc123?other=value&tui=1');
+    expect((result.action as TaskUrlAction).launchTui).toBe(true);
+  });
+
+  test('shared links keep their exact action shape and route', () => {
+    const result = successOf(
+      'agent-harbor://shared/session-abc-123?st=tok-9&owner=Alice&scope=view',
+    );
+    expect(result.action).toEqual({
+      type: 'shared',
+      sessionId: 'session-abc-123',
+      token: 'tok-9',
+      owner: 'Alice',
+      scope: 'view',
+    });
+    expect(getWebuiRoute(result.action)).toBe(
+      '/shared/session-abc-123?st=tok-9&owner=Alice&scope=view',
+    );
+  });
+
+  test('fs links are still refused as an unknown command, with or without surface', () => {
+    // The Electron parser has never handled fs/ links; they stay refused and are
+    // not turned into a fallback by the surface rules.
+    for (const url of [
+      'agent-harbor://fs/branch/abc123',
+      'agent-harbor://fs/branch/abc123?surface=tui',
+      'agent-harbor://fs/branch/abc123?surface=app',
+    ]) {
+      expect(refusalOf(url), url).toBe('unknown-command');
+    }
+  });
+
+  test('create links are still refused as not yet supported, with or without surface', () => {
+    for (const url of [
+      'agent-harbor://create?spec=test',
+      'agent-harbor://create?spec=x&surface=tui',
+    ]) {
+      const result = parseAgentHarborUrl(url);
+      expect(result.success, url).toBe(false);
+      if (!result.success) {
+        expect(result.error).toContain('not yet supported');
+      }
     }
   });
 });
