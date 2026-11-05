@@ -1844,6 +1844,16 @@ inherit a fork's parent; the proxy sees every request. _Observed_: a replayed
 session with a `/clear` and a resume reports one monotone total equal to the
 sum of its requests.
 
+**Spending rate** `[status:proposed]` (operator, 2026-11-05). A session's
+spending rate, in each of the two figures, is the cost of its usage records
+whose responses completed in the trailing 30 minutes of wall-clock time,
+divided by half an hour, in dollars per hour. Idle time counts, so an idle
+session's rate falls to zero within 30 minutes; a session younger than 30
+minutes divides by its age, with a floor of 5 minutes so the first request
+does not read as an extreme rate. The rate history is kept in 5-minute
+buckets over the session's life, for the
+[cost popup](Session-Viewer-Status-Bar.md#cost-popup).
+
 <a id="lrc-areq3"></a>
 
 #### LRC-AREQ3: Context occupancy is the last main request `[status:proposed]`

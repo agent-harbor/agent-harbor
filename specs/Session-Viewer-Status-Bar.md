@@ -15,15 +15,15 @@ segments open.
 It defines no data. What each figure means is defined by the spec that owns
 the data, linked from each segment:
 
-| Figure                                      | Owner                                                                                                                                                                     |
-| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Prevented halts                             | [Prevented-Halts-Metric.md](Prevented-Halts-Metric.md)                                                                                                                    |
-| Recorded changes and their disk footprint   | [Session-Analytics.md § Snapshots & disk footprint](Session-Analytics.md)                                                                                                 |
-| Context occupancy and the context breakdown | [LLM-Request-Capture.md § Context occupancy](LLM-Request-Capture.md#lrc-areq3) and [§ The context breakdown](LLM-Request-Capture.md#lrc-areq4)                            |
-| Session cost (API-equivalent and real)      | [LLM-Request-Capture.md § The session cost ledger](LLM-Request-Capture.md#lrc-areq2) and [Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost) |
-| Runway to rotation                          | [Account-Limits-Dashboard.md § Runway](Account-Limits-Dashboard.md#al-areq13)                                                                                             |
-| Inbox count                                 | [Agent-Activity-TUI-PRD.md § Inbox and Progress in the Status Line](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line)                                      |
-| Relay notices                               | [ah-agent-record.md § Relay guarantees](ah-agent-record.md)                                                                                                               |
+| Figure                                                   | Owner                                                                                                                                                                     |
+| -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Prevented halts                                          | [Prevented-Halts-Metric.md](Prevented-Halts-Metric.md)                                                                                                                    |
+| Recorded changes and their disk footprint                | [Session-Analytics.md § Snapshots & disk footprint](Session-Analytics.md)                                                                                                 |
+| Context occupancy and the context breakdown              | [LLM-Request-Capture.md § Context occupancy](LLM-Request-Capture.md#lrc-areq3) and [§ The context breakdown](LLM-Request-Capture.md#lrc-areq4)                            |
+| Session cost and spending rate (API-equivalent and real) | [LLM-Request-Capture.md § The session cost ledger](LLM-Request-Capture.md#lrc-areq2) and [Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost) |
+| Runway to rotation                                       | [Account-Limits-Dashboard.md § Runway](Account-Limits-Dashboard.md#al-areq13)                                                                                             |
+| Inbox count                                              | [Agent-Activity-TUI-PRD.md § Inbox and Progress in the Status Line](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line)                                      |
+| Relay notices                                            | [ah-agent-record.md § Relay guarantees](ah-agent-record.md)                                                                                                               |
 
 The leader key, its followers and the command palette are specified in
 [ah-agent-record.md §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder);
@@ -125,6 +125,45 @@ _Why_: the operator wants to anticipate and steer rotations. _Observed_: the
 segment counts down with the fleet's burn rate; **Rotate now** moves the
 session's next request to another account.
 
+<a id="svsb-areq8"></a>
+
+### SVSB-AREQ8: The row is a user-configurable template of named widgets `[status:proposed]`
+
+What the row shows, and in what order, is a template the user sets in
+configuration, naming each widget by its name
+([Configuration](#configuration)). The defaults are the
+[default templates](#layout). A template can omit any widget except the relay
+notice and the leader-mode row, which Agent Harbor always shows because the
+operator must not lose them. A template that names an unknown widget is a
+configuration error that names it; the row shows the rest. _Why_: users want
+different things in the row, and extensions add their own. _Observed_: a
+template of `{cost} {spacer} {context}` renders exactly those two widgets.
+
+<a id="svsb-areq9"></a>
+
+### SVSB-AREQ9: Extensions contribute widgets `[status:proposed]`
+
+An [Extension](Extensions.md) can contribute status-bar widgets, which a
+template names as `<plugin-id>.<widget-id>`. A contributed widget behaves like a
+built-in one: it is placed by the template, gives up its space by the same
+[narrow-row rules](#when-the-row-is-too-narrow), and its click opens what the
+Extension declares. It cannot draw outside its cells or take keys while the
+agent has them. _Why_: the row is where session-level signals live, and
+Agent Harbor cannot ship every signal a team wants. _Observed_: an Extension's
+widget named in the template renders, updates, shortens and opens its panel.
+
+<a id="svsb-areq10"></a>
+
+### SVSB-AREQ10: The spending rate, next to the total, by default `[status:proposed]`
+
+The row shows the session's spending rate in dollars per hour (`$4.20/h`) next
+to its total cost, and the default templates show both. The rate follows the
+same **Show real cost** choice as the total (SVSB-AREQ6). Clicking it opens the
+cost popup. _Why_: the total says what the session has cost; the rate says
+what it is costing now. _Observed_: in a busy session the rate rises, in an
+idle one it falls toward `$0.00/h`, and toggling the checkbox switches both
+figures.
+
 ## Segments
 
 | Segment           | Full label                          | Compact label                           | Shown when                                                                     | Click / key                                                       | Meaning                                                                                                       |
@@ -134,6 +173,7 @@ session's next request to another account.
 | Halts             | `⛨ N halts prevented`               | `⛨ N`                                   | always                                                                         | opens the Session Analytics session view                          | [Prevented-Halts-Metric.md](Prevented-Halts-Metric.md)                                                        |
 | Changes           | `◳ N changes recorded · S MB`       | `◳ N · S MB`, then `◳ N`                | snapshots enabled (SVSB-AREQ1)                                                 | opens the recorded-changes modal; `keys:show-recorded-changes`    | [Session-Analytics.md](Session-Analytics.md)                                                                  |
 | Cost              | `$12.34` / `~$12.34`                | same                                    | a usage source is attached                                                     | opens the [cost popup](#cost-popup)                               | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq2)                                                    |
+| Spending rate     | `$4.20/h` / `~$4.20/h`              | same                                    | a usage source is attached                                                     | opens the [cost popup](#cost-popup)                               | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq2)                                                    |
 | Runway            | `⟳ 1h40m` / `⟳ resets 2h`           | same                                    | the account has window observations                                            | opens the [account popup](#account-popup)                         | [Account-Limits-Dashboard.md](Account-Limits-Dashboard.md#al-areq13)                                          |
 | Shared            | `shared · N`                        | same                                    | a share of the session is active                                               | opens the Share popup                                             | [Session-Sharing.md](Session-Sharing.md)                                                                      |
 | Context           | `N% ctx`                            | same                                    | a usage source is attached                                                     | opens the [context breakdown](#context-breakdown)                 | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq3)                                                    |
@@ -166,27 +206,37 @@ Label details:
 
 ## Layout
 
-The left group, left to right: relay notice, inbox, halts, changes, cost,
-runway, shared. The right group, left to right: context, then the docked
-segments (switch affordance or ACP label; leader caption). Segments in a group
-are separated by `•`, and a flexible spacer right-aligns the right group.
+The row is laid out from its view's template (SVSB-AREQ8). Widgets left of
+`{spacer}` form the left group, those right of it are right-aligned, and
+adjacent widgets in a group are separated by `•` (docked widgets: `switch`,
+`acp`, `leader`, by two spaces). A widget that is not shown at the moment (the
+segment table's "Shown when") takes no space and no separator. The relay
+notice is not a template widget: it always takes the left edge.
+
+The default templates:
+
+| View                      | Default template                                                                                   |
+| ------------------------- | -------------------------------------------------------------------------------------------------- |
+| Native live recorder      | `{inbox} {halts} {changes} {cost} {cost-rate} {runway} {shared} {spacer} {context} {leader}`       |
+| Native post-record viewer | `{halts} {changes} {cost} {cost-rate} {shared} {spacer} {context} {switch}`                        |
+| Agent Activity view       | `{inbox} {halts} {changes} {cost} {cost-rate} {runway} {shared} {spacer} {context} {switch} {acp}` |
 
 Native live recorder of a Claude Code session, 202 columns:
 
 ```text
-  ⛨ 0 halts prevented • $3.12 • ⟳ 1h40m                                                                         34% ctx  Ctrl+6 to execute AH commands
+  ⛨ 0 halts prevented • $3.12 • $4.20/h • ⟳ 1h40m                                                               34% ctx  Ctrl+6 to execute AH commands
 ```
 
 Native post-record viewer with snapshots:
 
 ```text
- ⛨ 3 halts prevented • ◳ 5 changes recorded · 412 MB • $3.12                                   45% ctx  F4 Switch to AH TUI
+ ⛨ 3 halts prevented • ◳ 5 changes recorded · 412 MB • $3.12 • $0.00/h                       45% ctx  F4 Switch to AH TUI
 ```
 
 Agent Activity view:
 
 ```text
- ⛨ 3 halts prevented • $3.12 • ⟳ 1h40m                                                     45% ctx  F4 Switch to Claude TUI
+ ⛨ 3 halts prevented • $3.12 • $4.20/h • ⟳ 1h40m                                           45% ctx  F4 Switch to Claude TUI
 ```
 
 ### Gutters
@@ -211,11 +261,18 @@ up whole segments, in this order:
 3. the halts and changes labels take their compact forms;
 4. the changes segment drops its disk size;
 5. the leader caption shortens to `<leader>`;
-6. the runway;
-7. the shared badge;
-8. the changes segment, then the halts segment;
-9. the cost;
-10. `N% ctx`, last of all.
+6. contributed widgets take their shorter forms, then drop, the rightmost
+   first;
+7. the spending rate;
+8. the runway;
+9. the shared badge;
+10. the changes segment, then the halts segment;
+11. the cost;
+12. `N% ctx`, last of all.
+
+`tui.status-bar.drop-order` ([Configuration](#configuration)) replaces steps
+6 to 12 with the user's own order of widget names; a widget it does not list
+drops before every listed one.
 
 A row too narrow for the short forms with no indicator at all gives up the
 switch affordance, then the inbox segment, then the leader caption, and the
@@ -290,10 +347,12 @@ Serves: SVSB-AREQ6.
   ([LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq1)).
 - The agent's own total (Claude Code's `total_cost_usd`) as a cross-check,
   when known.
-- **Show real cost** `[x]`: checked, the row shows the real cost; unchecked,
-  the API-equivalent. It is the viewer setting `tui.status-row.cost =
-"real" | "api-equivalent"` (default `"real"`), persisted in the user
-  configuration, and also a command-palette entry.
+- The spending rate in both figures, with the session's rate over its life
+  as a sparkline of 5-minute buckets (SVSB-AREQ10).
+- **Show real cost** `[x]`: checked, the row's cost and spending rate show
+  the real figures; unchecked, the API-equivalent ones. It writes
+  `tui.status-bar.cost = "real" | "api-equivalent"` (default `"real"`,
+  [Configuration](#configuration)), and is also a command-palette entry.
 
 ### Context breakdown
 
@@ -321,6 +380,80 @@ Serves: SVSB-AREQ7.
   stating the price of switching: the next request rewrites the whole cached
   prefix (the context breakdown's cost if cold). A pinned session shows why it
   cannot rotate instead of the button.
+
+## Configuration
+
+Serves: SVSB-AREQ8, SVSB-AREQ10.
+
+```toml
+[tui.status-bar]
+# One template for every view, or per view (the per-view key wins).
+template = "{halts} {cost} {cost-rate} {spacer} {context} {leader}"
+template-native-live = "..."
+template-post-record = "..."
+template-activity = "..."
+# Optional: the order widgets give up their space in (see "When the row is too narrow").
+drop-order = ["repo-stats.ci", "cost-rate", "runway", "shared", "changes", "halts", "cost", "context"]
+# Which figure `cost` and `cost-rate` show (the cost popup's checkbox writes it).
+cost = "real"   # or "api-equivalent"
+```
+
+The keys live in the user configuration and follow the
+[layering of Configuration.md](Configuration.md); a repo or a session cannot
+set them. A template is the widgets' names in braces, in order, separated by
+spaces:
+
+| Widget                    | Segment                                                      |
+| ------------------------- | ------------------------------------------------------------ |
+| `inbox`                   | inbox                                                        |
+| `halts`                   | halts                                                        |
+| `changes`                 | changes                                                      |
+| `cost`                    | cost                                                         |
+| `cost-rate`               | spending rate                                                |
+| `runway`                  | runway                                                       |
+| `shared`                  | shared badge                                                 |
+| `context`                 | context                                                      |
+| `switch`                  | switch affordance                                            |
+| `acp`                     | ACP label                                                    |
+| `leader`                  | leader caption                                               |
+| `spacer`                  | the point where the right-aligned group starts (at most one) |
+| `<plugin-id>.<widget-id>` | a [contributed widget](#contributed-widgets)                 |
+
+A widget in a view where it means nothing (`leader` outside the native live
+recorder, `switch` in it) is shown nowhere and is not an error. A name that is
+neither built in nor contributed by an enabled Extension, a second `{spacer}`,
+or text outside braces is a configuration error: `ah config` reports it with
+the key's origin, the viewer shows the default template's widgets for that
+view and says once, in the relay-notice place, that the template was
+rejected. A widget named twice is shown once, at its first place.
+
+## Contributed widgets
+
+Serves: SVSB-AREQ9.
+
+An Extension contributes a widget as a [Plugin Framework](Plugin-Framework.md)
+`slot` whose location is `session-viewer.status-bar`
+([Plugin-Framework.md § Extension Points](Plugin-Framework.md#extension-points)).
+The plugin supplies typed content, not a frame, so the row keeps fitting and
+degrading every widget the same way:
+
+- its **forms**, widest first: each a short text with an optional style from the
+  [theme roles](TUI-Color-Theme.md) (`text`, `muted`, `accent`, `success`,
+  `warning`, `error`); the row picks the widest that fits, as for built-in
+  widgets, and never shows text the plugin did not supply;
+- whether it is shown at the moment (a hidden widget takes no space);
+- its **action**: open one of the plugin's `panel` contributions as a popup
+  above the widget, run one of its [input commands](Input-Commands.md), or open
+  a link; or none.
+
+The plugin receives the viewed session's id and the view, and updates the
+widget by sending new content; the host redraws at most once per frame and
+drops a plugin's updates beyond 4 per second. A widget whose plugin has not
+answered, or whose plugin is unhealthy
+([Plugin-Framework.md § Restarts, circuits and health](Plugin-Framework.md#restarts-circuits-and-health)),
+takes no space. Contributed widgets appear in a template only when named; an
+Extension's enablement alone adds nothing to the row. Their text is
+sanitized as the host sanitizes all plugin text (no control sequences).
 
 ## Not in the row
 
