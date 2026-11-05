@@ -2,7 +2,8 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  */
-import { RouteSectionProps } from '@solidjs/router';
+import { useLocation, type RouteSectionProps } from '@solidjs/router';
+import { Show } from 'solid-js';
 
 import { Navbar } from '../components/layout/Navbar';
 import { InboxNavigation } from '../components/common/InboxNavigation';
@@ -34,15 +35,26 @@ const submitTemplate: SubmitWorkspaceTemplate = async request => {
   };
 };
 
+/**
+ * The task details page carries its own top bar (the menu, the priority light,
+ * the single breadcrumb, the inbox), so the global navbar is not rendered above
+ * it (TDP-AREQ2): two bars with two breadcrumb trails said the same thing
+ * twice. `/tasks/<id>` only; `/tasks` and other paths keep the navbar.
+ */
+const hasOwnTopBar = (pathname: string) => /^\/tasks\/[^/]+/.test(pathname);
+
 export default function AppLayout(props: RouteSectionProps) {
+  const location = useLocation();
   return (
     <HostedAuthGate>
       <InboxProvider>
         <div class="flex h-screen flex-col bg-surface-page">
-          <Navbar
-            inputRequired={<InboxNavigation />}
-            templatePicker={{ loadTemplates, onSubmit: submitTemplate }}
-          />
+          <Show when={!hasOwnTopBar(location.pathname)}>
+            <Navbar
+              inputRequired={<InboxNavigation />}
+              templatePicker={{ loadTemplates, onSubmit: submitTemplate }}
+            />
+          </Show>
           <main id="main" class="flex-1 overflow-hidden">
             {props.children}
           </main>

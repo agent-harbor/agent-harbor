@@ -18,24 +18,30 @@ terminal sizing rule belong to the terminal work. The inbox selector and the
 Prev/Next strip belong to the inbox work. This spec states only what it needs
 from them (TDP-AREQ1).
 
-## Header model (shared by TDP-AREQ2, 5, 6, 8)
+## Header model (shared by TDP-AREQ2, 5, 6, 8, 9)
 
-One header row, left to right:
+The header has two rows: one row of controls and, under it, a separate wrapping
+row for secondary chips and actions. The row of controls, left to right:
 
-| Slot | Content                                                          | Source                           |
-| ---- | ---------------------------------------------------------------- | -------------------------------- |
-| 1    | Left sidebar toggle                                              | `TaskDetailsSidebarToggleButton` |
-| 2    | Hamburger menu (`HamburgerMenu`)                                 | nav registry                     |
-| 3    | Priority light (`PriorityLight`)                                 | `task.priority`                  |
-| 4    | `SessionBreadcrumbs`: task title, fork name, progress, live pill | existing                         |
-| 5    | Status chips (prevented halts, recorded changes)                 | existing `TaskHealthChips`       |
-| 6    | Inbox indicator, search                                          | existing                         |
-| 7    | Right sidebar toggle                                             | `TaskDetailsSidebarToggleButton` |
+| Slot | Content                                                          | Source                            |
+| ---- | ---------------------------------------------------------------- | --------------------------------- |
+| 1    | Left sidebar toggle                                              | `TaskDetailsSidebarToggleButton`  |
+| 2    | Hamburger menu (`HamburgerMenu`)                                 | nav registry                      |
+| 3    | Priority light (`TaskPriorityLight`)                             | inbox context, `task.priority`    |
+| 4    | `SessionBreadcrumbs`: task title, fork name, progress, live pill | existing, with no workspace crumb |
+| 5    | Inbox controls (Prev, bell, Next), semantic search               | `InboxNavigation`, existing       |
+| 6    | Right sidebar toggle                                             | `TaskDetailsSidebarToggleButton`  |
+
+The info row (`task-details-header-info`) holds the agent badge, the health
+chips, the pending-feedback badge, the starting-point, maintenance and image
+cleanup chips, the session and branch selectors, Share, Open in IDE, export
+and the LLM traffic link. It is a separate wrapping row, so a chip can never be
+painted over the breadcrumb, whatever the width.
 
 The app layout (`routes/(app).tsx`) renders the global `Navbar` on every route
-except the task details route, which supplies the row above. The row is a
+except `/tasks/<id>`, which supplies the header above. The row of controls is a
 single flex line: slot 4 is the only `flex-1 min-w-0` element and truncates
-first; slots 5 to 7 keep their natural width and never paint over slot 4.
+first; the other slots keep their natural width and never paint over slot 4.
 
 ### TDP-AREQ1: Next is a visibility swap
 
@@ -134,8 +140,9 @@ level and opens a menu to change it.
   on it brings a menu to set the priority. This can be just in front of the
   task name in the top bar."
 - _Design:_ `PriorityLight` takes `priority` (`low | normal | high | urgent`)
-  and `onChange`. A pure function `priorityLight(level)` returns lit chevron
-  count (`normal` 0 lit with a dim base mark, `low` 1 dim, `high` 2, `urgent` 3) and the tone, reusing the inbox chip tones. The button has
+  and `onChange`. A pure function `priorityLight(level)` returns the lit chevron
+  count (three chevrons are always drawn; `urgent` lights three, `high` two,
+  `normal` one, `low` none) and a tone with a glow. The button has
   `aria-haspopup="menu"`, `aria-label="Priority: <level>"`; the menu has one
   `menuitemradio` per level, the current one `aria-checked`. Choosing calls the
   existing priority API and updates optimistically, reverting on error with the
@@ -256,10 +263,10 @@ from 360 px up.
 
 - _Rationale:_ the operator reported that in the Storybook Pages task-details
   story "the top bar's status chips overlap the breadcrumb text."
-- _Design:_ the header is one flex row (Header model). Slot 4 has `min-w-0`
-  and truncates; the status chips (slot 5) are `flex-none` and collapse to
-  icon-only below `lg`, and wrap under the breadcrumb below `sm`. No absolute
-  positioning in the row.
+- _Design:_ the header has a row of controls and a separate info row (Header
+  model). Slot 4 of the first row has `min-w-0` and truncates; every chip lives
+  in the info row, which wraps, so none can overlap the breadcrumb. No absolute
+  positioning in either row.
 - _Observed:_ a Playwright test opens both the Pages story and the live route
   at widths 360, 768, 1280 and 1920, collects `getBoundingClientRect` of every
   direct header child and the breadcrumb text node, and asserts pairwise

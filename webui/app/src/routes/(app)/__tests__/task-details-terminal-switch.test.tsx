@@ -60,6 +60,10 @@ vi.mock('@xterm/addon-fit', () => ({
 vi.mock('@xterm/xterm/css/xterm.css', () => ({}));
 
 vi.mock('@solidjs/router', () => ({
+  A: (props: { href: string; children: unknown }) => (
+    <a href={props.href}>{props.children as never}</a>
+  ),
+  useLocation: () => ({ pathname: '/tasks/x' }),
   useNavigate: () => navigateMock,
   useParams: () => ({ id: 'task-loop-1' }),
   // The sidebar's history query lives in `?q=`; these tests start without one.
@@ -379,6 +383,57 @@ describe('M8 center-panel Activity ⇄ Terminal switch', () => {
     // One socket for the whole sequence, still open; one xterm instance.
     expect(fakeSockets).toHaveLength(1);
     expect(fakeSockets[0]!.closed).toBe(false);
+  });
+
+  // TDP-AREQ2, TDP-AREQ5, TDP-AREQ8 and TDP-AREQ9: one row of controls, the
+  // secondary chips in a separate row under it, the priority as a light before
+  // the task name and no priority row.
+  it('tdp_areq2_header_is_one_control_row_plus_a_separate_info_row', async () => {
+    render(() => <TaskDetailsPage />);
+    await waitFor(() => expect(screen.queryByTestId('center-view-terminal')).not.toBeNull());
+
+    const header = screen.getByTestId('task-details-header');
+    const main = within(header).getByTestId('task-details-header-main');
+    const info = within(header).getByTestId('task-details-header-info');
+
+    // The main row, in order: sidebar toggle, menu, priority light, the one breadcrumb.
+    const order = [
+      within(main).getByTestId('task-details-left-sidebar-toggle'),
+      within(main).getByRole('button', { name: 'Menu' }),
+      within(main).getByTestId('priority-light'),
+      within(main).getByTestId('session-breadcrumbs'),
+    ];
+    for (let i = 0; i < order.length - 1; i++) {
+      expect(
+        order[i]!.compareDocumentPosition(order[i + 1]!) & Node.DOCUMENT_POSITION_FOLLOWING,
+        `element ${i} precedes element ${i + 1}`,
+      ).toBeTruthy();
+    }
+    // The right sidebar toggle ends the main row.
+    expect(within(main).getByTestId('task-details-right-sidebar-toggle')).toBeTruthy();
+
+    // One breadcrumb on the page, and no workspace crumb in it.
+    expect(screen.getAllByTestId('session-breadcrumbs')).toHaveLength(1);
+    expect(screen.queryByTestId('workspace-link')).toBeNull();
+    // The secondary chips live in their own row, never inside the main row.
+    expect(main.contains(info)).toBe(false);
+    expect(info.contains(screen.getByTestId('session-breadcrumbs'))).toBe(false);
+    // The old priority row is gone.
+    expect(screen.queryByTestId('priority-control')).toBeNull();
+    expect(screen.queryByTestId('priority-chip')).toBeNull();
+  });
+
+  it('tdp_areq6_portal_and_account_limits_are_not_controls_of_the_task_page_header', async () => {
+    render(() => <TaskDetailsPage />);
+    await waitFor(() => expect(screen.queryByTestId('task-details-header')).not.toBeNull());
+    const header = screen.getByTestId('task-details-header');
+    for (const name of ['Portal', 'Account limits', 'Analytics', 'Settings']) {
+      expect(within(header).queryByRole('link', { name }), name).toBeNull();
+    }
+    // They are in the menu, which is closed until opened.
+    expect(within(header).getByRole('button', { name: 'Menu' }).getAttribute('aria-expanded')).toBe(
+      'false',
+    );
   });
   it('remembers the chosen view for the next session page', async () => {
     const first = render(() => <TaskDetailsPage />);

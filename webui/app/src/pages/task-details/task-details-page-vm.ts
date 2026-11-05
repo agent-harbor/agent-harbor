@@ -98,7 +98,6 @@ import {
   resolveTaskScopedRouteId,
 } from '../../viewmodel/task-details-task-scope-vm';
 import { getRepoName, promptDisplayTitle } from '../../viewmodel/session-card-vm';
-import { buildTaskDetailsRouteBreadcrumbLabels } from '../../viewmodel/task-details-route-breadcrumbs-vm';
 
 type SnapshotBackedDiffResponse =
   | SnapshotDiffResponse
@@ -290,6 +289,7 @@ function decodeRouteSegment(segment: string): string {
     return segment;
   }
 }
+import { getAppMenuSections } from '../../lib/nav-registry';
 import { HistoryReadRefused } from './history-types';
 import type { ChatHistorySessionDetailDto, ChatHistorySessionItemDto } from './history-types';
 import type { TaskDetailsServices } from './services';
@@ -301,8 +301,9 @@ export function createTaskDetailsPageVM(services: TaskDetailsServices) {
     },
   } as Record<string, string | undefined>;
   const navigate = services.router.navigate;
-  const setBreadcrumbs = services.breadcrumbs.set;
   const { capabilities } = services.platform;
+  // Every navigation destination, for the hamburger menu (TDP-AREQ8).
+  const menuSections = createMemo(() => getAppMenuSections(capabilities()));
 
   // Session-Sharing WS9: the Share control's scope policy is server-driven,
   // sourced from the platform capabilities `sharing` object (mirroring the
@@ -1825,35 +1826,9 @@ export function createTaskDetailsPageVM(services: TaskDetailsServices) {
     return contextFilesResult.contextFiles().totalCount;
   });
 
-  // Breadcrumb management
-  createEffect(() => {
-    const currentTask = task();
-    const currentTaskId = taskId();
-
-    if (currentTaskId && currentTask) {
-      setBreadcrumbs(
-        buildTaskDetailsRouteBreadcrumbLabels({
-          taskId: currentTaskId,
-          workspaceName: workspaceName(),
-        }).map(crumb =>
-          crumb.kind === 'workspace'
-            ? {
-                label: crumb.label,
-                onClick: () => navigate('/'),
-              }
-            : {
-                label: crumb.label,
-              },
-        ),
-      );
-    } else {
-      setBreadcrumbs([]);
-    }
-  });
-
-  onCleanup(() => {
-    setBreadcrumbs([]);
-  });
+  // The page has one breadcrumb, the one its header renders (TDP-AREQ2). The
+  // global navbar and its `workspace / task` trail are not shown on this route,
+  // so nothing is written to the shared breadcrumb context.
 
   // Synchronize the search query and status filter with the ModifiedFilesVM.
   // The VM handles filtering/sorting internally, so we push filter state
@@ -1992,7 +1967,9 @@ export function createTaskDetailsPageVM(services: TaskDetailsServices) {
 
   return {
     answerQuestion,
+    menuSections,
     api: services.api,
+    events: services.events,
     activeChatSession,
     branchOptions,
     capabilities,

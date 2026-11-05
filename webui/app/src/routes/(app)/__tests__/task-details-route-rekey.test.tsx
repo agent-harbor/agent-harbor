@@ -69,6 +69,10 @@ vi.mock('@solidjs/router', async () => {
   const [id, setId] = createSignal('task-A');
   routeControl.set = setId;
   return {
+    A: (props: { href: string; children: unknown }) => (
+      <a href={props.href}>{props.children as never}</a>
+    ),
+    useLocation: () => ({ pathname: '/tasks/x' }),
     useNavigate: () => navigateMock,
     useParams: () => ({
       get id() {
