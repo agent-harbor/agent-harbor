@@ -1697,21 +1697,25 @@ export function createTaskDetailsPageVM(services: TaskDetailsServices) {
   // activity subscription, so the route must not mount a second timeline VM.
   const modifiedFilesResult = useModifiedFiles(liveFocusedSessionId, {
     autoSubscribe: true,
+    subscribe: services.events,
   });
 
   // Manager-follow-up: live agents row + chevron + popup at the breadcrumb tail.
-  const managerFollowup = useManagerFollowup({ taskId: taskScopedId });
+  const managerFollowup = useManagerFollowup({ taskId: taskScopedId, api: services.api });
 
   // Sudo-broker approval (M5 auto-mount): polls the focused session's pending
   // privileged-command requests and surfaces the `SudoApprovalCard` whenever one
   // is live, removing it once every request is resolved.
-  const sudoApprovals = useSudoApprovals({ sessionId: liveFocusedSessionId });
+  const sudoApprovals = useSudoApprovals({ sessionId: liveFocusedSessionId, api: services.api });
 
   // Egress (domain) broker approval (EG1 auto-mount): polls the focused
   // session's pending network-access requests and surfaces the
   // `DomainApprovalCard` whenever one is live, removing it once every request is
   // resolved. The analog of the sudo auto-mount above.
-  const domainApprovals = useDomainApprovals({ sessionId: liveFocusedSessionId });
+  const domainApprovals = useDomainApprovals({
+    sessionId: liveFocusedSessionId,
+    api: services.api,
+  });
 
   // Moderated-driving suggestions (Session-Sharing M9 auto-mount): polls the
   // focused session's pending suggest-and-approve queue and surfaces the
@@ -1719,14 +1723,14 @@ export function createTaskDetailsPageVM(services: TaskDetailsServices) {
   // dismiss) whenever a suggest-mode participant proposes a message, removing it
   // once every proposal is resolved. `suggestions.pendingCount()` feeds the
   // pending-proposal count indicator.
-  const suggestions = useSuggestions({ sessionId: liveFocusedSessionId });
+  const suggestions = useSuggestions({ sessionId: liveFocusedSessionId, api: services.api });
 
   // Interactive login request (M3 auto-mount): polls the durable login-request
   // stream and surfaces the blocked-bucket `LoginRequiredCard` — sorted ahead of
   // async feedback — whenever a `LoginRequest` for this task is pending, keeping
   // a just-completed request visible long enough to render its ✓ success state
   // in place. Cancelling withdraws the request (tearing down the surface).
-  const loginRequests = useLoginRequests({ taskId: taskScopedId });
+  const loginRequests = useLoginRequests({ taskId: taskScopedId, api: services.api });
 
   const sessionInfos = createMemo((): SessionInfo[] => {
     const resp = taskSessionGraph();
@@ -1806,12 +1810,12 @@ export function createTaskDetailsPageVM(services: TaskDetailsServices) {
   // M5: Token usage accumulation from TurnComplete SSE events.
   // Subscribes to the same focused leaf session's SSE stream (deduplicated by SSE manager)
   // and publishes token snapshots to the TokenUsageContext for the Footer.
-  useTokenUsage(liveFocusedSessionId);
+  useTokenUsage(liveFocusedSessionId, { subscribe: services.events });
 
   // Context files tracking from ContextFiles SSE events.
   // Subscribes to the same focused leaf session's SSE stream (deduplicated by SSE manager)
   // and maintains a ContextFilesVM for the sidebar panel.
-  const contextFilesResult = useContextFiles(liveFocusedSessionId);
+  const contextFilesResult = useContextFiles(liveFocusedSessionId, { subscribe: services.events });
   const contextFilesGrouped = createMemo(() => {
     contextFilesResult.updateTrigger();
     return contextFilesResult.contextFiles().grouped;
