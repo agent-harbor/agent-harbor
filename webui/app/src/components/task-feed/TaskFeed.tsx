@@ -181,10 +181,6 @@ export const TaskFeed = (props: TaskFeedProps) => {
         {announcementText()}
       </div>
 
-      <TaskFeedHeader
-        {...(props.initialSessions ? { initialSessions: props.initialSessions } : {})}
-      />
-
       <section
         class="flex-1 overflow-y-auto"
         role="region"
@@ -213,6 +209,12 @@ export const TaskFeed = (props: TaskFeedProps) => {
           <TaskFeedDraftsSection
             availableModels={props.availableModels ?? []}
             {...(props.repositoryCatalog ? { repositoryCatalog: props.repositoryCatalog } : {})}
+          />
+
+          {/* The filters sit between the drafts and the sessions they filter, as in
+              the reviewed design (the Pages/Dashboard story). */}
+          <TaskFeedHeader
+            {...(props.initialSessions ? { initialSessions: props.initialSessions } : {})}
           />
 
           <Show

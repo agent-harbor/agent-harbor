@@ -671,6 +671,31 @@ the stories.
     `DashboardContent` composition and the story renders the View; (4) the parity test and the allowlist
     entries (`index.tsx`, `index.csr.tsx`, `index.ssr.tsx` and the dashboard
     story) removed.
+  - Design adoption (slice 3), decided 2026-11-05 on the manager's
+    instruction: "adopt the story's compact filters and the TaskCard grid for
+    sessions, and keep the production draft card's repository and branch
+    selectors, restyled to the story's compact look, so no feature is
+    dropped. The operator said the story designs are better, but they didn't
+    ask for features to go." What that means for each part:
+    - _Filters:_ the story's compact pill look (an indicator, the chosen
+      label, a chevron), placed between the drafts and the sessions as in the
+      story. Each pill keeps a native `<select>` inside: it stays operable by
+      keyboard and screen reader, it is server-rendered by the SSR route, and
+      the e2e specs drive it with `selectOption`; the story's custom dropdown
+      would have lost all three. The sort control ("Newest" or "Inbox order",
+      Inbox-Prioritization.md) stays, which the story's filter bar lacks. The
+      "Existing tasks" heading goes with the story's layout; the filters remain
+      a labelled group ("Task filters").
+    - _Sessions:_ the `TaskCard` look and grid. Every datum and action of the
+      session card stays (the share, stop and cancel actions, the priority and
+      warmth chips, the origin and host badges, the reported outcome, the
+      account and rate-limit badges, the feedback badge, the change summary,
+      the three fixed activity rows); fields a session has no data for (a
+      milestone, a summary) are not shown rather than invented.
+    - _Draft card:_ the repository and branch selectors, the Arena option and
+      the model chips are kept **deliberately**; the story's simpler prompt
+      box has none of them, and dropping them would remove features nobody
+      asked to remove. They are restyled to the story's compact look.
 - _Observed:_ the parity test for the dashboard and the allowlist shrinking.
 
 ## Programmable Mock Server
