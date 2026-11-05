@@ -382,7 +382,7 @@ while the talker plays).
 ./run.sh --talker ws://127.0.0.1:8770            # ../talker on this Mac
 ./run.sh --talker ws://gpu-server-002.home.arpa:8770 # ../talker on gpu-server-002 (MiniCPM-o 4.5)
 ./run.sh --talker openai                         # OpenAI Realtime, OPENAI_API_KEY (--talker-model, --voice)
-./run.sh --talker gemini                         # Gemini Live, GEMINI_API_KEY (free tier works)
+./run.sh --talker gemini                         # Gemini Live, GEMINI_API_KEY or the Keychain key (../keys/README.md)
 ./run.sh --fake-talker                           # fake_talker.py on a free port
 ./run.sh --fake-ga                               # the fake in OpenAI's GA dialect, via --talker openai --openai-url
 
@@ -548,7 +548,10 @@ File mode, `say` (Samantha) WAVs, real brain (Claude Code, `--responder none`).
   sent in the `x-goog-api-key` header, never in the WebSocket URL, so no
   handshake error or log that repeats the URL carries it. Keep the key in
   the process environment for one run; do not write it to a file here.
-  As of 2026-11-03 the operator's vault holds no Gemini API key (VMP-M8 in
+  `just voice-gemini-key-setup` seals one in the macOS login Keychain, and
+  `./run.sh --talker gemini` loads it from there when the environment has
+  none; `../keys/with-gemini-key -- <cmd>` does the same for any command
+  (`../keys/README.md`; VMP-M8 in
   `milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org`).
 - gpu-server-002 talker: streams slower than real time (1 s audio chunks
   with gaps, up to 7 stalls and 4.9 s of silence in one reply), takes 1–10 s
