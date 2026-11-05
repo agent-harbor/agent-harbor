@@ -6708,6 +6708,17 @@ fn pin_runner_runtime_root_if_configured(
         "runner_protocol_version".to_string(),
         runner_protocol_version.to_string(),
     );
+    // This process's start time (Linux), so a later reader can tell this
+    // runner from a process that reuses its pid after it is killed
+    // (`specs/Live-Upgrades.md` § Defects, "Stale runner references").
+    if let Some(ticks) =
+        ah_server::session_adoption::RecorderProcess::of(std::process::id()).start_ticks
+    {
+        metadata.insert(
+            ah_server::session_adoption::RUNNER_PROCESS_START_TICKS.to_string(),
+            ticks.to_string(),
+        );
+    }
 
     let store = ah_activation_store::ActivationStore::open(&activation_store)
         .with_context(|| format!("opening activation store {}", activation_store.display()))?;
@@ -9215,6 +9226,17 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                     }
                     Some(ah_recorder::ipc::IpcCommand::Snapshot { response_tx, .. }) => {
                         let _ = response_tx.send(ah_recorder::ipc::Response::error("Snapshot requests use the passthrough snapshot channel".into()));
+                    }
+                    Some(ah_recorder::ipc::IpcCommand::SubAgent { started, tool_use_id, response_tx }) => {
+                        // A sub-agent of the launch started or stopped (LU-M5): the tracker
+                        // holds it open until its stop, so a checkpoint waits for it.
+                        let signal = if started {
+                            ah_agent_activity::Signal::SubAgentStarted { id: tool_use_id }
+                        } else {
+                            ah_agent_activity::Signal::SubAgentFinished { id: tool_use_id }
+                        };
+                        apply_activity_and_forward(&activity, signal, true, &hook_feed, hook_events.as_ref()).await;
+                        let _ = response_tx.send(ah_recorder::ipc::Response::success(0, 0, ah_recorder::now_ns()));
                     }
                     Some(ah_recorder::ipc::IpcCommand::TuiInjection { response_tx, .. }) => {
                         // The passthrough backend forwards input it does not
@@ -13568,6 +13590,14 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             // Process IPC snapshot commands
             ipc_cmd = ipc_rx.recv() => {
                 match ipc_cmd {
+                    Some(ah_recorder::ipc::IpcCommand::SubAgent { response_tx, .. }) => {
+                        // Sub-agent signals feed the activity tracker, which the native
+                        // recorder does not host; refuse rather than report a signal that
+                        // was never applied.
+                        let _ = response_tx.send(ah_recorder::ipc::Response::error(
+                            "the native recorder does not track sub-agents".to_string(),
+                        ));
+                    }
                     Some(ah_recorder::ipc::IpcCommand::Snapshot { snapshot_id, label, tool_use_id, response_tx }) => {
                         let ts_ns = ah_recorder::now_ns();
                         debug!("Processing snapshot notification: id={}, label={}, tool_use_id={:?}", snapshot_id, label, tool_use_id);

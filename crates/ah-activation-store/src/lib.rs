@@ -27,7 +27,10 @@ use ah_domain_types::{
 #[cfg(unix)]
 const CURRENT_POINTER: &str = "current";
 const CURRENT_JSON: &str = "current.json";
-const LIVE_REFERENCES: &str = "live-references";
+/// The directory of a store that holds its live references, one
+/// `<reference_id>.json` file each, for a reader that must not open the store
+/// (opening creates its directories and takes its mutation lock).
+pub const LIVE_REFERENCES: &str = "live-references";
 const STAGING: &str = ".staging";
 const VERSION_ROOTS: &str = "versions";
 const TERMINAL_RELEASES: &str = "terminal-releases";

@@ -1,0 +1,315 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+/**
+ * The inbox for the whole app (specs/Inbox-Prioritization.md § "Navigation:
+ * Prev and Next beside the Bell"): the server's order, fetched from
+ * `GET /api/v1/inbox`, and the operator's place in it.
+ *
+ * The order is fetched when the app opens, whenever the session list changes,
+ * at the response's `nextChangeAt` (when a boost ends or a cache changes state
+ * on its own), and after the operator changes a priority. There is no inbox
+ * stream yet (Front-End-Surfaces FES-M13), so a newly waiting session shows
+ * up with the session list's next refresh, within 30 s. The item on screen
+ * is kept by {@link InboxNavigator}, so a fresh order never replaces it. A
+ * one-second tick drives the countdowns.
+ */
+
+import { useLocation, useNavigate } from '@solidjs/router';
+import { Effect } from 'effect';
+import {
+  createContext,
+  createEffect,
+  createSignal,
+  onCleanup,
+  onMount,
+  useContext,
+  type JSX,
+} from 'solid-js';
+import { isServer } from 'solid-js/web';
+
+import type { InboxItem, SessionPriority } from '@agent-harbor/rest-client';
+import { InboxNavigator, type NavigatorPlace } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
+import { getLiveClock } from '~/services/clock';
+import { apiClient } from '../lib/api';
+import { currentRequestScope } from '../state/live-store';
+import { SessionContext } from './SessionContext';
+
+interface InboxContextValue {
+  /** The server's order (re-read on every change). */
+  items: () => readonly InboxItem[];
+  /** The item on screen, if the operator is on an inbox item's page. */
+  current: () => InboxItem | null;
+  /** The waiting item of `sessionId`, if it waits. */
+  itemFor: (sessionId: string) => InboxItem | null;
+  /** "2 of 5" for the item on screen. */
+  position: () => { index: number; total: number } | null;
+  /** Whether the operator arrived on this page through Prev / Next. */
+  arrivedByNavigation: () => boolean;
+  canNext: () => boolean;
+  canPrev: () => boolean;
+  next: () => void;
+  prev: () => void;
+  /** Open `item` (from the bell's list): it becomes the item on screen. */
+  open: (item: InboxItem) => void;
+  /** The task-details page focuses `sessionId`: it is on screen. */
+  show: (sessionId: string) => void;
+  /** The server's now, ticking once a second (countdowns read it). */
+  serverNow: () => number;
+  /** Change a session's priority and re-read the order; the level stored. */
+  setPriority: (sessionId: string, priority: SessionPriority) => Promise<SessionPriority>;
+  /** Re-read the order now. */
+  refresh: () => void;
+}
+
+const InboxContext = createContext<InboxContextValue>();
+
+/** The page an item opens: its session's task-details page. */
+export function inboxItemPath(item: InboxItem): string {
+  // The page keeps the scope it was opened in (`org_id`, `project_id`).
+  const scope = currentRequestScope();
+  const query = new URLSearchParams({
+    ...(scope.tenantId ? { org_id: scope.tenantId } : {}),
+    ...(scope.projectId ? { project_id: scope.projectId } : {}),
+  }).toString();
+  return `/tasks/${encodeURIComponent(item.session.id)}${query ? `?${query}` : ''}`;
+}
+
+/** Where a page load carries the operator's place (per tab, per page load). */
+const PLACE_KEY = 'ah.inbox.place';
+
+interface SavedPlace {
+  place: NavigatorPlace;
+  /** The item Prev / Next opened, so the page shows its position. */
+  navigated: string;
+}
+
+function savePlace(navigator: InboxNavigator, navigated: string): void {
+  try {
+    const saved: SavedPlace = { place: navigator.place(), navigated };
+    window.sessionStorage.setItem(PLACE_KEY, JSON.stringify(saved));
+  } catch {
+    // Storage unavailable: the next page starts a fresh inbox pass.
+  }
+}
+
+/** The place the previous page saved, once: it is removed as it is read. */
+function takePlace(): SavedPlace | null {
+  try {
+    const raw = window.sessionStorage.getItem(PLACE_KEY);
+    window.sessionStorage.removeItem(PLACE_KEY);
+    if (!raw) return null;
+    const saved = JSON.parse(raw) as Partial<SavedPlace>;
+    const place = saved.place;
+    if (
+      typeof saved.navigated !== 'string' ||
+      !place ||
+      !Array.isArray(place.visited) ||
+      !Array.isArray(place.items)
+    ) {
+      return null;
+    }
+    return saved as SavedPlace;
+  } catch {
+    return null;
+  }
+}
+
+export function InboxProvider(props: { children: JSX.Element }) {
+  // The session list, when the app has one: its changes re-read the order.
+  // Without it (a shell rendered alone) the inbox still works on its own
+  // timers and actions.
+  const sessions = useContext(SessionContext);
+  const navigate = useNavigate();
+  const location = useLocation();
+  const clock = getLiveClock();
+  const readNow = () => Effect.runSync(clock.now);
+  const navigator = new InboxNavigator(readNow);
+  // The navigator is plain state; this version tells Solid it changed.
+  const [version, setVersion] = createSignal(0);
+  const [tick, setTick] = createSignal(readNow());
+  const [navigated, setNavigated] = createSignal<string | null>(null);
+  // A place saved by the page that loaded this one (Prev / Next between two
+  // task pages): the item it opened is on screen.
+  const saved = isServer ? null : takePlace();
+  if (saved) {
+    navigator.restore(saved.place);
+    setNavigated(saved.navigated);
+  }
+  const changed = () => setVersion(value => value + 1);
+  const read = <T,>(f: () => T): T => {
+    version();
+    return f();
+  };
+
+  let pending: Promise<void> | null = null;
+  let again = false;
+  let nextChangeTimer: ReturnType<typeof setTimeout> | undefined;
+  // Set at unmount: a refresh still in flight then arms no timer.
+  let disposed = false;
+  // The session Prev / Next is opening, until its page reports it.
+  let openingSession: string | null = null;
+  const refresh = () => {
+    if (isServer || disposed) return;
+    if (pending) {
+      again = true;
+      return;
+    }
+    pending = (async () => {
+      try {
+        // The page's scope, as the session list reads it.
+        const response = await apiClient.getInbox(currentRequestScope());
+        if (disposed) return;
+        navigator.update(response);
+        changed();
+        if (nextChangeTimer) clearTimeout(nextChangeTimer);
+        if (response.nextChangeAt) {
+          const wait = Date.parse(response.nextChangeAt) - navigator.serverNow();
+          // At least a second, so a deadline the clocks disagree on does not
+          // spin; at most a day, the timer's range.
+          nextChangeTimer = setTimeout(refresh, Math.min(Math.max(wait, 1000), 86_400_000));
+        }
+      } catch {
+        // An inbox that cannot be read leaves the last order in place; the
+        // next session-list change tries again.
+      } finally {
+        pending = null;
+        if (again) {
+          again = false;
+          refresh();
+        }
+      }
+    })();
+  };
+
+  // The session list changes when sessions start, stop or park.
+  createEffect(() => {
+    sessions?.sessionsData();
+    refresh();
+  });
+
+  // Off the task-details pages nothing is on screen. On them the page
+  // reports the session it focuses ([`InboxContextValue.show`]): a task
+  // route names a task, whose focused session the page resolves.
+  createEffect(() => {
+    // The operator went somewhere other than the page Prev / Next opened.
+    if (
+      openingSession !== null &&
+      !location.pathname.includes(encodeURIComponent(openingSession))
+    ) {
+      openingSession = null;
+    }
+    if (!location.pathname.startsWith('/tasks/') && navigator.currentSessionId() !== null) {
+      navigator.leave();
+      setNavigated(null);
+      changed();
+    }
+  });
+
+  const show = (sessionId: string) => {
+    // While Prev / Next opens a page, the page being left may still report
+    // its session; only the target counts until the page reaches it.
+    if (openingSession !== null) {
+      if (sessionId !== openingSession) return;
+      openingSession = null;
+    }
+    if (sessionId === navigator.currentSessionId()) return;
+    navigator.show(sessionId);
+    if (navigated() !== sessionId) setNavigated(null);
+    changed();
+  };
+
+  const go = (item: InboxItem | null) => {
+    if (!item) return;
+    openingSession = item.session.id;
+    setNavigated(item.session.id);
+    changed();
+    const path = inboxItemPath(item);
+    // Always a router navigation (TDP-AREQ14): the task-details page is keyed
+    // on its route id, so it builds a fresh page for the next session without
+    // reloading the document, and the app-level state (the sessions sidebar's
+    // list, this navigator) survives. A reload here restarted the sidebar from
+    // empty on every press and aborted its list read. The place is still saved
+    // so a page load (a refresh, a pasted link) can restore it.
+    savePlace(navigator, item.session.id);
+    navigate(path);
+  };
+
+  onMount(() => {
+    const interval = Effect.runSync(clock.setInterval(() => setTick(readNow()), 1000));
+    // `[` and `]` walk the inbox when no text field has focus.
+    const onKey = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
+      // One step per press: a held key does not race through the inbox.
+      if (event.repeat || isTextEntry(event.target)) return;
+      if (event.key === ']') {
+        event.preventDefault();
+        go(navigator.next());
+      } else if (event.key === '[') {
+        event.preventDefault();
+        go(navigator.prev());
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    onCleanup(() => {
+      Effect.runSync(clock.clearInterval(interval));
+      disposed = true;
+      window.removeEventListener('keydown', onKey);
+      if (nextChangeTimer) clearTimeout(nextChangeTimer);
+    });
+  });
+
+  const value: InboxContextValue = {
+    items: () => read(() => navigator.items()),
+    current: () => read(() => navigator.current()),
+    itemFor: sessionId =>
+      read(() => navigator.items().find(item => item.session.id === sessionId) ?? null),
+    position: () => read(() => navigator.position()),
+    arrivedByNavigation: () =>
+      read(() => navigated() !== null && navigated() === navigator.currentSessionId()),
+    canNext: () => read(() => navigator.peekNext() !== null),
+    canPrev: () => read(() => navigator.canPrev()),
+    next: () => go(navigator.next()),
+    prev: () => go(navigator.prev()),
+    open: item => {
+      navigator.show(item.session.id);
+      go(item);
+    },
+    show,
+    serverNow: () => {
+      tick();
+      return read(() => navigator.serverNow());
+    },
+    setPriority: async (sessionId, priority) => {
+      const session = await apiClient.updateSessionPriority(
+        sessionId,
+        priority,
+        currentRequestScope(),
+      );
+      sessions?.requestSessionsRefresh();
+      refresh();
+      return session.priority ?? priority;
+    },
+    refresh,
+  };
+
+  return <InboxContext.Provider value={value}>{props.children}</InboxContext.Provider>;
+}
+
+/** The inbox, inside {@link InboxProvider}; `undefined` outside it. */
+export function useInbox(): InboxContextValue | undefined {
+  return useContext(InboxContext);
+}
+
+/** Whether `target` takes typed text (the keys must not steal from it). */
+export function isTextEntry(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  const tag = target.tagName;
+  if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (tag !== 'INPUT') return false;
+  const type = (target as HTMLInputElement).type;
+  return !['button', 'checkbox', 'radio', 'submit', 'reset', 'range', 'color'].includes(type);
+}

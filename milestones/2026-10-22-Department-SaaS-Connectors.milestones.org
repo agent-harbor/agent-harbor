@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M1: Add saas-connector and department-preset categories, [connector_policy], and [[trigger_adapters]] to crates/ah-extensions/src/schema.rs and wire --with <connector> CLI flag
-  :last_updated: 2026-10-22
-  :current_milestone: M1
+  :next_steps: Implement M2: OAuth2/service-credential vault acquisition, destination-locked egress brokering (ah-credential-broker) and department shield patterns (ah-active-proxy). M1 delivered the manifest schema and --with resolution; the [connector_policy] egress hosts, shield patterns and tool tiers are validated and carried, not yet enforced.
+  :last_updated: 2026-11-05
+  :current_milestone: M2
   :executive_summary: Turnkey SaaS connectors and extension presets (--with <connector>) for Finance & Billing (Stripe, QuickBooks, Xero, Mercury/Brex), Marketing & CRM (HubSpot, Salesforce, GA4/Search Console, CMS/Social), and Legal & Knowledge (Google Workspace, Notion, DocuSign/PandaDoc), with vault OAuth/credential brokering, outbound secret shielding, write-gated tool approval proposals, and webhook triggers.
   :status: active
   :END:
@@ -52,26 +52,26 @@
 
 ** M1: Connector Policy Manifest Schema and CLI --with <connector> Resolution
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Add `"saas-connector"` and `"department-preset"` to `REGISTERED_CATEGORIES` in `crates/ah-extensions/src/schema.rs`.
-    - [ ] Define `ConnectorPolicy`, `WriteGatedToolRule`, and `TriggerAdapterSpec` in `crates/ah-extensions/src/schema.rs` with `#[serde(deny_unknown_fields)]`, validating that `read_only_tools`, `write_gated_tools`, and `forbidden_tools` are pairwise disjoint and that `allowed_egress_hosts` are valid hostnames.
-    - [ ] Add `--with <CONNECTOR>` (repeatable, alias for per-session/per-task extension enablement with `depends_on` expansion for `finance-suite`, `marketing-suite`, `legal-suite`) to `CommonAgentFlags` in `crates/ah-cli/src/common_agent_flags.rs` and `TaskCreateArgs` in `crates/ah-cli/src/task.rs`.
+    - [X] Add `"saas-connector"` and `"department-preset"` to `REGISTERED_CATEGORIES` in `crates/ah-extensions/src/schema.rs`.
+    - [X] Define `ConnectorPolicy`, `WriteGatedToolRule`, and `TriggerAdapterSpec` in `crates/ah-extensions/src/schema.rs` with `#[serde(deny_unknown_fields)]`, validating that `read_only_tools`, `write_gated_tools`, and `forbidden_tools` are pairwise disjoint and that `allowed_egress_hosts` are valid hostnames.
+    - [X] Add `--with <CONNECTOR>` (repeatable, alias for per-session/per-task extension enablement with `depends_on` expansion for `finance-suite`, `marketing-suite`, `legal-suite`) to `CommonAgentFlags` in `crates/ah-cli/src/common_agent_flags.rs` and `TaskCreateArgs` in `crates/ah-cli/src/task.rs`.
 
 *** Verification
     - test_name: test_connector_policy_manifest_parses_and_rejects_overlapping_tool_tiers
       file: crates/ah-extensions/src/schema.rs
       description: Verifies that [connector_policy] and [[trigger_adapters]] parse cleanly and that a tool listed in both read_only_tools and write_gated_tools (or forbidden_tools) is rejected at validation time
-      status: pending
+      status: passed
 
     - test_name: test_cli_with_flag_expands_connector_and_department_preset_suites
       file: crates/ah-cli/src/common_agent_flags.rs
       description: Verifies that passing --with stripe-finance or --with finance-suite resolves the connector extension and its transitive depends_on set into the session's effective extension layer
-      status: pending
+      status: passed
 
 *** Implementation Details
     Extend `ExtraManifest` in `crates/ah-extensions/src/schema.rs` with
@@ -81,10 +81,35 @@
     so `ah claude --with ...`, `ah codex --with ...`, and `ah agent start --with ...`
     materialize the connector's skills, MCP servers, credentials, and policy.
 
+    Completed 2026-11-05. Notes:
+    - The manifest validation rules are specified in
+      `specs/Department-SaaS-Connectors.md` "Manifest Validation Rules" and
+      the selection semantics in "`--with` Selection". The shared expansion
+      is `ah_extensions::with_selection::expand_connector_selection`; it is
+      applied by `resolve_launch_enablement` (`ah <agent> --with`, `ah agent
+      start --with`), the REST server's task extras resolution, `ah task
+      create --with` (validated locally, forwarded to the launched agent
+      command and to the REST `extras.with`) and `ah workspace init --with`.
+    - `[connector_policy]` is validated and carried, not enforced: the egress
+      lock and shielding are M2, the tool gateway is M3. A `[[trigger_adapters]]`
+      polling schedule/cursor field is deliberately not in the schema until M4.
+    - A `--with` request is capped at 64 entries (`MAX_WITH_SELECTIONS`), so an
+      untrusted REST `extras.with` cannot make the expansion do unbounded work.
+    - Failures seen in the focused `ah-cli` run on this host, each confirmed to
+      fail identically on `origin/agents` without this change (reviewed
+      2026-11-05): `task::tests::integration_test_agent_start_fs_snapshots` (the
+      ZFS daemon refuses to create the test dataset),
+      `task::tests::integration_test_dirty_starting_point_preserves_staged_changes`
+      (a metadata commit over a dirty working copy is not refused) and
+      `enabled_practices_ep1::e2e_practices_duration_option_validated` (the
+      org-scope fragment is not found in the test home's `state.db`).
+
 *** Key Source Files
     - crates/ah-extensions/src/schema.rs - ConnectorPolicy and TriggerAdapterSpec manifest types
     - crates/ah-cli/src/common_agent_flags.rs - `--with <connector>` flag on agent launchers
     - crates/ah-cli/src/extras_resolve.rs - Session extension and preset resolution
+    - crates/ah-extensions/src/with_selection.rs - `--with` connector/preset `depends_on` expansion shared by every surface
+    - crates/ah-cli/src/task.rs - `ah task create --with`
 
 ** M2: OAuth2 & Service Credential Vault Acquisition and Outbound Secret Shielding
    :PROPERTIES:
@@ -227,6 +252,18 @@
       status: pending
 
 *** Implementation Details
+    Per-tenant egress host (carried from M1): M1's `allowed_egress_hosts`
+    validation refuses every wildcard and every non-host string, so
+    `salesforce-crm` cannot list `<tenant>.my.salesforce.com` as written. The
+    rule to implement here is recorded in `specs/Department-SaaS-Connectors.md`
+    "Manifest Validation Rules" (agent-proposed, pending human approval): a
+    whole-entry `${options.<key>}` template naming a declared `string` option,
+    set from user or organization scope only, whose resolved value must pass
+    `validate_egress_host` and end in a manifest-declared suffix
+    (`.my.salesforce.com`). Extend `ConnectorPolicy::validate` and the broker's
+    resolution accordingly, with a test that a workspace-scope value and an
+    off-suffix value are refused.
+
     Integrate the Marketing connectors with `ah-lib/skills/Marketing-Operations.md`
     and `ah-lib/workflows/marketing-ops-cycle.md` so every outward claim cites
     the workspace's evidence-tagged knowledge base.

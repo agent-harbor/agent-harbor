@@ -617,6 +617,12 @@ prepare-nix-home-manager-switch-base:
 test-nix-home-manager-switch:
     {{root-dir}}/tests/nix-home-manager-switch/run-switch-test.sh
 
+# The Home Manager module's activation step hands the user's daemon over on
+# macOS as on Linux: it evaluates the module per platform and runs the
+# generated step with stub `ah` and `nix-store`. No VM, no Docker.
+test-nix-home-manager-module:
+    {{root-dir}}/tests/nix-home-manager-module/activation-hands-over-on-every-platform.sh
+
 # Run the NixOS VM-backed N -> N+1 system switch-flow integration test.
 test-nixos-system-switch:
     {{root-dir}}/tests/nix-nixos-system-switch/run-switch-test.sh
@@ -880,6 +886,17 @@ check-cache-substitution report publisher="unknown" summary="" outputs="":
 # The cache-substitution verdict's tests, three real build reports included.
 test-check-cache-substitution:
     cd "{{root-dir}}" && python3 -m unittest scripts/test_check_cache_substitution.py
+
+# The app-icon master's tests: rendering, the WCAG contrast measurement and
+# the Dock-size legibility of the icon (specs/Brand-Style-Guide.md).
+test-app-icon:
+    cd "{{root-dir}}" && python3 -m unittest scripts/app_icon/test_app_icon.py
+
+# Render an app-icon contact sheet (every colouring x Dock sizes x light and
+# dark Dock) for a visual design review; pass `--neighbour PNG` to place real
+# app icons beside it. See milestones/App-Icon-Dock-Legibility.milestones.org.
+app-icon-contact-sheet candidates out *args:
+    cd "{{root-dir}}" && python3 -m scripts.app_icon.contact_sheet "{{candidates}}" "{{out}}" {{args}}
 
 # Where the dev environment's core tools resolve from: under an activated
 # Reprobuild env, every one should be a store path, not a host install.
@@ -1148,6 +1165,11 @@ test-incremental-migration-embedding *args:
 [positional-arguments]
 test-rust-package-focused pkg *args: clean-ci-skipped-tests
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single'"$(shift; {{quote-args}})"
+
+[doc("Run the LU-M3 attached-viewer tests (they need the attach-tui-seam feature)")]
+[positional-arguments]
+test-live-upgrades-viewer *args: clean-ci-skipped-tests
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --features attach-tui-seam --profile single -E "binary(live_upgrades_m3)" '"$({{quote-args}})"
 
 # Plugin Framework X10: the complete `ah-plugin-host` package — its unit tests
 # and the integration tests the generic `--lib` shard never runs — except the
@@ -4421,10 +4443,10 @@ webui-check:
 electron-install:
     yarn workspace agent-harbor-gui install
 
-# Generate Electron app icons from source assets
+# Generate every app-icon asset (Electron, Linux sizes, favicons) from the
+# master in scripts/app_icon/master.json (BSG-AREQ1 in Brand-Style-Guide.md).
 electron-generate-icons:
-    @echo "Generating Electron app icons..."
-    nix-shell -p imagemagick librsvg --run "./scripts/generate-electron-icons.sh"
+    cd "{{root-dir}}" && python3 -m scripts.app_icon.generate
 
 # Build Node.js mock server for Electron integration tests
 # The electron test fixture spawns this server for mock mode testing
@@ -4730,8 +4752,13 @@ test-reap-orphan-test-binaries:
 # default that spares exactly what a just-finished run wrote, and the
 # `-working` session a killed rustc leaves behind to shield its crate dir
 # forever. Asserts in the same breath that a live build is never disturbed.
+# Then the LRU eviction of whole target dirs: least-recently-used first until
+# the cap and free-space floor hold, never a dir a live process holds (cwd, fd,
+# mmap, exe, argv, CARGO_TARGET_DIR, flock) or the current shell's, and the
+# detached, rate-limited, locked launch the dev shell performs.
 test-sweep-cargo-target:
     @bash "{{root-dir}}/tests/sweep-cargo-target-test"
+    @bash "{{root-dir}}/tests/sweep-cargo-target-lru-test"
 
 # Validate current executable flake outputs and fail-closed installer evaluation.
 test-nix-flake-output-contract:
@@ -9112,6 +9139,19 @@ free-disk-space:
 [doc('Reclaim disk space in the relocated Cargo target root (see --help)')]
 sweep-cargo-target *args:
     "{{root-dir}}/scripts/sweep-cargo-target.sh" {{args}}
+
+# Keep the shared Cargo target root under its size cap and /home above its
+# free-space floor by evicting whole per-workspace target dirs, least recently
+# built first. Never touches a dir a live process holds (cwd, exe, fd, mmap,
+# argv, CARGO_TARGET_DIR, or a flock on `.cargo-lock`) or this shell's own.
+# The dev shell already runs it detached on entry, at most hourly; this recipe
+# runs it in the foreground. Start with `--dry-run`, which writes nothing.
+# Defaults: cap 40% of the volume, floor 100 GiB, 6h minimum idle above the
+# floor. See scripts/sweep-cargo-target-lru.sh --help and
+# docs/contributors/Cargo-Target-Disk-Policy.md § 6.
+[doc('Evict least-recently-built whole target dirs to keep the cargo-target root under its cap (see --help)')]
+sweep-cargo-target-lru *args:
+    "{{root-dir}}/scripts/sweep-cargo-target-lru.sh" {{args}}
 
 # Evict stale `deps/` artifacts from the shared Cargo target root.
 #

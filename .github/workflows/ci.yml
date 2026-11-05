@@ -2264,9 +2264,91 @@ jobs:
         shell: bash
         run: dev-exec yarn install --immutable
 
+      # Measured across the 25 most recent `ci.yml` runs: this step has NEVER
+      # completed on a Windows shard. It was reached ten times and cancelled
+      # every one of them, at 24.2, 36.2, 39.5, 55.2, 98.1, 98.4, 111.9, 122.6,
+      # 134.3 and 135.4 minutes; every other occurrence reports `skipped`,
+      # because a step ahead of it had already failed. Standing where it does --
+      # before the Cargo cache, the test-binary build and the tests themselves
+      # -- it consumed whatever was left of the job and the 240-minute cap
+      # killed the shard. That is the whole reason the Windows gate has never
+      # run a Rust test, and it is not a test failure.
+      #
+      # The cause is not the size of the download. `repro.nim` points
+      # PLAYWRIGHT_BROWSERS_PATH under the worktree
+      # (`.repro/playwright-browsers`) on the stated premise that a browser set
+      # is "cheap to re-fetch", while `scripts/run-test-suite.sh` pins its six
+      # sibling caches -- npm, yarn, pip, uv, go, the repro store -- to the
+      # PERSISTENT `%LOCALAPPDATA%`. That file's own Playwright pin never fires:
+      # `_pin_tool_dir` exports only when the variable is unset, and repro.nim
+      # has already set it. CI checks out fresh, so a worktree-local cache
+      # starts from zero on every run, on a host whose link makes that cost
+      # tens of minutes. The premise is what the measurements refute. Moving
+      # that path is a dev-env decision -- repro.nim's env applies on every
+      # platform, and the `reprobuild` pin available here cannot validate a
+      # change to it -- so it is handed over rather than guessed at, and this
+      # job carries its own cache instead.
+      # Restore and save are SPLIT deliberately. A single `actions/cache` step
+      # saves whenever its key missed, including when the install below is cut
+      # off by its timeout -- which would store a half-downloaded browser
+      # directory under the `yarn.lock` key, and every later run would restore
+      # that and skip the save, turning a slow step into a permanently broken
+      # one. The save therefore runs only when the install reports success.
+      - name: Restore cached Playwright browsers
+        id: playwright-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .repro/playwright-browsers
+          key: playwright-windows-v1-${{ runner.arch }}-${{ hashFiles('yarn.lock') }}
+          restore-keys: |
+            playwright-windows-v1-${{ runner.arch }}-
+
+      # Two guards, so a slow fetch can no longer cost the gate:
+      #   - `timeout-minutes` bounds the step far inside the job cap. 45 is
+      #     above four of the ten observed durations, so a fetch that is merely
+      #     slow still populates the cache above and every later run restores
+      #     it; a fetch that is pathological is cut off while the shard still
+      #     has hours of budget.
+      #   - `continue-on-error` lets the shard proceed when it does not finish.
+      #     The one test that needs a real browser,
+      #     `browser-credentials-migration`'s `e2e_migration`, is already built
+      #     for that: `require_playwright_browser!` falls through to
+      #     `skip_void!`, which calls `record_skipped_test`, so the browser's
+      #     absence is reported as a tracked skip naming it rather than as a
+      #     passing test. One recorded skip is worth incomparably more than a
+      #     shard that dies in setup, which is what this step has produced on
+      #     every run so far.
+      # 45 was chosen to be above four of the ten observed durations, so a
+      # merely-slow fetch would still populate the cache above. Two runs that
+      # reached this step (41980483455, 42014450537) then timed out at exactly
+      # 45.1 min, leaving the browsers absent and `e2e_migration` recording its
+      # tracked skip -- so those 45 minutes bought no coverage at all, twice.
+      #
+      # They are not free: the job cap is 240 min and the rest of it goes
+      # 45.6 setup + 27.9 JS deps + a cold `Build test binaries`, which is the
+      # step that has to fit. Spending 45 min on a fetch that has never once
+      # finished is spending the budget the tests need.
+      #
+      # 12 is enough for the cache above to RESTORE and this to confirm the
+      # browsers are present (then it exits in seconds), and short enough that
+      # a cold miss costs a quarter of what it did. It does not fix the
+      # bootstrap -- a cold fetch still cannot finish, so the cache stays empty
+      # and the skip stays recorded -- and the issue file states the question
+      # that does: whether Windows should have browser coverage at all, in a
+      # job with the budget to fetch a browser set once and save it.
       - name: Install Playwright browsers
+        id: playwright-install
         shell: bash
+        timeout-minutes: 12
+        continue-on-error: true
         run: dev-exec node ./node_modules/playwright/cli.js install chromium firefox
+
+      - name: Save cached Playwright browsers
+        if: steps.playwright-install.outcome == 'success' && steps.playwright-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .repro/playwright-browsers
+          key: playwright-windows-v1-${{ runner.arch }}-${{ hashFiles('yarn.lock') }}
 
       - name: Cache Cargo build artifacts
         uses: actions/cache@v4
@@ -2277,7 +2359,23 @@ jobs:
             ~\.cargo\git\db
             ~\.cargo\git\checkouts
             target
-          key: cargo-windows-v3-${{ runner.arch }}-${{ hashFiles('**/Cargo.lock') }}
+          # `hashFiles('**/Cargo.lock')` fails here, and fails the whole job with
+          # "The template is not valid ... couldn't finish within 120 seconds".
+          # The `**` walks the entire worktree, which by this point holds
+          # `node_modules` (yarn install runs just above it) and `target`
+          # -- over 177,000 files between them -- on a filesystem where that
+          # traversal does not finish inside GitHub's 120 s cap for hashFiles.
+          # It was invisible for a month because `Install Playwright browsers`
+          # always consumed the job before this step was reached; run
+          # 41980483455 is the first that got here.
+          #
+          # Naming the lock files removes the traversal, and is also more
+          # correct: `**` additionally matched `PoC/voice-mode/*/Cargo.lock`
+          # and a test fixture's lock under `crates/cargo-test-catalog`, none
+          # of which this cache's contents depend on, so unrelated edits to
+          # them churned the key. The `v3` prefix and its `restore-keys` are
+          # kept so an existing cache still restores by prefix.
+          key: cargo-windows-v3-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'platform/Cargo.lock') }}
           restore-keys: |
             cargo-windows-v3-${{ runner.arch }}-
 

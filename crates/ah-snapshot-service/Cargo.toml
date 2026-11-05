@@ -15,6 +15,7 @@ default = []
 zfs = ["ah-fs-snapshots/zfs"]
 
 [dependencies]
+ah-domain-types = { workspace = true }
 ah-fs-snapshots = { workspace = true }
 ah-local-db = { workspace = true }
 ah-recorder = { workspace = true }

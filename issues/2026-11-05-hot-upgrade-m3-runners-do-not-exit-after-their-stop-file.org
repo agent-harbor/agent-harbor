@@ -1,0 +1,65 @@
+#+TITLE: The hot-upgrade M3 scenarios fail because their runners no longer exit after the stop file
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-05
+  :observed_in: agents at f306b9eba, nixos-ci-bare-003; =just test-rust-package-focused ah-cli --test daemon_hot_upgrade_m3=
+  :area: crates/ah-cli/tests/daemon_hot_upgrade_m3.rs (=RunnerProc::stop=), the recorder (=ah-tui= record) that runs the scenarios' agent
+  :specs: [[file:../specs/Daemon-Hot-Upgrade-Integration-Test-Design.md][Daemon-Hot-Upgrade-Integration-Test-Design.md]] § M3, § M6
+  :END:
+
+* Observed
+
+  On a clean checkout of =agents= at f306b9eba, 8 of the 10 scenarios in
+  =daemon_hot_upgrade_m3= fail at the end, when the test stops a runner:
+
+  #+begin_example
+  Error: runner did not exit after stop file
+  Caused by:
+      deadline has elapsed
+  #+end_example
+
+  Failing: =e2e_hot_upgrade_follower_socket_survives_daemon_handoff=,
+  =e2e_hot_upgrade_multi_session_runner_survival=,
+  =e2e_hot_upgrade_new_sessions_use_new_runner_version=,
+  =e2e_hot_upgrade_old_runner_compatibility_window=,
+  =e2e_hot_upgrade_rest_sse_acp_reconnect_from_cursors=,
+  =e2e_hot_upgrade_rollback_keeps_old_current_on_failed_adoption=,
+  =e2e_public_activate_installed_version_rollback_keeps_old_current_on_failed_adoption=,
+  =e2e_public_activate_installed_version_rolls_back_daemon_on_post_takeover_publication_failure=.
+  Each scenario's hand-over assertions pass before that point.
+
+  The runner's stderr ends with the agent child's exit reported as killed by a
+  signal, after which the runner process stays alive past the test's 10 s
+  deadline:
+
+  #+begin_example
+  --- captured output from failed agent (1949 bytes) ---
+  m6-public-rollback-after-failure:pre
+  --- end captured output ---
+  Error: Process exited with non-zero status: None
+  #+end_example
+
+  A second, intermittent symptom in the same file: in
+  =e2e_public_activation_reaps_runner_references_whose_process_is_gone= the
+  predecessor daemon exited with status 1 and =Error: daemon REST server
+  exited unexpectedly= in two of four runs, after the successor had
+  recorded the hand-over phase =serving= (=daemon.pid.handover=). A
+  predecessor that drained for a completed hand-over should exit 0. That
+  scenario is the first to run a successful public activation to the end, so
+  it is not established whether this predates the stale-runner-reference fix
+  it was added with; the other scenarios' predecessors exited 0 on both
+  trees.
+
+* Expected
+
+  A runner whose stop file is written exits, as the spec's scenarios require
+  (the runners keep their PIDs through the hand-over, then stop). Either the
+  recorder must exit after its agent exits, or the scenario's stop path must
+  match how the recorder now ends a session.
+
+* Next step
+
+  Bisect between the last green run of this file and f306b9eba (not done:
+  found while landing an unrelated hand-over fix), then fix the cause.

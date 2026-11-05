@@ -1632,3 +1632,52 @@
 *** Outstanding Tasks
     - The fleet end-to-end check (FC11): from another machine, list, show, logs, diff and attach of a session launched directly on a fleet host, against the fleet hub. For logs (HUBLOGS), an interactive =ai --ah-lite claude= session must show its screen text through =ah session logs <id>= locally and with =--server <hub>=, and fail with =origin_unreachable= once the host's daemon is stopped; the hub and the host both need a build with HUBLOGS (the reverse-stream =logs= request is new on both sides). Needs the hub and the host upgraded to a build with this milestone and a =[servers.<hub>]= entry with =api_key_file= on the host.
     - Operator question: the upload strips the working directory and prompt from the launch metadata only; the session's other records (its conversation events) are uploaded as recorded and can show both. Its terminal output is not uploaded: a direct launch's terminal is in =recording.ahr=, and its =events.ahr= holds no PTY record (0 in the HUBLOGS run of the M20 test); since HUBLOGS the hub asks the origin for logs on request instead. Confirm that this is what Auto-Daemonization.md § Daemon as local proxy item 6 ("never its working directory or prompt") means, or narrow the upload.
+
+** M21: The hub over HTTPS on port 443 (R5)
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: M3
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+   Operator request R5 (2026-11-05): run the hub on 443 with the
+   metacraft-labs development root; nginx in front of it; the dev root may
+   sign the hub's =home.arpa= name and its home and NetBird addresses, with
+   the policy's address-range limits kept. The requirements are SHF-AREQ1 to
+   SHF-AREQ3 of specs/Self-Hosted-Fleet.md § 3.3.1, and the design is in the
+   same section. It also settles OQ-PWL1 input (b) of § 3.9. It follows the
+   hub's move to agent-harbor's fleet-hub module (infra#2184, after the fleet
+   pin bump infra#2195). Closing 39030 is a separate step that needs the
+   operator's approval.
+
+*** Deliverables
+    - [X] Policy: metacraft-dev-guidelines =policies/environment-domains-and-dev-certificates.md= § 2.1 and § 4 admit home-network host leaves (974bbe4).
+    - [ ] Minting tool: devops-modules host rows with IP SANs, exact SAN verification (metacraft-labs/devops-modules#806).
+    - [ ] Infra: the devops-modules pin with that tool; a host row for =macbook-2012.home.arpa= with its home and NetBird addresses; per-row key recipients and install targets, so the key reaches only macbook-2012 and only nginx reads it; nginx on 443 with the 80 redirect; the firewall on the home and NetBird interfaces.
+    - [ ] The re-mint with the root key, run by the operator, and the minted certificate and sealed key committed.
+    - [ ] Trust: the development root in the system store of every host that reaches the hub.
+    - [ ] One rollout of every hub URL to HTTPS: dotfiles =lib/hub-address.nix=, =config/llm-proxy.json= and the client entries.
+    - [ ] Verified from every host. Then, with the operator's approval, the hub bound to loopback.
+
+*** Verification
+    - test_name: dev-certificates-minting
+      description: A host row mints a leaf whose SAN set is exactly the =home.arpa= name and the listed addresses; a real TLS handshake verifies by that name and by each address and refuses another name or address; rows outside the policy (wildcards, extra labels, =.local=, public, loopback or IPv6 addresses, more than eight addresses) are refused before anything is written.
+      file: devops-modules scripts/tests/dev-certificates-minting.sh (checks/dev-certificates-minting.nix)
+      status: passing 2026-11-05 on devops-modules 2a966a5 (127 cases); the new cases fail on the previous script
+    - test_name: check/dev-certificates-layout (host leaf)
+      description: The hub's leaf is installed only on macbook-2012, its key readable only by nginx; on every other host it is absent and =mcl-dev-certs-health= does not report it missing.
+      file: infra checks (dev-certificates layout check)
+      status: pending (not written yet)
+    - test_name: check/fleet-hub-tls
+      description: nginx serves the hub's leaf on 443 and proxies to the hub's REST listener; a WebSocket upgrade and a long SSE response pass through; port 80 answers a permanent redirect to the same path over HTTPS; an =ah= client verifies the hub through the system trust store with no exception.
+      file: infra checks (new)
+      status: pending (not written yet)
+    - test_name: e2e_dotfiles_hub_https_urls
+      description: Every hub URL dotfiles renders (client entries, fallback URLs, the LLM proxy's =serverUrl=) is =https= with one port per entry, and none names =:39030= outside the hub's own loopback.
+      file: dotfiles tests/e2e_dotfiles_hub_https_urls.sh (new)
+      status: pending (not written yet)
+    - test_name: hub_https_reachable_from_every_host
+      description: Live, after the rollout: from every fleet host =curl --fail https://macbook-2012.home.arpa/api/v1/version= and =ah executor list --server macbook-2012= succeed, from a host away from home the NetBird address does too, and every enrolled executor is listed connected.
+      file: recorded in this milestone
+      status: pending (not written yet)

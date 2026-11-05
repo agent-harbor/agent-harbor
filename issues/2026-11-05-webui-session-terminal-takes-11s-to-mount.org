@@ -1,0 +1,31 @@
+#+TITLE: The terminal of a remote fleet session takes 11-12 s to appear
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-05
+  :observed_in: fleet hub on macbook-2012, agent-harbor pin8 (f0c31f91), WebUI
+  :area: WebUI task details page, terminal mount (=/tasks/<id>= for sessions on other hosts)
+  :owner: webui-term
+  :END:
+
+* Observed
+
+  The page shows "Loading task details" and no =.xterm= for 11-12 s on
+  sessions hosted on nixos-ci-bare-001 (02bdddb0) and -004 (9220ff55), and
+  for local b2a05af4; a0f12c8d (arch) took 1.7 s. A probe that waits 6 s
+  therefore sees no terminal, which is what the manager saw. The terminal
+  does mount eventually (measured with a 40 s wait). The page first calls
+  =/api/v1/tasks/<id>/sessions=, a task route, for a session that is not a
+  task.
+
+* Expected
+
+  The terminal mounts within a few seconds, and the page does not depend on
+  a task record for a direct session. Check =F4-terminal-mounts-within-5s=.
+
+* Reproduction
+
+  =2026-11-05-webui-fleet-qa-repro.mjs= (this folder) drives the real hub in
+  headless Chromium, read-only; it exits non-zero while the finding
+  reproduces. Check ids are named below.

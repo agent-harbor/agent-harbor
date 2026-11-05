@@ -172,6 +172,8 @@ export default defineConfig({
         '**/fixed-height-cards.spec.ts',
         '**/mock-api-example.spec.ts',
         '**/model-selection-task-payload.spec.ts',
+        // New Task form: no validation messages until an edit or a launch attempt.
+        '**/draft-validation-after-interaction.spec.ts',
         '**/complete-rest-m1-task-details.spec.ts',
         '**/history-sidebar-filters.spec.ts',
         '**/complete-rest-m5-conversation-export-downloads.spec.ts',
@@ -192,6 +194,8 @@ export default defineConfig({
         // mock control API). The WebUI E2E CI job explicitly sets the flag.
         '**/agent-question-m6-inline-card.spec.ts',
         '**/agent-question-m6-inbox-on-stop.spec.ts',
+        // Inbox Prioritization M5: the server's order, Prev / Next, chips.
+        '**/inbox-prioritization.spec.ts',
         '**/session-analytics-m5-navigation.spec.ts',
         '**/session-analytics-m5-context-heatmap.spec.ts',
         // Platform-Analytics PM2: commercial (platform-only) Analytics views —

@@ -112,12 +112,19 @@ async function renderHome(capabilities: PlatformCapabilities) {
   return history;
 }
 
-const menuButton = () => screen.getByRole('button', { name: 'Portal pages' });
+const menuButton = () => screen.getByRole('button', { name: 'Menu' });
 const panel = () => document.getElementById(menuButton().getAttribute('aria-controls')!);
-const menuLinkNames = () =>
+/** The portal pages in the menu, by name (the app's own destinations are not portal pages). */
+const portalLinks = () =>
   within(panel()!)
     .getAllByRole('link')
-    .map(link => link.textContent?.trim());
+    .filter(link => (link.getAttribute('href') ?? '').startsWith('/portal'));
+const menuLinkNames = () => portalLinks().map(link => link.textContent?.trim());
+/** The menu's link to `href`; names repeat (two Dashboards, two Settings), hrefs do not. */
+const linkTo = (href: string) =>
+  within(panel()!)
+    .getAllByRole('link')
+    .find(link => link.getAttribute('href') === href) ?? null;
 
 /** The sidebar's link names for the capabilities, in sidebar order. */
 const sidebarNames = (capabilities: PlatformCapabilities) =>
@@ -128,22 +135,21 @@ async function openMenu() {
   await waitFor(() => expect(panel()).not.toBeNull());
 }
 
-describe('Navbar Portal menu (AL47)', () => {
+describe('Hamburger menu portal pages (AL47, TDP-AREQ6)', () => {
   afterEach(() => {
     cleanup();
     vi.unstubAllGlobals();
     resetLoginRedirectLatch();
   });
 
-  it('is a collapsed disclosure button in the Portal group of the primary navigation', async () => {
+  it('is a collapsed disclosure button in the top bar, and the bar itself links to no portal page', async () => {
     await renderHome(LOCAL);
-    const nav = screen.getByRole('navigation', { name: 'Primary' });
-    const group = within(nav).getByRole('group', { name: 'Portal' });
-    expect(group.contains(menuButton())).toBe(true);
+    const bar = screen.getByRole('banner');
+    expect(bar.contains(menuButton())).toBe(true);
     expect(menuButton().getAttribute('aria-expanded')).toBe('false');
     expect(panel()).toBeNull();
-    // The pinned AL46 link stays beside the menu.
-    expect(within(group).getByRole('link', { name: 'Account limits' })).toBeTruthy();
+    expect(within(bar).queryByRole('link', { name: 'Account limits' })).toBeNull();
+    expect(within(bar).queryByRole('group', { name: 'Portal' })).toBeNull();
   });
 
   it('in local mode lists exactly the pages the local sidebar shows', async () => {
@@ -175,9 +181,7 @@ describe('Navbar Portal menu (AL47)', () => {
     // inside `waitFor` would loop: each click mutates the DOM, which re-runs
     // the callback.)
     await openMenu();
-    await waitFor(() =>
-      expect(within(panel()!).queryByRole('link', { name: 'Dashboard' })).not.toBeNull(),
-    );
+    await waitFor(() => expect(linkTo('/portal')).not.toBeNull());
     expect(menuLinkNames()).toEqual(getAllPortalNavItems().map(item => item.name));
     expect(menuLinkNames()).toHaveLength(15);
     for (const title of ['Organization', 'Compute', 'Billing']) {
@@ -195,19 +199,15 @@ describe('Navbar Portal menu (AL47)', () => {
       // inside `waitFor` would loop: each click mutates the DOM, which re-runs
       // the callback.)
       await openMenu();
-      await waitFor(() =>
-        expect(within(panel()!).queryByRole('link', { name: item.name })).not.toBeNull(),
-      );
-      const link = within(panel()!).getByRole('link', { name: item.name });
-      expect(link.getAttribute('href')).toBe(item.href);
+      await waitFor(() => expect(linkTo(item.href)).not.toBeNull());
+      const link = linkTo(item.href)!;
+      expect(link).not.toBeNull();
       fireEvent.click(link);
       await waitFor(() => expect(screen.getByTestId('route-marker').textContent).toBe(item.href));
       expect(history.get()).toBe(item.href);
       expect(panel()).toBeNull();
       await openMenu();
-      expect(
-        within(panel()!).getByRole('link', { name: item.name }).getAttribute('aria-current'),
-      ).toBe('page');
+      expect(linkTo(item.href)!.getAttribute('aria-current')).toBe('page');
       fireEvent.click(menuButton());
       expect(panel()).toBeNull();
     },
@@ -221,17 +221,18 @@ describe('Navbar Portal menu (AL47)', () => {
     fireEvent.keyDown(button, { key: 'ArrowDown' });
     expect(button.getAttribute('aria-expanded')).toBe('true');
     const links = within(panel()!).getAllByRole('link');
+    const last = links.length - 1;
     expect(document.activeElement).toBe(links[0]);
 
     fireEvent.keyDown(links[0]!, { key: 'ArrowDown' });
     expect(document.activeElement).toBe(links[1]);
     fireEvent.keyDown(links[1]!, { key: 'End' });
-    expect(document.activeElement).toBe(links[2]);
-    fireEvent.keyDown(links[2]!, { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(links[last]);
+    fireEvent.keyDown(links[last]!, { key: 'ArrowDown' });
     expect(document.activeElement).toBe(links[0]); // wraps
     fireEvent.keyDown(links[0]!, { key: 'ArrowUp' });
-    expect(document.activeElement).toBe(links[2]); // wraps back
-    fireEvent.keyDown(links[2]!, { key: 'Home' });
+    expect(document.activeElement).toBe(links[last]); // wraps back
+    fireEvent.keyDown(links[last]!, { key: 'Home' });
     expect(document.activeElement).toBe(links[0]);
 
     fireEvent.keyDown(links[0]!, { key: 'Escape' });
@@ -282,8 +283,8 @@ describe('Navbar Portal menu (AL47)', () => {
   it('closes when focus leaves it or a pointer presses outside it', async () => {
     await renderHome(LOCAL);
     await openMenu();
-    const outside = screen.getByRole('link', { name: 'Analytics' });
-    fireEvent.focusOut(within(panel()!).getAllByRole('link')[2]!, { relatedTarget: outside });
+    const outside = screen.getByTestId('route-marker');
+    fireEvent.focusOut(within(panel()!).getAllByRole('link').at(-1)!, { relatedTarget: outside });
     expect(panel()).toBeNull();
 
     await openMenu();

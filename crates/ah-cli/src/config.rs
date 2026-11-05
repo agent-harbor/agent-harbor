@@ -195,8 +195,8 @@ pub struct Config {
 
     /// Manager Agent autonomy surface (`[manager]` section).
     ///
-    /// Today the only knob is `auto-answer`, the user-facing surface over the
-    /// Manager's internal `ConsentBoundary`. See
+    /// `auto-answer`, the user-facing surface over the Manager's internal
+    /// `ConsentBoundary`, and `auto-answer-timing`, when it evaluates. See
     /// `specs/Configuration.md` §"[manager] Section" and
     /// `specs/Agent-Question-Automation.md` §"Answering Policy".
     pub manager: Option<ManagerConfig>,
@@ -250,6 +250,16 @@ pub struct ManagerConfig {
     /// TOML: `[manager] auto-answer = ["questions", "permissions"]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_answer: Option<Vec<ah_domain_types::AutoAnswerCategory>>,
+
+    /// When the Manager evaluates a waiting item (`elapsed`,
+    /// `cache-deadline` or `earliest`).
+    ///
+    /// TOML: `[manager] auto-answer-timing = "cache-deadline"`. A plain
+    /// string, so a misspelled mode reaches
+    /// [`crate::auto_answer_timing::resolve_auto_answer_timing`], which names
+    /// the layer, instead of failing the whole document's deserialization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_answer_timing: Option<String>,
 }
 
 /// Default remote-session configuration for `ah task --remote`.

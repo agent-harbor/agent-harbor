@@ -47,6 +47,18 @@ The WebUI provides a browser-based experience for creating, monitoring, and mana
 6. Receive non-intrusive error notifications for failed operations without workflow interruption.
 7. Get visual feedback on draft auto-save status for confidence in work persistence.
 
+### Page Architecture
+
+Operator decision of 2026-11-05: every page is a View driven by a page
+ViewModel; a route only wires services into the ViewModel; Storybook page
+stories render the same View and ViewModel with mocked services, and never a
+story-local layout. The operator's words: "StoryBook is supposed to mock only
+services used by the ViewModels." The numbered requirements (`WTA-AREQ3` to
+`WTA-AREQ9`), the enforcement check and the parity test are in
+[WebUI-Testing-Architecture.md § Page Views and ViewModels](WebUI-Testing-Architecture.md#page-views-and-viewmodels).
+The Storybook page designs are the target design of the dashboard and the task
+details page.
+
 ### Dashboard Layout
 
 The main page is the **Agent Harbor Dashboard** (formerly "Task Feed"). It follows
@@ -56,8 +68,8 @@ a simple, task-focused design with two main areas:
   - **Input Required Indicator** (header bar, visible on all screens): A notification bell icon with counter badge showing the total number of tasks requiring user input. Two urgency levels:
     - **Blocked** (high urgency): The agent has stopped working and is waiting for the user's response. These are displayed with a red/amber accent.
     - **Feedback** (normal urgency): The agent is still working but has asked a question. These use the standard cyan accent.
-    - Clicking the indicator opens the **Input Required Modal** (see below). ☐ Proposed: the modal is retired; clicking the bell lists the waiting items in a dropdown, and two buttons immediately beside it, **‹ Prev** and **Next ›**, walk the inbox order through each item's own page — the task-details page focused on the waiting session and its question card, or the feedback request screen ([Inbox Prioritization → Navigation](Inbox-Prioritization.md#navigation-prev-and-next-beside-the-bell)). The modal shrank the screen the decision is made on, and the task-details page offers richer context than a modal can.
-  - **Auto-show Inbox Toggle** (dashboard filter bar only, docked right; ☐ retired with the modal): A toggle button with bell icon and "Auto-show Inbox" label. When active:
+    - ✓ Implemented (Inbox Prioritization M5, 2026-11-05): the Input Required Modal is retired; clicking the bell lists the waiting items in a dropdown, and two buttons immediately beside it, **‹ Prev** and **Next ›**, walk the inbox order through each item's own page — the task-details page focused on the waiting session and its question card, or the feedback request screen ([Inbox Prioritization → Navigation](Inbox-Prioritization.md#navigation-prev-and-next-beside-the-bell)). The modal shrank the screen the decision is made on, and the task-details page offers richer context than a modal can.
+  - **Auto-show Inbox Toggle** (✓ retired with the modal, Inbox Prioritization M5; kept here for the record): was a dashboard filter-bar toggle: A toggle button with bell icon and "Auto-show Inbox" label. When active:
     - Any new task that requires input immediately displays the Input Required Modal
     - The toggle glows amber to show auto-show inbox is active
     - After the user addresses all pending input, the modal closes but auto-show inbox stays on --- it re-opens automatically for the next request
@@ -66,7 +78,7 @@ a simple, task-focused design with two main areas:
 
   #### Input Required Modal
 
-  > ☐ Proposed for retirement (2026-10-21), replaced by Prev / Next beside the bell
+  > ✓ Retired (Inbox Prioritization M5, 2026-11-05; proposed 2026-10-21), replaced by Prev / Next beside the bell
   > and the question card on the task-details page
   > ([Inbox Prioritization → Navigation](Inbox-Prioritization.md#navigation-prev-and-next-beside-the-bell)).
   > Its content — the context panel, the input form, voice input — moves to that
@@ -379,6 +391,14 @@ An empty task card is always visible at the top of the task feed for immediate t
   - "Agent(s)" is plural if multiple agents are selected
   - Enter key launches the task (calls Go button action)
   - Shift+Enter creates a new line in the text area
+- **Validation messages wait for the user**: an untouched card is incomplete,
+  not in error, and shows no validation message ("Prompt is required",
+  "Select at least one model", "Select a repository"). They appear once the
+  user edits the card (types in the prompt, changes the models or the
+  repository) or tries to launch it (Enter in the text area while the card
+  cannot launch); from then on every requirement still unmet is listed, so a
+  disabled Go button always has its reason beside it. Focusing a control,
+  hydrating a saved draft and filling a default branch are not edits.
 
 ##### Task Description Text Area
 
@@ -574,6 +594,41 @@ The task description supports context-aware autocomplete following the TUI speci
 
 Clicking on any task card navigates to a task-specific details page (route-linked), preserving browser history for back/forward navigation:
 
+##### Operator Design Decisions (2026-11-05)
+
+After using the page on the real fleet the operator called it "very user-unfriendly" and made the eight decisions below, and later reported that the Storybook top bar's status chips overlap the breadcrumb text (a ninth requirement, no overlap at any width), and two more: opening a sidebar resizes the terminal and hides none of it, and Activity and Terminal switch by visibility only. Each is a numbered requirement (`TDP-AREQ1` to `TDP-AREQ15`) with its design and observable check in [WebUI-Task-Details-Page.md](WebUI-Task-Details-Page.md), tracked by the [milestone ledger](../milestones/2026-11-05-WebUI-Task-Details-Page.milestones.org). They are operator decisions: the quoted text is verbatim, and where a bullet elsewhere in this section contradicts one of them, the decision wins and the other bullet is corrected when it is next touched. The Storybook task-details design of April 2026 (`Pages.stories.tsx` `TaskDetailsPage` as of commit `c82ebc612f1`, with `SessionBreadcrumbs`, `HeroCard`, `InstructionsCard` and `SessionTimelineScrubber`) is the **reference design** for the page and the live route follows it (see the departures table below).
+
+1. **Instant "Next" through pre-loading and off-screen rendering.** _"The UI should perform some pre-loading and off-screen rendering, so when I click the Next button, this is an immediate change (just something in the DOM gets hidden and another thing gets unhidden)."_
+   - The page keeps the **next inbox item** (the one the [next-item selector](Inbox-Prioritization.md#next-item-selector) would pick) mounted off-screen: its page content, its terminal attachment and its latest snapshot are loaded and rendered, hidden with `hidden`, `inert` and `aria-hidden`, so activating Next swaps visibility and nothing else. No fetch, route load, WebSocket handshake or xterm.js mount happens on the click path.
+   - A warm item is **read-only until shown**: its terminal attaches as a watch-only follower (no keystrokes are forwarded, whatever the input focus), its question form cannot be submitted and it records no "seen" marks. Showing it upgrades it to interactive; the item that was shown stays warm for Prev.
+   - The warm set is bounded (shown, next and previous). An item leaves the set when the selector stops proposing it or the set overflows, and its terminal attachment is closed then. A hidden terminal obeys Terminal size & column layout below: attaching it never changes the PTY size.
+   - If the selector re-ranks while an item warms, the stale warm item is dropped and the new answer warms. Next shows the item that is warm for the current selector answer and falls back to a normal load only when none is ready (the first click after a cold start).
+   - Ownership: the selector and the Prev/Next strip belong to the inbox work; this section specifies only the warm-cache contract the strip relies on.
+2. **One top bar, no redundant breadcrumbs.** _"The top-bar design doesn't match the spec IMO. It has two redundant breadcrumbs."_
+   - The page has exactly **one** header row, as in the reference design: left sidebar toggle, hamburger menu (decision 8), priority light (decision 5) and task title, fork name and progress, live-agents pill and Manager chevron, inbox indicator, search, right sidebar toggle. The global navbar's `workspace / task` trail and the `SessionBreadcrumbs` workspace segment are the same information twice. On this route the global navbar is **not rendered**, and `SessionBreadcrumbs` is the only breadcrumb with no separate workspace crumb before the task title; the hamburger menu's Dashboard entry is the way back.
+3. **The earlier Storybook design is the reference.** _"In the past I've worked on the design of the task details page in StoryBook ... see if the design I had created back then is still there."_ It is; see the departures table below.
+4. **No Instructions Card while the terminal is shown.** _"When the terminal is displayed, the agent instructions card at the bottom of the screen doesn't need to be displayed because the native TUI of the third party agent has its own input box."_
+   - In the Terminal view the bottom Instructions Card is not rendered and the terminal takes the space. The Activity view keeps the card. For an ended or watch-only terminal the card stays hidden too; instructions to such a session are sent from the Activity view.
+5. **Priority is a light indicator in the top bar.** _"The row that is used to specify the priority is not needed. The priority can be visualized as some kind of light indicator (with multiple upward pointing chevrons) to indicate the priority. Clicking on it brings a menu to set the priority. This can be just in front of the task name in the top bar."_
+   - The priority part of the inbox strip row is removed. A **priority light** sits immediately before the task title: upward chevrons with a glow in the existing priority tones (three chevrons are always drawn; `urgent` lights three, `high` two, `normal` one, `low` none). It has an accessible name ("Priority: high") and a tooltip. Clicking opens a menu with one entry per level, the current one checked; choosing calls the same priority API the row used.
+   - Warmth and the selector's explanation line are not priority: they stay with the inbox strip.
+6. **Portal and Account limits leave the top bar.** _"The Portal and Account limits links should not take space in the top bar."_ They live in the hamburger menu (decision 8).
+7. **The session timeline is a discreet strip on the top bar.** _"I think the timeline is interesting, but I think we can make it much more discreet by drawing it as the bottom layer of the top bar. The primary value for me is the fact that it can quickly show the moments this task was idle. Placing the mouse over the timeline can show a tooltip-like popup with the nearest event (where events are things like started sessions, compactions, commits, etc). These events can have clickable information that allows you to examine the respective item of interest."_ (This replaces the earlier request to make the control self-explanatory with a legend.)
+   - The scrubber becomes a thin strip forming the bottom edge of the top bar. Its main encoding is active versus idle time (idle spans drawn distinct, using the idle model of Session-Analytics.md). Hovering shows a popup with the nearest event (session started or ended, compaction, commit, question, sub-agent, turn end, recorded moment) whose links open the item: the commit's diff, the moment's screen (click-to-seek), the compaction summary, the session. Create Branch stays reachable from the popup. Details and checks: TDP-AREQ7. Two further requirements come from the operator's report that the sessions sidebar empties after rapid Next and does not follow the focused session: it keeps the last good list and says when it is stale (TDP-AREQ12), and its highlight is the route's session (TDP-AREQ13).
+8. **The brand label becomes a hamburger menu.** _"The 'Agent Harbor' label in the top bar can just be hamburger menu where everything is discoverable."_
+   - The logo and label are replaced by a hamburger button opening a menu with **every navigation destination**: Dashboard, Portal (every portal page the deployment shows), Account limits, Analytics, Org & Heartbeat, Settings and any other destination the navbar carries. Only task-relevant controls remain in the top bar. The menu is built from the nav registry, so a new destination is added there, not in the bar. It is keyboard operable (Enter/Space opens, arrows move, Escape closes and returns focus) and every entry is a real link.
+
+###### Departures from the reference design
+
+| Reference design (Storybook)                                        | Shipped page before 2026-11-05                                               | Resolution        |
+| ------------------------------------------------------------------- | ---------------------------------------------------------------------------- | ----------------- |
+| One header row: toggle, menu, one breadcrumb, inbox, search, toggle | Global navbar (logo, label, links, trail) stacked above a second header      | Decisions 2, 6, 8 |
+| Breadcrumb is task title, fork name and a thin progress bar         | Navbar trail `workspace / task` plus `SessionBreadcrumbs` `workspace → task` | Decision 2        |
+| No priority row                                                     | Separate strip row for priority and warmth                                   | Decision 5        |
+| Instructions Card only under the activity feed                      | Card also shown under the terminal, duplicating the TUI input                | Decision 4        |
+| Scrubber explained, marks labelled                                  | Marks carry only an aria-label; no legend                                    | Decision 7        |
+| Navigating between items stays in the page                          | Each item loads on click                                                     | Decision 1        |
+
 - **Header**: Task ID, status, repository, agent, timestamps, duration
 - ☐ **Inbox context** (when the page was reached through **Next**, or a session of the task waits for the operator): a strip under the header with the selector's explanation line and position ("2 of 5"); for a session the operator is [unfamiliar](Inbox-Prioritization.md#the-operators-memory-of-a-session) with, the executive summary above the timeline; and the waiting item's question card — with the manager's draft when there is one — docked above the Instructions Card, so it is answered in place
 - **Layout**: Header plus a three-column design with collapsible sidebars
@@ -699,8 +754,10 @@ Clicking on any task card navigates to a task-specific details page (route-linke
         - **Electron**: the Agent Harbor GUI loads the daemon's WebUI ([Agent-Harbor-GUI.md](Agent-Harbor-GUI.md)), so the same component, defaults and transport apply unchanged; nothing in the panel is browser-specific beyond `WebSocket` and `localStorage`.
         - **Tests**: the snapshot model round-trips (feeding its snapshot to a fresh terminal reproduces screen, cursor and modes); the hub keeps it across recorder reconnects (resent bytes skipped, a gap rebuilt from `recording.ahr`); the WebSocket serves `hello` + snapshot to a follower that attaches after the start of the stream has left the in-memory backlog, and `mode=auto` grants read-only to a role without `executor.attach_terminal`; unit tests for the panel (hello, focus, default view and its memory); and a headless-browser test against a real daemon and a real session that renders a screen painted before the backlog's horizon, types into it, and pastes with bracketed paste.
       - **Click-to-open in the terminal**: File paths in the xterm.js buffer are linkified from the executor's source map, which arrives as ordinary session events on the existing `GET /api/v1/sessions/{id}/events` stream (`RecAgentEvent` link-span records) and is overlaid on the terminal grid by `anchor_byte` — the same correlation snapshot indicators use, no new PTY frame. Clicking opens in the files/diff sidebar via the same map-driven logic as activity-text links (see [`Click-To-Open-File.md`](Click-To-Open-File.md)).
+      - **Smart links** (operator decision 2026-11-05, R24: _"Smart processing of the terminal output in the WebUI such that certain things like session identifiers and file paths are automatically turned into clickable links. File paths are loaded in the sidebar. Session names switch to other sessions."_): beyond the executor spans above, the panel recognizes session ids (UUIDs and short ids of 8 or more characters), session names the hub knows (`description`, `@<label>`, `<host>:<label>`), file paths with `:line[:col]`, and `http(s)` URLs in its own buffer through an xterm.js link provider, never by rewriting the byte stream. A token links only once it resolves: sessions against the hub's session list, paths through the executor span, then `resolve-path`, then a file-metadata check. A file opens in the files sidebar at its line, a session switches the page by a client-side route change (warmed on hover, TDP-AREQ1 and TDP-AREQ14), a URL opens in a new tab. Links are underlined with a tooltip naming the action, reachable from the keyboard (Ctrl+Shift+L, **Links…**), followed by read-only viewers too, and correct across wrapped rows and the alternate screen. Requirements TLINK-AREQ1 to TLINK-AREQ8: [WebUI-Terminal-Links.md](WebUI-Terminal-Links.md).
     - **Event Timeline**: Scrollable, time-travel-enabled activity stream
       - **Event Types**: Thinking events, tool usage, file edits, status updates
+      - **Fidelity (authoritative requirements AFID-AREQ1–7, `[status:proposed]`, operator request R19, 2026-11-05)**: the timeline preserves every fact the third-party agent's native TUI shows for each state (header, user prompt, thinking, status line, tool calls with full arguments, full tool output behind an expand, edits with their diff hunks, sub-agents as attributed cards with their nested events and a working drill-down, questions with option descriptions/previews/recommended flag, permission prompts, errors, compaction, plan mode, todos, cost/context, idle) in at least the native detail, in native order, with true attribution, no silent truncation, and truthful indicators. Plan, todo, error and status events produce cards. Tests assert a per-state checklist derived from the native screen, not the last accepted output. Full text: [Activity-View-Fidelity.md](Activity-View-Fidelity.md).
       - **Live Updates**: SSE-powered real-time streaming of agent activity
       - **Auto-scroll**: Automatically scrolls to show latest activity (can be paused for time-travel)
       - **Event Details**: Expandable details for complex events (tool outputs, file changes)
@@ -759,10 +816,10 @@ Clicking on any task card navigates to a task-specific details page (route-linke
         - **Components**: Text area for instructions, Agents selector (inherited from task, can override), Send button, Options button
         - **Forking behavior**: Dragging/positioning the card between events sets the fork point; events below fork point become "dimmed" (discarded timeline)
         - **CONTEXT indicator displayed within the instructions card**: Displays context window usage metrics
-          - **Visual Progress**: Circular progress indicator showing percentage used
+          - **Visual Progress**: Circular progress indicator showing percentage used: the session's context occupancy as [LLM-Request-Capture.md § LRC-AREQ3](LLM-Request-Capture.md#lrc-areq3) defines it, the figure the session viewer's status bar shows
           - **Token Breakdown**: Shows input tokens, output tokens, and total used vs limit
           - **Warning States**: Yellow at 60-80% usage, red at 80%+ usage
-          - **Hover Detail**: Tooltip with full breakdown and cost estimates
+          - **Hover Detail**: Tooltip with full breakdown and cost estimates: the context breakdown of [LRC-AREQ4](LLM-Request-Capture.md#lrc-areq4) and the session cost of [LRC-AREQ2](LLM-Request-Capture.md#lrc-areq2)
       - **Chat box** (bottom 20% of panel): Chat box for sending agent instructions/prompts
         - **Context Window Indicator** (upper right corner): Advanced token usage tracking
           - **Visual Indicator**: Circular progress indicator with percentage display

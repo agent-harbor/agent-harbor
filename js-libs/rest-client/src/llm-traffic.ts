@@ -218,3 +218,17 @@ export function llmTrafficFilterQuery(filter: LlmTrafficFilter): string {
   if (filter.errors) params.set('errors', 'true');
   return params.toString();
 }
+
+/**
+ * The terminal as it was at a moment: the part of
+ * `POST /api/v1/sessions/{id}/recording/seek` (`RecordingSeekResponse`) the
+ * traffic views show beside an exchange.
+ */
+export interface TerminalAtMoment {
+  /** PTY byte offset the terminal was replayed up to. */
+  anchorByte: number;
+  cols: number;
+  rows: number;
+  /** Plain-text lines, scrollback then screen. */
+  grid?: string[];
+}

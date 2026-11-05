@@ -1,0 +1,150 @@
+#+TITLE: Human-Paced History Reads Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Operator approves the SDS-AREQ6 amendment and the open questions in specs/Sensitive-Data-Sources.md § First-party navigation. Then write the M1 tests so they fail, and implement M2 to M4. No test is marked passed until it exists and fails first.
+  :last_updated: 2026-11-05
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Stop the step-up prompt from appearing on the Agent Harbor app's own task navigation, while keeping the per-read budget and the prompt for third-party clients that dump history.
+  :related_specs: [[file:../specs/Sensitive-Data-Sources.md][Sensitive-Data-Sources.md]] (SDS-AREQ6, SDS-AREQ12, § First-party navigation)
+  :operator_request: R22 (op-ledger, 2026-11-05 ~13:30 EET)
+  :END:
+
+  The operator's report, verbatim: "The 'Confirm it is you to keep reading your
+  history' screen is now hitting on every task transition. I think we should
+  make sure this screen is not displayed when accessing data from the agent
+  harbor app (the defensive mechanism was intended for third-party apps that
+  try rapidly dump information). Going to a next task every second or so is
+  perfectly fine user activity."
+
+  The governing requirement is SDS-AREQ6 as amended on 2026-11-05. Its design
+  is § First-party navigation in the same spec. The amendment is proposed and
+  not approved. Milestones M2 to M4 do not start until it is.
+
+* Milestones
+
+** M0: Spec amendment and design
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [X] SDS-AREQ6 amended with the operator's decision (verbatim) and the first-party exception
+    - [X] SDS-AREQ12 "Observed" clause amended for first-party sessions
+    - [X] Principals table: first-party navigation ledger, third-party UI ledger
+    - [X] § First-party navigation: options A, B, C, principal kinds, proposed numbers, layering, what is given up and what is kept, open questions
+    - [ ] Operator approval recorded here, naming the approver
+
+*** Verification
+    - test_name: sds_areq6_amendment_is_linted
+      description: just lint-specs passes on the amended spec
+      status: pending
+
+** M1: Failing tests first
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [ ] Test file for the first-party path, with a header comment that justifies every mock (the fake clock is the only one)
+    - [ ] Each test below fails on the current daemon, for the stated reason, before M2 starts
+
+*** Verification
+    - test_name: sds_areq6_first_party_navigation_one_per_second_never_prompts
+      description: A first-party UI session (credential minted by the Electron GUI launch) walks 100 task pages at one per second, with the next task preloaded (two transcript reads per second). No response is 403 step-up-required. Fails today: the human ledger refuses after 30 transcripts.
+      status: pending
+      file: crates/ah-rest-server/tests/data_access_first_party_navigation.rs
+    - test_name: sds_areq6_first_party_ui_walk_one_per_second_never_sees_step_up
+      description: Playwright through the WebUI walks 100 task pages at one per second with preload reads, and the step-up prompt never appears in the DOM. The test runs against an isolated daemon with its own history fixture, never the real hub's history. Fails today.
+      status: pending
+      file: webui/e2e-tests/tests/history/e2e_first_party_navigation.spec.ts
+    - test_name: sds_areq6_third_party_ui_credential_rapid_reads_still_step_up
+      description: A UI credential minted by ah webui --login-url (third-party kind) reads transcripts in a tight loop. After 30 reads in the hour it gets 403 step-up-required with step-up methods listed. Must keep passing after M2; it guards the third-party path.
+      status: pending
+      file: crates/ah-rest-server/tests/data_access_first_party_navigation.rs
+    - test_name: sds_areq6_api_key_loop_hits_budget_at_configured_point
+      description: A REST credential reads transcripts in a loop. It gets 429 read-budget-exhausted at exactly sessions-per-hour (30) and never a step-up response. Open question 2 in the spec decides whether a step-up point is added; this test pins the current contract until it is decided.
+      status: pending
+      file: crates/ah-rest-server/tests/data_access_first_party_navigation.rs
+    - test_name: sds_areq6_first_party_over_ceiling_paces_without_prompt
+      description: A first-party session past page-views-per-hour gets 429 read-budget-exhausted with retry-after, not 403 step-up-required, and the UI shows a paused notice with no prompt.
+      status: pending
+      file: crates/ah-rest-server/tests/data_access_first_party_navigation.rs
+    - test_name: sds_areq6_first_party_kind_cannot_be_set_by_request
+      description: A request carrying a kind header, a forged Sec-Fetch-Site or an X-AH-Requested-With header gets the third-party ledger when its credential is third-party. The kind comes only from the stored credential.
+      status: pending
+      file: crates/ah-rest-server/tests/data_access_first_party_navigation.rs
+
+** M2: Credential kind and first-party ledger (SDS-AREQ6)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - [ ] UI credential record stores kind (first-party | third-party), set at mint, read-only afterwards
+    - [ ] BudgetKey::FirstPartyUi with its own ledger and limit, separate from BudgetKey::Human
+    - [ ] first-party-read-budget config key, parsed in ah-config-types, with policy_floor entry (repo layers may only lower it)
+    - [ ] Over-ceiling first-party reads return 429 read-budget-exhausted, never step-up-required
+
+*** Verification
+    - test_name: sds_areq6_first_party_budget_layering_repo_may_only_lower
+      description: A repository layer raising first-party-read-budget is ignored and logged; a user layer may raise it
+      status: pending
+      file: crates/ah-config-types/tests/data_sources_first_party_budget.rs
+
+** M3: WebUI navigation without the prompt (SDS-AREQ6, SDS-AREQ12)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :END:
+
+*** Deliverables
+    - [ ] The WebUI shows the paused notice for first-party 429, with the retry time, and never the step-up prompt
+    - [ ] Electron GUI uses the same first-party path
+    - [ ] Coordination: nixos-ci-bare-003:webui-term@agent-upgrades owns sign-in and the cookie; nixos-ci-bare-004:webui-taskpage@agent-upgrades owns preloading
+
+*** Verification
+    - The Playwright test named in M1 (sds_areq6_first_party_ui_walk_one_per_second_never_sees_step_up) must pass after this milestone; it is not repeated here.
+
+** M4: Audit and adversarial review (SDS-AREQ6)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :END:
+
+*** Deliverables
+    - [ ] Policy decision log records principal kind first-party-ui on every first-party read
+    - [ ] Burst alert at 80% of the first-party ceiling, one per window
+    - [ ] ah audit data-sources shows the kind
+    - [ ] Adversarial review by a separate reviewer: can a third-party app, or a sandboxed agent, get first-party kind or the first-party ceiling? Findings recorded before the push to agents
+
+*** Verification
+    - test_name: sds_areq6_audit_records_first_party_kind_and_burst_alert
+      description: Reads by a first-party session write kind first-party-ui; crossing 80% of the ceiling fires one alert per window
+      status: pending
+      file: crates/ah-rest-server/tests/data_access_first_party_navigation.rs
+    - test_name: sds_areq6_sandboxed_agent_cannot_mint_first_party_kind
+      description: A sandboxed peer on the control socket is refused a UI credential, so no first-party kind is reachable from a sandbox
+      status: pending
+      file: crates/ah-rest-server/tests/data_access_first_party_navigation.rs
+
+*** Implementation Details
+*** Key Source Files
+    - crates/ah-rest-server/src/data_access/budget.rs (BudgetKey, ledgers)
+    - crates/ah-rest-server/src/data_access/mod.rs (begin_read, identify, refuse_over_budget)
+    - crates/ah-rest-server/src/data_access/step_up.rs (credential kind, grants)
+    - crates/ah-config-types/src/data_sources.rs (read-budget keys, defaults)
+    - crates/ah-config-types/src/policy_floor.rs (layering floor)
+
+*** Outstanding Tasks
+    - Operator approval of the amendment and the defaults (10000 page views, 20000 snippets, 1GiB per hour)
+    - Answer open question 1: how the hub WebUI on macbook-2012 signs in
+    - Answer open question 2: whether REST credentials ever step up
+    - Answer open question 3: whether per-item reveals follow the navigation decision

@@ -1,0 +1,79 @@
+#+TITLE: The hub's inbox offers the sessions of crashed hosts and dead daemons as waiting for the user
+
+* Issue
+  :PROPERTIES:
+  :status: open (the inbox side is ready; it needs a stop cause from session registration, owned by hub-session-identity)
+  :recorded: 2026-11-05
+  :observed_in: the fleet hub on macbook-2012 running pin8 (agent-harbor f0c31f91), restarted 2026-11-05 11:25:46; read with =ah inbox list --server macbook-2012= and =ah session show <id> --server macbook-2012= (read only)
+  :area: crates/ah-rest-server/src/inbox.rs (which sessions are candidates), crates/ah-rest-api-contract/src/direct_sessions.rs and crates/ah-rest-server/src/handlers/direct_sessions.rs (what a registration says about how a session ended)
+  :milestone: milestones/2026-10-14-Inbox-Prioritization.milestones.org M4
+  :END:
+
+* Observed
+
+  On 2026-11-05 the hub's inbox held 78 items. After the six sessions that
+  had stopped in the last minutes, almost every item had waited for days:
+
+  - *Sessions of nixos-ci-bare-002 that waited 3 days*, which that host's
+    crashes most likely ended: =8191de31-5cc6-47c3-9ae1-b1dc42b625d1=,
+    =4b34c1a5-33c7-41fa-8402-b39d4772dda5=,
+    =bc7e064f-a5c8-452e-9e62-3873b0b0fb74=,
+    =0d1bb905-436a-43d9-896f-0f21eb843586=,
+    =4380f688-5091-4a8e-9287-665e3a972773=. =8191de31= for example reads
+    =stopped=, started 2026-11-01 20:50, ended 2026-11-03 06:08, with no event
+    after it.
+  - *Records with placeholder fields and no host*, from registrations that
+    predate the withheld-field markers: =0a1ee825-7039-4c25-acf8-f3f08345447e=
+    (=stopped=, workspace =/tmp/workspace=, prompt "Unknown task", last
+    updated 2026-10-31), =7b68b4b6-0f09-46c2-9764-63b900985a81=,
+    =862ef592-ddab-4b9e-b6a7-3c34b207bde5=,
+    =7b3f2dca-9d84-47c6-b59b-984a6308ffef=,
+    =7e8c9c16-468e-40a5-b372-592586f04d63=,
+    =a35d6a57-76a0-41fd-84b8-1634bc411685=,
+    =be5610db-2f38-4b95-87d2-d3175f221369=,
+    =78887f54-7e02-4689-9d39-bc17d3306cef=.
+
+  They are not ghosts in the "still running" sense. Each is =stopped=, and
+  [[file:../specs/Inbox-Prioritization.md][Inbox-Prioritization.md]]
+  (inbox-on-stop) keeps a stopped session in the inbox until the user acts on
+  it, because an agent that stops at the end of its turn is waiting for them.
+  The hub cannot tell that stop from the end of a session whose host crashed
+  or whose daemon died: both arrive as =stopped= with an end time.
+
+* Expected
+
+  The inbox offers an item only when someone can act on it
+  ([[file:../specs/Inbox-Prioritization.md][Inbox-Prioritization.md]]
+  § Inbox Items). A session whose process is gone because its host crashed
+  cannot resume where it stopped, and it is not waiting for the user.
+
+* What the inbox needs, to coordinate with hub-session-identity
+
+  A cause on the session's end, set by whoever observed it, and carried to
+  the hub with the registration update:
+
+  - =endedBy: agent= — the agent ended its turn or its process exited by
+    itself; the session is waiting for the user (inbox-on-stop applies).
+  - =endedBy: lost= — the session's daemon reported it gone without its agent
+    saying so (the host restarted, the daemon was replaced and found no
+    process), or the hub concluded it when the registering daemon
+    (=DirectSessionDaemon=, 1522d1c77) has been unreachable past a limit.
+  - absent — a record from before the field: treated as =agent=, so nothing
+    changes until registrations carry it.
+
+  On the inbox side the change is the candidate filter in
+  =crates/ah-rest-server/src/inbox.rs=: a session ended =lost= is not a
+  candidate. It lands as soon as the field does.
+
+  The placeholder records (no host, workspace =/tmp/workspace=) need a
+  decision of their own: they predate =DirectSessionDaemon=, so no daemon
+  will ever update them. Either the hub expires direct-session records with
+  no daemon after a limit, or an operator clears them.
+
+* Also observed
+
+  The "question" items do not carry a question: their text is the agent's
+  status line scraped from the terminal ("✻ Churned for 12m 32s · done
+  20:13", "settings.json", "false in settings.json"). That belongs to the
+  question capture of the direct sessions, not to the inbox, and is recorded
+  here only so it is not lost.

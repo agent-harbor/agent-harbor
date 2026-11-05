@@ -1,0 +1,76 @@
+#+TITLE: No Manager scheduler fires an evaluation at a scheduled time, so --auto-answer-timing has nothing to drive
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-05
+  :observed_in: agent-harbor inbox @ cc8554b6df5 (code read)
+  :area: packages/loop-driver (ManagerHeartbeatRunner, smart-loop strategy), crates/ah-manager-agent/src/decision (DecisionFramework, timing), crates/ah-core/src/task_executor.rs (ExecutorConfig)
+  :milestone: milestones/2026-10-14-Inbox-Prioritization.milestones.org M6
+  :END:
+
+* Observed
+
+  Inbox Prioritization M6 adds =--auto-answer-timing= (=elapsed=,
+  =cache-deadline=, =earliest=) and the pure schedule that says *when* the
+  Manager evaluates a waiting item
+  (=ah_manager_agent::decision::timing::evaluation_at=). The mode is resolved
+  on every surface (flag, =AH_AUTO_ANSWER_TIMING=, =[manager]
+  auto-answer-timing=, REST =manager.autoAnswerTiming=) and the server carries
+  it into =ExecutorConfig::auto_answer_timing=.
+
+  Nothing in production then waits until the scheduled time and evaluates:
+
+  - The only production Manager loop is the TypeScript loop driver's
+    =ManagerHeartbeatRunner= (=packages/loop-driver/src/manager-heartbeat.ts=),
+    which the smart-loop strategy runs after each implementation phase. It
+    runs when a phase ends, not at a time it was given.
+  - =DecisionFramework::decide= (Rust) is called only by tests.
+  - The loop driver's CLI (commander) refuses unknown options, so the server
+    does not forward the mode as =--auto-answer-timing=: there is no consumer
+    for it yet.
+
+  So the mode is accepted, validated and carried, but it changes no running
+  session's behaviour. The e2e tests
+  (=e2e_manager_answers_before_cache_deadline=,
+  =e2e_manager_only_steers_when_category_not_permitted=) drive =decide= at
+  the computed fire time themselves, with fixed times rather than a clock.
+
+* Expected
+
+  [[file:../specs/Inbox-Prioritization.md][Inbox-Prioritization.md]]
+  § Deadline-anchored timing: the Manager's decision for a waiting item is
+  evaluated at the time the mode selects, for example at the cache deadline
+  minus the fire margin, "if the user has not answered by then".
+  [[file:../specs/Agent-Question-Automation.md][Agent-Question-Automation.md]]
+  § The answering timeline describes the same evaluation for the elapsed
+  schedule.
+
+* What a fix needs
+
+  An evaluation scheduler owned by the Manager: for each waiting item, compute
+  =evaluation_at= from the item's entry time, the configured elapsed delay,
+  the server's cache estimate (=GET /api/v1/inbox= carries the warmth and the
+  stake) and the recorded decision times (=DecisionTimes=), re-plan when the
+  estimate changes, cancel when the user answers, and at the fire time run the
+  decision and carry out =deadline_step=. Whether that lives in the loop
+  driver or in a Rust Manager service is a design decision for
+  =specs/Manager-Agent.md=; this issue does not choose.
+
+* Questions the scheduler must settle (found in review of M6)
+
+  - *One evaluation per item.* =evaluation_at= returns a single time. Under
+    =cache-deadline=, an evaluation that defers (a low bias, or a category
+    outside =--auto-answer=) leaves nothing to evaluate the item again on the
+    elapsed schedule. The spec does not say whether the elapsed evaluation
+    still follows.
+  - *When warmth is judged.* For lifetimes of ten minutes or less the fire
+    time falls at or inside the warmth estimate's reach margin, so at the
+    fire time the state reads =expiring= rather than =warm=. A scheduler that
+    re-checks =CacheDeadline::applies= when it fires would drop the deadline
+    it scheduled on. The spec should say that warmth is judged when the
+    evaluation is planned.
+  - *The bias the elapsed schedule waits for.* =AutonomyCurve::time_to_reach=
+    gives the time for a bias, but no spec names the bias at which the
+    Manager acts, so the elapsed delay for an item governed by a curve is
+    undefined.

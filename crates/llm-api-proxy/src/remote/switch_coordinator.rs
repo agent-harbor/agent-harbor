@@ -56,8 +56,10 @@
 //!
 //! The coordinator also keeps the switching counters of the admin surface
 //! (`specs/Remote-LLM-Proxy.md` § Switching counters): every switch runtime
-//! switching makes ([`SwitchCoordinator::record_switch`], by [`SwitchReason`])
-//! and every answer and verdict of its own ([`ShimOutcome`]), keyed by the
+//! switching makes ([`SwitchCoordinator::record_switch`], by [`SwitchReason`]),
+//! every provider `429` passed on to the agent instead
+//! ([`SwitchCoordinator::record_passed_on`], by [`PassOnCause`]) and every
+//! answer and verdict of its own ([`ShimOutcome`]), keyed by the
 //! session's agent and closed enums only, so their label sets are bounded and
 //! carry no account, session or device.
 
@@ -182,6 +184,42 @@ impl SwitchReason {
     }
 }
 
+/// Why runtime switching passed a provider `429` on to the agent instead of
+/// holding or switching (decision Q114): the `cause` of the passed-on
+/// counter (`specs/Remote-LLM-Proxy.md` § Switching counters). A closed set,
+/// so a metric labelled by it has a bounded number of series.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum PassOnCause {
+    /// A limit of an unnamed session, with no hold the agent's hold limit
+    /// can serve and no permitted account left untried and unlimited.
+    NoPermittedAlternate,
+    /// A limit of a named session, which never switches (decision Q37), with
+    /// no hold the agent's hold limit can serve.
+    Named,
+    /// The request reached its safety bound of upstream attempts (decision
+    /// Q94).
+    ReplayBound,
+    /// The `429` answered a request detoured after a `401` (decision Q95),
+    /// which is detoured at most once.
+    Detour,
+    /// The `429` was not classified as a limit (an overload, or neither a
+    /// rejected window nor a usage-limit body): passed on untouched.
+    NotClassified,
+}
+
+impl PassOnCause {
+    /// The metric label's and the status document's spelling.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::NoPermittedAlternate => "no_permitted_alternate",
+            Self::Named => "named",
+            Self::ReplayBound => "replay_bound",
+            Self::Detour => "detour",
+            Self::NotClassified => "not_classified",
+        }
+    }
+}
+
 /// What the coordinator did with a switch, or saw after it: the `outcome`
 /// (and, for a substitution, the `reason`) of the shim outcome counter
 /// (`specs/Remote-LLM-Proxy.md` § Switching counters).
@@ -238,6 +276,7 @@ impl ShimOutcome {
 struct SwitchCounters {
     switches: std::collections::BTreeMap<(&'static str, SwitchReason), u64>,
     outcomes: std::collections::BTreeMap<(&'static str, ShimOutcome), u64>,
+    passed_on: std::collections::BTreeMap<(&'static str, PassOnCause), u64>,
 }
 
 /// A snapshot of the switching counters, sorted by agent then key; only the
@@ -248,6 +287,8 @@ pub(crate) struct SwitchCounts {
     pub(crate) switches: Vec<(&'static str, SwitchReason, u64)>,
     /// `(session agent, outcome) -> count`.
     pub(crate) outcomes: Vec<(&'static str, ShimOutcome, u64)>,
+    /// `(session agent, cause) -> 429s passed on to the agent`.
+    pub(crate) passed_on: Vec<(&'static str, PassOnCause, u64)>,
 }
 
 /// Whether the agent adopted an ordered switch.
@@ -354,6 +395,12 @@ impl SwitchCoordinator {
         *lock(&self.counters).switches.entry((agent.cli_arg(), reason)).or_default() += 1;
     }
 
+    /// Count one provider `429` passed on to a session of `agent` for
+    /// `cause` (decision Q114).
+    pub(crate) fn record_passed_on(&self, agent: AgentSoftware, cause: PassOnCause) {
+        *lock(&self.counters).passed_on.entry((agent.cli_arg(), cause)).or_default() += 1;
+    }
+
     /// Count one shim outcome of a session of `agent`.
     fn record_outcome(&self, agent: AgentSoftware, outcome: ShimOutcome) {
         *lock(&self.counters).outcomes.entry((agent.cli_arg(), outcome)).or_default() += 1;
@@ -379,6 +426,11 @@ impl SwitchCoordinator {
                 .outcomes
                 .iter()
                 .map(|(&(agent, outcome), &count)| (agent, outcome, count))
+                .collect(),
+            passed_on: counters
+                .passed_on
+                .iter()
+                .map(|(&(agent, cause), &count)| (agent, cause, count))
                 .collect(),
         }
     }
@@ -434,6 +486,25 @@ impl SwitchCoordinator {
     /// Whether `session` has a shim attached.
     pub(crate) fn has_shim(&self, session: &str) -> bool {
         lock(&self.shims).contains_key(session)
+    }
+
+    /// Whether the proxy may substitute a credential in a request of
+    /// `session`, an `agent` session, under `[credentials.interventions]
+    /// substitution = "recorded"`: its shim reported a version whose row
+    /// records an intervention. `Err` carries the version it reported, or
+    /// `None` without a shim (or without a version).
+    pub(crate) fn intervention_recorded(
+        &self,
+        session: &str,
+        agent: AgentSoftware,
+    ) -> Result<(), Option<String>> {
+        let version = self
+            .shim(session)
+            .and_then(|attachment| attachment.channel.endpoint().version.clone());
+        match self.table.intervention(agent, version.as_deref()) {
+            Some(_) => Ok(()),
+            None => Err(version),
+        }
     }
 
     fn shim(&self, session: &str) -> Option<Arc<ShimAttachment>> {
@@ -771,6 +842,56 @@ mod tests {
         serde_json::from_slice(&std::fs::read(path).expect("read")).expect("json")
     }
 
+    /// ACS-M2, `substitution = "recorded"`: a session whose shim reported a
+    /// version inside a row with a recorded intervention may be substituted;
+    /// a version outside it, or a session without a shim, may not, and the
+    /// answer names the version the shim reported.
+    #[tokio::test]
+    async fn only_a_reported_version_with_a_recorded_intervention_may_be_substituted() {
+        let table: &'static StrategyTable = Box::leak(Box::new(
+            StrategyTable::parse(&format!(
+                "schema = \"{}\"\nmeasured = \"2026-11-03\"\n\
+                 [[row]]\nagent = \"amp\"\nfirst = \"1.0.0\"\nlast = \"1.5.0\"\n\
+                 pending_turn = \"M6\"\nnext_turn = \"M6\"\nretryable_status = 503\n\
+                 spec = \"x\"\n\
+                 intervention = {{ kind = \"blessing\", record = \"blessings/amp.md\" }}\n",
+                ah_credentials::switch_strategy::STRATEGY_SCHEMA
+            ))
+            .expect("table"),
+        ));
+        for (version, recorded) in [("1.2.0", true), ("1.6.0", false)] {
+            let coordinator = SwitchCoordinator::new(table, DEFAULT_SWITCH_DEADLINE);
+            assert_eq!(
+                coordinator.intervention_recorded(SESSION, AgentSoftware::Amp),
+                Err(None),
+                "no shim: no known version"
+            );
+            let key = ShimKey::generate();
+            let (proxy_side, _shim_side) = tokio::net::UnixStream::pair().expect("pair");
+            let (reader, writer) = proxy_side.into_split();
+            coordinator.attach(Arc::new(LineShimChannel::new(
+                endpoint(AgentSoftware::Amp, version, &key),
+                reader,
+                writer,
+            )));
+            let answer = coordinator.intervention_recorded(SESSION, AgentSoftware::Amp);
+            if recorded {
+                assert_eq!(answer, Ok(()), "{version} lies in the blessed range");
+            } else {
+                assert_eq!(
+                    answer,
+                    Err(Some(version.to_string())),
+                    "{version} is outside it"
+                );
+            }
+            assert_eq!(
+                coordinator.intervention_recorded(SESSION, AgentSoftware::Codex),
+                Err(Some(version.to_string())),
+                "another agent's row is not this one's"
+            );
+        }
+    }
+
     fn headers(account_id: &str) -> Vec<(String, String)> {
         vec![
             (
@@ -946,6 +1067,44 @@ mod tests {
                 "known_limited",
                 "account_unhealthy",
                 "auth_failure"
+            ]
+        );
+    }
+
+    /// Decision Q114: every `429` passed on to the agent is counted by the
+    /// session's agent and a closed cause, sorted like the switches.
+    #[test]
+    fn limits_passed_on_are_counted_per_agent_and_cause() {
+        let coordinator = SwitchCoordinator::default();
+        coordinator.record_passed_on(AgentSoftware::Claude, PassOnCause::NoPermittedAlternate);
+        coordinator.record_passed_on(AgentSoftware::Claude, PassOnCause::NoPermittedAlternate);
+        coordinator.record_passed_on(AgentSoftware::Claude, PassOnCause::Named);
+        coordinator.record_passed_on(AgentSoftware::Codex, PassOnCause::NotClassified);
+        let counts = coordinator.counts();
+        assert_eq!(
+            counts.passed_on,
+            vec![
+                ("claude", PassOnCause::NoPermittedAlternate, 2),
+                ("claude", PassOnCause::Named, 1),
+                ("codex", PassOnCause::NotClassified, 1),
+            ]
+        );
+        assert!(counts.switches.is_empty() && counts.outcomes.is_empty());
+        assert_eq!(
+            [
+                PassOnCause::NoPermittedAlternate,
+                PassOnCause::Named,
+                PassOnCause::ReplayBound,
+                PassOnCause::Detour,
+                PassOnCause::NotClassified,
+            ]
+            .map(PassOnCause::as_str),
+            [
+                "no_permitted_alternate",
+                "named",
+                "replay_bound",
+                "detour",
+                "not_classified"
             ]
         );
     }

@@ -135,7 +135,9 @@ async fn run_recording(args: SessionTrafficArgs, path: PathBuf, json: bool) -> R
         return write_stdout(out);
     }
     let options = view_options(&args);
-    let mut source = ViewTrafficSource::new(session_id, view, TrafficLinks::default());
+    // The Terminal tab replays the same recording.
+    let mut source =
+        ViewTrafficSource::new(session_id, view, TrafficLinks::default()).with_recording(path);
     tokio::task::spawn_blocking(move || {
         ah_tui::llm_traffic::run(&mut source, &crate::webui::open_web_url, &options)
     })

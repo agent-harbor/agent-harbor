@@ -19,6 +19,7 @@ import type { SessionCardViewProps } from '../../../viewmodel/session-card-vm.js
 import { sessionAccountBadges } from '../../../viewmodel/session-account-affinity-vm.js';
 import { getStatusDisplay } from './SessionStatusDisplay.js';
 import { FeedbackBadge } from './FeedbackBadge.js';
+import { PriorityChip, WarmthChip } from '../../inbox/InboxChips.js';
 import { Icon } from '../../common/Icon/index.js';
 import { MilestoneProgressBar } from '../../task-details/MilestoneProgress.js';
 
@@ -41,6 +42,13 @@ export const SessionCardView = (props: SessionCardViewProps) => {
 
   // Determine if the task is paused and waiting for user input
   const isPaused = () => props.sessionStatus === 'paused';
+
+  // The agent is stopped: parked for the user, paused or stopped. Only then
+  // does its prompt cache age.
+  const agentStopped = () =>
+    Boolean(props.awaitingInput) ||
+    props.sessionStatus === 'paused' ||
+    props.sessionStatus === 'stopped';
 
   return (
     <article
@@ -132,6 +140,14 @@ export const SessionCardView = (props: SessionCardViewProps) => {
                   ? 'Awaiting input (estimated)'
                   : 'Awaiting input'}
               </span>
+            </Show>
+
+            {/* Inbox Prioritization M5: the priority chip (not for normal),
+                and the cache's state while the agent is stopped, the only
+                time it ages (specs/Inbox-Prioritization.md § "Inbox Items"). */}
+            <PriorityChip priority={props.priority} />
+            <Show when={agentStopped()}>
+              <WarmthChip warmth={props.cacheWarmth} serverNowMs={Date.now()} compact />
             </Show>
             <Show when={props.reportedOutcome}>
               <span

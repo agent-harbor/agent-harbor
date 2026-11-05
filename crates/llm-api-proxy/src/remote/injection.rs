@@ -130,7 +130,7 @@ use super::selection::{
     BACKOFF_WITHOUT_RESET, LimitBook, OrderInputs, SelectionReason, SelectionSettings,
     candidate_order, replay_bound,
 };
-use super::switch_coordinator::SwitchReason;
+use super::switch_coordinator::{PassOnCause, SwitchReason};
 use crate::account_cache::ACCOUNT_BOUND_HEADERS;
 use crate::mitm::{
     LocalAnswer, MitmCapture, ReplayDecision, ReplayHistory, UpstreamAttempt, UpstreamHeaders,
@@ -521,6 +521,18 @@ pub fn google_login_hosts(agent: AgentSoftware) -> Vec<&'static str> {
     }
 }
 
+/// Error code: `[credentials.interventions] substitution = "recorded"` and
+/// the session's agent version records no intervention.
+pub const INTERVENTION_NOT_RECORDED: &str = "remote_proxy_intervention_not_recorded";
+
+/// Error code: `[credentials.interventions] borrowed-logins = false` and the
+/// account is another agent's held login.
+pub const BORROWED_LOGIN_DISABLED: &str = "remote_proxy_borrowed_login_disabled";
+
+/// Error code: `[credentials.interventions] answer-auth = false` and the
+/// account needs the proxy's answers to the agent's auth requests.
+pub const AUTH_ANSWERS_DISABLED: &str = "remote_proxy_auth_answers_disabled";
+
 /// Error code: a request to an identity host
 /// ([`ah_domain_types::REMOTE_PROXY_IDENTITY_HOSTS`]) that is not an identity
 /// lookup. Nothing is forwarded: the host serves every Google API, and the
@@ -636,6 +648,14 @@ impl UpstreamCredential {
             placeholder: None,
             mirror_request_header: audience == CredentialAudience::OpenCodeGateway,
         })
+    }
+
+    /// Whether serving this credential needs the proxy to answer the
+    /// agent's own auth requests: a login the proxy refreshes for the
+    /// device (held or Google, whose placeholder names its token host) or a
+    /// Cursor account (its key exchange is answered for the device).
+    pub fn needs_auth_answers(&self) -> bool {
+        self.refreshed.is_some() || self.provider == ProviderKind::Cursor
     }
 
     /// Whether this is the credential of a login this host holds.
@@ -976,6 +996,45 @@ pub enum InjectionError {
         /// Names the account and the fix.
         message: String,
     },
+    /// `[credentials.interventions] substitution = "recorded"`, and the
+    /// session's agent version records no source study or blessing (ACS-M2
+    /// of `specs/3rd-Party-Agents/Credential-Switching.md`).
+    #[error(
+        "the proxy host substitutes credentials only for agent versions with a recorded source \
+         study or blessing, and {agent} {version} has none"
+    )]
+    InterventionNotRecorded {
+        /// The agent's CLI name.
+        agent: String,
+        /// The version its credential shim reported, or `(unknown version)`.
+        version: String,
+    },
+    /// `[credentials.interventions] borrowed-logins = false`, and the
+    /// account is another agent's held login (a Codex or grok login for an
+    /// OpenCode or Goose session, decisions Q39 and Q57).
+    #[error(
+        "the proxy host's account {account:?} is a held {owner} login, which this host's \
+         configuration does not lend to {agent} sessions (borrowed-logins = false)"
+    )]
+    BorrowedLoginDisabled {
+        /// The account name.
+        account: String,
+        /// The account's own agent.
+        owner: String,
+        /// The session's agent.
+        agent: String,
+    },
+    /// `[credentials.interventions] answer-auth = false`, and the account
+    /// needs the proxy to answer the agent's auth requests (a held login, a
+    /// Google login, a Cursor account).
+    #[error(
+        "the proxy host's account {account:?} needs the proxy to answer the agent's own auth \
+         requests, which this host's configuration turns off (answer-auth = false)"
+    )]
+    AuthAnswersDisabled {
+        /// The account name.
+        account: String,
+    },
     /// The session's repository LLM policy permits no account of the proxy
     /// host for the agent, or not the named one (decision Q36). The message
     /// starts with `disjoint-repository-llm-policy` and names the governed
@@ -1102,6 +1161,9 @@ impl InjectionError {
                 | Self::HostNotServed { .. }
                 | Self::NoInjectionRule { .. }
                 | Self::PolicyRefused { .. }
+                | Self::InterventionNotRecorded { .. }
+                | Self::BorrowedLoginDisabled { .. }
+                | Self::AuthAnswersDisabled { .. }
         )
     }
 
@@ -1115,6 +1177,7 @@ impl InjectionError {
                 | Self::PolicyRefused { .. }
                 | Self::NoInjectionRule { .. }
                 | Self::NoAccount { .. }
+                | Self::InterventionNotRecorded { .. }
         )
     }
 
@@ -1165,6 +1228,9 @@ impl InjectionError {
             Self::HostNotServed { .. } => "remote_proxy_host_not_served_by_account",
             Self::CredentialStoreUnavailable => "remote_proxy_credential_store_unavailable",
             Self::NoInjectionRule { .. } => "remote_proxy_no_injection_rule",
+            Self::InterventionNotRecorded { .. } => INTERVENTION_NOT_RECORDED,
+            Self::BorrowedLoginDisabled { .. } => BORROWED_LOGIN_DISABLED,
+            Self::AuthAnswersDisabled { .. } => AUTH_ANSWERS_DISABLED,
             Self::PolicyRefused { .. } => {
                 ah_credentials::config::DISJOINT_REPOSITORY_LLM_POLICY_CODE
             }
@@ -1305,6 +1371,10 @@ pub trait UpstreamCredentialSource: Send + Sync {
     }
 }
 
+/// The stamp [`RegistryCredentialSource::selection_settings`] caches its
+/// settings under: the file's modification time and length.
+type SettingsStamp = ((Option<std::time::SystemTime>, u64), SelectionSettings);
+
 /// [`UpstreamCredentialSource`] over the proxy host's own `ah-credentials`
 /// registry.
 ///
@@ -1317,6 +1387,11 @@ pub trait UpstreamCredentialSource: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct RegistryCredentialSource {
     config_file: Option<PathBuf>,
+    /// [`SelectionSettings`] of `config_file`, with the modification time and
+    /// length they were read at: requests read the settings (ACS-M2's
+    /// interventions apply to open tunnels), the file is re-parsed only
+    /// when it changed.
+    settings_cache: Arc<std::sync::Mutex<Option<SettingsStamp>>>,
     storage_dir: Option<PathBuf>,
     held: Option<Arc<HeldLogins>>,
     google: Option<Arc<GoogleLogins>>,
@@ -1347,6 +1422,7 @@ impl RegistryCredentialSource {
         };
         Self {
             config_file,
+            settings_cache: Arc::default(),
             storage_dir,
             held,
             google,
@@ -1410,7 +1486,24 @@ impl RegistryCredentialSource {
     /// (`[credentials.selection]`, `[credentials.switching]` of the
     /// configuration file), re-read on every call like the rest of it.
     pub fn selection_settings(&self) -> SelectionSettings {
-        SelectionSettings::from_file(self.config_file.as_deref())
+        let Some(path) = self.config_file.as_deref() else {
+            return SelectionSettings::default();
+        };
+        let Ok(metadata) = std::fs::metadata(path) else {
+            // Unreadable: `from_file` logs it and reads the strictest
+            // interventions; nothing is cached.
+            return SelectionSettings::from_file(Some(path));
+        };
+        let stamp = (metadata.modified().ok(), metadata.len());
+        let mut cache = self.settings_cache.lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Some((cached, settings)) = cache.as_ref() {
+            if *cached == stamp {
+                return *settings;
+            }
+        }
+        let settings = SelectionSettings::from_file(Some(path));
+        *cache = Some((stamp, settings));
+        settings
     }
 
     fn config_or_unavailable(&self) -> Result<CredentialsConfig, InjectionError> {
@@ -1440,13 +1533,9 @@ impl RegistryCredentialSource {
         registry.load().await.map_err(|_| InjectionError::CredentialStoreUnavailable)?;
         // The session's agent's own account, else a held login of a family
         // that serves it (decision Q39).
-        let account = accounts_serving(&registry.all_accounts().await, selection.agent)
-            .into_iter()
-            .find(|account| &account.name == account_name)
-            .ok_or_else(|| InjectionError::AccountNotFound {
-                agent: selection.agent.cli_arg().to_string(),
-                account: account_name.clone(),
-            })?;
+        let borrowed = self.selection_settings().interventions.borrowed_logins;
+        let all = registry.all_accounts().await;
+        let account = named_serving_account(&all, selection.agent, borrowed, account_name)?;
         self.resolve_account(config, account).await
     }
 
@@ -1538,13 +1627,10 @@ impl RegistryCredentialSource {
 
         // The session's agent's accounts, and for OpenCode the held logins of
         // the ChatGPT and grok families, which serve it too (decision Q39).
-        let serving = accounts_serving(&all, agent);
+        let borrowed = self.selection_settings().interventions.borrowed_logins;
+        let serving = serving_accounts(&all, agent, borrowed);
         if let Some(name) = &request.named {
-            let account = serving.iter().find(|account| &account.name == name).cloned();
-            let account = account.ok_or_else(|| InjectionError::AccountNotFound {
-                agent: agent.cli_arg().to_string(),
-                account: name.clone(),
-            })?;
+            let account = named_serving_account(&all, agent, borrowed, name)?;
             match &policy {
                 Some(Err(error)) => return Err(policy_error(error.to_string())),
                 Some(Ok(policy)) if !policy.permits_account(&account) => {
@@ -1715,7 +1801,15 @@ impl RegistryCredentialSource {
         // Decision Q32: a Google login's refresh token does not rotate, so
         // the rotation guard below does not apply to it, whatever kind an
         // earlier release recorded for the account.
+        // `answer-auth = false`: the accounts whose agent the proxy answers
+        // on its auth hosts (a Google login, a Cursor account, a held login)
+        // are not served.
+        let answers_auth = self.selection_settings().interventions.answer_auth;
+        let auth_answers_disabled = |account: &Account| InjectionError::AuthAnswersDisabled {
+            account: account.name.clone(),
+        };
         match GoogleLogin::of(account.agent, &payload) {
+            Some(Ok(_)) if !answers_auth => return Err(auth_answers_disabled(&account)),
             Some(Ok(login)) => return self.resolve_google(account.name, login).await,
             Some(Err(unsupported)) => {
                 tracing::info!(
@@ -1735,10 +1829,16 @@ impl RegistryCredentialSource {
         // never sends a refresh grant, so the refresh token a login carries
         // is never presented and the rotation guard below does not apply.
         if let Some(cursor) = CursorCredential::of(account.agent, &payload) {
+            if !answers_auth {
+                return Err(auth_answers_disabled(&account));
+            }
             return self.resolve_cursor(account, cursor).await;
         }
         if CredentialKind::rotates_on_use(account.credential_kind, &payload) {
             let holdable = HeldLoginShape::of(account.agent, &payload).is_some();
+            if held_here && holdable && !answers_auth {
+                return Err(auth_answers_disabled(&account));
+            }
             return match (&self.held, held_here && holdable) {
                 (Some(held), true) => self.resolve_held(held, config, account).await,
                 (None, true) => Err(InjectionError::held(
@@ -1835,6 +1935,48 @@ impl RegistryCredentialSource {
             account,
         });
         binding.current().await.map(|(credential, _)| credential)
+    }
+}
+
+/// The accounts that may serve a session of `agent` ([`accounts_serving`]),
+/// without the held logins of another agent's family unless `borrowed`
+/// (`[credentials.interventions] borrowed-logins`).
+fn serving_accounts(accounts: &[Account], agent: AgentSoftware, borrowed: bool) -> Vec<Account> {
+    let mut serving = accounts_serving(accounts, agent);
+    if !borrowed {
+        serving.retain(|account| account.agent == agent);
+    }
+    serving
+}
+
+/// The account named `name` among those that may serve a session of
+/// `agent` ([`serving_accounts`]); a borrowed login `borrowed` excludes is
+/// refused as such rather than as unknown.
+fn named_serving_account(
+    accounts: &[Account],
+    agent: AgentSoftware,
+    borrowed: bool,
+    name: &str,
+) -> Result<Account, InjectionError> {
+    if let Some(account) = serving_accounts(accounts, agent, borrowed)
+        .into_iter()
+        .find(|account| account.name == name)
+    {
+        return Ok(account);
+    }
+    match accounts_serving(accounts, agent)
+        .into_iter()
+        .find(|account| account.name == name)
+    {
+        Some(account) => Err(InjectionError::BorrowedLoginDisabled {
+            account: account.name,
+            owner: account.agent.cli_arg().to_string(),
+            agent: agent.cli_arg().to_string(),
+        }),
+        None => Err(InjectionError::AccountNotFound {
+            agent: agent.cli_arg().to_string(),
+            account: name.to_string(),
+        }),
     }
 }
 
@@ -2180,6 +2322,74 @@ fn read_view(
     ah_credentials::account_limits::view::read_limit_view(&dir, now).0
 }
 
+/// What `serve-remote` does with a fault once the decision rule
+/// ([`crate::proxy::decide_rate_limit_action`]) has decided
+/// ([`remote_limit_action`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemoteLimitAction {
+    /// Hold the request until the reset and replay it on the same account.
+    Hold,
+    /// Re-bind the session to the permitted alternate and replay on it.
+    Switch,
+    /// Pass the provider's answer on to the agent, for this cause.
+    PassOn(PassOnCause),
+}
+
+/// Decision Q114 (`specs/Remote-LLM-Proxy-Account-Selection.md` § Runtime
+/// switching and wait-out, "wait out, park"): turn the decision rule's
+/// `decision` into what `serve-remote` can do, given the time this request
+/// was already held (`held`), the agent's hold limit, whether a permitted
+/// alternate exists and whether the session is named.
+///
+/// The proxy cannot park the device's session `Dormant`, so a wait-out is
+/// carried out only as a hold, and only when `held` plus the wait fits
+/// `hold_limit`. A wait-out it cannot hold switches when an alternate exists,
+/// whatever the reset is against the wait-out threshold: the agent would
+/// otherwise see the limit (Claude Code ends its turn on it) while a free
+/// account is idle. The provider's `429` reaches the agent only when neither
+/// a hold nor an alternate is available. A named session never has an
+/// alternate (decision Q37); its `named` flag only names the cause.
+///
+/// The same function decides the switch before sending of
+/// [`ConnectionInjection::skip_known_limited`] (`held` zero, an alternate
+/// assumed), so the two paths cannot disagree.
+pub(crate) fn remote_limit_action(
+    decision: &crate::proxy::RateLimitDecision,
+    held: std::time::Duration,
+    hold_limit: std::time::Duration,
+    has_permitted_alternate: bool,
+    named: bool,
+) -> RemoteLimitAction {
+    use crate::proxy::RateLimitDecision;
+    let without_alternate = if named {
+        PassOnCause::Named
+    } else {
+        PassOnCause::NoPermittedAlternate
+    };
+    match decision {
+        RateLimitDecision::WaitOut { wait, .. } => {
+            if held.saturating_add(*wait) <= hold_limit {
+                RemoteLimitAction::Hold
+            } else if has_permitted_alternate {
+                RemoteLimitAction::Switch
+            } else {
+                RemoteLimitAction::PassOn(without_alternate)
+            }
+        }
+        // The rule switches only with an alternate; checked again so a
+        // switch never happens without one.
+        RateLimitDecision::SwitchAccount { .. } if has_permitted_alternate => {
+            RemoteLimitAction::Switch
+        }
+        RateLimitDecision::SwitchAccount { .. } | RateLimitDecision::FailClosed => {
+            RemoteLimitAction::PassOn(without_alternate)
+        }
+        RateLimitDecision::NotACredentialFault => {
+            RemoteLimitAction::PassOn(PassOnCause::NotClassified)
+        }
+    }
+}
+
 /// Until when (Unix ms) `name` of `agent` is held back at `now`: by this
 /// proxy's own book, or by a window the limit view shows limited with a
 /// reset still to come (another device's credential of the account met the
@@ -2492,8 +2702,13 @@ impl RemoteAccounts {
         match self.source.select(&request, &self.book).await {
             Ok(selected) => Some(selected),
             Err(error) => {
-                tracing::debug!(
+                // At info (decision Q114): without an alternate a limit the
+                // hold cannot serve reaches the agent, and this line says
+                // why. The code is a fixed selection code; no credential.
+                tracing::info!(
                     capture_session_id = %session.id(),
+                    agent = agent.cli_arg(),
+                    tried = tried.len(),
                     code = error.code(),
                     "no permitted alternate account"
                 );
@@ -2664,6 +2879,11 @@ impl ConnectionInjection {
         if self.credential().provider() != ProviderKind::Cursor {
             return self.path_refusal(origin_host, method, path);
         }
+        if !self.accounts.source.settings().interventions.answer_auth {
+            return self.refusal(&InjectionError::AuthAnswersDisabled {
+                account: self.credential().account_name().to_string(),
+            });
+        }
         let presented = headers
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
@@ -2743,6 +2963,37 @@ impl ConnectionInjection {
                 account: credential.account_name().to_string(),
                 host: origin_host.to_string(),
             }));
+        }
+        // ACS-M2, read at every request so that an edit of the proxy host's
+        // configuration applies to open tunnels too. Under `substitution =
+        // "recorded"` every request the proxy presents a credential in is a
+        // substitution (the device's agent holds a placeholder), so a
+        // session whose agent version records no source study or blessing is
+        // served nothing.
+        let interventions = self.accounts.source.settings().interventions;
+        if !interventions.borrowed_logins && credential.agent() != self.session.agent() {
+            return Err(self.refusal(&InjectionError::BorrowedLoginDisabled {
+                account: credential.account_name().to_string(),
+                owner: credential.agent().cli_arg().to_string(),
+                agent: self.session.agent().cli_arg().to_string(),
+            }));
+        }
+        if !interventions.answer_auth && credential.needs_auth_answers() {
+            return Err(self.refusal(&InjectionError::AuthAnswersDisabled {
+                account: credential.account_name().to_string(),
+            }));
+        }
+        if interventions.substitution_recorded_only {
+            if let Err(version) = self
+                .accounts
+                .coordinator
+                .intervention_recorded(self.session.id(), self.session.agent())
+            {
+                return Err(self.refusal(&InjectionError::InterventionNotRecorded {
+                    agent: self.session.agent().cli_arg().to_string(),
+                    version: version.unwrap_or_else(|| "(unknown version)".to_string()),
+                }));
+            }
         }
         let (presented, credential_generation) =
             credential.for_request().await.map_err(|error| self.refusal(&error))?;
@@ -2908,11 +3159,13 @@ impl ConnectionInjection {
     /// (a request of this or another session met its limit) and the decision
     /// rule would switch away from it rather than wait it out: switch to a
     /// permitted alternate before anything is sent, so the request costs the
-    /// limited account no upstream attempt. Otherwise `current` unchanged (a
-    /// near reset is still waited out on it, and with no alternate its own
-    /// answer decides).
+    /// limited account no upstream attempt. Decision Q114: so does a reset
+    /// within the wait-out threshold that the agent's hold limit cannot wait
+    /// for ([`remote_limit_action`]). Otherwise `current` unchanged (a reset
+    /// the hold can wait for is still waited out on it, and with no
+    /// alternate its own answer decides).
     async fn skip_known_limited(&self, current: UpstreamCredential) -> UpstreamCredential {
-        use crate::proxy::{RateLimitDecision, decide_rate_limit_action};
+        use crate::proxy::decide_rate_limit_action;
         if self.session.is_named() {
             return current;
         }
@@ -2967,10 +3220,17 @@ impl ConnectionInjection {
         let policy =
             RateLimitWaitPolicy::for_agent(Some(self.session.agent()), settings.wait_out_up_to);
         let now_ms = u64::try_from(now).unwrap_or(0);
-        if !matches!(
-            decide_rate_limit_action(&fault, now_ms, &policy, true),
-            RateLimitDecision::SwitchAccount { .. }
-        ) {
+        // Asked as if an alternate exists: whether one does is looked up only
+        // when the answer is a switch.
+        let decision = decide_rate_limit_action(&fault, now_ms, &policy, true);
+        if remote_limit_action(
+            &decision,
+            std::time::Duration::ZERO,
+            policy.client_hold_limit,
+            true,
+            false,
+        ) != RemoteLimitAction::Switch
+        {
             return current;
         }
         match self.accounts.alternate_for(&self.session, std::slice::from_ref(&account)).await {
@@ -2992,20 +3252,41 @@ impl ConnectionInjection {
         }
     }
 
+    /// Count, and log at info, one provider `429` passed on to the agent for
+    /// `cause` (decision Q114; `specs/Remote-LLM-Proxy.md` § Switching
+    /// counters). The log names the capture session and the account the
+    /// session is bound to, never a credential.
+    fn count_passed_on(&self, cause: PassOnCause) {
+        let agent = self.session.agent();
+        self.accounts.coordinator.record_passed_on(agent, cause);
+        tracing::info!(
+            capture_session_id = %self.session.id(),
+            agent = agent.cli_arg(),
+            account = %self.credential().account_name(),
+            cause = cause.as_str(),
+            "passed a 429 on to the agent"
+        );
+    }
+
     /// The provider's answer passed on to the agent. A `429` when every
     /// account the session may use is limited names the earliest of their
     /// resets, the soonest the agent's retry can be served, everywhere the
     /// agent reads a reset ([`earliest_reset_rewrite`], decision Q94).
+    ///
+    /// Decision Q114: every `429` passed on is counted by `cause` and logged
+    /// at info; `cause` is ignored for other statuses.
     async fn pass_on(
         &self,
         status: u16,
         headers: &[(String, String)],
         body: &[u8],
         now_ms: u64,
+        cause: PassOnCause,
     ) -> ReplayDecision {
         if status != 429 {
             return ReplayDecision::PassOn;
         }
+        self.count_passed_on(cause);
         let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
         match self.accounts.earliest_release(&self.session, now).await {
             Some(until) => ReplayDecision::PassOnRewritten(earliest_reset_rewrite(
@@ -3033,6 +3314,10 @@ impl ConnectionInjection {
     /// evidence and moves the session only once the account is unhealthy;
     /// until then the request alone is detoured once
     /// ([`ReplayDecision::Detour`]) and a detour's own fault is passed on.
+    ///
+    /// Decision Q114: a wait-out is held only when the agent's hold limit
+    /// can serve it, and otherwise switches to a permitted alternate
+    /// ([`remote_limit_action`]); every `429` passed on is counted by cause.
     async fn decide_replay(
         &self,
         status: u16,
@@ -3108,18 +3393,23 @@ impl ConnectionInjection {
                 self.accounts.book.mark_limited(account_agent, &account, backoff_until);
             }
             UpstreamFault::Overload { .. } | UpstreamFault::Other => {
+                // Passed on untouched; a 429 among them is still counted
+                // (decision Q114), so a limit the classifier missed shows.
+                if status == 429 {
+                    self.count_passed_on(PassOnCause::NotClassified);
+                }
                 return ReplayDecision::PassOn;
             }
         }
         // One detour per request (decision Q95): the detour's own fault was
         // recorded and marked above, and its answer goes to the agent.
         if history.detour.is_some() {
-            return self.pass_on(status, headers, body, now_ms).await;
+            return self.pass_on(status, headers, body, now_ms, PassOnCause::Detour).await;
         }
         // The safety bound, checked after the account is marked: the mark
         // keeps concurrent requests off it however this one ends.
         if history.replays >= replay_bound(history.tried.len()) {
-            return self.pass_on(status, headers, body, now_ms).await;
+            return self.pass_on(status, headers, body, now_ms, PassOnCause::ReplayBound).await;
         }
         // Another connection of the session switched it away from `account`
         // while this request was in flight: replay on the account the session
@@ -3146,7 +3436,16 @@ impl ConnectionInjection {
         if status == 401 && !self.accounts.book.is_unhealthy(account_agent, &account) {
             let Some(alternate) = self.accounts.alternate_for(&self.session, &history.tried).await
             else {
-                return self.pass_on(status, headers, body, now_ms).await;
+                // A 401 is not counted (`pass_on` counts only a 429).
+                return self
+                    .pass_on(
+                        status,
+                        headers,
+                        body,
+                        now_ms,
+                        PassOnCause::NoPermittedAlternate,
+                    )
+                    .await;
             };
             let to = alternate.credential.account_name().to_string();
             self.detours
@@ -3161,34 +3460,83 @@ impl ConnectionInjection {
         let settings = self.accounts.source.settings();
         let policy = RateLimitWaitPolicy::for_agent(Some(agent), settings.wait_out_up_to);
         let alternate = self.accounts.alternate_for(&self.session, &history.tried).await;
-        match decide_rate_limit_action(&fault, now_ms, &policy, alternate.is_some()) {
-            RateLimitDecision::WaitOut {
-                wait,
-                reset_at_ms,
-                cause,
-                ..
-            } => {
-                let hold = history.held.saturating_add(wait) <= policy.client_hold_limit;
-                let reason = match cause {
-                    WaitOutCause::WithinThreshold => "within_threshold",
-                    WaitOutCause::NoPermittedAlternate => "no_permitted_alternate",
-                };
+        let decision = decide_rate_limit_action(&fault, now_ms, &policy, alternate.is_some());
+        // Decision Q114: what serve-remote can carry out of that decision
+        // (a wait-out the hold cannot serve switches when it can).
+        let action = remote_limit_action(
+            &decision,
+            history.held,
+            policy.client_hold_limit,
+            alternate.is_some(),
+            self.session.is_named(),
+        );
+        // A wait-out the proxy holds, or one it can neither hold nor avoid,
+        // is logged against the capture session with its cause.
+        if let RateLimitDecision::WaitOut {
+            wait,
+            reset_at_ms,
+            cause,
+            ..
+        } = &decision
+        {
+            let reason = match (action, cause) {
+                (RemoteLimitAction::PassOn(passed_on), _) => Some(passed_on.as_str()),
+                (RemoteLimitAction::Hold, WaitOutCause::WithinThreshold) => {
+                    Some("within_threshold")
+                }
+                (RemoteLimitAction::Hold, WaitOutCause::NoPermittedAlternate) => {
+                    Some("no_permitted_alternate")
+                }
+                (RemoteLimitAction::Switch, _) => None,
+            };
+            if let Some(reason) = reason {
                 let mut line = self.event("waiting_for_limit_reset", &account, reason);
-                line.reset_at_ms = Some(reset_at_ms);
+                line.reset_at_ms = Some(*reset_at_ms);
                 line.wait_seconds = Some(wait.as_secs());
                 self.session.record_event(&line);
-                if !hold {
-                    // The proxy cannot park the device's session (Q37): the
-                    // provider's answer goes to the agent.
-                    return self.pass_on(status, headers, body, now_ms).await;
-                }
+            }
+        }
+        match action {
+            RemoteLimitAction::Hold => {
+                let after = match decision {
+                    RateLimitDecision::WaitOut { wait, .. } => wait,
+                    _ => std::time::Duration::ZERO,
+                };
                 *self.holding.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
                     Some(account);
-                ReplayDecision::Replay { after: wait }
+                ReplayDecision::Replay { after }
             }
-            RateLimitDecision::SwitchAccount { reason } => {
+            // The proxy cannot park the device's session (Q37): the
+            // provider's answer goes to the agent.
+            // Not reached (an overload or other answer returned above), and
+            // passed on untouched like one.
+            RemoteLimitAction::PassOn(PassOnCause::NotClassified) => {
+                if status == 429 {
+                    self.count_passed_on(PassOnCause::NotClassified);
+                }
+                ReplayDecision::PassOn
+            }
+            RemoteLimitAction::PassOn(cause) => {
+                self.pass_on(status, headers, body, now_ms, cause).await
+            }
+            RemoteLimitAction::Switch => {
                 let Some(alternate) = alternate else {
-                    return self.pass_on(status, headers, body, now_ms).await;
+                    // Not reachable: `remote_limit_action` switches only
+                    // with an alternate.
+                    return self
+                        .pass_on(
+                            status,
+                            headers,
+                            body,
+                            now_ms,
+                            PassOnCause::NoPermittedAlternate,
+                        )
+                        .await;
+                };
+                let reason = match decision {
+                    RateLimitDecision::SwitchAccount { reason } => reason,
+                    // Decision Q114: a wait-out the hold cannot serve.
+                    _ => ah_domain_types::AccountLineageReason::RateLimit,
                 };
                 let to = alternate.credential.clone();
                 self.switch_to(
@@ -3219,8 +3567,6 @@ impl ConnectionInjection {
                     after: std::time::Duration::ZERO,
                 }
             }
-            RateLimitDecision::FailClosed => self.pass_on(status, headers, body, now_ms).await,
-            RateLimitDecision::NotACredentialFault => ReplayDecision::PassOn,
         }
     }
 }
@@ -3541,6 +3887,123 @@ fn usage_limit_body_with_reset(body: &[u8], reset_secs: u64, delay_secs: u64) ->
 mod tests {
     use super::*;
     use ah_credentials::provider_headers::CredentialInfo;
+
+    /// Decision Q114 against the real decision rule and Claude Code's real
+    /// hold limit (328 s) with the default 15-minute threshold: what
+    /// `serve-remote` does with a time-bounded limit resetting `reset_in`
+    /// from now, after `held` of holds, with or without a permitted
+    /// alternate, for an unnamed or a named session.
+    #[test]
+    fn a_wait_out_the_hold_cannot_serve_switches_when_an_alternate_exists() {
+        use crate::proxy::decide_rate_limit_action;
+        use std::time::Duration;
+        let now_ms: u64 = 1_800_000_000_000;
+        let policy = RateLimitWaitPolicy::for_agent(
+            Some(AgentSoftware::Claude),
+            crate::rate_limit_wait::DEFAULT_WAIT_OUT_SESSION_LIMIT_UP_TO,
+        );
+        assert_eq!(policy.client_hold_limit, Duration::from_secs(328));
+        assert_eq!(policy.wait_out_up_to, Duration::from_secs(15 * 60));
+        let limit = |reset_in: u64| {
+            ah_credentials::UpstreamFault::TimeBoundedLimit(ah_credentials::LimitReset {
+                reset_at_ms: now_ms + reset_in * 1000,
+                exhausted: Vec::new(),
+                source: ah_credentials::ResetSource::WindowHeaders,
+            })
+        };
+        let act =
+            |fault: &ah_credentials::UpstreamFault, held: u64, alternate: bool, named: bool| {
+                let decision = decide_rate_limit_action(fault, now_ms, &policy, alternate);
+                remote_limit_action(
+                    &decision,
+                    Duration::from_secs(held),
+                    policy.client_hold_limit,
+                    alternate,
+                    named,
+                )
+            };
+        use RemoteLimitAction::{Hold, PassOn, Switch};
+
+        // Within the threshold and the hold: waited out on the account,
+        // with or without an alternate (the warm prompt cache, RAR-AREQ8).
+        assert_eq!(act(&limit(60), 0, true, false), Hold);
+        assert_eq!(act(&limit(60), 0, false, false), Hold);
+        assert_eq!(
+            act(&limit(328), 0, true, false),
+            Hold,
+            "the hold limit itself"
+        );
+        // Within the threshold, beyond the hold (the fleet issue: ~10 min):
+        // switched when an alternate exists, passed on only without one.
+        assert_eq!(act(&limit(600), 0, true, false), Switch);
+        assert_eq!(act(&limit(329), 0, true, false), Switch);
+        assert_eq!(
+            act(&limit(600), 0, false, false),
+            PassOn(PassOnCause::NoPermittedAlternate)
+        );
+        // The request's earlier holds count against the hold limit.
+        assert_eq!(act(&limit(60), 300, true, false), Switch);
+        assert_eq!(
+            act(&limit(60), 300, false, false),
+            PassOn(PassOnCause::NoPermittedAlternate)
+        );
+        // Beyond the threshold: switched; without an alternate passed on.
+        assert_eq!(act(&limit(7200), 0, true, false), Switch);
+        assert_eq!(
+            act(&limit(7200), 0, false, false),
+            PassOn(PassOnCause::NoPermittedAlternate)
+        );
+        // A named session never has an alternate (Q37): a near reset is
+        // still held, a reset beyond the hold reaches the agent as `named`.
+        assert_eq!(act(&limit(60), 0, false, true), Hold);
+        assert_eq!(act(&limit(600), 0, false, true), PassOn(PassOnCause::Named));
+        assert_eq!(
+            act(&limit(7200), 0, false, true),
+            PassOn(PassOnCause::Named)
+        );
+        // Not a limit: passed on untouched; a limit without a reset and no
+        // alternate fails closed and is passed on.
+        assert_eq!(
+            act(
+                &ah_credentials::UpstreamFault::Overload { retry_after: None },
+                0,
+                true,
+                false
+            ),
+            PassOn(PassOnCause::NotClassified)
+        );
+        assert_eq!(
+            act(
+                &ah_credentials::UpstreamFault::LimitWithoutReset,
+                0,
+                false,
+                false
+            ),
+            PassOn(PassOnCause::NoPermittedAlternate)
+        );
+        assert_eq!(
+            act(
+                &ah_credentials::UpstreamFault::LimitWithoutReset,
+                0,
+                true,
+                false
+            ),
+            Switch
+        );
+        // A switch the rule asks for is never made without an alternate.
+        assert_eq!(
+            remote_limit_action(
+                &crate::proxy::RateLimitDecision::SwitchAccount {
+                    reason: ah_domain_types::AccountLineageReason::RateLimit,
+                },
+                Duration::ZERO,
+                policy.client_hold_limit,
+                false,
+                false,
+            ),
+            PassOn(PassOnCause::NoPermittedAlternate)
+        );
+    }
 
     /// Decision Q94: the passed-on `429` names the earliest reset in the
     /// `Retry-After` always, and in the Anthropic aggregate reset, the

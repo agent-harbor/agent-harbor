@@ -115,14 +115,14 @@
 
 ** M2: Follow-ups — one reassembly, OpenAPI schema, terminal at an exchange
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M1
    :END:
 
 *** Deliverables
     - [X] One chunk reassembly (ah_rest_api_contract::llm_traffic_chunks) shared by ah_recorder::llm_traffic and TrafficView.
     - [X] The traffic routes and types in the OpenAPI document.
-    - [ ] The terminal recording at an exchange's time: ah agent replay --at, and a Terminal tab in both views.
+    - [X] The terminal recording at an exchange's time: ah agent replay --at, and a Terminal tab in both views.
 
 *** Verification
     - test_name: chunks_join_in_index_order_whatever_the_arrival_order
@@ -143,6 +143,24 @@
     - test_name: llm_traffic_an_unparsable_request_still_has_object_params
       description: params is an object on the parse-error path, as documented.
       status: passing
+    - test_name: the_terminal_at_a_moment_holds_only_what_was_written_by_then
+      description: terminal_state_at applies only the output and resizes up to the moment.
+      status: passing
+    - test_name: the_replay_stops_at_the_first_record_later_than_the_moment
+      description: The local replay stops where the seek RPC does.
+      status: passing
+    - test_name: agent_replay_at_prints_the_terminal_as_it_was_then
+      description: ah agent replay --fast --at takes Unix ms or RFC 3339 and refuses anything else.
+      status: passing
+    - test_name: llm_traffic_tui_terminal_tab_shows_the_recording_at_the_exchange
+      description: The Terminal tab replays the recording up to the exchange's start.
+      status: passing
+    - test_name: llm_traffic_tui_terminal_tab_without_a_recording_says_so
+      description: Without a recording the tab says so.
+      status: passing
+    - test_name: llm_traffic_tui_terminal_tab_scrolls_from_the_bottom_and_rereads
+      description: The tab scrolls from its newest line and r reads it again.
+      status: passing
 
 *** Implementation Details
     The reassembly lives in the contract crate beside the event types, because
@@ -153,4 +171,6 @@
     - crates/ah-rest-api-contract/src/llm_traffic_chunks.rs - The shared reassembly.
 
 *** Outstanding Tasks
-    The OpenAPI schema and the terminal-at-exchange deliverables above.
+    None for M2. Each deliverable had a separate adversarial review; its
+    findings were fixed with tests, except a server-side cost (each terminal
+    read replays the whole recording), recorded in the spec's "What is left".

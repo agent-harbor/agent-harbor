@@ -1451,8 +1451,10 @@ fn event_label(event: &SessionEvent) -> String {
             event.state.as_str()
         ),
         SessionEvent::SessionRepoInventorySample(event) => format!(
-            "Repository inventory: {} code lines, {} doc lines, {} tests",
-            event.tracked_code_loc, event.tracked_doc_loc, event.tracked_test_count
+            "Repository inventory: {} code lines, {} doc lines, {}",
+            event.tracked_code_loc,
+            event.tracked_doc_loc,
+            event.test_count_label()
         ),
         SessionEvent::SessionDeepResearchCompleted(event) => {
             format!("Deep research brief completed: {}", event.provider.as_str())
@@ -2127,7 +2129,10 @@ fn reconcile_internal_session_with_events(
     internal
 }
 
-fn placeholder_session_prompt(prompt: &str) -> bool {
+/// Whether `prompt` is a placeholder rather than the task's words: empty, the
+/// "Unknown task" a session without a task row reads back, or a launcher's
+/// `<agent> session`. Shared with the inbox's item titles.
+pub(crate) fn placeholder_session_prompt(prompt: &str) -> bool {
     prompt.trim().is_empty()
         || prompt == "Unknown task"
         || [
@@ -4281,6 +4286,9 @@ pub async fn list_sessions(
             async move { load_session_events_with_ahr(state, &session_id).await.events }
         })
         .await;
+    // The `running` sessions whose recorder has not reconnected since this
+    // daemon started (`specs/Live-Upgrades.md` OD-5).
+    state.reconnect_window.attach(&mut filtered_sessions);
 
     let response_total = session_list_response_total(total)?;
     Ok(Json(SessionListResponse {
@@ -4715,6 +4723,11 @@ pub async fn get_session(
             load_session_events_with_ahr(&state, &session_id).await.events
         })
         .await;
+    // Whether its recorder has not reconnected since this daemon started
+    // (`specs/Live-Upgrades.md` OD-5).
+    state
+        .reconnect_window
+        .attach(std::slice::from_mut(&mut internal_session.session));
     // Expose the authoritative Live/Dormant/Resuming liveness alongside the
     // session (Session-Lifecycle M0). A dormant session resolved here is fully
     // addressable; clients deserializing a bare `Session` ignore the extra
@@ -12477,8 +12490,12 @@ pub async fn stream_session_terminal(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     Query(mut query): Query<TerminalWsQuery>,
+    upgrade_activity: Option<Extension<crate::request_activity::UpgradeActivity>>,
     ws: WebSocketUpgrade,
 ) -> ServerResult<Response> {
+    // The upgraded terminal socket is activity of the daemon hosting this
+    // server for as long as it is open (`crate::request_activity`).
+    let held = crate::request_activity::hold_upgraded(upgrade_activity);
     let auto = query.is_auto();
     let session = match require_tenant_session(&state, &tenant_ctx, &session_id).await {
         Ok(session) => session,
@@ -12499,6 +12516,7 @@ pub async fn stream_session_terminal(
                         &query,
                         auto,
                         ws,
+                        held,
                     )
                     .await
                 }
@@ -12567,6 +12585,7 @@ pub async fn stream_session_terminal(
             }
         };
         return Ok(ws.on_upgrade(move |mut socket| async move {
+            let _held = held;
             if greet(&mut socket, &hello).await {
                 relay_terminal_ws_direct(socket, attached, can_inject, binary_framing).await;
             }
@@ -12588,6 +12607,7 @@ pub async fn stream_session_terminal(
         Ok(None) => {}
         Ok(Some(attached)) => {
             return Ok(ws.on_upgrade(move |mut socket| async move {
+                let _held = held;
                 if greet(&mut socket, &hello).await {
                     relay_terminal_ws_remote(socket, attached, can_inject, binary_framing).await;
                 }
@@ -12654,6 +12674,7 @@ pub async fn stream_session_terminal(
 
     Ok(ws.on_upgrade(move |mut socket| async move {
         let _presence = presence;
+        let _held = held;
         if !greet(&mut socket, &hello).await {
             return;
         }

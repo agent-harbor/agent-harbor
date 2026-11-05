@@ -14,8 +14,16 @@ type TaskFeedHeaderProps = {
 };
 
 export const TaskFeedHeader = (props: TaskFeedHeaderProps) => {
-  const { statusFilter, setStatusFilter, statusOptions, sessionsData, repoFilter, setRepoFilter } =
-    useSession();
+  const {
+    statusFilter,
+    setStatusFilter,
+    statusOptions,
+    sessionsData,
+    repoFilter,
+    setRepoFilter,
+    sortOrder,
+    setSortOrder,
+  } = useSession();
 
   const sessionsInfo = createMemo<SessionsResponse>(() => {
     const propData = props.initialSessions;
@@ -111,6 +119,22 @@ export const TaskFeedHeader = (props: TaskFeedHeaderProps) => {
             <For each={statusOptions}>
               {option => <option value={option.value}>{option.label}</option>}
             </For>
+          </select>
+        </label>
+
+        <label class="flex items-center gap-1.5">
+          <span class="text-muted">Sort</span>
+          <select
+            data-testid="sort-order"
+            class="cursor-pointer rounded-md border border-bdr bg-surface-overlay px-3 py-1.5 text-sm text-primary focus:border-cyan-400/50 focus:ring-1 focus:ring-cyan-400/30 focus:outline-none"
+            aria-label="Order the sessions"
+            value={sortOrder()}
+            onInput={event =>
+              setSortOrder(event.currentTarget.value === 'inbox' ? 'inbox' : 'newest')
+            }
+          >
+            <option value="newest">Newest</option>
+            <option value="inbox">Inbox order</option>
           </select>
         </label>
       </div>

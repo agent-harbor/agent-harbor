@@ -264,6 +264,10 @@ pub struct DecisionContext {
     /// Number of concurrent active sessions for the operator (`{{CONCURRENT_USER_SESSIONS}}`),
     /// defaulting to `1` when unset.
     pub concurrent_user_sessions: Option<usize>,
+    /// Set when the session's prompt-cache deadline scheduled this
+    /// evaluation (`{{CACHE_DEADLINE}}`, `--auto-answer-timing`); `None` on
+    /// the elapsed-time schedule.
+    pub cache_deadline: Option<crate::decision::timing::DeadlineEvaluation>,
 }
 
 impl DecisionContext {

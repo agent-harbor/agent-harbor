@@ -427,6 +427,17 @@ OPTIONS
   --executor <NAME>                  Require the task to run on this executor (repeatable)
   --notifications <yes|no>          Enable/disable OS notifications on task completion (default: yes)
   --follow                           Launch TUI/WebUI (according to `ui` config) and focus on monitoring the newly created task
+  --with <EXTENSION>[:KEY=VALUE]     Add a named Extension to this task's effective set
+                                     (repeatable), as on `ah <agent> --with`. A
+                                     SaaS connector (`stripe-finance`) or
+                                     department preset (`finance-suite`) also
+                                     enables its transitive `depends_on`
+                                     Extensions; an unknown name is refused and
+                                     the known Extensions are listed. Checked
+                                     before any side effect when the task runs
+                                     locally; a task sent to a server is
+                                     resolved by that server. See
+                                     [Department-SaaS-Connectors.md](../Department-SaaS-Connectors.md).
   --voice-input                      Record voice, transcribe+correct, use as task prompt
   --voice-prompt-file <FILE>         Use a pre-recorded audio file as the task prompt
   --dry-run                          Show execution plan (selected strategy, agent config,

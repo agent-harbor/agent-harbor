@@ -205,7 +205,20 @@ printf 'version_n=%s\nversion_n_plus_one=%s\n' \
   "$AH_HM_SWITCH_VERSION_N_PLUS_ONE" \
   >"$EVIDENCE_DIR/package-roots.txt"
 
+# Install order: a user who registered the startup service with
+# `ah server autostart enable` (or onboarding) before enabling the module has a
+# regular unit file and wants link at the paths Home Manager links. The switch
+# must take them over (the module sets `force` on both) instead of aborting in
+# checkLinkTargets.
+cli_unit="$XDG_CONFIG_HOME/systemd/user/agent-harbor-daemon.service"
+cli_wants="$XDG_CONFIG_HOME/systemd/user/default.target.wants/agent-harbor-daemon.service"
+mkdir -p "$(dirname "$cli_wants")"
+printf '[Unit]\nDescription=Agent Harbor per-user daemon\n[Service]\nExecStart=/bin/false\n[Install]\nWantedBy=default.target\n' >"$cli_unit"
+ln -sf "$cli_unit" "$cli_wants"
+
 run_home_manager_switch "$AH_HM_SWITCH_VERSION_N" "n"
+[ -L "$cli_unit" ] && [ "$(readlink -f "$cli_unit")" != "$cli_unit" ] ||
+  fail "Home Manager did not take over the CLI-registered unit at $cli_unit"
 assert_json "$ACTIVATION_STORE/current.json" \
   "initial Home Manager switch did not publish version N as current" \
   --arg root "$AH_HM_SWITCH_VERSION_N" '.root == $root and .source.immutable_package_root.channel == "nix"'
@@ -261,9 +274,9 @@ assert_live_reference runner "$AH_HM_SWITCH_VERSION_N" yes
 assert_live_reference daemon "$AH_HM_SWITCH_VERSION_N_PLUS_ONE" yes
 assert_symlink_target "$GC_ROOTS_DIR/daemon-$(basename "$AH_HM_SWITCH_VERSION_N_PLUS_ONE")" "$AH_HM_SWITCH_VERSION_N_PLUS_ONE"
 
-unit="$XDG_CONFIG_HOME/systemd/user/agent-harbor.service"
+unit="$XDG_CONFIG_HOME/systemd/user/agent-harbor-daemon.service"
 grep -q '^X-RestartIfChanged=false$' "$unit" || fail "generated Home Manager user service lacks X-RestartIfChanged=false"
-grep -q "^ExecStart=$AH_HM_SWITCH_VERSION_N_PLUS_ONE/bin/ah daemon serve$" "$unit" ||
+grep -q "^ExecStart=$AH_HM_SWITCH_VERSION_N_PLUS_ONE/bin/ah server start --no-access-point-loop --at-startup$" "$unit" ||
   fail "generated Home Manager user service does not point at N+1 package"
 
 profile_ah="$HOME/.nix-profile/bin/ah"

@@ -150,6 +150,10 @@ pub struct SnapshotOptions {
     /// Emit a native turn boundary without taking a filesystem snapshot.
     #[arg(long, value_parser = ["awaiting-input", "resumed"])]
     activity: Option<String>,
+    /// Report a sub-agent of the launch, from its hook payload on stdin: `started`
+    /// (the `Agent` call starts it) or `stopped` (its `SubagentStop` hook).
+    #[arg(long, value_parser = ["started", "stopped"])]
+    subagent: Option<String>,
     /// Recorder IPC socket path for notification (optional)
     #[arg(long)]
     recorder_socket: Option<String>,
@@ -516,6 +520,10 @@ impl AgentHarborFsCommands {
                 );
             }
             return Ok(());
+        }
+
+        if let Some(edge) = &opts.subagent {
+            return report_subagent(edge == "started", opts.recorder_socket.as_deref()).await;
         }
 
         // Continuous snapshots are opt-in, and this command is what snapshot
@@ -1160,6 +1168,83 @@ impl AgentHarborFsCommands {
         }
 
         Ok(())
+    }
+}
+
+/// How long a sub-agent's stop waits for the parent transcript to show the call
+/// that launched it. The launch result is written when the call returns, before
+/// the sub-agent runs, so this wait is a safety margin, not the normal path.
+const SUBAGENT_LAUNCH_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Report a sub-agent of the launch to the recorder (LU-M5). A start carries the
+/// `Agent` call's `tool_use_id` in the hook payload. A stop carries only the
+/// sub-agent's `agent_id`, so the call is read from the parent transcript the
+/// payload names. A sub-agent that cannot be matched is not reported; the hook command
+/// ends in `|| true`, so a failure never fails the agent's turn.
+async fn report_subagent(started: bool, recorder_socket: Option<&str>) -> Result<()> {
+    let payload = read_hook_payload();
+    let tool_use_id = if started {
+        payload["tool_use_id"].as_str().map(str::to_string)
+    } else {
+        let agent_id = payload["agent_id"].as_str().unwrap_or_default();
+        let transcript = payload["transcript_path"].as_str().unwrap_or_default();
+        tool_use_id_from_transcript(transcript, agent_id).await
+    };
+    let Some(tool_use_id) = tool_use_id else {
+        tracing::debug!(target: "ah-cli", "sub-agent hook: no Agent call to report");
+        return Ok(());
+    };
+    let socket = recorder_socket
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("AH_RECORDER_IPC_SOCKET").map(PathBuf::from));
+    if let Some(socket) = socket {
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            ah_recorder::ipc::IpcClient::new(socket).notify_subagent(started, &tool_use_id),
+        )
+        .await??;
+        anyhow::ensure!(
+            response.is_success(),
+            "sub-agent hook rejected: {:?}",
+            response.error_message()
+        );
+    }
+    Ok(())
+}
+
+/// The hook payload Claude Code writes on stdin, or `null` when there is none
+/// (a terminal, or a payload that is not JSON).
+fn read_hook_payload() -> serde_json::Value {
+    use std::io::{IsTerminal as _, Read as _};
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        return serde_json::Value::Null;
+    }
+    let mut text = String::new();
+    // A hook payload is small; the read is bounded so a stdin that never ends
+    // cannot hold the hook.
+    let _ = stdin.lock().take(1 << 20).read_to_string(&mut text);
+    serde_json::from_str(&text).unwrap_or(serde_json::Value::Null)
+}
+
+/// The `tool_use_id` of the call that launched `agent_id`, read from the parent
+/// transcript. It is retried for a short time, since the result may not be
+/// written yet.
+async fn tool_use_id_from_transcript(transcript: &str, agent_id: &str) -> Option<String> {
+    if transcript.is_empty() || agent_id.is_empty() {
+        return None;
+    }
+    let deadline = tokio::time::Instant::now() + SUBAGENT_LAUNCH_WAIT;
+    loop {
+        if let Ok(text) = tokio::fs::read_to_string(transcript).await {
+            if let Some(id) = ah_agent_activity::tool_use_id_for_agent(&text, agent_id) {
+                return Some(id);
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 }
 

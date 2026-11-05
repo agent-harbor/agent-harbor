@@ -81,7 +81,7 @@ export type FooterShortcuts = {
  * cannot forget to pass it. Returns an empty object during SSR (no `window`),
  * where these refreshes do not run.
  */
-function currentRequestScope(): { tenantId?: string; projectId?: string } {
+export function currentRequestScope(): { tenantId?: string; projectId?: string } {
   if (typeof window === 'undefined') return {};
   const params = new URLSearchParams(window.location.search);
   const tenantId = params.get('org_id');

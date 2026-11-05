@@ -199,6 +199,7 @@ export default function LlmTrafficPage() {
             jsonlUrl={apiClient.llmTrafficExportUrl(sessionId(), 'jsonl')}
             onFilter={setFilter}
             onSelect={select}
+            loadTerminal={atMs => apiClient.getTerminalAt(sessionId(), atMs)}
           />
         )}
       </Show>

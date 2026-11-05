@@ -380,6 +380,14 @@ pub trait TaskController: Send + Sync {
         AgentProcessOwnership::NotRunning
     }
 
+    /// How many sessions this controller launched whose agent process it still
+    /// runs. The per-user daemon does not idle out while any does, because its
+    /// sessions end with it (Auto-Daemonization.md §_Activity and idle
+    /// shutdown_). Controllers that own no processes run none.
+    async fn running_session_count(&self) -> usize {
+        0
+    }
+
     /// Reserve the complete dormant-resume recipe before it can allocate a
     /// workspace. Implementations without local allocation may use the no-op
     /// default; the production executor rejects duplicate or already-running
@@ -671,6 +679,10 @@ impl TaskController for TaskExecutor {
 
     async fn agent_process_ownership(&self, session_id: &str) -> AgentProcessOwnership {
         self.agent_process_ownership(session_id).await
+    }
+
+    async fn running_session_count(&self) -> usize {
+        self.running_session_count().await
     }
 
     async fn reserve_resumed_task(
@@ -4865,7 +4877,9 @@ impl DefaultServerDependencies {
                         .iter()
                         .map(|(key, value)| (key.as_str(), value.as_str())),
                 )
-                .recordings_dir(config.recordings_dir.clone());
+                .recordings_dir(config.recordings_dir.clone())
+                // The estimate's warm / expiring boundary is the inbox's.
+                .reach_margin(config.inbox.selector.reach_margin);
             if !real_hosted {
                 builder = builder
                     .gap_samples(Arc::new(crate::cache_warmth::DatabaseGapSamples::new(
@@ -4878,14 +4892,31 @@ impl DefaultServerDependencies {
                         Some(Arc::clone(db.account_limit_changes())),
                     );
             }
+            // An account's auth mode: this server's own credential registry
+            // first, then the limit provider its account limits name, which
+            // on a hub covers the accounts a remote proxy host pushed (a
+            // remote-mode fleet session's serving account is one of those).
+            let mut auth_modes: Vec<Arc<dyn crate::cache_warmth::AccountAuthModes>> = Vec::new();
             if let Some(registry) = config.credential_registry.clone() {
-                builder = builder.auth_modes(Arc::new(
-                    crate::cache_warmth::RegistryAuthModes::new(registry),
-                ));
+                auth_modes.push(Arc::new(crate::cache_warmth::RegistryAuthModes::new(
+                    registry,
+                )));
+            }
+            if !real_hosted {
+                auth_modes.push(Arc::new(crate::cache_warmth::DatabaseAuthModes::new(
+                    Arc::clone(&db),
+                )));
+            }
+            if !auth_modes.is_empty() {
+                builder =
+                    builder.auth_modes(Arc::new(crate::cache_warmth::ChainedAuthModes(auth_modes)));
             }
             builder.build()
         };
         cache_warmth.watch_store(&session_store_trait);
+        // What each session waits on, for the inbox (Inbox Prioritization M4).
+        let inbox = crate::inbox::InboxTracker::new(config.inbox.clone());
+        inbox.watch_store(&session_store_trait);
         // Milestone AL19b: the passive agent-output collector records the
         // agents' limit messages from session output, on a device daemon
         // only (it has a device id to record them under) and never on the
@@ -4960,6 +4991,8 @@ impl DefaultServerDependencies {
             workspace_events: Default::default(),
             side_effects,
             cache_warmth,
+            inbox,
+            reconnect_window: Default::default(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
             manager_thinking_assistants: Arc::new(

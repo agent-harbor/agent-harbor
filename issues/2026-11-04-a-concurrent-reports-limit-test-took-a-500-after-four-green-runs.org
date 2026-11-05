@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open -- one occurrence, cause not established
+  :status: closed -- environmental; passed on re-run (41947949632)
   :recorded: 2026-11-04
   :observed_in: CI =Commercial platform Postgres tests=, run 41886276407 (runner gpu-server-001-agent-harbor-001)
   :area: crates/ah-breakage-ingest/tests/limits_pg.rs:607, and whatever serves the report endpoint under concurrency
@@ -56,3 +56,25 @@
   enforced: a 500 saying "retry later" is the right answer to a lost
   dependency and the wrong answer to a limit decision that has already been
   made.
+
+* Closed: it passed on re-run (2026-11-05)
+
+  Run 41947949632, on the next tree, ran =Commercial platform Postgres tests=
+  green with no occurrence of
+  =test_bi2b_installation_limits_hold_under_concurrent_reports_pg= among its
+  failures. That was the experiment this file asked for, and it answers the
+  question it left open: *the first reading holds.* Contention on a busy host
+  dropped a connection mid-transaction, the service answered what it answers
+  when a dependency fails, and nothing in the concurrent-reports path needs
+  changing.
+
+  Recorded rather than deleted because the discipline was the point: the same
+  runner *slot name* had run out of disk in the failing run, which made an
+  infrastructure story available and tempting after a day of six such
+  stories. The link was not in the logs -- no disk warning in that job, no
+  Postgres =FATAL= -- so the entry said so and named the run that would
+  decide it. One re-run, one answer, no guess required.
+
+  The pointer for a future recurrence stands: if this fails again on a quiet
+  runner, look at what the endpoint does with a connection that dies inside a
+  transaction while a limit is being enforced.

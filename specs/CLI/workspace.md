@@ -183,7 +183,11 @@ OPTIONS
                              report the vault credentials it still needs
                              (`ah credentials add --service <svc>
                              --credential <cred> --kind <kind>`); never fails
-                             on a missing credential. Repeatable; needs
+                             on a missing credential. A department preset
+                             (`finance-suite`, `marketing-suite`,
+                             `legal-suite`) or connector also enables its
+                             transitive `depends_on` Extensions, as on
+                             `ah <agent> --with`. Repeatable; needs
                              --template.
   --name <NAME>              Name for a newly created .ah-workspace (an
                              existing one is kept as is)
@@ -213,6 +217,51 @@ DESCRIPTION
   enabled practices and practice options, directory skeleton, roles with
   grants and spend envelopes, escalation chains, schedules, triggers and
   recommended --with connectors, with ${options.*} resolved to the defaults.
+```
+
+### ah workspace org-chart
+
+```text
+ah workspace org-chart [OPTIONS] [PATH]
+
+DESCRIPTION
+  Show the workspace's org-chart and heartbeats (Workspace-Templates.md →
+  "WebUI Org-Chart and Heartbeat View"), built from the workspace's merged
+  configuration: [[org.roles]] grouped by department, the people holding them
+  and the chat channels they are bound on, the escalation chain of every
+  request category (and the default chain), the persistent agents the
+  workspace declares (@coordinator, @spec-index, the Manager Agent), the
+  [schedules.<id>] and [triggers.<id>] heartbeats with their cadence, target
+  and owner role, and the spend circuit-breaker (ceilings, the
+  independent-reviewer count and who is paged).
+
+  The projection is deterministic and offline: it is the function the server
+  runs for `GET /api/v1/workspaces/{id}/org-chart`, over the configuration this
+  machine resolves (workspace file, DB workspace layer when this machine has one,
+  and the layers above). A newly initialized workspace therefore shows its
+  complete structure and declared cadences. No live data is read: the last-run
+  and next-run columns are "-", agent status is "status unknown", and a
+  circuit-breaker with configured ceilings reads "unobserved" (spend is not
+  read, so tripped or not is not known), never "armed". The server endpoint
+  reports run state from the scheduler where it has it.
+
+  A role's department comes from the applied template's manifest
+  (workspace_template.name), because [[org.roles]] has no department field. A
+  template that is recorded but not installed here is reported in a trailing
+  note and the roles are listed without departments.
+
+  A configuration the authority decisions would refuse (a dangling role, an
+  unknown mode, a schedule without a cron) is an error, not a partial chart.
+  Chat handles are never printed, only the channel names.
+
+OPTIONS
+  --json                     Print the projection as JSON: the camelCase
+                             WorkspaceOrgChartResponse document the REST
+                             endpoint answers (notes are text-only)
+
+ARGUMENTS
+  [PATH]                     Workspace path (default: the workspace of the
+                             current directory)
 ```
 
 ### ah workspace create

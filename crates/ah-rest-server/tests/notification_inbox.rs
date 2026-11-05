@@ -410,3 +410,258 @@ async fn notification_listing_filters() {
         "list without recipient must surface 400 in A.2",
     );
 }
+
+// ---------------------------------------------------------------------------
+// Inbox Prioritization M4: SessionCacheExpiring
+// ---------------------------------------------------------------------------
+//
+// The production dependencies and server boot as above, with
+// `inbox.notify-before` set. A session is driven by pushing the events a
+// recorder reports through the session store (a captured LLM request that
+// wrote a 150,000-token prefix on a 5-minute cache, then the agent parking
+// for the user). The only stand-in is the server's injectable clock, a
+// `ManualWarmthClock`, so the cache approaches its deadline without waiting
+// for it.
+
+mod cache_expiring {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use ah_domain_types::AgentSoftware;
+    use ah_local_db::DEFAULT_TENANT_ID;
+    use ah_notification_routing::{
+        ListNotificationsFilters, NotificationKind, NotificationKindMatcher, NotificationRecipient,
+    };
+    use ah_rest_api_contract::{
+        SessionEvent, SessionLlmRequestCapture, SessionLlmRequestEvent, TokenUsage,
+        TokenUsageSource,
+    };
+    use ah_rest_server::Server;
+    use ah_rest_server::cache_warmth::ManualWarmthClock;
+    use ah_rest_server::config::ServerConfig;
+    use ah_rest_server::dependencies::DefaultServerDependencies;
+    use ah_rest_server::inbox::InboxSettings;
+    use ah_rest_server::state::AppState;
+    use ah_rest_server::test_harness::rest_harness::RestHarness;
+    use chrono::{DateTime, Duration as ChronoDuration, Utc};
+
+    /// How long the notifier may take to act on a change.
+    const WAIT: Duration = Duration::from_secs(20);
+
+    fn millis(at: DateTime<Utc>) -> u64 {
+        u64::try_from(at.timestamp_millis()).expect("positive time")
+    }
+
+    /// A captured, session-tied Claude API request at `at` that wrote a
+    /// 150,000-token prefix with the API's 5-minute default.
+    fn captured_request(at: DateTime<Utc>) -> SessionEvent {
+        SessionEvent::LlmRequest(SessionLlmRequestEvent {
+            model: b"claude-sonnet-4-5".to_vec(),
+            message_count: 3,
+            response_summary: b"done".to_vec(),
+            has_tool_calls: false,
+            usage: Some(Arc::new(TokenUsage {
+                source: TokenUsageSource::ProxyResponse,
+                input_tokens: Some(20),
+                output_tokens: Some(400),
+                cache_read_input_tokens: Some(0),
+                cache_creation_input_tokens: Some(150_000),
+                ..TokenUsage::default()
+            })),
+            serving_credential_account: None,
+            is_session_tied: true,
+            timestamp: millis(at),
+            capture: Some(Arc::new(SessionLlmRequestCapture {
+                session_id: None,
+                task_id: None,
+                provider_host: Some(b"api.anthropic.com".to_vec()),
+                cache_observation: None,
+                exchange_id: None,
+            })),
+        })
+    }
+
+    struct Booted {
+        state: AppState,
+        clock: Arc<ManualWarmthClock>,
+        now: DateTime<Utc>,
+        addr: String,
+        _serve: tokio::task::JoinHandle<()>,
+    }
+
+    async fn boot(notify_before: Option<Duration>) -> Booted {
+        let inbox = InboxSettings {
+            notify_before,
+            ..InboxSettings::default()
+        };
+        let config = ServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            database_path: super::fresh_db_path(),
+            inbox,
+            ..ServerConfig::default()
+        };
+        let state =
+            DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
+        // The clock is installed before the server starts its tasks, so the
+        // notifier sleeps on it.
+        let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).expect("now");
+        let clock = Arc::new(ManualWarmthClock::new(now));
+        state.cache_warmth.use_clock(clock.clone());
+        let server = Server::with_state(config, state.clone()).await.expect("server");
+        let bound = server.bind().await.expect("bind");
+        let addr = bound.local_addr().to_string();
+        let serve = tokio::spawn(async move {
+            let _ = bound.serve().await;
+        });
+        Booted {
+            state,
+            clock,
+            now,
+            addr,
+            _serve: serve,
+        }
+    }
+
+    impl Booted {
+        /// A warm OpenCode session on the Claude API: the request at `at`,
+        /// the agent parked 5 s later.
+        async fn warm_session(&self, at: DateTime<Utc>) -> String {
+            let mut request = RestHarness::sample_task_request();
+            request.agents[0].agent.software = AgentSoftware::Opencode;
+            request.agents[0].model = "claude-sonnet-4-5".to_string();
+            let session_id = self
+                .state
+                .session_store
+                .create_session(&request)
+                .await
+                .expect("create session")
+                .into_iter()
+                .next()
+                .expect("one session");
+            for event in [
+                captured_request(at),
+                SessionEvent::session_awaiting_input(
+                    "claude-stop-hook",
+                    millis(at + ChronoDuration::seconds(5)),
+                ),
+            ] {
+                self.state
+                    .session_store
+                    .add_session_event(&session_id, event)
+                    .await
+                    .expect("store the event");
+            }
+            session_id
+        }
+
+        /// The `SessionCacheExpiring` notifications raised for `session_id`.
+        async fn notices(&self, session_id: &str) -> usize {
+            let store = self.state.notification_routes.clone().expect("notification store");
+            let filters = ListNotificationsFilters {
+                kind: Some(NotificationKindMatcher::AnyOf(vec![
+                    NotificationKind::SessionCacheExpiring,
+                ])),
+                limit: Some(100),
+                ..ListNotificationsFilters::default()
+            };
+            let recipient = NotificationRecipient::Role {
+                org_id: DEFAULT_TENANT_ID.to_string(),
+                role: "operator".to_string(),
+            };
+            store
+                .list_notifications(DEFAULT_TENANT_ID, &recipient, &filters)
+                .await
+                .expect("list notifications")
+                .into_iter()
+                .filter(|notification| notification.payload.extras["session_id"] == session_id)
+                .count()
+        }
+
+        /// Wait until `session_id` has a notice (the notifier works on its
+        /// own task; this waits for its effect, it times nothing).
+        async fn await_notice(&self, session_id: &str) {
+            tokio::time::timeout(WAIT, async {
+                while self.notices(session_id).await == 0 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("a SessionCacheExpiring notice for {session_id}"));
+        }
+
+        async fn inbox(&self) -> serde_json::Value {
+            reqwest::get(format!("http://{}/api/v1/inbox", self.addr))
+                .await
+                .expect("GET /api/v1/inbox")
+                .json()
+                .await
+                .expect("JSON")
+        }
+    }
+
+    /// With `inbox.notify-before` set, a boosted session approaching its
+    /// cache deadline produces exactly one `SessionCacheExpiring`.
+    ///
+    /// @tag inbox-prioritization
+    /// @tag rest
+    /// @spec specs/Inbox-Prioritization.md#notifications
+    #[tokio::test(flavor = "multi_thread")]
+    async fn e2e_rest_inbox_raises_session_cache_expiring() {
+        // The cache boost ends at the deadline (anchor + 300 s) minus the
+        // 60 s reach margin, anchor + 240 s; two minutes before that is
+        // anchor + 120 s.
+        let booted = boot(Some(Duration::from_secs(120))).await;
+        let first = booted.warm_session(booted.now).await;
+        booted.state.cache_warmth.settled().await;
+        assert_eq!(booted.notices(&first).await, 0, "not yet due at the anchor");
+
+        booted.clock.set(booted.now + ChronoDuration::seconds(121));
+        booted.await_notice(&first).await;
+
+        // A later pass of the notifier (proven by a second session's notice,
+        // raised after it) raises nothing more for the first.
+        booted.clock.set(booted.now + ChronoDuration::seconds(150));
+        let second = booted.warm_session(booted.now + ChronoDuration::seconds(10)).await;
+        booted.await_notice(&second).await;
+        assert_eq!(
+            booted.notices(&first).await,
+            1,
+            "exactly one notice for the first session"
+        );
+        assert_eq!(booted.notices(&second).await, 1);
+    }
+
+    /// The same session with `inbox.notify-before` off (the default): it is
+    /// boosted in the inbox past the point a notice would be due, and none
+    /// is raised.
+    ///
+    /// @tag inbox-prioritization
+    /// @tag rest
+    /// @spec specs/Inbox-Prioritization.md#notifications
+    #[tokio::test(flavor = "multi_thread")]
+    async fn e2e_rest_inbox_raises_no_session_cache_expiring_when_off() {
+        let booted = boot(None).await;
+        let session = booted.warm_session(booted.now).await;
+        booted.clock.set(booted.now + ChronoDuration::seconds(121));
+        booted.state.cache_warmth.settled().await;
+        let inbox = booted.inbox().await;
+        let item = inbox["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .find(|item| item["session"]["id"] == session.as_str())
+            .cloned()
+            .expect("the session waits");
+        assert!(
+            item["boost"]["reasons"]
+                .as_array()
+                .is_some_and(|reasons| reasons.iter().any(|r| r == "cache_warm")),
+            "vacuity: the session is cache-boosted when a notice would be due: {item}"
+        );
+        assert_eq!(
+            booted.notices(&session).await,
+            0,
+            "notify-before off: no notice"
+        );
+    }
+}

@@ -55,6 +55,7 @@ pub mod gitlab_oauth;
 pub mod health;
 pub mod hosted_platform;
 pub mod inbound_email;
+pub mod inbox;
 pub mod irc_oauth;
 pub mod linear_oauth;
 pub mod login;
@@ -112,5 +113,7 @@ pub mod whatsapp_oauth;
 /// Graph-Workflows GW4 — durable workflow-graph runs: admission, the
 /// controller's committed steps and the progress driver's run pass.
 pub mod workflow_runs;
+pub mod workspace_org_chart;
+pub mod workspace_templates;
 pub mod workspaces;
 pub mod zulip_oauth;
