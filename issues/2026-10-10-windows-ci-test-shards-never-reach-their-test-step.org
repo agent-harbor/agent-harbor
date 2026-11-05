@@ -1220,3 +1220,41 @@
 
     The measurements for all four are in this file. What should not happen is
     another month of reading these cancellations as test failures.
+
+*** The tool store is the biggest prize, and unlike the cargo cache it can bootstrap
+
+    Run 42051550984 added a fact worth more than its own failure. The dev
+    environment provisions third-party archives into
+    =C:\Users\runner\AppData\Local\repro\store\tool-store= on *every*
+    run, because the runners are ephemeral -- and in that run GitHub answered
+    one of those downloads with a 504, so the gate failed at 13.2 minutes
+    having compiled nothing. See the fourteenth entry of
+    [[file:2026-11-04-gpu-server-001-took-two-required-gates-down-mid-run.org]].
+
+    So the 45.6-minute dev environment is not only slow, it is a chain of
+    network fetches, each one able to fail the gate on its own. Two separate
+    costs, one cause.
+
+    *Caching that store is the strongest remedy available here*, and it has a
+    property the cargo cache lacks. =actions/cache='s post-step is skipped when
+    a job is *cancelled*, which is why the cargo cache can never fill -- every
+    Windows shard so far has been cancelled at the cap. It is *not* skipped
+    when a job merely *fails*: darwin's post-steps ran to =success= on a failed
+    job in run 41980483455. A tool-store cache saved by the dev-environment
+    step would therefore populate on the very first run that gets past it,
+    cancelled or not, and every run after would skip both the download and
+    much of the provisioning.
+
+    That plausibly turns 45.6 minutes into a few, which is far more than the 33
+    this file reclaimed from Playwright, and it removes the 504 class of
+    failure entirely.
+
+    *Not attempted here.* The dev environment is the step every other step
+    depends on, this workspace cannot run or even compile anything Windows, and
+    a stale or partial tool store would fail in ways much harder to read than
+    a clean cold start -- the same argument that kept =repro.nim='s browser
+    path and the Linux I/O signal out of this campaign's commits. The key would
+    need to cover the repro pin and =config/windows-pins.json=, and whoever
+    owns the Windows dev environment can judge whether the store is safe to
+    restore wholesale. The measurement justifying it is here; the change is
+    theirs.
