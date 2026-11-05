@@ -917,8 +917,21 @@ async fn session_timeout_kills_and_reports_timed_out() {
     let workspace = tempfile::TempDir::new().expect("workspace");
     let sandbox = isolated_sandbox(workspace.path(), &[]);
     let started = Instant::now();
+    // The deadline has to outlast the sandbox's own startup, not just the
+    // command's. `echo before` takes microseconds, but bringing up the
+    // namespaces and mounts around it does not, and the budget is measured
+    // from before that work: on a cold runner 2 s expired during setup, the
+    // echo never ran, and the last check -- that output from before the
+    // deadline is kept -- saw an empty stdout and failed (run 41802581961,
+    // `elapsed=3.09s`, `timed_out=true`, stdout empty).
+    //
+    // 10 s: five times the startup that overran 2 s, a sixtieth of the
+    // `sleep 600` it has to interrupt, and it leaves the `elapsed < 30 s`
+    // check below ~19 s of headroom rather than the ~14 s a larger figure
+    // would. Every assertion still means what it did: the run times out,
+    // it is not a success, and the kill is prompt.
     let output = sandbox
-        .run(&sh("echo before; sleep 600"), Some(Duration::from_secs(2)))
+        .run(&sh("echo before; sleep 600"), Some(Duration::from_secs(10)))
         .await
         .expect("run with deadline");
     let elapsed = started.elapsed();

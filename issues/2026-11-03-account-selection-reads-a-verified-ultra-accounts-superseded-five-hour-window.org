@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (routed to the credential-acquisition and account-selection campaign; proposed text in specs/Credentials-Management.md, "Proposed by account-limits AL48")
+  :status: open (to be fixed by account-limits AL52, rule AL48-SEL in specs/Credentials-Management.md; operator decision 2026-11-04)
   :recorded: 2026-11-03
   :observed_in: agent-harbor @ fadea0ad592 (code read, not a measured run)
   :area: crates/ah-credentials/src/selection.rs (five_hour_risk_score, the 5-hour admission inputs), crates/ah-credentials/src/claude_rotation.rs (pick_claude_account, RotationReadings::five_hour_used_percent), the LimitSnapshotSource readers of account_limit_windows
@@ -71,6 +71,6 @@
 
 * Related
 
-  - =milestones/2026-10-21-Account-Limits-Dashboard.milestones.org= AL48 (and AL38, =ah accounts rotate=).
+  - =milestones/2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org= AL48 and AL52 (the fix, planned), and =milestones/2026-10-21-Account-Limits-Dashboard.milestones.org= AL38 (=ah accounts rotate=).
   - =specs/Credentials-Management.md= § Multi-Account Selection Policy, § Five-hour admission.
   - =specs/Account-Limits-Dashboard.md= Open Question 25.

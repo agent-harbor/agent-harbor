@@ -2,8 +2,10 @@
 
 # Account Limits Dashboard
 
-> **Status:** ☐ Planned. Milestones AL1-AL48 in
-> [2026-10-21-Account-Limits-Dashboard.milestones.org](../milestones/2026-10-21-Account-Limits-Dashboard.milestones.org).
+> **Status:** ☐ Planned. Milestones AL1-AL38 in
+> [2026-10-21-Account-Limits-Dashboard.milestones.org](../milestones/2026-10-21-Account-Limits-Dashboard.milestones.org)
+> and AL39-AL52 in
+> [2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org](../milestones/2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org).
 > Goals are `[status:proposed]` until the developer confirms them. The
 > current state of the code is described in [Current state](#current-state),
 > verified against `agents` @ `c7326da697` on 2026-10-21, and re-checked
@@ -108,18 +110,21 @@ wait-out, which today read the merged snapshot.
 | Fallback chain, refresh record and live WebUI refresh   | ⚠     | AL26 (AL-FALLBACK-TELEMETRY) implemented: an active refresh (a stale turn or an operator's) passes a failed path (transport, throttle, drift) on to the next, in the order usage API, browser page, agent screen, probe (`active_paths`), under every path's own standing, pacing, per-host cap and the probe's bounds; each turn that called a path is recorded in memory as the account's `last_refresh` and `last_fallback` (REST, the SSE `snapshot` and `refresh_recorded`, the view model and the card's line); a fallback the primary's failure caused is handed to `SchedulerBreakage::observe_fallback_taken`, which builds nothing while `REPORT_FALLBACK_TAKEN` is off (no report class); the WebUI marks every refresh live from `refresh_started` and `refresh_finished` and never POSTs one on its own; the long-running proxy's prepared sessions report breakage over the outbox route. The just-recipe leg and the NEEDS-LIVE step remain.                                                                                                                                                          |
 | Banked resets (Codex count, Claude availability)        | ⚠     | AL27 (AL-RESET-CREDITS) implemented: the bankable resets of an account, read passively from the usage bodies the proxy and the provider-API collectors already see (Codex `rate_limit_reset_credits.available_count`; Claude `juniper_tide` / `cedar_ember`, unconfirmed U), stored as the `credits` / `reset_credits` row, served as `reset_credits` (REST, SSE), the CLI OTHER note and the WebUI card and view-model field `bankableResets`. No request is added; no claim, list or reserve opt-in is ever sent. See [Banked resets](#banked-resets).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | Dense table and the 5h underutilization sort            | ⚠     | AL28 (AL-WEBUI-SORT with AL-WEBUI-DENSE) implemented: `ah_account_limits::pacing` (the score, the ideal-burn marker, the nearest reset; shared vectors with the view model), `pacing` and `created_at_ms` on every REST account (OpenAPI regenerated), the WebUI sort control (default 5h underutilization; nearest reset, alphabetical, account age, availability, provider; kept in `localStorage`) and the dense one-row-per-account table with bars, markers, compact resets, the bankable column, liveness and a single-open accordion; its unit, component and REST tests pass. The `just` recipe leg and the visual check have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| WebUI polish, the ETA to a limit, "Refresh all" per row | ⚠     | AL44 (AL-WEBUI-POLISH, operator request 2026-10-30) implemented: `ah_account_limits::limit_eta` / `limit_etas` beside `pacing`, served as `limit_eta`; the WebUI's provider icons, the "Resets" column, no percentages beside the bars, the ETA under each bar, friendly local times and the table restyle; an accepted manual refresh waits for the per-host cap instead of ending `host_cap`, the merge rule's idle instance lets an idle reading replace a rolled-over row, and every account "Refresh all" does not refresh says why in its row. The addendum of 2026-11-02 makes the dense table the one adaptive layout of every data state ([One adaptive layout](#one-adaptive-layout-operator-principle-2026-11-02)). Open: the element the operator questioned (Open Question 23) and the NEEDS-LIVE checks                                                                                                                                                                                                                                                                                                |
+| WebUI polish, the ETA to a limit, "Refresh all" per row | ⚠     | AL44 (AL-WEBUI-POLISH, operator request 2026-10-30) implemented: `ah_account_limits::limit_eta` / `limit_etas` beside `pacing`, served as `limit_eta`; the WebUI's provider icons, the "Resets" column, no percentages beside the bars, the ETA under each bar, friendly local times and the table restyle; an accepted manual refresh waits for the per-host cap instead of ending `host_cap`, the merge rule's idle instance lets an idle reading replace a rolled-over row, and every account "Refresh all" does not refresh says why in its row. The addendum of 2026-11-02 makes the dense table the one adaptive layout of every data state ([One adaptive layout](#one-adaptive-layout-operator-principle-2026-11-02)). Open: the NEEDS-LIVE checks (the element the operator questioned is decided, Open Question 23, and changed by AL51)                                                                                                                                                                                                                                                                   |
 | Electron menu entry and notifications                   | ⚠     | AL21 implemented: "Account limits" in the application menu and the Tier-1 tray (`agent-harbor://account-limits`), and optional notifications for pinned accounts (`gui.accountLimitsNotifications`, `gui.pinnedAccounts`, off by default) from the SSE stream, debounced; its unit and Electron tests pass. The live check has not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | Hub view completeness (facts, roster, device status)    | ⚠     | AL39 implemented (operator decision 2026-10-30): the batch's `facts`, `roster` and `device_status` and the acknowledgement's `accepted` (`hub_partial` against an older hub), executor facts, push on every local write (debounced 250 ms), the hub's tables (migration `20261031000100_account_limit_hub_view`), its roster-union listing and `device_id` on device-local fields, `device_status_updated`. The `just` recipe leg and the live steps have not run yet. See [Push: every collection point to the hub](#push-every-collection-point-to-the-hub)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | Hub-view reader, daemon relay and the local fallback    | ⚠     | AL40 implemented: `crates/ah-account-limits-hub` (`HubViewReader` with `list`, `account`, `history` and `events`, the `LocalCopy` trait, answers that are `Viewed` values and so always carry their `view`, the per-hub outage state with a background re-probe 1 s doubling to 30 s, `hub-timeout` per request, 45 s of stream silence as a timeout, the 8 MiB answer bound, `own_device` past `fallback-max-age`); the device daemon's relay of the four read routes (`ah_rest_server::account_limits::relay`: its own catalog credential, the typed query re-encoded, `?view=local` kept local, one upstream stream per distinct query fanned out, its own refresh and sync events merged in); the `view` object on the list, the one-account and history answers and the `snapshot`, and the `view` and `refresh_pushed` events; a hub marks its own answers `{origin: hub, as_of_ms}`; `credentials.account-limits.hub-timeout` and `fallback-max-age`. The just-recipe leg and the NEEDS-LIVE steps are pending. See [As implemented (AL40)](#as-implemented-al40)                                             |
 | WebUI and Electron on the hub view                      | ⚠     | AL41 implemented: the view model's `toViewLine` (a quiet line for `hub` and `local_only`, a warning banner for `local_fallback` and `local` naming the hub and the copy's time), `applyView`, `applyDeviceStatus` (the named accounts re-read) and `applyRefreshPushed`; the page's `role="status"` view region, the AL16 line only while this device's push fails, refresh lines naming the device, a Refresh outcome that waits for `refresh_pushed`; the Electron notifier treating the snapshot after an origin change, and a reconnected stream's first, as a baseline. See [As implemented (AL41)](#as-implemented-al41). The `just` legs and the live steps have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | CLI `ah account-limits` on the hub view                 | ⚠     | AL42 implemented: `ah account-limits` and `ah credentials status` read the hub through `HubViewReader` (`ah_cli::credentials::hub_view`: the `--hub`, `--local`, `--no-fallback` and `--hub-timeout` options, the CLI's local copy over a running daemon's `?view=local` routes or the database read-only, the view line, exit statuses 0 to 4), `ah account-limits`'s dense table in the WebUI's columns and orders (`credentials::dense_table`), `--watch` over the reader's stream; [As implemented (AL42)](#as-implemented-al42). Its tests pass; the `just` recipe leg and the live check have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | TUI limits page                                         | ⚠     | AL43 implemented: the page `ah_tui::account_limits` (Model, ViewModel, View) reachable from the "Limits" header button and `keys:open-account-limits` (`F7`), its `AccountLimitsApi` over the hub-view reader `ah account-limits` uses (`HubAccountLimitsApi`, `hub_view::display_reader`), the stream applied in place, the WebUI dense table with the rules shared through `ah_account_limits_hub::dense`, the view line, the sort kept in `tui-state.toml`; [As implemented (AL43)](#as-implemented-al43). Its tests pass; the `just` recipe leg and the live check have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| Depleted groups and the by-provider order               | ⚠     | AL45 (operator request 2026-11-02) implemented: within the depleted accounts, weekly-depleted first by the weekly reset (none last), then 5h-depleted by the 5-hour reset, in the default order; by provider, each provider's weekly-depleted, then 5h-depleted, then the rest by weekly remaining share descending (`ah_account_limits::depletion_key`, `depleted_order`, `provider_member_order`; `dense::sort_accounts` for the CLI, the TUI and REST `sort=provider`; the WebUI view model; shared `order_vectors.json`). See [Pacing and the underutilization score](#pacing-and-the-underutilization-score). The `just` legs and the live check have not run yet; the manager's reading of the request awaits the operator (Open Question 24)                                                                                                                                                                                                                                                                                                                                                                  |
+| Depleted groups and the by-provider order               | ⚠     | AL45 (operator request 2026-11-02) implemented: within the depleted accounts, weekly-depleted first by the weekly reset (none last), then 5h-depleted by the 5-hour reset, in the default order; by provider, each provider's weekly-depleted, then 5h-depleted, then the rest by weekly remaining share descending (`ah_account_limits::depletion_key`, `depleted_order`, `provider_member_order`; `dense::sort_accounts` for the CLI, the TUI and REST `sort=provider`; the WebUI view model; shared `order_vectors.json`). See [Pacing and the underutilization score](#pacing-and-the-underutilization-score). The `just` legs and the live check have not run yet; the operator confirmed the manager's reading on 2026-11-04 (Open Question 24)                                                                                                                                                                                                                                                                                                                                                                |
 | Electron deep link and top-bar entry                    | ⚠     | AL46 implemented: `agent-harbor://account-limits` opens the dashboard whether the app is running or not (a launch link waits for the first WebUI page instead of being replaced by it, `electron-app/src/main/deep-link-navigation.ts`), on the launch command line, a second instance's argv and macOS `open-url`; the tasks view's top bar has a data-driven "Portal" group holding "Account limits". See [As implemented (AL46)](#as-implemented-al46). Its unit and Electron tests pass; the live check has not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| Every portal page from the home screen                  | ⚠     | AL47 implemented (operator request 2026-11-02; app-wide navigation done in this campaign, open to reassignment): the tasks view's top bar has a "Portal pages" menu listing every portal page the portal sidebar shows for the deployment, derived from the one nav registry; see [WebUI-PRD.md § Portal navigation from the home screen](WebUI-PRD.md#portal-navigation-from-the-home-screen). Its unit and Playwright tests pass; the live check has not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| Every portal page from the home screen                  | ⚠     | AL47 implemented (operator request 2026-11-02; app-wide navigation done in this campaign, which keeps it by the operator's decision of 2026-11-04): the tasks view's top bar has a "Portal pages" menu listing every portal page the portal sidebar shows for the deployment, derived from the one nav registry; see [WebUI-PRD.md § Portal navigation from the home screen](WebUI-PRD.md#portal-navigation-from-the-home-screen). Its unit and Playwright tests pass; the live check has not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | Accounts with no 5-hour limit                           | ⚠     | AL48 (operator 2026-11-03, from the Anthropic announcement of 2026-10-30) implemented: the 5-hour-limit marker rows (`ah_account_limits::five_hour_limit`), signal (a) in the usage-body parser and signal (b) in the claude.ai DOM capture, the served `five_hour_limit` and `plan` (REST, SSE), the weekly-only binding in `pacing_with`, `limit_etas_with` and `depletion_key_with` with shared vectors, and the "No 5h cap" cell on the WebUI, the TUI and the CLI. NEEDS-LIVE and Open Question 25 pending; see [Accounts with no 5-hour limit](#accounts-with-no-5-hour-limit-al48-operator-2026-11-03).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | Hub named by several addresses                          | ⚠     | AL49 implemented (the manager's promise to Self-Hosted-Fleet §3.10's author, 2026-11-03): the hub-view reader, the daemon's relay, the CLI and the TUI read a hub whose `[servers.<name>]` entry carries `fallback_urls` through the `ah-config-types` resolver (`ah_account_limits_hub::HubAddresses`, `RestHubTransport`), under each read's `hub-timeout`; the AL16 sync worker pushes and pulls the same way; `RestClient::get_response_via` and `send_with_headers_via` confine every request to the entry's validated origins; `view.reason` gains `all_addresses_unreachable` and `all_addresses_timeout` (§ As implemented (AL49)). The `just` recipe legs and the live check have not run.                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Usage JSON with only `limits[]`                         | ⚠     | AL50 (operator 2026-11-04) implemented: the Anthropic body variant `v2` and the page variant `claude_json_v2` read a body with neither `five_hour` nor `seven_day` through `limits[]`; an empty `limits[]` is "no subscription windows" (run `ok`, no row, the CLI says so), an unknown `kind` is skipped, and `anthropic_five_hour_verdict` reads absent only from the weekly window `seven_day` yielded. The breakage registry lists the two variant ids (appended with AL50). **U** until its live capture.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| A rolled-over window shows its reset time only          | ☐      | AL51 (Open Question 23, Option B, operator 2026-11-04), planned: "reset at HH:MM" with no share and no bar on the WebUI, the TUI and `ah credentials status`; the availability and the orders keep the presumed 0.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| Selection reads an absent 5-hour limit (AL48-SEL)       | ☐      | AL52 (operator 2026-11-04), planned: rule AL48-SEL in `ah-credentials` selection and `ah accounts rotate`; its decision table awaits the operator.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 
 ## Goals `[status:proposed]`
 
@@ -221,6 +226,12 @@ Their fixtures change, because they set `telemetry.rate_limits` directly
 (`crates/ah-credentials/src/selection.rs` test module, about lines
 1131-1243). AL9 rewrites those fixtures to seed per-window values through
 `LimitSnapshotSource`, and keeps every expected score and weight.
+
+**Exception (operator, 2026-11-04): AL48-SEL.** The operator decided that
+this campaign implements the AL48 selection note as milestone AL52: rule
+AL48-SEL of [Credentials-Management.md § AL48-SEL](Credentials-Management.md#al48-sel-account-selection-reads-an-absent-5-hour-limit-account-limits-al52)
+(planned). It changes what selection reads for an account whose 5-hour
+limit is `absent`, and nothing else; the rest of this non-goal stands.
 
 Reading a window's unused share from its `used_percent` when it reports no
 counts is an input, not a change of policy. The selection formulas and
@@ -948,7 +959,27 @@ never stored:
   windows) replaces the rolled-over row under the merge rule's _idle_
   instance ([Merge rule](#multi-device-synchronization)), so the row is
   fresh at 0 % rather than presumed. Whether the dashboard should show the
-  presumed 0 at all is Open Question 23.
+  presumed 0 at all was Open Question 23.
+
+  **Decided (operator, 2026-11-04), Option B of Open Question 23.** The
+  presumed 0 stays only where it decides something: the availability rule
+  ([Availability](#availability)), the 5h underutilization score and the
+  AL28 and AL45 orders. It is no longer shown.
+
+  ☐ **Planned (AL51): a rolled-over window shows its reset time only.** On
+  the WebUI, the TUI (and `ah account-limits`, which shares
+  `dense::bar_of`) and `ah credentials status`, the window's cell reads
+  "reset at 14:05" (the friendly clock time of
+  [WebUI dashboard](#webui-dashboard), "Times") and nothing else: no share,
+  no bar or dashed empty bar, no ideal-burn marker, no ETA, and no
+  "0% (presumed)" (`percentLabel` in `account-limits-vm.ts`). Its accessible
+  name and hover read "5h limit reset at 14:05; not read since". The row
+  detail keeps "reset 14:05 — not observed since" without a share. The wire
+  does not change: REST and `--json` still serve the window with
+  `used_percent` 0 and `status` `unknown`, so every client orders and
+  answers "available now?" alike. Until AL51 lands, the surfaces show the
+  presumed 0 as described in the surface sections below.
+
 - **fresh**: neither of the above, and
   `now - observed_at <= freshness_budget(row)`.
 - **stale**: neither of the above, and older than that budget. The values
@@ -1057,7 +1088,7 @@ nearest_reset_at_ms}`. JSON has no infinity, so a depleted account's score is `n
 
 **Order.** `paced` by score ascending, then `unknown`, then `depleted`. The depleted accounts are
 ordered by their **depleted group** (milestone AL45, operator request 2026-11-02, as the manager
-read it; pending the operator's confirmation, [Open Question 24](#open-questions)):
+read it; confirmed by the operator on 2026-11-04, [Open Question 24](#open-questions)):
 
 1. **weekly-depleted** accounts first: the account-wide `weekly` window is depleted (`limited`, or at
    least 100 % used), whatever the 5-hour window reads. They are ordered by the weekly window's
@@ -1090,7 +1121,7 @@ window's start is not known.
   and goes last.
 - **Soonest available** (AL5, [Availability](#availability)), as before.
 - **By provider** (AL5; the order within a provider is AL45's, operator request 2026-11-02, as the
-  manager read it, pending [Open Question 24](#open-questions)): the accounts are grouped by limit
+  manager read it, confirmed 2026-11-04, [Open Question 24](#open-questions)): the accounts are grouped by limit
   provider, and within a provider they are listed in three tiers:
   1. the weekly-depleted accounts, by the weekly reset, soonest first, no stated reset last;
   2. the 5h-depleted accounts, by the 5-hour reset, soonest first, no stated reset last (the two
@@ -1124,7 +1155,7 @@ default and by-provider orders and are checked by the tests of both. The served 
 unchanged: the depleted group is evaluated where the order is, never stored. The request
 described a base ordering ("provider, weekly-depleted, 5h-depleted, weekly-remaining desc") that
 no spec, milestone or surface had written down; how it is applied here is the manager's reading,
-pending the operator's confirmation ([Open Question 24](#open-questions)): the default order stays
+which the operator confirmed on 2026-11-04 ([Open Question 24](#open-questions)): the default order stays
 the 5h underutilization score, whose depleted tail takes the two depleted groups so that every
 surface's default view shows the new level, and "by provider" takes the stated tiers within a
 provider. The 5h-depleted tier's order by the 5-hour reset is the manager's reading too; the
@@ -1283,6 +1314,23 @@ another `severity` or `is_active`, or add a member no fixture shows. [Open Quest
 asks for it, and the rule above is the only one this version applies (**U**). No field name or
 value beyond those the fixtures show is read. A body of a shape the rule does not know yields no
 verdict, and its windows are recorded as before.
+
+⚠ **A body with only `limits[]` (AL50, implemented; U).** AL50 reads a body that has neither `five_hour`
+nor `seven_day` through its `limits[]` ([Provider sources](#provider-sources), "The usage JSON
+with only `limits[]`"). The rule above applies to such a body unchanged, and it is consistent:
+
+- a `session` entry is 5-hour evidence, so the body reads **present**;
+- without a `session` entry it yields **no verdict**, never absent, because the absent case needs
+  `seven_day` to yield the weekly window, and such a body has no `seven_day`. A `weekly` entry
+  of `limits[]` is a weekly window, but it is not `seven_day`;
+- an empty `limits[]` yields no verdict and no window.
+
+So a limits-only body can flip an `absent` state back (step 3: a body's 5-hour reading) and can
+never make one. Before AL50 the code checked for any account-wide weekly window rather than
+`seven_day`'s (`anthropic_five_hour_verdict`), which would have read such a body absent once
+`weekly` entries map; AL50 narrowed the check to the stated rule (the absent case needs the
+account-wide weekly window labelled `seven_day`), and `test_al50_a_limits_only_body_never_reads_absent`
+fails on the old check.
 
 (b) **The claude.ai Settings > Usage page** (marker scope `five_hour_limit/page`): the page's
 "Current session" bar. The browser collector reads the page's DOM meters only when the in-page
@@ -1493,6 +1541,15 @@ treat an absent limit correctly:
 A superseded 5-hour row must not be read as a remaining 5-hour share, and an absent limit is not
 a 0 % (fully free) or 100 % (exhausted) window. The `five_hour_risk` term and the 5-hour admission
 stage do not apply to an absent window, and the weekly terms bind alone.
+
+☐ **Implemented by AL52 (operator, 2026-11-04; planned).** The operator decided that this
+campaign implements the note, as rule **AL48-SEL**
+([Credentials-Management.md § AL48-SEL](Credentials-Management.md#al48-sel-account-selection-reads-an-absent-5-hour-limit-account-limits-al52)),
+under the conditions agreed with the credential-acquisition campaign: a separately labelled rule,
+independent of and ahead of the pending OD-5 and OD-10; the entitlement stage and the
+banked-reset supply rules first, so an `absent` state never re-admits an account they exclude;
+and its open choices in a decision table of its own, proposed for the operator. The rest of the
+paragraph below describes the state before AL52.
 
 That policy belongs to the credential-acquisition and account-selection campaign. The proposed
 text is appended to [Credentials-Management.md § Multi-Account Selection Policy](Credentials-Management.md#multi-account-selection-policy),
@@ -2279,6 +2336,14 @@ As built (AL13):
   organization list) that answers JSON without the member the plan takes
   from it answers `unknown_variant` (drift, no window), never the DOM
   fallback.
+- ⚠ **The limits-only JSON (AL50, implemented; U).** The in-page usage JSON's
+  normalized read is `limits[]` (seen live on 2026-10-27), so a capture
+  whose JSON has neither `five_hour` nor `seven_day` is read through it by
+  a page variant of its own, `claude_json_v2`, which delegates to the body
+  variant `v2` ([Provider sources](#provider-sources), "The usage JSON with
+  only `limits[]`"). An empty `limits[]` is a successful read with no
+  window, never the DOM fallback and never drift. **U** until AL50's live
+  capture of member names and kinds.
 - **The 5-hour-limit signal (AL48).** A claude.ai capture also yields the
   account's 5-hour-limit marker, when it carries a verdict
   ([Accounts with no 5-hour limit](#accounts-with-no-5-hour-limit-al48-operator-2026-11-03)).
@@ -2320,6 +2385,57 @@ identifiers.
 | `openai-api` (Codex or OpenCode with an API key)                              | `x-ratelimit-*` (**C**, OpenAI docs; `third-party/continue/core/llm/utils/retry.ts`)                                                                                                                              | none                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | none                                                                                                                                                                                                                                                                                                                                | `per_minute/*`                                                                                                                                                                                                |
 | `qwen` (Qwen OAuth)                                                           | none; only a 429 "free allocated quota exceeded" (**U**)                                                                                                                                                          | none                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | none                                                                                                                                                                                                                                                                                                                                | `daily` from faults only                                                                                                                                                                                      |
 | Amp; cloud agents (`CloudCodex`, `CloudCopilot`, `CloudCursor`, `CloudJules`) | unknown                                                                                                                                                                                                           | unknown                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | unknown                                                                                                                                                                                                                                                                                                                             | not collected in this initiative; listed as "no limit source"                                                                                                                                                 |
+
+⚠ **The usage JSON with only `limits[]` (AL50, implemented; operator decision
+2026-11-04, U).** The Anthropic usage layout above is recognised as body
+variant `v1` of `anthropic.oauth_usage` (page variant `claude_json_v1`) when
+the body has `five_hour` or `seven_day`. Body variant `v2` is recognised by
+an object with neither member and a `limits` array, for `/api/oauth/usage`
+(the proxy's body recorder and the provider-API collector) and, through page
+variant `claude_json_v2`, for the claude.ai in-page JSON:
+
+- `kind` `session` is the account-wide `rolling_5h` window, `weekly` the
+  account-wide `weekly` window, and `weekly_scoped` the window
+  `weekly/<model display name>` (the existing rule for
+  `scope.model.display_name`; an entry without one is skipped);
+- `percent` is the used share on the 0-100 scale, and `resets_at` is an ISO
+  8601 string or `null` (no reset). `group`, `severity`, `is_active` and
+  other members are not read;
+- an entry of an unknown `kind` is skipped, not drift;
+- an empty `limits[]`, or one that yields no window after skipping, is "no
+  subscription windows": a successful read that records no row and no
+  marker, with the run `ok` and its outcome saying so. The account's
+  earlier rows stay, as for any reading without a window;
+- a known entry of the wrong shape is drift naming its field
+  (`limits[].percent` missing, not a number or outside 0-100;
+  `limits[].resets_at` neither a string nor `null`), and so is a second
+  account-wide `session` or `weekly` entry: two values for one window would
+  be a guessed reading (AL-AREQ9);
+- the 5-hour verdict follows signal (a) as stated
+  ([Accounts with no 5-hour limit](#accounts-with-no-5-hour-limit-al48-operator-2026-11-03)):
+  present with a `session` entry, else none.
+
+The layout is **U** until AL50's NEEDS-LIVE capture (member names and kinds
+only) confirms it.
+
+_As implemented (AL50)._ Where the text above left a choice open:
+
+- a `v2` window's `label` is its `kind` (`session`, `weekly`) or, for a
+  scoped entry, `seven_day_<scope>` as in `v1`; a second `weekly_scoped`
+  entry of a model already read is skipped, as in `v1` (only a second
+  account-wide `session` or `weekly` entry is drift);
+- the duplicate is drift of class `out_of_range` at `limits[].kind`; a
+  `resets_at` that is a string but not RFC 3339 is `type_mismatch`
+  (unparseable) at `limits[].resets_at`; an entry with no `kind` is skipped
+  as an unknown one;
+- `v2` reads no `extra_usage` (only `limits[]`); the optional members
+  `cedar_ember` and `juniper_tide` are read beside it as for `v1`;
+- the CLI's refresh line says "no subscription windows" for any successful
+  refresh that recorded no window;
+- the breakage registry (`ah_breakage_report::registry`, owned by the
+  Breakage Ingestion API) lists `v2` and `claude_json_v2`, appended with
+  AL50 (operator approval, 2026-11-04), so a drift of either is reported
+  like any other.
 
 None of the usage endpoints is an inference call, so polling them costs no
 tokens. Whether the providers count usage-endpoint calls against any rate
@@ -4277,7 +4393,12 @@ left a choice open, it was made so:
   deadline and only catches a transport that does not keep it. The cap and the
   re-probe interval are the resolver's defaults; no account-limits code sets
   them, so the operator's answers to OQ-SF1 and OQ-SF2 change `ah-config-types`
-  alone.
+  alone. **Decided (operator, 2026-11-04):** OQ-SF1 60 s and OQ-SF2 1000 ms,
+  applied to connection establishment only
+  ([Self-Hosted-Fleet.md §3.10](Self-Hosted-Fleet.md#oq-sf1)). Both are the
+  defaults AL49 already takes, and the connect-only reading is the one
+  described here, so nothing changes. The cap applies to multi-address
+  entries only (see "Known limits" below).
 - **What moves on.** A transport failure (connection refused, connect
   timeout, TLS, a connection broken before the answer) and a `421` move on to
   the next address. An attempt that runs into the deadline ends the walk
@@ -4366,8 +4487,12 @@ left a choice open, it was made so:
     sooner in that case, but it fails every request a healthy hub answers
     more slowly than the cap, on every address, which turns a slow hub into an
     outage and a slow batch acknowledgement into `unreachable`. This is input
-    for OQ-SF2. A single-address entry keeps the connect bound it had before
-    AL49 (5 s, within the deadline).
+    for OQ-SF2, which the operator decided on 2026-11-04 as the cap on
+    connection establishment only. A single-address entry keeps the connect
+    bound it had before AL49 (5 s, within the deadline). Self-Hosted-Fleet
+    §3.10 scopes the cap to multi-address entries. Decided (operator,
+    2026-11-04): a single-address entry keeps its 5 s connect timeout, which
+    is what AL49 built, so no code changes.
   - A stored `ah login` session is renewed at the server it was issued by,
     the entry's `url`. While `url` is down, an expired session cannot be
     renewed and the reader reports `refused`. The catalog entry's API key,
@@ -5026,7 +5151,7 @@ Both verbs call one entry point (`ah_cli::credentials::status::run_status`), whi
 `ah_cli::credentials::hub_view`: the hub implementation of the seam AL34 kept, over
 `HubViewReader` with the process's own catalog credential. `ah account-limits` renders the dense
 table (`ah_cli::credentials::dense_table`); `ah credentials status` keeps its own table (Open
-Question 22 stays open). Where the text above left a choice open, it was made so:
+Question 22, decided by the operator on 2026-11-04 as built). Where the text above left a choice open, it was made so:
 
 - **No hub configured.** Without a `sync-server` and without `--hub`, the local daemon is the
   whole view, as before AL42: it is found or started, and with none reachable the database is read
@@ -5295,7 +5420,7 @@ semantics), so a change of kind, loading to empty for one, is announced in place
 | `local_fallback`                              | The view line becomes the warning banner (border, background, ⚠ and the words): "Hub hub-a unreachable since 13:02; showing this device's local copy as of 12:58", or the own-device form. Rows the copy lacks are absent; the table stays.                                                                                                                                                          |
 | `local_only`                                  | The view line, quiet: "This device's data only (no hub configured)".                                                                                                                                                                                                                                                                                                                                  |
 | `local`, and no `view` (a daemon before AL40) | The view line is a banner: the copy asked for, or "Showing this device's local copy; this daemon does not report a hub view"; without a `view` the AL16 sync line stays under it.                                                                                                                                                                                                                     |
-| Fresh, stale, rolled over                     | The Data cell: the freshness word and dot (stale amber, held red, "reset since" grey) with the age and source. A rolled-over window keeps the behaviour Open Question 23 holds (the presumed 0 %, its dashed bar and "not observed since" in the detail); this principle does not decide it.                                                                                                          |
+| Fresh, stale, rolled over                     | The Data cell: the freshness word and dot (stale amber, held red, "reset since" grey) with the age and source. A rolled-over window shows the presumed 0 %, its dashed bar and "not observed since" in the detail until AL51 (☐): Open Question 23 is decided (Option B), and its cell becomes "reset at 14:05" with no bar.                                                                          |
 | No reading yet                                | The same row: each bar cell a dash named "No 5h limit window reported" / "No weekly limit window reported" (hover and assistive text), the reset cell a dash named "No reset time reported", the Resets dash of its kind, the Data cell "no data"; the detail says "No limit observed yet".                                                                                                           |
 | An empty list                                 | The table body's `empty` placeholder: "No accounts yet", with the hint to add an account on the Credentials page. The headers, toolbar and view line stay.                                                                                                                                                                                                                                            |
 | Every account filtered out                    | The `filtered` placeholder, "No account matches these filters.", in the one flat table (also in the "By provider" order, which has no group to draw).                                                                                                                                                                                                                                                 |
@@ -5316,7 +5441,7 @@ limits could not be read: …" or "No accounts." in the body's place (`view_mode
 `notice`). `ah account-limits`'s dense table prints its header line for a list without accounts
 too, with "No accounts." under it (`dense_table::render`; before this addendum it printed the
 line alone); its narrower forms are the collapse order, not other layouts. `ah credentials
-status` keeps its own table, which is Open Question 22's subject and is not decided here. The
+status` keeps its own table, as Open Question 22's decision (2026-11-04) keeps it. The
 Electron app renders no limits itself: its window loads this page, and its notifier
 (`account-limits-notifications.ts`) draws nothing.
 
@@ -5575,7 +5700,7 @@ registry and its completeness test, presentation, keyboard) are app-wide and
 live in [WebUI-PRD.md § Portal navigation from the home screen](WebUI-PRD.md#portal-navigation-from-the-home-screen)
 and [Agent-Harbor-GUI.md § App Navigation](Agent-Harbor-GUI.md#app-navigation).
 This is portal-wide navigation done in this campaign at the operator's
-request; it may be reassigned to the WebUI shell's owner.
+request; the operator decided on 2026-11-04 that it stays in this campaign.
 
 ### TUI limits page
 
@@ -5680,7 +5805,8 @@ account. Where the text above left a choice open, it was made so:
   (`anthropic · max`), the ETA under each bar (`limit in ~1h40m`,
   `ok until reset`, `limited`, `idle`) and the weekly reset (`wk 3d6h`) on the
   second. A rolled-over window reads `reset` beside an empty bar (its
-  presumed 0 % is in the detail; Open Question 23 holds the element), a
+  presumed 0 % is in the detail; from AL51 the cell reads `reset at 14:05` with no bar, Open
+  Question 23 being decided), a
   share the provider did not state `?`, an account with no reading yet `—`.
 - **Narrow terminals.** After Data's source, Data, and the provider and
   plan line, the bars shorten to six cells and the ETAs take their compact
@@ -5826,11 +5952,19 @@ pass is not feasible (duration reduction).
 
 ## Open Questions
 
-Each item below needs a decision. The first five are design decisions,
+Each item below needed a decision. The first five are design decisions,
 proposed here and open to the developer. The sixth names facts that the
 milestones must confirm before their parsers ship. Items 7 to 10 came with
 the 2026-10-23 follow-ups ([Collector health](#collector-health) and the
 agent-screen collector).
+
+On 2026-11-04 the operator decided items 1, 3 to 5 and 8 to 22 by accepting
+what is built, and items 23 and 24 (below each item). Where the built
+behaviour differs from the option this spec proposed, the decision says so.
+Items 11, 14 and 15 are decided for now as the current behaviour, with
+their live confirmation still pending. Item 2 was answered and item 7
+decided earlier. Item 6 (facts to confirm) and the capture question of
+item 25 stay open.
 
 1. **Decision Needed (SDS owner): the WebUI cookie on the refresh `POST`s.**
    Should the WebUI cookie be accepted for the two refresh `POST`s?
@@ -5845,6 +5979,12 @@ agent-screen collector).
    `OPEN_QUESTION_1_WEBUI_COOKIE_ON_REFRESH_POSTS` in
    `crates/ah-rest-server/src/data_auth.rs` (`RefreshPostCookieRule`;
    Option C is the other variant, so either decision is a one-line change).
+
+   **Decided (operator, 2026-11-04): Option A, as built.** The WebUI cookie is accepted on the two
+   refresh `POST`s only with `Sec-Fetch-Site: same-origin` and
+   `X-AH-Requested-With` (`RefreshPostCookieRule::SameOriginWithRequestedWith`).
+   The constant keeps its name; its doc comment, which still calls the
+   question undecided, is a code follow-up.
 
 2. **Answered (AL12, 2026-10-23): a setup token for `/api/oauth/usage`.**
    The collector never calls the endpoint with a `claude setup-token`
@@ -5871,6 +6011,10 @@ credentials status --refresh` says so for each such account. Whether the
    its quota-free path whether or not `refresh-enabled` is on, so
    `refresh-enabled` now only adds the adaptive cadence for accounts that are
    not stale yet.
+
+   **Decided (operator, 2026-11-04): off, as built** (`AccountLimitsSettings::default`,
+   `refresh_enabled: false`).
+
 4. **Decision Needed: which device daemon runs the scheduler.** A server
    never runs it (see [Refresh scheduler](#refresh-scheduler)); the question
    is only which of the operator's device daemons do.
@@ -5879,6 +6023,16 @@ credentials status --refresh` says so for each such account. Whether the
    - Option B: the server hands out a per-account collection lease. This is
      stricter, but it needs the server to be reachable before a device may
      collect.
+
+   **Decided (operator, 2026-11-04): Option A, as built**, with one difference from the
+   proposal: the merged-freshness skipping is partial. Every device daemon
+   where the scheduler is enabled runs it, and there is no lease. The stale
+   turn (AL25) reads the merged store, so a fresh reading another device
+   pushed and this one pulled (AL16) keeps it from calling. The scheduled turn
+   of `refresh-enabled` skips only on fresh passive observations (rule 5), so
+   two devices with `refresh-enabled` on may each refresh one account on their
+   own intervals, each within its own per-host cap.
+
 5. **Decision Needed: detecting duplicate accounts.** Should the fact that
    two registry accounts are the same provider account be detected? This
    would use a digest of a stable provider identifier (the Anthropic
@@ -5898,6 +6052,13 @@ credentials status --refresh` says so for each such account. Whether the
    either way the dashboard should at least show that two cards share a
    provider account once that is known.
 
+   **Decided (operator, 2026-11-04): not detected, as built.** No provider identifier
+   and no digest of one is collected or stored. Two registry names for one
+   provider account, and one subscription used through two agents, are two
+   accounts: two cards, separate observations, independent capacity for
+   selection. This differs from the text above in one point: nothing shows
+   that two cards share a provider account.
+
 6. **Unconfirmed facts that gate parsers.** Each milestone resolves its own
    from a recorded response with the values replaced:
    - live confirmation of the scale of the Anthropic `-utilization`
@@ -5910,6 +6071,9 @@ credentials status --refresh` says so for each such account. Whether the
    - the values of OpenRouter's `/api/v1/key` (the layout is documented;
      AL14's live step compares them with the console);
    - the claude.ai and chatgpt.com in-page JSON paths;
+   - whether the claude.ai in-page usage JSON or `/api/oauth/usage` answers
+     with `limits[]` alone, and with which `kind` values (AL50 reads such a
+     body, **U** until its live capture of member names and kinds);
    - the grok.com rate-limits call;
    - the Z.ai quota endpoint, its body and whether it takes the key as
      `Authorization: Bearer` (AL20 built its collector from the community
@@ -5976,6 +6140,13 @@ credentials status --refresh` says so for each such account. Whether the
    This spec does not edit the Breakage Ingestion API; the class is that
    spec's to add.
 
+   **Decided (operator, 2026-11-04): Option B, as built**, not the proposed
+   Option A. Disagreements stay local: the fallback's collector state, the
+   dashboard's "disagrees with <primary collector>" after three in a row,
+   and a warn-level log line that carries no value. AL23's
+   `REPORT_FALLBACK_DISAGREEMENTS` stays `false`, so nothing is reported;
+   only drift is.
+
 9. **Decision Needed: the exercise defaults.** Proposed: a ratio of 0 on a
    production device and 0.2 on a development device, at most 12 exercise
    runs per device per day. A development device with 6 accounts on the
@@ -5985,12 +6156,18 @@ credentials status --refresh` says so for each such account. Whether the
    operator may prefer a lower ratio, a per-collector ratio (agent screens
    cost less than the browser), or a higher cap.
 
+   **Decided (operator, 2026-11-04): the proposal, as built**:
+   `PRODUCTION_EXERCISE_RATIO` 0, `DEVELOPMENT_EXERCISE_RATIO` 0.2 and
+   `DEFAULT_EXERCISES_PER_DAY` 12 (`crates/ah-config-types/src/account_limits.rs`).
+
 10. **Decision Needed: the `agent-screen-enabled` default.** Proposed: off,
     like `browser-enabled`, because it starts agent processes on the device.
     The agent-screen collector spends no model quota and needs no browser
     profile, so the developer may prefer it on whenever `refresh-enabled`
     is on. As built (AL19): off, the proposal; flipping it is a one-line
     change of `AccountLimitsSettings::default`.
+
+    **Decided (operator, 2026-11-04): off, as built.**
 
 11. **Open (AL14): what `/copilot_internal/user` requires.** The endpoint
     is internal; its shape and headers come from the community `copilot-api`,
@@ -6009,7 +6186,12 @@ token>`. The collector sends the stored GitHub token as `Bearer`,
     Copilot Free account gets (`limited_user_quotas` is reported by
     community tools; the parser would answer `Drift` and record nothing).
     Whether a collector may ever perform the exchange is a decision for this
-    spec, not made here.
+    spec, not made here. **Decided for now (operator, 2026-11-04): the
+    current behaviour.** The
+    collector sends the stored GitHub token as `Bearer` with
+    `Accept: application/json` and an Agent Harbor `User-Agent`, impersonates
+    no editor, and never performs the token exchange. The facts above stay
+    **U**, and AL14's live step still confirms them.
 12. **Decision Needed (AL14): `no_limit_source` and the coverage table.**
     `no_limit_source` is a property of the limit provider
     (`LimitProvider::has_limit_source`), but the coverage table
@@ -6025,6 +6207,11 @@ token>`. The collector sends the stored GitHub token as `Bearer`,
       facts so the server needs no credential to decide.
     - Option B: keep the provider-level flag; the CLI's "no refresh source"
       line explains the per-account gap, as today.
+
+    **Decided (operator, 2026-11-04): Option B, as built**, not the proposed
+    Option A. `no_limit_source` stays provider-level
+    (`LimitProvider::has_limit_source`); the CLI's "no refresh source" line
+    explains the per-account gap (AL14's "Weak spots").
 
 13. **Decision Needed (AL-INVALID-FIX): later evidence and a stale
     registry status.** A failed verify sets the registry status to `error`,
@@ -6044,6 +6231,8 @@ token>`. The collector sends the stored GitHub token as `Bearer`,
       recording path, and a mis-attributed observation would re-enable a
       refused credential for selection.
 
+    **Decided (operator, 2026-11-04): Option A, as built.**
+
 14. **Open (AL27): the Claude limit-reset members on the wire.** The Claude Code 2.1.300 bundle
     reads `juniper_tide` and `cedar_ember` from the body it requests as
     `/api/oauth/usage?at_wall=1&skip_spend=1` (or `?cedar_ember=1&skip_spend=1`); its
@@ -6058,9 +6247,17 @@ token>`. The collector sends the stored GitHub token as `Bearer`,
     - Option B: the collector adds `at_wall=1&skip_spend=1` to its request. That is a new request
       shape, gated like any new read by AL-AREQ11 and CRED-SEL OD-1, and is not taken before the
       live step shows it spends nothing and changes nothing.
+
+    **Decided for now (operator, 2026-11-04): Option A, the current
+    behaviour.** AL27's NEEDS-LIVE step still confirms the mapping. If it
+    shows that the collector's plain request never carries the members,
+    Option B is a new decision.
+
 15. **Open (AL27): Codex's `rate_limit_upsell`.** The parser notes its presence; nothing stores it.
     Storing it would need a column (it is no window value), and Codex shows it only for the
     signed-in account. Proposed: leave it unstored until a surface needs it.
+    **Decided for now (operator, 2026-11-04): unstored, the current
+    behaviour.** AL27's live step still confirms what Codex sends.
 
 Items 16 to 22 came with the operator decision of 2026-10-30
 ([Hub as the source of truth](#hub-as-the-source-of-truth)). The decision
@@ -6081,12 +6278,19 @@ taken; these are the parts it left open.
       under its posture rules for operator-private metadata (account names
       and aliases are often email addresses). That is a platform decision
       (`platform/specs`), not this spec's.
+
+    **Decided (operator, 2026-11-04): Option A, as built.** A catalog entry of
+    the hosted service answers the reads `404` or `503`, read as
+    `unsupported` and worded "<hub> does not serve account limits".
+
 17. **Decision Needed: the fallback's staleness bound.** Proposed:
     `fallback-max-age` 24 h, beyond which the fallback shows only this
     device's own rows. The operator may prefer a shorter bound (other
     devices' 5-hour windows are meaningless after 5 h), a per-window-kind
     bound (5 h for `rolling_5h`, 7 d for `weekly`), or keeping every row and
     relying on each row's own `stale` mark.
+    **Decided (operator, 2026-11-04): 24 h, as built**
+    (`DEFAULT_FALLBACK_MAX_AGE`).
 18. **Decision Needed: a refresh asked from a surface that reads the hub.**
     The scheduler runs on devices, so the hub answers a refresh `503`, and
     the WebUI served by the hub, a CLI on a machine with no daemon, and any
@@ -6100,6 +6304,15 @@ taken; these are the parts it left open.
       device's existing connection. That needs a hub-to-daemon request
       channel the daemon does not have, and it overlaps Open Question 4's
       Option B (a per-account collection lease).
+
+    **Decided (operator, 2026-11-04): a refresh stays the device's action, as
+    built.** This differs from Option A in one point: the hub's own WebUI
+    does not hide the Refresh button. A refresh asked there is answered
+    `503`, and the page says "No refresh is possible here: refresh runs in
+    the Agent Harbor daemon" (`refreshFailureMessage`). The detail names the
+    device of each account's last refresh by its `device_id` (AL39). The hub
+    forwards nothing (no Option B).
+
 19. **Decision Needed: an account removed on one device and kept on
     another.** The hub lists the union of the devices' latest rosters, so
     an account stays listed while any device still registers it, and a
@@ -6108,6 +6321,13 @@ taken; these are the parts it left open.
       ignored.
     - Option B: the hub keeps a registry of its own (`account_id`, agent,
       name), edited by `ah accounts add` and `remove` through it.
+
+    **Decided (operator, 2026-11-04): the union, as built, with no age
+    bound.** The hub lists the union of every device's latest roster
+    (`AccountLimitStore::roster_union`). Unlike Option A as proposed, no
+    roster is ignored for its age, so a device that is never seen again
+    keeps its roster's accounts listed.
+
 20. **Decision Needed: other devices' facts in the fallback.** The AL16
     pull brings windows only, so the fallback shows this device's
     credential facts and no other device's (§ The local fallback copy).
@@ -6115,21 +6335,33 @@ taken; these are the parts it left open.
       says so.
     - Option B: extend `GET /account-limits/sync/windows` (or add a sibling
       route) to pull facts and device status into the local copy too.
+
+    **Decided (operator, 2026-11-04): Option A, as built.**
+
 21. **Decision Needed: the name of `sync-server`.** The key now names the
     hub that every surface reads, not only the sync target. Proposed: keep
     it, since renaming a key that chooses where the operator's account
     names go churns every configuration; the alternative is `hub` with
     `sync-server` read as an alias, as `credentials.usage-refresh.enabled`
-    is for `refresh-enabled`.
+    is for `refresh-enabled`. **Decided (operator, 2026-11-04): keep
+    `sync-server`, as built**; no `hub` alias exists.
 22. **Decision Needed: `ah account-limits` and `ah credentials status`.**
     AL34 built the verb as `ah credentials status` under another name, one
     implementation with byte-identical output, and left open whether
     `ah credentials status` keeps its limits table. AL42 gives the verb the
-    WebUI's dense table and its underutilization order. - Option A (proposed): the verb prints the dense table; `ah credentials
-status` keeps its table and badges as the credential-centric view;
-    both stay one reader and one `--json` shape. - Option B: the two stay byte-identical, and the dense table replaces
-    the table of both. - Option C: `ah credentials status` drops its limits table and keeps
-    the badges, `--refresh` and `--history`.
+    WebUI's dense table and its underutilization order.
+    - Option A (proposed): the verb prints the dense table;
+      `ah credentials status` keeps its table and badges as the
+      credential-centric view; both stay one reader and one `--json` shape.
+    - Option B: the two stay byte-identical, and the dense table replaces
+      the table of both.
+    - Option C: `ah credentials status` drops its limits table and keeps
+      the badges, `--refresh` and `--history`.
+
+    **Decided (operator, 2026-11-04): Option A, as built.** The verb prints
+    the dense table, and `ah credentials status` keeps its table and badges
+    as the credential-centric view; both run through `run_status` with one
+    `--json` shape.
 
 23. **Open (AL44, the operator, 2026-10-30): an element of the dashboard the operator questioned.**
     The operator named one element of the dense table as one they do not think should exist ("what
@@ -6150,6 +6382,14 @@ status` keeps its table and badges as the credential-centric view;
       that "Refresh all" re-reads stops being presumed, whether the provider answers with a new
       window or with an idle one.
 
+    **Decided (operator, 2026-11-04): Option B.** The element is the presumed 0 % of a
+    rolled-over window. Such a window shows "reset at HH:MM" with no share and no bar, on the
+    WebUI, the TUI and the `ah credentials status` table. The presumed 0 stays only for the
+    availability and the pacing order (the 5h underutilization score and the AL28 and AL45
+    orders). Milestone AL51 implements it
+    ([Staleness and presumed resets](#staleness-and-presumed-resets)), and it answers AL44's
+    deliverable "Remove or justify the element the operator questioned".
+
 24. **Open (AL45, the operator, 2026-11-02): base ordering as stated by operator vs as
     interpreted; 5h-depleted sub-order.** The operator asked: "add a sort level — within the
     weekly-DEPLETED group, order accounts by their weekly reset time, soonest-to-reset first. Keep
@@ -6169,6 +6409,10 @@ status` keeps its table and badges as the credential-centric view;
     - The 5h-depleted sub-order, which the request did not state: by the 5-hour reset, soonest
       first (implemented), or by account id, as before AL45.
 
+    **Decided (operator, 2026-11-04): Option A, as built.** The default stays
+    the 5h underutilization order, and the 5h-depleted accounts are ordered
+    by the 5-hour reset, soonest first.
+
 25. **Open (AL48, the operator's relay of the Anthropic announcement of 2026-10-30): how a
     verified Ultra account's usage answer represents the missing 5-hour limit.** The
     announcement says verified Ultra accounts have no 5-hour limit. It does not say what
@@ -6184,7 +6428,7 @@ status` keeps its table and badges as the credential-centric view;
       `severity`, `is_active` or `percent`. Add a member no fixture shows (an entitlement, a
       verification flag or a tier).
     - Do the `anthropic-ratelimit-unified-5h-*` headers still come on a verified account's
-      responses, and with which values? Decided for now (step 3 of the derivation): a header
+      responses, and with which values? Decided (operator, 2026-11-04; step 3 of the derivation): a header
       reading flips an `absent` verdict back only when it says the 5-hour window is limited, so
       headers that keep coming cannot make the state oscillate. The accepted cost is that a
       returning 5-hour limit read only through headers shows from the next usage-API or page
@@ -6199,10 +6443,18 @@ status` keeps its table and badges as the credential-centric view;
     Until it is answered the rule stays as written. Signals that disagree, or a shape the rule
     does not know, never read as absent.
 
+    **Status (operator, 2026-11-04).** The header rule stays as decided: a header reading flips
+    `absent` back only when it says the 5-hour window is limited. The capture question stays
+    open, pending the manager's live shape-only capture on a verified Ultra account, a still
+    temporarily capped Ultra and a Max account (AL48 NEEDS-LIVE). The operator approved the
+    capture.
+
 ## Planned Changes
 
-All of this document is planned work. Milestones AL1-AL43 in
+All of this document is planned work. Milestones AL1-AL38 in
 [2026-10-21-Account-Limits-Dashboard.milestones.org](../milestones/2026-10-21-Account-Limits-Dashboard.milestones.org)
+and AL39-AL52 in
+[2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org](../milestones/2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org)
 implement it in dependency order. A read-only dashboard lands first, and
 the collectors follow:
 
@@ -6250,7 +6502,8 @@ the collectors follow:
    friendly local times, a restyled table, and a "Refresh all" that
    refreshes every account it accepts and says per row why it skipped the
    others ([Refresh scheduler](#refresh-scheduler)); the element the
-   operator questioned waits for Open Question 23.
+   operator questioned is answered by Open Question 23's decision
+   (2026-11-04) and changed by AL51 (item 12).
 9. **The depleted groups (AL45, operator request 2026-11-02).** Within
    the depleted accounts, weekly-depleted ones by their weekly reset,
    soonest first, then 5h-depleted ones by their 5-hour reset, in the
@@ -6258,7 +6511,7 @@ the collectors follow:
    other accounts go by weekly remaining share, most first; on the WebUI,
    the TUI, `ah account-limits` and `ah credentials status`
    ([Pacing and the underutilization score](#pacing-and-the-underutilization-score)); the
-   reading of the request awaits Open Question 24.
+   operator confirmed the reading on 2026-11-04 (Open Question 24, Option A).
 
 10. **Accounts with no 5-hour limit (AL48, operator 2026-11-03).** The 5-hour limit may be
     absent, as on a verified Ultra account. AL48 adds the marker rows and the served
@@ -6266,6 +6519,19 @@ the collectors follow:
     in the score, the ETA and every order. The 5h cell shows "No 5h cap" on the WebUI, the TUI and
     the CLI ([Accounts with no 5-hour limit](#accounts-with-no-5-hour-limit-al48-operator-2026-11-03)).
     The facts await AL48's live step and Open Question 25.
+
+11. **Usage JSON with only `limits[]` (AL50, operator 2026-11-04).** The Anthropic body and the
+    claude.ai in-page JSON are read through `limits[]` when they carry neither `five_hour` nor
+    `seven_day`; an empty `limits[]` is "no subscription windows" and an unknown `kind` is
+    skipped ([Provider sources](#provider-sources)). **U** until its live capture.
+12. **A rolled-over window shows its reset time only (AL51, Open Question 23 Option B,
+    operator 2026-11-04).** "reset at 14:05" with no share and no bar on the WebUI, the TUI and
+    `ah credentials status`; the availability and the orders unchanged
+    ([Staleness and presumed resets](#staleness-and-presumed-resets)).
+13. **Account selection reads an absent 5-hour limit (AL52, AL48-SEL, operator 2026-11-04).**
+    The AL48 selection note, implemented in this campaign as rule AL48-SEL of
+    [Credentials-Management.md](Credentials-Management.md#al48-sel-account-selection-reads-an-absent-5-hour-limit-account-limits-al52),
+    with its decision table proposed for the operator.
 
 The 2026-10-23 re-prioritization set the queue after the Claude
 manual-refresh path as AL11b, AL12b, AL19, AL13, AL14, AL24, AL22, AL23,

@@ -1709,8 +1709,11 @@ impl SessionViewerViewModel {
 
         // Check if the snapshot is visible and there's enough room for the task entry
         let has_room_for_task_entry = if self.task_entry_visible {
-            // The task entry starts at the snapshot line and needs task_entry_height lines
-            target_line + task_entry_height <= current_start + viewport_height
+            // The task entry is drawn above the snapshot line and needs
+            // task_entry_height rows, and the snapshot line itself (the branch
+            // indicator) must still show below it, as `get_display_structure`
+            // requires; without that row the entry would not be drawn.
+            target_line + task_entry_height < current_start + viewport_height
         } else {
             true
         };
@@ -2149,71 +2152,73 @@ impl SessionViewerViewModel {
             0
         };
 
-        let start_line = effective_scroll_offset;
-
-        let (before_task_entry, after_task_entry, task_entry_height_for_structure, end_line) =
-            if let Some(task_entry_pos) = task_entry_line_position {
-                if task_entry_pos >= start_line
-                    && task_entry_pos < start_line + (viewport_height - task_entry_height)
-                    && task_entry_height > 0
-                {
-                    // TaskEntry is visible, split terminal output around it
-                    let terminal_lines_height = viewport_height - task_entry_height;
-                    let end_line = (start_line + terminal_lines_height).min(total_lines);
-
-                    let before_start = start_line;
-                    let before_end = task_entry_pos;
-                    let after_start = task_entry_pos;
-                    let after_end = end_line;
-
-                    let before_span = if before_start < before_end {
-                        TerminalOutputSpan {
-                            first_line: LineIndex(before_start),
-                            last_line: LineIndex(before_end - 1),
-                        }
-                    } else {
-                        TerminalOutputSpan::empty()
-                    };
-
-                    let after_span = if after_start < after_end {
-                        TerminalOutputSpan {
-                            first_line: LineIndex(after_start),
-                            last_line: LineIndex(after_end - 1),
-                        }
-                    } else {
-                        TerminalOutputSpan::empty()
-                    };
-
-                    (before_span, after_span, task_entry_height, end_line)
-                } else {
-                    // TaskEntry is not in visible range, treat all as before
-                    let terminal_lines_height = viewport_height;
-                    let end_line = (start_line + terminal_lines_height).min(total_lines);
-
-                    let before_span = TerminalOutputSpan {
-                        first_line: LineIndex(start_line),
-                        last_line: LineIndex(end_line.saturating_sub(1)),
-                    };
-
-                    (before_span, TerminalOutputSpan::empty(), 0, end_line)
+        // The terminal lines from `start` up to `end` (exclusive), or the empty
+        // span when none fit (a zero-row viewport, or a task entry filling it).
+        let span = |start: usize, end: usize| {
+            if start < end {
+                TerminalOutputSpan {
+                    first_line: LineIndex(start),
+                    last_line: LineIndex(end - 1),
                 }
             } else {
-                // No task entry, treat all as before
-                let terminal_lines_height = viewport_height;
-                let end_line = (start_line + terminal_lines_height).min(total_lines);
+                TerminalOutputSpan::empty()
+            }
+        };
 
-                let before_span = TerminalOutputSpan {
-                    first_line: LineIndex(start_line),
-                    last_line: LineIndex(end_line.saturating_sub(1)),
-                };
+        let mut start_line = effective_scroll_offset;
 
-                (before_span, TerminalOutputSpan::empty(), 0, end_line)
+        let (before_task_entry, after_task_entry, task_entry_height_for_structure, end_line) =
+            match task_entry_line_position {
+                // A task entry at least as tall as the viewport fills it from its
+                // top row, which the view draws squeezed or cut off at the
+                // bottom; no terminal lines fit beside it. The window starts at
+                // the moment's line even past the newest full window, so the
+                // entry's top and the row the user types into are shown
+                // (`specs/ah-agent-record.md` §6.0.1).
+                Some(task_entry_pos)
+                    if task_entry_height > 0
+                        && task_entry_height >= viewport_height
+                        && task_entry_pos >= min_scroll =>
+                {
+                    start_line = task_entry_pos;
+                    (
+                        TerminalOutputSpan::empty(),
+                        TerminalOutputSpan::empty(),
+                        viewport_height,
+                        start_line,
+                    )
+                }
+                // The whole task entry fits in the window at the moment's line,
+                // with that line still shown below it: split the terminal output
+                // around it.
+                Some(task_entry_pos)
+                    if task_entry_height > 0
+                        && task_entry_pos >= start_line
+                        && task_entry_pos + task_entry_height < start_line + viewport_height =>
+                {
+                    let terminal_lines_height = viewport_height - task_entry_height;
+                    let end_line = (start_line + terminal_lines_height).min(total_lines);
+                    (
+                        span(start_line, task_entry_pos),
+                        span(task_entry_pos, end_line),
+                        task_entry_height,
+                        end_line,
+                    )
+                }
+                // No task entry, or it is not in the visible range: all terminal
+                // lines are before it.
+                _ => {
+                    let end_line = (start_line + viewport_height).min(total_lines);
+                    (
+                        span(start_line, end_line),
+                        TerminalOutputSpan::empty(),
+                        0,
+                        end_line,
+                    )
+                }
             };
 
-        let terminal_output = TerminalOutputSpan {
-            first_line: LineIndex(start_line),
-            last_line: LineIndex(end_line.saturating_sub(1)),
-        };
+        let terminal_output = span(start_line, end_line);
 
         let structure = DisplayStructure {
             terminal_output,

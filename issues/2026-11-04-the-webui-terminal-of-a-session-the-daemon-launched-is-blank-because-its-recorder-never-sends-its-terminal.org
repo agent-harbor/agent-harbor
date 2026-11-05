@@ -1,0 +1,45 @@
+#+TITLE: The WebUI terminal of a session the daemon launched is blank: its headless passthrough recorder never sends its terminal to the daemon
+
+* Issue
+  :PROPERTIES:
+  :status: resolved by the WebUI terminal bridge (2026-11-04)
+  :recorded: 2026-11-04
+  :observed_in: agent-harbor agents of 2026-11-04 with the terminal bridge's server side; isolated workstation daemon (own AH_HOME) launching a stand-in TUI agent
+  :area: crates/ah-tui/src/record.rs (execute_with_passthrough_api), crates/ah-tui/src/passthrough_control_bridge.rs
+  :evidence: webui/e2e-tests/webui-term/test_webui_terminal_bridge_real_session.spec.ts; crates/ah-tui/src/passthrough_control_bridge.rs (=the_bridge_carries_the_session_socket_to_the_task_manager_and_back=)
+  :END:
+
+* Observed
+
+  =POST /api/v1/tasks= on a workstation daemon (runtime =local=, agent
+  =claude= — a stand-in that draws a screen and waits for input) launches
+  =ah agent record … --passthrough --headless=. Opening the task page, the
+  terminal panel attaches (=GET /api/v1/sessions/{id}/terminal= is accepted
+  and authenticated) and stays blank: Playwright reads =" "= from
+  =.xterm-rows= for two minutes while the agent has long finished drawing.
+
+  The headless passthrough path (=execute_with_passthrough_api=) serves the
+  terminal on its follower session socket, and its task-manager connection
+  is the structured-event forwarder (=RegisterRunner=), which carries
+  session events only. Unlike the interactive recorder it runs no
+  =RecorderControlLink=, so the daemon's terminal hub — the source of
+  =/terminal= and =/pty= for local sessions — never receives a byte of the
+  sessions the daemon launches itself. Input still worked, because the
+  executor falls back to writing to the session socket.
+
+* Expected
+
+  REST-Service/API.md § "Attach Session Terminal" and § "Stream Session
+  PTY": backlog and live output of the session, wherever it runs.
+  Auto-Daemonization.md § "The two-process model": worker → coordinator
+  =PtyData= / =PtyResize=.
+
+* Resolved
+
+  =passthrough_control_bridge= gives the headless recording the same
+  =RecorderControlLink=: it follows the recorder's own session socket in
+  process and forwards output at its PTY offset (from the socket's
+  =BacklogFloor=), resizes and command output to the link, and writes the
+  input and resizes the task manager sends back to the session socket. A
+  follower does not take part in sizing the PTY, so the agent sees no
+  change.

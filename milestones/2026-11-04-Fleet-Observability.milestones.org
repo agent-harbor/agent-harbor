@@ -1,0 +1,405 @@
+#+TITLE: Fleet Observability Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: FOBS-M2 (the remaining key events and redaction everywhere) and FOBS-M3 (ah daemon for this machine, ah hub for a hub) can start at once; FOBS-M4 renames ah session to ah sessions before FOBS-M5 builds the aggregate list on it; FOBS-M11 renames servers to hubs.
+  :last_updated: 2026-11-04
+  :current_milestone: FOBS-M2
+  :executive_summary: Every fleet decision taken 2026-11-04. Done: missing logging and the registering daemon on the hub (D6). Next: remaining events, ah daemon/ah server split, ah sessions, hub origin, metrics surfaces, LLM proxy status.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make the daemon, the hub, the relay and tunnel layer and the LLM proxy diagnosable from the outside: key events in the log, the state of a running process answered by an ah command, and metrics readable from any common observability setup, with no credential in any of them.
+  :related_specs: [[file:../specs/Fleet-Observability.md][Fleet-Observability.md]], [[file:../specs/Logging-Guidelines.md][Logging-Guidelines.md]], [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]], [[file:../specs/Session-Routing.md][Session-Routing.md]], [[file:../specs/CLI/session.md][CLI/session.md]], [[file:../specs/CLI/server.md][CLI/server.md]], [[file:../specs/CLI/login.md][CLI/login.md]], [[file:../specs/REST-Service/API.md][REST-Service/API.md]], [[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]], [[file:../specs/OpenTelemetry-Observability-Export.md][OpenTelemetry-Observability-Export.md]], [[file:../specs/Versioning-Strategy.md][Versioning-Strategy.md]]
+  :END:
+
+  The requirements are FOBS-AREQ1 to FOBS-AREQ15 in Fleet-Observability.md
+  § 2, all decided by the operator on 2026-11-04. The audit that motivated
+  them is docs/research/2026-11-03-Fleet-Observability-Audit.md. Session
+  routing (which server a session goes to) has its own plan,
+  2026-11-04-Session-Routing.milestones.org, and the retirement of
+  `ah enroll` into `ah login` is a milestone of
+  2026-10-22-Login-First-Onboarding-and-Vault-Sync.milestones.org.
+
+* Milestones
+
+** FOBS-M0: Spec and plan committed
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [X] Audit the four processes and record the gaps (docs/research/2026-11-03-Fleet-Observability-Audit.md).
+    - [X] Put every product choice to the operator as a decision with options; record the decisions as FOBS-AREQ1 to FOBS-AREQ15 and the decision record (Fleet-Observability.md § 2, § 7).
+    - [X] Record the planned CLI changes in CLI/session.md, CLI/server.md and CLI/login.md, and the fleet build rule in Versioning-Strategy.md.
+
+*** Spec Changes
+    - spec: specs/Fleet-Observability.md
+      sections: Authoritative requirements; Introspection; Metrics; Decision record
+      summary: Turns the draft's sixteen open decisions into the operator's requirements and states the target design for events, introspection and metrics.
+      commits: aff8dc5981 d633609297 ef995810a6 376f45c89a
+      approval: approved 2026-11-04 by operator (decisions given in session)
+    - spec: specs/CLI/session.md
+      sections: Planned Changes
+      summary: The group is renamed ah sessions, lists local and upstream sessions with filters, and shows each session's upload state and route.
+      commits: ef995810a6 376f45c89a
+      approval: approved 2026-11-04 by operator (decisions given in session)
+    - spec: specs/CLI/server.md
+      sections: Planned Changes
+      summary: ah daemon names this machine's daemon and ah server only runs a hub; the subcommand mapping and ah proxy status.
+      commits: ef995810a6 376f45c89a
+      approval: approved 2026-11-04 by operator (decisions given in session)
+    - spec: specs/Versioning-Strategy.md
+      sections: Fleet Builds
+      summary: A fleet build bumps the build number, so the version tells two pins apart; the format is an open question.
+      commits: ef995810a6 376f45c89a
+      approval: approved 2026-11-04 by operator (decision given in session; the consequence and the format options are proposals)
+    - spec: specs/Live-Upgrades.md
+      sections: Fleet Procedure
+      summary: A pin rollout cuts the pin at a commit whose version no earlier pin had.
+      commits: ef995810a6
+      approval: approved 2026-11-04 by operator (decision given in session)
+    - spec: specs/Remote-LLM-Proxy.md
+      sections: Authentication, separate from session credentials
+      summary: A refusal is logged with the device id, or an 8-character digest prefix for an unknown credential; the status documents and metrics still carry neither.
+      commits: ef995810a6
+      approval: approved 2026-11-04 by operator (D13)
+
+*** Verification
+    - test_name: prek run --files specs/Fleet-Observability.md milestones/2026-11-04-Fleet-Observability.milestones.org
+      description: The spec and the plan pass markdownlint, cspell, prettier and the milestone linter.
+      status: passing
+
+** FOBS-M1: The hub knows which daemon records each session
+   :PROPERTIES:
+   :status: completed
+   :depends_on: FOBS-M0
+   :END:
+
+   Serves FOBS-AREQ5.
+
+*** Deliverables
+    - [X] Every registration carries daemonVersion, daemonCommit and daemonInstance; the daemon and the hub log them; the hub stores them and shows them as origin; the session's show output prints a Daemon: line.
+    - [X] A record the hub stored before the change is not logged as a change of daemon; a stored value that no longer validates is not shown.
+
+*** Spec Changes
+    - spec: specs/REST-Service/API.md
+      sections: PUT /api/v1/sessions/{id}/direct
+      summary: The registration names the daemon that sends it, and the session view carries an origin with the same fields.
+      commits: 1522d1c771
+      approval: approved 2026-11-04 by operator (D6)
+    - spec: specs/Auto-Daemonization.md
+      sections: AD-AREQ6
+      summary: The server's record of a session also names the daemon that registered it.
+      commits: 1522d1c771
+      approval: approved 2026-11-04 by operator (D6)
+
+*** Verification
+    - test_name: a_registration_names_the_daemon_that_sends_it
+      file: crates/ah-server/tests/direct_upstream_m20.rs
+      description: Both a described and a bare registration carry the daemon's version, commit and instance, and the daemon logs them.
+      status: passing
+      falsifying_mutation: Dropping the daemon from the registration in pay_session fails the body assertions.
+    - test_name: a_registration_logs_and_shows_the_daemon_that_sent_it
+      file: crates/ah-rest-server/tests/direct_session_registration_logs.rs
+      description: The hub logs the daemon fields and GET /api/v1/sessions/{id} shows them in origin.
+      status: passing
+    - test_name: a_record_from_before_the_hub_kept_the_daemon_is_not_a_change
+      file: crates/ah-rest-server/tests/direct_session_registration_logs.rs
+      description: A record without a stored origin re-registered by a new daemon logs no INFO change.
+      status: passing
+      negative_control: The re-registration with an unchanged status and host logs at DEBUG only.
+    - test_name: a_registration_names_this_daemon_and_only_the_primary_claims_primary
+      file: crates/ah-cli/src/daemon/runtime.rs
+      description: The runtime's registered daemon is primary only for the daemon holding the reverse stream.
+      status: passing
+    - test_name: a_direct_sessions_daemon_is_shown_with_what_it_did_not_report
+      file: crates/ah-cli/src/session_cmd.rs
+      description: The Daemon: line prints unreported fields as such and never prints a value that breaks the rules.
+      status: passing
+
+*** Implementation Details
+    The contract type DirectSessionDaemon is flattened into the registration, so the
+    wire stays flat (daemonVersion, daemonCommit, daemonInstance) and an older daemon
+    that sends none still registers. The daemon fills it once at start
+    (registered_daemon) and every registration, described or bare, carries it. The hub
+    keeps it under the origin key of the session's runtime_config, re-validates it when
+    read, shows it only for sessions that withhold fields (direct sessions), and does not
+    count a record stored before the change as a change of daemon. The show output
+    re-validates what a server sent before printing it.
+
+*** Key Source Files
+    - crates/ah-rest-api-contract/src/direct_sessions.rs - DirectSessionDaemon, its validation and daemon_instance
+    - crates/ah-server/src/direct_upstream.rs - every registration carries the configured daemon
+    - crates/ah-rest-server/src/handlers/direct_sessions.rs - stores, logs and reads back the origin
+    - crates/ah-cli/src/daemon/runtime.rs - registered_daemon
+
+** FOBS-M2: The remaining key events, redaction everywhere, bounded handshakes
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FOBS-M1
+   :complexity: large
+   :END:
+
+   Serves FOBS-AREQ1, FOBS-AREQ4, FOBS-AREQ12, FOBS-AREQ14.
+
+*** Deliverables
+    - [ ] Log every event of Fleet-Observability.md § 3 not marked ✓: daemon_started, local_session_status_changed, the reverse stream's open and close, the hub's daemon_channel_replaced, daemon_channel_request_failed, recording_append_refused, executor_accepted, executor_heartbeat_rejected, executor_svid_issued, the relay and tunnel events, and the LLM proxy events at the levels § 3 gives.
+    - [ ] Pass every error text another process sent through redact_secrets in all four processes.
+    - [ ] Repeat upstream_server_reconnect_failed at WARN every 10 minutes while a server stays unreachable.
+    - [ ] Bound the QUIC handshake (15 s unless configured, network.quic-handshake-timeout, overridable per [hubs.<name>] entry, documented in Configuration.md), log executor_handshake_timed_out, and retry with the existing back-off.
+
+*** Verification
+    - test_name: test_fobs_m2_every_planned_event_is_logged_once_at_its_level
+      description: For each new event, one transition logs it once with its fields, in a test driving the real boundary.
+      status: pending
+    - test_name: test_fobs_m2_no_credential_reaches_any_process_log
+      description: Canary ahpx_, ahps_ and ahct_ tokens in a catalog, a header, a description and a remote error body never appear in any of the four processes' logs.
+      status: pending
+      vacuity_guard: The test asserts the remote error text itself, scrubbed, does appear.
+    - test_name: test_fobs_m2_an_offline_server_is_reported_again_after_the_period
+      description: With a stopped server and a shortened period, the WARN repeats.
+      status: pending
+    - test_name: test_fobs_m2_an_unanswered_handshake_times_out_and_is_retried
+      description: A server that accepts UDP and never answers the handshake times out after the bound and is dialed again.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - crates/ah-server/src/direct_upstream.rs - retried_failure and the once-per-streak pattern to reuse
+    - crates/ah-server/src/server_pool.rs - reconnect loop, upstream_server_reconnect_failed
+    - crates/ah-rest-api-contract/src/redaction.rs - redact_secrets
+    - crates/ah-rest-server/src/daemon_channel.rs - DaemonChannels, ChannelGuard
+
+** FOBS-M3: `ah daemon` for this machine, `ah hub` for a hub, and the daemon's log
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FOBS-M1
+   :complexity: large
+   :END:
+
+   Serves FOBS-AREQ7, FOBS-AREQ8. Resolves issue
+   2026-11-02-resident-mode-commands-exist-as-ah-daemon-and-ah-server-but-specs-name-only-ah-server
+   and issue 2026-11-02-ah-server-sends-every-log-line-to-a-file-so-a-service-managers-journal-sees-none.
+
+*** Deliverables
+    - [ ] Move every command that acts on this machine to ah daemon per CLI/server.md § Planned Changes (its daemon, install, enrollment-agent and the hidden in-VM helpers), move the hub's commands to ah hub, remove the ah server group, and move every service unit and package hook to the new spelling.
+    - [ ] A service-managed or hand-started daemon logs to stderr; the on-demand daemon keeps its file.
+    - [ ] Add ah daemon logs [--follow] [--since]; ah daemon status prints version, commit and log_file.
+    - [ ] Update CLI/server.md, Auto-Daemonization.md and every spec, skill and doc that names a moved command.
+
+*** Verification
+    - test_name: test_fobs_m3_each_daemon_command_exists_only_under_ah_daemon
+      description: ah --help lists each local-daemon command once, under ah daemon, and each hub command under ah hub; ah server is an unknown command.
+      status: pending
+    - test_name: test_fobs_m3_a_service_managed_daemon_logs_to_stderr
+      description: A daemon started without --log-file writes its key events to stderr.
+      status: pending
+      negative_control: The on-demand daemon spawned with --log-file still writes its file and not stderr.
+    - test_name: test_fobs_m3_ah_daemon_logs_reads_the_daemons_recent_events
+      description: ah daemon logs --since prints the recent key events of an on-demand and of an isolated daemon.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - crates/ah-cli/src/daemon/mod.rs - DaemonSubcommands
+    - crates/ah-cli/src/server/mod.rs - ServerCommands (the duplicates)
+    - crates/ah-background/src/lib.rs - the on-demand spawn of ah daemon serve
+    - crates/ah-cli/src/daemon/serve.rs - the deprecation banner that points the other way
+    - nix/home-manager-module.nix, nix/darwin-module.nix, packaging/macos/com.agent-harbor.server.plist - units that start ah server start
+
+** FOBS-M4: The `ah sessions` command group
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FOBS-M1
+   :complexity: large
+   :END:
+
+   Serves FOBS-AREQ6.
+
+*** Deliverables
+    - [ ] Rename the ah session group to ah sessions and remove the singular, with every subcommand and option kept.
+    - [ ] Fold ah session-file into ah sessions file, removing the top-level command.
+    - [ ] Update every spec, ah-lib skill and prompt, doc, test and help text that names ah session (about 745 occurrences in 83 specs, 135 in ah-lib).
+
+*** Verification
+    - test_name: test_fobs_m4_every_session_subcommand_answers_under_ah_sessions
+      description: Each of the group's subcommands parses under ah sessions, and ah session is an unknown command.
+      status: pending
+    - test_name: verify_fobs_m4_no_spec_or_skill_names_ah_session
+      description: A grep over specs, ah-lib and docs finds no remaining ah session invocation.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - crates/ah-cli/src/lib.rs - Commands::Session
+    - crates/ah-cli/src/session_cmd.rs - SessionCommands
+
+** FOBS-M5: `ah sessions` lists local and upstream sessions with their upload state
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FOBS-M4
+   :complexity: large
+   :END:
+
+   Serves FOBS-AREQ2, FOBS-AREQ6.
+
+*** Deliverables
+    - [ ] The daemon RPC GetUpstreamSessions with the fields of Fleet-Observability.md § 4.1.
+    - [ ] ah sessions lists the daemon's sessions and every connected server's, one row per session, with the filters of CLI/session.md § Planned Changes.
+    - [ ] ah sessions show prints Upstream: per server and the recorder's relay state in --json.
+    - [ ] GetServerConnections gains the reverse stream, owed and failing counts and the sync status; ah servers status names no session.
+
+*** Verification
+    - test_name: test_fobs_m5_a_session_on_this_machine_and_the_hub_is_one_row
+      description: A local session registered with the hub is listed once, naming both.
+      status: pending
+    - test_name: test_fobs_m5_the_upload_filter_lists_only_failing_sessions
+      description: --upload failing lists the session whose server refuses its appends and no other.
+      status: pending
+    - test_name: test_fobs_m5_show_names_the_upload_state_per_server
+      description: ah sessions show prints the state, acknowledged records and last error for each server.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - crates/ah-server/src/direct_upstream.rs - Sent, OutboxState, the per-session state the RPC reads
+    - crates/ah-cli/src/session_cmd.rs - the list and show renderers
+
+** FOBS-M6: The hub's origin view, "last heard" and executor presence
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FOBS-M1
+   :complexity: medium
+   :END:
+
+   Serves FOBS-AREQ9 (the ordinary surfaces), FOBS-AREQ10, FOBS-AREQ11.
+
+*** Deliverables
+    - [ ] The hub stores each direct session's last upload time and acknowledged sequence; origin gains deviceId, registeredAt, lastRegisteredAt, lastUploadAt, acknowledgedSeq, channelConnected and lastHeardAt.
+    - [ ] GET /api/v1/direct-origins and ah servers origins.
+    - [ ] GET /api/v1/executors reports presence as health, with lastHeartbeatAt and connectedAt; healthy=true matches available only.
+    - [ ] Amend AD-AREQ6 (the device id is shown) and REST-Service/API.md.
+
+*** Verification
+    - test_name: test_fobs_m6_last_heard_follows_uploads_without_re_registration
+      description: A session that uploads but does not re-register shows a current lastHeardAt.
+      status: pending
+    - test_name: test_fobs_m6_an_executor_whose_heartbeats_stopped_reads_offline
+      description: health reads offline after the heartbeats stop, and healthy=true excludes it.
+      status: pending
+
+** FOBS-M7: The admin fleet view
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FOBS-M5 FOBS-M6
+   :complexity: large
+   :END:
+
+   Serves FOBS-AREQ9 (the admin surface).
+
+*** Deliverables
+    - [ ] The admin scope on the hub owner's credential (and the organization administrator role on a multi-tenant hub) per Fleet-Observability.md § 4.5.
+    - [ ] GET /api/v1/admin/fleet/upstream-sessions relays GetUpstreamSessions to every connected daemon over the reverse stream and merges the answers, marking origins that did not answer.
+    - [ ] ah sessions --server <hub> --all-origins reads it.
+
+*** Verification
+    - test_name: e2e_fobs_m7_one_command_lists_every_machines_sessions
+      description: With a real hub and two host daemons, the fleet view names every session, which ones the hub holds and why the others are missing.
+      status: pending
+      negative_control: An ordinary credential is refused.
+
+** FOBS-M8: Metrics and their surfaces
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FOBS-M3 FOBS-M5
+   :external_prereqs: OpenTelemetry-Observability-Export.md
+   :complexity: large
+   :END:
+
+   Serves FOBS-AREQ3.
+
+*** Deliverables
+    - [ ] Render the metrics of Fleet-Observability.md § 5 from the status documents.
+    - [ ] The [observability.metrics] surfaces: ah daemon metrics and the hub's authenticated route (always on), the Prometheus listener (off by default), and OTLP through the OpenTelemetry exporter (off by default).
+    - [ ] Document the settings in Configuration.md.
+
+*** Verification
+    - test_name: test_fobs_m8_each_surface_reads_the_same_values
+      description: The same metric reads the same value through ah, a Prometheus scrape and a test OTLP collector.
+      status: pending
+    - test_name: test_fobs_m8_a_disabled_surface_opens_no_port
+      description: With only the ah surface on, the process listens on no metrics port.
+      status: pending
+    - test_name: test_fobs_m8_no_label_is_a_session_id_or_free_text
+      description: The exposition of a daemon with 50 sessions has no session id or free text in any label.
+      status: pending
+
+** FOBS-M9: The LLM proxy's events, refusals and `ah proxy status`
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FOBS-M2
+   :complexity: medium
+   :END:
+
+   Serves FOBS-AREQ13.
+
+*** Deliverables
+    - [ ] Per-request lines at DEBUG; refusals and upstream failures at WARN with the client status given.
+    - [ ] A refusal names the device id, or the first 8 hex characters of an unknown credential's digest.
+    - [ ] /status gains recent_refusals and open_tunnels; requests_total gains provider and client_status_class.
+    - [ ] ah proxy status [--server <name>].
+
+*** Verification
+    - test_name: test_fobs_m9_one_unknown_credential_logs_one_digest_prefix
+      description: Two refused attempts with one unknown credential log the same 8-character prefix and never the token.
+      status: pending
+    - test_name: test_fobs_m9_ah_proxy_status_shows_recent_refusals
+      description: ah proxy status prints recent refusals by code, and no device id or digest.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - crates/llm-api-proxy/src/admin.rs - the /status document
+    - crates/llm-api-proxy/src/remote/observability.rs - metrics
+
+** FOBS-M10: Fleet builds carry their own version
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FOBS-M0
+   :END:
+
+   Serves FOBS-AREQ5 (telling fleet pins apart from the hub).
+
+*** Deliverables
+    - [ ] Each fleet pin is a patch bump (just bump-patch, committed, no tag), per Versioning-Strategy.md § Fleet Builds.
+    - [ ] Add the bump to the pin rollout of Live-Upgrades.md § Fleet Procedure, and a check that refuses a pin whose version an earlier pin had.
+
+*** Verification
+    - test_name: verify_fobs_m10_a_pin_with_a_used_version_is_refused
+      description: The rollout check refuses a pin at a commit whose version matches an earlier pin's.
+      status: pending
+
+** FOBS-M11: "Hub" everywhere
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FOBS-M3
+   :complexity: large
+   :END:
+
+   Serves FOBS-AREQ16.
+
+*** Deliverables
+    - [ ] Rename ah servers to ah hubs and --server to --hub on every command; the catalog becomes [hubs.<name>].
+    - [ ] Migrate [servers.<name>] entries to [hubs.<name>] when a configuration is loaded, never dropping one, and log the migration once.
+    - [ ] Update Configuration.md, the CLI specs, every spec, ah-lib skill, doc, NixOS and home-manager module and test that names a server catalog entry, ah servers or --server.
+
+*** Verification
+    - test_name: test_fobs_m11_an_old_servers_catalog_is_migrated_on_load
+      description: A configuration with [servers.hub] loads as [hubs.hub], ah hubs list shows it, and nothing is dropped.
+      status: pending
+      negative_control: A configuration that already uses [hubs.<name>] is loaded unchanged.
+    - test_name: verify_fobs_m11_no_command_or_option_is_named_server
+      description: ah --help and every subcommand's help name no server group and no --server option.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - crates/ah-cli/src/server_catalog.rs - the ah servers group (ServersArgs)
+    - crates/ah-config-types/src/server.rs - ServerEntry, the [servers.<name>] catalog

@@ -1,0 +1,275 @@
+#+TITLE: Promotion Monitor: agents -> dev Campaign Progress in the WebUI and TUI Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: PMON-M1 then PMON-P1 on high-mem-server: StoryBook prototypes for the operator's review before PMON-M2 builds the live panel. PMON-M0's spec entries go to the operator with the first prototypes.
+  :last_updated: 2026-11-04
+  :current_milestone: PMON-M1
+  :executive_summary: Planned. A Plugin-Framework UI plugin that shows, per repository, where its agents -> dev promotion stands and which session owns it; later contributed by the agents-branch-workflow practice.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: (1) An operator or manager sees, for every product repository in scope, where its agents -> dev promotion stands (the phases of the promotion procedure), its stabilisation branch, its pull request checks and the session working on it, in the WebUI and the TUI, without reading terminal panes. (2) The repositories and sessions that need someone surface as inbox items. (3) The surface ships as the agents-branch-workflow practice's UI, so enabling "Use agents branch" turns it on.
+  :related_specs: [[file:../specs/Plugin-Framework.md][Plugin-Framework.md]], [[file:../specs/Extensions.md][Extensions.md]], [[file:../specs/Enabled-Practices.md][Enabled-Practices.md]], [[file:../specs/Server-Initiated-Workflows.md][Server-Initiated-Workflows.md]], [[file:../specs/Forge-CI-Provider-Contracts.md][Forge-CI-Provider-Contracts.md]], [[file:../specs/Fleet-Monitoring.md][Fleet-Monitoring.md]]
+  :END:
+
+  Operator direction (2026-11-04): Agent Harbor gets custom surfaces in the
+  WebUI and TUI for monitoring the progress of agents -> dev promotion
+  campaigns. They are designed and built ad hoc first, and later become UI
+  contributed by the "Use agents branch" practice (=agents-branch-workflow=,
+  specs/Enabled-Practices.md § Branching practices).
+
+  *Field evidence.* On 2026-11-04 the manager =promotions= (m4) ran 10
+  promotion sessions over 83 Metacraft repositories. Finding what needed it
+  meant reading tmux panes, and one session sat 9 hours on a permission
+  prompt before the hub's =awaiting_input= showed it. The dotfiles tool
+  =bin/promotion-status= (zah/dotfiles, docs/fleet-tooling-migration.md row
+  21) is the playground this plan ports: one batched GitHub GraphQL query
+  per 8 repositories and one =ah session list= on the hub give every
+  repository's phase in about 40 s. Its header defines the phases, and its
+  =--json= output is this plan's reference for the equivalence check in
+  PMON-M4.
+
+  *Why a Plugin-Framework UI plugin.* A practice is an Extension
+  (Enabled-Practices.md § Overview), and an Extension contributes workspace
+  UI through =[[ui_plugins]]= entries that are Plugin-Framework plugins
+  (Extensions.md § The superset manifest). Built as a plugin from the start,
+  turning it into the practice's UI is one manifest line (PMON-M5). The
+  plugin runtime is implemented behind =experimental.plugins= (Plugin-Framework
+  X0-X8). A =panel= renders on the WebUI Analytics screen
+  (=webui/app/src/components/plugins/LivePluginPanels.tsx=) and in the TUI
+  Analytics band (=crates/ah-tui/src/view/plugin_panel.rs=), and
+  =inboxItems= render in the dashboard inbox. No WebUI or TUI code changes
+  are needed for PMON-M1 to PMON-M4.
+
+  *What exists and what does not (origin/agents b910866174).*
+  - The promotion workflow itself (Server-Initiated-Workflows.md
+    § agents-to-dev promotion) is EP9 in
+    milestones/2026-10-06-Enabled-Practices.milestones.org: planned. Until it
+    lands, this plugin computes the state from the forge. Once it lands, the
+    plugin reads the promotion task's state instead (PMON-M5), so the two
+    never disagree.
+  - The forge write client (EP8, =crates/ah-bot-manager/src/forge_write/=)
+    is not exposed over REST. The plugin-side =forge.provider@1= /
+    =ci.provider@1= providers exist only as test fixtures (Plugin-Framework
+    X9c, in progress). PMON-M1 decides between consuming them and reading the
+    GitHub GraphQL API with the =network= and =secrets= capabilities, and
+    records why.
+  - Hub sessions of =ai --ah-lite= launches carry their host and, from
+    2026-11-04, the description =<window>@<manager>= that dotfiles'
+    =fleet-campaign launch= passes as =ah <agent> --description=. They carry no
+    owner or labels yet (specs/Fleet-Monitoring.md, draft). PMON-M3 joins
+    sessions by description and moves to owner/labels when Fleet-Monitoring
+    lands.
+  - Server install still reads =ah-extra.json= and ignores =[[ui_plugins]]=
+    (=crates/ah-rest-server/src/plugin_install.rs=); Extensions M5 is
+    partially completed. PMON-M5 depends on it.
+
+  Executors (one window per host, queue in order; check
+  =fleet-campaign capacity <host>= and free disk first):
+  | Host            | Milestones, in order                     | Why                                                        |
+  |-----------------+------------------------------------------+------------------------------------------------------------|
+  | high-mem-server | PMON-M1, PMON-P1, PMON-M2, PMON-M3, PMON-M4 | Linux, disk for the Rust TUI tests; reaches the fleet hub  |
+
+  Cross-host ordering: before starting a milestone, pull this file and check
+  that its =:depends_on:= milestones are =completed=.
+
+  External steps, named in advance:
+  - The operator approved the development on 2026-11-04 and gives detailed
+    feedback on the first prototypes (PMON-P1). PMON-M2 does not start until
+    that feedback is recorded in PMON-P1.
+  - The operator approves PMON-M0's Spec Changes entries. PMON-M1 to PMON-M4
+    build the ad-hoc plugin and do not wait for that approval (operator
+    direction above). PMON-M5 does.
+  - Enabling =experimental.plugins= on the fleet hub (macbook-2012) for the
+    field check in PMON-M4 is the operator's step; until then PMON-M4 runs a
+    local server against the hub's data.
+
+* Milestones
+
+** PMON-M0: Specify the promotion monitor as the agents-branch-workflow practice's UI
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] =specs/Enabled-Practices.md= § Branching practices: =agents-branch-workflow= contributes the promotion monitor through =[[ui_plugins]]=, with an AREQ stating the outcome (initiative goals 1 and 2), the phase vocabulary of the promotion procedure, and where it renders (Analytics panel and inbox items now).
+    - [ ] Open decision for the operator, recorded in that spec: does the monitor also need a dedicated page, which needs a Plugin-Framework placement beyond =panel= (Plugin-Framework.md § Extension Points defines none)?
+    - [ ] Every changed spec has a =*** Spec Changes= entry with =approval: approved … (feedback <id>)=, or the milestone stays =partially_completed=.
+
+*** Verification
+    - test_name: just lint-specs
+      file: Justfile
+      description: The repository's spec lint passes on the changed specs.
+      status: pending
+    - test_name: ah lint milestones/2026-11-04-Promotion-Monitor.milestones.org
+      description: This plan passes the milestones linter.
+      status: pending
+
+*** Manual steps required
+    - The operator reads the changed sections and approves them.
+
+*** Modules to Study & Entry Points
+    - =ah-lib/guides/Spec-Driven-Development.md=, =specs/Spec-Writing.md=: AREQ form.
+    - =specs/Enabled-Practices.md= § Branching practices, § Practice-owned server resources.
+
+** PMON-M1: Phase model over recorded forge facts
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] A =promotion-monitor= plugin under =js-libs/plugin-host/plugins/promotion-monitor/= (=ah-plugin.json= + module), modelled on =hello-panel= and the repo-stats fixture, off by default like every plugin.
+    - [ ] A pure function from one repository's forge facts (dev...agents ahead/behind, =agents-to-dev-*= branches with their tips and containment in dev, the latest pull requests into dev with their state and check rollup) to its phase. Phases, as dotfiles =bin/promotion-status= defines them: =in-sync=, =to-promote=, =step5-owed=, =stabilising=, =stale-stabilising= (tip and name date both older than 48 h), =pr-pending=, =pr-red=, =pr-green=, =pr-closed-unmerged=, =anomaly-several-open=.
+    - [ ] Forge access: either =consumes: forge.provider@1 / ci.provider@1= (if X9c's providers can answer these facts) or a GitHub GraphQL reader under the =network= and =secrets= capabilities, batched and halving its batch on HTTP 502. The choice and its reason go in this milestone's Implementation Details.
+    - [ ] Recorded GraphQL responses as fixtures, captured once from the real repositories of the 2026-11-04 campaign, covering every phase.
+
+*** Verification
+    - test_name: promotion-monitor phase model
+      file: js-libs/plugin-host/tests/promotion-monitor-phases.test.ts
+      description: Each fixture yields its recorded phase; a branch cut today from an old agents tip is stabilising, not stale; an open pull request on a branch contained in dev keeps it unlanded.
+      status: pending
+      falsifying_mutation: Deriving staleness from the tip commit date alone turns the fresh-branch fixture stale.
+      negative_control: A repository with agents == dev is in-sync with no branch listed.
+
+*** Modules to Study & Entry Points
+    - =js-libs/plugin-host/plugins/hello-panel/=, =js-libs/plugin-host/tests/fixtures/plugins-live-x5/repo-stats/=, =tests/repo-stats-live.test.ts=.
+    - =crates/ah-plugin-protocol/src/repo_stats.rs=; =specs/Forge-CI-Provider-Contracts.md=.
+    - dotfiles =bin/promotion-status= (=classify=, =REPO_FIELDS=): the reference.
+    - =metacraft-dev-guidelines/policies/how-to-promote-agents-to-dev.md=: the procedure the phases follow.
+
+** PMON-P1: StoryBook prototypes for the operator's review
+   :PROPERTIES:
+   :status: planned
+   :depends_on: PMON-M1
+   :complexity: medium
+   :END:
+
+   Operator direction (2026-11-04): schedule the first prototypes early, as
+   StoryBook stories the operator can comment on, and refine from that
+   feedback before the live panel is built.
+
+*** Deliverables
+    - [ ] Stories under =webui/app/src/stories/promotion-monitor/= that mount the plugin's real web rendering (the HTML its =renderWeb= produces, inside the same box =LivePluginPanels= gives a panel) over fixture state, never a re-implementation of the panel in the story.
+    - [ ] Stories of the TUI rendering: the plugin's ANSI frames for the Analytics band, shown through =@xterm/xterm= at the band's sizes (narrow, wide).
+    - [ ] Fixture state from the real campaign: the =promotion-status --json= snapshot of 2026-11-04 (83 repositories, every phase present), plus hand-made states only where no capture shows one: empty, loading, forge error, a hub that is unreachable, and an 80+ repository overflow.
+    - [ ] Inbox item cards (PMON-M3's conditions) as stories, with their texts.
+    - [ ] Both colour themes the WebUI has, and the existing design tokens and panel styles; no hard-coded colours or sizes.
+    - [ ] StoryBook served from high-mem-server on a fixed LAN port in its own tmux window (=promotion-monitor-storybook=), and a capture matrix from =just webui-screenshot-stories= for the stories, for the operator's comments.
+    - [ ] The operator's feedback recorded in this milestone's Implementation Details, each item applied or answered, and the review repeated until the operator approves. The milestone stays =partially_completed= until then.
+
+*** Verification
+    - test_name: just webui-storybook-build
+      file: Justfile
+      description: The static StoryBook build succeeds with the new stories.
+      status: pending
+    - test_name: promotion-monitor stories render the plugin's own output
+      file: webui/app/src/stories/promotion-monitor/
+      description: Each story's DOM comes from the plugin's renderWeb output for its fixture (a test renders a story and compares it with renderWeb's HTML for the same state).
+      status: pending
+      falsifying_mutation: A story that hard-codes its table instead of calling renderWeb fails the comparison.
+
+*** Manual steps required
+    - The operator reviews the stories and the capture matrix and comments; the manager relays the comments into the session.
+
+*** Modules to Study & Entry Points
+    - =webui/app/.storybook/=, =webui/app/src/stories/= (existing stories), =scripts/webui-storybook-dev.sh=, =webui/app/scripts/capture-storybook-screenshots.ts=.
+    - =webui/app/src/components/plugins/LivePluginPanels.tsx=: the panel box the stories reuse.
+
+** PMON-M2: Panel on the WebUI and the TUI
+   :PROPERTIES:
+   :status: planned
+   :depends_on: PMON-M1 PMON-P1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] A =panel= with =surfaces: ["web", "tui"]=: one row per repository (phase, agents ahead, dev ahead, stabilisation branch, pull request and its checks, owning session), ordered by urgency as =promotion-status= orders it, with a filter on phase.
+    - [ ] Web rendering as HTML with =data-ah-action= links to the pull request and the session; TUI rendering as ANSI that fits the Analytics band and degrades to counts per phase when narrow.
+    - [ ] Polling at a configurable interval (option, default 5 min), with the last refresh time shown.
+
+*** Verification
+    - test_name: promotion-monitor panel renders on web
+      file: js-libs/plugin-host/tests/promotion-monitor-live.test.ts
+      description: With the phase fixtures, the live plugin host serves a web frame listing every repository with its phase and pull request link.
+      status: pending
+    - test_name: promotion-monitor panel renders in the TUI
+      file: crates/ah-tui/tests/tui_dashboard_pty_promotion_monitor.rs
+      description: The TUI Analytics band shows the panel's rows from the plugin's ANSI frames (pattern of tui_dashboard_pty_plugin_panel.rs).
+      status: pending
+    - test_name: promotion-monitor panel in the WebUI
+      file: webui/e2e-tests/tests/plugin-promotion-monitor.spec.ts
+      description: The Analytics screen shows the panel with experimental.plugins on (pattern of plugin-panel-live.spec.ts).
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =webui/app/src/components/plugins/LivePluginPanels.tsx=; =crates/ah-tui/src/view/plugin_panel.rs=, =view/plugin_feed.rs=, =analytics_view.rs=.
+    - =crates/ah-rest-server/src/plugin_frames.rs= =PluginFrameHub=; =plugin_host_supervisor.rs=.
+
+** PMON-M3: Owning sessions and inbox items
+   :PROPERTIES:
+   :status: planned
+   :depends_on: PMON-M2
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Each row names the session working on the repository and whether it awaits input, read from the server's session list (=data.read=). Until Fleet-Monitoring's owner and labels exist, the join is a campaign map (option: session description -> repositories), as =promotion-status='s campaign file.
+    - [ ] Inbox items for what needs someone: =anomaly-several-open=, =step5-owed=, =pr-closed-unmerged=, =pr-red= with no push for a configurable time, =stale-stabilising= with no owning session, and an owning session that awaits input. Each item opens the pull request or the session.
+    - [ ] An item resolves itself when its condition clears.
+
+*** Verification
+    - test_name: promotion-monitor inbox items
+      file: js-libs/plugin-host/tests/promotion-monitor-inbox.test.ts
+      description: Each condition raises one item, a cleared condition resolves it, and a healthy campaign raises none.
+      status: pending
+      falsifying_mutation: Raising pr-red on any red rollup, ignoring the time since the last push, raises an item for a pull request whose fix was just pushed.
+
+*** Modules to Study & Entry Points
+    - =webui/app/src/components/plugins/LivePluginInbox.tsx=; =crates/ah-plugin-protocol/src/inbox.rs=.
+    - =specs/Fleet-Monitoring.md= (draft): the owner and attention model this join gives way to.
+
+** PMON-M4: Field check against the live campaign
+   :PROPERTIES:
+   :status: planned
+   :depends_on: PMON-M3
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] Run the plugin against the 2026-11-04 promotion campaign (its campaign map from =~/.local/state/promotions/campaigns.json= on m4) and compare every repository with =promotion-status --json= taken at the same time.
+    - [ ] Every difference is either explained by a race (a push between the two reads, shown by re-running both) or filed as an issue in the repository whose behaviour is wrong.
+
+*** Verification
+    - test_name: manual equivalence check
+      description: For every repository of the campaign, the panel shows the same phase, branch, pull request and session as promotion-status --json; the comparison is committed under this milestone's Implementation Details.
+      status: pending
+
+*** Manual steps required
+    - The operator enables =experimental.plugins= on a server the check can use (the fleet hub, or a local server reading the hub's sessions).
+
+** PMON-M5: Contributed by the agents-branch-workflow practice
+   :PROPERTIES:
+   :status: planned
+   :depends_on: PMON-M0 PMON-M4
+   :complexity: medium
+   :END:
+
+   Blocked until server install loads =[[ui_plugins]]= (Extensions M5) and,
+   for task-backed state, the promotion workflow exists (Enabled-Practices
+   EP9).
+
+*** Deliverables
+    - [ ] =ah-lib/extensions/agents-branch-workflow/extension.toml= lists =[[ui_plugins]] path = "ui/promotion-monitor"=; enabling the practice turns the monitor on for its scope, and its =repository-class= option limits it to product repositories.
+    - [ ] With EP9 present, the plugin reads each promotion task's state and operations instead of recomputing them from the forge, and falls back to the forge for repositories with no promotion task.
+
+*** Verification
+    - test_name: practice enablement turns the monitor on
+      file: crates/ah-extensions/tests/ (practice ui_plugins enablement)
+      description: Enabling agents-branch-workflow at a scope installs and enables promotion-monitor there; disabling the practice removes it.
+      status: pending

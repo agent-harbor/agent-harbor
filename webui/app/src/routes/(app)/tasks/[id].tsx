@@ -49,6 +49,7 @@ import {
   createResource,
   createEffect,
   on,
+  untrack,
   onCleanup,
   onMount,
   type JSX,
@@ -146,6 +147,13 @@ import { useLoginRequests } from '../../../hooks/useLoginRequests';
 import { LoginRequiredCard } from '../../../components/task-details/cards/LoginRequiredCard';
 import type { StatusFilter } from '../../../viewmodel/modified-files-vm';
 import { TaskDetailsLayoutVM } from '../../../viewmodel/task-details-layout-vm';
+import {
+  centerViewFor,
+  readCenterViewPreference,
+  sessionHasTerminal,
+  writeCenterViewPreference,
+  type CenterView,
+} from '../../../viewmodel/center-view-vm';
 import type { DiffSummaryStats } from '../../../viewmodel/task-diff-summary-vm';
 import { MilestoneProgressVM } from '../../../viewmodel/milestone-progress-vm';
 import type { SessionTimeline as ScrubberTimeline } from '../../../viewmodel/timeline-vm';
@@ -833,7 +841,17 @@ function TaskDetailsPageInner() {
   // sidebar to widen the center column for the agent's fixed grid; the prior
   // files-panel visibility is restored on switch-back. We never resize the
   // shared agent PTY to fit — only the surrounding layout adapts.
-  const [centerView, setCenterView] = createSignal<'activity' | 'terminal'>('activity');
+  //
+  // Which view shows is derived (`center-view-vm`): the Terminal for a session
+  // that has one, unless the viewer chose Activity, whose choice is kept per
+  // browser. The effect that applies it is below, where `task` is known.
+  const [centerViewChoice, setCenterViewChoice] = createSignal<CenterView | null>(
+    readCenterViewPreference(),
+  );
+  // Set when an ended session's recording played back without a byte of
+  // terminal output: it has nothing to show in the Terminal view.
+  const [recordingHadNoTerminal, setRecordingHadNoTerminal] = createSignal(false);
+  const [centerView, setCenterView] = createSignal<CenterView>('activity');
   const [terminalGrid, setTerminalGrid] = createSignal<TerminalGridSize>({ cols: 80, rows: 24 });
   let filesVisibleBeforeTerminal = true;
 
@@ -853,7 +871,7 @@ function TaskDetailsPageInner() {
     }),
   );
 
-  const switchCenterView = (next: 'activity' | 'terminal') => {
+  const applyCenterView = (next: CenterView) => {
     if (next === centerView()) return;
     if (next === 'terminal') {
       filesVisibleBeforeTerminal = isFilesVisible();
@@ -1030,6 +1048,30 @@ function TaskDetailsPageInner() {
     ].includes(status);
   });
   const terminalReadOnly = createMemo(() => terminalEnded() || terminalWatchOnly());
+
+  // The view the page shows (see `center-view-vm`), applied with its sidebar
+  // transition whenever an input changes: the session, the viewer's choice,
+  // or a recording that turned out to hold no terminal.
+  createEffect(
+    on(
+      () => focusedSessionId(),
+      () => setRecordingHadNoTerminal(false),
+    ),
+  );
+  createEffect(() => {
+    const hasTerminal = sessionHasTerminal(task());
+    const next = centerViewFor({
+      hasTerminal: hasTerminal === undefined ? undefined : hasTerminal && !recordingHadNoTerminal(),
+      preference: centerViewChoice(),
+    });
+    // The transition reads layout state it must not subscribe to.
+    if (next) untrack(() => applyCenterView(next));
+  });
+  /** A tab click: the viewer's choice, remembered for every session page. */
+  const switchCenterView = (next: CenterView) => {
+    setCenterViewChoice(next);
+    writeCenterViewPreference(next);
+  };
   const terminalWsUrl = createMemo(() => {
     // Only build the WS URL when the Terminal view is active — avoids opening a
     // socket for sessions the user never inspects, and keeps the memo inert
@@ -3041,6 +3083,7 @@ function TaskDetailsPageInner() {
                           onGrid={grid => setTerminalGrid(grid)}
                           spans={terminalLinkSpans()}
                           onOpenFileLink={handleOpenFileLink}
+                          onRecordingWithoutTerminal={() => setRecordingHadNoTerminal(true)}
                         />
                       </Show>
                     </div>

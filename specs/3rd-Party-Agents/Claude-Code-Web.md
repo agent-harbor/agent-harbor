@@ -95,6 +95,17 @@ No API keys needed - uses web-based OAuth flow.
 
 ## Agent Harbor Integration Strategy
 
+### Environment bootstrap (implemented)
+
+Like the other hosted providers, Claude Code cloud sessions can run the
+Agent Harbor "go" / `start-work` protocol. The environment's setup script
+runs `claude-code-setup`, which registers `claude-code-session-start` as a
+SessionStart hook. See [docs/Claude-Code-Cloud-Setup.md](../../docs/Claude-Code-Cloud-Setup.md)
+for setup steps and how the legacy `codex-setup` steps map to the cached
+setup-script phase and the per-session hook phase.
+
+### Task submission and monitoring (proposed)
+
 For Claude Code web, Agent Harbor would need **browser automation** (not CLI):
 
 1. **Submit Task via Browser**:

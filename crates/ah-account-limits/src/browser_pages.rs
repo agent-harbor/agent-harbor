@@ -161,6 +161,15 @@ impl BrowserService {
                     recognise: claude_json_recognise,
                     parse: claude_json_parse,
                 },
+                // Milestone AL50 (*U*): the same JSON with neither
+                // `five_hour` nor `seven_day`, its windows in `limits[]`
+                // only (the body variant `v2`). An empty `limits[]` is "no
+                // subscription windows", a successful read with no window.
+                Variant {
+                    id: "claude_json_v2",
+                    recognise: claude_json_v2_recognise,
+                    parse: claude_json_v2_parse,
+                },
                 Variant {
                     id: "claude_dom_meters_v1",
                     recognise: dom_meters_recognise,
@@ -467,6 +476,17 @@ fn claude_json_recognise(reading: &PageReading<'_>) -> bool {
     })
 }
 
+/// `claude_json_v2` (milestone AL50): the anchors of the body variant `v2`,
+/// neither `five_hour` nor `seven_day` and a `limits` array, so that a
+/// capture matches exactly one of `claude_json_v1` and `claude_json_v2`.
+fn claude_json_v2_recognise(reading: &PageReading<'_>) -> bool {
+    json_object(reading).is_some_and(|members| {
+        !members.contains_key("five_hour")
+            && !members.contains_key("seven_day")
+            && members.get("limits").is_some_and(Value::is_array)
+    })
+}
+
 fn chatgpt_json_recognise(reading: &PageReading<'_>) -> bool {
     json_object(reading).is_some_and(|members| {
         members.contains_key("plan_type") && members.contains_key("rate_limit")
@@ -560,6 +580,15 @@ fn json_body_parse(
     endpoint: UsageEndpoint,
     reading: &PageReading<'_>,
 ) -> PageField<Vec<PageWindow>> {
+    Ok(non_empty(json_body_windows(endpoint, reading)?)?)
+}
+
+/// [`json_body_parse`] without its [`non_empty`] rule: every window of the
+/// in-page JSON, none at all included.
+fn json_body_windows(
+    endpoint: UsageEndpoint,
+    reading: &PageReading<'_>,
+) -> PageField<Vec<PageWindow>> {
     let PageReading::Json { body, now_ms } = reading else {
         return Err(FieldClass::MissingField.into());
     };
@@ -567,13 +596,19 @@ fn json_body_parse(
         VariantError::Parse { class, field, .. } => ParseFailure { class, field },
         VariantError::UnknownVariant { .. } => FieldClass::TypeMismatch.into(),
     })?;
-    Ok(non_empty(
-        windows.into_iter().map(PageWindow::from_body).collect(),
-    )?)
+    Ok(windows.into_iter().map(PageWindow::from_body).collect())
 }
 
 fn claude_json_parse(reading: &PageReading<'_>) -> PageField<Vec<PageWindow>> {
     json_body_parse(UsageEndpoint::AnthropicOauthUsage, reading)
+}
+
+/// `claude_json_v2` (milestone AL50): the body variant `v2`'s reading, with
+/// no window a successful read ("no subscription windows": the spec relaxes
+/// [`non_empty`] for this variant only). The collector then records no row
+/// and no marker, and the account's earlier rows stay.
+fn claude_json_v2_parse(reading: &PageReading<'_>) -> PageField<Vec<PageWindow>> {
+    json_body_windows(UsageEndpoint::AnthropicOauthUsage, reading)
 }
 
 fn chatgpt_json_parse(reading: &PageReading<'_>) -> PageField<Vec<PageWindow>> {

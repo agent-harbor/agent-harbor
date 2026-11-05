@@ -330,6 +330,26 @@ impl LayeredExtensionStore<'_> {
     }
 }
 
+impl LayeredExtensionStore<'_> {
+    /// The validated manifest `name` resolves to: the installed Extension's
+    /// when the store holds one (it shadows a built-in of the same name,
+    /// whatever its category), else the built-in's, else `None`.
+    ///
+    /// An installed manifest that cannot be read is an error rather than a
+    /// fall-through to the built-in it shadows, so a broken override is never
+    /// mistaken for the Extension it replaced. Unlike
+    /// [`ExtensionStore::extension_dir`] this never writes an embedded
+    /// built-in's payload to disk.
+    pub fn manifest(&self, name: &str) -> Result<Option<ExtraManifest>> {
+        if let Some(dir) = self.installed.extension_dir(name) {
+            return read_installed_manifest(&dir)
+                .map(Some)
+                .with_context(|| format!("installed Extension {name} ({})", dir.display()));
+        }
+        Ok(self.builtins.get(name).map(|entry| entry.manifest.clone()))
+    }
+}
+
 /// Read and validate an installed Extension's manifest.
 fn read_installed_manifest(dir: &Path) -> Result<ExtraManifest> {
     let path = ah_config_types::extensions::discover_manifest_in(dir)
@@ -403,6 +423,14 @@ impl InstalledWithBuiltins {
     /// The built-in catalog.
     pub fn builtins(&self) -> &BuiltinCatalog {
         &self.builtins
+    }
+
+    /// The installed store with the built-ins beneath it, as a
+    /// [`LayeredExtensionStore`]: the view that lists a category
+    /// ([`LayeredExtensionStore::list_by_category`]) and answers a name's
+    /// manifest ([`LayeredExtensionStore::manifest`]).
+    pub fn layered(&self) -> LayeredExtensionStore<'_> {
+        LayeredExtensionStore::new(&self.installed, &self.builtins)
     }
 
     /// The default-enablement layer of the built-ins not shadowed by an
@@ -718,6 +746,18 @@ mod tests {
         // The layered store resolves both layers by name.
         assert!(layered.extension_names().contains(&"plain".to_string()));
         assert!(layered.extension_names().contains(&"tpl-c".to_string()));
+
+        // `manifest` answers a name from the same layers: the installed copy
+        // shadows the built-in, a built-in answers alone, an unknown name is
+        // `None`, and an installed manifest that cannot be read is an error
+        // naming it rather than a fall-through to a built-in.
+        let description =
+            |name: &str| layered.manifest(name).unwrap().map(|manifest| manifest.description);
+        assert_eq!(description("tpl-b").as_deref(), Some("installed b"));
+        assert_eq!(description("tpl-a").as_deref(), Some("built-in a"));
+        assert_eq!(description("no-such-extension"), None);
+        let error = layered.manifest("tpl-bad").unwrap_err();
+        assert!(format!("{error:#}").contains("tpl-bad"), "{error:#}");
     }
     #[test]
     fn test_embedded_builtin_materializes_once_into_a_content_addressed_copy() {
