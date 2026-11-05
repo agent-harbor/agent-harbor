@@ -25,6 +25,9 @@ import { ModifiedFiles } from '../../components/task-details/ModifiedFiles';
 import { ActivityTimeline } from '../../components/task-details/ActivityTimeline';
 import { TerminalPanel } from '../../components/task-details/TerminalPanel';
 import { InboxItemStrip } from '../../components/task-details/InboxItemStrip';
+import { TaskPriorityLight } from '../../components/task-details/TaskPriorityLight';
+import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
+import { InboxNavigation } from '../../components/common/InboxNavigation';
 import { InstructionsCard } from '../../components/task-details/InstructionsCard';
 import { FileDiff } from '../../components/task-details/FileDiff';
 import { TaskDiffSummary } from '../../components/task-details/TaskDiffSummary';
@@ -318,6 +321,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
   const {
     api,
     answerQuestion,
+    menuSections,
+    events,
     activeChatSession,
     branchOptions,
     capabilities,
@@ -348,6 +353,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     handleLoadFullFile,
     handleNavigateToFile,
     handleOpenFileLink,
+    handleOpenTerminalFileLink,
+    handleOpenTerminalSession,
+    terminalLinkResolver,
     handleReclaimSnapshots,
     handleScrubberBranch,
     handleScrubberMomentClick,
@@ -434,7 +442,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     timelineBusyMoment,
     timelineFocusMoment,
     timelineSeek,
-    workspaceName,
     workspacePath,
   } = props.vm;
 
@@ -456,88 +463,128 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
         data-center-view={centerView()}
         data-session-status={focusedSessionStatus() ?? ''}
       >
-        {/* Task detail header — SessionBreadcrumbs (with live agents row +
-            Manager chevron + popup), feedback badge, semantic search. The
-            breadcrumb and controls are separate flexible groups so long VM
-            session ids can shrink or wrap without painting over neighbors. */}
-        <div
-          class="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-center gap-x-2 gap-y-1 border-b border-bdr bg-surface-card px-2 py-1.5 sm:flex sm:flex-wrap sm:px-4 sm:py-2"
-          data-testid="task-details-header"
-        >
-          <TaskDetailsSidebarToggleButton
-            side="left"
-            active={taskDetailsLayout().isTaskListVisible}
-            onClick={() => setTaskListVisible(visible => !visible)}
-          />
-          <div class="min-w-0 overflow-hidden sm:min-w-[12rem] sm:flex-[1_1_18rem]">
-            <SessionBreadcrumbs
-              workspaceName={workspaceName()}
-              sessionPath={[
-                {
-                  id: focusedSessionId() ?? taskId() ?? 'task',
-                  name: promptDisplayTitle(
-                    task()?.prompt,
-                    `Task ${focusedSessionId() ?? taskId()}`,
-                    80,
-                  ),
-                  isActive: true,
-                },
-              ]}
-              sessions={sessionInfos()}
-              sessionGraph={sessionGraph()}
-              currentSessionId={focusedSessionId() ?? taskId() ?? ''}
-              onNavigate={id => navigate(`/tasks/${id}`)}
-              onWorkspaceClick={() => navigate('/')}
-              activeAgents={managerFollowup.activeAgents()}
-              focusedAgentId={managerFollowup.focusedAgentId()}
-              isManagerPopupOpen={managerFollowup.isPopupOpen()}
-              onFocusAgent={managerFollowup.setFocusedAgentId}
-              onToggleManagerPopup={managerFollowup.togglePopup}
-              onCloseManagerPopup={managerFollowup.closePopup}
-              renderManagerPopup={() => {
-                const mgr = managerFollowup.managerAgent();
-                if (!mgr) return null;
-                return (
-                  <>
-                    <ManagerPopupHeader
-                      managerAgent={mgr}
-                      onClose={() => managerFollowup.closePopup()}
-                    />
-                    <div class="p-2">
-                      <InstructionsCard
-                        onSubmit={text => {
-                          void managerFollowup.submitManagerInstruction(text);
-                        }}
-                        onStop={() => console.log('[TaskDetails] Stop Manager')}
-                        showModelSelector={true}
-                        selectedModels={[{ model: 'Claude Opus 4.6', count: 1 }]}
-                        onModelsChange={s => console.log('Manager models:', s)}
-                        contextUsagePercent={28}
-                        placeholder="Message the Manager. Supports @file and /workflow autocomplete, drag-drop attachments, model override."
-                        registerPromptTextarea={el => managerFollowup.registerTextarea(el)}
-                        submissionState={
-                          managerFollowup.submissionState() === 'submitting'
-                            ? 'submitting'
-                            : managerFollowup.submissionState() === 'confirmed'
-                              ? 'confirmed'
-                              : 'idle'
-                        }
-                      />
-                      <Show when={managerFollowup.submissionState() === 'error'}>
-                        <div class="mt-1 px-1 text-[10px] text-red-400">
-                          Failed to send: {managerFollowup.lastError()}
-                        </div>
-                      </Show>
-                    </div>
-                  </>
-                );
-              }}
-            />
-          </div>
-
+        {/* Task detail header (TDP-AREQ2, TDP-AREQ5, TDP-AREQ8, TDP-AREQ9): one row of
+            controls (sidebar toggle, menu, priority light, the single breadcrumb,
+            inbox, search, sidebar toggle) and, below it, a separate wrapping row
+            for the secondary chips and actions, so nothing can paint over the
+            breadcrumb however narrow the window is. */}
+        <header class="border-b border-bdr bg-surface-card" data-testid="task-details-header">
           <div
-            class="col-span-2 flex w-full min-w-0 flex-wrap items-center justify-start gap-1.5 sm:col-auto sm:w-auto sm:flex-[1_1_30rem] sm:justify-end sm:gap-2"
-            data-testid="task-details-header-controls"
+            class="flex min-w-0 items-center gap-2 px-2 py-1.5 sm:px-4"
+            data-testid="task-details-header-main"
+          >
+            <TaskDetailsSidebarToggleButton
+              side="left"
+              active={taskDetailsLayout().isTaskListVisible}
+              onClick={() => setTaskListVisible(visible => !visible)}
+            />
+            <HamburgerMenu sections={menuSections()} isActive={() => false} />
+            <Show when={focusedSessionId()}>
+              {sessionId => (
+                <TaskPriorityLight sessionId={sessionId()} priority={task()?.priority} />
+              )}
+            </Show>
+            <div class="min-w-0 flex-1">
+              <SessionBreadcrumbs
+                sessionPath={[
+                  {
+                    id: focusedSessionId() ?? taskId() ?? 'task',
+                    name: promptDisplayTitle(
+                      task()?.prompt,
+                      `Task ${focusedSessionId() ?? taskId()}`,
+                      80,
+                    ),
+                    isActive: true,
+                  },
+                ]}
+                sessions={sessionInfos()}
+                sessionGraph={sessionGraph()}
+                currentSessionId={focusedSessionId() ?? taskId() ?? ''}
+                onNavigate={id => navigate(`/tasks/${id}`)}
+                activeAgents={managerFollowup.activeAgents()}
+                focusedAgentId={managerFollowup.focusedAgentId()}
+                isManagerPopupOpen={managerFollowup.isPopupOpen()}
+                onFocusAgent={managerFollowup.setFocusedAgentId}
+                onToggleManagerPopup={managerFollowup.togglePopup}
+                onCloseManagerPopup={managerFollowup.closePopup}
+                renderManagerPopup={() => {
+                  const mgr = managerFollowup.managerAgent();
+                  if (!mgr) return null;
+                  return (
+                    <>
+                      <ManagerPopupHeader
+                        managerAgent={mgr}
+                        onClose={() => managerFollowup.closePopup()}
+                      />
+                      <div class="p-2">
+                        <InstructionsCard
+                          onSubmit={text => {
+                            void managerFollowup.submitManagerInstruction(text);
+                          }}
+                          onStop={() => console.log('[TaskDetails] Stop Manager')}
+                          showModelSelector={true}
+                          selectedModels={[{ model: 'Claude Opus 4.6', count: 1 }]}
+                          onModelsChange={s => console.log('Manager models:', s)}
+                          contextUsagePercent={28}
+                          placeholder="Message the Manager. Supports @file and /workflow autocomplete, drag-drop attachments, model override."
+                          registerPromptTextarea={el => managerFollowup.registerTextarea(el)}
+                          submissionState={
+                            managerFollowup.submissionState() === 'submitting'
+                              ? 'submitting'
+                              : managerFollowup.submissionState() === 'confirmed'
+                                ? 'confirmed'
+                                : 'idle'
+                          }
+                        />
+                        <Show when={managerFollowup.submissionState() === 'error'}>
+                          <div class="mt-1 px-1 text-[10px] text-red-400">
+                            Failed to send: {managerFollowup.lastError()}
+                          </div>
+                        </Show>
+                      </div>
+                    </>
+                  );
+                }}
+              />
+            </div>
+            <div
+              class="flex flex-none items-center gap-1.5"
+              data-testid="task-details-header-controls"
+            >
+              <InboxNavigation />
+              {/* Semantic search toggle button */}
+              <button
+                onClick={() => setShowSemanticSearch(prev => !prev)}
+                disabled={!workspacePath()}
+                class={`flex-shrink-0 p-1.5 rounded transition-colors duration-200 ${
+                  workspacePath()
+                    ? 'text-secondary hover:text-brand hover:bg-surface-hover cursor-pointer'
+                    : 'text-muted cursor-not-allowed'
+                }`}
+                title={workspacePath() ? 'Semantic search' : 'No workspace path available'}
+                aria-label="Toggle semantic search"
+                data-testid="semantic-search-toggle"
+              >
+                <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    stroke-width="2"
+                    d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"
+                  />
+                </svg>
+              </button>
+
+              <TaskDetailsSidebarToggleButton
+                side="right"
+                active={taskDetailsLayout().isFilesVisible}
+                onClick={() => setFilesVisible(visible => !visible)}
+              />
+            </div>
+          </div>
+          <div
+            class="flex min-w-0 flex-wrap items-center gap-1.5 border-t border-bdr-subtle px-2 py-1 empty:hidden sm:px-4"
+            data-testid="task-details-header-info"
           >
             {/* Session-Analytics M4: session-health chips (halts prevented +
                 changes recorded · disk). Halts deep-links to Session Analytics
@@ -699,48 +746,13 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 {exportError()}
               </span>
             </Show>
-
-            {/* Semantic search toggle button */}
-            <button
-              onClick={() => setShowSemanticSearch(prev => !prev)}
-              disabled={!workspacePath()}
-              class={`flex-shrink-0 p-1.5 rounded transition-colors duration-200 ${
-                workspacePath()
-                  ? 'text-secondary hover:text-brand hover:bg-surface-hover cursor-pointer'
-                  : 'text-muted cursor-not-allowed'
-              }`}
-              title={workspacePath() ? 'Semantic search' : 'No workspace path available'}
-              aria-label="Toggle semantic search"
-              data-testid="semantic-search-toggle"
-            >
-              <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  stroke-width="2"
-                  d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"
-                />
-              </svg>
-            </button>
-
-            <TaskDetailsSidebarToggleButton
-              side="right"
-              active={taskDetailsLayout().isFilesVisible}
-              onClick={() => setFilesVisible(visible => !visible)}
-            />
           </div>
-        </div>
+        </header>
 
         {/* Inbox Prioritization M5: the focused session's priority and
             warmth, and its inbox explanation while it waits. */}
         <Show when={focusedSessionId()} keyed>
-          {sessionId => (
-            <InboxItemStrip
-              sessionId={sessionId}
-              priority={task()?.priority}
-              cacheWarmth={task()?.cacheWarmth}
-            />
-          )}
+          {sessionId => <InboxItemStrip sessionId={sessionId} cacheWarmth={task()?.cacheWarmth} />}
         </Show>
 
         {/* Semantic search panel overlay */}
@@ -1079,6 +1091,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                       {ownerSessionId => (
                         <ActivityTimeline
                           sessionId={ownerSessionId}
+                          subscribeToSessionEvents={events}
                           sessionStatus={focusedSessionStatus()!}
                           initialEvents={initialActivityEvents}
                           initialEventsOwnerSessionId={initialActivityEventsOwnerSessionId}
@@ -1150,7 +1163,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                           initialRows={terminalGrid().rows}
                           onGrid={grid => setTerminalGrid(grid)}
                           spans={terminalLinkSpans()}
-                          onOpenFileLink={handleOpenFileLink}
+                          onOpenFileLink={handleOpenTerminalFileLink}
+                          linkResolver={terminalLinkResolver}
+                          onOpenSession={handleOpenTerminalSession}
                           onRecordingWithoutTerminal={() => setRecordingHadNoTerminal(true)}
                         />
                       </Show>

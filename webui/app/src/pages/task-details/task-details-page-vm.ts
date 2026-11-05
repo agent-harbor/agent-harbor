@@ -32,10 +32,16 @@ import { historyQueryAdmitsLocalCodingSession } from '@agent-harbor/webui-shared
 import { isServer } from 'solid-js/web';
 import { isTerminalStatus } from '@agent-harbor/sse-client';
 import { normalizeLinkSpans } from '@agent-harbor/webui-shared/lib/linkify';
-import { SPAN_TERMINAL, type LinkSpan } from '@agent-harbor/webui-shared/lib/hit-test';
+import {
+  SPAN_TERMINAL,
+  type LinkSpan,
+  type LinkTarget,
+} from '@agent-harbor/webui-shared/lib/hit-test';
 import { ApiClientError, isLinkSpansEvent } from '@agent-harbor/rest-client';
 import type { ModifiedFile } from '../../components/task-details/file-types';
 import { createFileLinkOpener, type OpenedReadonlyFile } from '../../lib/file-link-opener';
+import { terminalLinkLookups } from '../../lib/terminal-link-rest';
+import { TerminalLinkResolver } from '../../lib/terminal-smart-links';
 import {
   sessionPtyUrlFromEventsUrl,
   type TerminalGridSize,
@@ -98,7 +104,6 @@ import {
   resolveTaskScopedRouteId,
 } from '../../viewmodel/task-details-task-scope-vm';
 import { getRepoName, promptDisplayTitle } from '../../viewmodel/session-card-vm';
-import { buildTaskDetailsRouteBreadcrumbLabels } from '../../viewmodel/task-details-route-breadcrumbs-vm';
 
 type SnapshotBackedDiffResponse =
   | SnapshotDiffResponse
@@ -290,6 +295,7 @@ function decodeRouteSegment(segment: string): string {
     return segment;
   }
 }
+import { getAppMenuSections } from '../../lib/nav-registry';
 import { HistoryReadRefused } from './history-types';
 import type { ChatHistorySessionDetailDto, ChatHistorySessionItemDto } from './history-types';
 import type { TaskDetailsServices } from './services';
@@ -301,8 +307,9 @@ export function createTaskDetailsPageVM(services: TaskDetailsServices) {
     },
   } as Record<string, string | undefined>;
   const navigate = services.router.navigate;
-  const setBreadcrumbs = services.breadcrumbs.set;
   const { capabilities } = services.platform;
+  // Every navigation destination, for the hamburger menu (TDP-AREQ8).
+  const menuSections = createMemo(() => getAppMenuSections(capabilities()));
 
   // Session-Sharing WS9: the Share control's scope policy is server-driven,
   // sourced from the platform capabilities `sharing` object (mirroring the
@@ -1697,21 +1704,25 @@ export function createTaskDetailsPageVM(services: TaskDetailsServices) {
   // activity subscription, so the route must not mount a second timeline VM.
   const modifiedFilesResult = useModifiedFiles(liveFocusedSessionId, {
     autoSubscribe: true,
+    subscribe: services.events,
   });
 
   // Manager-follow-up: live agents row + chevron + popup at the breadcrumb tail.
-  const managerFollowup = useManagerFollowup({ taskId: taskScopedId });
+  const managerFollowup = useManagerFollowup({ taskId: taskScopedId, api: services.api });
 
   // Sudo-broker approval (M5 auto-mount): polls the focused session's pending
   // privileged-command requests and surfaces the `SudoApprovalCard` whenever one
   // is live, removing it once every request is resolved.
-  const sudoApprovals = useSudoApprovals({ sessionId: liveFocusedSessionId });
+  const sudoApprovals = useSudoApprovals({ sessionId: liveFocusedSessionId, api: services.api });
 
   // Egress (domain) broker approval (EG1 auto-mount): polls the focused
   // session's pending network-access requests and surfaces the
   // `DomainApprovalCard` whenever one is live, removing it once every request is
   // resolved. The analog of the sudo auto-mount above.
-  const domainApprovals = useDomainApprovals({ sessionId: liveFocusedSessionId });
+  const domainApprovals = useDomainApprovals({
+    sessionId: liveFocusedSessionId,
+    api: services.api,
+  });
 
   // Moderated-driving suggestions (Session-Sharing M9 auto-mount): polls the
   // focused session's pending suggest-and-approve queue and surfaces the
@@ -1719,14 +1730,14 @@ export function createTaskDetailsPageVM(services: TaskDetailsServices) {
   // dismiss) whenever a suggest-mode participant proposes a message, removing it
   // once every proposal is resolved. `suggestions.pendingCount()` feeds the
   // pending-proposal count indicator.
-  const suggestions = useSuggestions({ sessionId: liveFocusedSessionId });
+  const suggestions = useSuggestions({ sessionId: liveFocusedSessionId, api: services.api });
 
   // Interactive login request (M3 auto-mount): polls the durable login-request
   // stream and surfaces the blocked-bucket `LoginRequiredCard` — sorted ahead of
   // async feedback — whenever a `LoginRequest` for this task is pending, keeping
   // a just-completed request visible long enough to render its ✓ success state
   // in place. Cancelling withdraws the request (tearing down the surface).
-  const loginRequests = useLoginRequests({ taskId: taskScopedId });
+  const loginRequests = useLoginRequests({ taskId: taskScopedId, api: services.api });
 
   const sessionInfos = createMemo((): SessionInfo[] => {
     const resp = taskSessionGraph();
@@ -1806,12 +1817,12 @@ export function createTaskDetailsPageVM(services: TaskDetailsServices) {
   // M5: Token usage accumulation from TurnComplete SSE events.
   // Subscribes to the same focused leaf session's SSE stream (deduplicated by SSE manager)
   // and publishes token snapshots to the TokenUsageContext for the Footer.
-  useTokenUsage(liveFocusedSessionId);
+  useTokenUsage(liveFocusedSessionId, { subscribe: services.events });
 
   // Context files tracking from ContextFiles SSE events.
   // Subscribes to the same focused leaf session's SSE stream (deduplicated by SSE manager)
   // and maintains a ContextFilesVM for the sidebar panel.
-  const contextFilesResult = useContextFiles(liveFocusedSessionId);
+  const contextFilesResult = useContextFiles(liveFocusedSessionId, { subscribe: services.events });
   const contextFilesGrouped = createMemo(() => {
     contextFilesResult.updateTrigger();
     return contextFilesResult.contextFiles().grouped;
@@ -1821,35 +1832,9 @@ export function createTaskDetailsPageVM(services: TaskDetailsServices) {
     return contextFilesResult.contextFiles().totalCount;
   });
 
-  // Breadcrumb management
-  createEffect(() => {
-    const currentTask = task();
-    const currentTaskId = taskId();
-
-    if (currentTaskId && currentTask) {
-      setBreadcrumbs(
-        buildTaskDetailsRouteBreadcrumbLabels({
-          taskId: currentTaskId,
-          workspaceName: workspaceName(),
-        }).map(crumb =>
-          crumb.kind === 'workspace'
-            ? {
-                label: crumb.label,
-                onClick: () => navigate('/'),
-              }
-            : {
-                label: crumb.label,
-              },
-        ),
-      );
-    } else {
-      setBreadcrumbs([]);
-    }
-  });
-
-  onCleanup(() => {
-    setBreadcrumbs([]);
-  });
+  // The page has one breadcrumb, the one its header renders (TDP-AREQ2). The
+  // global navbar and its `workspace / task` trail are not shown on this route,
+  // so nothing is written to the shared breadcrumb context.
 
   // Synchronize the search query and status filter with the ModifiedFilesVM.
   // The VM handles filtering/sorting internally, so we push filter state
@@ -1952,6 +1937,40 @@ export function createTaskDetailsPageVM(services: TaskDetailsServices) {
     api: services.api,
   });
 
+  // Smart links in the terminal (specs/WebUI-Terminal-Links.md). One resolver
+  // per page (the page is keyed on the route's id, TDP-AREQ14), so its cache of
+  // answers lives as long as the page. Paths resolve in the focused session's
+  // workspace; `resolve-path` is skipped for a session whose machine withholds
+  // its workspace (issues/2026-11-05-resolve-path-indexes-the-hub-for-a-direct-session).
+  const terminalLinkResolver = new TerminalLinkResolver({
+    viewedSessionId: () => focusedSessionId(),
+    // Only the focused session's own data says whether its workspace is
+    // withheld; while it is loading, `task()` may still be the previous one.
+    canResolvePaths: () => {
+      const session = task();
+      return (
+        session != null &&
+        session.id === focusedSessionId() &&
+        !(session.withheld ?? []).includes('workspace')
+      );
+    },
+    snapshotId: () => timelineSeek()?.snapshotId,
+    directory: () => services.terminalLinkDirectory.current(),
+    refreshDirectory: () => services.terminalLinkDirectory.refresh(),
+    ...terminalLinkLookups(services.api),
+  });
+  // A file followed from the terminal shows the files sidebar, which the
+  // Terminal view hides to make room for the grid (TLINK-AREQ3, TDP-AREQ10).
+  const handleOpenTerminalFileLink = (target: LinkTarget) => {
+    setFilesVisible(true);
+    handleOpenFileLink(target);
+  };
+  // A session followed from the terminal switches the page by a client-side
+  // route change (TLINK-AREQ3, TDP-AREQ14). Warming it on hover is the
+  // TDP-AREQ1 warm-item cache's job once it exists.
+  const handleOpenTerminalSession = (id: string) =>
+    navigate(withSidebarQuery(`/tasks/${encodeURIComponent(id)}`));
+
   const handleNavigateToFile = (direction: 'prev' | 'next', currentIndex: number) => {
     const files = filteredModifiedFiles();
     const targetIndex = direction === 'prev' ? currentIndex - 1 : currentIndex + 1;
@@ -1988,7 +2007,9 @@ export function createTaskDetailsPageVM(services: TaskDetailsServices) {
 
   return {
     answerQuestion,
+    menuSections,
     api: services.api,
+    events: services.events,
     activeChatSession,
     branchOptions,
     capabilities,
@@ -2019,6 +2040,9 @@ export function createTaskDetailsPageVM(services: TaskDetailsServices) {
     handleLoadFullFile,
     handleNavigateToFile,
     handleOpenFileLink,
+    handleOpenTerminalFileLink,
+    handleOpenTerminalSession,
+    terminalLinkResolver,
     handleReclaimSnapshots,
     handleScrubberBranch,
     handleScrubberMomentClick,

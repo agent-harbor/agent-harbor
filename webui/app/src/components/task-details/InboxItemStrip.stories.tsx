@@ -31,7 +31,6 @@ type Story = StoryObj<typeof InboxItemStrip>;
 export const HighAndWarm: Story = {
   args: {
     sessionId: 'session-1',
-    priority: 'high',
     cacheWarmth: { state: 'warm', confidence: 'exact', deadline: inMinutes(4) },
   },
 };
@@ -39,7 +38,6 @@ export const HighAndWarm: Story = {
 export const NormalAndCold: Story = {
   args: {
     sessionId: 'session-2',
-    priority: 'normal',
     cacheWarmth: { state: 'cold', confidence: 'estimated' },
   },
 };

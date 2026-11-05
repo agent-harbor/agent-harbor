@@ -123,8 +123,12 @@ describe('Task details live wiring', () => {
     expect(source, `log: ${logPath}`).toContain('<StartingPointImageGcStatus');
     expect(source, `log: ${logPath}`).toContain('const liveFocusedSessionId = createMemo');
     expect(source, `log: ${logPath}`).toContain('useModifiedFiles(liveFocusedSessionId');
-    expect(source, `log: ${logPath}`).toContain('useTokenUsage(liveFocusedSessionId)');
-    expect(source, `log: ${logPath}`).toContain('useContextFiles(liveFocusedSessionId)');
+    expect(source, `log: ${logPath}`).toContain(
+      'useTokenUsage(liveFocusedSessionId, { subscribe: services.events })',
+    );
+    expect(source, `log: ${logPath}`).toContain(
+      'useContextFiles(liveFocusedSessionId, { subscribe: services.events })',
+    );
     expect(source, `log: ${logPath}`).toContain('focusedSessionStatus() !== undefined');
     expect(source, `log: ${logPath}`).toContain('sessionStatus={focusedSessionStatus()!}');
     expect(source, `log: ${logPath}`).not.toContain('import { useSessionDetails }');
