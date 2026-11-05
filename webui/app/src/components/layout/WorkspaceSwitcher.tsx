@@ -7,10 +7,13 @@
  * Dropdown in the navbar for switching between workspaces.
  * Shows the current workspace name; clicking opens a list of all workspaces
  * with initials, name, and repository count. Includes a "Create Workspace"
- * option at the bottom.
+ * option at the bottom. When a `templatePicker` is supplied, "Create Workspace"
+ * opens the Workspace Template Picker modal (Workspace-Templates M6) instead of
+ * calling `onCreate`.
  */
 
 import { createSignal, For, Show } from 'solid-js';
+import { Portal } from 'solid-js/web';
 import type { Workspace } from '@agent-harbor/rest-client';
 
 import {
@@ -18,6 +21,11 @@ import {
   getWorkspaceInitials,
   sortWorkspaces,
 } from '../../viewmodel/workspace-vm';
+import { WorkspaceTemplatePicker } from './WorkspaceTemplatePicker';
+import type {
+  LoadTemplates,
+  SubmitWorkspaceTemplate,
+} from '../../viewmodel/workspace-template-picker-vm';
 
 // =============================================================================
 // Props
@@ -32,6 +40,14 @@ export interface WorkspaceSwitcherProps {
   onSwitch?: (workspace: Workspace) => void;
   /** Called when the user clicks "Create Workspace" */
   onCreate?: () => void;
+  /**
+   * The New Workspace template picker. When present, "Create Workspace" opens
+   * the picker modal (Workspace-Templates M6) instead of calling `onCreate`.
+   */
+  templatePicker?: {
+    loadTemplates: LoadTemplates;
+    onSubmit: SubmitWorkspaceTemplate;
+  };
 }
 
 // =============================================================================
@@ -42,7 +58,9 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
   const [isOpen, setIsOpen] = createSignal(false);
 
   const sorted = () => sortWorkspaces(props.workspaces);
-  const hasMultiple = () => props.workspaces.length > 1 || props.onCreate;
+  const canCreate = () => Boolean(props.onCreate || props.templatePicker);
+  const hasMultiple = () => props.workspaces.length > 1 || canCreate();
+  const [pickerOpen, setPickerOpen] = createSignal(false);
 
   const handleSelect = (workspace: Workspace) => {
     if (workspace.id !== props.currentWorkspace.id) {
@@ -52,7 +70,11 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
   };
 
   const handleCreate = () => {
-    props.onCreate?.();
+    if (props.templatePicker) {
+      setPickerOpen(true);
+    } else {
+      props.onCreate?.();
+    }
     setIsOpen(false);
   };
 
@@ -170,7 +192,7 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
           </div>
 
           {/* Create workspace option */}
-          <Show when={props.onCreate}>
+          <Show when={canCreate()}>
             <div class="border-t border-bdr-subtle">
               <button
                 type="button"
@@ -192,6 +214,19 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
             </div>
           </Show>
         </div>
+      </Show>
+      {/* Portalled: the navbar's backdrop blur makes it the containing block of
+          fixed descendants, which would clip the modal to the header. */}
+      <Show when={pickerOpen() && props.templatePicker}>
+        {picker => (
+          <Portal>
+            <WorkspaceTemplatePicker
+              loadTemplates={picker().loadTemplates}
+              onSubmit={picker().onSubmit}
+              onClose={() => setPickerOpen(false)}
+            />
+          </Portal>
+        )}
       </Show>
     </div>
   );

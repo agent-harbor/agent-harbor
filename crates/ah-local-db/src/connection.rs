@@ -342,6 +342,15 @@ const MIGRATION_LOCK_POLL: Duration = Duration::from_millis(25);
 /// The first 200 bytes of a `/proc/<pid>/cmdline`, as text with the argument
 /// separators as spaces. The raw bytes are cut, not the decoded text: a cut
 /// inside a multi-byte character would panic the very open this diagnoses.
+///
+/// Gated because its only production caller is the `#[cfg(target_os = "linux")]`
+/// arm of `migration_lock_holder` -- `/proc/locks` and `/proc/<pid>/cmdline`
+/// exist nowhere else -- so on any other platform this function is dead and
+/// `-D warnings` turns that into `error: could not compile ah-local-db`, which
+/// fails the workspace clippy hook and so blocks EVERY commit from a macOS
+/// worktree, whatever it touched. `test` is in the list because the body is
+/// platform-neutral byte handling and its test is worth running everywhere.
+#[cfg(any(target_os = "linux", test))]
 fn command_line_summary(mut bytes: Vec<u8>) -> String {
     bytes.truncate(200);
     String::from_utf8_lossy(&bytes).replace('\0', " ").trim_end().to_string()

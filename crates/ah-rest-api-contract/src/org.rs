@@ -515,6 +515,193 @@ pub struct WorkspaceOrgChartResponse {
     pub live_sources: OrgChartLiveSources,
 }
 
+// ---------------------------------------------------------------------------
+// Workspace Template catalog (`GET /api/v1/extensions?category=workspace-template`)
+// ---------------------------------------------------------------------------
+//
+// What the WebUI New Workspace template picker renders
+// (`specs/Workspace-Templates.md` "WebUI Surface"). The entries are the
+// templates' **manifest data**, as `ah workspace templates show --json` reads
+// it: `${options.<key>}` references in a cron expression or a spend envelope
+// are left as written, so a client can preview the effect of an override
+// without a round trip. The authoritative validation and the configuration
+// diff stay with `ah workspace init --template ... --dry-run`.
+
+/// Where a Workspace Template Extension was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum ExtensionCatalogSource {
+    /// Shipped in `ah-lib/extensions/`.
+    BuiltIn,
+    /// Installed in the Extension store (it shadows a built-in of its name).
+    Installed,
+}
+
+/// One declared `[[options]]` entry of a template (`--set <key>=<value>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct TemplateOptionNode {
+    /// The option key.
+    pub key: String,
+    /// `string`, `bool`, `int`, `enum`, `secret-ref` or `duration`.
+    #[serde(rename = "type")]
+    pub option_type: String,
+    /// Form label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Help text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The default, spelled as `--set` takes it (`true`, `2500`, `ask`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    /// The allowed values of an `enum` option.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enum_values: Vec<String>,
+    /// The template does not resolve without a value.
+    pub required: bool,
+}
+
+/// A directory the template scaffolds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct TemplateDirectoryNode {
+    /// Workspace-relative path.
+    pub path: String,
+    /// Whether a starter `README.md` is written when none exists.
+    pub has_readme: bool,
+}
+
+/// A role the template contributes to `[org.roles]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct TemplateRoleNode {
+    /// The role id.
+    pub id: String,
+    /// Human-readable title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The department the role owns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub department: Option<String>,
+    /// Granted request categories (dotted), or `*`.
+    pub grants: Vec<String>,
+    /// The monthly spend envelope as written in the manifest: a USD integer,
+    /// `unlimited`, or a `${options.<key>}` reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monthly_spend_usd: Option<String>,
+}
+
+/// A recurring heartbeat the template installs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct TemplateScheduleNode {
+    /// The schedule id.
+    pub id: String,
+    /// Human-readable title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The department served.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub department: Option<String>,
+    /// The cron expression as written (may hold a `${options.<key>}`).
+    pub cron: String,
+    /// What runs it (`@coordinator`).
+    pub target: String,
+    /// The accountable role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_role: Option<String>,
+}
+
+/// An event trigger the template installs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct TemplateTriggerNode {
+    /// The trigger id.
+    pub id: String,
+    /// Human-readable title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The source adapter (`http-webhook`).
+    pub source: String,
+    /// The delivery mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// What handles the event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// The accountable role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_role: Option<String>,
+}
+
+/// One escalation chain of a template.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct TemplateEscalationNode {
+    /// A dotted request category, or `default`.
+    pub category: String,
+    /// The role ids, in priority order.
+    pub roles: Vec<String>,
+}
+
+/// A Workspace Template Extension (`categories = ["workspace-template"]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceTemplateExtension {
+    /// The Extension name (`--template <name>`).
+    pub name: String,
+    /// Display title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Extension version.
+    pub version: String,
+    /// One-line description.
+    pub description: String,
+    /// The Extension's categories.
+    pub categories: Vec<String>,
+    /// Built in or installed.
+    pub source: ExtensionCatalogSource,
+    /// The operating model.
+    pub autonomy_mode: OrgAutonomyMode,
+    /// Practices the template enables.
+    pub enabled_practices: Vec<String>,
+    /// Connectors suggested for `--with`.
+    pub recommended_connectors: Vec<String>,
+    /// The `--set` options.
+    pub options: Vec<TemplateOptionNode>,
+    /// Directories scaffolded.
+    pub directories: Vec<TemplateDirectoryNode>,
+    /// Roles contributed.
+    pub roles: Vec<TemplateRoleNode>,
+    /// Escalation chains, sorted by category.
+    pub escalation: Vec<TemplateEscalationNode>,
+    /// Recurring heartbeats.
+    pub schedules: Vec<TemplateScheduleNode>,
+    /// Event triggers.
+    pub triggers: Vec<TemplateTriggerNode>,
+}
+
+/// `GET /api/v1/extensions?category=workspace-template`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceTemplateCatalogResponse {
+    /// The usable templates, sorted by name.
+    pub extensions: Vec<WorkspaceTemplateExtension>,
+    /// One line per Extension whose manifest could not be read (reported,
+    /// never dropped).
+    pub problems: Vec<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -842,5 +1029,73 @@ mod tests {
                 "{name} missing from the OpenAPI schema"
             );
         }
+    }
+
+    /// The Workspace Template catalog (`GET /api/v1/extensions?category=workspace-template`)
+    /// types are published too.
+    #[cfg(feature = "utoipa")]
+    #[test]
+    fn workspace_template_catalog_types_are_in_the_generated_openapi_schema() {
+        let schema = crate::openapi_schema();
+        let components = schema.components.expect("components");
+        for name in [
+            "WorkspaceTemplateCatalogResponse",
+            "WorkspaceTemplateExtension",
+            "TemplateOptionNode",
+            "TemplateDirectoryNode",
+            "TemplateRoleNode",
+            "TemplateScheduleNode",
+            "TemplateTriggerNode",
+            "TemplateEscalationNode",
+            "ExtensionCatalogSource",
+        ] {
+            assert!(
+                components.schemas.contains_key(name),
+                "{name} missing from the OpenAPI schema"
+            );
+        }
+    }
+
+    /// The wire spelling of the catalog: camelCase fields, kebab-case enums,
+    /// `type` for an option's type, and absent optional fields omitted. No mocks:
+    /// the JSON below is the document a client receives.
+    #[test]
+    fn workspace_template_catalog_wire_shape_round_trips() {
+        let wire = serde_json::json!({
+            "extensions": [{
+                "name": "solo-full-company",
+                "version": "1.0.0",
+                "description": "d",
+                "categories": ["workspace-template"],
+                "source": "built-in",
+                "autonomyMode": "department-owner",
+                "enabledPractices": ["workspace-coordinator"],
+                "recommendedConnectors": ["stripe-finance"],
+                "options": [{
+                    "key": "monthly_spend_cap_usd", "type": "int",
+                    "default": "2500", "required": false
+                }],
+                "directories": [{ "path": "specs", "hasReadme": true }],
+                "roles": [{
+                    "id": "finance_lead", "grants": ["spend.approve"],
+                    "monthlySpendUsd": "${options.monthly_spend_cap_usd}"
+                }],
+                "escalation": [{ "category": "spend.approve", "roles": ["finance_lead"] }],
+                "schedules": [{
+                    "id": "briefing", "cron": "0 8 * * *", "target": "@coordinator"
+                }],
+                "triggers": [{ "id": "triage", "source": "http-webhook" }]
+            }],
+            "problems": []
+        });
+        let parsed: WorkspaceTemplateCatalogResponse =
+            serde_json::from_value(wire.clone()).expect("parses");
+        assert_eq!(parsed.extensions[0].source, ExtensionCatalogSource::BuiltIn);
+        assert_eq!(
+            parsed.extensions[0].autonomy_mode,
+            OrgAutonomyMode::DepartmentOwner
+        );
+        assert_eq!(parsed.extensions[0].options[0].option_type, "int");
+        assert_eq!(serde_json::to_value(&parsed).expect("serializes"), wire);
     }
 }

@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: open -- no longer blocks bounding the root (see "2026-11-05" below); --owned-only/--orphans still have the defect
   :recorded: 2026-10-21
   :observed_in: agent-harbor @ 428470974 (=scripts/sweep-cargo-target.sh= last changed in 6fc76ab96c), run from the =history-backfill= workspace on a Linux dev host whose workspaces were created by =repro=
   :area: scripts/sweep-cargo-target.sh (the "Enumerate the checkouts that own a target dir" block that builds =live_ids=, and the =--owned-only= skip in the main loop); docs/contributors/Cargo-Target-Disk-Policy.md § 2
@@ -131,3 +131,12 @@
     the age-based eviction reclaims little even for directories the sweep can
     reach. Fixing ownership lets the sweep reach every directory. It does not
     by itself make the sweep reclaim more from them.
+
+* 2026-11-05: bounding the root no longer depends on this
+
+  The LRU sweep (=scripts/sweep-cargo-target-lru.sh=, Disk Policy § 6) never
+  asks who owns a directory. It decides from whether a live process holds the
+  directory, from LRU order, and from the cap. Sibling workspaces and deleted
+  scratchpad clones are bounded like any other directory. The ownership test
+  described here still decides what =--owned-only= and =--orphans= in
+  =sweep-cargo-target.sh= reach, so the defect stands for those flags.

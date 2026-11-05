@@ -1175,6 +1175,26 @@ Serves: LU-AREQ3, LU-AREQ6.
   whose runner is on an old build with `--runner-behind`.
 - During a viewer or agent upgrade the session stays `running`. It is never
   shown `stopped`, `failed` or `paused` because of an upgrade.
+- `reconnecting` ([OD-5](#od-5-the-status-of-a-session-during-the-reconnect-window)):
+  a `running` session whose recorder has not registered with the daemon since
+  the daemon started, and whose recorder process, as recorded by the previous
+  daemon (§ Daemon replacement), still runs. The session list and detail
+  responses carry it as `reconnecting: true` beside the status, which stays
+  `running`: a new `SessionStatus` would be rejected by older clients and by
+  the hub. It is set at the daemon's start for each session it found recorded
+  whose recorder process lives, and cleared when one of the session's
+  recorder connections (its control link or its event producer) registers,
+  or when that process exits. This holds whether or not the start reconciles
+  its sessions (a hot hand-over's successor does not): a session whose
+  recorder is gone will never reconnect, so it is never shown as if it would.
+  A direct session's recorder runs on another machine and is never awaited.
+  A session that is not `running` is never `reconnecting`.
+  `ah session list` prints it as a `reconnecting` column right after the
+  status, the way it prints `awaiting input`, so the status column stays the
+  word `--status` takes; `ah session show` prints a `Recorder:` line. It is
+  this daemon's view of its own links: it lives in the daemon's memory, is
+  not uploaded with the session row, and a hub lists such a session as
+  `running`.
 
 ## CLI
 
@@ -1547,11 +1567,46 @@ cannot be ordered. "Current" is a separate fact, implemented in LU-M2
     named could not serve here.
   - _Display:_ the visible `reconnecting` state of
     [OD-5](#od-5-the-status-of-a-session-during-the-reconnect-window)
-    (shown as such, never as `stopped`) is part of LU-M7 (§ Display),
-    together with the `UPGRADE` column. Until then, such a session reads
-    `running` during the window, which its live runner makes true. It
+    (shown as such, never as `stopped`) is part of LU-M7 (§ Display). It
     cannot be a new `SessionStatus`: older clients, and the hub, reject an
     unknown status, so it is an additive field of the session view.
+    _Implemented_ in LU-M7: the daemon's recording aggregator keeps the set
+    of sessions it awaits (`ah_rest_server::reconnect_window`) and the REST
+    session list and detail report it
+    (`crates/ah-server/tests/daemon_restart_adoption.rs`,
+    `a_session_awaiting_its_live_recorder_reads_reconnecting`).
+
+### Stale runner references
+
+A recorder that pins its runtime root records a `Runner` live reference in the
+activation store and removes it when it exits. A recorder killed outright (an
+OOM kill, a host crash) leaves the reference behind. Until 2026-11-05 the
+successor's pre-drain validation refused any runner reference whose pid was
+dead, so one such leftover blocked every later hand-over on the host: the
+pin-7 rollout failed on nixos-ci-bare-002 with "live runner reference … points
+at dead pid 563153", left from a crash hours earlier (issue
+`2026-11-05-a-runner-reference-left-by-a-crash-blocks-every-hand-over`). The
+same leftover also made every later daemon start skip its stale-session
+reconciliation, which counts live runner references the same way.
+
+The rule now: neither the hand-over nor the start's reconciliation counts a
+runner reference whose process is gone, and the hand-over removes it once the
+live references have passed validation, so a hand-over that fails leaves the
+store as it found it. Nothing is signalled. The process is gone when its pid
+is dead (or a zombie), or when the pid belongs to another process, one whose
+start time differs from the start time the reference records
+(`process_start_ticks`, the Linux `/proc/<pid>/stat` start time, written by
+recorders from this change on). When the start times cannot be compared (an
+older reference records none; off Linux there is none to read), a live pid
+counts as the runner: wall-clock times cannot stand in, since a process's
+start time is derived from the boot time and moves with every clock step, and
+such a pid never blocked a hand-over. A reference whose runner is alive is
+validated and adopted as before, and its unsupported protocol version still
+aborts the hand-over. A reference whose removal fails is logged and does not
+block the hand-over. Known limit: a recorder running in another pid namespace
+records a pid this rule reads in the daemon's; no production path writes one.
+Test: `e2e_public_activation_reaps_runner_references_whose_process_is_gone`
+(`crates/ah-cli/tests/daemon_hot_upgrade_m3.rs`).
 
 ## Tests
 

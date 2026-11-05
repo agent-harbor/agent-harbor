@@ -71,6 +71,8 @@ import type {
   CreateTaskRequest,
   CreateWorkspaceRequest,
   CatalogWorkspace,
+  WorkspaceOrgChartResponse,
+  WorkspaceTemplateCatalogResponse,
   EnrollWorkspaceRequest,
   ExecutionProfilePreview,
   ExecutionProfilePreviewRequest,
@@ -3412,6 +3414,29 @@ export class ApiClient {
     return this.request(`/workspaces/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     });
+  }
+
+  /**
+   * Fetches a workspace's Org-Chart & Heartbeat projection
+   * (`GET /api/v1/workspaces/{id}/org-chart`): roles, people, escalation
+   * chains, persistent agents, heartbeats and the spend circuit-breaker. Live
+   * fields are absent when their source was not read (see `liveSources`).
+   *
+   * @param id - Workspace identity (`ws_<ULID>`)
+   * @returns The projection
+   */
+  async getWorkspaceOrgChart(id: string): Promise<WorkspaceOrgChartResponse> {
+    return this.request(`/workspaces/${encodeURIComponent(id)}/org-chart`);
+  }
+
+  /**
+   * Lists the installed and built-in Workspace Templates
+   * (`GET /api/v1/extensions?category=workspace-template`).
+   *
+   * @returns The template catalog and any unreadable-manifest problems
+   */
+  async listWorkspaceTemplates(): Promise<WorkspaceTemplateCatalogResponse> {
+    return this.request('/extensions?category=workspace-template');
   }
 
   /**

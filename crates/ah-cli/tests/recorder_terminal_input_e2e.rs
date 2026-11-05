@@ -346,10 +346,13 @@ impl World {
         // session id, recorder and notification sockets, log file under the
         // real data directory) when the tests run inside an `ah` session.
         // `env` rather than `compgen -e`, which a bash built without
-        // programmable completion lacks.
+        // programmable completion lacks. The test-suite identity
+        // (`AH_TEST_SUITE_*`) stays: it is what binds the daemon this launch
+        // auto-starts to the test run, so that it ends with the run
+        // (`specs/Auto-Daemonization.md` § "Test-run binding").
         script.push_str(
-            "for v in $(env | sed -n 's/^\\(\\(AH\\|CLAUDE_CODE\\)_[A-Za-z0-9_]*\\)=.*/\\1/p'); \
-             do unset \"$v\"; done\n",
+            "for v in $(env | sed -n 's/^\\(\\(AH\\|CLAUDE_CODE\\)_[A-Za-z0-9_]*\\)=.*/\\1/p' \
+             | grep -v '^AH_TEST_SUITE_'); do unset \"$v\"; done\n",
         );
         for (key, value) in &vars {
             script.push_str(&format!("export {key}={}\n", quote(value)));
