@@ -1,0 +1,73 @@
+#+TITLE: A browser terminal freezes short of the agent's last output: the recorder control link drops the end of a burst, and only later output would announce the gap
+
+* Issue
+  :PROPERTIES:
+  :status: resolved for headless recordings (2026-11-05); open for the interactive recorder
+  :recorded: 2026-11-05
+  :observed_in: agent-harbor agents at 28f2d6cab; isolated workstation daemon (own AH_HOME) launching a stand-in TUI agent that writes 6 MiB, then waits for input
+  :area: crates/ah-tui/src/recorder_control_link.rs (forward_pty), crates/ah-tui/src/passthrough_control_bridge.rs
+  :evidence: webui/e2e-tests/webui-term/test_webui_terminal_bridge_real_session.spec.ts (2 of 4 runs, and 1 of 4 earlier: the panel stopped at "status 0073378" / "status 0073757" of about 75800, never showing the final screen); recorder_control_link::tests::waited_output_arrives_whole_however_far_the_task_manager_falls_behind
+  :END:
+
+* Observed
+
+  The browser terminal painted the session's screen correctly from a
+  snapshot, then showed no more output: its last line stayed at a status
+  line near the end of the agent's flood, and the final screen the agent drew
+  before waiting for input (=status done=, =READY-FOR-INPUT=) never
+  appeared, for two minutes. The daemon logged no warning.
+
+  =RecorderControlLink::forward_pty= never waits: when its queue
+  (=QUEUE_FRAMES=) is full the output is dropped, and the gap is announced
+  with the next output that fits. The headless recording's bridge forwarded
+  the session socket through it, so under a flood the queue filled and the
+  end of the burst was dropped. The agent then wrote nothing more, so no
+  gap was ever announced: the task manager's screen, and every follower's,
+  stayed short of what the agent last drew.
+
+* Expected
+
+  REST-Service/API.md § "Attach Session Terminal" and Auto-Daemonization.md
+  § "The two-process model": followers see the session's terminal; a gap is
+  announced so the screen can be rebuilt.
+
+* Resolved (headless recordings)
+
+  =RecorderControlLink::send_pty= waits for room instead of dropping, and
+  the bridge uses it: it reads the session socket in its own task, so it can
+  wait. The agent is never held up by this: the passthrough recorder serves
+  followers through a broadcast and drops one that falls behind (a write
+  over 500 ms, or a lagging receiver) instead of back-pressuring the PTY.
+
+  Waiting makes that eviction routine under a flood, so the bridge was
+  restructured per connection:
+  - output is read and forwarded in its own task, so a frame is never cut
+    short by another branch of the loop (the old =select!= could abandon a
+    half-read frame), and input never waits behind forwarding;
+  - the PTY offset delivered to the link is kept across connections, and a
+    reconnect's resent backlog forwards only the bytes past it (with no
+    gap), instead of replaying up to 4 MiB onto a daemon that is already
+    behind; a backlog that moved past it is announced as a gap, and the
+    screen is rebuilt from =recording.ahr=;
+  - input that cannot be written because the connection closed under it is
+    written on the next connection.
+
+  Tests: =recorder_control_link::tests::waited_output_arrives_whole_however_far_the_task_manager_falls_behind=
+  (the end of the burst never arrived with a dropping send);
+  =passthrough_control_bridge::tests::a_reconnect_forwards_only_what_the_task_manager_has_not_had=
+  (failed before: the resent backlog was forwarded again);
+  =input_waits_for_the_next_session_socket_connection=.
+
+* Still open
+
+  - The interactive recorder's PTY pump still uses =forward_pty=, which must
+    not hold up the agent's terminal, so a burst whose end is dropped while
+    the agent then stays quiet leaves the task manager's screen stale until
+    the agent writes again. The link cannot announce that gap today: the drop
+    happens at the producer's =try_send=. A fix needs the producer to record
+    the end offset of what it dropped (shared with the link task), so that
+    the link announces a floor there once its queue drains.
+  - A task manager that is connected but stops reading holds =send_pty=
+    indefinitely (the link has no write timeout). At the end of a recording
+    the recorder waits at most 10 s for the bridge, so if the link is still
+    draining then, the tail can be cut off with no gap announced.

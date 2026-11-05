@@ -85,6 +85,15 @@ pub async fn resolve(
         None if raw.backlog.is_empty() => Some(u64::MAX),
         None => None,
     };
+    if recording.is_none() && raw.floor.is_some_and(|floor| floor > 0) {
+        // The retained frames start mid-stream: what they paint lacks
+        // whatever was drawn before them.
+        warn!(
+            session_id,
+            "no recording of the session's terminal to rebuild the screen from; \
+             sending the retained frames"
+        );
+    }
     if let (Some(path), Some(until)) = (recording, until) {
         let backlog = raw.backlog.clone();
         let rebuilt = tokio::task::spawn_blocking(move || rebuild(path, until, &backlog))

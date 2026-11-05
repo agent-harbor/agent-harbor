@@ -306,6 +306,32 @@ fn detail_lines(app: &TrafficApp, width: usize, height: usize) -> Vec<Line<'stat
                 }
             }
         }
+        Tab::Terminal => {
+            lines.push(Line::styled(
+                format!("terminal at {}", clock(app, summary.started_at_ms)),
+                Style::default().add_modifier(Modifier::BOLD),
+            ));
+            match app.terminals.get(&summary.id) {
+                None => lines.push(Line::raw("Loading the terminal…")),
+                Some(Err(error)) => {
+                    lines.push(Line::styled(error.clone(), Style::default().fg(Color::Red)))
+                }
+                Some(Ok(grid)) => {
+                    let mut wrapped: Vec<String> =
+                        grid.iter().flat_map(|line| wrap(line, width)).collect();
+                    // The screen is at the bottom: show the last lines that fit,
+                    // and scroll up from there.
+                    let fit = height.saturating_sub(1);
+                    // Never scroll past the oldest line.
+                    let scroll = app.scroll.min(wrapped.len().saturating_sub(fit));
+                    let end = wrapped.len() - scroll;
+                    let start = end.saturating_sub(fit);
+                    wrapped = wrapped[start..end].to_vec();
+                    lines.extend(wrapped.into_iter().map(Line::raw));
+                }
+            }
+            return lines;
+        }
         Tab::Timing => {
             let rows = [
                 ("exchange", summary.id.clone()),
@@ -428,7 +454,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &TrafficApp) {
                     app.threads.iter().find(|t| &t.id == thread).map_or("?", |t| t.label.as_str());
                 filters.push(format!("thread={label}"));
             }
-            let help = "j/k move  ⏎ detail  1-4 tabs  space fold  / search  e errors  a all  t thread  f follow  o timeline  q quit";
+            let help = "j/k move  ⏎ detail  1-5 tabs  space fold  r reread terminal  / search  e errors  a all  t thread  f follow  o timeline  q quit";
             let left = if filters.is_empty() {
                 String::new()
             } else {

@@ -688,3 +688,19 @@ fn llm_traffic_metadata_only_ids_are_stable_across_merges() {
         "{first_ids:?}"
     );
 }
+
+#[test]
+fn llm_traffic_an_unparsable_request_still_has_object_params() {
+    // The OpenAPI document says `params` is an object; it must be one on the
+    // error path too.
+    for body in ["{oops", "[1, 2]"] {
+        let (conversation, _) =
+            ah_llm_traffic::parse::parse_request(ApiKind::AnthropicMessages, "/v1/messages", body);
+        assert!(conversation.parse_error.is_some(), "{body}");
+        assert!(
+            conversation.params.is_object(),
+            "{body}: {:?}",
+            conversation.params
+        );
+    }
+}

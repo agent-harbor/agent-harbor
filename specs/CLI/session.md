@@ -809,7 +809,7 @@ OPTIONS
   --json                     (global) With --list: print the list as JSON
 
 KEYS (terminal view)
-  j/k ↑/↓ move · Enter/Tab detail · Space fold · 1-4 tabs · / search ·
+  j/k ↑/↓ move · Enter/Tab detail · Space fold · 1-5 tabs (5: the terminal at the exchange; r reads it again) · / search ·
   e errors · a all traffic · t thread · f follow · o timeline · q quit
 ```
 
@@ -1836,6 +1836,31 @@ and releases private refs on the blocking pool.
 Capture batches Git attribute queries and object hashing rather than spawning
 Git per file. Agent-writable index flags and stat data cannot suppress inspection.
 Repository clean/process commands are never executed.
+
+**Capture cost.** The launch baseline covers every repository in the workspace,
+and the launch waits for it, so it costs about what `git status` costs in each
+repository plus hashing the files that differ from the index, never a read of
+every file. At launch the agent has not run, so the user's index is not
+agent-written: a file whose current stat data (mtime, ctime, inode, owner and
+size) matches its stage-0 index entry, and which was not modified in the same
+tick the index was written, takes that entry's blob. The entry's
+assume-unchanged, skip-worktree and filesystem-monitor flags are ignored, so no
+flag can hide a change. Because capture records unconverted bytes and the index records
+Git's check-in conversion, the index blob is taken only when no clean filter or
+`working-tree-encoding` applies to the path and the blob's size equals the
+file's (Git's remaining check-in conversions, line endings and `ident`, only ever
+shrink content). Every other file is hashed. The user's index is read, never
+written. An overlapping in-place session's agent may have written that index;
+overlapping sessions already share attribution (below). The launch records the
+host fingerprints of the resulting baseline in the repository's object database as a blob whose id is kept in the host store
+beside the tree id and pinned by a private ref like the endpoints. Every later
+capture, in whichever process runs it, treats the index as agent-written and
+re-reads only files whose fingerprint differs from the recorded one; the blob
+is re-hashed and checked against the stored id before use, and a missing or
+altered blob only costs a full re-read. The launch logs that it is capturing
+the baseline, its progress at least every five seconds while it runs, and the
+number of files it hashed and reused, so an operator can tell a long capture
+from a hang. The end capture logs its start and duration likewise.
 
 Concurrent in-place sessions share attribution: both include changes made during
 their overlapping interval, regardless of which session wrote them. A session

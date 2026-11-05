@@ -822,4 +822,5 @@ export type {
   LlmTrafficTimingPrecision,
   LlmTrafficToolCall,
   LlmTrafficUsage,
+  TerminalAtMoment,
 } from './llm-traffic.js';

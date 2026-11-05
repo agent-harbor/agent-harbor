@@ -331,6 +331,7 @@ import type {
   LlmTrafficExportFormat,
   LlmTrafficFilter,
   LlmTrafficList,
+  TerminalAtMoment,
 } from './llm-traffic.js';
 
 /**
@@ -4249,6 +4250,18 @@ export class ApiClient {
     return this.request(
       `/sessions/${encodeURIComponent(sessionId)}/llm-traffic/exchanges/${encodeURIComponent(exchangeId)}`,
     );
+  }
+
+  /**
+   * The session's terminal as it was at `atMs` (Unix milliseconds), replayed
+   * from its recording (`POST /api/v1/sessions/{id}/recording/seek` with
+   * `tsNs`). The traffic views show it beside an exchange.
+   */
+  async getTerminalAt(sessionId: string, atMs: number): Promise<TerminalAtMoment> {
+    return this.request(`/sessions/${encodeURIComponent(sessionId)}/recording/seek`, {
+      method: 'POST',
+      body: JSON.stringify({ tsNs: Math.round(atMs) * 1_000_000, includeGrid: true }),
+    });
   }
 
   /** The URL of a session's traffic export, for a download link. */

@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M4 (zero-human governance). Read the zero-human option contract from the workspace file ah workspace init writes - extensions.<template>.options.{min_review_vendors,daily_spend_cap_usd,monthly_spend_cap_usd}, question_automation.mode and org.spend.<role>.monthly-usd - and define the consumer for question_automation.mode (no config schema or reader exists yet; Agent Question Automation uses --auto-answer). Before M5, decide where the Org-Chart reads a role's department tag (OrgRole has no department field; M3 stores only the role title as its description). Open: the practice names the templates use are still not defined by Enabled-Practices.md (see issues/2026-11-04-workspace-templates-name-practices-the-standard-practice-set-does-not-define.org), so no practice is enabled by ah workspace init until that is aligned.
+  :next_steps: Implement M5 (server Org-Chart and Heartbeat projection REST API); first decide where the Org-Chart reads a role's department tag (OrgRole has no department field; M3 stores only the role title as its description), and read the circuit-breaker status from OrgContext::circuit_breaker_policy / circuit_breaker_status (M4). M4 remainder (status in_progress): (1) the server-side cumulative spend enforcement (task-dispatch and branch-promotion freeze, tripped transition, escalation alert) waits for Spend-Circuit-Breakers M2 (SpendLedgerStore and daily/monthly rollups) and M4 (SpendEnforcer::check_dispatch_admission) on origin/agents - feed the ledger totals into OrgContext::circuit_breaker_status and gate dispatch on CircuitBreakerPolicy::admit_spend_proposal, building no second ledger; (2) forking the @spec-index and @coordinator oracle sessions and tallying min_consensus_vendors needs persistent oracle sessions that do not exist yet (the mode already keeps questions out of the human Inbox; the Manager answers them meanwhile). Open: the practice names the templates use are still not defined by Enabled-Practices.md (see issues/2026-11-04-workspace-templates-name-practices-the-standard-practice-set-does-not-define.org), so no practice is enabled by ah workspace init until that is aligned.
   :last_updated: 2026-11-04
-  :current_milestone: M4
+  :current_milestone: M5
   :executive_summary: Workspace Templates (ah workspace init --template) with 4 Department-Owner and 2 Zero-Human built-in templates in ah-lib, parameter overrides, dry-run preview, and the WebUI Org-Chart & Heartbeat view rendered from [org.roles], [org.escalation], [org.spend], and scheduled tasks.
   :status: active
   :END:
@@ -482,37 +482,116 @@
 
 ** M4: Zero-Human Governance, Oracle Question Consensus, and Spend Circuit-Breakers
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M2, M3
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] Extend `crates/ah-org-context/src/lib.rs` with `AutonomyMode` and `CircuitBreakerPolicy` (`daily_ceiling_usd`, `monthly_ceiling_usd`, `min_consensus_vendors`, `escalation_target_role`).
+    - [X] Extend `crates/ah-org-context/src/lib.rs` with `AutonomyMode` and `CircuitBreakerPolicy` (`daily_ceiling_usd`, `monthly_ceiling_usd`, `min_consensus_vendors`, `escalation_target_role`).
     - [ ] Wire `autonomy_mode = "zero-human"` in `crates/ah-cli/src/auto_answer.rs` and `crates/ah-rest-server/` so clarifying questions route to `oracle-consensus` (forking `@spec-index` and `@coordinator`) instead of blocking in the human Inbox.
+      - [X] Routing: `question_automation.mode` is read from the merged configuration (`auto_answer::question_automation_mode_from_config`), travels on the task request (`manager.questionAutomation`), and `oracle-consensus` widens the auto-answer set to cover `questions` in both the CLI and the server (`QuestionAutomationMode::apply_to`, `ManagerRequest::effective_auto_answer`), so no clarifying question waits in the human Inbox; when the mode replaces an explicit `--auto-answer` choice that did not cover `questions` (for example `none`), `ah task` logs a warning (`auto_answer::question_mode_override_notice`). `auto_answer::route_blocking_question` is the pure decision (human Inbox, Manager, or oracle consensus with the `min_review_vendors` count).
+      - [ ] Deferred until persistent oracle sessions exist: forking `@spec-index` and `@coordinator` and tallying the `min_consensus_vendors` agreement. Nothing in the tree can fork those sessions yet (no `@spec-index` or `@coordinator` runtime outside the template manifests; M5 is the first milestone that projects persistent oracle sessions). Until then the Manager Agent answers the question the mode has taken out of the Inbox.
     - [ ] Enforce cumulative daily/monthly spend circuit-breakers in `crates/ah-rest-server/`: when a workspace or role exceeds its `[org.spend]` envelope or trips a policy gate, freeze branch promotion / task dispatch, transition circuit-breaker state to `tripped`, and dispatch an escalation alert to `OrgContext::escalation_chain("spend.approve")`.
+      - [X] The policy-evaluation half, with no ledger: `CircuitBreakerPolicy::evaluate` and `admit_spend_proposal` (armed / tripped / unlimited over a caller-supplied spent-so-far amount) and `OrgContext::circuit_breaker_escalation_chain` / `circuit_breaker_escalation_people` (the `spend.approve` chain).
+      - [ ] Deferred until Spend-Circuit-Breakers M2 (the =SpendLedgerStore= and the daily and monthly =spend_window_rollups= that supply the spent-so-far numbers) and M4 (=SpendEnforcer::check_dispatch_admission= in =crates/ah-rest-server/src/budget.rs=, which is the task-dispatch freeze and the =PausedByBudget= campaign pause) land on origin/agents; branch-promotion freezing and the escalation alert dispatch hook onto Spend M3 and M5 (the trip event and Smart Inbox escalation). This milestone must not add a second ledger, rollup or enforcement point. When M2 and M4 land: feed the ledger's daily and monthly org totals into `OrgContext::circuit_breaker_status`, and have the dispatch gate consult `CircuitBreakerPolicy::admit_spend_proposal` (or replace it with the Spend plan's effective ceilings populating the same policy).
 
 *** Verification
     - test_name: test_zero_human_template_routes_questions_to_oracle_consensus
       file: crates/ah-org-context/src/lib.rs
       description: Verifies that a workspace initialized with zero-human-company resolves question_automation.mode = oracle-consensus and requires 3-vendor review consensus
-      status: pending
+      status: passing
 
     - test_name: test_spend_circuit_breaker_trips_and_escalates_on_envelope_exhaustion
       file: crates/ah-org-context/src/lib.rs
       description: Verifies that exceeding the configured daily or monthly USD spend cap transitions the circuit breaker from armed to tripped, blocks further autonomous spend proposals, and resolves the human_trustee escalation chain
-      status: pending
+      status: passing
 
 *** Implementation Details
-    Connect `OrgContext::spend_envelope` in `crates/ah-org-context/src/lib.rs` to
-    a running workspace/role spend ledger in `crates/ah-local-db/` and
-    `crates/ah-rest-server/`, and surface the circuit-breaker state (`armed`,
-    `tripped`, `unlimited`) for both enforcement and the Org-Chart API.
+    Scope: the spend engine (ledger, rolling windows, hierarchical policy
+    schema, proxy and dispatch gates) belongs to the Spend-Circuit-Breakers
+    plan (=milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org=), which
+    another driver implements; at the time of this work only its M0 is on
+    origin/agents. M4 therefore delivers everything that does not depend on it
+    and defers the ledger-driven enforcement (see the deferred sub-bullets).
+
+    =CircuitBreakerPolicy= is deliberately a thin, consumer-facing projection
+    of the two ceilings a workspace template configures, not a second spend
+    schema: it does not overlap the Spend plan's =SpendPolicyConfig= (daily,
+    weekly, monthly, per-campaign and per-branch caps in microdollars and
+    tokens, with =soft_warn_percent= and layered monotonic tightening). When
+    Spend M1 lands its effective org-level daily and monthly ceilings should
+    populate this policy rather than introduce another ceiling type. The state
+    names =unlimited= / =armed= / =tripped= are the Org-Chart vocabulary and map
+    onto the Spend spec's =ok= / =warning= / =tripped= status (=armed= is =ok=
+    or =warning=). Ceilings are USD floats here; the Spend plan's integer
+    microdollars are a unit change for whoever wires the two together.
+
+    =AutonomyMode= has one definition, in =ah-org-context=; =ah-extensions=
+    re-exports it as the manifest type (it previously had its own copy).
+    =OrgContext::with_governance_from_config= reads the keys M3 writes
+    (=workspace_template.autonomy_mode=, =question_automation.mode=,
+    =extensions.<template>.options.{min_review_vendors, daily_spend_cap_usd,
+    monthly_spend_cap_usd}=) from the merged configuration as JSON, with the
+    monthly ceiling falling back to the first =spend.approve= approver's
+    =[org.spend]= envelope and the escalation target being the last role of the
+    =spend.approve= chain. It fails closed (unknown modes, malformed ceilings,
+    a zero-human workspace with a non-oracle question mode or with nobody to
+    page). =QuestionAutomationMode= (=manager=, =oracle-consensus=) lives in
+    =ah-domain-types= beside =AutoAnswerCategory=, so the CLI, the REST contract
+    and the server share one type; =ManagerRequest= gained an optional
+    =questionAutomation= field (omitted when unset, so older payloads are
+    unchanged). Not wired: =ah execution-profile= launches build the same task
+    request without reading the workspace mode (they carry their own
+    auto-answer set).
+
+    The two named tests run against the REAL embedded =zero-human-company= and
+    =solo-full-company= manifests (=ah-extensions= is a dev-dependency; the
+    cycle is allowed for dev-dependencies and no type crosses it, hence
+    =AutonomyMode= is compared by token in the test helper). A small helper
+    reproduces the keys the materializer writes; the real materializer's output
+    is separately asserted to drive the same consumers in
+    =ah-cli= (=test_workspace_init_output_drives_governance_and_question_routing=).
+
+    Verification runs (command-trace shim variables =LD_PRELOAD= and
+    =AH_CMDTRACE_*= unset; the =platform= submodule directory temporarily
+    symlinked to the sibling checkout and restored empty afterwards):
+    =just test-rust-package ah-org-context= passes (39 tests, including the two
+    named tests and =governance_defaults_and_monthly_envelope_fallback=);
+    =just test-rust-package ah-extensions= passes (182 tests, after
+    =AutonomyMode= became a re-export);
+    =just test-rust-package-focused ah-domain-types -E 'test(question_automation)'=
+    and =... ah-rest-api-contract -E 'test(manager_request)'= pass (1 test
+    each); =just test-rust-package-focused ah-cli -E 'test(auto_answer) |
+    test(workspace_init_) | test(workspace_templates_list) |
+    test(repo_init_template)'= passes (26 tests, including the three new
+    =auto_answer= routing tests (the override-notice test among them) and
+    =test_workspace_init_output_drives_governance_and_question_routing=). The
+    full =ah-cli= suite was not run; a wider =ah-cli= run on =task= tests showed four failures in code this change does not touch, recorded here rather than fixed: =integration_test_agent_start_fs_snapshots= (ZFS dataset mount needs root on this host), =integration_test_dirty_starting_point_preserves_staged_changes=, =test_no_repo_task_gets_scratch_workspace= (the hub session's agent process exits unsuccessfully) and =scenario_task_follow_up_append= (its scenario file =tests/scenarios/task-workflows/task_follow_up_append.yaml= is not in the tree). =ah-rest-server= and =ah-execution-profiles=
+    compile with the change (their only edits are one new field and the
+    effective-set call). Clippy (=-D warnings=, =--tests=) over =ah-org-context=,
+    =ah-domain-types=, =ah-rest-api-contract=, =ah-cli= and =ah-extensions=, and
+    =rustfmt= over the changed files, are clean.
+
+*** Spec Changes
+    - spec: specs/Workspace-Templates.md
+      sections: How =zero-human= Mode Adapts the Workspace Lifecycle (new subsection "How the Zero-Human Keys Are Consumed")
+      summary: Records which configuration keys feed =CircuitBreakerPolicy= and the question-automation mode, the =unlimited= / =armed= / =tripped= states and the trip rule (=spent >= ceiling=, a zero ceiling is exhausted, invalid amounts trip), the fail-closed loading rules, and that the policy is a projection owned apart from the Spend plan's ledger.
+      approval: pending human review (agent-proposed amendment; report lists it)
+
+    - spec: specs/Agent-Question-Automation.md
+      sections: new "Question automation mode: who answers" (after "Interaction with the autonomy curve")
+      summary: Defines =question_automation.mode= (=manager= | =oracle-consensus=) and =manager.questionAutomation= as the orthogonal "who answers" knob, the rule that =oracle-consensus= forces =questions= into the effective auto-answer set (replacing an explicit =none=), and a note that the oracle fork and vendor tally are not implemented.
+      approval: pending human review (agent-proposed amendment; report lists it)
 
 *** Key Source Files
-    - crates/ah-org-context/src/lib.rs - OrgContext spend envelope and circuit-breaker evaluation
+    - crates/ah-org-context/src/lib.rs - OrgContext governance, =AutonomyMode=, =CircuitBreakerPolicy= and circuit-breaker evaluation
+    - crates/ah-domain-types/src/task.rs - =QuestionAutomationMode= and =ORACLE_CONSENSUS_ORACLES=
     - crates/ah-cli/src/auto_answer.rs - Oracle-consensus question routing for zero-human mode
-    - crates/ah-rest-server/src/handlers/ - Server-side spend ledger check and escalation dispatch
+    - crates/ah-cli/src/task.rs - reads the mode from the resolved configuration onto the task request
+    - crates/ah-rest-api-contract/src/types.rs - =ManagerRequest.question_automation= and =effective_auto_answer=
+    - crates/ah-rest-server/src/handlers/tasks.rs - applies the effective set when forwarding to the Manager
+    - crates/ah-rest-server/src/handlers/ - (deferred) server-side spend ledger check and escalation dispatch
 
 ** M5: Server Org-Chart & Heartbeat Projection REST API
    :PROPERTIES:

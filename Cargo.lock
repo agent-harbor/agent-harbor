@@ -2765,6 +2765,7 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
+ "utoipa",
 ]
 
 [[package]]
@@ -3153,8 +3154,12 @@ name = "ah-org-context"
 version = "0.6.16"
 dependencies = [
  "ah-config-types",
+ "ah-domain-types",
+ "ah-extensions",
+ "ah-lib-loader",
  "ah-rest-api-contract",
  "serde",
+ "serde_json",
  "thiserror 1.0.69",
  "toml 0.8.2",
 ]

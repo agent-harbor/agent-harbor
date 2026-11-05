@@ -51,6 +51,10 @@ pub trait TrafficSource {
     fn poll(&mut self) -> Vec<SourceEvent>;
     /// Whether the source follows a live session.
     fn live(&self) -> bool;
+    /// The session's terminal as it was at `at_ms` (Unix milliseconds), as
+    /// plain lines, scrollback then screen
+    /// (`specs/LLM-Traffic-Visualizer.md` § "Terminal at an exchange").
+    fn terminal_at(&mut self, at_ms: u64) -> Result<Vec<String>>;
 }
 
 /// A source over a [`TrafficView`] built from a recording's events.
@@ -58,6 +62,10 @@ pub struct ViewTrafficSource {
     session_id: String,
     view: TrafficView,
     links: TrafficLinks,
+    /// The recording the Terminal tab replays, when the view has one.
+    recording: Option<std::path::PathBuf>,
+    /// Its replay, read once on first use.
+    replay: Option<ah_recorder::ReplayResult>,
 }
 
 impl ViewTrafficSource {
@@ -67,7 +75,16 @@ impl ViewTrafficSource {
             session_id: session_id.into(),
             view,
             links,
+            recording: None,
+            replay: None,
         }
+    }
+
+    /// The Terminal tab replays this recording (the AHR file the view was
+    /// read from).
+    pub fn with_recording(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.recording = Some(path.into());
+        self
     }
 }
 
@@ -98,6 +115,20 @@ impl TrafficSource for ViewTrafficSource {
 
     fn live(&self) -> bool {
         false
+    }
+
+    fn terminal_at(&mut self, at_ms: u64) -> Result<Vec<String>> {
+        let Some(path) = &self.recording else {
+            anyhow::bail!("this view has no terminal recording");
+        };
+        if self.replay.is_none() {
+            let replay = ah_recorder::replay_ahr_file(path)
+                .with_context(|| format!("read the terminal recording {}", path.display()))?;
+            self.replay = Some(replay);
+        }
+        let replay = self.replay.as_ref().expect("read just now");
+        let moment = ah_recorder::terminal_state_at(replay, Some(at_ms.saturating_mul(1_000_000)));
+        Ok(ah_recorder::terminal_lines(&moment.state))
     }
 }
 
@@ -260,6 +291,21 @@ impl TrafficSource for RestTrafficSource {
     fn live(&self) -> bool {
         true
     }
+
+    fn terminal_at(&mut self, at_ms: u64) -> Result<Vec<String>> {
+        // The follower seek RPC answers from the session's recording.ahr,
+        // replayed up to the moment, as plain-text grid lines.
+        let request = ah_rest_api_contract::RecordingSeekRequest {
+            ts_ns: Some(at_ms.saturating_mul(1_000_000)),
+            include_grid: Some(true),
+            ..ah_rest_api_contract::RecordingSeekRequest::default()
+        };
+        let response = self
+            .handle
+            .block_on(self.client.seek_recording(&self.session_id, &request))
+            .context("read the terminal recording at the exchange")?;
+        Ok(response.grid.unwrap_or_default())
+    }
 }
 
 /// Carry out what the app needs from the source: the selected exchange's
@@ -282,6 +328,11 @@ pub fn service(app: &mut TrafficApp, source: &mut dyn TrafficSource) -> bool {
                 app.status = notice;
             }
         }
+    }
+    if let Some((id, at_ms)) = app.wanted_terminal() {
+        changed = true;
+        let terminal = source.terminal_at(at_ms).map_err(|error| format!("{error:#}"));
+        app.set_terminal(id, terminal);
     }
     if let Some(id) = app.wanted_detail() {
         changed = true;
