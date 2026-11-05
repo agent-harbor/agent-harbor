@@ -1221,6 +1221,29 @@ impl ExecutorPresenceRegistry {
         outcomes
     }
 
+    /// Whether any executor this registry tracks is still short of `Reaped`:
+    /// connected (`Available`, `Degraded`), or `Lost` and inside its reattach
+    /// window.
+    ///
+    /// The per-user daemon started with `--fleet-listen` (the VM-session path)
+    /// does not idle out while this holds: its work arrives over the fleet
+    /// transport, which no idle timer observes, and an executor inside its
+    /// reattach window may still come back to its sessions
+    /// (Auto-Daemonization.md §_Activity and idle shutdown_). A live connection
+    /// counts even before its row is registered.
+    pub async fn has_unreaped_executor(&self) -> bool {
+        if !self.connections.read().await.by_executor.is_empty() {
+            return true;
+        }
+        self.rows
+            .read()
+            .await
+            .by_executor
+            .values()
+            .flat_map(|orgs| orgs.values())
+            .any(|record| record.state.presence != ExecutorPresence::Reaped)
+    }
+
     /// Drop the executor row the unscoped lookup of `executor_id` resolves to
     /// — used by tests + by the reap epilogue once `Reaped` actions have been
     /// applied. Production keeps the row briefly so a duplicate Hello during
@@ -1557,6 +1580,59 @@ mod tests {
 
     fn cfg_tests() -> PresenceConfig {
         PresenceConfig::tight_for_tests()
+    }
+
+    /// The per-user daemon's idle hold for its fleet listener: an executor
+    /// holds while it is tracked short of `Reaped` (connected, or lost but
+    /// inside its reattach window), and stops holding once it is reaped or
+    /// forgotten.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_tracked_executor_holds_until_it_is_reaped() {
+        let registry = ExecutorPresenceRegistry::new(cfg_tests());
+        assert!(
+            !registry.has_unreaped_executor().await,
+            "nothing is tracked"
+        );
+
+        let start = Instant::now();
+        registry.register("exec-hold", "vm-hold", start).await;
+        assert!(
+            registry.has_unreaped_executor().await,
+            "a connected executor holds"
+        );
+
+        // Walk it past `lost_after` but not past the reattach window: still held.
+        // The state machine moves one state per tick (Available, Degraded,
+        // Lost), so tick a few times at the same instant.
+        let cfg = cfg_tests();
+        let lost_at = start + cfg.lost_after + Duration::from_millis(1);
+        for _ in 0..3 {
+            registry.tick_all(lost_at).await;
+        }
+        let lost = registry.snapshot("exec-hold").await.expect("row").state.presence;
+        assert_eq!(lost, ExecutorPresence::Lost);
+        assert!(
+            registry.has_unreaped_executor().await,
+            "a lost executor inside its reattach window may still come back"
+        );
+
+        // Past the reattach window it is reaped and no longer holds.
+        let reap_at = lost_at + cfg.reattach_window + Duration::from_secs(1);
+        for _ in 0..3 {
+            registry.tick_all(reap_at).await;
+        }
+        assert!(
+            !registry.has_unreaped_executor().await,
+            "a reaped executor does not hold the daemon up"
+        );
+
+        registry.register("exec-forget", "vm-forget", reap_at).await;
+        registry.forget("exec-forget").await;
+        assert!(
+            !registry.has_unreaped_executor().await,
+            "a forgotten one neither"
+        );
     }
 
     /// K2b review (Executor-Enrollment §2.4.4, §3.1.1 D4 and D6): a managed

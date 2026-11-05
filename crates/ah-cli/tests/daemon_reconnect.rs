@@ -88,7 +88,7 @@ impl TestEnv {
     #[allow(dead_code)]
     fn make_serve_args(&self, idle_timeout: u64) -> ServeArgs {
         ServeArgs {
-            idle_timeout,
+            idle_timeout: Some(idle_timeout),
             daemon_child: false,
             pid_file: Some(self.pid_file.clone()),
             control_sock: Some(self.control_sock.clone()),
@@ -174,7 +174,7 @@ fn make_inproc_daemon(
                     .build()?;
                 let stop_flag_clone = stop_flag.clone();
                 let serve_args = ServeArgs {
-                    idle_timeout: 60,
+                    idle_timeout: Some(60),
                     daemon_child: false,
                     pid_file: Some(pid_file.clone()),
                     control_sock: Some(control_sock.clone()),

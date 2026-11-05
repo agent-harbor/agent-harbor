@@ -121,7 +121,7 @@ impl PreparedWorkstation {
         let pid_file = root.join("daemon.pid");
         let control_sock = root.join("daemon.sock");
         let args = ServeArgs {
-            idle_timeout: 600,
+            idle_timeout: Some(600),
             daemon_child: false,
             pid_file: Some(pid_file.clone()),
             control_sock: Some(control_sock.clone()),

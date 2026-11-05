@@ -1028,6 +1028,85 @@ export interface Session {
   contextReconstruction?: string | undefined;
   /** The warning raised with `contextReconstruction`. */
   contextReconstructionWarning?: string | undefined;
+  /** The user-set level (specs/Inbox-Prioritization.md § Session Priority). */
+  priority?: SessionPriority | undefined;
+  /** The prompt-cache warmth estimate, once the server has anything to estimate from. */
+  cacheWarmth?: SessionCacheWarmth | undefined;
+}
+
+/** A session's user-set priority, most urgent first. */
+export type SessionPriority = 'urgent' | 'high' | 'normal' | 'low';
+
+/** Every priority level, most urgent first (keys 1 to 4 set them in this order). */
+export const SESSION_PRIORITIES: readonly SessionPriority[] = ['urgent', 'high', 'normal', 'low'];
+
+/**
+ * A session's prompt-cache warmth estimate (`cacheWarmth` on session list and
+ * detail responses; specs/REST-Service/API.md § Cache Warmth). It never carries
+ * the stake: the UI shows time left, never money.
+ */
+export interface SessionCacheWarmth {
+  state: 'warm' | 'expiring' | 'cold' | 'neutral' | 'unknown';
+  /** When the cached prefix is expected to expire (ISO 8601). */
+  deadline?: string;
+  confidence: 'exact' | 'estimated' | 'learned';
+  surface?: string;
+  ttlSecs?: number;
+  anchor?: string;
+  prefixTokens?: number;
+  source?: 'agent' | 'provider' | 'capture' | 'learned' | 'activity';
+}
+
+/** What an inbox item waits on. */
+export type InboxItemKind =
+  | 'blocked_question'
+  | 'ended_turn'
+  | 'permission_gate'
+  | 'login_request'
+  | 'async_feedback';
+
+/** Why an inbox item is boosted one level. */
+export type InboxBoostReason = 'cache_warm' | 'recent';
+
+/** One item of `GET /api/v1/inbox` (specs/REST-Service/API.md § Inbox). */
+export interface InboxItem {
+  /** Stable while the item waits. */
+  id: string;
+  kind: InboxItemKind;
+  session: {
+    id: string;
+    title?: string;
+    host?: string;
+    agent: string;
+    status: SessionStatus;
+  };
+  priority: SessionPriority;
+  effectivePriority: SessionPriority;
+  /** Present while the item is boosted. */
+  boost?: {
+    reason: InboxBoostReason;
+    reasons: InboxBoostReason[];
+    /** When the boost ends (ISO 8601); absent for an open-ended one. */
+    deadline?: string;
+  };
+  /** 1-based position in the server's order. */
+  position: number;
+  /** Why the item is where it is, in one line. Never mentions money. */
+  explanation: string;
+  /** When the agent stopped (ISO 8601). */
+  enteredAt: string;
+  /** The question's text, for a blocked question. */
+  question?: string;
+  cacheWarmth?: SessionCacheWarmth;
+}
+
+/** `GET /api/v1/inbox`. */
+export interface InboxResponse {
+  items: InboxItem[];
+  /** The server time the order was computed at (ISO 8601). */
+  generatedAt: string;
+  /** The next instant the order changes on its own (ISO 8601). */
+  nextChangeAt?: string;
 }
 
 /**

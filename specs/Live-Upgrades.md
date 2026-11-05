@@ -1388,6 +1388,46 @@ cannot be ordered. "Current" is a separate fact, implemented in LU-M2
   which every spawn is rewritten), or when the daemon is unreachable. When neither the daemon nor
   the client is current, the daemon is kept: replacing it would not move
   the host forward.
+- **A displaced daemon leaves.** A daemon owns its PID file, its instance
+  lock and its socket paths for its whole life, and only its own shutdown
+  releases them. If another process takes them over while it runs, it
+  notices and leaves. That happens when another process holds the lock on
+  the file that replaced its instance-lock file, or when its PID file names
+  another live process (a writer that takes no lock, such as an older
+  build).
+  - Every 30 s (`AH_DAEMON_DISPLACEMENT_CHECK_SECS`; `0` disables it) it
+    checks both.
+  - A lock file that is only removed, or replaced by one nobody locks, is
+    not a displacement. The daemon takes the lock again and stays.
+  - A displaced daemon logs why (the PID-file case names the process), and
+    waits until it has no live child process left: a session it started
+    itself is not cut off. Then it runs its ordinary shutdown. That shutdown
+    releases only what it still owns: the PID file only while it names this
+    daemon, the socket files only while they are the inodes it bound.
+  - It waits for its children rather than for adoption: a child of a
+    process cannot be handed to another, so a runner it started ends with
+    its session or is replaced by the successor's.
+  - Linux only, where `/proc` lists its children. Elsewhere a displaced
+    daemon logs that it cannot count its children and keeps running until
+    it is stopped, as before.
+
+  Known limits:
+  - Sessions it did not start are cut off when it leaves. Recorders of
+    sessions launched with `--detach` by a CLI, and TUI or GUI
+    connections, connect to it rather than being its children.
+  - While it waits it still accepts work (its fleet enrollment and REST port
+    stay open).
+  - A daemon with a permanent helper child, such as the plugin host under
+    `experimental.plugins`, never reaches zero children and so does not
+    leave.
+
+  _Added in LU-M2 (2026-11-05): on nixos-ci-bare-001 three replaced
+  primaries ran for hours on the primary's socket paths beside their
+  successor, without children, until someone sent them SIGTERM (issue
+  `2026-11-04-replaced-primary-daemons-keep-running-for-hours`). How their
+  coordinates were taken over is not proven. The rule makes a daemon
+  leave however it happened._
+
 - **Daemons are started from the current build.** Every spawn of a governed
   daemon runs the current root's `bin/ah`, whatever the spawning process
   runs, with nothing of the spawning build's runtime environment: `AH_BIN`

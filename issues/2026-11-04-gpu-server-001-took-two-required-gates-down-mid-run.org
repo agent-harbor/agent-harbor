@@ -313,3 +313,103 @@
   distinct resource faults. None about the tree. Six of the seven rendered as
   a failing test on the checks page; only the seventh, the guard, said what
   was actually wrong -- which is the difference this campaign has been about.
+
+* An eighth, same cause, different step (run 41926765841)
+
+  The =aarch64-darwin= shard failed again at exit *78*, this time on
+  =test-rust-unit-shard= rather than the gosti gate. Same guard, same reason:
+  the host is under the suite's free-disk floor, and the step prints the
+  sweep-and-reclaim guidance instead of running.
+
+  Every suite that *did* run on that shard passed:
+
+  | suite                        | result            |
+  |------------------------------+-------------------|
+  | Extras package tests         | 182 of 182 passed |
+  | plugin-host package tests    | 150 of 150 passed |
+  | (third suite)                | 146 of 146 passed |
+  | (fourth)                     | 27 of 27 passed   |
+  | (fifth)                      | 10 of 10 passed   |
+  | (sixth)                      | 1 of 1 passed     |
+
+  Two consecutive runs now where this shard has *no failing test* and is
+  stopped by free space. =Sandbox isolation | x86_64-linux= passed in the same
+  run, its third consecutive green.
+
+  Eight failures of required gates across six runs, from five resource faults
+  on three hosts. The disk is now the only thing between the darwin shard and
+  a green verdict, and it is the same disk pressure recorded at the top of
+  this file -- which is why these entries are one condition and not eight
+  incidents.
+
+* Ninth entry: auto-GC collected a live derivation under =lint= (run 41947949632)
+
+  =lint= failed at =Verify Cargo registry policy= after 59.6 minutes, on
+  =agent-harbor-001=. It reads as a contract violation and is not one:
+
+  #+begin_example
+    ContractError: offline buildRustPackage compile/install failed:
+    don't know how to build these paths:
+      /nix/store/gdrb33q8rxsw9b69j69rn4awb6gvr8r5-cargo-registry-contract-0.1.0.drv
+    running auto-GC to free 56637915136 bytes
+    waiting for the big garbage collector lock...
+    error: failed to obtain derivation of '/nix/store/gdrb...-cargo-registry-contract-0.1.0.drv'
+  #+end_example
+
+  Nix's =min-free= auto-GC fired *during the test* and collected the very
+  derivation the test had instantiated minutes earlier. =56637915136= bytes is
+  56.6 GB it was trying to free, so the runner's disk was critically tight --
+  the same disk-pressure story as the rest of this ledger, on a third host.
+
+  This is the ninth required-gate failure traced to a resource fault rather
+  than to the tree, and the seventh that rendered as a failing test. Disk
+  relief on these hosts is the operator's; nothing was collected or deleted
+  from here.
+
+** The latent hazard it exposed, which is NOT infrastructure
+
+   The fault was environmental, but the test gave it a window to land in.
+   Every =nix build= in =tests/cargo_registry_contract.py= (lines 1420, 1441,
+   1490) and =tests/cargo_registry_fod_contract.py= (347, 357) passes
+   =--no-link=, which registers *no GC root*. And =main()= instantiates
+   =package_drv= via =inspect_helper(expression)= near its start, then does not
+   build it until =build_offline_package= -- after
+   =require_semantic_mutations_rejected=, a second =nix_expression=, another
+   =inspect_helper= and =build_exact_fod=. On a cold runner that gap is tens of
+   minutes, and for all of it the derivation is unrooted garbage by Nix's
+   reckoning. Any GC in that window takes the gate down.
+
+   So this will recur whenever a runner is near its disk floor, and the
+   step costs ~60 minutes before it reports.
+
+*** What I did not do, and why
+
+    The obvious shrink -- call =build_offline_package= right after
+    =inspect_helper= -- was rejected. That sequence is deliberate: the suite
+    checks non-substituted realization and forced =--rebuild= comparisons, and
+    building the package early could warm caches that make a later
+    =substitute false= assertion vacuous. Trading a known intermittent failure
+    for a silently weakened contract is not a repair.
+
+*** The deciding question
+
+    Which of these is wanted, by whoever owns the contract?
+
+    1. *Root the derivation.* Pin =package_drv= and =crate_drv= against GC for
+       the run -- an indirect GC root under the existing
+       =tempfile.TemporaryDirectory= in =main()=, released when it is removed.
+       Narrowest fix, touches no ordering and no assertion. Needs care that
+       the root is on the =.drv= itself, since that is what the error names.
+    2. *Disable auto-GC for these invocations* (=--option min-free 0=).
+       One flag, but =min-free= is a daemon setting; whether a client override
+       takes effect depends on the CI user being a trusted user on that host,
+       which is an infrastructure fact, not a test one.
+    3. *Treat it as purely the runner's disk.* Defensible -- a host that must
+       free 56.6 GB mid-build has a problem this test merely reveals -- but it
+       leaves a required gate failing on a timer for ~60 minutes a time.
+
+    I did not pick for the same reason I did not reorder: the fix is cheap and
+    the ways to get it subtly wrong are not, and it cannot be validated from
+    here (the step needs Nix plus a 60-minute run, and auto-GC under disk
+    pressure is not reproducible on demand). My own reading is (1), with (3)
+    as the real cure.

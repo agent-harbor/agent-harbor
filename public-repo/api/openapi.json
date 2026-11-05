@@ -10870,6 +10870,196 @@
         "type": "string",
         "description": "Idempotency key for POST requests (ULID format)"
       },
+      "InboxBoost": {
+        "type": "object",
+        "description": "An item's boost: every reason that applies and when the boost ends.",
+        "required": [
+          "reason",
+          "reasons"
+        ],
+        "properties": {
+          "deadline": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the boost ends: the cache deadline minus the reach margin, or\nthe stop time plus the recency window, whichever is later. Absent for\na cache boost on local inference, which has no deadline."
+          },
+          "reason": {
+            "$ref": "#/components/schemas/InboxBoostReason",
+            "description": "The reason whose end is [`Self::deadline`] (the later one, when both\napply)."
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InboxBoostReason"
+            },
+            "description": "Every reason that applies, cache first."
+          }
+        }
+      },
+      "InboxBoostReason": {
+        "type": "string",
+        "description": "Why an inbox item is boosted one priority level\n(`specs/Inbox-Prioritization.md` § \"Order\").",
+        "enum": [
+          "cache_warm",
+          "recent"
+        ]
+      },
+      "InboxItem": {
+        "type": "object",
+        "description": "One item of `GET /api/v1/inbox`, in the next-item selector's order\n(`specs/Inbox-Prioritization.md` § \"Next-Item Selector\"). Carries no\nstake: the ranking weight is internal and never leaves the server.",
+        "required": [
+          "id",
+          "kind",
+          "session",
+          "priority",
+          "effectivePriority",
+          "position",
+          "explanation",
+          "enteredAt"
+        ],
+        "properties": {
+          "boost": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxBoost",
+                "description": "Present while the item is boosted."
+              }
+            ]
+          },
+          "cacheWarmth": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SessionCacheWarmth",
+                "description": "The session's warmth estimate, as on the session list."
+              }
+            ]
+          },
+          "effectivePriority": {
+            "$ref": "#/components/schemas/SessionPriority",
+            "description": "The level the item is ordered at: its priority, raised one step while\nboosted, never to `urgent`."
+          },
+          "enteredAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the item entered the inbox: when its agent stopped, or when the\nfeedback was requested."
+          },
+          "explanation": {
+            "type": "string",
+            "description": "Why the item is where it is, in one line (\"High priority · cache\nwarm, 3:12 left\"). Never mentions money."
+          },
+          "id": {
+            "type": "string",
+            "description": "The item's id, stable while it waits."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/InboxItemKind"
+          },
+          "position": {
+            "type": "integer",
+            "format": "int32",
+            "description": "1-based position in the order.",
+            "minimum": 0
+          },
+          "priority": {
+            "$ref": "#/components/schemas/SessionPriority",
+            "description": "The session's user-set level."
+          },
+          "question": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The question's text, for a blocked question."
+          },
+          "session": {
+            "$ref": "#/components/schemas/InboxSessionSummary"
+          }
+        }
+      },
+      "InboxItemKind": {
+        "type": "string",
+        "description": "What an inbox item waits on (`specs/Inbox-Prioritization.md`\n§ \"Inbox Items\"). The spelling of `ah inbox list --kind`.",
+        "enum": [
+          "blocked_question",
+          "ended_turn",
+          "permission_gate",
+          "login_request",
+          "async_feedback"
+        ]
+      },
+      "InboxResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/inbox`: every item waiting for the operator, in order.",
+        "required": [
+          "items",
+          "generatedAt"
+        ],
+        "properties": {
+          "generatedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "The server time the order was computed at; clients count down from\neach deadline relative to it."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InboxItem"
+            }
+          },
+          "nextChangeAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "The next instant the order or an explanation changes on its own (a\nboost ends, a cache starts expiring or goes cold), so a client knows\nwhen to fetch again without polling. Absent when nothing is timed."
+          }
+        }
+      },
+      "InboxSessionSummary": {
+        "type": "object",
+        "description": "The session an inbox item belongs to, as much of it as a client needs to\nlabel the item and open the session's page.",
+        "required": [
+          "id",
+          "agent",
+          "status"
+        ],
+        "properties": {
+          "agent": {
+            "$ref": "#/components/schemas/AgentSoftware",
+            "description": "The agent software (`agent.agent.software`)."
+          },
+          "host": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The host the session runs on (`workspace.host`), when known."
+          },
+          "id": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/SessionStatus"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The task's title (its prompt's first line), when the server knows it."
+          }
+        }
+      },
       "IssueDeviceTokenRequest": {
         "type": "object",
         "description": "`POST /api/v1/llm-proxy/device-tokens`.",
@@ -14494,6 +14684,11 @@
             },
             "description": "Minimal AHR `Data`/`Resize` event range needed to render the state,\nwhen requested."
           },
+          "firstLineIndex": {
+            "type": "integer",
+            "description": "Absolute line index (the numbering of [`RecordingMoment::terminal_line`])\nof `grid[0]`: 0 until the replay passes its scrollback cap, then the\nnumber of lines that have dropped off the top. Absolute line `n` is\n`grid[n - firstLineIndex]` (specs/ah-agent-record.md section 7.7).\nServers that predate the field omit it, which reads as 0.",
+            "minimum": 0
+          },
           "grid": {
             "type": [
               "array",
@@ -14502,7 +14697,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Rendered plain-text grid lines (scrollback + screen), when requested."
+            "description": "Rendered plain-text grid lines (scrollback + screen), when requested:\nthe lines the replay still holds, oldest to newest."
           },
           "moment": {
             "oneOf": [

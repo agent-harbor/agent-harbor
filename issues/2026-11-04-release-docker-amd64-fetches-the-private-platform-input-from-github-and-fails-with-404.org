@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-04
+  :resolved: 2026-11-04
   :observed_in: release dry run 41732659870 on agents @ 99132e71e (platform pin 009e54c92), job "Build Docker image (amd64)" (ID 126254595815, ephemeral runner garm-ta7wyyjneacx); reproduction against agents @ a5d3c8c2d (platform pin b5690151b) on m4
   :area: =scripts/nix-override-shim.sh= (=nix()= release branch, =ah_platform_source_ref()=); =.github/workflows/release.yml= =build-docker-amd64=; =metacraft-labs/devops-modules/.github/setup-nix= netrc
   :owner: BPP-M2 (the home-pc driver); it blocks the v0.6.17 release cut that validates BPP-M1
@@ -171,3 +172,36 @@
   - =2026-11-04-the-webui-embed-dirties-the-tree-so-the-release-portable-cli-staging-refuses-it.org=,
     the other BPP-M2c regression in the same dry run.
   - =specs/Local-State-Channels.md= § Build channels.
+
+* Resolved
+
+  Fixed in BPP-M2h by changing what the release branch of =nix()= asks Nix
+  to fetch, not by giving Nix a credential or rooting a store path. A release
+  invocation now passes =--reference-lock-file <tmp> --no-update-lock-file=,
+  where =<tmp>= is the committed =flake.lock= with only
+  =.nodes.platform.locked= rewritten to
+  ={type = "git"; url = "file://<platform checkout>"; rev; narHash; lastModified; shallow = true;}=
+  (the values =ah_platform_source_ref= has just authenticated). =original= is
+  unchanged, so Nix reuses the entry instead of re-locking it; the evaluated
+  lock equals the reference, so Nix does not mark the flake dirty and
+  =self.rev= / =self.dirtyRev= still describe the superproject. Nix fetches
+  =platform= from the local Git checkout and checks its NAR itself, on every
+  invocation, so neither GitHub nor a surviving store path is needed. The dev
+  branch keeps its =--override-input=.
+
+  The mechanism the issue left open was confirmed on home-pc (Nix 2.34.7):
+  with the source path invalid, a =github:= lock entry goes to substituters
+  ("path ... is not valid"), then to =api.github.com= ("unpacking ... into the
+  Git cache"), and fails; with the path valid, it is used without a fetch.
+  Which event invalidated it on the ephemeral runner is still not measured,
+  and no longer matters.
+
+  Regression: =release_platform_source_is_local= in
+  =tests/electron_linux_release_channels.py= commits a fixture platform
+  revision GitHub cannot serve, collects its source from the store right
+  before the release evaluation, and blocks the network. On the 332af7f287
+  shim it fails with the dry run's error
+  (=Failed to open archive ... unable to download 'https://api.github.com/repos/agent-harbor/platform/tarball/<rev>'=);
+  with the fix it passes. The static seal in
+  =tests/nix_flake_output_contract.py= also rejects a reversion to the
+  canonical lock. CI confirmation is the next release dry run.

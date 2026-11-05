@@ -2449,6 +2449,12 @@ pub struct AppState {
     /// database's learned-lifetime samples and account plan states; the
     /// default tracker estimates only from what list and detail reads hand it.
     pub cache_warmth: crate::cache_warmth::CacheWarmthTracker,
+    /// What each session waits on, for `GET /api/v1/inbox`
+    /// ([`crate::inbox::InboxTracker`]), with the selector's settings. The
+    /// production dependencies wire it to the session store's events; the
+    /// default tracker hydrates each session from its history when the inbox
+    /// first reads it.
+    pub inbox: crate::inbox::InboxTracker,
 
     /// Bounded store for server-side always-on voice VAD sessions.
     pub voice_always_on: Arc<VoiceAlwaysOnStore>,

@@ -56,8 +56,8 @@ a simple, task-focused design with two main areas:
   - **Input Required Indicator** (header bar, visible on all screens): A notification bell icon with counter badge showing the total number of tasks requiring user input. Two urgency levels:
     - **Blocked** (high urgency): The agent has stopped working and is waiting for the user's response. These are displayed with a red/amber accent.
     - **Feedback** (normal urgency): The agent is still working but has asked a question. These use the standard cyan accent.
-    - Clicking the indicator opens the **Input Required Modal** (see below). ☐ Proposed: the modal is retired; clicking the bell lists the waiting items in a dropdown, and two buttons immediately beside it, **‹ Prev** and **Next ›**, walk the inbox order through each item's own page — the task-details page focused on the waiting session and its question card, or the feedback request screen ([Inbox Prioritization → Navigation](Inbox-Prioritization.md#navigation-prev-and-next-beside-the-bell)). The modal shrank the screen the decision is made on, and the task-details page offers richer context than a modal can.
-  - **Auto-show Inbox Toggle** (dashboard filter bar only, docked right; ☐ retired with the modal): A toggle button with bell icon and "Auto-show Inbox" label. When active:
+    - ✓ Implemented (Inbox Prioritization M5, 2026-11-05): the Input Required Modal is retired; clicking the bell lists the waiting items in a dropdown, and two buttons immediately beside it, **‹ Prev** and **Next ›**, walk the inbox order through each item's own page — the task-details page focused on the waiting session and its question card, or the feedback request screen ([Inbox Prioritization → Navigation](Inbox-Prioritization.md#navigation-prev-and-next-beside-the-bell)). The modal shrank the screen the decision is made on, and the task-details page offers richer context than a modal can.
+  - **Auto-show Inbox Toggle** (✓ retired with the modal, Inbox Prioritization M5; kept here for the record): was a dashboard filter-bar toggle: A toggle button with bell icon and "Auto-show Inbox" label. When active:
     - Any new task that requires input immediately displays the Input Required Modal
     - The toggle glows amber to show auto-show inbox is active
     - After the user addresses all pending input, the modal closes but auto-show inbox stays on --- it re-opens automatically for the next request
@@ -66,7 +66,7 @@ a simple, task-focused design with two main areas:
 
   #### Input Required Modal
 
-  > ☐ Proposed for retirement (2026-10-21), replaced by Prev / Next beside the bell
+  > ✓ Retired (Inbox Prioritization M5, 2026-11-05; proposed 2026-10-21), replaced by Prev / Next beside the bell
   > and the question card on the task-details page
   > ([Inbox Prioritization → Navigation](Inbox-Prioritization.md#navigation-prev-and-next-beside-the-bell)).
   > Its content — the context panel, the input form, voice input — moves to that

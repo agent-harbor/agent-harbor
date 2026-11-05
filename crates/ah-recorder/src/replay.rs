@@ -357,6 +357,61 @@ pub fn interleave_with_terminal_state(
     BranchPointsResult { items, total_bytes }
 }
 
+/// The terminal as a recording left it at one moment, and its size then.
+pub struct TerminalMoment {
+    /// The terminal, with every `Data` and `Resize` event up to the moment
+    /// applied.
+    pub state: crate::TerminalState,
+    /// Its width then.
+    pub cols: u16,
+    /// Its height then.
+    pub rows: u16,
+}
+
+/// The terminal as it was at `until_ts_ns` (AHR record time: Unix
+/// nanoseconds), or at the end of the recording when `None`: every `Data` and
+/// `Resize` event with `ts_ns <= until_ts_ns` applied, in logical replay
+/// order. Used by `ah agent replay --at` and by the LLM traffic view's
+/// Terminal tab (`specs/LLM-Traffic-Visualizer.md` § "Terminal at an
+/// exchange").
+pub fn terminal_state_at(replay: &ReplayResult, until_ts_ns: Option<u64>) -> TerminalMoment {
+    let (mut cols, mut rows) = (replay.initial_cols, replay.initial_rows);
+    let mut state = crate::TerminalState::new(rows, cols);
+    let past = |ts_ns: u64| until_ts_ns.is_some_and(|until| ts_ns > until);
+    for event in &replay.events {
+        // The replay stops at the first record later than the moment, as the
+        // follower seek RPC does (`render_up_to` in the REST server), so a
+        // clock that stepped back mid-recording cannot apply later output
+        // after a gap, and both give the same screen.
+        match event {
+            crate::AhrEvent::Data { ts_ns, .. } | crate::AhrEvent::Resize { ts_ns, .. }
+                if past(*ts_ns) =>
+            {
+                break;
+            }
+            crate::AhrEvent::Data { data, .. } => state.process_data(data),
+            crate::AhrEvent::Resize {
+                cols: new_cols,
+                rows: new_rows,
+                ..
+            } => {
+                (cols, rows) = (*new_cols, *new_rows);
+                state.resize(cols, rows);
+            }
+            _ => {}
+        }
+    }
+    TerminalMoment { state, cols, rows }
+}
+
+/// Every line `state` holds (scrollback, then screen), as plain text.
+pub fn terminal_lines(state: &crate::TerminalState) -> Vec<String> {
+    let first = state.first_line_index_in_memory().as_usize();
+    (first..state.total_output_lines())
+        .map(|index| state.line_content_by_line_index(crate::LineIndex(index)).unwrap_or_default())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -658,5 +713,120 @@ mod tests {
         // Try to replay a non-existent file
         let result = replay_ahr_file("/non/existent/file.ahr");
         assert!(result.is_err());
+    }
+}
+
+#[cfg(test)]
+mod terminal_at_tests {
+    use super::*;
+    use crate::AhrEvent;
+
+    fn replay(events: Vec<AhrEvent>) -> ReplayResult {
+        ReplayResult {
+            events,
+            initial_cols: 40,
+            initial_rows: 5,
+            total_bytes: 0,
+        }
+    }
+
+    fn data(ts_ns: u64, start: u64, text: &str) -> AhrEvent {
+        AhrEvent::Data {
+            ts_ns,
+            start_byte_off: start,
+            data: text.as_bytes().to_vec(),
+        }
+    }
+
+    /// The terminal as it was at a moment holds only the output written by
+    /// then (`specs/LLM-Traffic-Visualizer.md` § "Terminal at an exchange").
+    #[test]
+    fn the_terminal_at_a_moment_holds_only_what_was_written_by_then() {
+        let result = replay(vec![
+            data(1_000, 0, "first line\r\n"),
+            data(2_000, 12, "second line\r\n"),
+            AhrEvent::Resize {
+                ts_ns: 2_500,
+                cols: 60,
+                rows: 6,
+            },
+            data(3_000, 25, "third line\r\n"),
+        ]);
+        let at = |ts| terminal_lines(&terminal_state_at(&result, ts).state);
+        let early = at(Some(1_500));
+        assert!(
+            early.iter().any(|line| line.contains("first line")),
+            "{early:?}"
+        );
+        assert!(
+            !early.iter().any(|line| line.contains("second line")),
+            "{early:?}"
+        );
+        let middle = at(Some(2_000));
+        assert!(
+            middle.iter().any(|line| line.contains("second line")),
+            "inclusive: {middle:?}"
+        );
+        assert!(
+            !middle.iter().any(|line| line.contains("third line")),
+            "{middle:?}"
+        );
+        let whole = at(None);
+        assert!(
+            whole.iter().any(|line| line.contains("third line")),
+            "{whole:?}"
+        );
+        assert_eq!(
+            terminal_state_at(&result, Some(2_600)).cols,
+            60,
+            "the resize applied by then"
+        );
+        assert_eq!(
+            terminal_state_at(&result, Some(2_000)).cols,
+            40,
+            "not before it"
+        );
+        assert!(
+            at(Some(10)).iter().all(|line| line.trim().is_empty()),
+            "nothing written yet"
+        );
+    }
+}
+
+#[cfg(test)]
+mod terminal_at_order_tests {
+    use super::*;
+    use crate::AhrEvent;
+
+    /// The replay stops at the first record later than the moment, as the
+    /// follower seek RPC does, so a clock that stepped back mid-recording
+    /// gives both the same screen.
+    #[test]
+    fn the_replay_stops_at_the_first_record_later_than_the_moment() {
+        let data = |ts_ns, start, text: &str| AhrEvent::Data {
+            ts_ns,
+            start_byte_off: start,
+            data: text.as_bytes().to_vec(),
+        };
+        let result = ReplayResult {
+            events: vec![
+                data(1_000, 0, "one\r\n"),
+                data(3_000, 5, "three\r\n"),
+                data(2_000, 12, "two\r\n"),
+            ],
+            initial_cols: 40,
+            initial_rows: 5,
+            total_bytes: 0,
+        };
+        let lines = terminal_lines(&terminal_state_at(&result, Some(2_500)).state);
+        assert!(lines.iter().any(|line| line.contains("one")), "{lines:?}");
+        assert!(
+            !lines.iter().any(|line| line.contains("two")),
+            "after the stop: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("three")),
+            "{lines:?}"
+        );
     }
 }

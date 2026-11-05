@@ -25,14 +25,14 @@ import { TENANT_HEADER, tenantEventSourceInit, withTenantParam } from './tenant'
 
 const INBOX_STATE_EVENT = 'plugin.inbox.state';
 
-interface InboxCardAction {
+export interface InboxCardAction {
   id: string;
   label: string;
   kind: 'open' | 'approve' | 'snooze' | 'dismiss';
   href?: string;
 }
 
-interface InboxCard {
+export interface InboxCard {
   key: string;
   contributionId: string;
   itemId: string;
@@ -62,6 +62,74 @@ const URGENCY_CLASS: Record<string, string> = {
   normal: 'bg-cyan-500/20 text-cyan-400',
   low: 'bg-surface-hover text-muted',
 };
+
+export interface PluginInboxListProps {
+  /** The host-ordered cards to show; nothing renders while it is empty. */
+  cards: InboxCard[];
+  /** Called when an action button of a card is clicked. */
+  onAction: (card: InboxCard, action: InboxCardAction) => void;
+}
+
+/**
+ * The "Input Required" list of inbox cards, each rendered from its typed
+ * fields. Exported so StoryBook prototypes of a plugin's inbox items show them
+ * as the dashboard does.
+ */
+export function PluginInboxList(props: PluginInboxListProps) {
+  return (
+    <Show when={props.cards.length > 0}>
+      <h2 class="text-[10px] font-bold uppercase tracking-wider text-muted">Input Required</h2>
+      <div class="flex flex-col gap-2" data-testid="plugin-inbox-list">
+        <For each={props.cards}>
+          {card => (
+            <article
+              class="rounded-lg border border-bdr bg-surface-page px-3 py-2.5"
+              data-testid="plugin-inbox-card"
+              data-plugin-inbox-source={card.source}
+              data-plugin-inbox-kind={card.kind}
+              data-plugin-inbox-item={card.itemId}
+              data-plugin-inbox-attributed={card.isPlugin ? 'plugin' : 'agent'}
+            >
+              <div class="mb-1 flex items-center gap-1.5">
+                <span
+                  class={`rounded px-1.5 py-0.5 text-[9px] font-bold uppercase ${URGENCY_CLASS[card.urgency] ?? URGENCY_CLASS['normal']}`}
+                >
+                  {card.urgency}
+                </span>
+                <span
+                  class="rounded bg-surface-hover px-1.5 py-0.5 text-[9px] text-secondary"
+                  data-testid="plugin-inbox-source-badge"
+                >
+                  {card.isPlugin ? `plugin · ${card.source}` : 'agent'}
+                </span>
+              </div>
+              <p class="text-[11px] leading-relaxed text-primary" data-testid="plugin-inbox-title">
+                {card.title}
+              </p>
+              <Show when={card.actions.length > 0}>
+                <div class="mt-2 flex flex-wrap gap-1.5">
+                  <For each={card.actions}>
+                    {action => (
+                      <button
+                        type="button"
+                        class="rounded bg-surface-hover px-2 py-1 text-[9px] text-secondary hover:text-primary"
+                        data-ah-inbox-action={action.id}
+                        data-ah-inbox-action-kind={action.kind}
+                        onClick={() => props.onAction(card, action)}
+                      >
+                        {action.label}
+                      </button>
+                    )}
+                  </For>
+                </div>
+              </Show>
+            </article>
+          )}
+        </For>
+      </div>
+    </Show>
+  );
+}
 
 export default function LivePluginInbox(props: LivePluginInboxProps) {
   const [cards, setCards] = createSignal<InboxCard[]>([]);
@@ -122,57 +190,7 @@ export default function LivePluginInbox(props: LivePluginInboxProps) {
       data-testid="plugin-inbox"
       data-plugin-inbox-connected={connected() ? 'true' : 'false'}
     >
-      <Show when={cards().length > 0}>
-        <h2 class="text-[10px] font-bold uppercase tracking-wider text-muted">Input Required</h2>
-        <div class="flex flex-col gap-2" data-testid="plugin-inbox-list">
-          <For each={cards()}>
-            {card => (
-              <article
-                class="rounded-lg border border-bdr bg-surface-page px-3 py-2.5"
-                data-testid="plugin-inbox-card"
-                data-plugin-inbox-source={card.source}
-                data-plugin-inbox-kind={card.kind}
-                data-plugin-inbox-item={card.itemId}
-                data-plugin-inbox-attributed={card.isPlugin ? 'plugin' : 'agent'}
-              >
-                <div class="mb-1 flex items-center gap-1.5">
-                  <span
-                    class={`rounded px-1.5 py-0.5 text-[9px] font-bold uppercase ${URGENCY_CLASS[card.urgency] ?? URGENCY_CLASS['normal']}`}
-                  >
-                    {card.urgency}
-                  </span>
-                  <span
-                    class="rounded bg-surface-hover px-1.5 py-0.5 text-[9px] text-secondary"
-                    data-testid="plugin-inbox-source-badge"
-                  >
-                    {card.isPlugin ? `plugin · ${card.source}` : 'agent'}
-                  </span>
-                </div>
-                <p class="text-[11px] leading-relaxed text-primary" data-testid="plugin-inbox-title">
-                  {card.title}
-                </p>
-                <Show when={card.actions.length > 0}>
-                  <div class="mt-2 flex flex-wrap gap-1.5">
-                    <For each={card.actions}>
-                      {action => (
-                        <button
-                          type="button"
-                          class="rounded bg-surface-hover px-2 py-1 text-[9px] text-secondary hover:text-primary"
-                          data-ah-inbox-action={action.id}
-                          data-ah-inbox-action-kind={action.kind}
-                          onClick={() => send(card, action)}
-                        >
-                          {action.label}
-                        </button>
-                      )}
-                    </For>
-                  </div>
-                </Show>
-              </article>
-            )}
-          </For>
-        </div>
-      </Show>
+      <PluginInboxList cards={cards()} onAction={send} />
     </section>
   );
 }

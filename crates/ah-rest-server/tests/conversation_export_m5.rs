@@ -114,6 +114,7 @@ async fn spawn_export_server(
         workspace_events: Default::default(),
         side_effects: Default::default(),
         cache_warmth: Default::default(),
+        inbox: Default::default(),
         voice_always_on: Arc::new(ah_rest_server::state::VoiceAlwaysOnStore::new()),
         voice_calls: Arc::new(ah_rest_server::state::VoiceCallStore::new()),
         manager_thinking_assistants: Arc::new(

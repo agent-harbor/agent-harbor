@@ -230,7 +230,9 @@ async fn shim_disabled_dormant() {
 /// inherits the shim from an agent but not `AH_CMDTRACE_SOCKET` (a tool that
 /// scrubs `AH_*` from its children). `preload` puts the shim under test in
 /// front of it; `log` is the `AH_CMDTRACE_LOG` it is given, `None` for unset.
-#[cfg(unix)]
+///
+/// Compiled on every target, like the test that calls it, which is `ignore`d
+/// off Linux and macOS: the preload variables are inert elsewhere.
 fn run_helper_without_socket(preload: bool, log: Option<&str>) -> std::process::Output {
     let mut command = Command::new(find_test_helper_path());
     command
@@ -255,7 +257,6 @@ fn run_helper_without_socket(preload: bool, log: Option<&str>) -> std::process::
 
 /// How many lines of a process's standard error contain `marker`, and that
 /// standard error.
-#[cfg(unix)]
 fn stderr_lines_with(output: &std::process::Output, marker: &str) -> (usize, String) {
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     (

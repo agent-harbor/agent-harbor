@@ -37,7 +37,7 @@ in
       type = lib.types.bool;
       default = pkgs.stdenv.hostPlatform.isLinux;
       defaultText = lib.literalExpression "pkgs.stdenv.hostPlatform.isLinux";
-      description = "Manage the Agent Harbor per-user daemon with systemd user services.";
+      description = "Install the Agent Harbor per-user startup service (systemd user unit agent-harbor-daemon.service). It starts the daemon at login only when the user's run-at-startup setting (daemon.autostart) is on.";
     };
 
     activationStore = lib.mkOption {
@@ -107,19 +107,50 @@ in
       fi
     '';
 
-    systemd.user.services.agent-harbor = lib.mkIf cfg.enableDaemon {
+    # The per-user startup service (Packaging.md "Installed Services vs.
+    # Activated Modes"): the same unit, under the same name, that
+    # `ah server autostart` manages, so `ah server autostart status` sees it and
+    # the two never install competing jobs. Installing it decides nothing:
+    # `--at-startup` reads the user's "run at startup" setting
+    # (`daemon.autostart`) and exits 0 when it is off, so nothing starts or
+    # enrolls until the user turns it on or runs an `ah` command. Exit 3 means
+    # "a daemon is already serving" (CLI/server.md `ah server start`); listing it
+    # in SuccessExitStatus keeps Restart=on-failure from restarting the unit in a
+    # loop beside that daemon. AH_STARTUP_SERVICE_MANAGER tells the CLI this
+    # unit is Home Manager's, so it never rewrites it.
+    # The unit lives at the very path `ah server autostart enable` (and
+    # onboarding) writes as a regular file when Home Manager does not manage
+    # it. Without `force`, a user who registered the service before enabling
+    # this module would see `home-manager switch` abort in checkLinkTargets on
+    # that file. The paths are the ones Home Manager's systemd module emits for
+    # a unit and its `WantedBy=default.target` link; both are AH's own name, so
+    # replacing whatever is there replaces AH's earlier registration.
+    xdg.configFile = lib.mkIf cfg.enableDaemon {
+      "systemd/user/agent-harbor-daemon.service".force = true;
+      "systemd/user/default.target.wants/agent-harbor-daemon.service".force = true;
+    };
+
+    systemd.user.services.agent-harbor-daemon = lib.mkIf cfg.enableDaemon {
       Unit = {
-        Description = "Agent Harbor user daemon";
+        Description = "Agent Harbor per-user daemon";
         Documentation = "https://github.com/agent-harbor/agent-harbor";
         X-RestartIfChanged = false;
+        # Bound Restart=on-failure explicitly instead of relying on systemd's
+        # defaults (5 starts in 10 s, which the host may change), so a start
+        # that fails every time stops after a known number of tries. Same
+        # values as the CLI's unit.
+        StartLimitIntervalSec = 300;
+        StartLimitBurst = 5;
       };
 
       Service = {
         Type = "simple";
-        ExecStart = "${cfg.package}/bin/ah server start --no-access-point-loop";
+        ExecStart = "${cfg.package}/bin/ah server start --no-access-point-loop --at-startup";
         Restart = "on-failure";
         RestartSec = 2;
+        SuccessExitStatus = "3";
         Environment = [
+          "AH_STARTUP_SERVICE_MANAGER=home-manager"
           "AH_ACTIVATION_STORE=${activationStore}"
           "AH_RUNTIME_ROOT=${cfg.package}"
           "AH_RUNTIME_ROOT_CHANNEL=nix"

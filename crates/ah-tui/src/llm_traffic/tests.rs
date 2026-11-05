@@ -389,3 +389,102 @@ fn llm_traffic_tui_a_live_exchange_after_a_search_is_matched_on_its_summary() {
         "the late exchange matches on its summary"
     );
 }
+
+/// A recording whose terminal printed one line before the session's last
+/// exchange started (at `T0 + 900`) and one line after it.
+fn write_terminal_recording(path: &std::path::Path) {
+    use ah_recorder::format::{RecData, RecResize, Record};
+    use ah_recorder::writer::{AhrWriter, WriterConfig};
+    let ns = |ms: u64| ms * 1_000_000;
+    let config = WriterConfig::default().with_max_block_size(1024 * 1024).with_brotli_quality(0);
+    let mut writer = AhrWriter::create(path, config).expect("create the recording");
+    writer
+        .append_record(Record::Resize(RecResize::new(ns(T0), 60, 6)))
+        .expect("resize");
+    let before = b"$ cargo build -- the parser compiles\r\n".to_vec();
+    let before_len = before.len() as u64;
+    writer
+        .append_record(Record::Data(RecData::new(ns(T0 + 100), 0, before)))
+        .expect("before");
+    writer
+        .append_record(Record::Data(RecData::new(
+            ns(T0 + 2_000),
+            before_len,
+            b"$ cargo test -- printed later\r\n".to_vec(),
+        )))
+        .expect("after");
+    writer.finalize().expect("finalize");
+}
+
+#[test]
+fn llm_traffic_tui_terminal_tab_shows_the_recording_at_the_exchange() {
+    let dir = tempfile::tempdir().expect("dir");
+    let recording = dir.path().join("session.ahr");
+    write_terminal_recording(&recording);
+    let mut source = ViewTrafficSource::new(
+        "sess",
+        TrafficView::from_event_list(&session_events()),
+        TrafficLinks::default(),
+    )
+    .with_recording(recording);
+    let mut app = TrafficApp::new(source.load().expect("load"), false, utc());
+    assert_eq!(app.selected.as_deref(), Some("x-m2"), "starts at T0 + 900");
+    app.handle_key(key(KeyCode::Char('5')));
+    assert_eq!(app.tab, Tab::Terminal);
+    service(&mut app, &mut source);
+    let text = screen(&app, 160, 20);
+    assert!(text.contains("the parser compiles"), "{text}");
+    assert!(!text.contains("printed later"), "{text}");
+    assert!(text.contains("terminal at 09:00:00.900"), "{text}");
+}
+
+#[test]
+fn llm_traffic_tui_terminal_tab_without_a_recording_says_so() {
+    let (mut app, mut source) = app_and_source();
+    app.handle_key(key(KeyCode::Char('5')));
+    service(&mut app, &mut source);
+    let text = screen(&app, 160, 20);
+    assert!(text.contains("no terminal recording"), "{text}");
+}
+
+#[test]
+fn llm_traffic_tui_terminal_tab_scrolls_from_the_bottom_and_rereads() {
+    let dir = tempfile::tempdir().expect("dir");
+    let recording = dir.path().join("session.ahr");
+    write_terminal_recording(&recording);
+    let mut source = ViewTrafficSource::new(
+        "sess",
+        TrafficView::from_event_list(&session_events()),
+        TrafficLinks::default(),
+    )
+    .with_recording(recording);
+    let mut app = TrafficApp::new(source.load().expect("load"), false, utc());
+    app.handle_key(key(KeyCode::Char('5')));
+    service(&mut app, &mut source);
+    app.handle_key(key(KeyCode::Enter));
+    app.handle_key(key(KeyCode::Char('k')));
+    assert_eq!(app.scroll, 1, "up moves toward older lines");
+    app.handle_key(key(KeyCode::Char('j')));
+    app.handle_key(key(KeyCode::Char('j')));
+    assert_eq!(app.scroll, 0, "down stops at the newest line");
+    for _ in 0..50 {
+        app.handle_key(key(KeyCode::Char('k')));
+    }
+    let text = screen(&app, 160, 20);
+    assert!(
+        text.contains("the parser compiles"),
+        "scrolling past the top still shows lines: {text}"
+    );
+
+    let id = app.selected.clone().expect("selected");
+    app.handle_key(key(KeyCode::Char('r')));
+    assert!(
+        !app.terminals.contains_key(&id),
+        "r drops the cached terminal"
+    );
+    service(&mut app, &mut source);
+    assert!(
+        matches!(app.terminals.get(&id), Some(Ok(_))),
+        "and it is read again"
+    );
+}

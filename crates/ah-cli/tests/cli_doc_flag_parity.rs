@@ -525,12 +525,10 @@ const DOCUMENTED_BUT_UNIMPLEMENTED: &[&str] = &[
     // Local-State-Isolation milestones build it.
     "ah db repair",
     "ah db import",
-    // Scripted and streaming access to the inbox, specified in
-    // specs/CLI/inbox.md ("☐ Proposed (2026-10-23). Nothing here is
-    // implemented.") and not implemented yet; FM9 of
-    // milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org builds
-    // all four verbs.
-    "ah inbox list",
+    // Streaming access to the inbox and its cursors, specified in
+    // specs/CLI/inbox.md ("☐ Proposed (2026-10-23)") and not implemented yet;
+    // FM9 of milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org
+    // builds them (`ah inbox list` shipped with Inbox Prioritization M4).
     "ah inbox watch",
     "ah inbox next",
     "ah inbox prev",

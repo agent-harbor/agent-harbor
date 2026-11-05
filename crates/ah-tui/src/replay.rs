@@ -28,6 +28,17 @@ pub struct ReplayArgs {
     #[arg(long)]
     pub fast: bool,
 
+    /// With `--fast`: show the terminal as it was at this moment instead of at
+    /// the end. Unix milliseconds (as the LLM traffic views show an exchange's
+    /// start) or an RFC 3339 time (`specs/ah-agent-record.md`, `--at`).
+    #[arg(
+        long,
+        value_name = "TIME",
+        requires = "fast",
+        conflicts_with = "viewer"
+    )]
+    pub at: Option<String>,
+
     /// Interactive viewer mode: load recording into live viewer for testing
     #[arg(long)]
     pub viewer: bool,
@@ -78,7 +89,8 @@ pub async fn execute(args: ReplayArgs) -> Result<()> {
         run_viewer_mode(&ahr_path).await?;
     } else if args.fast {
         // Fast-forward replay: immediately show final state
-        fast_replay(&ahr_path, args.no_colors).await?;
+        let until_ts_ns = args.at.as_deref().map(parse_moment_ns).transpose()?;
+        fast_replay(&ahr_path, args.no_colors, until_ts_ns).await?;
     } else {
         // Timed replay: simulate original timing (not yet implemented)
         anyhow::bail!("Timed replay not yet implemented. Use --fast or --viewer for replay.");
@@ -134,27 +146,28 @@ async fn print_metadata(ahr_path: &PathBuf) -> Result<()> {
     Ok(())
 }
 
-/// Perform fast-forward replay and display final terminal state
-async fn fast_replay(ahr_path: &PathBuf, no_colors: bool) -> Result<()> {
-    let replay_result = replay_ahr_file(ahr_path).context("Failed to replay recording")?;
-
-    // Create a TerminalState and replay all events to get the final state
-    let mut terminal_state =
-        ah_recorder::TerminalState::new(replay_result.initial_rows, replay_result.initial_cols);
-
-    for event in &replay_result.events {
-        match event {
-            ah_recorder::AhrEvent::Data { data, .. } => {
-                terminal_state.process_data(data);
-            }
-            ah_recorder::AhrEvent::Resize { cols, rows, .. } => {
-                terminal_state.resize(*cols, *rows);
-            }
-            ah_recorder::AhrEvent::Snapshot { .. } | ah_recorder::AhrEvent::AgentEvent { .. } => {
-                // Snapshots and agent events don't affect the final terminal display
-            }
-        }
+/// A moment given to `--at`, as AHR record time (Unix nanoseconds): Unix
+/// milliseconds, or an RFC 3339 time.
+pub fn parse_moment_ns(text: &str) -> Result<u64> {
+    let text = text.trim();
+    if let Ok(ms) = text.parse::<u64>() {
+        return ms
+            .checked_mul(1_000_000)
+            .with_context(|| format!("--at {text}: the time is out of range"));
     }
+    let time = chrono::DateTime::parse_from_rfc3339(text).map_err(|_| {
+        anyhow::anyhow!("--at {text:?}: expected Unix milliseconds or an RFC 3339 time")
+    })?;
+    time.timestamp_nanos_opt()
+        .and_then(|ns| u64::try_from(ns).ok())
+        .with_context(|| format!("--at {text}: the time is out of range"))
+}
+
+/// Fast-forward replay: print the terminal as the recording left it at the
+/// end, or at `until_ts_ns` (`--at`).
+async fn fast_replay(ahr_path: &PathBuf, no_colors: bool, until_ts_ns: Option<u64>) -> Result<()> {
+    let replay_result = replay_ahr_file(ahr_path).context("Failed to replay recording")?;
+    let terminal_state = ah_recorder::terminal_state_at(&replay_result, until_ts_ns).state;
 
     let mut stdout = std::io::stdout().lock();
     write_final_state(&terminal_state, no_colors, &mut stdout)

@@ -438,6 +438,7 @@ pub(crate) async fn fleet_terminal_response(
     query: &TerminalWsQuery,
     auto: bool,
     ws: WebSocketUpgrade,
+    held: Option<crate::request_activity::ActivityToken>,
 ) -> ServerResult<Response> {
     let mut options = terminal_options(query);
     let mut reason = None;
@@ -465,6 +466,8 @@ pub(crate) async fn fleet_terminal_response(
     let hello = (!binary).then(|| terminal_hello(!can_inject, reason));
     Ok(ws
         .on_upgrade(move |mut socket| async move {
+            // Activity for as long as the relay runs (`crate::request_activity`).
+            let _held = held;
             if let Some(hello) = hello {
                 if socket.send(hello).await.is_err() {
                     return;

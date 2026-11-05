@@ -83,10 +83,18 @@ version = "0.1.0"
 ```
 
 `ah_core::onboard::is_onboarding_completed()` returns `true` when `[onboarding].completed == true`
-in the resolved configuration. For backwards compatibility with configurations written before the
+in the user configuration file. For backwards compatibility with configurations written before the
 `[onboarding]` table was persisted, if `[general].agents` is non-empty and `[onboarding].completed`
 is absent, the configuration is treated as already onboarded unless the user explicitly invokes
 `ah onboard`.
+
+Only the wizard's final save (`ah onboard` completing, which persists the selections together with
+the record) and `POST /api/onboard/complete` record completion. `POST /api/onboard/select-tools`
+saves selections mid-wizard without recording completion, so a wizard abandoned after that save is
+offered again on the next launch. Such a save writes `[onboarding].completed = false` when the file
+has no completion record and was not already onboarded: otherwise the backwards-compatibility rule
+above would read the agents it just wrote as a finished run. A save never changes a record that is
+already present.
 
 ### Automatic CLI Trigger
 
@@ -98,7 +106,7 @@ When a user invokes `ah` with an interactive user-facing entrypoint:
 
 and **all** of the following hold:
 
-1. `is_onboarding_completed(&config_result)` is `false`,
+1. `is_onboarding_completed()` is `false`,
 2. `stdin` and `stdout` are interactive terminals (`std::io::IsTerminal`),
 3. `--non-interactive` and `--json` are **not** passed, and
 4. `AH_SKIP_ONBOARDING` is not set to a truthy value (`1` or `true`),
@@ -773,9 +781,9 @@ was previously unset.
 
 **What these are, mechanically.** Neither checkbox installs software. The
 service artifacts were laid down by the installer or the OS package, with the
-privileges that step already had; these toggles activate _modes_ of
-already-installed software — a per-user login registration and a data row
-respectively. The full model, including the modes onboarding does **not** ask
+privileges that step already had, including the per-user startup service; these
+toggles activate _modes_ of already-installed software — the run-at-startup
+setting and a data row respectively. The full model, including the modes onboarding does **not** ask
 about (quick-launch shortcuts, always-on voice), is in
 [Auto-Daemonization.md](Auto-Daemonization.md) §_Resident modes_.
 
@@ -787,10 +795,17 @@ much of a fleet if the machine they are sitting at contributes nothing to it.
 
 **Behavior — "Start Agent Harbor automatically":**
 
-- Confirming with the box checked calls `set_mode(Autostart, true)`, which
-  writes the per-user login registration (LaunchAgent / `systemd --user` unit /
-  `HKCU\…\Run` entry) through the same three backends
-  `crates/ah-background/src/autostart.rs` already implements for the Tier-1 launcher.
+- Confirming with the box checked calls `set_mode(Autostart, true)`
+  (`ah server autostart enable`), which sets `daemon.autostart = true`; with
+  it unchecked, `set_mode(Autostart, false)` (`ah server autostart disable`)
+  sets it to `false`. Either answer leaves the per-user startup service
+  (LaunchAgent / `systemd --user` unit / `HKCU\…\Run` entry) registered,
+  registering it first through the backends
+  `crates/ah-background/src/autostart.rs` already implements where the
+  installer did not. The setting decides whether that service starts a daemon
+  at login (product-owner decision of 2026-11-04,
+  [Auto-Daemonization.md](Auto-Daemonization.md) §_Toggling afterwards_).
+  Signing in during Step 1 does not change it.
 - **No elevation, ever.** If a platform offers no non-elevating per-user
   registration, `detect_modes()` reports it `unsupported`, the checkbox is
   omitted, and the step counter adjusts. It is never degraded into a sudo
@@ -842,11 +857,11 @@ autostart = true
 accept-remote-tasks = true
 ```
 
-Both keys record the user's **intent**. For `autostart` the platform
-supervisor's own registration is the source of truth for whether it is in
-effect, reported by `ah server autostart status`; for `accept-remote-tasks` the
-live enrollment state is, reported by `ah server remote-tasks status` and
-`ah enroll status`.
+Both keys record the user's choice. `autostart` is the run-at-startup setting
+the startup service reads at login; `ah server autostart status` reports it
+together with the registration the platform supervisor holds. For
+`accept-remote-tasks` the live enrollment state is reported by
+`ah server remote-tasks status` and `ah enroll status`.
 
 #### Step 3: Terminal Multiplexer Selection (Mandatory)
 
@@ -2361,9 +2376,9 @@ agents = ["codex", "claude-code", "copilot"]
 remote-server = "https://agent-harbor.com"
 
 [daemon]
-# "Start Agent Harbor automatically when this computer starts." Records the
-# user's intent; the platform supervisor's own login registration is the source
-# of truth for whether it is in effect (`ah server autostart status`).
+# "Start Agent Harbor automatically when this computer starts." The run-at-startup
+# setting: the always-registered startup service starts a daemon at login only
+# when this is true (`ah server autostart status`).
 autostart = true
 
 # "Let me start tasks on this computer from anywhere." When true and a platform

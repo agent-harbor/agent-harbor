@@ -674,3 +674,49 @@ fn full_screen_agent_frames_are_discarded_first_past_the_cap() {
          marker and the prompt"
     );
 }
+
+/// A full reset (`ESC c`) from the agent clears the pane but not the output
+/// recorded before it: Home still reaches the first line, the moment taken
+/// before the reset still shows its own line, and the counter keeps counting
+/// the lines before the reset, the screen rows at it included
+/// (`specs/ah-agent-record.md` section 7.7). Fails if the reset empties the
+/// viewer's scrollback and restarts its numbering.
+#[test]
+fn full_reset_keeps_the_output_before_it_scrollable() {
+    let mut vm = make_view_model();
+    feed(&mut vm, b"before 1\r\nbefore 2\r\nbefore 3\r\nbefore 4");
+    let moment = vm
+        .recording_terminal_state
+        .borrow_mut()
+        .record_snapshot(AhrSnapshot::new(1_000).with_label("before-reset".to_string()));
+    feed(&mut vm, b"\x1bcafter\r\n$ ");
+
+    let live = content_rows(&frame(&mut vm));
+    assert_eq!(
+        live[..2],
+        ["after", "$"],
+        "the pane shows the agent's screen after the reset"
+    );
+    let scroll = vm.status_bar_indicators().scroll.expect("content is scrollable");
+    assert_eq!(
+        scroll.total,
+        usize::from(PTY_ROWS) * 2,
+        "the counter counts the five screen rows before the reset and the five after it"
+    );
+
+    let _ = vm.run_operation(KeyboardOperation::MoveToBeginningOfDocument);
+    assert_eq!(
+        content_rows(&frame(&mut vm))[..4],
+        ["before 1", "before 2", "before 3", "before 4"],
+        "Home reaches the output from before the reset"
+    );
+    assert_eq!(
+        vm.recording_terminal_state
+            .borrow()
+            .line_content_by_line_index(moment.line)
+            .as_deref()
+            .map(str::trim_end),
+        Some("before 4"),
+        "the moment taken before the reset keeps its line"
+    );
+}

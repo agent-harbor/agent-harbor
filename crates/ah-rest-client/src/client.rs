@@ -1980,6 +1980,12 @@ impl RestClient {
         self.get(&url).await
     }
 
+    /// The items waiting for the operator, in the server's next-item
+    /// selector order (`GET /api/v1/inbox`).
+    pub async fn get_inbox(&self) -> RestClientResult<ah_rest_api_contract::InboxResponse> {
+        self.get("/api/v1/inbox").await
+    }
+
     /// Change a session's priority (`PATCH /api/v1/sessions/{id}`).
     ///
     /// The server records a `priority_changed` timeline event when the level

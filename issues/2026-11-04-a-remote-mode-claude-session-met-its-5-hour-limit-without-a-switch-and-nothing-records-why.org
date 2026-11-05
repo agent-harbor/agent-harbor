@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (root cause needs the proxy host's records; ranked hypotheses below)
+  :status: open (hypothesis 3 and the visibility gap fixed, see Fix; the root cause of this session still needs the proxy host's records for hypotheses 1, 2 and 4)
   :recorded: 2026-11-04
   :observed_in: device: the Nix package agent-harbor-cli-0.6.16 (=ah --version=: =0.6.16-dev (channel release)=), built from a commit at or after 977e50bf7 (2026-11-02; see Evidence), with Claude Code 2.1.312. Proxy host: serve-remote build unknown. Code read at agent-harbor agents @ cf3ead055
   :area: crates/llm-api-proxy/src/remote/injection.rs (ConnectionInjection::decide_replay, ConnectionInjection::skip_known_limited, RemoteAccounts::alternate_for), crates/llm-api-proxy/src/proxy.rs (decide_rate_limit_action), crates/llm-api-proxy/src/rate_limit_wait.rs (client_hold_limit)
@@ -219,6 +219,77 @@
   - Expected 2: add a =switching.limits_passed_on= counter (agent, cause) to
     =RemoteStatus=, raise the =alternate_for= log to =info=, and add the
     build commit to the status document and to =ah --version=.
+
+* Fix (2026-11-04; hypothesis 3 and Expected 2)
+
+  Hypothesis 3 is a real defect, confirmed in the code at 0f0854de6 (the
+  same as cf3ead055 for these lines). =decide_rate_limit_action=
+  (crates/llm-api-proxy/src/proxy.rs:5287) answers =WaitOut= for any reset
+  within the threshold, whether or not an alternate exists.
+  =ConnectionInjection::decide_replay=
+  (crates/llm-api-proxy/src/remote/injection.rs:3171-3183) then computed
+  =hold= and, when it was false, called =pass_on= without looking at the
+  =alternate= it had just selected. =skip_known_limited= (injection.rs:2969-2975)
+  switched before sending only on =SwitchAccount=, so a known-limited
+  account whose reset was 5.5-15 minutes away kept every later request of
+  the session too. For Claude Code (hold limit 328 s) with the default 15m
+  threshold, every reset between 328 s and 15 minutes away reached the agent
+  while a free account was permitted. This was also the spec's own
+  "wait out, park" rule (Q37), which contradicted Q98.
+
+  Changed (decision Q114, specified first):
+
+  - Spec: specs/Remote-LLM-Proxy-Account-Selection.md § Runtime switching and
+    wait-out ("wait out, park", the Q94 known-limited and last-429 bullets),
+    Q37 amended, Q114 added. specs/Remote-LLM-Proxy.md: the =build= and
+    =switching.passed_on= fields of the status document, the "Limits passed
+    on" switching counter and its causes, =limits_passed_on_total{agent,cause}=
+    in the metrics table, =--version=, and Q114 in the decision index.
+  - =remote_limit_action= (injection.rs) turns the rule's decision into
+    what serve-remote can carry out. A wait-out is held only when the
+    request's holds plus the wait fit =client_hold_limit=. Otherwise it
+    switches when a permitted alternate exists (=account_switched= /
+    =rate_limit=, counted by the existing switch counter). It is passed on
+    only without an alternate. =decide_replay= and =skip_known_limited=
+    both use it, so a session still bound to the limited account moves
+    before sending (=known_limited=). Named sessions are unchanged: they
+    never switch, a near reset is still held, and a longer one is passed on
+    (cause =named=). Local mode (=proxy.rs=) is unchanged, since it can park.
+  - Visibility: every =429= passed on to the agent is counted by agent and
+    cause (=no_permitted_alternate=, =named=, =replay_bound=, =detour=,
+    =not_classified=) in =/status= =switching.passed_on= and in
+    =ah_llm_proxy_limits_passed_on_total{agent,cause}=. Each one is also
+    logged at info ("passed a 429 on to the agent"). The selection's
+    "no permitted alternate account" line moved from debug to info.
+    =not_classified= makes hypothesis 4 visible from now on.
+  - Build identity: =/status= carries =build.version= and =build.commit=,
+    and =llm-api-proxy --version= prints =<version> (commit <commit>)=
+    (crates/llm-api-proxy/src/build_info.rs). Both read the =GIT_SHA= /
+    =GIT_DIRTY= variables that =ah --version= already read
+    (crates/ah-cli/src/version.rs). No build sets them, and the Nix
+    packages keep it so: the operator decided on 2026-11-04 that a packaged
+    build embeds no commit and every fleet build bumps the version instead
+    (issues/2026-11-04-a-release-build-embeds-no-commit-so-a-hub-cannot-tell-fleet-pins-apart.org).
+    So =build.version= names a proxy host's build, and =build.commit=
+    reads =unknown= unless a build is given =GIT_SHA=.
+  - Tests: =a_wait_out_the_hold_cannot_serve_switches_when_an_alternate_exists=
+    (injection.rs unit, the real rule with Claude Code's hold limit),
+    =limits_passed_on_are_counted_per_agent_and_cause=
+    (switch_coordinator.rs), and in tests/remote_account_selection.rs, against
+    the real serve-remote binary with a Claude-shaped 429 resetting in ten
+    minutes:
+    =a_near_reset_the_hold_cannot_serve_switches_to_the_permitted_alternate=
+    and =a_limit_without_a_permitted_alternate_is_passed_on_and_counted=.
+
+  *Still open.* This does not settle which hypothesis explains the
+  2026-11-02 session. Hypotheses 1, 2 and 4 still need the proxy-host checks
+  listed under "Checks for the operator": the serve-remote build that ran,
+  the capture session's =events.jsonl= / =requests.jsonl=, the Claude
+  accounts it could present, and its log. Hypothesis 3 is excluded or
+  confirmed only by comparing the time the limit message appeared with the
+  reset. A proxy host running a build with this fix answers the
+  next occurrence through =/status= (=build.version=, =switching.passed_on=).
+  The issue stays open until the proxy host is checked.
 
 * Related
 

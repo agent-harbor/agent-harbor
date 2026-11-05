@@ -45,6 +45,9 @@ pub struct RestHarness {
     /// plan states), so a test can install its clock
     /// ([`crate::cache_warmth::CacheWarmthTracker::use_clock`]).
     pub cache_warmth: crate::cache_warmth::CacheWarmthTracker,
+    /// The server's inbox tracker, wired to the session store as production
+    /// wires it, with the configuration's `[inbox]` settings.
+    pub inbox: crate::inbox::InboxTracker,
     server_handle: JoinHandle<()>,
 }
 
@@ -234,9 +237,12 @@ impl RestHarness {
                 ))),
                 Some(Arc::clone(db.account_limit_changes())),
             )
+            .reach_margin(config.inbox.selector.reach_margin)
             .build();
         let observed_store: Arc<dyn crate::models::SessionStore> = session_store.clone();
         cache_warmth.watch_store(&observed_store);
+        let inbox = crate::inbox::InboxTracker::new(config.inbox.clone());
+        inbox.watch_store(&observed_store);
         let app_state = AppState {
             onboarding,
             marketplace_catalog: crate::state::MarketplaceCatalogState::new().into(),
@@ -278,6 +284,7 @@ impl RestHarness {
             workspace_events: Default::default(),
             side_effects: Default::default(),
             cache_warmth: cache_warmth.clone(),
+            inbox: inbox.clone(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
             manager_thinking_assistants: Arc::new(
@@ -438,6 +445,7 @@ impl RestHarness {
             executor_presence,
             ui_auth,
             cache_warmth,
+            inbox,
             server_handle,
         }
     }
