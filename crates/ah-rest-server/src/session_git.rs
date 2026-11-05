@@ -553,6 +553,10 @@ fn valid_lfs_pointer(bytes: &[u8]) -> bool {
 
 #[cfg(test)]
 thread_local! { static GIT_COMMANDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; static HASHED_FILES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+/// How many progress reports the launch's reporter thread has logged, so a
+/// test can hold a capture open until one arrives.
+#[cfg(test)]
+static BASELINE_REPORTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 #[cfg(test)]
 thread_local! {
     /// Runs right after the launch read the index listing, where a concurrent
@@ -831,6 +835,8 @@ fn capture_baseline(
                     elapsed_ms = started.elapsed().as_millis() as u64,
                     "still capturing the session's Git baseline"
                 );
+                #[cfg(test)]
+                BASELINE_REPORTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
         });
         let mut valid = Vec::new();
@@ -2113,9 +2119,23 @@ mod tests {
             retained: false,
             started_at: 0,
         };
-        // One repository's capture runs several Git processes, which takes far
-        // longer than a millisecond, so the reporter must speak during it.
+        // Hold the capture open until the reporter has spoken: on a loaded host
+        // the reporter thread can first run after a short capture has ended, so
+        // no interval, however small, makes a free-running capture long enough.
+        // The deadline only turns a silent reporter into a failure, not a hang.
+        fn wait_for_a_report(_: &Path) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while BASELINE_REPORTS.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the reporter stayed silent during the capture"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        INDEX_LISTED.with(|hook| hook.set(Some(wait_for_a_report)));
         let saved = capture_baseline(inspection, std::time::Duration::from_millis(1)).unwrap();
+        INDEX_LISTED.with(|hook| hook.set(None));
         assert_eq!(saved.repositories.len(), 1);
         assert!(logs_contain("still capturing the session's Git baseline"));
         assert!(logs_contain("captured=0 repositories=1"));
