@@ -507,3 +507,52 @@
    themselves are too tight for the fleet as it exists -- is also actionable,
    and cheaper, but it means accepting that =hostile_markup='s 2 s is a
    statement about the host and not about the algorithm.
+
+* Twelfth entry: m3's disk floor again, this time as exit 78 inside the gate
+
+  =Rust tests | aarch64-darwin= on =m3-agent-harbor-002= in run 41980483455
+  failed two steps. One is the fleet:
+
+  | step                          | annotation | meaning                       |
+  |-------------------------------+------------+-------------------------------|
+  | Run gosti binding gate        | exit *78*  | =EX_CONFIG= -- the suite refused to start: "not enough free disk space" |
+  | Run library-unit tests        | exit 100   | a genuine nextest failure (one test, below) |
+
+  Exit 78 at 0 m is the same disk-floor guard that refused this session's own
+  local runs (=free=16GiB required=20GiB=) and the same host that was killed
+  mid-job in the tenth entry. m3's free space moved between 11 GiB and 44 GiB
+  across this run. Nothing was collected or deleted from here.
+
+* A pattern behind four of this campaign's "flaky" failures
+
+  Four assertions have now failed on contended hosts, and they share a shape
+  worth naming, because it says the remedy is not a bigger budget.
+
+  | test                                        | the question it means to ask | how it asks                 | observed        |
+  |---------------------------------------------+------------------------------+-----------------------------+-----------------|
+  | =lima_own_missing_instance_is_not_retried=  | was it retried?              | =elapsed < initial_delay*20= (2 s) | 2.133625834 s |
+  | =hostile_markup_converts_in_linear_time=    | is the algorithm linear?     | =elapsed < 2 s= per case    | 2.364645073 s   |
+  | =test_remaining_decreases=                  | does remaining time shrink?  | a wall-clock deadline       | =second.is_some()= false |
+  | =a_live_monitor_keeps_warning...=           | does it keep warning?        | log lines within a window   | 0 warnings      |
+
+  Each has a structural answer available -- how many =limactl= invocations
+  happened, what the growth rate is across two input sizes, whether the
+  remaining value decreased between two reads, how many warnings arrived
+  before the condition cleared -- and each measures elapsed time instead,
+  which makes the host a term in the result. =lima_own_missing_instance_is_not_retried=
+  is the clearest: its budget is =initial_delay * 20=, so it is *already*
+  reasoning about retries, and counting invocations would answer exactly what
+  it asks without a clock.
+
+  Raising these budgets would buy a quieter gate and a weaker one: a budget
+  wide enough for the worst contended host is wide enough to let a real
+  regression through. That is why no =slow-timeout= override was added for the
+  four timeouts in the eleventh entry, and it is the same argument.
+
+** The question
+
+   Is it worth converting these four to structural assertions? It is more work
+   than widening a budget and it is the only version that is both quiet and
+   truthful. The owners of each test should decide; the measurements above are
+   what they need, and each failure's margin (6.7%, 18%) shows how little
+   headroom the current form has.
