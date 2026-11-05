@@ -404,7 +404,7 @@ its plan, so a re-run gate refreshes the one line.
 told once and told again only that it is over. It names the session, the item kind
 and the inbox item id, never the question's text (agent prose), and its
 `follow_up` is `ah session status <id>`. It goes to the session's launcher and to
-the campaign manager that owns the session, which is what lets a manager answer or
+the campaign manager responsible for the session, which is what lets a manager answer or
 draft without watching screens
 ([Manager-Agent.md → Triggers](Manager-Agent.md#triggers)).
 
@@ -932,7 +932,7 @@ resume with `--since <cursor>` or by the actionable set printed on attach), an
 default format (`--format json` stays available). With no flag inside a session the
 command streams this session's own queue, merged with the sessions it launched,
 transitively. Event ids stay per queue; the global key of an event is its queue, epoch
-and id, assigned once by the origin when the event is written. Each line carries its
+and id, assigned once by the origin when the event is written (a reader who may not see the queue's owning session gets an opaque per-reader surrogate instead). Each line carries its
 cursor, any number of monitors may run over one scope (the presence record above
 and the `monitor-delivered` record become per monitor instance, a pending change:
 presence means at least one live monitor, and the Active Proxy note skips at the

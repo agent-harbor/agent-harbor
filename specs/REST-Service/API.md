@@ -5476,6 +5476,62 @@ by an admin removal), surfaced here from the merged configuration.
     (`affectsSessions: false`) resolves per-`(tenant, workspace)` and is
     always-on for that workspace's surfaces.
 
+  _Implementation status (2026-11-05):_ the unfiltered listing above is **not
+  implemented yet**. Only the category-filtered form below is served; the
+  Extension store is currently exposed through `GET /api/v1/extras`.
+
+- `GET /api/v1/extensions?category=workspace-template` → the installed and
+  built-in Workspace Templates ([Workspace Templates](../Workspace-Templates.md)),
+  for the WebUI New Workspace template picker. Any authenticated caller.
+  Response `200 OK`, `WorkspaceTemplateCatalogResponse`:
+
+  ```json
+  {
+    "extensions": [
+      {
+        "name": "solo-full-company",
+        "title": "Solo Full-Company Operating System",
+        "version": "1.0.0",
+        "description": "One human owning Engineering, Marketing, Finance, and Legal through async textual artifacts.",
+        "categories": ["workspace-template"],
+        "source": "built-in",
+        "autonomyMode": "department-owner",
+        "enabledPractices": ["spec-driven-development", "workspace-coordinator"],
+        "recommendedConnectors": ["stripe-finance"],
+        "options": [
+          { "key": "monthly_spend_cap_usd", "type": "int", "default": "2500", "required": false }
+        ],
+        "directories": [{ "path": "specs", "hasReadme": true }],
+        "roles": [
+          {
+            "id": "finance_lead",
+            "grants": ["spend.approve"],
+            "monthlySpendUsd": "${options.monthly_spend_cap_usd}"
+          }
+        ],
+        "escalation": [{ "category": "spend.approve", "roles": ["finance_lead", "founder_owner"] }],
+        "schedules": [
+          {
+            "id": "daily-cross-department-briefing",
+            "cron": "${options.daily_briefing_cron}",
+            "target": "@coordinator"
+          }
+        ],
+        "triggers": []
+      }
+    ],
+    "problems": []
+  }
+  ```
+
+  The entries are the same Extensions `ah workspace templates list` reports
+  (an installed Extension shadows a built-in of its name). Manifest strings are
+  returned as written: a `${options.<key>}` reference is not substituted, so a
+  client can preview an override. `problems` has one line per Extension whose
+  manifest could not be read; it is never silently dropped. A missing
+  `category`, or any category other than `workspace-template`, is `400`. The
+  endpoint reads; it applies nothing.
+
 - `GET /api/v1/extensions/{name}` → the Extension's full manifest projection: `title`,
   `readme`, `skills`, `mcpServers`, `plugins`, `uiPlugins`, required
   `credentials` (with scopes), the `[[options]]` schema, declared capabilities,

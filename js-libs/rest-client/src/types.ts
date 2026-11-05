@@ -1032,6 +1032,12 @@ export interface Session {
   priority?: SessionPriority | undefined;
   /** The prompt-cache warmth estimate, once the server has anything to estimate from. */
   cacheWarmth?: SessionCacheWarmth | undefined;
+  /**
+   * The session is `running`, but the daemon restarted and its recorder has
+   * not reconnected yet (specs/Live-Upgrades.md OD-5). Shown as
+   * `reconnecting`, never as `stopped`. Absent otherwise.
+   */
+  reconnecting?: boolean | undefined;
 }
 
 /** A session's user-set priority, most urgent first. */
@@ -9135,4 +9141,237 @@ export interface AccountLimitObservationsAck {
 export interface AccountLimitObservationsConflict {
   reason: 'local_seq_conflict';
   resume_after_seq: number;
+}
+
+// =============================================================================
+// Org-Chart & Heartbeat projection (`GET /api/v1/workspaces/{id}/org-chart`)
+// =============================================================================
+//
+// Mirrors `crates/ah-rest-api-contract/src/org.rs`. Every optional field is
+// ABSENT (never zero-filled) when its live source was not consulted or knows
+// nothing; `liveSources` says which sources were read.
+
+/** How a workspace is operated (`OrgAutonomyMode`). */
+export type OrgAutonomyMode = 'department-owner' | 'zero-human';
+
+/** Who answers blocking questions (`QuestionAutomationMode`). */
+export type OrgQuestionAutomationMode = 'manager' | 'oracle-consensus';
+
+/** A role's or person's spend envelope (`SpendEnvelopeNode`). */
+export interface SpendEnvelopeNode {
+  /** `monthly-usd = "unlimited"`; `monthlyUsd` is then absent */
+  unlimited: boolean;
+  monthlyUsd?: number;
+}
+
+/** One role of the topology (`OrgRoleNode`). */
+export interface OrgRoleNode {
+  id: string;
+  title?: string;
+  department?: string;
+  /** Dotted request categories (`task.create`) */
+  grants: string[];
+  /** The role grants every category (`"*"`) */
+  grantsAll: boolean;
+  spendEnvelope?: SpendEnvelopeNode;
+}
+
+/** One person of the topology (`OrgPersonNode`). */
+export interface OrgPersonNode {
+  id: string;
+  name?: string;
+  roles: string[];
+  /** Channel names only (`slack`, `telegram`), never handles */
+  channels: string[];
+  spendEnvelope?: SpendEnvelopeNode;
+}
+
+/** One escalation chain (`EscalationChainProjection`). */
+export interface EscalationChainProjection {
+  /** A dotted request category, or `default` */
+  category: string;
+  source: 'category' | 'default';
+  roles: string[];
+  people: string[];
+}
+
+export type OracleSessionStatus = 'active' | 'idle' | 'compacting' | 'hibernated';
+
+/** What a live session source reports about a persistent agent (`OracleLiveStatus`). */
+export interface OracleLiveStatus {
+  status: OracleSessionStatus;
+  sessionId?: string;
+  lastEventCursor?: string;
+  forkCacheHitRate?: number;
+}
+
+/** A persistent agent the workspace declares (`OracleHeartbeatNode`). */
+export interface OracleHeartbeatNode {
+  name: string;
+  kind: 'oracle' | 'manager';
+  consensusVoter: boolean;
+  declaredBy: string[];
+  live?: OracleLiveStatus;
+}
+
+export type HeartbeatRunStatus =
+  | 'succeeded'
+  | 'running'
+  | 'failed'
+  | 'misfired'
+  | 'skipped'
+  | 'cancelled';
+
+/** What the scheduler reports about a heartbeat (`HeartbeatLiveStatus`). */
+export interface HeartbeatLiveStatus {
+  paused: boolean;
+  lastRunAt?: string;
+  lastRunStatus?: HeartbeatRunStatus;
+  nextRunAt?: string;
+  latestSessionId?: string;
+  latestTaskId?: string;
+}
+
+/** A declared schedule or trigger (`DepartmentScheduleHeartbeat`). */
+export interface DepartmentScheduleHeartbeat {
+  id: string;
+  kind: 'schedule' | 'trigger';
+  title?: string;
+  department?: string;
+  cron?: string;
+  source?: string;
+  mode?: string;
+  target?: string;
+  ownerRole?: string;
+  enabled: boolean;
+  live?: HeartbeatLiveStatus;
+}
+
+export type CircuitBreakerStateNode = 'unlimited' | 'armed' | 'tripped' | 'unobserved';
+
+/** One spend window of the breaker (`BreakerWindowStatus`). */
+export interface BreakerWindowStatus {
+  ceilingUsd?: number;
+  spentUsd?: number;
+  remainingUsd?: number;
+  usedPercent?: number;
+  exhausted?: boolean;
+}
+
+/** The workspace's spend circuit-breaker (`CircuitBreakerStatus`). */
+export interface CircuitBreakerStatus {
+  state: CircuitBreakerStateNode;
+  spentKnown: boolean;
+  daily: BreakerWindowStatus;
+  monthly: BreakerWindowStatus;
+  trippedWindows: string[];
+  invalidObservation: boolean;
+  minConsensusVendors: number;
+  escalationTargetRole?: string;
+  escalationPeople: string[];
+}
+
+/** Which live sources the projection consulted (`OrgChartLiveSources`). */
+export interface OrgChartLiveSources {
+  scheduledTasks: boolean;
+  oracleSessions: boolean;
+  spendLedger: boolean;
+}
+
+/** `GET /api/v1/workspaces/{id}/org-chart` (`WorkspaceOrgChartResponse`). */
+export interface WorkspaceOrgChartResponse {
+  workspaceId?: string;
+  orgName?: string;
+  templateName?: string;
+  templateTitle?: string;
+  autonomyMode: OrgAutonomyMode;
+  questionAutomation: OrgQuestionAutomationMode;
+  roles: OrgRoleNode[];
+  people: OrgPersonNode[];
+  escalationChains: EscalationChainProjection[];
+  oracles: OracleHeartbeatNode[];
+  heartbeats: DepartmentScheduleHeartbeat[];
+  circuitBreaker: CircuitBreakerStatus;
+  liveSources: OrgChartLiveSources;
+}
+
+// =============================================================================
+// Workspace Template catalog (`GET /api/v1/extensions?category=workspace-template`)
+// =============================================================================
+
+/** One declared `[[options]]` entry of a template (`TemplateOptionNode`). */
+export interface TemplateOptionNode {
+  key: string;
+  /** `string`, `bool`, `int`, `enum`, `secret-ref` or `duration` */
+  type: string;
+  label?: string;
+  description?: string;
+  /** The default, spelled as `--set` takes it */
+  default?: string;
+  enumValues?: string[];
+  required: boolean;
+}
+
+export interface TemplateDirectoryNode {
+  path: string;
+  hasReadme: boolean;
+}
+
+export interface TemplateRoleNode {
+  id: string;
+  title?: string;
+  department?: string;
+  grants: string[];
+  /** As written in the manifest: a USD integer, `unlimited` or `${options.<key>}` */
+  monthlySpendUsd?: string;
+}
+
+export interface TemplateScheduleNode {
+  id: string;
+  title?: string;
+  department?: string;
+  /** As written in the manifest (may hold `${options.<key>}`) */
+  cron: string;
+  target: string;
+  ownerRole?: string;
+}
+
+export interface TemplateTriggerNode {
+  id: string;
+  title?: string;
+  source: string;
+  mode?: string;
+  target?: string;
+  ownerRole?: string;
+}
+
+export interface TemplateEscalationNode {
+  category: string;
+  roles: string[];
+}
+
+/** A Workspace Template Extension (`WorkspaceTemplateExtension`). */
+export interface WorkspaceTemplateExtension {
+  name: string;
+  title?: string;
+  version: string;
+  description: string;
+  categories: string[];
+  source: 'built-in' | 'installed';
+  autonomyMode: OrgAutonomyMode;
+  enabledPractices: string[];
+  recommendedConnectors: string[];
+  options: TemplateOptionNode[];
+  directories: TemplateDirectoryNode[];
+  roles: TemplateRoleNode[];
+  escalation: TemplateEscalationNode[];
+  schedules: TemplateScheduleNode[];
+  triggers: TemplateTriggerNode[];
+}
+
+/** `GET /api/v1/extensions?category=workspace-template`. */
+export interface WorkspaceTemplateCatalogResponse {
+  extensions: WorkspaceTemplateExtension[];
+  /** One line per Extension whose manifest could not be read */
+  problems: string[];
 }

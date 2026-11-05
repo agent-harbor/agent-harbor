@@ -32,6 +32,7 @@ use ah_recorder::format::{EVENT_TAG_AGENT_MESSAGE, RecAgentEvent, Record};
 use ah_recorder::writer::now_ns;
 use ah_rest_api_contract::{SessionEvent, SessionLogLevel, SessionStatus};
 use ah_rest_server::ahr_events::{AhrEventWriterRegistry, count_agent_events, events_ahr_path};
+use ah_rest_server::reconnect_window::ReconnectWindow;
 use ah_rest_server::tray_metrics::TokenRateAggregator;
 use anyhow::{Context, Result, bail};
 
@@ -103,6 +104,12 @@ pub struct RecordingAggregator {
     /// streamed to every connected server ([`crate::direct_upstream`]). It
     /// never blocks the write.
     direct_upstream: Option<crate::direct_upstream::DirectUpstream>,
+    /// The REST server's reconnect window (`specs/Live-Upgrades.md` OD-5):
+    /// opened with the sessions this aggregator found at its start whose
+    /// recorder process lives, and closed for each one whose recorder
+    /// registers or exits, or that is stopped. See
+    /// [`Self::with_reconnect_window`].
+    reconnect_window: ReconnectWindow,
 }
 
 struct RecordingAggregatorInner {
@@ -283,6 +290,7 @@ impl RecordingAggregator {
             }),
             prompt_controller: None,
             direct_upstream: None,
+            reconnect_window: ReconnectWindow::default(),
         }
     }
 
@@ -314,6 +322,49 @@ impl RecordingAggregator {
         upstream: Option<crate::direct_upstream::DirectUpstream>,
     ) -> Self {
         self.direct_upstream = upstream;
+        self
+    }
+
+    /// Report the sessions a previous daemon left whose recorder still runs,
+    /// until it registers here, in `window`: the REST server's, which shows
+    /// each such `running` session as `reconnecting` (`specs/Live-Upgrades.md`
+    /// § Display, OD-5). Without it the window stays empty and nothing reads
+    /// `reconnecting`.
+    ///
+    /// Only a session whose recorded recorder process lives
+    /// ([`crate::session_adoption::recorded_recorder_alive`]) is awaited: one
+    /// whose recorder is gone will never reconnect, and is not shown as if it
+    /// would, whether or not this start's reconciliation (which a hot
+    /// hand-over skips) stops it. A direct session, whose recorder runs on
+    /// another machine, records no process here and is never awaited. Each
+    /// awaited session leaves the window when its recorder registers, or when
+    /// that process exits, which the watch below checks for on the runtime.
+    #[must_use]
+    pub fn with_reconnect_window(mut self, window: ReconnectWindow) -> Self {
+        let recordings_dir = self.inner.recordings_dir.clone();
+        let awaited: Vec<String> = self
+            .inner
+            .startup_reconciliation_candidates
+            .iter()
+            .filter(|session_id| {
+                crate::session_adoption::recorded_recorder_alive(&recordings_dir, session_id)
+            })
+            .cloned()
+            .collect();
+        window.open(awaited.iter().cloned());
+        if !awaited.is_empty() {
+            // Without a runtime nothing watches, and a session whose recorder
+            // exits stays awaited until it would have registered: the daemon
+            // always builds its aggregator on the runtime.
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(watch_awaited_recorders(
+                    window.clone(),
+                    recordings_dir,
+                    awaited,
+                ));
+            }
+        }
+        self.reconnect_window = window;
         self
     }
 
@@ -819,6 +870,9 @@ impl RecordingAggregator {
         });
         state.active_generations.insert(generation);
         state.generation = generation;
+        drop(guard);
+        // One of the session's recorder connections is back.
+        self.reconnect_window.close(session_id);
         generation
     }
 
@@ -1042,6 +1096,8 @@ impl RecordingAggregator {
         self.inner.registry.finalize_session(session_id);
         self.update_session_row(session_id, SessionRowChange::Stopped { at_ms: ts })
             .await;
+        // Its recorder is gone: it is no longer awaited.
+        self.reconnect_window.close(session_id);
         self.sync_recordings_index(session_id).await;
         tracing::info!(
             event = "daemon_startup_session_marked_stale",
@@ -1728,6 +1784,33 @@ async fn session_tenant(pool: &AnyPool, session_id: &str) -> Option<ah_local_db:
             warn!(%session_id, %error, "Could not resolve the session's tenant");
             None
         }
+    }
+}
+
+/// Close `window` for each of `sessions` once its recorded recorder process
+/// exits ([`RecordingAggregator::with_reconnect_window`]). Ends once none of
+/// them is awaited, whether because its recorder registered (which closes the
+/// window) or exited.
+async fn watch_awaited_recorders(
+    window: ReconnectWindow,
+    recordings_dir: PathBuf,
+    mut sessions: Vec<String>,
+) {
+    loop {
+        sessions.retain(|session_id| {
+            if !window.awaits(session_id) {
+                return false;
+            }
+            if crate::session_adoption::recorded_recorder_alive(&recordings_dir, session_id) {
+                return true;
+            }
+            window.close(session_id);
+            false
+        });
+        if sessions.is_empty() {
+            return;
+        }
+        tokio::time::sleep(LIVE_RECORDER_POLL_INTERVAL).await;
     }
 }
 

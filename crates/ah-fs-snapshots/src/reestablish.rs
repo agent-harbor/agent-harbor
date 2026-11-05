@@ -325,6 +325,25 @@ impl Reconciler {
 // Startup + periodic driver (the daemon-lifecycle wiring)
 // ---------------------------------------------------------------------------
 
+/// The daemon's switch for this reconciler (`0`/`false`/`no`/`off` turns it
+/// off; read by `ah-cli`'s daemon runtime). Under the test harness it is also
+/// the explicit opt-in for the host-wide ZFS inventory ([`full_inventory_includes`]).
+pub const FS_RECONCILE_ENABLED_ENV: &str = "AH_FS_RECONCILE_ENABLED";
+
+/// Whether the background and periodic **full-inventory** passes include the
+/// provider of `kind`.
+///
+/// Every provider, except ZFS when `host_wide_zfs` is false. The ZFS full
+/// inventory is one `zfs list -t filesystem,snapshot` over the whole host plus
+/// two `zfs get` per Agent Harbor object, every interval. A test daemon that
+/// outlived its test ran it for as long as it lived; that was one of the two
+/// host-wide ZFS pollers behind the 2026-11-05 meltdown, so under the test
+/// harness it runs only when the test sets [`FS_RECONCILE_ENABLED_ENV`]`=1`
+/// (`ah_domain_types::test_harness::host_wide_zfs_pass_allowed`).
+pub fn full_inventory_includes(kind: ResourceProviderKind, host_wide_zfs: bool) -> bool {
+    host_wide_zfs || kind != ResourceProviderKind::Zfs
+}
+
 /// Wire the local resource reconciler into a long-running privileged daemon:
 /// run the **startup re-establishment pass** (M4) and the **startup reconcile
 /// pass** (M3), then spawn the **periodic reconcile** loop on `interval`.
@@ -393,9 +412,22 @@ fn spawn_local_reconciler_send(
         // scans, and two scans seconds apart are far weaker evidence of a real
         // orphan than two an interval apart. So the catch-up pass covers the
         // scoped providers only, and is skipped entirely when none was scoped.
+        // Under the test harness the host-wide ZFS enumeration is off unless
+        // the test asked for it ([`full_inventory_includes`]). The startup
+        // passes above stay: they are ledger-scoped, so a test's own ZFS
+        // intents are still re-established and reconciled there.
+        let host_wide_zfs =
+            ah_domain_types::test_harness::host_wide_zfs_pass_allowed(FS_RECONCILE_ENABLED_ENV);
+        if !host_wide_zfs {
+            tracing::info!(
+                "M3: host-wide ZFS inventory off under the test harness (set \
+                 {FS_RECONCILE_ENABLED_ENV}=1 to run it)"
+            );
+        }
         let background_providers: Vec<Box<dyn ResourceProvider>> =
             local_resource_providers_with_branch_control(branch_control.clone())
                 .into_iter()
+                .filter(|p| full_inventory_includes(p.kind(), host_wide_zfs))
                 .filter(|p| scoped_kinds.contains(&p.kind()))
                 .map(|p| {
                     Box::new(crate::resource_provider::CachingResourceProvider::new(p))
@@ -419,6 +451,7 @@ fn spawn_local_reconciler_send(
         let providers: Vec<Box<dyn crate::resource_provider::ResourceProvider>> =
             local_resource_providers_with_branch_control(branch_control)
                 .into_iter()
+                .filter(|p| full_inventory_includes(p.kind(), host_wide_zfs))
                 .map(|p| {
                     Box::new(crate::resource_provider::CachingResourceProvider::new(p))
                         as Box<dyn crate::resource_provider::ResourceProvider>
@@ -722,6 +755,24 @@ mod tests {
     // ------------------------------------------------------------------
     // Pure-decision unit tests
     // ------------------------------------------------------------------
+
+    /// A test daemon's full-inventory passes leave the host's ZFS alone unless
+    /// the test opted in; every other provider, and the user's daemon's ZFS
+    /// provider, stay.
+    #[test]
+    fn full_inventory_drops_only_zfs_when_host_wide_zfs_is_off() {
+        for kind in [
+            ResourceProviderKind::AgentHarborFsFskit,
+            ResourceProviderKind::Btrfs,
+            ResourceProviderKind::AgentHarborFsFuse,
+            ResourceProviderKind::AgentHarborFsBranch,
+        ] {
+            assert!(full_inventory_includes(kind, false), "{kind:?}");
+            assert!(full_inventory_includes(kind, true), "{kind:?}");
+        }
+        assert!(!full_inventory_includes(ResourceProviderKind::Zfs, false));
+        assert!(full_inventory_includes(ResourceProviderKind::Zfs, true));
+    }
 
     #[test]
     fn decide_reestablish_covers_the_three_branches() {
