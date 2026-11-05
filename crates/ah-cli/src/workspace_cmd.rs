@@ -2945,6 +2945,83 @@ mod tests {
         assert!(snapshot_tree(fresh.path()).is_empty());
     }
 
+    /// `--with <preset>` means what it means on `ah <agent> --with`: a
+    /// department preset enables its transitive `depends_on` stack, a preset
+    /// whose member is not installed fails closed naming it, and nothing is
+    /// written on the failure. Real installed Extensions in a tempdir store.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_workspace_init_with_preset_enables_the_connector_stack() {
+        let store_root = tempfile::tempdir().unwrap();
+        let install = |name: &str, body: &str| {
+            let dir = store_root.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("extension.toml"),
+                format!("name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"{name}\"\n{body}"),
+            )
+            .unwrap();
+        };
+        install("accounting-operations", "categories = [\"practice\"]\n");
+        install(
+            "stripe-finance",
+            "categories = [\"saas-connector\"]\ndepends_on = [\"accounting-operations\"]\n\n\
+             [connector_policy]\ndepartment = \"finance\"\n\
+             allowed_egress_hosts = [\"api.stripe.com\"]\n\
+             read_only_tools = [\"stripe.balance.get\"]\n\n\
+             [[credentials]]\nname = \"stripe-restricted-key\"\nkind = \"api_key\"\n\
+             inject_as = { env = \"STRIPE_API_KEY\" }\n",
+        );
+        install(
+            "finance-suite",
+            "categories = [\"department-preset\"]\n\
+             depends_on = [\"stripe-finance\", \"quickbooks-accounting\"]\n",
+        );
+        let store = template_store(vec![store_root.path().to_path_buf()]);
+
+        // The preset names a connector that is not installed: refused whole.
+        let fresh = tempfile::tempdir().unwrap();
+        let args = init_args("solo-full-company", |a| {
+            a.with = vec!["finance-suite".into()]
+        });
+        let error = run_init_with(&args, fresh.path(), &store, &Provenance::default())
+            .expect_err("a preset with an uninstalled member");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("'finance-suite' depends on 'quickbooks-accounting'"),
+            "{message}"
+        );
+        assert!(message.contains("known Extensions:"), "{message}");
+        assert!(snapshot_tree(fresh.path()).is_empty());
+
+        // Install the missing member: the whole stack is enabled, and the
+        // credentials of the connectors in it are reported.
+        install(
+            "quickbooks-accounting",
+            "categories = [\"saas-connector\"]\n\n[connector_policy]\ndepartment = \"finance\"\nallowed_egress_hosts = [\"quickbooks.api.intuit.com\"]\nread_only_tools = [\"quickbooks.accounts.list\"]\n",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let output =
+            run_init_with(&args, dir.path(), &store, &Provenance::default()).expect("init");
+        let config = read_toml(&dir.path().join(".agents/workspace.toml"));
+        for name in [
+            "finance-suite",
+            "stripe-finance",
+            "quickbooks-accounting",
+            "accounting-operations",
+        ] {
+            assert_eq!(
+                at(&config, &["extensions", name, "enabled"]).as_bool(),
+                Some(true),
+                "{name} is enabled by --with finance-suite"
+            );
+        }
+        assert!(
+            output.contains("ah credentials add --service stripe-finance --credential stripe-restricted-key --kind api_key"),
+            "{output}"
+        );
+    }
+
     /// Merging into a workspace file that already declares an organization keeps
     /// the user's entries and refuses a result whose roles, people and
     /// escalation no longer add up — before writing anything.

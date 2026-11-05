@@ -241,6 +241,16 @@ COMMON OPTIONS
                           option value, layered over the resolved scope options
                           for this one task and validated against the manifest's
                           `[[options]]` schema.
+                          Naming a SaaS connector (`category = "saas-connector"`,
+                          e.g. `stripe-finance`) or a department preset
+                          (`category = "department-preset"`, e.g. `finance-suite`,
+                          `marketing-suite`, `legal-suite`) also enables its
+                          transitive `depends_on` Extensions, in a stable order
+                          and without duplicates; an unknown name or a missing
+                          dependency is refused before anything is materialized,
+                          listing the known Extensions
+                          (Department-SaaS-Connectors.md). Also accepted by
+                          `ah agent start` and `ah task create`.
   --without <EXTENSION>   Remove a named Extension for this launch (repeatable);
                           removals always win. Also accepted by `ah agent start`.
   --role-with <ROLE>:<EXTENSION>[:KEY=VALUE]
@@ -292,6 +302,9 @@ EXAMPLES
 
   # Set a per-task option value on an Extension for this launch
   ah claude --with repo-stats:window=90d "Summarize this quarter's throughput"
+
+  # Enable a whole department stack (the preset and its connectors)
+  ah claude --with finance-suite "Reconcile October Stripe payouts"
 
   # Give the reviewer role its own Extension for this launch
   ah claude --role-with reviewer:spec-review "Implement and review the change"
