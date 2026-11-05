@@ -151,6 +151,22 @@ pub fn identity_executable() -> std::io::Result<PathBuf> {
     }
 }
 
+/// The commit this build embeds, for a PID file's `commit`: `None` for a
+/// build given no `GIT_SHA` (a local `cargo build`, or a packaged build), which
+/// `ah daemon status` prints as `not reported` (specs/Fleet-Observability.md
+/// § 4.2).
+pub fn own_build_commit() -> Option<String> {
+    let commit = crate::version::GIT_SHA;
+    (!commit.is_empty()).then(|| commit.to_string())
+}
+
+/// The file this process logs to, for a PID file's `log_file`; `None` when it
+/// logs to stderr only, or when the path is not valid UTF-8 (the PID file is
+/// JSON, and a path that cannot be written there must not stop the daemon).
+pub fn own_log_file() -> Option<PathBuf> {
+    ah_logging::get_current_log_file_path().filter(|path| path.to_str().is_some())
+}
+
 /// The payload identity this daemon publishes as its PID file's `version`.
 ///
 /// Every strict client compares that field with

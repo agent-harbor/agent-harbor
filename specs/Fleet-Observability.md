@@ -475,7 +475,9 @@ Serves [FOBS-AREQ6](#fobs-areq6-sessions-are-listed-by-ah-sessions-connections-b
 [FOBS-AREQ8](#fobs-areq8-a-daemons-log-reaches-the-service-manager-and-one-command).
 
 - **`ah daemon status`** prints the daemon's `version`, `commit` and
-  `log_file` beside its pid, sockets and uptime.
+  `log_file` beside its pid, sockets and uptime. ✓ (from the PID file; `not reported` for
+  what it lacks: the commit of a build given no `GIT_SHA`, such as a local or
+  packaged build, and both fields of an older daemon's file)
 - **`ah daemon logs [--follow] [--since <duration>]`** reads the daemon's
   log: its log file for the on-demand daemon, its stderr through the service
   manager (the journal, or launchd's log) for a service-managed one.
