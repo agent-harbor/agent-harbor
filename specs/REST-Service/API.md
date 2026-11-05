@@ -1735,6 +1735,64 @@ The frame has no `id`: the estimate is derived state, not a timeline event, so
 it is not replayed after a reconnect (read the session for the current one), and
 a client that decodes only `session` frames skips it.
 
+#### Inbox
+
+- `GET /api/v1/inbox`
+
+Every item waiting for the operator, in the next-item selector's order
+([Inbox-Prioritization.md](../Inbox-Prioritization.md#next-item-selector)), so
+the WebUI, the TUI and the CLI render one order instead of computing their own.
+The sessions are scoped as on `GET /api/v1/sessions`, including its `org_id`
+and `project_id` query filters.
+
+```json
+{
+  "items": [
+    {
+      "id": "01HVZ6K9T1N8S6M3V3Q3F0X5B7@1793826000000",
+      "kind": "ended_turn",
+      "session": {
+        "id": "01HVZ6K9T1N8S6M3V3Q3F0X5B7",
+        "title": "Rework the vault unsealing",
+        "host": "nixos-ci-bare-002",
+        "agent": "Claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "high",
+      "boost": {
+        "reason": "recent",
+        "reasons": ["cache_warm", "recent"],
+        "deadline": "2026-11-04T21:10:00Z"
+      },
+      "position": 1,
+      "explanation": "Normal priority, raised · cache warm, 4:40 left · stopped just now",
+      "enteredAt": "2026-11-04T21:00:00Z",
+      "cacheWarmth": { "state": "warm", "deadline": "2026-11-04T21:04:40Z", "...": "..." }
+    }
+  ],
+  "generatedAt": "2026-11-04T21:00:15Z",
+  "nextChangeAt": "2026-11-04T21:03:40Z"
+}
+```
+
+- `kind` is `blocked_question`, `ended_turn`, `permission_gate`,
+  `login_request` or `async_feedback`. A blocked question carries its text as
+  `question`.
+- `id` is the session and the start of its wait: it stays the same while the
+  item waits and differs for the session's next wait.
+- `boost` is present only while the item is boosted. `reasons` lists every
+  reason that applies (`cache_warm`, `recent`). `deadline` is when the boost
+  ends, the later end when both apply, and `reason` is the reason it belongs
+  to. A cache boost on local inference has no deadline.
+- `enteredAt` is when the agent stopped, or when the feedback was requested.
+- `cacheWarmth` is the session's estimate as on the session list; the stake
+  that ranks the items is never part of the response.
+- `nextChangeAt` is the next instant the order or an explanation changes on
+  its own: a boost ends, or a cache starts expiring or goes cold. A client
+  fetches again then (and the WebUI when its session list changes) instead of
+  polling.
+
 #### Send Prompt to Existing Session
 
 - `POST /api/v1/sessions/{id}/prompt`
@@ -5058,6 +5116,7 @@ The workspace catalog ([Workspace Repositories → Identity](../Workspace-Reposi
 - `DELETE /api/v1/workspaces/{id}/enrollment` → Revoke the enrollment; the workspace, its accepted source and revision (as history), and every task and session that references it remain. Needs `AdministerWorkspaces`. A workspace that is not enrolled is `409`.
 - `DELETE /api/v1/workspaces/{id}` → `200` with the deleted `Workspace` as it was. Removes the catalog row; needs `AdministerWorkspaces` (`403` otherwise); another team's workspace is `404`. Every task and session that referenced the workspace keeps its row and names the workspace by identity (`workspace_uid`; a session's integer `workspace_id` reference is released). Once the deletion has committed, the server emits a **workspace-deleted event** (`WorkspaceEvent::Deleted { org_id, team_id, workspace_id }`) to its in-process subscribers, so server state keyed by the workspace (EP5's owned schedules) is retired. The event is best-effort — a subscriber that lags, or another replica, misses it — so such state is also reconciled against the catalog periodically. The integer id is never issued again.
 - `GET /api/v1/workspaces/{id}/configuration` → `WorkspaceConfiguration { workspace, fragments: [{ fragmentName, document, enforced }] }`: a workspace of the caller's team and its DB workspace configuration layer, keyed by its identity. `ah` merges the fragments at the DB workspace scope when this server is the one the invoking user named, and records the `workspace` entry as this machine's enrollment record ([Workspaces → Where enrollment state lives](../Workspaces.md#where-enrollment-state-lives)). Any team member; another team's workspace is `404`.
+- `GET /api/v1/workspaces/{id}/org-chart` → `WorkspaceOrgChartResponse { workspaceId, orgName?, templateName?, templateTitle?, autonomyMode, questionAutomation, roles, people, escalationChains, oracles, heartbeats, circuitBreaker, liveSources }`: the workspace's organizational topology, persistent agents, recurring heartbeats and spend circuit-breaker, a deterministic projection of its resolved database configuration (org, team and workspace layers) joined with the scheduler's state for the declared schedules ([Workspace Templates → REST API Contract](../Workspace-Templates.md#rest-api-contract-get-apiv1workspacesidorg-chart)). Any team member; another team's workspace is `404`; a resolved configuration that does not validate (a dangling role, an unknown mode, a schedule without a `cron`) is `422`. A workspace with no live state still answers its structure and declared cadences; `liveSources` says which of `scheduledTasks`, `oracleSessions` and `spendLedger` were consulted, and the matching `live` and spend fields are omitted, never zero-filled, when one was not.
 - `POST /api/v1/workspaces/prepare` → Prepare a writable workspace on this REST server's executor side. The request/response bodies reuse `ah_core::workspace_prep` (`repoPath`, `startingPoint`, `workingCopyMode`, optional `fsSnapshots`, optional `taskId`) and return a prepared workspace with a remote host handle.
 - `POST /api/v1/workspaces/cleanup` → Clean up a workspace prepared by the REST endpoint using its cleanup token and execution path.
 

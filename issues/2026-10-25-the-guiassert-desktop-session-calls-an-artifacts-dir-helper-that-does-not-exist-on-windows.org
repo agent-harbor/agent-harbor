@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-10-25
+  :resolved: 2026-11-05
   :observed_in: agent-harbor @ 19397038a5b (origin/agents); introduced by 4abd4f75b16
   :area: crates/ah-cli/src/use_cmd/desktop/substrate_session.rs; crates/ah-cli/src/use_cmd/desktop/session.rs (=desktop_session_artifacts_dir=)
   :END:
@@ -39,6 +40,14 @@
   - =git log -S desktop_session_artifacts_dir -- crates/ah-cli/src/use_cmd/desktop/substrate_session.rs=
     names 4abd4f75b16 (=feat(desktop): route sessions, recordings, capture
     passes, scripts and pacing through GuiAssert=).
+
+* Resolution
+
+  Fixed by 9a1e79456 (=fix(windows): restore the hook-exact clippy on Windows
+  again=), as proposed: the =cfg= on =desktop_session_artifacts_dir= is gone,
+  so the portable helper exists on every target its callers do. Verified on
+  2026-11-05: =cargo check --workspace --all-targets= on native Windows
+  reports no error in =use_cmd/desktop/=.
 
 * Related
 

@@ -4877,7 +4877,9 @@ impl DefaultServerDependencies {
                         .iter()
                         .map(|(key, value)| (key.as_str(), value.as_str())),
                 )
-                .recordings_dir(config.recordings_dir.clone());
+                .recordings_dir(config.recordings_dir.clone())
+                // The estimate's warm / expiring boundary is the inbox's.
+                .reach_margin(config.inbox.selector.reach_margin);
             if !real_hosted {
                 builder = builder
                     .gap_samples(Arc::new(crate::cache_warmth::DatabaseGapSamples::new(
@@ -4898,6 +4900,9 @@ impl DefaultServerDependencies {
             builder.build()
         };
         cache_warmth.watch_store(&session_store_trait);
+        // What each session waits on, for the inbox (Inbox Prioritization M4).
+        let inbox = crate::inbox::InboxTracker::new(config.inbox.clone());
+        inbox.watch_store(&session_store_trait);
         // Milestone AL19b: the passive agent-output collector records the
         // agents' limit messages from session output, on a device daemon
         // only (it has a device id to record them under) and never on the
@@ -4972,6 +4977,7 @@ impl DefaultServerDependencies {
             workspace_events: Default::default(),
             side_effects,
             cache_warmth,
+            inbox,
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
             manager_thinking_assistants: Arc::new(

@@ -288,6 +288,26 @@ impl ReachMargin {
     }
 }
 
+/// The state at `now` of a cached prefix that expires at `deadline`:
+/// `cold` once the deadline has passed, `expiring` while less than the reach
+/// margin for a `lifetime_secs` cache is left, `warm` before. The one
+/// definition of that boundary, shared by [`warmth`] and by the inbox
+/// selector, which re-reads an estimate's state at its own `now`.
+pub fn deadline_state(
+    deadline: DateTime<Utc>,
+    lifetime_secs: u64,
+    margin: ReachMargin,
+    now: DateTime<Utc>,
+) -> WarmthState {
+    if now >= deadline {
+        WarmthState::Cold
+    } else if deadline - now < seconds(margin.secs_for(lifetime_secs)) {
+        WarmthState::Expiring
+    } else {
+        WarmthState::Warm
+    }
+}
+
 /// The activity-only source (`specs/Inbox-Prioritization.md` § "Sources, in
 /// order of precedence", item 5): what is known of a session whose LLM
 /// traffic was not captured.
@@ -699,12 +719,10 @@ pub fn warmth(
         deadline = deadline.min(at);
     }
 
-    let state = if !cached || invalidated.is_some() || now >= deadline {
+    let state = if !cached || invalidated.is_some() {
         WarmthState::Cold
-    } else if deadline - now < seconds(observations.reach_margin.secs_for(lifetime)) {
-        WarmthState::Expiring
     } else {
-        WarmthState::Warm
+        deadline_state(deadline, lifetime, observations.reach_margin, now)
     };
     CacheWarmth {
         state,
@@ -838,12 +856,10 @@ fn activity_warmth(
         deadline = deadline.min(at);
     }
 
-    let state = if invalidated.is_some() || now >= deadline {
+    let state = if invalidated.is_some() {
         WarmthState::Cold
-    } else if deadline - now < seconds(observations.reach_margin.secs_for(lifetime)) {
-        WarmthState::Expiring
     } else {
-        WarmthState::Warm
+        deadline_state(deadline, lifetime, observations.reach_margin, now)
     };
     CacheWarmth {
         state,

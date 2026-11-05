@@ -3356,12 +3356,15 @@ mod session_subscription_tests {
 
     /// Answer one `SubscribeSessionEvents` with no upstream configured.
     ///
-    /// The writer is the real `ControlWriter` type — a split half of a live
-    /// socket — rather than a buffer, because that is what the production
-    /// signature takes. Nothing is ever written to it here: both cells end
-    /// in a refusal, and only the success path spawns the task that owns it.
+    /// The writer is the real `ControlWriter` type — a split half of a boxed
+    /// IPC stream — because that is what the production signature takes. The
+    /// stream is an in-memory duplex pipe rather than a Unix socket pair, so
+    /// these cells also run on Windows, where the daemon's control channel is
+    /// a named pipe behind the same `BoxedIpcStream`. Nothing is ever written
+    /// to it here: both cells end in a refusal, and only the success path
+    /// spawns the task that owns it.
     fn subscribe(session_id: &str) -> SubscribeSessionEventsResponse {
-        let (stream, _peer) = tokio::net::UnixStream::pair().expect("a socket pair");
+        let (stream, _peer) = tokio::io::duplex(64);
         let boxed: BoxedIpcStream = Box::new(stream);
         let (_reader, writer) = tokio::io::split(boxed);
         let writer = Arc::new(Mutex::new(writer));

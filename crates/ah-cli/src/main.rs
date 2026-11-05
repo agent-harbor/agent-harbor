@@ -1066,6 +1066,10 @@ async fn run() -> Result<()> {
             )
             .await
         }
+        Some(Commands::Inbox { subcommand }) => {
+            ah_cli::inbox_cmd::handle_inbox_command(subcommand, &config_result.config, cli.json)
+                .await
+        }
         Some(Commands::SessionFile(args)) => args.run(cli.json).await,
         Some(Commands::System { subcommand }) => subcommand.run().await,
         Some(Commands::Team(args)) => args.run(&config_result.config, cli.json).await,

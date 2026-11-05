@@ -23,6 +23,7 @@ vi.mock('@solidjs/router', () => ({
       return routerState.pathname;
     },
   }),
+  useNavigate: () => () => {},
 }));
 
 vi.mock('@solidjs/meta', () => ({
@@ -162,7 +163,12 @@ describe('hosted auth route boundary', () => {
     expect(await screen.findByTestId('app-content')).toBeTruthy();
     expect(screen.getByTestId('app-navbar')).toBeTruthy();
     expect(screen.getByTestId('app-footer')).toBeTruthy();
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    // The capabilities, and the header's inbox (Inbox Prioritization M5);
+    // never the user session.
+    await waitFor(() => expect(fetchMock).toHaveBeenCalled());
+    const urls = fetchMock.mock.calls.map(call => String(call[0]));
+    expect(urls.filter(url => url.includes('/api/v1/user/me'))).toEqual([]);
+    expect(urls.every(url => /\/api\/v1\/(platform|inbox)/.test(url))).toBe(true);
   });
 
   it('blocks hosted unauthenticated sessions from rendering admin content or navigation', async () => {

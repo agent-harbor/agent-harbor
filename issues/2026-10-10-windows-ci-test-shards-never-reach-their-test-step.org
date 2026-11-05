@@ -979,3 +979,41 @@
    Either answer is fine for this gate. The =ci.yml= guards above mean the
    Windows shards stop dying in setup regardless -- which, if they hold, will
    be the first time this job has run a Rust test.
+
+** A second, independent reason: 3 shards, 2 runners
+
+   Even with the step above bounded, the gate has a capacity floor. In run
+   41947949632 shard 2/3 sat =queued= from 01:29 to past 04:54 -- three and a
+   half hours without a runner -- while 1/3 and 3/3 ran.
+
+   The org has *exactly two* runners carrying the =windows= label:
+
+   | runner             | labels                                      |
+   |--------------------+---------------------------------------------|
+   | garm-c5dciodsha0v  | self-hosted, X64, ephemeral, windows, eph-win-x64, eph-win-x64-release |
+   | garm-jard8klrwbd9  | self-hosted, X64, ephemeral, windows, eph-win-x64, eph-win-x64-release |
+
+   (Counted by exact label. A substring match is misleading here: =windows|win=
+   also matches *darwin*, which makes the two m3 Mac minis look like Windows
+   runners. They are not.)
+
+   =runs-on= asks for =["self-hosted","windows","x64"]= with =shard: [1, 2, 3]=,
+   so the third shard waits for one of the first two to release. The
+   aggregating =Rust tests= check cannot be green until all three report, so at
+   the 240-minute cap one pass of this gate has a wall-clock floor near eight
+   hours -- and the job comment already knows the shape of this: "Windows
+   capacity is scarce; bound a hung shard instead of holding a runner."
+
+   This is why bounding the Playwright step matters beyond its own 24--135
+   minutes: shorter jobs cycle the two runners faster, which is the only way a
+   three-shard matrix completes on two of them. The two effects compound
+   rather than overlap.
+
+*** The question
+
+    Raise the =eph-win-x64= pool to three (so the shards run in parallel), or
+    drop the matrix to two shards (so it completes in one pass on the runners
+    that exist)? The pool is ephemeral and garm-managed, so the first is a
+    capacity decision outside this repository; the second is one line here but
+    lengthens each shard. Either resolves the floor; neither is mine to pick,
+    and the gate stays slow until one of them is.

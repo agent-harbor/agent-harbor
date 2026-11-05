@@ -5,7 +5,10 @@
  * InputRequiredIndicator — Header bar indicator for tasks needing input.
  *
  * Shows a notification icon with counter badge. Two urgency levels:
- * blocked (amber) and feedback (cyan). Includes watching mode toggle.
+ * blocked (amber) and feedback (cyan). The app lists the waiting items when
+ * it is clicked, beside Prev / Next (specs/Inbox-Prioritization.md
+ * § "Navigation: Prev and Next beside the Bell"); the Input Required Modal and
+ * its auto-show toggle are retired.
  */
 
 import { Show, type JSX } from 'solid-js';
@@ -20,12 +23,8 @@ export interface InputRequiredIndicatorProps {
   blockedCount: number;
   /** Number of feedback requests (agent still working, normal urgency) */
   feedbackCount: number;
-  /** Whether watching mode is active */
-  isWatching: boolean;
-  /** Toggle watching mode */
-  onToggleWatching: () => void;
-  /** Open the input required modal */
-  onOpenModal: () => void;
+  /** The bell was clicked (the app lists the waiting items). */
+  onActivate: () => void;
 }
 
 // =============================================================================
@@ -40,7 +39,7 @@ export function InputRequiredIndicator(props: InputRequiredIndicatorProps): JSX.
     <div class="flex items-center gap-1" data-testid="input-required-indicator">
       {/* Notification button */}
       <button
-        onClick={props.onOpenModal}
+        onClick={props.onActivate}
         class={`relative flex items-center justify-center w-8 h-8 rounded cursor-pointer transition-colors ${
           hasBlocked()
             ? 'text-amber-400 hover:bg-amber-500/10'

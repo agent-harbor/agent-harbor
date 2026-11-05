@@ -73,6 +73,7 @@ pub(crate) mod headless_sway;
 pub mod health;
 pub mod history_cmd;
 pub mod implement;
+pub mod inbox_cmd;
 /// The leak GC: periodic daemon pass and the read-only view `ah health` shows.
 pub mod leak_sweeper;
 /// The serving half shared by the capability endpoints handed into sandboxes.
@@ -179,6 +180,7 @@ pub(crate) mod workspace_db_layer_cache;
 pub mod workspace_enrollment;
 pub mod workspace_materialize;
 pub mod workspace_migrate;
+pub mod workspace_org_chart;
 pub mod workspace_template;
 
 /// Run `f` on the stack `ah`'s own `main` parses its command line on
@@ -561,6 +563,14 @@ pub enum Commands {
     Session {
         #[command(subcommand)]
         subcommand: session_cmd::SessionCommands,
+    },
+    /// The items waiting for you, in the server's inbox order
+    ///
+    /// `specs/CLI/inbox.md` is the reference; the order is the server's
+    /// next-item selector (`specs/Inbox-Prioritization.md`).
+    Inbox {
+        #[command(subcommand)]
+        subcommand: inbox_cmd::InboxCommands,
     },
     /// Inspect and convert native third-party agent session files
     #[command(name = "session-file")]
@@ -992,6 +1002,7 @@ impl Cli {
             Some(Commands::Milestone(_)) => {}
             Some(Commands::StartingPoints(_)) => {}
             Some(Commands::Session { .. }) => {}
+            Some(Commands::Inbox { .. }) => {}
             Some(Commands::SessionFile(_)) => {}
             Some(Commands::System { .. }) => {}
             Some(Commands::Team(_)) => {}

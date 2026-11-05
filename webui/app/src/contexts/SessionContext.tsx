@@ -48,10 +48,16 @@ interface SessionContextValue {
   statusOptions: typeof STATUS_OPTIONS;
   repoFilter: () => string;
   setRepoFilter: (value: string) => void;
+  /** The task list's order: newest first, or the inbox's order (waiting sessions first). */
+  sortOrder: () => SessionSortOrder;
+  setSortOrder: (value: SessionSortOrder) => void;
   requestSessionsRefresh: () => void;
   stopSession: (sessionId: string) => Promise<void>;
   cancelSession: (sessionId: string) => void;
 }
+
+/** How the task list is ordered (`Inbox order`: specs/Inbox-Prioritization.md § "WebUI Changes"). */
+export type SessionSortOrder = 'newest' | 'inbox';
 
 export const SessionContext = createContext<SessionContextValue>();
 
@@ -64,6 +70,7 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
   const [selectedSessionId, setSelectedSessionId] = createSignal<string | undefined>();
   const [statusFilter, setStatusFilter] = createSignal('');
   const [repoFilter, setRepoFilter] = createSignal('');
+  const [sortOrder, setSortOrder] = createSignal<SessionSortOrder>('newest');
   const [dataVersion, setDataVersion] = createSignal(0);
   const bumpDataVersion = () => setDataVersion(prev => prev + 1);
 
@@ -270,6 +277,8 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
     statusOptions: STATUS_OPTIONS,
     repoFilter,
     setRepoFilter,
+    sortOrder,
+    setSortOrder,
     requestSessionsRefresh,
     stopSession,
     cancelSession,

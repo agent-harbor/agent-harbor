@@ -3784,12 +3784,16 @@ mod tests {
             .expect("open isolated task tracking database")
     }
 
+    /// The snapshots daemon of the ZFS substrate test. Unix-only, like that
+    /// test's body ([`agent_start_fs_snapshots_on_a_zfs_host`]) and the daemon.
+    #[cfg(unix)]
     struct TestFsSnapshotsDaemon {
         socket_path: PathBuf,
         child: Option<std::process::Child>,
         log_path: PathBuf,
     }
 
+    #[cfg(unix)]
     impl TestFsSnapshotsDaemon {
         fn existing(socket_path: PathBuf) -> Self {
             let log_path = socket_path
@@ -3897,6 +3901,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for TestFsSnapshotsDaemon {
         fn drop(&mut self) {
             if let Some(child) = &mut self.child {
@@ -3958,6 +3963,9 @@ mod tests {
         cleaned: bool,
     }
 
+    /// Only the unix ZFS substrate test arms a live cleanup; the fake-backend
+    /// cleanup tests run everywhere.
+    #[cfg(unix)]
     impl ZfsSnapshotCleanup<LiveZfsSnapshotCleanupBackend> {
         fn arm(workspace: &Path, owned_snapshot_manifest: PathBuf) -> Result<Self> {
             Self::arm_with_backend(
@@ -4135,6 +4143,9 @@ mod tests {
         }
     }
 
+    // The helpers below start and probe the snapshots daemon for the unix ZFS
+    // substrate test, their only user.
+    #[cfg(unix)]
     fn sibling_target_binary(name: &str) -> PathBuf {
         get_ah_binary_path()
             .parent()
@@ -4142,6 +4153,7 @@ mod tests {
             .join(name)
     }
 
+    #[cfg(unix)]
     fn daemon_socket_responds(socket_path: &Path) -> bool {
         Command::new(sibling_target_binary("ah-fs-snapshots-daemonctl"))
             .arg("--socket-path")
@@ -4154,6 +4166,7 @@ mod tests {
             .unwrap_or(false)
     }
 
+    #[cfg(unix)]
     fn ensure_zfs_snapshot_daemon(
         log_dir: &Path,
         allowed_zfs_dataset: &str,
@@ -4285,6 +4298,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     fn write_zfs_snapshot_manifest_wrapper(path: &Path) -> Result<()> {
         // The wrapper records only the canonical ID emitted by a successful
         // `ah agent fs snapshot`. This gives the test exact deletion authority
@@ -7893,6 +7907,21 @@ exit {}
                  unskipped on unix hosts with the test dataset provisioned."
             );
         }
+        agent_start_fs_snapshots_on_a_zfs_host()
+    }
+
+    /// Off unix the ZFS body does not compile (its owned dataset is created
+    /// through the unix-only snapshots daemon client), and is never reached:
+    /// [`integration_test_agent_start_fs_snapshots`] skips first.
+    #[cfg(not(unix))]
+    fn agent_start_fs_snapshots_on_a_zfs_host() -> Result<()> {
+        anyhow::bail!("the ZFS snapshot integration test runs only on unix hosts")
+    }
+
+    /// The body of [`integration_test_agent_start_fs_snapshots`] on a unix
+    /// host, the only kind on which the ZFS test dataset can exist.
+    #[cfg(unix)]
+    fn agent_start_fs_snapshots_on_a_zfs_host() -> Result<()> {
         // The second unprovisionable case, and the ONLY other one: a unix host
         // with no ZFS userland at all. `scripts/create-test-filesystems.sh`
         // gates its whole ZFS section on `command -v zfs`/`zpool` and prints
