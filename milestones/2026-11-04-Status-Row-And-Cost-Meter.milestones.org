@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1 (nixos-ci-bare-003) and M2 (m1) run in parallel; M10 (leader key) waits for the operator's decision.
+  :next_steps: nixos-ci-bare-003 runs M1..M7 and M9 in order; M8 waits for m1; M10 (leader key) waits for the operator's decision.
   :last_updated: 2026-11-05
   :current_milestone: M1
   :executive_summary: Proposed: clean up the live recorder's status row (snapshot-aware changes segment, no scroll position, true and clickable N% ctx, no switch affordance, agent-matched gutter, a shift-free leader), feed per-request provider usage to the live view in every proxy mode, and add a session cost meter aggregated across resets, a subscription plan-cost oracle, a context breakdown, and an account runway with rotate-now.
@@ -16,13 +16,16 @@
 
 ** Executor table
 
-   | Host              | Queue, in order    | Why                                                                     |
-   |-------------------+--------------------+-------------------------------------------------------------------------|
-   | nixos-ci-bare-003 | M1, M3, M5, M9     | platform-neutral TUI and view-model work                                |
-   | m1                | M2, M4, M6, M7, M8 | proxy, hub and daemon work, then the macOS terminal check (M8 needs it) |
+   | Host              | Queue, in order                    | Why                                                                         |
+   |-------------------+------------------------------------+-----------------------------------------------------------------------------|
+   | nixos-ci-bare-003 | M1, M2, M3, M4, M5, M6, M7, M9     | all platform-neutral work, in dependency order                              |
+   | m1                | M8                                 | the macOS terminal check, once m1's main workspace can cut a campaign again |
 
    Assigned 2026-11-05 by fleet load: xps-nixos, home-pc, arch, high-mem-server and
-   nixos-ci-bare-001/002/004 were full. M10 has no host until the operator decides.
+   nixos-ci-bare-001/002/004 were full, and m1's `repro branch` failed (its main
+   workspace's `nixpkgs` and `third-party/*` clones reference a missing legacy object
+   cache), so its proxy and daemon queue moved to nixos-ci-bare-003. M10 has no host
+   until the operator decides.
 
 ** External steps (approved before the campaign starts)
 
