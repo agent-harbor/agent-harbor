@@ -281,6 +281,75 @@ From the operator's decision Q4 (2026-11-03).
   and `just check-agent-credential-switch-coverage` fails for a version
   with neither.
 
+## Configuration flags (ACS-M2)
+
+_Serves: ACS-AREQ1, decisions Q3 and Q4. Design for ACS-M2; the rows are
+those of [Credential-Substitution-Review.md](Credential-Substitution-Review.md#inventory)._
+
+```toml
+[credentials.interventions]
+substitution = "unrestricted"      # unrestricted (default until ACS-M3) | recorded
+borrowed-logins = true             # OpenCode and Goose on held Codex and grok logins
+answer-auth = true                 # answer the agent's auth requests for held and served logins
+cloaking = "off"                   # off (default) | on
+cloaking-risk-acknowledged = false # must be true for cloaking = "on" to take effect
+```
+
+- **`substitution`** (remote proxy host; review rows 1, 7, 8).
+  `unrestricted` is today's behaviour (Q4). With `recorded`, the proxy
+  substitutes only for an agent version whose row in
+  `agent-credential-switching/strategy.toml` records an
+  `intervention` (`kind = "source-study"` for an open-source agent,
+  `"blessing"` for a closed-source one, with `record`, the path of the study
+  or of the captured requests and their review, Q5). The version is the one
+  the session's credential shim reported; a session without a shim has no
+  known version and counts as unrecorded. Where substitution is not
+  allowed, a switch is not made by substitution: the pending request gets
+  the provider's own answer, and the session keeps its account until rule 4
+  (stop and resume, ACS-M3) can move it. The shim reports the version only
+  after the agent started, so the capture session is still issued (and its
+  account counts toward the cap); each request whose credential needs
+  substitution is then refused with `403`
+  `remote_proxy_intervention_not_recorded`, naming the agent and version.
+- **`borrowed-logins`** (remote proxy host; row 3). `false` stops OpenCode
+  and Goose sessions from being served by held Codex and grok logins
+  (decisions Q39, Q57); they are served by their own agent's accounts only.
+  A session naming one is refused with `remote_proxy_borrowed_login_disabled`.
+- **`answer-auth`** (remote proxy host; rows 4, 5). `false` turns off the
+  proxy's answers to the agent's own auth requests (refresh grants,
+  token-info, OIDC discovery and JWKS, Cursor's key exchange). Accounts that
+  need them (held logins, Google logins, Cursor) are then not served:
+  `remote_proxy_auth_answers_disabled`, and the proxy's auth hosts answer
+  discovery and JWKS requests with the same refusal. M1′'s `401` (row 6) is not covered:
+  it is the approved Q1.
+- **`cloaking`** (the device; row 9, the local base-URL proxy). Off by
+  default. `on` takes effect only with `cloaking-risk-acknowledged = true`,
+  and `ah` then prints the disclaimer once per launch: a provider can tell
+  an impersonated client by behaviour other than its headers, cloaked
+  requests may be refused or the account restricted, and the operator
+  accepts that risk for the accounts the session uses. Off, a session whose
+  credential is a Claude or ChatGPT subscription login is refused before the
+  agent starts (`llm_proxy_cloaking_disabled`), because the base-URL proxy
+  cannot send that login without cloaking. Both keys are honoured only from
+  trusted configuration layers (user, system, DB), never from a
+  repository's `.agents/config.toml`, like the other security-critical
+  credential keys ([Configuration.md](../Configuration.md)).
+
+The remote proxy host reads the three keys at every capture session and
+every request (cached by the file's modification time and length), so an
+edit applies to tunnels already open. A file it cannot read or parse, or a
+table that does not parse, is read as the strictest setting (`recorded`, no
+borrowed logins, no auth answers).
+
+✓ Implemented 2026-11-03 for the remote proxy host (`substitution`,
+`borrowed-logins`, `answer-auth`; `crates/llm-api-proxy/tests/remote_interventions.rs`).
+☐ `cloaking` and `cloaking-risk-acknowledged` are parsed but not yet acted on.
+
+Row 10 (the base-URL proxy rebuilding every request without the agent's
+headers) gets no flag here: whether that path forwards the agent's headers
+or is retired is open (Q6). Rows 2, 6, 11 and 12 get none either (see the
+review's § What ACS-M2 puts behind flags).
+
 ## Decisions
 
 - **Q1: the `401` of M1′ — approved.** _Decided by the operator on
@@ -370,3 +439,14 @@ From the operator's decision Q4 (2026-11-03).
   restart"; no measured grok version did, in a headless or a TUI session, with
   the file renamed over or rewritten in place. A run with a real `grok login`
   may differ.
+
+- **Q6: the local base-URL proxy's rebuilt requests.** The base-URL proxy
+  (`--llm-api-proxy-url` outside remote mode) sends a request it built
+  itself, with the key, `Content-Type` and its configured headers only, so
+  no agent header reaches the provider
+  ([Credential-Substitution-Review.md](Credential-Substitution-Review.md)
+  row 10). Either it forwards the agent's headers (and is then
+  substitution, rule 2 or 3), or it is retired for agent launches, as the
+  routing policy of
+  [AHR-Event-Fusion.md](../AHR-Event-Fusion.md#provider-routing-policy-normative-connect-redirect--ca-injection-never-base-url-override)
+  already requires. The operator's to decide.
