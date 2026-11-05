@@ -4188,6 +4188,7 @@ dependencies = [
 name = "ah-snapshot-service"
 version = "0.6.16"
 dependencies = [
+ "ah-domain-types",
  "ah-fs-snapshots",
  "ah-local-db",
  "ah-recorder",

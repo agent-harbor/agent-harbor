@@ -342,7 +342,7 @@ impl Drop for ShutdownWatchdog {
 /// (and coverage dumps of an instrumented build). On Windows the process ends
 /// with `std::process::exit` (`ExitProcess`), which can still wedge in DLL
 /// detach; that is not covered here.
-fn exit_now(code: i32) -> ! {
+pub(crate) fn exit_now(code: i32) -> ! {
     #[cfg(unix)]
     {
         // SAFETY: `_exit` takes an integer and never returns.
