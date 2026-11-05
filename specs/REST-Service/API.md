@@ -1473,18 +1473,25 @@ snapshot**, not a byte tail, wherever the serving side keeps a terminal model
 of the session (the server's `TaskSocketHub` for sessions it relays — local
 and direct sessions — and, after Live-Upgrades LU-M3, the recorder's session
 socket of a placed session). The binary framing of a local session keeps the
-retained frames until LU-M3 settles how `ah session attach` repaints the
-user's own terminal. A snapshot is
+retained frames by default until LU-M3 settles how `ah session attach`
+repaints the user's own terminal; it is painted from a snapshot when it names
+`backlog=screen`, as `ah session view` does (it draws into a terminal model
+of its own, which the retained frames would start mid-stream). A binary
+snapshot is preceded by a `BacklogFloor` at the PTY offset it stands at, when
+known, and a binary follower painted from one is repainted from a fresh one,
+as the JSON one is, when it lags or the stream moves. A snapshot is
 a `PtyResize` to the agent's grid, then one `PtyData` that resets the terminal
 (`ESC c`) and repaints up to 500 lines of scrollback, the visible screen, the
 alternate screen, the cursor (position and visibility), the drawing
 attributes and the input modes (application cursor and keypad, bracketed
 paste, mouse protocol and encoding, focus reporting). The model is fed from
 PTY offset 0; when the server joined the stream late (it restarted, or the
-recorder skipped bytes) it is rebuilt for the attach from `recording.ahr` up
-to the in-memory backlog's floor, then the backlog. When neither is possible
-the retained frames are sent, as before, and the server logs a warning when
-they start mid-stream. The builder is
+recorder skipped bytes), or its recorder never announced the agent's
+terminal size (a recorder older than that announcement, whose model would
+lay the output out on a default 80x24 grid), it is rebuilt for the attach
+from `recording.ahr` up to the in-memory backlog's floor, then the backlog.
+When neither is possible the retained frames are sent, as before, and the
+server logs a warning when they start mid-stream. The builder is
 `ah_recorder::screen_snapshot`, shared by every serving side; what it does not
 restore is listed in WebUI-PRD.md ("Snapshot on attach"). A snapshot's JSON
 `pty` frame carries `"snapshot": true` and, when known, the PTY `offset` it
