@@ -174,9 +174,12 @@ pub struct AcpServerArgs {
     #[arg(long, default_value = "auto", value_enum)]
     pub daemonize: DaemonizeMode,
 
-    /// Idle shutdown timer when daemonized (seconds)
-    #[arg(long, default_value = "86400")]
-    pub idle_timeout: u64,
+    /// Idle shutdown timer when daemonized (seconds). When given, it is
+    /// forwarded to the daemon this command spawns and overrides
+    /// `daemon.idle-timeout-secs` there; otherwise the daemon takes the key
+    /// (default 86400).
+    #[arg(long)]
+    pub idle_timeout: Option<u64>,
 
     /// Internal: run as daemon child (spawned by `--daemonize=auto`)
     #[arg(long, hide = true)]
@@ -263,6 +266,10 @@ impl AcpServerArgs {
             return serve.run().await;
         }
 
+        // Inline paths use the flag or the default; only a spawned daemon reads
+        // `daemon.idle-timeout-secs`, so only it is handed the bare flag.
+        let idle_timeout =
+            self.idle_timeout.unwrap_or(crate::daemon::idle::DEFAULT_IDLE_TIMEOUT_SECS);
         let transport = self.resolve_transport()?;
         match transport {
             ResolvedTransport::WebSocket(url) => forward_websocket(&url).await,
@@ -282,20 +289,14 @@ impl AcpServerArgs {
                 forward_uds(
                     &path,
                     self.daemonize,
-                    self.idle_timeout,
+                    idle_timeout,
                     self.remote_server.clone(),
                     self.session.as_deref(),
                 )
                 .await
             }
             ResolvedTransport::RestBridge(base) => {
-                run_rest_bridge(
-                    &base,
-                    self.session.as_deref(),
-                    self.daemonize,
-                    self.idle_timeout,
-                )
-                .await
+                run_rest_bridge(&base, self.session.as_deref(), self.daemonize, idle_timeout).await
             }
         }
     }
@@ -377,6 +378,29 @@ mod tests {
     }
 
     /// Verifies default ACP transport auto-discovers Unix domain socket.
+    /// `ah acp` forwards `--idle-timeout` to the daemon it spawns only when the
+    /// user gave one; otherwise the daemon reads `daemon.idle-timeout-secs`.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_idle_timeout_is_forwarded_only_when_given() {
+        let argv = |idle| {
+            unified_daemon_spawn_args(
+                Path::new("/bin/ah"),
+                Path::new("/tmp/daemon.log"),
+                idle,
+                None,
+            )
+            .into_iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+        };
+        assert!(!argv(None).iter().any(|arg| arg == "--idle-timeout"));
+        let given = argv(Some(42));
+        let at = given.iter().position(|arg| arg == "--idle-timeout").expect("forwarded");
+        assert_eq!(given[at + 1], "42");
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn default_autodiscovers_uds() {
@@ -387,7 +411,7 @@ mod tests {
             remote_server: None,
             session: None,
             daemonize: DaemonizeMode::Auto,
-            idle_timeout: 10,
+            idle_timeout: Some(10),
             daemon_child: false,
         };
 
@@ -408,7 +432,7 @@ mod tests {
             remote_server: None,
             session: None,
             daemonize: DaemonizeMode::Auto,
-            idle_timeout: 10,
+            idle_timeout: Some(10),
             daemon_child: false,
         };
 
@@ -429,7 +453,7 @@ mod tests {
             remote_server: None,
             session: None,
             daemonize: DaemonizeMode::Auto,
-            idle_timeout: 10,
+            idle_timeout: Some(10),
             daemon_child: false,
         };
 
@@ -451,7 +475,7 @@ mod tests {
             remote_server: None,
             session: None,
             daemonize: DaemonizeMode::Auto,
-            idle_timeout: 10,
+            idle_timeout: Some(10),
             daemon_child: false,
         };
 
@@ -469,7 +493,7 @@ mod tests {
             remote_server: None,
             session: None,
             daemonize: DaemonizeMode::Auto,
-            idle_timeout: 10,
+            idle_timeout: Some(10),
             daemon_child: false,
         }
     }
@@ -1093,14 +1117,15 @@ where
 async fn run_acp_thin_client(
     user_endpoint: PathBuf,
     mode: DaemonizeMode,
-    idle_timeout: u64,
+    idle_timeout_flag: Option<u64>,
     remote_server: Option<String>,
     preload_session: Option<&str>,
 ) -> Result<()> {
+    let idle_timeout = idle_timeout_flag.unwrap_or(crate::daemon::idle::DEFAULT_IDLE_TIMEOUT_SECS);
     let default_acp = default_uds_path();
     let acp_sock_path = if user_endpoint == default_acp {
         // Default endpoint: route through the unified daemon.
-        match ensure_unified_daemon(idle_timeout, remote_server.as_deref(), mode).await {
+        match ensure_unified_daemon(idle_timeout_flag, remote_server.as_deref(), mode).await {
             Ok(p) => p,
             Err(err) if matches!(mode, DaemonizeMode::Never) => {
                 // Fall back to inline mode below.
@@ -1147,9 +1172,40 @@ async fn run_inline_fallback(
 /// `Never` or `Disabled`, this connects only if the daemon is already
 /// up; otherwise it returns an error so the inline fallback path can
 /// run.
+/// The argv `ah acp` spawns the unified daemon with.
+///
+/// Only an explicit `--idle-timeout` is forwarded: without one the daemon
+/// reads `daemon.idle-timeout-secs` itself, which a forwarded default would
+/// override (Auto-Daemonization.md §_Activity and idle shutdown_).
+#[cfg(unix)]
+fn unified_daemon_spawn_args(
+    exe: &Path,
+    log_file: &Path,
+    idle_timeout: Option<u64>,
+    remote_server: Option<&str>,
+) -> Vec<std::ffi::OsString> {
+    let mut spawn_args: Vec<std::ffi::OsString> = vec![
+        exe.into(),
+        "--log-file".into(),
+        log_file.into(),
+        "server".into(),
+        "start".into(),
+        "--no-access-point-loop".into(),
+    ];
+    if let Some(secs) = idle_timeout {
+        spawn_args.push("--idle-timeout".into());
+        spawn_args.push(secs.to_string().into());
+    }
+    if let Some(url) = remote_server {
+        spawn_args.push("--remote-server".into());
+        spawn_args.push(url.into());
+    }
+    spawn_args
+}
+
 #[cfg(unix)]
 async fn ensure_unified_daemon(
-    idle_timeout: u64,
+    idle_timeout: Option<u64>,
     remote_server: Option<&str>,
     mode: DaemonizeMode,
 ) -> Result<PathBuf> {
@@ -1182,20 +1238,7 @@ async fn ensure_unified_daemon(
     // (the unified server payload). `ah daemon serve` is now a
     // deprecation alias (Commit C) for the same path; preferring the
     // canonical command keeps process listings + logs honest.
-    let mut spawn_args: Vec<std::ffi::OsString> = vec![
-        exe.clone().into(),
-        "--log-file".into(),
-        log_file.into(),
-        "server".into(),
-        "start".into(),
-        "--no-access-point-loop".into(),
-        "--idle-timeout".into(),
-        idle_timeout.to_string().into(),
-    ];
-    if let Some(url) = remote_server {
-        spawn_args.push("--remote-server".into());
-        spawn_args.push(url.into());
-    }
+    let spawn_args = unified_daemon_spawn_args(&exe, &log_file, idle_timeout, remote_server);
 
     let payload_version = crate::daemon::payload_version_for_executable(&exe);
     let mut spawn_env: Vec<(std::ffi::OsString, std::ffi::OsString)> =

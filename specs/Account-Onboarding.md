@@ -275,6 +275,14 @@ login (that spec's § Precedence), so the rotation would be written and ignored;
 it rather than letting it look as though nothing happened. Rotating to the account already active
 is a no-op that says so.
 
+**An account with no 5-hour limit (AL52).** The pick applies rule AL48-SEL of
+[Credentials-Management.md](Credentials-Management.md#al48-sel-account-selection-reads-an-absent-5-hour-limit-account-limits-al52):
+an account whose 5-hour limit is `absent` (a verified Ultra account) is ranked on its weekly
+window, and the command prints `no 5h cap` for it instead of its superseded 5-hour share;
+`--json` gives `fiveHour: null` and `fiveHourLimit: "absent"`, and `fiveHourLimit` for every
+account. An account held at a limit whose reset is still ahead is listed among the excluded while
+another account is free, as launch-time selection treats it.
+
 ## Probe-then-seal
 
 Before sealing, `add` probes the provider with the supplied credential, **at the endpoint that

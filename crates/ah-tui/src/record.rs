@@ -6708,6 +6708,17 @@ fn pin_runner_runtime_root_if_configured(
         "runner_protocol_version".to_string(),
         runner_protocol_version.to_string(),
     );
+    // This process's start time (Linux), so a later reader can tell this
+    // runner from a process that reuses its pid after it is killed
+    // (`specs/Live-Upgrades.md` § Defects, "Stale runner references").
+    if let Some(ticks) =
+        ah_server::session_adoption::RecorderProcess::of(std::process::id()).start_ticks
+    {
+        metadata.insert(
+            ah_server::session_adoption::RUNNER_PROCESS_START_TICKS.to_string(),
+            ticks.to_string(),
+        );
+    }
 
     let store = ah_activation_store::ActivationStore::open(&activation_store)
         .with_context(|| format!("opening activation store {}", activation_store.display()))?;

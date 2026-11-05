@@ -44,3 +44,28 @@ property. Its `expected` value was computed the same way, by promotion-status.
 | ------------------------- | ---------------------------------------- | ---------------------------------------------------------- |
 | `pr-green.json`           | `nim-everywhere` (`batch-09.json`, `r7`) | PR #14's `statusCheckRollup.state`: `FAILURE` -> `SUCCESS` |
 | `pr-closed-unmerged.json` | `nim-libvterm` (`batch-10.json`, `r1`)   | PR #12's `state`: `OPEN` -> `CLOSED`                       |
+
+## `promotion-status-2026-11-04.json`: the operator's snapshot
+
+The output of dotfiles `bin/promotion-status --json` over the 83 repositories
+of the 2026-11-04 campaign, as the operator provided it for the PMON-P1
+StoryBook prototypes (copied unedited from
+`~/ah/promotion-monitor/fixtures-input/` on high-mem-server; SHA-256
+`98e7610a6759e7de68c3da25b4cdd76531df48e109efcbf669efe29587b63ba3`). It is
+promotion-status's own classification, not this plugin's, with the owning
+session of each repository from the campaign file: no running hub session
+carried a matching description, so every session has `"id": null` ("not on
+hub by description").
+
+By phase: `stale-stabilising` 40, `to-promote` 13, `stabilising` 12, `pr-red`
+10, `step5-owed` 3, `pr-green` 2, `anomaly-several-open` 1, `pr-pending` 1,
+`in-sync` 1 (nine phases; no `pr-closed-unmerged`).
+
+The snapshot records no capture time. The stories use 2026-11-04T21:17Z, the
+input file's modification time, which agrees with the branch ages: the oldest
+age of a branch named `agents-to-dev-2026-11-04` is 21.3 h, i.e. 21:18Z within
+promotion-status's 0.1 h rounding.
+
+`panel-state.mjs` `fromPromotionStatus` turns it into a panel state; the
+renderer tests (`tests/promotion-monitor-render.test.ts`) and the WebUI
+stories (`webui/app/src/stories/promotion-monitor/`) use it.

@@ -118,6 +118,12 @@ export type {
   StartingPointImageIntentTrackingStatus,
   StartingPointImageGcStatusResponse,
   Session,
+  SessionCacheWarmth,
+  SessionPriority,
+  InboxItem,
+  InboxItemKind,
+  InboxBoostReason,
+  InboxResponse,
   SessionsListResponse,
   VcsConfig,
   CreateSessionRequest,
@@ -153,6 +159,8 @@ export type {
   LinkSpansEvent,
   LinkSpanWire,
   LinkTargetWire,
+  ResolvePathRequest,
+  ResolvePathResponse,
   SessionAgentQuestionKind,
   SessionAgentQuestionOption,
   AgentQuestionAnswer,
@@ -250,6 +258,31 @@ export type {
   WorkspaceDetail,
   CreateWorkspaceRequest,
   CatalogWorkspace,
+  OrgAutonomyMode,
+  OrgQuestionAutomationMode,
+  SpendEnvelopeNode,
+  OrgRoleNode,
+  OrgPersonNode,
+  EscalationChainProjection,
+  OracleSessionStatus,
+  OracleLiveStatus,
+  OracleHeartbeatNode,
+  HeartbeatRunStatus,
+  HeartbeatLiveStatus,
+  DepartmentScheduleHeartbeat,
+  CircuitBreakerStateNode,
+  BreakerWindowStatus,
+  CircuitBreakerStatus,
+  OrgChartLiveSources,
+  WorkspaceOrgChartResponse,
+  TemplateOptionNode,
+  TemplateDirectoryNode,
+  TemplateRoleNode,
+  TemplateScheduleNode,
+  TemplateTriggerNode,
+  TemplateEscalationNode,
+  WorkspaceTemplateExtension,
+  WorkspaceTemplateCatalogResponse,
   ConfigurationFragment,
   EnrollWorkspaceRequest,
   SessionConfiguration,
@@ -763,6 +796,7 @@ export type {
 
 // The disclaimer every derived mockup carries (Design-First M4)
 export { DERIVED_MOCKUP_DISCLAIMER } from './types.js';
+export { SESSION_PRIORITIES } from './types.js';
 
 // Self-Hosted-Fleet M14 — launching on a connected server through the daemon
 export { TASK_EXECUTOR_LABEL, TASK_SERVER_LABEL, sessionOrigin } from './types.js';
@@ -822,4 +856,5 @@ export type {
   LlmTrafficTimingPrecision,
   LlmTrafficToolCall,
   LlmTrafficUsage,
+  TerminalAtMoment,
 } from './llm-traffic.js';

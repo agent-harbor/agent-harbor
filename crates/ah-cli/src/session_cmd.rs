@@ -5336,8 +5336,9 @@ fn fold_session_list(sessions: &[Session]) -> Vec<(usize, &Session)> {
     rows
 }
 
-/// One `ah session list` row: id, status, the agent's reported `outcome:`
-/// once its report states one, and whether it awaits input.
+/// One `ah session list` row: id, status, `reconnecting` while the daemon
+/// awaits the session's recorder, the agent's reported `outcome:` once its
+/// report states one, and whether it awaits input.
 ///
 /// The status is the `Display` word (`running`, not `Running`): the one
 /// `ah session show` prints, the JSON `status` field carries and
@@ -5355,9 +5356,16 @@ fn fold_session_list(sessions: &[Session]) -> Vec<(usize, &Session)> {
 /// the rows shown. `--json` carries the full id.
 fn format_session_list_row(session: &Session, listed: &[&str]) -> String {
     format!(
-        "{}\t{}{}{}{}",
+        "{}\t{}{}{}{}{}",
         listed_session_id(&session.id, listed),
         session.status,
+        // Beside the status, never in place of it (`specs/Live-Upgrades.md`
+        // § Display, OD-5).
+        if session.activity.reconnecting {
+            "\treconnecting"
+        } else {
+            ""
+        },
         session
             .activity
             .reported_outcome
@@ -5538,6 +5546,14 @@ fn format_session_detail(session: &Session) -> String {
     let mut out = String::new();
     out.push_str(&format!("ID:        {}\n", session.id));
     out.push_str(&format!("Status:    {}\n", session.status));
+    // The daemon restarted and the session's recorder has not reconnected yet
+    // (`specs/Live-Upgrades.md` § Display, OD-5).
+    if session.activity.reconnecting {
+        out.push_str(
+            "Recorder:  reconnecting (the daemon restarted; the session's recorder has not \
+             reconnected yet)\n",
+        );
+    }
     // The user-set priority (`specs/Inbox-Prioritization.md`), shown for every
     // level so `ah session show` answers what `ah session priority` changed.
     out.push_str(&format!("Priority:  {}\n", session.priority));
@@ -5787,7 +5803,7 @@ mod watch_server_slot_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     //! Unit tests for the human-readable session formatters.
     //!
     //! These tests pin the bug fix for Issue B (`ah session show / logs /
@@ -6309,7 +6325,7 @@ mod tests {
         );
     }
 
-    fn sample_session() -> Session {
+    pub(crate) fn sample_session() -> Session {
         Session {
             id: "demo-repo/feature".to_string(),
             org_id: Some("tenant-alpha".to_string()),
@@ -6726,6 +6742,41 @@ mod tests {
         assert!(!format_session_list_row(&session, &[]).contains("awaiting input"));
         assert!(!format_session_detail(&session).contains("awaiting input"));
         assert!(!format_session_detail(&session).contains("Awaiting input:"));
+    }
+
+    /// A `running` session whose recorder has not reconnected since the daemon
+    /// restarted reads `reconnecting` in `ah session list` and `show`
+    /// (`specs/Live-Upgrades.md` § Display, OD-5), beside its status, which
+    /// stays the `--status` word. A session that is not reconnecting says
+    /// nothing about it.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn session_list_and_show_render_a_reconnecting_session() {
+        let mut session = sample_session();
+        session.status = SessionStatus::Running;
+        session.activity.reconnecting = true;
+
+        let row = format_session_list_row(&session, &[]);
+        let columns: Vec<&str> = row.split('\t').collect();
+        assert_eq!(
+            columns[1], "running",
+            "the status column stays the status: {row}"
+        );
+        assert_eq!(columns[2], "reconnecting", "{row}");
+
+        let detail = format_session_detail(&session);
+        assert!(detail.contains("Status:    running\n"), "{detail}");
+        let shown = detail
+            .lines()
+            .find_map(|line| line.strip_prefix("Recorder:"))
+            .map(str::trim)
+            .expect("the detail has a Recorder: line");
+        assert!(shown.starts_with("reconnecting"), "{detail}");
+        assert!(!detail.contains("stopped"), "{detail}");
+
+        session.activity.reconnecting = false;
+        assert!(!format_session_list_row(&session, &[]).contains("reconnecting"));
+        assert!(!format_session_detail(&session).contains("Recorder:"));
     }
 
     /// `ah session show` surfaces a restore by prompt replay with its

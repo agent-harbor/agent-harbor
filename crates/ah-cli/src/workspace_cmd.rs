@@ -50,6 +50,11 @@ pub enum WorkspaceCommands {
     Init(InitArgs),
     /// List and inspect the available workspace templates
     Templates(TemplatesArgs),
+    /// Show the workspace's org-chart and heartbeats: roles by department,
+    /// the people holding them, escalation chains, persistent agents,
+    /// recurring schedules and the spend circuit-breaker, from its configuration
+    #[command(name = "org-chart")]
+    OrgChart(OrgChartArgs),
     /// Create a workspace at the given directory
     Create {
         /// Directory path for the new workspace
@@ -128,6 +133,17 @@ pub struct InitArgs {
     #[arg(long)]
     pub name: Option<String>,
     /// Print machine-readable JSON instead of text
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `ah workspace org-chart`.
+#[derive(Args, Debug, Clone, Default)]
+pub struct OrgChartArgs {
+    /// Workspace path (default: the workspace of the current directory)
+    pub path: Option<PathBuf>,
+    /// Print the projection as JSON (the document `GET
+    /// /api/v1/workspaces/{id}/org-chart` answers) instead of text
     #[arg(long)]
     pub json: bool,
 }
@@ -238,6 +254,7 @@ pub async fn run(args: &WorkspaceArgs, cwd: &Path, config: &ConfigResult) -> any
         }
         WorkspaceCommands::Init(init) => run_workspace_init(init, cwd, config),
         WorkspaceCommands::Templates(templates) => run_workspace_templates(templates, config),
+        WorkspaceCommands::OrgChart(org_chart) => run_org_chart(org_chart, cwd, config),
         WorkspaceCommands::Create { path, name } => run_create(path, name.as_deref()).await,
         WorkspaceCommands::Repos { path, format } => {
             run_repos(path.as_deref().unwrap_or(cwd), format)
@@ -1503,6 +1520,72 @@ pub fn init_with(
     Ok(())
 }
 
+/// `ah workspace org-chart [PATH] [--json]`: project the workspace's merged
+/// configuration (the workspace file, the DB workspace layer when this machine
+/// has one, and the layers above) and print it.
+fn run_org_chart(args: &OrgChartArgs, cwd: &Path, config: &ConfigResult) -> anyhow::Result<()> {
+    let start = match &args.path {
+        Some(path) if path.is_absolute() => path.clone(),
+        Some(path) => cwd.join(path),
+        None => cwd.to_path_buf(),
+    };
+    let resolution = WorkspaceResolution::detect(&start).ok_or_else(|| {
+        anyhow::anyhow!(
+            "No workspace detected at {}. Specify a workspace path or run from within one.",
+            start.display()
+        )
+    })?;
+    // The ambient configuration was loaded for the current directory; another
+    // workspace's chart needs that workspace's own layers.
+    let loaded;
+    let resolved_json = if args.path.is_some() {
+        loaded = crate::config::load_config(Some(&start.to_string_lossy()), None, None)?;
+        &loaded.resolved_json
+    } else {
+        &config.resolved_json
+    };
+    let identity = resolution
+        .workspace
+        .config
+        .as_ref()
+        .and_then(|declaration| declaration.id.as_ref())
+        .map(|uid| uid.as_str().to_string());
+    let store = crate::extras_resolve::resolution_store(config);
+    let mut stdout = std::io::stdout().lock();
+    org_chart_with(
+        args,
+        identity.as_deref(),
+        resolved_json,
+        &store,
+        &mut stdout,
+    )
+}
+
+/// `ah workspace org-chart` over an explicit merged configuration and
+/// template store, writing the chart (text, or JSON with `--json`) to `out`.
+/// Degradations (a recorded template that is not installed) follow the text
+/// chart as notes and are left out of the JSON document, which is exactly the
+/// REST projection.
+pub fn org_chart_with(
+    args: &OrgChartArgs,
+    workspace_id: Option<&str>,
+    config: &serde_json::Value,
+    store: &ah_extensions::builtin::InstalledWithBuiltins,
+    out: &mut dyn std::io::Write,
+) -> anyhow::Result<()> {
+    let projected = crate::workspace_org_chart::project_local(workspace_id, config, store)?;
+    if args.json {
+        writeln!(out, "{}", serde_json::to_string_pretty(&projected.chart)?)?;
+    } else {
+        write!(
+            out,
+            "{}",
+            crate::workspace_org_chart::render_text(&projected.chart, &projected.notes)
+        )?;
+    }
+    Ok(())
+}
+
 /// `ah workspace templates list|show`.
 pub fn run_workspace_templates(args: &TemplatesArgs, config: &ConfigResult) -> anyhow::Result<()> {
     let store = crate::extras_resolve::resolution_store(config);
@@ -2507,6 +2590,198 @@ mod tests {
         assert!(question_automation_mode_from_config(&bad).is_err());
     }
 
+    /// `ah workspace org-chart` over the file `ah workspace init --template`
+    /// writes: the text and `--json` renderings agree with the workspace's
+    /// configured roles, escalation paths and schedules, and with the circuit
+    /// breaker the configured options set. No mocks: the real materializer
+    /// writes the workspace file, the real `ah-org-context` projection reads it
+    /// (as the merged configuration JSON `ah` loads), and the real embedded
+    /// template manifests supply the department tags.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_cli_workspace_org_chart_renders_text_and_json() {
+        use ah_rest_api_contract::org::{
+            CircuitBreakerStateNode, HeartbeatKind, OrgAutonomyMode, WorkspaceOrgChartResponse,
+        };
+
+        /// Run `ah workspace org-chart` over `dir`'s workspace file.
+        fn org_chart(dir: &Path, json: bool) -> String {
+            let config: serde_json::Value =
+                serde_json::to_value(read_toml(&dir.join(".agents/workspace.toml")))
+                    .expect("toml converts to json");
+            let mut out = Vec::new();
+            org_chart_with(
+                &OrgChartArgs { path: None, json },
+                None,
+                &config,
+                &template_store(Vec::new()),
+                &mut out,
+            )
+            .expect("org-chart");
+            String::from_utf8(out).expect("utf-8")
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        init(
+            &init_args("zero-human-company", |a| {
+                a.set = vec![
+                    "min_review_vendors=4".into(),
+                    "daily_spend_cap_usd=75".into(),
+                ];
+            }),
+            dir.path(),
+        )
+        .expect("init");
+        let file = read_toml(&dir.path().join(".agents/workspace.toml"));
+
+        // --json: the REST document, matching the configuration key for key.
+        let chart: WorkspaceOrgChartResponse =
+            serde_json::from_str(&org_chart(dir.path(), true)).expect("the JSON is the REST type");
+        assert_eq!(chart.autonomy_mode, OrgAutonomyMode::ZeroHuman);
+        assert_eq!(chart.template_name.as_deref(), Some("zero-human-company"));
+        let configured_roles: Vec<&str> = file["org"]["roles"]
+            .as_array()
+            .expect("[[org.roles]]")
+            .iter()
+            .map(|role| role["id"].as_str().expect("role id"))
+            .collect();
+        assert_eq!(
+            chart.roles.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            configured_roles
+        );
+        let escalation = file["org"]["escalation"].as_table().expect("[org.escalation]");
+        for (category, chain) in escalation {
+            let projected = chart
+                .escalation_chains
+                .iter()
+                .find(|c| &c.category == category)
+                .unwrap_or_else(|| panic!("no chain for {category}"));
+            let configured: Vec<&str> =
+                chain.as_array().unwrap().iter().map(|r| r.as_str().unwrap()).collect();
+            assert_eq!(projected.roles, configured, "{category}");
+        }
+        let schedules = file["schedules"].as_table().expect("[schedules]");
+        let mut projected_schedules: Vec<(&str, &str)> = chart
+            .heartbeats
+            .iter()
+            .filter(|h| h.kind == HeartbeatKind::Schedule)
+            .map(|h| (h.id.as_str(), h.cron.as_deref().expect("cron")))
+            .collect();
+        projected_schedules.sort();
+        let mut configured_schedules: Vec<(&str, &str)> = schedules
+            .iter()
+            .map(|(id, entry)| (id.as_str(), entry["cron"].as_str().expect("cron")))
+            .collect();
+        configured_schedules.sort();
+        assert_eq!(projected_schedules, configured_schedules);
+        assert!(!configured_schedules.is_empty());
+        // The options set at init are the breaker's ceilings; nothing read the
+        // ledger, so the spend is unknown and the state says so.
+        let breaker = &chart.circuit_breaker;
+        assert_eq!(breaker.daily.ceiling_usd, Some(75.0));
+        assert_eq!(breaker.monthly.ceiling_usd, Some(2500.0));
+        assert_eq!(breaker.min_consensus_vendors, 4);
+        assert_eq!(breaker.state, CircuitBreakerStateNode::Unobserved);
+        assert!(chart.heartbeats.iter().all(|h| h.live.is_none()));
+        assert!(!chart.live_sources.scheduled_tasks);
+        // The department tags come from the template manifest: the written
+        // `[[org.roles]]` carries none.
+        assert!(file["org"]["roles"][0].get("department").is_none());
+
+        // Text: the same facts, human-readable.
+        let text = org_chart(dir.path(), false);
+        for expected in [
+            "Org chart:",
+            "Autonomy: zero-human; questions: oracle-consensus",
+            "Live data: none (the workspace's configuration only)",
+            "autonomous_governor",
+            "human_trustee",
+            "spend.approve: autonomous_governor -> human_trustee",
+            "@coordinator (oracle, consensus voter)",
+            "@spec-index (oracle, consensus voter)",
+            "autonomous-goal-dispatch",
+            "*/30 * * * *",
+            "hourly-spend-and-policy-watchdog",
+            "daily: ceiling $75, spend not read",
+            "monthly: ceiling $2500, spend not read",
+            "pages: human_trustee",
+            "independent reviewer vendors required: 4",
+            "unobserved",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+        }
+        for (id, cron) in &configured_schedules {
+            assert!(
+                text.contains(id) && text.contains(cron),
+                "{id} {cron}\n{text}"
+            );
+        }
+
+        // A department-owner template groups its roles by department.
+        let other = tempfile::tempdir().unwrap();
+        init(&init_args("solo-full-company", |_| {}), other.path()).unwrap();
+        let owner_text = org_chart(other.path(), false);
+        assert!(
+            owner_text.contains("Autonomy: department-owner; questions: manager"),
+            "{owner_text}"
+        );
+        assert!(
+            owner_text.contains("\n  marketing\n    marketing_owner"),
+            "{owner_text}"
+        );
+        assert!(
+            owner_text.contains("daily-cross-department-briefing"),
+            "{owner_text}"
+        );
+        // The founder's $2500 envelope is the monthly ceiling; no ledger was read.
+        assert!(
+            owner_text.contains("monthly: ceiling $2500, spend not read"),
+            "{owner_text}"
+        );
+        assert!(owner_text.contains("daily: no ceiling"), "{owner_text}");
+
+        // The chart follows the file: a schedule added to it appears, and a
+        // template recorded but not installed degrades to a note.
+        let path = dir.path().join(".agents/workspace.toml");
+        let mut edited = std::fs::read_to_string(&path).unwrap();
+        edited.push_str(
+            "\n[schedules.weekly-extra]\nenabled = true\ncron = \"5 4 * * 1\"\ntarget = \"@coordinator\"\n",
+        );
+        edited = edited.replace(
+            "name = \"zero-human-company\"",
+            "name = \"retired-template\"",
+        );
+        std::fs::write(&path, edited).unwrap();
+        let text = org_chart(dir.path(), false);
+        assert!(
+            text.contains("weekly-extra") && text.contains("5 4 * * 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Note: template 'retired-template' is not installed here"),
+            "{text}"
+        );
+        let json: WorkspaceOrgChartResponse =
+            serde_json::from_str(&org_chart(dir.path(), true)).expect("JSON");
+        assert!(json.roles.iter().all(|r| r.department.is_none()));
+
+        // A malformed schedule is refused, not drawn.
+        std::fs::write(&path, "[schedules.broken]\nenabled = true\n").unwrap();
+        let config: serde_json::Value = serde_json::to_value(read_toml(&path)).unwrap();
+        let error = org_chart_with(
+            &OrgChartArgs::default(),
+            None,
+            &config,
+            &template_store(Vec::new()),
+            &mut Vec::new(),
+        )
+        .expect_err("a schedule without a cron");
+        assert!(
+            format!("{error:#}").contains("schedules.broken.cron"),
+            "{error:#}"
+        );
+    }
+
     /// A practice whose Extension is installed is enabled and gets its options
     /// (typed by the practice's own schema); a `--set <practice>.<option>` is
     /// validated against that schema.
@@ -2668,6 +2943,83 @@ mod tests {
             .expect_err("unknown connector");
         assert!(format!("{error:#}").contains("stirpe-finance"), "{error:#}");
         assert!(snapshot_tree(fresh.path()).is_empty());
+    }
+
+    /// `--with <preset>` means what it means on `ah <agent> --with`: a
+    /// department preset enables its transitive `depends_on` stack, a preset
+    /// whose member is not installed fails closed naming it, and nothing is
+    /// written on the failure. Real installed Extensions in a tempdir store.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_workspace_init_with_preset_enables_the_connector_stack() {
+        let store_root = tempfile::tempdir().unwrap();
+        let install = |name: &str, body: &str| {
+            let dir = store_root.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("extension.toml"),
+                format!("name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"{name}\"\n{body}"),
+            )
+            .unwrap();
+        };
+        install("accounting-operations", "categories = [\"practice\"]\n");
+        install(
+            "stripe-finance",
+            "categories = [\"saas-connector\"]\ndepends_on = [\"accounting-operations\"]\n\n\
+             [connector_policy]\ndepartment = \"finance\"\n\
+             allowed_egress_hosts = [\"api.stripe.com\"]\n\
+             read_only_tools = [\"stripe.balance.get\"]\n\n\
+             [[credentials]]\nname = \"stripe-restricted-key\"\nkind = \"api_key\"\n\
+             inject_as = { env = \"STRIPE_API_KEY\" }\n",
+        );
+        install(
+            "finance-suite",
+            "categories = [\"department-preset\"]\n\
+             depends_on = [\"stripe-finance\", \"quickbooks-accounting\"]\n",
+        );
+        let store = template_store(vec![store_root.path().to_path_buf()]);
+
+        // The preset names a connector that is not installed: refused whole.
+        let fresh = tempfile::tempdir().unwrap();
+        let args = init_args("solo-full-company", |a| {
+            a.with = vec!["finance-suite".into()]
+        });
+        let error = run_init_with(&args, fresh.path(), &store, &Provenance::default())
+            .expect_err("a preset with an uninstalled member");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("'finance-suite' depends on 'quickbooks-accounting'"),
+            "{message}"
+        );
+        assert!(message.contains("known Extensions:"), "{message}");
+        assert!(snapshot_tree(fresh.path()).is_empty());
+
+        // Install the missing member: the whole stack is enabled, and the
+        // credentials of the connectors in it are reported.
+        install(
+            "quickbooks-accounting",
+            "categories = [\"saas-connector\"]\n\n[connector_policy]\ndepartment = \"finance\"\nallowed_egress_hosts = [\"quickbooks.api.intuit.com\"]\nread_only_tools = [\"quickbooks.accounts.list\"]\n",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let output =
+            run_init_with(&args, dir.path(), &store, &Provenance::default()).expect("init");
+        let config = read_toml(&dir.path().join(".agents/workspace.toml"));
+        for name in [
+            "finance-suite",
+            "stripe-finance",
+            "quickbooks-accounting",
+            "accounting-operations",
+        ] {
+            assert_eq!(
+                at(&config, &["extensions", name, "enabled"]).as_bool(),
+                Some(true),
+                "{name} is enabled by --with finance-suite"
+            );
+        }
+        assert!(
+            output.contains("ah credentials add --service stripe-finance --credential stripe-restricted-key --kind api_key"),
+            "{output}"
+        );
     }
 
     /// Merging into a workspace file that already declares an organization keeps

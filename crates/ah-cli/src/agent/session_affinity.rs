@@ -255,8 +255,20 @@ impl LaunchAccountAffinity {
         // usable for this re-binding, so the resume falls back (inside the
         // persisted policy) and records the switch. When every active account
         // is at a limit, none is free and the session keeps its own.
+        // Rule 6: an account this host cannot launch (signed out, not stored
+        // here, held by the remote proxy, ...) is neither usable nor counted
+        // as free, so a session is never re-bound to it, and one on a full
+        // account does not fall back to it.
         let now = chrono::Utc::now();
-        let active = |account: &Account| account.status == AccountStatus::Active;
+        let (launchable, _) = crate::agent::account_resolution::launch_usable_accounts(
+            credentials_config,
+            accounts.clone(),
+        )
+        .await;
+        let active = |account: &Account| {
+            account.status == AccountStatus::Active
+                && launchable.iter().any(|usable| usable.name == account.name)
+        };
         let at_limit =
             |account: &Account| limits.account_limits(account).limited_until(now).is_some();
         let any_free = accounts.iter().any(|account| active(account) && !at_limit(account));
@@ -348,6 +360,48 @@ impl LaunchAccountAffinity {
             .await
             .context("recording the session's account binding")?;
         Ok(())
+    }
+
+    /// Record the launch's account notice (FC10, rule 5: which accounts it
+    /// considered and which it picked) on the session's durable event log, as
+    /// a log event (`warn` when it starts on an account at its limit, `info`
+    /// otherwise) whose message begins `account_selection:`
+    /// ([`AccountNotice::log_message`](crate::agent::account_resolution::AccountNotice::log_message)):
+    /// `ah session show`, the hub and the monitor read the log. A failure to record is logged, never a launch failure.
+    pub async fn record_account_notice(
+        &self,
+        record: &SessionRecord,
+        notice: &crate::agent::account_resolution::AccountNotice,
+    ) {
+        let Some(db) = self.db.as_ref() else {
+            return;
+        };
+        let event =
+            ah_rest_api_contract::SessionEvent::Log(ah_rest_api_contract::types::SessionLogEvent {
+                // A warning when the session starts on an account at its
+                // limit; otherwise the choice is information.
+                level: if notice.limited_until.is_some() {
+                    ah_rest_api_contract::types::SessionLogLevel::Warn
+                } else {
+                    ah_rest_api_contract::types::SessionLogLevel::Info
+                },
+                message: notice.log_message().into_bytes(),
+                tool_execution_id: None,
+                timestamp: now_ms(),
+            });
+        let payload = match serde_json::to_string(&event) {
+            Ok(payload) => payload,
+            Err(error) => {
+                warn!(session_id = %record.id, "Could not encode the account notice: {error}");
+                return;
+            }
+        };
+        if let Err(error) = SessionEventStore::new(db.pool())
+            .append(&record.id, "log", Some(&payload))
+            .await
+        {
+            warn!(session_id = %record.id, "Could not record the account notice: {error}");
+        }
     }
 
     /// Record the remote LLM proxy host's account `account` of `agent` as
@@ -608,10 +662,9 @@ mod tests {
         let registry = ah_credentials::AccountRegistry::new(config.clone());
         registry.load().await.ok();
         for name in ["fc10-exhausted", "fc10-no-data"] {
-            registry
-                .add_account(Account::new(name.to_string(), AgentSoftware::Claude))
-                .await
-                .expect("add the account");
+            let account = Account::new(name.to_string(), AgentSoftware::Claude);
+            registry.add_account(account.clone()).await.expect("add the account");
+            store_claude_login(&config, &account, true).await;
         }
         registry.save().await.expect("save the registry");
 
@@ -685,6 +738,119 @@ mod tests {
                 &AgentSoftware::Claude,
                 &LiveSessionCounts::new(),
                 &both_held,
+            )
+            .await
+            .expect("the continuation re-binds")
+            .expect("a binding");
+        assert_eq!(binding.account, "fc10-exhausted");
+        assert_eq!(binding.switched_from, None);
+    }
+
+    /// Store an invented Claude login for `account`: valid for hours, or
+    /// signed out (its refresh token expired on 2026-10-14).
+    async fn store_claude_login(config: &CredentialsConfig, account: &Account, valid: bool) {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let expired_ms = 1_791_936_000_000_i64;
+        let oauth = if valid {
+            serde_json::json!({
+                "accessToken": format!("invented-{}", account.name),
+                "refreshToken": format!("invented-{}-refresh", account.name),
+                "expiresAt": now_ms + 6 * 3_600_000,
+                "subscriptionType": "max"
+            })
+        } else {
+            serde_json::json!({
+                "accessToken": format!("invented-{}", account.name),
+                "refreshToken": format!("invented-{}-refresh", account.name),
+                "expiresAt": expired_ms - 3_600_000,
+                "refreshTokenExpiresAt": expired_ms,
+                "subscriptionType": "max"
+            })
+        };
+        ah_credentials::storage::write_account_credentials(
+            config,
+            account,
+            &serde_json::json!({ "claudeAiOauth": oauth }),
+            None,
+            None,
+        )
+        .await
+        .expect("store the invented login");
+    }
+
+    /// FC10, rule 6: a continuation bound to an account at its limit does not
+    /// fall back to an account this host cannot launch (a signed-out login,
+    /// an account whose credential is not stored here), and such an account
+    /// does not count as free: with no launchable account free, the session
+    /// keeps its own.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_a_continuation_never_falls_back_to_a_signed_out_or_absent_account() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = CredentialsConfig {
+            ah_home_override: Some(dir.path().join("ah-home")),
+            ..CredentialsConfig::default()
+        };
+        let registry = ah_credentials::AccountRegistry::new(config.clone());
+        registry.load().await.ok();
+        for (name, stored) in [
+            ("fc10-exhausted", Some(true)),
+            ("fc10-signed-out", Some(false)),
+            ("fc10-elsewhere", None),
+        ] {
+            let account = Account::new(name.to_string(), AgentSoftware::Claude);
+            registry.add_account(account.clone()).await.expect("add the account");
+            if let Some(valid) = stored {
+                store_claude_login(&config, &account, valid).await;
+            }
+        }
+        registry.save().await.expect("save the registry");
+
+        let path = dir.path().join("daemon.sqlite");
+        let db = Database::open_sqlite_path(&path, &ah_local_db::PoolConfig::default())
+            .await
+            .expect("create the daemon database");
+        let store = SessionStore::for_database(&db, &TenantContext::default());
+        let bound = launch_affinity(
+            SessionAccountAffinity::default(),
+            &Account::new("fc10-exhausted".to_string(), AgentSoftware::Claude),
+            Some("anthropic".to_string()),
+            None,
+            10,
+        );
+        store
+            .insert(&SessionRecord::new(
+                "fc10-unlaunchable-free",
+                "running",
+                "2026-11-04T08:00:00Z",
+            ))
+            .await
+            .expect("insert the session row");
+        store
+            .record_account_affinity("fc10-unlaunchable-free", &bound)
+            .await
+            .expect("bind the session");
+        let held = ah_credentials::InMemoryLimitSnapshots::new().with_window(
+            AgentSoftware::Claude,
+            "fc10-exhausted",
+            ah_credentials::account_limits::WindowKind::Weekly,
+            ah_credentials::RateLimitInfo {
+                usage_percent: Some(100),
+                reset_at: Some(chrono::Utc::now() + chrono::Duration::hours(3)),
+                observed_at: chrono::Utc::now() - chrono::Duration::minutes(5),
+                ..ah_credentials::RateLimitInfo::default()
+            },
+        );
+
+        let launch = LaunchAccountAffinity::open(Some(&path), Some("fc10-unlaunchable-free")).await;
+        let record = launch.record().await.expect("the row");
+        let binding = launch
+            .rebind_continuation(
+                &record,
+                &config,
+                &AgentSoftware::Claude,
+                &LiveSessionCounts::new(),
+                &held,
             )
             .await
             .expect("the continuation re-binds")

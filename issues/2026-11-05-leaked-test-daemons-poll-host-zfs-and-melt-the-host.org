@@ -1,0 +1,114 @@
+#+TITLE: Leaked test daemons poll the host's ZFS until the host melts down
+
+* Issue
+  :PROPERTIES:
+  :status: resolved (2026-11-05) by this commit; see Resolution
+  :recorded: 2026-11-05
+  :observed_in: agent-harbor agents (f05a89b02b and earlier), a shared NixOS development host with ZFS running many agent sessions' test runs
+  :area: crates/ah-server/src/spawn.rs (auto-daemonization), crates/ah-cli/src/daemon/runtime.rs, crates/ah-cli/src/leak_sweeper.rs, crates/ah-snapshot-service/src/leak_gc_pass.rs, crates/ah-fs-snapshots/src/reestablish.rs, scripts/run-test-suite.sh, scripts/cleanup-test-processes.sh
+  :related: [[file:2026-11-03-test-daemons-share-the-default-rest-port-range-with-every-daemon-on-the-host.org][2026-11-03-test-daemons-share-the-default-rest-port-range-with-every-daemon-on-the-host]], [[file:2026-11-03-the-daemon-startup-probe-waits-10-s-per-zfs-call-when-dev-zfs-is-absent.org][2026-11-03-the-daemon-startup-probe-waits-10-s-per-zfs-call-when-dev-zfs-is-absent]]
+  :END:
+
+* Observed
+
+  Operator report: overnight, 133 debug =ah= daemons ran on the host, each
+  the binary under =~/.cache/ah/cargo-target/<hash>/debug/=, started with
+  =--log-file ~/.aht-*= (the test-suite wrapper's per-run temp root), each
+  older than three hours. Their tests never stopped them and they kept
+  polling ZFS. 601 =zfs= processes piled up in uninterruptible sleep, the
+  load average reached ~11 700, and the OOM killer took the user's systemd
+  instance and every session.
+
+  The next morning (load still ~40), five fresh leaks of the same shape were
+  running, all from one live suite of another worktree
+  (=ah-cli::recorder_terminal_input_e2e=, 2-4 minutes old). Three of their
+  =AH_HOME= directories were already removed: their tests had ended and
+  dropped their =TempDir=. Their environments carried =NEXTEST= but none of
+  the suite's =AH_TEST_SUITE_*= identity: the test's launch script unsets
+  every =AH_*= variable.
+
+  A watcher recording every =zfs= child of an =ah= process for 15 minutes
+  showed those leaked test daemons each running the reconciler's host-wide
+  =zfs list -H -p -t filesystem,snapshot -o name,ah:branch,…= five minutes
+  after they started, and a daemon running the leak GC's host-wide
+  =zfs get -H -p -s local -t filesystem,snapshot -o name,property,value ah:owner,…=
+  at its ten-minute tick.
+
+* Cause
+
+  1. *No lifetime binding.* The daemon an =ah= command auto-starts is
+     detached (=setsid()= in =spawn_detached=) and has no idle timeout, so
+     it outlives its test unless a harness stops it. Only
+     =PrivateDaemon= had an owner watchdog (5f4a2f2aa9); every other harness
+     relies on a =Drop= (which a killed test does not run) or on
+     =scripts/cleanup-test-processes.sh=, which runs only at a run's phases
+     (with =|| true=) and only for this worktree's hash, so a suite that is
+     killed — a session's command timeout, the OOM killer — never cleans up.
+     A test whose daemon shares a home that outlives the test (the suite-wide
+     =AH_HOME=) leaks it even when nothing is killed.
+  2. *Host-wide ZFS polling in every daemon.* Two periodic passes of every
+     daemon read every dataset and snapshot on the host:
+     - the local resource reconciler's full inventory
+       (=ah_fs_snapshots::reestablish::spawn_local_reconciler=, every 300 s):
+       one =zfs list -t filesystem,snapshot= over the host, then two
+       =zfs get= (identity and creation) per Agent Harbor object
+       (=ZfsResourceProvider::discovered_from_inventory_rows=; the recovery
+       provider has no base dataset, so every object is "managed");
+     - the leak GC's ZFS half (=ah_cli::leak_sweeper::spawn_periodic= →
+       =ah_snapshot_service::leak_gc_pass::zfs_pass=, every 600 s): a
+       host-wide =zfs get -s local= and =zfs list=, plus the holder scan.
+     A test daemon ran both, against the host's datasets, for as long as it
+     lived. 133 of them meant ~133 host-wide =zfs list= and thousands of
+     =zfs get= every five minutes behind the pool's locks.
+
+* Resolution
+
+  - *Owner binding in the daemon* (=crates/ah-cli/src/daemon/test_run_binding.rs=,
+    =specs/Auto-Daemonization.md= § "Test-run binding"). A daemon whose
+    environment holds the suite identity that =run-test-suite.sh= already
+    exports (=AH_TEST_SUITE_OWNER_PID=, =AH_TEST_SUITE_OWNER_START_TIME=, the
+    kernel start ticks on Linux) polls that process each second and shuts
+    down gracefully once it is gone or its pid names a process with another
+    start time; it =_exit=s if it has not shut down 30 s later. Holds when
+    the suite is =SIGKILL=ed.
+  - *Home binding, test harness only.* Under =NEXTEST= / =AH_TEST_HARNESS=
+    the daemon also shuts down once its =AH_HOME= or its PID file's
+    directory, having existed, is removed.
+  - *Suite guard* (=scripts/check-test-daemons.sh=). When the suite command
+    ends, before the existing cleanup, any =ah= daemon process whose
+    environment carries this run's =AH_TEST_SUITE_RUN_ID= is reported (pid,
+    start, test, =AH_HOME=, command line), stopped, and fails the run. It
+    waits up to 35 s first (=AH_TEST_DAEMON_GRACE_SECONDS=), the longest a
+    released daemon takes to shut down or =_exit=, so a daemon whose test
+    ended just before the suite did is not reported.
+  - *No host-wide ZFS passes in test daemons.* Under the test harness the
+    reconciler's ZFS full inventory and the leak GC's ZFS half run only when
+    the test turned their switch on explicitly (=AH_FS_RECONCILE_ENABLED=1=,
+    =AH_LEAK_GC_ENABLED=1=; =ah_domain_types::test_harness::host_wide_zfs_pass_allowed=).
+  - =recorder_terminal_input_e2e= keeps =AH_TEST_SUITE_*= when it scrubs
+    =AH_*=; the spawner's sanitization is pinned to keep them by a unit test.
+
+* Tests
+
+  - =crates/ah-cli/tests/daemon_test_run_binding.rs=: a stand-in suite
+    process auto-starts a daemon with =ah credentials status=; the daemon is
+    gone after the stand-in is =SIGKILL=ed, and after its home is removed;
+    without the identity and the harness marker it outlives both.
+  - =crates/cargo-test-catalog/tests/check_test_daemons.rs=: the guard
+    names, stops and fails on a stand-in daemon of its run, and leaves
+    another run's and an unmarked one alone.
+  - Unit tests: =test_run_binding= (identity parsing, =/proc= stat parsing,
+    release decisions), =host_wide_zfs_pass_allowed_with=,
+    =zfs_pass_allowed_with=, =full_inventory_includes=, and the spawner's
+    environment.
+
+* Open
+
+  - Tests that clear or scrub their child's environment of =AH_*= (several
+    =ah-cli= launch tests) lose the owner identity; their daemons are bound
+    only through their home (=NEXTEST= survives a scrub of =AH_*=, not an
+    =env_clear=), and the suite guard cannot see them.
+  - The owner check off Linux compares the pid only.
+  - The guard fails a run on every daemon that outlived its test, including
+    ones that predate this change's tests; expect it to surface existing
+    leakers on its first runs.

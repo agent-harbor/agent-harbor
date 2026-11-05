@@ -1,0 +1,224 @@
+#+TITLE: Live Recorder Status Row, Session Cost Meter and Account Runway — Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Await operator approval of the proposed requirements (M0), then start M1 (xps-nixos) and M2 (home-pc) in parallel.
+  :last_updated: 2026-11-05
+  :current_milestone: M0
+  :executive_summary: Proposed: clean up the live recorder's status row (snapshot-aware changes segment, no scroll position, true and clickable N% ctx, no switch affordance, agent-matched gutter, a shift-free leader), feed per-request provider usage to the live view in every proxy mode, and add a session cost meter aggregated across resets, a subscription plan-cost oracle, a context breakdown, and an account runway with rotate-now.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Implement SVSB-AREQ1..10 (Session-Viewer-Status-Bar.md), LRC-AREQ1..4 (LLM-Request-Capture.md), AL-AREQ12..13 (Account-Limits-Dashboard.md), the plan-cost oracle (Credentials-Management.md § Plan cost, mas-plan-cost), the operator-initiated switch (Remote-LLM-Proxy-Account-Selection.md) and the LRK-AREQ2 leader update (ah-agent-record.md §6.0.5).
+  :related_specs: [[file:../specs/Session-Viewer-Status-Bar.md][Session-Viewer-Status-Bar.md]], [[file:../specs/REST-Service/API.md][REST-Service/API.md]], [[file:../specs/Plugin-Framework.md][Plugin-Framework.md]], [[file:../specs/ah-agent-record.md][ah-agent-record.md]], [[file:../specs/Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]], [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]], [[file:../specs/Credentials-Management.md][Credentials-Management.md]], [[file:../specs/Account-Limits-Dashboard.md][Account-Limits-Dashboard.md]], [[file:../specs/Remote-LLM-Proxy-Account-Selection.md][Remote-LLM-Proxy-Account-Selection.md]], [[file:../specs/3rd-Party-Agents/Prompt-Caching.md][Prompt-Caching.md]]
+  :END:
+
+** Executor table
+
+   | Host      | Queue, in order | Why                                                        |
+   |-----------+-----------------+------------------------------------------------------------|
+   | xps-nixos | M1, M3, M5, M9  | platform-neutral TUI and view-model work                   |
+   | home-pc   | M2, M4, M6, M7  | proxy, hub and daemon work; runs the remote-proxy test rig |
+   | m1        | M8              | macOS terminal checks (iTerm2, Terminal.app, Ghostty)      |
+
+** External steps (approved before the campaign starts)
+
+   - Deploying the remote proxy / hub changes of M2, M6 and M7 to macbook-2012 and
+     bumping the =agent-harbor= pin in =~/dotfiles= is the manager's step after the
+     milestone lands, with the operator's go-ahead at that time.
+   - M5's plan prices default to public list prices; the operator confirms the
+     plan of each enrolled account.
+
+* Milestones
+
+** M0: Spec approved
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] The operator approves the proposed requirements across these specs, and each `[status:proposed]` marker is removed or kept as decided:
+      - Session-Viewer-Status-Bar.md: SVSB-AREQ1..7 and its design sections (new spec; it absorbs ah-agent-record.md § Status Bar Indicators and Agent-Activity-TUI-PRD.md § Footer).
+      - ah-agent-record.md §6.0.5: LRK-AREQ2 (leader 0x1E named Ctrl+6, every spelling matched), LRK-AREQ5 and LRK-AREQ6 as amended.
+      - LLM-Request-Capture.md: LRC-AREQ1..4, What can be trusted, Pricing parity.
+      - Credentials-Management.md § Plan cost (mas-plan-cost) and crates/ah-llm-cost/data/plan-capacity-priors.toml; the note on question 12.
+      - Account-Limits-Dashboard.md: AL-AREQ12 (plan worth), AL-AREQ13 (runway) and their design paragraphs.
+      - Remote-LLM-Proxy-Account-Selection.md § Operator-initiated switch; REST-Service/API.md § Switch Session Account.
+      - Agent-Activity-TUI-PRD.md § Context Sidebar (breakdown).
+
+*** Verification
+    - test_name: prek run --files specs/Session-Viewer-Status-Bar.md specs/ah-agent-record.md specs/Agent-Activity-TUI-PRD.md specs/LLM-Request-Capture.md specs/Credentials-Management.md specs/Account-Limits-Dashboard.md specs/Remote-LLM-Proxy-Account-Selection.md specs/REST-Service/API.md milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org
+      description: The specs and plan pass the documentation hooks.
+      status: pending
+      vacuity_guard: The hook set includes markdownlint and ah lint for these files.
+      negative_control: A milestone without :status: fails ah lint.
+
+** M1: Status-bar cleanup and leader (SVSB-AREQ1, 2, 4, 5; LRK-AREQ2)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [ ] The changes segment and the recorded-changes command depend on the session's snapshot mode, not on the count.
+    - [ ] The scroll-position indicator is removed from the status row and from SpinePlan's degradation steps.
+    - [ ] The native live recorder shows no switch affordance; leader F4 and the palette still switch.
+    - [ ] A per-agent status-row inset table (Claude Code 2, default 1) drives both gutters.
+    - [ ] LRK-AREQ2: the keymap matches the leader in every spelling (raw 0x1E, Char('6')/Char('^') with Control ± Shift, CSI-u, CSI 27;5;54~ and 27;6;54~ decoded by the recorder), presses only; the caption names Ctrl+6 or Ctrl+Shift+6 per host.
+    - [ ] Layout, segment order and drop order of Session-Viewer-Status-Bar.md § Layout and § When the row is too narrow; code comments that cite ah-agent-record.md § Status Bar Indicators or Agent-Activity-TUI-PRD.md § Footer cite the new spec.
+
+*** Verification
+    - test_name: just test-rust-package ah-tui
+      description: Render tests at 80, 120 and 202 columns for snapshots on and off, Claude Code and another agent, asserting exact rows, gutters and the drop order.
+      status: pending
+      vacuity_guard: The tests assert the absence of "changes recorded", "↕" and "Switch to AH TUI" in the native live row, and their presence where the spec keeps them.
+      negative_control: Reverting the gutter table to 1 for Claude Code fails the 202-column assertion.
+
+** M2: Usage feed in every proxy mode (LRC-AREQ1)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [ ] The recorder forwards LlmRequest records to the live view and the daemon in local-MITM mode.
+    - [ ] The remote proxy emits a usage record (no bodies) per request of a registered session, classified by role, and the device receives it through the hub's session event stream.
+    - [ ] Transcript fallback (de-duplicated by requestId), marked partial.
+    - [ ] De-duplication by provider request id; cut streams counted from message_start plus estimated output, marked estimated.
+
+*** Verification
+    - test_name: integration test with a real llm-api-proxy in remote mode in front of a recorded Anthropic stream (the proxy, recorder and hub run for real; only the upstream provider is a replay server, justified in the test header)
+      description: A two-turn session with one subagent call and one compaction delivers exactly the expected usage records, each once, to the live view.
+      status: pending
+      vacuity_guard: Asserts per-record request ids and roles, not only counts.
+      negative_control: Disabling the hub's forwarding makes the live view fall back to the transcript and mark the figures partial.
+
+** M3: True and clickable N% ctx, context breakdown overlay (LRC-AREQ3, SVSB-AREQ3)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1 M2
+   :END:
+
+*** Deliverables
+    - [ ] Occupancy from the last main-thread request (input + cache_read + cache_write + output) over the model's window; per-model windows including [1m]; reset at compaction.
+    - [ ] `N% ctx` hit zone and leader follower opening the breakdown overlay in the native view; the Agent Activity F2 sidebar shows the same data.
+
+*** Verification
+    - test_name: just test-rust-package ah-tui
+      description: Occupancy follows the last main request across subagent and auxiliary calls and drops after a compaction; clicking the segment opens the overlay.
+      status: pending
+      vacuity_guard: A fixture where summing turns would give a different percentage from the last request.
+      negative_control: Feeding a subagent request last does not change the figure.
+
+** M4: Context breakdown computed at the proxy (LRC-AREQ4)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :END:
+
+*** Deliverables
+    - [ ] The proxy holding the plaintext apportions the provider's total among the parts of the request (local tokenizer, scaled to the total) and computes cache state and cost-if-cold; only the summary leaves the proxy.
+
+*** Verification
+    - test_name: just test-rust-package llm-api-proxy
+      description: Captured Claude Code and Codex requests produce breakdowns whose parts sum to the provider total.
+      status: pending
+      vacuity_guard: Per-part expectations for system, tools, memory files and messages.
+      negative_control: A request with no tools reports a zero tools part.
+
+** M5: Session cost ledger, cost segment and popup (LRC-AREQ2, SVSB-AREQ6, Pricing parity)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2 M3
+   :END:
+
+*** Deliverables
+    - [ ] Per-request pricing with every multiplier Claude Code's pricer applies (1h vs 5m writes, long-prompt tier, inference_geo us, fast mode, web search); provider-reported dollars used verbatim.
+    - [ ] Session total and lineage total across /clear, restarts and resumes; never decreasing; `$` or `~$` segment; Claude Code's own total shown as a cross-check.
+    - [ ] Cost popup (Session-Viewer-Status-Bar.md § Cost popup): breakdown by model, role, token kind and account; the "Show real cost" checkbox switching the row's figure, persisted as tui.status-bar.cost and offered in the palette; the other figure always shown. Until M6 lands, "real" equals API-equivalent for API-key accounts and shows `~$` for subscription accounts.
+    - [ ] Spending rate (LLM-Request-Capture.md LRC-AREQ2 "Spending rate"; SVSB-AREQ10): trailing-window rate (at most 5 minutes, default 5, settable to 1; each request spread over its streaming time) in both figures, 1-minute history buckets, the `cost-rate` widget beside `cost` in every default template, and the cost popup's rate sparkline.
+
+*** Verification
+    - test_name: just test-rust-package ah-llm-cost ah-tui
+      description: A replayed session with a /clear and a resume shows one monotone total equal to the sum of its requests.
+      status: pending
+      vacuity_guard: Expected dollars computed independently in the test from the price table rows.
+      negative_control: Replaying a request twice does not change the total.
+
+** M6: Plan-cost oracle and plan-worth listing (Credentials-Management.md § Plan cost, AL-AREQ12)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2 M5
+   :END:
+
+*** Deliverables
+    - [ ] Load crates/ah-llm-cost/data/plan-capacity-priors.toml (versioned, dated rows, weights); log-normal prior per (provider, plan, model class, window) rescaled to the account's cache mix.
+    - [ ] Served API-equivalent series per (account, model class, mode) joined with window observations; Theil-Sen K with spread; precision-weighted update with states prior / blended / measured and the 90% interval; step detection; background drain excluded and counted. Real cost is available from the first request for every plan with a prior row.
+    - [ ] plan_price_usd_month per account; plan cost per request; `ah account-limits plan-worth` and the WebUI listing.
+    - [ ] Probe P10 of Credentials-Management.md run on one account for one day.
+
+*** Verification
+    - test_name: just test-rust-package ah-account-limits
+      description: Synthetic windows with known capacity and injected background drain recover K within its stated spread.
+      status: pending
+      vacuity_guard: The fixture's true K differs between model classes.
+      negative_control: With drain not excluded the fit misses K by more than the spread.
+
+** M7: Account runway and rotate-now (AL-AREQ13, SVSB-AREQ7, Operator-initiated switch)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2 M5
+   :END:
+
+*** Deliverables
+    - [ ] Fleet-wide 30-minute burn rate per account and window; runway segment (or reset) in the status row.
+    - [ ] Account popup with windows, alternates and switch price; POST /api/v1/sessions/{id}/account-switch performed by the proxy holding the credential, recorded as SessionAccountSwitched (reason operator).
+
+*** Verification
+    - test_name: integration test against a real daemon and remote proxy with two enrolled test accounts (upstream replayed)
+      description: Rotate-now moves the session's next request to the other account and the runway follows it.
+      status: pending
+      vacuity_guard: Asserts the credential the upstream replay server saw on the next request.
+      negative_control: A pinned (--account) session refuses rotate-now with a reason.
+
+** M8: macOS terminal check
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :requires: macos
+   :END:
+
+*** Deliverables
+    - [ ] The leader, its follower keys and the status-row click targets work in iTerm2, Terminal.app and Ghostty, directly and inside tmux.
+
+*** Verification
+    - test_name: manual check on m1 recorded in this file
+      description: Each terminal delivers the leader without Shift and the status row's clicks land.
+      status: pending
+      vacuity_guard: The record names the terminal versions and the byte sequence each delivered.
+      negative_control: Ctrl+Shift+6 is also accepted where a terminal reports it differently.
+
+** M9: Configurable template and contributed widgets (SVSB-AREQ8, SVSB-AREQ9)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1 M5
+   :END:
+
+*** Deliverables
+    - [ ] tui.status-bar.template, the per-view template keys and drop-order (Session-Viewer-Status-Bar.md § Configuration), validated by ah config with origins; a rejected template falls back to the view's default and says so once.
+    - [ ] Every built-in segment is a named widget the row lays out from the template; the relay notice and the leader-mode row stay outside it.
+    - [ ] Plugin Framework slot location session-viewer.status-bar: the manifest's slot location field, slot/upsert, the 4-per-second update cap, sanitizing, unhealthy plugins taking no space, and each declared action (panel popup, input command, link); protocol 1.1 and the v1 baseline re-frozen (Plugin-Framework.md § V1 Contract Freeze).
+
+*** Verification
+    - test_name: just test-rust-package ah-tui
+      description: Render tests for custom templates (order, spacer, omitted widgets, unknown name, duplicate name) and for a drop-order override at 80 and 120 columns.
+      status: pending
+      vacuity_guard: Asserts the exact rendered rows, including which widget dropped first.
+      negative_control: A template naming an unknown widget renders the default template and reports the name.
+    - test_name: plugin conformance kit, slot/upsert golden packets plus an ah-tui test with a real plugin host process running a fixture plugin
+      description: A fixture Extension's widget renders, updates, shortens, drops, and opens its panel from a click.
+      status: pending
+      vacuity_guard: The fixture's forms differ in width so shortening is observable.
+      negative_control: Killing the plugin process makes the widget take no space without disturbing the row.

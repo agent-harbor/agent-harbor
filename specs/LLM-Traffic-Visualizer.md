@@ -83,9 +83,12 @@ An `LlmRequest` with no `exchangeId` becomes an exchange of its own, with no
 bodies (`bodies: "absent"`). This covers sessions without traffic capture.
 
 The assembler is incremental: a live event updates one exchange and the
-threads, with no re-read of the history. `ah_recorder::llm_traffic`, which
-`ah agent replay --print-llm-traffic` prints, keeps its own batch
-reassembly of the same chunks ([What is left](#what-is-left)).
+threads, with no re-read of the history. The chunks themselves are joined by
+one piece of code, `ah_rest_api_contract::llm_traffic_chunks`. Both this view
+and `ah_recorder::llm_traffic`, the report that `ah agent replay
+--print-llm-traffic` prints and the halt investigator reads, use it. It sits
+beside the event types because a dependency on the visualizer would pull
+`ah-credentials` into every user of the recorder.
 
 ### Exchange summary
 
@@ -260,6 +263,11 @@ open. It would also keep the terminal view from reading a local daemon.
 
 A thread is `{ id, label, kind, lane, firstSeq, lastSeq, exchangeCount, forkFrom?, joinAt?, forkExact }`.
 
+The routes, their parameters and every response type are in the server's
+OpenAPI document (`/api/v1/openapi.json`, tag `llm-traffic`). The schemas are
+generated from the `ah-llm-traffic` model behind its `utoipa` feature, so the
+document and the wire cannot drift apart.
+
 **Live updates (SSE).** The stream opens with one `snapshot` event, which
 carries the list response with no filter: non-inference traffic is included,
 and each client filters for itself. After that, each change sends:
@@ -337,7 +345,7 @@ header links to it, labelled "LLM traffic".
     - its tool-call names;
     - its preview.
   - On the right, the selected exchange's detail.
-- **Detail.** It has four tabs:
+- **Detail.** It has five tabs:
   - **Conversation**: the parsed request and the parsed response. System
     prompt, each tool definition, each tool call, each tool result and each
     thinking block are collapsible. System prompts and tool definitions start
@@ -346,6 +354,8 @@ header links to it, labelled "LLM traffic".
   - **Request** and **Response**: the headers, then the raw body,
     pretty-printed when it is JSON.
   - **Timing**: started, responded and ended times, and the account and route.
+  - **Terminal**: the session's terminal as it was when the exchange started
+    ([Terminal at an exchange](#terminal-at-an-exchange)).
 
   A "Show in session timeline" link opens `/tasks/{id}?at=<startedAtMs>`. The
   task page focuses the first activity card at or after that time, which
@@ -406,16 +416,46 @@ a detail pane with the same collapsible sections as the WebUI.
 | `j` / `k`, `↑` / `↓` | move in the list                                                   |
 | `Enter`, `Tab`       | focus the detail pane                                              |
 | `Space`              | collapse or expand the section under the cursor in the detail pane |
-| `1` – `4`            | switch detail tabs                                                 |
+| `1` – `5`            | switch detail tabs (5 is the terminal at the exchange)             |
 | `/`                  | search                                                             |
 | `e`                  | errors only                                                        |
 | `a`                  | show non-inference traffic                                         |
 | `t`                  | cycle the thread filter                                            |
 | `f`                  | follow newest                                                      |
 | `o`                  | open this exchange's timeline moment in the WebUI                  |
+| `r`                  | in the Terminal tab: read the terminal again                       |
 | `q`                  | quit                                                               |
 
 **The tmux side-by-side button runs `ah session traffic <SESSION_ID>`.**
+
+### Terminal at an exchange
+
+What the agent printed when it made a call is the third view of a three-way
+debug, so each surface can show the terminal recording at an exchange's
+start (`startedAtMs`). It is the terminal with recorded output and resizes
+applied in replay order up to the first record later than that moment: the
+same replay as `ah agent replay --fast`, stopped early. Locally the replay is
+`ah_recorder::terminal_state_at`. The REST server's seek RPC stops at the same
+record, so a clock that stepped back mid-recording gives both the same screen.
+
+In the terminal view the tab is anchored at its newest line: `k` scrolls up
+toward older lines and `j` scrolls back down. `r` reads the terminal again,
+which helps after a failed read, or when a live session's recording had not
+caught up when it was first read.
+
+- **WebUI and the terminal view over REST:** the Terminal tab asks the
+  existing follower seek RPC, `POST /api/v1/sessions/{id}/recording/seek`,
+  with `tsNs` set to the moment and `includeGrid` set to true. The server
+  answers from the session's `recording.ahr`. A server that does not hold the
+  recording answers `404`, and the tab says so.
+- **The terminal view with `--ahr`:** the tab replays the given recording
+  locally.
+- **The command line:** `ah agent replay <recording> --fast --at <TIME>`
+  prints the terminal as it was at `TIME`. `TIME` is Unix milliseconds, as
+  the traffic views show it, or an RFC 3339 time.
+
+The grid is plain text: colors are dropped, so a terminal tab and a copy
+and paste agree.
 
 ## Redaction
 
@@ -492,18 +532,16 @@ by the tests. No real credentials are used, and no live provider is called.
   `llm-api-proxy/src/traffic_capture.rs`.
 - **Incremental AHR reads.** The no-broadcaster poll re-reads the whole
   recording when it grows.
-- **The `utoipa` OpenAPI schema** for the new response types.
-- **Deep links into the terminal recording.** Seeking `ah agent replay` to a
-  time is not implemented.
 - **One model per session on the server.** Every list, detail, search and
   export call rebuilds the session's view from its events, which re-parses and
   re-redacts every body, and each open stream keeps a view of its own. For a
   session holding hundreds of megabytes of traffic, that costs seconds of CPU
   per call. The fix is to cache one view per session, kept up to date
   incrementally.
+- **Terminal reads replay the whole recording.** Each seek over REST reads and
+  replays the session's recording from its start, and the terminal view waits
+  for the answer. On a long live session with the Terminal tab open, each new
+  exchange pauses the view briefly.
 - **Live cursors.** A live exchange's `eventCursor` counts the events the
   stream has applied, so it can differ from the event's position in a
   history read later. The timeline link uses `startedAtMs`, not the cursor.
-- **One reassembly.** `ah_recorder::llm_traffic` (the investigator's report)
-  and `ah_llm_traffic::TrafficView` each join chunks. The report should be
-  built on the view's assembler.

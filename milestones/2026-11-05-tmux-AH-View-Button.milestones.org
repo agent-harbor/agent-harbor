@@ -1,0 +1,112 @@
+#+TITLE: tmux AH View Button Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: M1 lands in dotfiles; M2 and M3 in agent-harbor, each with its failing test first.
+  :last_updated: 2026-11-05
+  :current_milestone: M1
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Operator request R6 (2026-11-05): the tmux AH View button opens exactly the session its pane runs (or refuses), paints at once and shows the session's current screen, as the agent's own pane shows it.
+  :related_specs: [[file:../specs/Terminal-Multiplexers/tmux.md][Terminal-Multiplexers/tmux.md § The AH View Button]]
+  :END:
+
+  Each milestone cites the requirements it delivers (TMUX-AREQn in
+  specs/Terminal-Multiplexers/tmux.md). The button is in the dotfiles
+  repository (bin/tmux-ah-split, stow/tmux/ah-buttons.conf); the viewer,
+  daemon and recorder are here. Every end-to-end test drives a private tmux
+  server (its own socket, TMUX unset), never the default server. Order of
+  work per milestone: failing test, change, separate review, push.
+
+* Milestones
+
+** M0: Requirements and design
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [x] TMUX-AREQ1 to TMUX-AREQ3 with design and observable checks in specs/Terminal-Multiplexers/tmux.md
+    - [x] Measurements of the delay and the garbled view on nixos-ci-bare-002, in the spec
+
+*** Verification
+    - test_name: just lint-specs
+      description: Markdown, spelling and prose lint of the specs passes
+      status: pending
+
+** M1: The button opens the pane's own session, refuses when unsure, paints at once (TMUX-AREQ1, TMUX-AREQ2 placeholder, TMUX-AREQ3 no F4) — dotfiles
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [ ] A stamp put on the pane by anything else yields to the session the pane's process tree runs
+    - [ ] An ai --ah-lite pane never takes an id from its window or tmux session; no id means a refusal naming the pane
+    - [ ] The split prints the session id, pane and server before ah starts
+    - [ ] The button opens the native view; it does not press F4
+
+*** Verification
+    All in the dotfiles repository, tests/verify_tmux_ah_split_buttons.sh
+    (private tmux socket; real ah with a fake agent for section 9).
+    - test_name: verify_tmux_ah_split_buttons 9g two sessions in one directory
+      description: two ai --ah-lite panes started in one directory are each stamped with their own session id, and each pane's view runs `ah session view` with its own id
+      status: pending
+    - test_name: verify_tmux_ah_split_buttons 9h stale id after a resume
+      description: a pane carrying a previous session's id (set by something else) opens the session that runs in it now
+      status: pending
+    - test_name: verify_tmux_ah_split_buttons 9i refuse when unsure
+      description: an ah-lite pane with no ah under it yet, in a window carrying another session's id, opens no view and shows "cannot tell which Agent Harbor session runs in pane"
+      status: pending
+    - test_name: verify_tmux_ah_split_buttons 9e env fallback; stale stamps
+      description: a foreign stamp yields to the running session; a foreign stamp on a pane with no local session stands
+      status: pending
+    - test_name: verify_tmux_ah_split_buttons 11 placeholder
+      description: with a viewer that starts 3 s late, the split shows [AH view], the session id and the pane within 0.5 s of the click
+      status: pending
+    - test_name: verify_tmux_ah_split_buttons 2 AH view click
+      description: a real pty click opens the native view and sends no F4
+      status: pending
+
+** M2: The viewer paints before the moments arrive; moments cost does not grow with the recording (TMUX-AREQ2)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [ ] ah session view opens the terminal stream and paints without waiting for GET /sessions/<id>/recording/moments
+    - [ ] The moments endpoint answers from an index (or lazily), not by scanning the recording
+
+*** Verification
+    - test_name: tmux_areq2_view_paints_before_moments
+      description: against a stub REST server that holds the moments response for 5 s, the viewer requests the terminal stream and paints its first frame before the moments response is sent
+      status: pending
+    - test_name: tmux_areq2_moments_cost_bounded
+      description: GET recording/moments on a recording of at least 4 MB answers within a fixed bound (well under 1 s on a CI host)
+      status: pending
+    - test_name: tmux_areq2_view_first_content_under_1s_private_tmux
+      description: e2e on a private tmux socket against a local daemon session with a 4 MB recording: from starting ah session view to the session's text on screen is under 1 s
+      status: pending
+
+** M3: The view shows the session's current screen (TMUX-AREQ3)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [ ] The terminal stream starts with a snapshot of the recorder's current screen (cursor, attributes, scroll region, alternate screen) at the session's size, then live bytes from that point
+    - [ ] A viewer of another size shows the snapshot in the session's grid (cropped or padded), not reflowed
+    - [ ] An idle session's view shows its screen, not a blank pane
+
+*** Verification
+    - test_name: tmux_areq3_terminal_stream_starts_with_snapshot
+      description: the daemon's terminal stream for a session whose recording holds several screens of earlier output begins with a frame equal to the recorder's current screen
+      status: pending
+    - test_name: tmux_areq3_view_matches_pane_private_tmux
+      description: e2e on a private tmux socket; a fake agent draws a known frame with absolute and relative cursor moves and goes idle; the view's text equals the agent pane's capture-pane over the session's grid, before and after a new frame
+      status: pending

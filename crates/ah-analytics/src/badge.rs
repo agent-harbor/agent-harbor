@@ -168,11 +168,17 @@ impl Derivation for GitThroughputDerivation {
                     return;
                 }
                 let repo = ascii(&e.repo_fingerprint);
-                for (field, value) in [
-                    ("code_loc", e.tracked_code_loc),
-                    ("doc_loc", e.tracked_doc_loc),
+                // A test count is written only when the sample reports one.
+                // An unknown count (`None`) writes no `field=tests` point, so
+                // a repository whose test count was never reported has no
+                // point at all, which a reader can tell from a reported 0.
+                let fields = [
+                    ("code_loc", Some(e.tracked_code_loc)),
+                    ("doc_loc", Some(e.tracked_doc_loc)),
                     ("tests", e.tracked_test_count),
-                ] {
+                ];
+                for (field, value) in fields {
+                    let Some(value) = value else { continue };
                     store.set_latest_sample(SamplePoint {
                         scope: scope.clone(),
                         metric: Metric::WorkspaceInventory,

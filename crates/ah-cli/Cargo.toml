@@ -297,6 +297,9 @@ name = "milestone_lint_deployed_version_activation_docs"
 path = "tests/milestone_lint_installed_version_activation_docs.rs"
 
 [features]
+# The attached viewer's `Ctrl+^ F4` program seam (AH_ATTACH_TUI_COMMAND), for
+# the test suite only: a production build ignores the variable.
+attach-tui-seam = []
 # All snapshot providers enabled by default. Runtime availability checks
 # determine which providers can actually be used on each platform:
 # - git: all platforms
@@ -885,3 +888,10 @@ x509-parser = "0.16"
 unexpected_cfgs = { level = "warn", check-cfg = [
   'cfg(feature, values("clap"))',
 ] }
+
+# The LU-M3 viewer tests drive `AH_ATTACH_TUI_COMMAND`, which only a build with
+# this feature reads, so they build only with it.
+[[test]]
+name = "live_upgrades_m3"
+path = "tests/live_upgrades_m3.rs"
+required-features = ["attach-tui-seam"]

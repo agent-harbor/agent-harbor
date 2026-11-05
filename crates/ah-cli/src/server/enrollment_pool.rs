@@ -868,6 +868,25 @@ impl EnrollmentPool {
         out
     }
 
+    /// Whether any enrollment in this pool keeps the per-user daemon up past
+    /// its idle timer (Auto-Daemonization.md §_Activity and idle shutdown_):
+    /// its connection loop is still running and it is not paused. A loop that
+    /// has ended for good (an identity refused with no recovery, a self-enroll
+    /// withheld by policy) leaves its handle in the map with its last state,
+    /// so the state alone cannot answer this; whether the task has finished
+    /// can.
+    pub async fn has_active_enrollment(&self) -> bool {
+        for (_, handle) in self.list().await {
+            if handle.abort.is_finished() {
+                continue;
+            }
+            if handle.current_status().await.state != RuntimeState::Paused {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Current default enrollment name. The IPC router consults this
     /// when an incoming record has no `X-AH-Enrollment` header.
     pub async fn current_default(&self) -> Option<String> {

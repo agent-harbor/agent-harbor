@@ -68,6 +68,15 @@ Build contract:
   binary is compiled. The release pipeline runs `just build-webui-csr-embed`
   before the Linux package/portable/musl builds and before the Docker build; the
   macOS/Windows Electron builds run the CSR build before compiling `ah`.
+- `git add`-ing the bundle dirties the tree, and the release-channel Nix
+  outputs refuse a dirty tree ([Local-State-Channels.md § Build
+  channels](Local-State-Channels.md#build-channels)). A release job step that
+  evaluates them therefore runs before the embed in that job. The Linux
+  packages job builds the Electron x64 app, whose bundled CLI is the
+  `*-portable-release` Nix outputs, before `just build-webui-csr-embed`. With
+  no git-tracked bundle the flake builds the CSR bundle itself and embeds that
+  (`webuiClientDir` in `nix/packages.nix`), as in the dedicated Electron x64
+  job, which has no embed step.
 - `crates/ah-rest-server/build.rs` declares `rerun-if-changed` on
   `webui/app/dist/client/`, so incremental builds re-embed a rebuilt bundle.
 - The embed is `#[allow_missing = true]` (a missing bundle does not fail
@@ -1019,9 +1028,9 @@ Quitting the app does not stop these processes. The app runs `ah webui`, which
 starts the per-user daemon (`ah server start --no-access-point-loop`, which owns
 `acp.sock`) as a detached process and then exits. By design
 ([Auto-Daemonization.md](Auto-Daemonization.md)), that daemon is shared with
-every `ah` client and exits by itself only after its idle timeout (24 h by
-default; the `daemon.idleTimeoutSecs` key that spec names is not read yet, so
-the spawned daemon always takes the `--idle-timeout` default). The app's quit
+every `ah` client and exits by itself only after its idle timeout
+(`daemon.idle-timeout-secs`, 24 h by default), and not at all while it holds an
+active fleet enrollment ("start tasks from anywhere" on and signed in). The app's quit
 handler (`stopAhWebui`) signals only the `ah webui` child it spawned, and that
 child has already exited, so quitting stops nothing. Until activation lands, a
 replacement must stop and wait for every process that runs from the bundle,
@@ -1415,36 +1424,76 @@ a mode of it**, and packaging owns only the first half.
 
 **Installed at install time, using privileges the installer already has:**
 
-| Artifact                                                      | Scope              | Shipped state                                                      |
-| ------------------------------------------------------------- | ------------------ | ------------------------------------------------------------------ |
-| `ah-fs-snapshots-daemon` (LaunchDaemon / systemd system unit) | System             | Installed; enabled where the platform requires it for sandboxing   |
-| Enrollment-daemon unit (`ah-enrollment-daemon`)               | System             | Installed **dormant** — activated by `ah enroll daemon enable`     |
-| VM-image units (`ah-bootstrap`, TTL guard)                    | System             | Image-only; see [Cloud-VM-Base-Images.md](Cloud-VM-Base-Images.md) |
-| Unified server plist (`com.agent-harbor.server`)              | System or per-user | Installed by `ah server install` for shared/production hosts       |
+| Artifact                                                      | Scope              | Shipped state                                                                                       |
+| ------------------------------------------------------------- | ------------------ | --------------------------------------------------------------------------------------------------- |
+| `ah-fs-snapshots-daemon` (LaunchDaemon / systemd system unit) | System             | Installed; enabled where the platform requires it for sandboxing                                    |
+| Enrollment-daemon unit (`ah-enrollment-daemon`)               | System             | Installed **dormant** — activated by `ah enroll daemon enable`                                      |
+| VM-image units (`ah-bootstrap`, TTL guard)                    | System             | Image-only; see [Cloud-VM-Base-Images.md](Cloud-VM-Base-Images.md)                                  |
+| Unified server plist (`com.agent-harbor.server`)              | System or per-user | Installed by `ah server install` for shared/production hosts                                        |
+| Per-user startup service (see below)                          | Per-user           | Installed **and registered to start at login**; it starts a daemon only when _run at startup_ is on |
 
 The installer pays the privilege cost **once**, at a moment the user has already
 consented to it. Nothing after install may re-open that dialog for a
 convenience feature.
 
-**Not installed by packaging — activated later, without privileges:**
+**The per-user startup service.** Installing Agent Harbor always registers the
+per-user startup service, with the same identity everywhere, so every installer
+and `ah server autostart` manage one and the same job
+(product-owner decision of 2026-11-04):
 
-| Mode                                    | What activation actually does                                                                                                                                                                                                                                      |
-| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Start at startup                        | Writes a **per-user** login registration: `~/Library/LaunchAgents/*.plist`, `$XDG_CONFIG_HOME/systemd/user/*.service`, or `HKCU\…\Run`. Writing into the user's own login items needs no elevation, which is why AH does this itself rather than in a postinstall. |
-| Accept remote tasks                     | Sets a config key and a row in `enrollments.toml`. There is no unit at all.                                                                                                                                                                                        |
-| Quick-launch shortcuts, always-on voice | Config keys read by the Tier-1 launcher.                                                                                                                                                                                                                           |
+| Platform | Registration                                                                                                                                                                      |
+| -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Linux    | `systemd --user` unit `agent-harbor-daemon.service`, `WantedBy=default.target`, `Restart=on-failure` bounded by `StartLimitIntervalSec=300`/`StartLimitBurst=5`                   |
+| macOS    | LaunchAgent labelled `com.agent-harbor.daemon`, `RunAtLoad`, restarted only after a failure (`KeepAlive = { SuccessfulExit = false; }`), at most every 300 s (`ThrottleInterval`) |
+| Windows  | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value `Agent Harbor`                                                                                                         |
+
+The service runs `ah server start --no-access-point-loop --at-startup`
+([CLI/server.md](CLI/server.md) § `ah server start`). Registering it decides
+nothing: the service reads the user's **run at startup** setting
+(`daemon.autostart`, [Configuration.md](Configuration.md)) and, when it is
+off, exits with status 0 at once, without starting a daemon or enrolling the
+machine. The user decides by turning the setting on, in onboarding, the
+settings screens, or `ah server autostart enable`, and can change it at any
+time without reinstalling. A machine that never ran onboarding has the setting
+off, so nothing starts and nothing enrolls until the user launches the app or
+an `ah` command.
+
+An installer that registers the service records who owns it in the unit's or
+LaunchAgent's environment, as `AH_STARTUP_SERVICE_MANAGER=<installer>` (the Nix
+modules use `home-manager`, `nixos` and `nix-darwin`). `ah server autostart`
+then reports the registration as managed by that installer and never rewrites
+or removes it; the installer's next activation is what updates it.
+
+| Channel                                      | Who registers the startup service                                                                                                                                                          |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Home Manager module                          | `programs.agent-harbor` (`enableDaemon`, Linux), into `~/.config/systemd/user`, taking over a unit `ah server autostart` wrote at that path (`force` on the unit and its wants link)       |
+| NixOS module                                 | `services.agent-harbor.user-daemon` (`enableService`), as a system-wide user unit                                                                                                          |
+| nix-darwin module                            | `services.agent-harbor` (`enableLaunchAgent`), into the primary user's LaunchAgents                                                                                                        |
+| deb/rpm, DMG/Homebrew, Windows installer     | The package **MUST** register it at install; until each does, the first `ah server autostart enable` or `disable` (onboarding calls one of them) registers it under the user's own profile |
+| Any other install (tarball, `cargo install`) | `ah server autostart enable` or `disable`, or onboarding, under the user's own profile                                                                                                     |
+
+**Activated later, without privileges:**
+
+| Mode                                    | What activation actually does                                                                                                                                                      |
+| --------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Run at startup                          | Sets `daemon.autostart`. The startup service is already registered; `ah server autostart enable` or `disable` registers it first where no installer did, which needs no elevation. |
+| Accept remote tasks                     | Sets a config key and a row in `enrollments.toml`. There is no unit at all.                                                                                                        |
+| Quick-launch shortcuts, always-on voice | Config keys read by the Tier-1 launcher.                                                                                                                                           |
 
 Packaging requirements that follow:
 
-- A package postinstall **MUST NOT** enable a per-user resident unit, register a
-  login item, or enroll the machine with any server. Those are user decisions
-  made in onboarding, and a package that pre-makes them removes the consent the
-  checkbox exists to obtain.
+- A package **MUST** register the per-user startup service, and **MUST NOT**
+  turn _run at startup_ on, enable a per-user unit that starts a daemon
+  unconditionally, or enroll the machine with any server.
+  Whether the daemon runs at startup and whether the machine enrolls are user
+  decisions made in onboarding or settings; a package that pre-made them would
+  remove the consent the checkbox exists to obtain.
 - A package **MUST NOT** leave a system-scope unit enabled whose activation is a
   policy choice (the enrollment daemon is the standing example: shipped, dormant,
   activated by an explicit command).
-- Uninstall **MUST** remove the per-user login registration for the uninstalling
-  user, since nothing else will.
+- Uninstall **MUST** remove the per-user startup service it registered, and the
+  one `ah server autostart` registered for the uninstalling user, since nothing
+  else will.
 
 The mode model, the defaults, and the CLI switches are specified in
 [Auto-Daemonization.md](Auto-Daemonization.md) §_Resident modes_ and

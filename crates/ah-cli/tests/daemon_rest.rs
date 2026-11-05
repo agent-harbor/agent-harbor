@@ -146,7 +146,7 @@ impl TestEnv {
 
     fn serve_args_with_rest(&self, idle_timeout: u64) -> ServeArgs {
         ServeArgs {
-            idle_timeout,
+            idle_timeout: Some(idle_timeout),
             daemon_child: false,
             pid_file: Some(self.pid_file.clone()),
             control_sock: Some(self.control_sock.clone()),
@@ -514,18 +514,20 @@ async fn local_daemon_rest_does_not_grant_wildcard_cors_to_untrusted_origins() -
     Ok(())
 }
 
-/// Regression for live review observability: REST-enabled daemons must not
-/// remove `server.pid` just because the UDS accept loop is idle. Session CLI
+/// Regression for live review observability: REST traffic is activity
+/// (Auto-Daemonization.md §_Activity and idle shutdown_). Session CLI
 /// discovery talks to REST and may be the only observer traffic while review
-/// agents are running.
+/// agents run, so a daemon polled only over REST must keep its PID file past
+/// its idle window; and once the polling stops, it idles out like any other
+/// daemon with no enrollment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(env)]
-async fn rest_enabled_daemon_stays_discoverable_past_uds_idle_timeout() {
+async fn rest_traffic_keeps_daemon_up_past_idle_window_then_it_idles_out() {
     let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new();
     let args = env.serve_args_with_rest(1);
 
-    let handle = tokio::spawn(args.run());
+    let mut handle = tokio::spawn(args.run());
 
     let pid = wait_for_pid_file_with_rest(&env.pid_file, DAEMON_READY_TIMEOUT)
         .await
@@ -535,23 +537,40 @@ async fn rest_enabled_daemon_stays_discoverable_past_uds_idle_timeout() {
         .await
         .expect("REST should be healthy before idle window elapses");
 
-    tokio::time::sleep(Duration::from_millis(1600)).await;
-
+    // Three idle windows of REST-only traffic: no IPC connection at all.
+    let polling_until = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < polling_until {
+        wait_for_rest_health(&rest, Duration::from_secs(3))
+            .await
+            .expect("REST must stay healthy while it is being polled");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     assert!(
         env.pid_file.exists(),
-        "REST-enabled daemon must keep its PID file while REST is serving"
+        "a daemon polled over REST must keep its PID file past its idle window"
     );
-    wait_for_rest_health(&rest, Duration::from_secs(3))
-        .await
-        .expect("REST should remain healthy after the UDS idle window");
     assert!(
         !handle.is_finished(),
-        "REST-enabled daemon should not exit on UDS idle timeout"
+        "a daemon polled over REST must not idle out"
     );
 
-    handle.abort();
-    let _ = handle.await;
-    let _ = std::fs::remove_file(&env.pid_file);
+    // The polling stops: the daemon idles out and removes its PID file.
+    let stopped_polling = Instant::now();
+    let result = tokio::time::timeout(Duration::from_secs(30), &mut handle)
+        .await
+        .expect("the daemon must idle out once REST traffic stops")
+        .expect("join the daemon task");
+    result.expect("an idle shutdown is a clean exit");
+    assert!(
+        stopped_polling.elapsed() >= Duration::from_millis(700),
+        "the idle window restarts with the last request; the daemon exited {:?} after it",
+        stopped_polling.elapsed()
+    );
+    assert!(
+        !env.pid_file.exists(),
+        "an idle shutdown removes the PID file"
+    );
+
     let _ = std::fs::remove_file(&env.control_sock);
     let _ = std::fs::remove_file(&env.webui_pid_file);
 }
@@ -751,7 +770,7 @@ async fn discovery_returns_rest_endpoint_after_cold_spawn() {
         Box::pin(async move {
             counter.fetch_add(1, Ordering::SeqCst);
             ServeArgs {
-                idle_timeout: 60,
+                idle_timeout: Some(60),
                 daemon_child: false,
                 pid_file: Some(pid_file),
                 control_sock: Some(control_sock),
@@ -1390,7 +1409,7 @@ async fn session_list_reconciles_persisted_running_sessions_on_daemon_startup() 
     let stale_session_id = "persisted-stale-running-session";
     seed_running_session_row(&env, stale_session_id).await?;
 
-    let handle = tokio::spawn(env.serve_args_with_rest(30).run());
+    let handle = tokio::spawn(env.serve_args_with_rest(120).run());
     let pid = wait_for_pid_file_with_rest(&env.pid_file, DAEMON_READY_TIMEOUT)
         .await
         .context("daemon should advertise REST endpoint")?;
@@ -1483,7 +1502,7 @@ async fn session_list_reconciles_disconnected_recorder_status() -> Result<()> {
     let task_manager_sock = socket_dir.path().join("task-manager.sock");
     let webui_pid_file = ah_home.join("webui.pid");
 
-    let mut args = env.serve_args_with_rest(30);
+    let mut args = env.serve_args_with_rest(120);
     args.pid_file = Some(pid_file.clone());
     args.control_sock = Some(control_sock.clone());
     args.webui_pid_file = Some(webui_pid_file.clone());
@@ -1603,7 +1622,7 @@ async fn session_list_reconciles_running_recordings_after_daemon_restart() -> Re
     let task_manager_sock = socket_dir.path().join("task-manager.sock");
     let webui_pid_file = ah_home.join("webui.pid");
 
-    let mut args = env.serve_args_with_rest(30);
+    let mut args = env.serve_args_with_rest(120);
     args.pid_file = Some(pid_file.clone());
     args.control_sock = Some(control_sock.clone());
     args.webui_pid_file = Some(webui_pid_file.clone());
@@ -1657,7 +1676,7 @@ async fn session_list_reconciles_running_recordings_after_daemon_restart() -> Re
     let _ = std::fs::remove_file(&control_sock);
     let _ = std::fs::remove_file(&task_manager_sock);
 
-    let mut restarted_args = env.serve_args_with_rest(30);
+    let mut restarted_args = env.serve_args_with_rest(120);
     restarted_args.pid_file = Some(pid_file.clone());
     restarted_args.control_sock = Some(control_sock.clone());
     restarted_args.webui_pid_file = Some(webui_pid_file.clone());
@@ -1928,7 +1947,7 @@ async fn agent_record_terminal_reaches_daemon_pty_stream_live_and_after_restart(
     let task_manager_sock = socket_dir.path().join("task-manager.sock");
     let webui_pid_file = ah_home.join("webui.pid");
     let serve_args = || {
-        let mut args = env.serve_args_with_rest(30);
+        let mut args = env.serve_args_with_rest(120);
         args.pid_file = Some(pid_file.clone());
         args.control_sock = Some(control_sock.clone());
         args.webui_pid_file = Some(webui_pid_file.clone());

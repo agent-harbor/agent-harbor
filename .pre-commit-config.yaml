@@ -395,6 +395,19 @@ repos:
         files: ^scripts/(?:(?:check|test_check)_cache_substitution\.py|fixtures/cache-substitution/.*\.json)$
         pass_filenames: false
 
+      - id: verify-app-icon
+        name: verify the app-icon master and its Dock-size contrast
+        # scripts/app_icon/ is the master every app-icon asset is generated
+        # from, and measures the icon's contrast at Dock size (operator
+        # request R29, milestones/App-Icon-Dock-Legibility.milestones.org).
+        # A change to the renderer, the master, a generated asset or the
+        # palette in the spec (BSG-AREQ1/2) runs its tests, so a hand-edited
+        # icon or a legibility regression is caught when it is made.
+        entry: python3 -m unittest scripts/app_icon/test_app_icon.py
+        language: system
+        files: ^(?:scripts/app_icon/.*|scripts/generate-electron-icons\.sh|specs/Brand-Style-Guide\.md|electron-app/assets/(?:icon\.(?:svg|png|icns|ico)|icons/.*\.png)|assets/(?:icon\.(?:png|icns|ico)|favicon\.ico)|webui/app/public/favicon\.ico|webui/app/src/assets/agent-harbor-icon\.png|apps/(?:agent-harbor\.com|docs\.agent-harbor\.com)/app/favicon\.ico)$
+        pass_filenames: false
+
       - id: verify-macos-app-assembly
         name: verify the Nix macOS app assembly scripts
         # The `agent-harbor-macos-app` flake output (nix/macos-app.nix) runs

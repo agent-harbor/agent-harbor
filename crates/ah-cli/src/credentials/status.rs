@@ -1778,6 +1778,64 @@ impl DaemonConnection {
     }
 }
 
+/// Refresh, through the running local daemon, the accounts `account_ids`
+/// (`<agent>:<name>`) before a launch chooses among them
+/// (`specs/Credentials-Management.md` § Accounts known to be at a limit,
+/// "Stale readings are refreshed first"). Everything ends by `timeout`; no
+/// daemon is started for it. Returns, per account the daemon lists, a short
+/// outcome (`refreshed`, `still running`, or why not) for the launch's
+/// account notice and log. An unreachable daemon refreshes nothing and is
+/// an empty answer: the launch then chooses on the readings it has.
+pub async fn refresh_before_selection(
+    account_ids: &[String],
+    timeout: Duration,
+) -> Vec<(String, String)> {
+    if account_ids.is_empty() {
+        return Vec::new();
+    }
+    // Everything, the connection and the listing included, ends by
+    // `deadline`; the refreshes get what is left, less a moment for their
+    // outcomes to be reported.
+    let deadline = tokio::time::Instant::now() + timeout;
+    let attempt = async {
+        let connection =
+            DaemonConnection::connect_running().await.map_err(|error| match error {
+                ConnectError::Unreachable(error) | ConnectError::Refused(error) => error,
+            })?;
+        let mut list = connection.list_local(&AccountLimitsQuery::default()).await?;
+        list.accounts.retain(|account| account_ids.contains(&account.account_id));
+        if list.accounts.is_empty() {
+            return Ok::<_, anyhow::Error>(Vec::new());
+        }
+        let left = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .saturating_sub(Duration::from_millis(250));
+        let outcomes = refresh_accounts(&connection, &list, left).await?;
+        Ok(outcomes
+            .into_iter()
+            .map(|(id, result)| {
+                let outcome = match result {
+                    RefreshResult::Ended { outcome, .. } => outcome,
+                    RefreshResult::StillRunning => "still running".to_string(),
+                    RefreshResult::Failed(error) => format!("failed: {error}"),
+                };
+                (id, outcome)
+            })
+            .collect())
+    };
+    match tokio::time::timeout_at(deadline, attempt).await {
+        Ok(Ok(outcomes)) => outcomes,
+        Ok(Err(error)) => {
+            tracing::debug!(error = %format!("{error:#}"), "no refresh before account selection");
+            Vec::new()
+        }
+        Err(_) => {
+            tracing::debug!("the refresh before account selection ran out of time");
+            Vec::new()
+        }
+    }
+}
+
 /// Refresh every account of `list` through the daemon and wait (at most
 /// `timeout`) for each one's `refresh_finished`. The event stream is opened
 /// before the first POST, so no event can be missed. Everything, the POSTs
@@ -2727,15 +2785,24 @@ struct AccountCells {
 }
 
 impl AccountCells {
-    /// The cells of `account` at `now_ms`.
+    /// The cells of `account` at `now_ms`, clock times in the local zone.
     fn of(account: &AccountLimits, now_ms: i64) -> Self {
+        Self::of_in(account, now_ms, &friendly_local_clock)
+    }
+
+    /// The cells of `account` at `now_ms`, the 5H and WEEKLY cells' clock
+    /// times (a rolled-over window's reset, milestone AL51) formatted by
+    /// `clock` (`(at_ms, now_ms)`), so a test can fix the time zone.
+    fn of_in(account: &AccountLimits, now_ms: i64, clock: &dyn Fn(i64, i64) -> String) -> Self {
         let summary = credential_summary(account);
         let common = |kind: &str| {
             if awaits_first_observation(account) {
                 return NO_DATA_CELL.to_string();
             }
-            dense::account_wide(account, kind)
-                .map_or_else(|| "-".to_string(), |window| window_cell(window, now_ms))
+            dense::account_wide(account, kind).map_or_else(
+                || "-".to_string(),
+                |window| window_cell_in(window, now_ms, clock),
+            )
         };
         // Milestone AL48: an account with no 5-hour limit reads `no 5h cap`
         // in 5H, never its superseded window's share or reset.
@@ -2808,17 +2875,27 @@ fn account_cell(account: &AccountLimits) -> String {
     }
 }
 
-/// A window as `72% ↺1h12m`, or `reset 14:05 (not observed since)` when it
-/// rolled over.
+/// A window as `72% ↺1h12m`, or `reset at 14:05` when it rolled over
+/// ([`window_cell_in`]), clock times in the local zone.
 fn window_cell(window: &AccountLimitWindow, now_ms: i64) -> String {
+    window_cell_in(window, now_ms, &friendly_local_clock)
+}
+
+/// A window as `72% ↺1h12m`; a window whose reset passed since it was last
+/// read (the server said so, or the reset passed at `now_ms`) as its reset
+/// time only, `reset at 14:05` in `clock`'s words ([`dense::rolled_over_cell`];
+/// milestone AL51, Open Question 23 Option B): no share, not the presumed
+/// `0%`. `--json` still serves the window's presumed 0 and `unknown`.
+fn window_cell_in(
+    window: &AccountLimitWindow,
+    now_ms: i64,
+    clock: &dyn Fn(i64, i64) -> String,
+) -> String {
     if is_reset_credits_row(window) {
         return banked_count_cell(window);
     }
-    if window.freshness == "rolled_over" {
-        return match window.reset_at_ms {
-            Some(reset) => format!("reset {} (not observed since)", local_clock(reset, now_ms)),
-            None => "reset (not observed since)".to_string(),
-        };
+    if dense::rolled_over(window, now_ms) {
+        return dense::rolled_over_cell(window.reset_at_ms, now_ms, clock);
     }
     if window.window_kind == "credits" {
         return credits_cell(window);
@@ -2865,7 +2942,7 @@ fn other_cell(account: &AccountLimits, now_ms: i64) -> String {
                 .iter()
                 // A credits balance is not a share of a limit (`credits_cell`).
                 .filter(|window| {
-                    window.freshness != "rolled_over" && window.window_kind != "credits"
+                    !dense::rolled_over(window, now_ms) && window.window_kind != "credits"
                 })
                 .filter_map(|window| window.used_percent)
                 .fold(None, |peak: Option<f64>, percent| {
@@ -3533,6 +3610,11 @@ fn render_account_details(
             let banked = is_reset_credits_row(window).then(|| banked_resets(account)).flatten();
             let cell = match &banked {
                 Some(banked) => reset_phrase(banked, &account.limit_provider, now_ms),
+                // Milestone AL51: the reset with no share, in the WebUI
+                // detail's words.
+                None if !is_reset_credits_row(window) && dense::rolled_over(window, now_ms) => {
+                    dense::rolled_over_detail(window.reset_at_ms, now_ms, &friendly_local_clock)
+                }
                 None => window_cell(window, now_ms),
             };
             let name = if is_reset_credits_row(window) {
@@ -3656,6 +3738,13 @@ fn implausible_expiry(role: &str, at_ms: i64, now_ms: i64) -> bool {
 
 /// `at` as a local wall-clock time: `14:05` on the day of `now_ms`, else
 /// `Oct 19 14:05`.
+/// `at_ms` as a friendly local clock time (AL44's forms,
+/// [`dense::friendly_clock`]): `14:05`, `Thu 15:00`, `Oct 31, 09:30`. The
+/// form every surface gives a rolled-over window's reset (milestone AL51).
+pub(super) fn friendly_local_clock(at_ms: i64, now_ms: i64) -> String {
+    dense::friendly_clock(at_ms, now_ms, &chrono::Local)
+}
+
 pub(super) fn local_clock(at_ms: i64, now_ms: i64) -> String {
     use chrono::TimeZone as _;
     let (Some(at), Some(now)) = (
@@ -4144,16 +4233,65 @@ mod tests {
         );
     }
 
+    /// AL51 (Open Question 23, Option B): a rolled-over 5-hour window's cell
+    /// is its reset time only, `reset at 14:05` (here in UTC+7: the reset
+    /// at 07:05 UTC), with no `0%`; the account is still available now; the
+    /// detail names the reset with no share; and `--json` still serves the
+    /// window's presumed 0 and `unknown`.
     #[test]
     #[serial_test::parallel(env)]
-    fn a_rolled_over_window_says_it_was_not_observed_since() {
+    fn test_al51_credentials_status_prints_a_rolled_over_window_as_its_reset_time() {
+        // NOW is 2027-01-15T08:00Z; the window reset at 07:05Z, read at 06:00Z.
         let mut rolled = window("rolling_5h", "", "rolled_over");
-        rolled.reset_at_ms = Some(NOW - 10 * MINUTE);
+        rolled.reset_at_ms = Some(NOW - 55 * MINUTE);
+        rolled.observed_at_ms = NOW - 2 * HOUR;
         rolled.used_percent = Some(0.0);
         rolled.status = "unknown".into();
-        let cell = window_cell(&rolled, NOW);
-        assert!(cell.starts_with("reset "), "{cell}");
-        assert!(cell.ends_with(" (not observed since)"), "{cell}");
+        let mut weekly = window("weekly", "", "fresh");
+        weekly.used_percent = Some(41.0);
+        weekly.reset_at_ms = Some(NOW + 3 * DAY);
+        let account = account(vec![rolled.clone(), weekly]);
+        let zone = chrono::FixedOffset::east_opt(7 * 3600).expect("UTC+7");
+        let clock = |at: i64, now: i64| dense::friendly_clock(at, now, &zone);
+        let cells = AccountCells::of_in(&account, NOW, &clock);
+        assert_eq!(cells.five_hour, "reset at 14:05");
+        assert!(!cells.five_hour.contains('%'), "{}", cells.five_hour);
+        assert_eq!(cells.weekly, "41% ↺3d");
+        assert_eq!(
+            cells.available, "now",
+            "the presumed reset is still available"
+        );
+        // The same window served fresh before its reset rolls over here.
+        let mut served_fresh = rolled.clone();
+        served_fresh.freshness = "fresh".into();
+        served_fresh.used_percent = Some(85.0);
+        served_fresh.status = "warning".into();
+        assert_eq!(window_cell_in(&served_fresh, NOW, &clock), "reset at 14:05");
+        assert_eq!(window_cell_in(&served_fresh, NOW - HOUR, &clock), "85% ↺5m");
+        // The table and the detail in the local zone: no share, no `0%`.
+        let list = AccountLimitsList {
+            now_ms: NOW,
+            accounts: vec![account.clone()],
+            sync_status: None,
+            view: None,
+        };
+        let table = render_table(&list, false);
+        let row = table.lines().find(|line| line.contains("claude:work-a")).expect("the row");
+        assert!(row.contains("reset at "), "{row}");
+        assert!(!row.contains("0%"), "{row}");
+        let detail = render_details(&list, &HeldCells::default(), false);
+        let line = detail
+            .lines()
+            .find(|line| line.trim_start().starts_with("5h"))
+            .expect("the 5h line");
+        assert!(line.contains(" — not observed since"), "{line}");
+        assert!(!line.contains('%'), "{line}");
+        // --json: the REST list shape, unchanged.
+        let json = serde_json::to_value(&list).expect("json");
+        let served = &json["accounts"][0]["windows"][0];
+        assert_eq!(served["used_percent"], serde_json::json!(0.0));
+        assert_eq!(served["status"], "unknown");
+        assert_eq!(served["freshness"], "rolled_over");
     }
 
     #[test]

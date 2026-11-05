@@ -251,8 +251,10 @@ pub fn session_event_to_notification(
             evt.state.as_str()
         )),
         ApiSessionEvent::SessionRepoInventorySample(evt) => agent_chunk(&format!(
-            "[repository inventory] {} code lines, {} doc lines, {} tests",
-            evt.tracked_code_loc, evt.tracked_doc_loc, evt.tracked_test_count
+            "[repository inventory] {} code lines, {} doc lines, {}",
+            evt.tracked_code_loc,
+            evt.tracked_doc_loc,
+            evt.test_count_label()
         )),
         ApiSessionEvent::SessionDeepResearchCompleted(evt) => agent_chunk(&format!(
             "[deep research completed] {}",

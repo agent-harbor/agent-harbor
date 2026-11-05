@@ -1419,7 +1419,12 @@ while it relays the session, and the session's `recording.ahr`. They are
 joined by PTY byte offset: whatever lies in front of the in-memory backlog (all
 of it after a server restart, or what the in-memory cap evicted) is replayed
 from the recording, and every byte is sent once, in order, whichever source it
-came from. The recording is read incrementally, never loaded whole.
+came from. The recording is read incrementally, never loaded whole. The
+server looks for `<id>/recording.ahr` in its own recordings directory
+(`--recordings-dir`: its sessions' `events.ahr` and executors' uploads) and
+then where the sessions it launches write it (`AH_HOME/recordings`, else the
+platform state directory). The two are resolved separately and differ by
+default on a daemon without `AH_HOME` (Linux and Windows).
 
 For an ended session the recording is the whole stream, and the stream closes
 after it instead of waiting for live output that cannot come. A live stream
@@ -1478,7 +1483,8 @@ paste, mouse protocol and encoding, focus reporting). The model is fed from
 PTY offset 0; when the server joined the stream late (it restarted, or the
 recorder skipped bytes) it is rebuilt for the attach from `recording.ahr` up
 to the in-memory backlog's floor, then the backlog. When neither is possible
-the retained frames are sent, as before. The builder is
+the retained frames are sent, as before, and the server logs a warning when
+they start mid-stream. The builder is
 `ah_recorder::screen_snapshot`, shared by every serving side; what it does not
 restore is listed in WebUI-PRD.md ("Snapshot on attach"). A snapshot's JSON
 `pty` frame carries `"snapshot": true` and, when known, the PTY `offset` it
@@ -1555,6 +1561,16 @@ the machine and its last-seen time).
 
 - `POST /api/v1/sessions/{id}/pause`
 - `POST /api/v1/sessions/{id}/resume`
+
+#### Switch Session Account
+
+`[status:proposed]` (2026-11-04).
+
+- `POST /api/v1/sessions/{id}/account-switch` with `{ "target_account"?: string }`
+  → `200 { "previous_account", "account" }`. Switches the session's LLM
+  account now; `409 { "reason": "pinned" | "no_alternate" | "target_not_permitted" }`.
+  Semantics in
+  [Remote-LLM-Proxy-Account-Selection.md § Operator-initiated switch](../Remote-LLM-Proxy-Account-Selection.md#operator-initiated-switch).
 
 #### Update Session
 
@@ -1728,6 +1744,71 @@ data: {"sessionId":"01HVZ6K9T1N8S6M3V3Q3F0X5B7","cacheWarmth":{"state":"cold","d
 The frame has no `id`: the estimate is derived state, not a timeline event, so
 it is not replayed after a reconnect (read the session for the current one), and
 a client that decodes only `session` frames skips it.
+
+#### Inbox
+
+- `GET /api/v1/inbox`
+
+Every item waiting for the operator, in the next-item selector's order
+([Inbox-Prioritization.md](../Inbox-Prioritization.md#next-item-selector)), so
+the WebUI, the TUI and the CLI render one order instead of computing their own.
+The sessions are scoped as on `GET /api/v1/sessions`, including its `org_id`
+and `project_id` query filters.
+
+```json
+{
+  "items": [
+    {
+      "id": "01HVZ6K9T1N8S6M3V3Q3F0X5B7@1793826000000",
+      "kind": "ended_turn",
+      "session": {
+        "id": "01HVZ6K9T1N8S6M3V3Q3F0X5B7",
+        "title": "Rework the vault unsealing",
+        "host": "nixos-ci-bare-002",
+        "agent": "Claude",
+        "status": "running",
+        "label": "Rework the vault unsealing (nixos-ci-bare-002)"
+      },
+      "priority": "normal",
+      "effectivePriority": "high",
+      "boost": {
+        "reason": "recent",
+        "reasons": ["cache_warm", "recent"],
+        "deadline": "2026-11-04T21:10:00Z"
+      },
+      "position": 1,
+      "explanation": "Normal priority, raised · cache warm, 4:40 left · stopped just now",
+      "enteredAt": "2026-11-04T21:00:00Z",
+      "cacheWarmth": { "state": "warm", "deadline": "2026-11-04T21:04:40Z", "...": "..." }
+    }
+  ],
+  "generatedAt": "2026-11-04T21:00:15Z",
+  "nextChangeAt": "2026-11-04T21:03:40Z"
+}
+```
+
+- `kind` is `blocked_question`, `ended_turn`, `permission_gate`,
+  `login_request` or `async_feedback`. A blocked question carries its text as
+  `question`.
+- `session.label` is how every client names the session: its `title` (the
+  description, else the first line of the prompt, never a placeholder such as
+  "Unknown task") with the `host`, or, when the server knows no title, the
+  agent, the host and the first segment of the id
+  (`Claude Code on gpu-server-001 · 420a67fa`). How long the item has waited
+  is its `explanation`.
+- `id` is the session and the start of its wait: it stays the same while the
+  item waits and differs for the session's next wait.
+- `boost` is present only while the item is boosted. `reasons` lists every
+  reason that applies (`cache_warm`, `recent`). `deadline` is when the boost
+  ends, the later end when both apply, and `reason` is the reason it belongs
+  to. A cache boost on local inference has no deadline.
+- `enteredAt` is when the agent stopped, or when the feedback was requested.
+- `cacheWarmth` is the session's estimate as on the session list; the stake
+  that ranks the items is never part of the response.
+- `nextChangeAt` is the next instant the order or an explanation changes on
+  its own: a boost ends, or a cache starts expiring or goes cold. A client
+  fetches again then (and the WebUI when its session list changes) instead of
+  polling.
 
 #### Send Prompt to Existing Session
 
@@ -5041,6 +5122,24 @@ The endpoints require a `StartingPointProvider` to be configured on the server; 
 
   Response `400 Bad Request` if the id is not found. Response `501 Not Implemented` without a provider.
 
+- `GET /api/v1/starting-points/branch-maintenance/status` — in-flight and
+  last-result status of [tracked branch maintenance](../Session-Starting-Points.md#tracked-branch-maintenance).
+
+  Response `200 OK`:
+
+  ```json
+  { "configuredTrackedRefs": [], "statuses": [], "count": 0 }
+  ```
+
+  `configuredTrackedRefs` are the server's `starting-point.tracked-refs`;
+  `statuses` holds one entry per maintained `(project, ref, environment)` that
+  has been refreshed. A server that tracks no refs, or runs no maintenance
+  service, is in the ordinary unconfigured state and answers `200` with all
+  three empty, never an error: the WebUI reads this on every task-details load
+  and shows no maintenance badge for it. The refresh triggers
+  (`POST .../branch-maintenance/refresh` and `.../webhook`) are different: they
+  ask for work, and on a server with no tracked refs they answer `400`.
+
 #### Workspaces
 
 The workspace catalog ([Workspace Repositories → Identity](../Workspace-Repositories.md#identity)). Each workspace has a `ws_<ULID>` identity (`id`), a name unique within its owning team, exactly one owning team (`teamId`; absent for an organization-level workspace, which is what every workspace of a local, single-user server is), and an enrollment (`state`: `none` | `provisional` | `enrolled` | `unenrolled`, the accepted `source` and `revision`, who enrolled and revoked it, and when). The caller's team is its active team, re-verified against live membership; a request without one addresses organization-level workspaces and needs an organization owner or operator. Another team's workspace answers `404`.
@@ -5052,6 +5151,7 @@ The workspace catalog ([Workspace Repositories → Identity](../Workspace-Reposi
 - `DELETE /api/v1/workspaces/{id}/enrollment` → Revoke the enrollment; the workspace, its accepted source and revision (as history), and every task and session that references it remain. Needs `AdministerWorkspaces`. A workspace that is not enrolled is `409`.
 - `DELETE /api/v1/workspaces/{id}` → `200` with the deleted `Workspace` as it was. Removes the catalog row; needs `AdministerWorkspaces` (`403` otherwise); another team's workspace is `404`. Every task and session that referenced the workspace keeps its row and names the workspace by identity (`workspace_uid`; a session's integer `workspace_id` reference is released). Once the deletion has committed, the server emits a **workspace-deleted event** (`WorkspaceEvent::Deleted { org_id, team_id, workspace_id }`) to its in-process subscribers, so server state keyed by the workspace (EP5's owned schedules) is retired. The event is best-effort — a subscriber that lags, or another replica, misses it — so such state is also reconciled against the catalog periodically. The integer id is never issued again.
 - `GET /api/v1/workspaces/{id}/configuration` → `WorkspaceConfiguration { workspace, fragments: [{ fragmentName, document, enforced }] }`: a workspace of the caller's team and its DB workspace configuration layer, keyed by its identity. `ah` merges the fragments at the DB workspace scope when this server is the one the invoking user named, and records the `workspace` entry as this machine's enrollment record ([Workspaces → Where enrollment state lives](../Workspaces.md#where-enrollment-state-lives)). Any team member; another team's workspace is `404`.
+- `GET /api/v1/workspaces/{id}/org-chart` → `WorkspaceOrgChartResponse { workspaceId, orgName?, templateName?, templateTitle?, autonomyMode, questionAutomation, roles, people, escalationChains, oracles, heartbeats, circuitBreaker, liveSources }`: the workspace's organizational topology, persistent agents, recurring heartbeats and spend circuit-breaker, a deterministic projection of its resolved database configuration (org, team and workspace layers) joined with the scheduler's state for the declared schedules ([Workspace Templates → REST API Contract](../Workspace-Templates.md#rest-api-contract-get-apiv1workspacesidorg-chart)). Any team member; another team's workspace is `404`; a resolved configuration that does not validate (a dangling role, an unknown mode, a schedule without a `cron`) is `422`. A workspace with no live state still answers its structure and declared cadences; `liveSources` says which of `scheduledTasks`, `oracleSessions` and `spendLedger` were consulted, and the matching `live` and spend fields are omitted, never zero-filled, when one was not.
 - `POST /api/v1/workspaces/prepare` → Prepare a writable workspace on this REST server's executor side. The request/response bodies reuse `ah_core::workspace_prep` (`repoPath`, `startingPoint`, `workingCopyMode`, optional `fsSnapshots`, optional `taskId`) and return a prepared workspace with a remote host handle.
 - `POST /api/v1/workspaces/cleanup` → Clean up a workspace prepared by the REST endpoint using its cleanup token and execution path.
 
@@ -5403,6 +5503,62 @@ by an admin removal), surfaced here from the merged configuration.
     are selectable per-task and per-role; a `[[ui_plugins]]`-only Extension
     (`affectsSessions: false`) resolves per-`(tenant, workspace)` and is
     always-on for that workspace's surfaces.
+
+  _Implementation status (2026-11-05):_ the unfiltered listing above is **not
+  implemented yet**. Only the category-filtered form below is served; the
+  Extension store is currently exposed through `GET /api/v1/extras`.
+
+- `GET /api/v1/extensions?category=workspace-template` → the installed and
+  built-in Workspace Templates ([Workspace Templates](../Workspace-Templates.md)),
+  for the WebUI New Workspace template picker. Any authenticated caller.
+  Response `200 OK`, `WorkspaceTemplateCatalogResponse`:
+
+  ```json
+  {
+    "extensions": [
+      {
+        "name": "solo-full-company",
+        "title": "Solo Full-Company Operating System",
+        "version": "1.0.0",
+        "description": "One human owning Engineering, Marketing, Finance, and Legal through async textual artifacts.",
+        "categories": ["workspace-template"],
+        "source": "built-in",
+        "autonomyMode": "department-owner",
+        "enabledPractices": ["spec-driven-development", "workspace-coordinator"],
+        "recommendedConnectors": ["stripe-finance"],
+        "options": [
+          { "key": "monthly_spend_cap_usd", "type": "int", "default": "2500", "required": false }
+        ],
+        "directories": [{ "path": "specs", "hasReadme": true }],
+        "roles": [
+          {
+            "id": "finance_lead",
+            "grants": ["spend.approve"],
+            "monthlySpendUsd": "${options.monthly_spend_cap_usd}"
+          }
+        ],
+        "escalation": [{ "category": "spend.approve", "roles": ["finance_lead", "founder_owner"] }],
+        "schedules": [
+          {
+            "id": "daily-cross-department-briefing",
+            "cron": "${options.daily_briefing_cron}",
+            "target": "@coordinator"
+          }
+        ],
+        "triggers": []
+      }
+    ],
+    "problems": []
+  }
+  ```
+
+  The entries are the same Extensions `ah workspace templates list` reports
+  (an installed Extension shadows a built-in of its name). Manifest strings are
+  returned as written: a `${options.<key>}` reference is not substituted, so a
+  client can preview an override. `problems` has one line per Extension whose
+  manifest could not be read; it is never silently dropped. A missing
+  `category`, or any category other than `workspace-template`, is `400`. The
+  endpoint reads; it applies nothing.
 
 - `GET /api/v1/extensions/{name}` → the Extension's full manifest projection: `title`,
   `readme`, `skills`, `mcpServers`, `plugins`, `uiPlugins`, required

@@ -553,6 +553,12 @@ async fn resolve_session_set(
     // The `--with` reference list (bare `name[@version]`; the per-task option
     // overrides ride the materialization option map, not the set resolver).
     let with_refs: Vec<String> = request.with.iter().map(|entry| entry.reference()).collect();
+    // A requested SaaS connector or department preset also brings its
+    // transitive `depends_on` Extensions, and an unknown name fails closed
+    // listing the known ones: the same expansion the CLI launch applies
+    // (`specs/Department-SaaS-Connectors.md` "`--with` Selection").
+    let with_refs = ah_extras::expand_connector_selection_in(&with_refs, store)
+        .map_err(|error| anyhow!("refusing to materialize: {error}"))?;
 
     // EX9 NON-BLOCKING pre-resolve. `resolve_enablement`'s paid-SKU clamp calls
     // `EntitlementSource::is_entitled` SYNCHRONOUSLY, and the production server

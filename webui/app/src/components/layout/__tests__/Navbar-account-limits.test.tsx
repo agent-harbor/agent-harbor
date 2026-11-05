@@ -2,12 +2,10 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The top bar's "Account limits" entry (Account-Limits-Dashboard AL46): the
- * tasks view's Navbar links to /portal/account-limits, and following the link
- * shows that route. The entry is the nav registry's pinned portal link
- * (`getHomePinnedPortalNavItems`, in the "Portal" group beside the AL47
- * "Portal pages" menu), under the default local capabilities the app has
- * without a platform server.
+ * The "Account limits" entry (Account-Limits-Dashboard AL46, as moved by
+ * specs/WebUI-Task-Details-Page.md TDP-AREQ6): it no longer takes room in the
+ * top bar; it is an entry of the hamburger menu that links to
+ * /portal/account-limits, and following it shows that route.
  *
  * Unlike `Navbar.test.tsx`, which replaces the router, this file renders the
  * real Navbar inside the real `MemoryRouter`, so the click is routed as in
@@ -17,7 +15,7 @@
  */
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen } from '@solidjs/testing-library';
+import { cleanup, fireEvent, render, screen, within } from '@solidjs/testing-library';
 import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
 
 import { BreadcrumbProvider } from '../../../contexts/BreadcrumbContext';
@@ -45,31 +43,35 @@ function renderAt(path: string) {
   return history;
 }
 
-describe('Navbar Account limits entry (AL46)', () => {
+const openMenu = () => {
+  fireEvent.click(screen.getByRole('button', { name: 'Menu' }));
+  return screen.getByTestId('nav-hamburger-menu-panel');
+};
+
+describe('Account limits menu entry (AL46, TDP-AREQ6)', () => {
   afterEach(() => {
     cleanup();
   });
 
-  it('is a named link in the primary navigation to the account limits page', () => {
+  it('is not in the top bar and is a named link in the opened menu', () => {
     renderAt('/');
-    const nav = screen.getByRole('navigation', { name: 'Primary' });
-    const portal = screen.getByRole('group', { name: 'Portal' });
-    const link = screen.getByRole('link', { name: 'Account limits' });
-    expect(nav.contains(portal)).toBe(true);
-    expect(portal.contains(link)).toBe(true);
+    expect(
+      within(screen.getByRole('banner')).queryByRole('link', { name: 'Account limits' }),
+    ).toBeNull();
+    const link = within(openMenu()).getByRole('link', { name: 'Account limits' });
     expect(link.getAttribute('href')).toBe('/portal/account-limits');
-    expect(link.getAttribute('data-testid')).toBe('nav-portal-account-limits');
+    expect(link.getAttribute('data-testid')).toBe('nav-menu-portal/account-limits');
     expect(link.getAttribute('aria-current')).toBeNull();
   });
 
-  it('opens the account limits page when followed', async () => {
+  it('opens the account limits page when followed, and marks it current', async () => {
     const history = renderAt('/');
     expect(screen.getByTestId('route-marker').textContent).toBe('tasks');
-    fireEvent.click(screen.getByRole('link', { name: 'Account limits' }));
+    fireEvent.click(within(openMenu()).getByRole('link', { name: 'Account limits' }));
     expect(await screen.findByText('account-limits')).toBeTruthy();
     expect(history.get()).toBe('/portal/account-limits');
-    expect(screen.getByRole('link', { name: 'Account limits' }).getAttribute('aria-current')).toBe(
-      'page',
-    );
+    expect(
+      within(openMenu()).getByRole('link', { name: 'Account limits' }).getAttribute('aria-current'),
+    ).toBe('page');
   });
 });

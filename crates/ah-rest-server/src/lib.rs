@@ -82,6 +82,7 @@ pub mod hosted_task_state_sync;
 pub mod hosted_workspace;
 pub mod inbound_email;
 pub mod inbound_messages;
+pub mod inbox;
 pub mod irc_inbound;
 /// Stops and cancels that reach a session while its launch is in progress.
 pub mod launch_fence;
@@ -114,9 +115,13 @@ pub mod pty_stream;
 pub mod quic_recording_ingest;
 /// RAR5: wakes sessions parked until their account's rate-limit reset.
 pub mod rate_limit_wake;
+/// Live-Upgrades OD-5: the sessions a restarted daemon has not heard from yet.
+pub mod reconnect_window;
 pub mod recording_upload_auth;
 pub mod registry_credentials_provider;
+pub mod request_activity;
 pub mod resume_machinery;
+pub mod review_record;
 pub mod safety_fallback;
 pub mod sandbox_defaults;
 pub mod sandbox_jobs;

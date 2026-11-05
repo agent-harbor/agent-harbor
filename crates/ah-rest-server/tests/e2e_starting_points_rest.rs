@@ -773,3 +773,62 @@ async fn e2e_starting_points_rest_workflow() {
 
     log.record("All steps passed.");
 }
+
+/// Serve a REST server with no `starting-point.tracked-refs`, optionally with
+/// the branch-maintenance service a real `ah server start` always has.
+async fn spawn_server_without_tracked_refs(
+    with_service: bool,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("parse loopback bind address"),
+        deployment_mode: DeploymentMode::SingleUser,
+        ..ServerConfig::default()
+    };
+    let deps = MockServerDependencies::new(config.clone())
+        .await
+        .expect("create mock dependencies");
+    let mut state = deps.into_state();
+    state.branch_maintenance_service =
+        with_service.then(ah_rest_server::state::default_branch_maintenance_service);
+    state.branch_maintenance_tracked_refs = Arc::new(Vec::new());
+    let server = Server::with_state(config, state).await.expect("create server");
+    let bound = server.bind().await.expect("bind server");
+    let base_url = format!("http://{}", bound.local_addr());
+    let handle = tokio::spawn(async move {
+        bound.serve().await.expect("server run");
+    });
+    wait_for_health(&base_url).await;
+    (base_url, handle)
+}
+
+/// `GET /api/v1/starting-points/branch-maintenance/status` on a server that
+/// tracks no refs is the ordinary state of every hub that never configured
+/// branch maintenance; the WebUI reads it on every task-details load. It
+/// answers `200` with an empty status, never a 4xx/5xx.
+#[tokio::test]
+async fn e2e_branch_maintenance_status_unconfigured_is_empty_200() {
+    let mut log = TestLog::new("e2e_branch_maintenance_status_unconfigured_is_empty_200");
+    for with_service in [true, false] {
+        let (base_url, handle) = spawn_server_without_tracked_refs(with_service).await;
+        let resp = Client::new()
+            .get(format!(
+                "{base_url}/api/v1/starting-points/branch-maintenance/status"
+            ))
+            .send()
+            .await
+            .expect("GET branch-maintenance status");
+        let status = resp.status().as_u16();
+        let body = resp.text().await.expect("read status body");
+        log.record(&format!("with_service={with_service}: {status} {body}"));
+        handle.abort();
+        assert_eq!(
+            status, 200,
+            "unconfigured branch maintenance (service={with_service}) must answer 200, got \
+             {status}: {body}"
+        );
+        let body: Value = serde_json::from_str(&body).expect("status body is JSON");
+        assert_eq!(body["configuredTrackedRefs"], serde_json::json!([]));
+        assert_eq!(body["statuses"], serde_json::json!([]));
+        assert_eq!(body["count"], 0);
+    }
+}

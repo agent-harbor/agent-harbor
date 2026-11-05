@@ -47,10 +47,15 @@ only at `incremental/` reclaims a sixth of the space.
 
 ### 1. The root is bounded by free space, not by its own size
 
-There is no fixed GB ceiling on the root, deliberately. What breaks a build is
-free space on the volume, and `du` over a root this size costs minutes — which
-is the worst thing to spend when the disk is already full. `df` is instant and
-measures the thing that actually matters.
+What breaks a build is free space on the volume, and `du` over a root this
+size costs minutes — which is the worst thing to spend when the disk is already
+full. `df` is instant and measures the thing that actually matters.
+
+This section originally ruled out any GB ceiling on the root. The 2026-11-05
+incident (§ 6) showed that a floor alone is reached too late on a fast-growing
+host, so the root now also has a size cap, enforced by the LRU sweep in § 6.
+The floor stays the primary signal: below it, the sweep stops honouring idle
+age.
 
 Three thresholds, in the order you meet them:
 
@@ -203,6 +208,153 @@ Do not adopt or reject that change without those two numbers. The figures in
 the table above are for a _single crate's_ edit-rebuild loop and do not
 generalise to a cold full-workspace run.
 
+### 6. The root is capped, by an automatic LRU sweep of whole target dirs
+
+**Decision (operator, 2026-11-05).** An automatic, size-capped LRU sweep of
+whole per-workspace directories under the shared root. It skips any directory
+held by a running cargo, rustc or test process, and runs at dev-shell entry.
+Implemented by `scripts/sweep-cargo-target-lru.sh` (`just
+sweep-cargo-target-lru`), tested by `tests/sweep-cargo-target-lru-test` (part
+of `just test-sweep-cargo-target`).
+
+**Why.** On nixos-ci-bare-002 on 2026-11-05 the root held 2.5 TB of the
+2.9 TB `/home`, in 74 directories: 16-hex workspace ids plus free-form ones
+that agent sessions create by setting `CARGO_TARGET_DIR` by hand
+(`c9bdec4388f1b650-g17`, `-g2`, `-push`, `-rev15-clippy`,
+`uxh-rev23-prek`). Free space was 73 GB and falling ~70 GB in 20 minutes when
+an operator deleted the 58 directories nothing had written to in 12 h. Every
+new checkout path or reviewer variant adds 20–80 GB, and before this nothing
+ever removed one: the existing sweeps evict by age (§ 3, and
+`issues/2026-10-20-…`), and `--orphans` can only see `git worktree list`,
+which misses every `repro` sibling workspace (`issues/2026-10-21-…`).
+
+**The rule.**
+
+1. The unit is a whole directory directly under the root, suffixed or not.
+2. A directory is never evicted while it is **held**, or when it is the
+   current dev shell's (`CARGO_TARGET_DIR`, the id of `AH_DEV_SHELL_ROOT`, or
+   `--keep`).
+3. Directories are ranked by their last build, read from the paths Cargo
+   writes on every build (`target_dir_is_idle`'s set, § 2), not by their own
+   mtime.
+4. Least recently built goes first, until the root is within the **cap** and
+   the volume has the **floor** free; then the sweep stops. Above the floor, a
+   directory written within the **minimum idle age** is kept too. Below the
+   floor, only "held" protects.
+5. Each directory is checked for holders again immediately before deletion,
+   then renamed out of the namespace (`.evicting-<id>-<pid>`), checked once
+   more under the new name, and removed. A process that took hold of it while
+   it was being renamed shows the new name in its cwd, fds or maps, and the
+   directory is put back. Removal never leaves the directory's filesystem
+   (`rm --one-file-system`), and a directory with a mount point below it is
+   held (`/proc/self/mountinfo`): a leftover FUSE or bind mount from a test
+   would otherwise have its contents deleted. An interrupted removal leaves a
+   `.evicting-*` directory, which the next run removes once nothing holds it.
+
+Ownership plays no part. A directory whose checkout is gone is just a
+directory nothing holds and nobody has built lately, so the 10-21 visibility
+problem does not arise; `--orphans` and `--owned-only` remain for the
+incremental sweep.
+
+**Held** means a live process other than the sweep has its cwd, executable, an
+open fd, or a mapped file inside the directory; or names it in
+`CARGO_TARGET_DIR` / `CARGO_BUILD_TARGET_DIR` or in its argv; or a
+`.cargo-lock` in it is flock-held (probed with a non-blocking flock that is
+released at once).
+
+The rule fails toward keeping, with one refinement chosen from measurements.
+Of 992 processes on nixos-ci-bare-002, 809 had a `/proc` this user cannot read:
+those of root and other users, plus 9 of the user's own that are non-dumpable
+(`sshd-session`, `systemd --user`, a keyring daemon, and an
+`agentharborfs-fuse-host` with a file capability, run _from_ this root). If
+every unreadable process counted as holding everything, the sweep could never
+evict anything on a multi-user host. So an unreadable process is judged by its
+argv, which `/proc` keeps world-readable and which names the binary it runs.
+That is what catches the fuse host. Only an unreadable process whose argv is
+also empty, which is not a zombie or a kernel thread, and which is still in
+that state half a second later, holds everything. There were none on that
+host. The second look is needed because a process that is exiting or
+exec'ing shows an empty argv for an instant. Two such processes stopped a
+test run before the second look was added. Without `/proc` (macOS) nothing can be proved
+not held, so the sweep evicts nothing. The same holds inside a PID namespace (a
+container, `unshare -p`, a sandbox): its `/proc` lists none of the host's
+processes, so the sweep refuses to run anywhere but the initial PID namespace.
+
+What "held" does not see, and what protects those cases instead:
+
+- an interactive dev shell between commands. `nix develop` and direnv export
+  `CARGO_TARGET_DIR` after the shell has started, so it is not in that shell's
+  `/proc/<pid>/environ`; only the commands it starts carry it. The idle gate
+  (above the floor) and the LRU order protect such a directory, and the
+  shell's own entry `--keep`s it;
+- a process of another user, or of a container uid, that uses the directory
+  under a path its argv does not name (for example through a bind mount into a
+  container). Its `/proc` is closed to this user, so only its argv is read;
+- a build that opens the directory between the last scan and the rename is
+  caught by the check after the rename; one that opens the old name after the
+  rename gets a fresh directory.
+
+**Defaults, and the numbers behind them.**
+
+| knob                     | default                                  | why                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| ------------------------ | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `--free-floor-gb`        | 100                                      | § 1's sweep line, unchanged.                                                                                                                                                                                                                                                                                                                                                                                             |
+| `--cap-percent`          | 40 % of the volume                       | 1.17 TiB on the 2.9 TB `/home` here, which holds the 1.07 TiB the root had after the hand cleanup (18 directories, measured below) with ~100 GiB to spare, and keeps the 2.5 TB of the incident to under half. On the smaller hosts of 2026-10-17 it is 279 GB (gpu-server-001, 698 G), 381 GB (arch, 953 G) and 743 GB (m3, 1858 G), each above the largest single live directory measured there (109, 255 and 133 GB). |
+| `--min-idle-hours`       | 6                                        | The 2026-10-17 hand cleanup used 6 h for incremental sessions and the operator 12 h for whole directories. Running processes are already covered by "held"; this covers the gaps between an agent's builds. The longest full suite observed ran 75+ min.                                                                                                                                                                 |
+| `--min-interval-minutes` | 60 from the dev shell, 5 below the floor | At ~100 GB/day (§ 1) hourly is ample; at the ~70 GB per 20 min seen on 2026-11-05, a 100 GiB floor lasts about 30 min, so below it the interval drops to 5 min.                                                                                                                                                                                                                                                          |
+
+**Cost.** Free and used space come from `df`. If the whole volume's used space
+is under the cap and free space is above the floor, the root cannot be over the
+cap, and the sweep stops before running `du`. Otherwise it reads per-directory
+sizes from `du`, cached in `<root>/.lru-sweep/sizes`. A cached size is reused
+until the directory's last write changes or the entry is a day old. Measured
+cold on the 1.07 TiB, 18-directory root: 56 s for all sizes, and 13 s for a
+second pass with the metadata warm. The dev-shell launch runs detached, under
+`setsid`, `nice -n 19` and `ionice -c 3`, and behind a lock
+(`<root>/.lru-sweep/lock`), so only one sweep runs per root. It logs to
+`<root>/.lru-sweep/sweep.log`. `GITHUB_ACTIONS` set, or
+`AH_CARGO_TARGET_LRU=0`, skips the launch: CI runners sweep from their
+workflows (§ 1). The gate cannot be `CI`, because a package setup hook in the
+dev shell (hypothesis's) exports `CI=1` into every dev shell on every host.
+Note also that `ionice -c 3` has no effect on ZFS, so the `du` a run over the
+cap performs competes with builds at normal I/O priority.
+
+**Trigger.** Dev-shell entry, from `nix/devshell.nix`. A host-level timer
+(next to `mcl.agentHarbor.reapExpiredZfsResources`) would also cover hosts
+where nobody enters a shell for hours. It belongs in the infra repo, because
+this repo cannot install one. It would run
+`sweep-cargo-target-lru.sh --min-interval-minutes=60`.
+
+**Below the floor, when deleting frees nothing.** On a ZFS dataset under
+retained snapshots, an eviction frees nothing until the covering snapshots are
+reaped (`issues/2026-10-17-…`, "On ZFS, deleting freed nothing"). The cap is
+measured with `du` and drops at once; free space does not. Pursuing the floor
+there would evict every directory not held, idle gate off, 5 minutes apart,
+without gaining space. So a below-floor run records what it evicted and the
+free space it started from (`<root>/.lru-sweep/floor-eviction`). If the next
+run finds that less than a quarter of that came back, it logs it, enforces
+only the cap and the idle gate at the normal interval, and tries the floor
+again an hour after the last attempt: at most one unproductive batch per hour
+instead of one every 5 minutes. The cap keeps the root bounded meanwhile.
+Keeping the cache on a dataset that is not snapshotted is still the fix.
+
+**First dry run against the real root, 2026-11-05 08:56 (nixos-ci-bare-002,
+after the hand cleanup).**
+
+```
+root holds 1070.6GiB in 18 dir(s); free 1461.9GiB; cap 1167.7GiB
+would evict 0 dir(s); kept 18 (held 4, current 1, not needed 13)
+```
+
+Four directories were held. Three were held through the environment of live
+agent shells (`.ah-wrapped`, `bash`). The fourth, `959fa8e115d0dd28`, was held
+through the argv of `ah-fs-snapshots`, the Claude hook that runs a binary from
+the target dir (`issues/2026-10-17-…`). With `--cap=500G` the same root would
+lose 4 directories, 249.3 GiB, oldest first (16 h, 12 h, 9 h and 8 h since
+their last build). The 9 directories built within 6 h and the 4 held ones stay.
+With free space injected at 50 GiB, one directory (84.4 GiB, 16 h) would go,
+just enough to clear the floor.
+
 ## The first sweep under this policy, 2026-09-23
 
 Recorded because the point of the policy is the numbers, and because the
@@ -253,6 +405,10 @@ du -sh ~/.cache/ah/cargo-target/*
 # Routine, safe while builds are running
 just sweep-cargo-target --dry-run
 just sweep-cargo-target --free-floor-gb=100
+
+# Whole target dirs, LRU, under the cap (the dev shell runs this hourly)
+just sweep-cargo-target-lru --dry-run
+cat ~/.cache/ah/cargo-target/.lru-sweep/sweep.log
 
 # The bulk of the space (83%); reports only unless --apply
 just sweep-cargo-deps --dry-run

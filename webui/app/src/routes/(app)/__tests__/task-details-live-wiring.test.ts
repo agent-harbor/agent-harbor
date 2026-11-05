@@ -25,11 +25,26 @@ function writeTestLog(name: string, body: string): string {
   return path;
 }
 
+/**
+ * The page's source is the route plus its View and ViewModel (WTA-AREQ8): the
+ * source checks below look for text anywhere in the page, wherever it lives.
+ */
+function readTaskDetailsPageSource(routePath: string): string {
+  const pages = resolve(dirname(routePath), '../../../pages/task-details');
+  return [
+    routePath,
+    resolve(pages, 'TaskDetailsPageView.tsx'),
+    resolve(pages, 'task-details-page-vm.ts'),
+  ]
+    .map(path => readFileSync(path, 'utf8'))
+    .join('\n');
+}
+
 describe('Task details live wiring', () => {
   it('uses the modified-files hook directly without a duplicate timeline facade', () => {
     const testDir = dirname(fileURLToPath(import.meta.url));
     const routePath = resolve(testDir, '../tasks/[id].tsx');
-    const source = readFileSync(routePath, 'utf8');
+    const source = readTaskDetailsPageSource(routePath);
 
     const logPath = writeTestLog(
       'task-details-live-wiring',
@@ -38,17 +53,17 @@ describe('Task details live wiring', () => {
         `imports_useModifiedFiles=${source.includes('import { useModifiedFiles }')}`,
         `imports_useSessionDetails=${source.includes('import { useSessionDetails }')}`,
         `imports_standalone_dag=${source.includes('buildStandaloneSessionDagFromSessionList')}`,
-        `imports_starting_point_summary=${source.includes('../../../components/task-details/StartingPointSummary')}`,
-        `imports_starting_point_vm=${source.includes('../../../viewmodel/task-details-starting-point-summary-vm')}`,
-        `imports_starting_point_maintenance=${source.includes('../../../components/task-details/StartingPointMaintenanceStatus')}`,
-        `imports_starting_point_maintenance_vm=${source.includes('../../../viewmodel/task-details-starting-point-maintenance-vm')}`,
-        `imports_starting_point_image_gc=${source.includes('../../../components/task-details/StartingPointImageGcStatus')}`,
-        `imports_starting_point_image_gc_vm=${source.includes('../../../viewmodel/task-details-starting-point-image-gc-vm')}`,
+        `imports_starting_point_summary=${source.includes('../../components/task-details/StartingPointSummary')}`,
+        `imports_starting_point_vm=${source.includes('../../viewmodel/task-details-starting-point-summary-vm')}`,
+        `imports_starting_point_maintenance=${source.includes('../../components/task-details/StartingPointMaintenanceStatus')}`,
+        `imports_starting_point_maintenance_vm=${source.includes('../../viewmodel/task-details-starting-point-maintenance-vm')}`,
+        `imports_starting_point_image_gc=${source.includes('../../components/task-details/StartingPointImageGcStatus')}`,
+        `imports_starting_point_image_gc_vm=${source.includes('../../viewmodel/task-details-starting-point-image-gc-vm')}`,
         `declares_taskSessionGraph=${source.includes('const taskSessionGraph = createMemo')}`,
         `declares_modifiedFilesResult=${source.includes('const modifiedFilesResult = useModifiedFiles')}`,
         `declares_startingPointSummary=${source.includes('const startingPointSummary = createMemo(() => buildTaskDetailsStartingPointSummary(task()))')}`,
-        `fetches_branchMaintenance=${source.includes('apiClient.getStartingPointBranchMaintenanceStatus()')}`,
-        `fetches_imageGc=${source.includes('apiClient.getStartingPointImageGcStatus()')}`,
+        `fetches_branchMaintenance=${source.includes('services.api.getStartingPointBranchMaintenanceStatus()')}`,
+        `fetches_imageGc=${source.includes('services.api.getStartingPointImageGcStatus()')}`,
         `branchMaintenance_quiet_errors=${source.includes('catch {\n      return null;\n    }')}`,
         `declares_startingPointMaintenanceStatus=${source.includes('const startingPointMaintenanceStatus = createMemo(() =>')}`,
         `declares_startingPointImageGcStatus=${source.includes('const startingPointImageGcStatus = createMemo(() =>')}`,
@@ -66,33 +81,33 @@ describe('Task details live wiring', () => {
     expect(source, `log: ${logPath}`).toContain('import { useModifiedFiles }');
     expect(source, `log: ${logPath}`).toContain('buildStandaloneSessionDagFromSessionList');
     expect(source, `log: ${logPath}`).toContain(
-      '../../../components/task-details/StartingPointSummary',
+      '../../components/task-details/StartingPointSummary',
     );
     expect(source, `log: ${logPath}`).toContain(
-      '../../../viewmodel/task-details-starting-point-summary-vm',
+      '../../viewmodel/task-details-starting-point-summary-vm',
     );
     expect(source, `log: ${logPath}`).toContain(
-      '../../../components/task-details/StartingPointMaintenanceStatus',
+      '../../components/task-details/StartingPointMaintenanceStatus',
     );
     expect(source, `log: ${logPath}`).toContain(
-      '../../../viewmodel/task-details-starting-point-maintenance-vm',
+      '../../viewmodel/task-details-starting-point-maintenance-vm',
     );
     expect(source, `log: ${logPath}`).toContain(
-      '../../../components/task-details/StartingPointImageGcStatus',
+      '../../components/task-details/StartingPointImageGcStatus',
     );
     expect(source, `log: ${logPath}`).toContain(
-      '../../../viewmodel/task-details-starting-point-image-gc-vm',
+      '../../viewmodel/task-details-starting-point-image-gc-vm',
     );
     expect(source, `log: ${logPath}`).toContain('const taskSessionGraph = createMemo');
-    expect(source, `log: ${logPath}`).toContain('apiClient.listSessions({ perPage: 200 })');
+    expect(source, `log: ${logPath}`).toContain('services.api.listSessions({ perPage: 200 })');
     expect(source, `log: ${logPath}`).toContain('const modifiedFilesResult = useModifiedFiles');
     expect(source, `log: ${logPath}`).toContain(
       'const startingPointSummary = createMemo(() => buildTaskDetailsStartingPointSummary(task()))',
     );
     expect(source, `log: ${logPath}`).toContain(
-      'apiClient.getStartingPointBranchMaintenanceStatus()',
+      'services.api.getStartingPointBranchMaintenanceStatus()',
     );
-    expect(source, `log: ${logPath}`).toContain('apiClient.getStartingPointImageGcStatus()');
+    expect(source, `log: ${logPath}`).toContain('services.api.getStartingPointImageGcStatus()');
     expect(source, `log: ${logPath}`).toContain('catch {\n      return null;\n    }');
     expect(source, `log: ${logPath}`).toContain(
       'const startingPointMaintenanceStatus = createMemo(() =>',
@@ -108,8 +123,12 @@ describe('Task details live wiring', () => {
     expect(source, `log: ${logPath}`).toContain('<StartingPointImageGcStatus');
     expect(source, `log: ${logPath}`).toContain('const liveFocusedSessionId = createMemo');
     expect(source, `log: ${logPath}`).toContain('useModifiedFiles(liveFocusedSessionId');
-    expect(source, `log: ${logPath}`).toContain('useTokenUsage(liveFocusedSessionId)');
-    expect(source, `log: ${logPath}`).toContain('useContextFiles(liveFocusedSessionId)');
+    expect(source, `log: ${logPath}`).toContain(
+      'useTokenUsage(liveFocusedSessionId, { subscribe: services.events })',
+    );
+    expect(source, `log: ${logPath}`).toContain(
+      'useContextFiles(liveFocusedSessionId, { subscribe: services.events })',
+    );
     expect(source, `log: ${logPath}`).toContain('focusedSessionStatus() !== undefined');
     expect(source, `log: ${logPath}`).toContain('sessionStatus={focusedSessionStatus()!}');
     expect(source, `log: ${logPath}`).not.toContain('import { useSessionDetails }');
@@ -119,7 +138,7 @@ describe('Task details live wiring', () => {
   it('preserves REST file inspection errors instead of rendering them as an empty file list', () => {
     const testDir = dirname(fileURLToPath(import.meta.url));
     const routePath = resolve(testDir, '../tasks/[id].tsx');
-    const source = readFileSync(routePath, 'utf8');
+    const source = readTaskDetailsPageSource(routePath);
 
     const logPath = writeTestLog(
       'task-details-file-inspection-errors',
@@ -150,7 +169,7 @@ describe('Task details live wiring', () => {
   it('constrains the live session selector so long VM ids cannot overlap breadcrumbs', () => {
     const testDir = dirname(fileURLToPath(import.meta.url));
     const routePath = resolve(testDir, '../tasks/[id].tsx');
-    const source = readFileSync(routePath, 'utf8');
+    const source = readTaskDetailsPageSource(routePath);
 
     const logPath = writeTestLog(
       'task-details-session-selector-width',
@@ -174,7 +193,7 @@ describe('Task details live wiring', () => {
   it('mounts the activity feed only after a focused session is resolved', () => {
     const testDir = dirname(fileURLToPath(import.meta.url));
     const routePath = resolve(testDir, '../tasks/[id].tsx');
-    const source = readFileSync(routePath, 'utf8');
+    const source = readTaskDetailsPageSource(routePath);
 
     const logPath = writeTestLog(
       'task-details-activity-feed-focused-session-guard',
@@ -198,14 +217,14 @@ describe('Task details live wiring', () => {
   it('prioritizes live activity over secondary controls on phone-sized task details', () => {
     const testDir = dirname(fileURLToPath(import.meta.url));
     const routePath = resolve(testDir, '../tasks/[id].tsx');
-    const source = readFileSync(routePath, 'utf8');
+    const source = readTaskDetailsPageSource(routePath);
 
     const logPath = writeTestLog(
       'task-details-mobile-activity-priority',
       [
         `route=${routePath}`,
         `scrubber_secondary=${source.includes('class="hidden border-b border-bdr px-3 py-3 sm:block"')}`,
-        `composer_secondary=${source.includes('class="hidden border-t border-bdr sm:block"')}`,
+        `composer_secondary=${source.includes("'hidden sm:block': centerView() !== 'terminal'")}`,
         `activity_still_flex=${source.includes('class="min-h-0 flex-1"')}`,
       ].join('\n'),
     );
@@ -213,7 +232,7 @@ describe('Task details live wiring', () => {
     expect(source, `log: ${logPath}`).toContain(
       'class="hidden border-b border-bdr px-3 py-3 sm:block"',
     );
-    expect(source, `log: ${logPath}`).toContain('class="hidden border-t border-bdr sm:block"');
+    expect(source, `log: ${logPath}`).toContain("'hidden sm:block': centerView() !== 'terminal'");
     expect(source, `log: ${logPath}`).toContain('class="min-h-0 flex-1"');
   });
 
@@ -222,7 +241,11 @@ describe('Task details live wiring', () => {
     const routePath = resolve(testDir, '../tasks/[id].tsx');
     const storiesPath = resolve(testDir, '../../../stories/Pages.stories.tsx');
     const appShellPath = resolve(testDir, '../../../components/task-details/TaskDetailsShell.tsx');
-    const route = readFileSync(routePath, 'utf8');
+    // The shell is rendered by the page View (WTA-AREQ8), not by the route module.
+    const route = readFileSync(
+      resolve(dirname(routePath), '../../../pages/task-details/TaskDetailsPageView.tsx'),
+      'utf8',
+    );
     const stories = readFileSync(storiesPath, 'utf8');
     const appShell = readFileSync(appShellPath, 'utf8');
     const logPath = writeTestLog(

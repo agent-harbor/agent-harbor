@@ -83,6 +83,13 @@ pub enum BarView {
     /// No 5-hour limit (milestone AL48; a verified Ultra account): the words
     /// `no 5h cap` in place of the bar, with no fill, marker or ETA.
     NoFiveHourCap,
+    /// A window whose reset passed since it was last read (milestone AL51,
+    /// Open Question 23, Option B): its reset time only, `reset at 14:05`
+    /// ([`dense::rolled_over_cell`]), with no fill, marker, word or ETA.
+    RolledOver {
+        /// `reset at 14:05`.
+        text: String,
+    },
     /// A window.
     Bar {
         /// The used share as a fraction of the bar, 0-1; `None` when the
@@ -90,8 +97,8 @@ pub enum BarView {
         fill: Option<f64>,
         /// The ideal-burn marker's position, 0-1; `None` when unknown.
         marker: Option<f64>,
-        /// `under`, `over`, `full`, `reset` (rolled over, presumed 0), `?`
-        /// (no share); `None` when the share is known but the marker is not.
+        /// `under`, `over`, `full`, `?` (no share); `None` when the share is
+        /// known but the marker is not.
         word: Option<&'static str>,
         tone: Tone,
         /// The ETA under the bar (`limit in ~1h40m`, `ok until reset`,
@@ -326,11 +333,16 @@ pub fn view_line(
 // Rows
 // ---------------------------------------------------------------------------
 
-fn bar_view(account: &AccountLimits, kind: WindowKind, now_ms: i64) -> BarView {
+fn bar_view(account: &AccountLimits, kind: WindowKind, now_ms: i64, zone: ClockZone) -> BarView {
     let bar = match dense::bar_of(account, kind, now_ms) {
         BarCell::Absent => return BarView::Absent,
         BarCell::NoData => return BarView::NoData,
         BarCell::NoFiveHourCap => return BarView::NoFiveHourCap,
+        BarCell::RolledOver { reset_at_ms } => {
+            return BarView::RolledOver {
+                text: dense::rolled_over_cell(reset_at_ms, now_ms, &|at, now| zone.clock(at, now)),
+            };
+        }
         BarCell::Bar(bar) => bar,
     };
     let fill = if bar.depleted {
@@ -338,9 +350,7 @@ fn bar_view(account: &AccountLimits, kind: WindowKind, now_ms: i64) -> BarView {
     } else {
         bar.used_percent.map(|used| (used / 100.0).clamp(0.0, 1.0))
     };
-    let (word, tone) = if bar.rolled_over {
-        (Some("reset"), Tone::Muted)
-    } else if bar.used_percent.is_none() && !bar.depleted {
+    let (word, tone) = if bar.used_percent.is_none() && !bar.depleted {
         (Some("?"), Tone::Muted)
     } else {
         let tone = match bar.pace {
@@ -412,8 +422,8 @@ fn row_of(account: &AccountLimits, now_ms: i64, zone: ClockZone) -> RowView {
             Some(plan) => format!("{} · {plan}", account.limit_provider),
             None => account.limit_provider.clone(),
         },
-        five_hour: bar_view(account, WindowKind::Rolling5h, now_ms),
-        weekly: bar_view(account, WindowKind::Weekly, now_ms),
+        five_hour: bar_view(account, WindowKind::Rolling5h, now_ms, zone),
+        weekly: bar_view(account, WindowKind::Weekly, now_ms, zone),
         resets_in,
         resets: dense::resets_cell(account, now_ms, &clock),
         data,
@@ -469,18 +479,23 @@ fn number(value: f64) -> String {
 fn window_line(window: &AccountLimitWindow, now_ms: i64, zone: ClockZone) -> DetailLine {
     let mut parts = Vec::new();
     let rolled = dense::rolled_over(window, now_ms);
-    parts.push(if rolled {
-        "0% (presumed; reset, not observed since)".to_string()
+    if rolled {
+        // Milestone AL51: the reset only, with no share and none of the
+        // counts of the reading before it.
+        parts.push(dense::rolled_over_detail(
+            window.reset_at_ms,
+            now_ms,
+            &|at, now| zone.clock(at, now),
+        ));
     } else {
-        match window.used_percent.filter(|used| used.is_finite()) {
+        parts.push(match window.used_percent.filter(|used| used.is_finite()) {
             Some(used) => format!("{used:.0}% used"),
             None => "share not stated".to_string(),
-        }
-    });
-    if !rolled {
+        });
         parts.push(format!("status {}", window.status));
     }
     match (window.used, window.limit_value) {
+        _ if rolled => {}
         (Some(used), Some(limit)) => parts.push(format!(
             "{} / {}{}",
             number(used),
@@ -494,7 +509,7 @@ fn window_line(window: &AccountLimitWindow, now_ms: i64, zone: ClockZone) -> Det
         )),
         _ => {}
     }
-    if let Some(reset) = window.reset_at_ms {
+    if let Some(reset) = window.reset_at_ms.filter(|_| !rolled) {
         if reset > now_ms {
             parts.push(format!(
                 "resets {} (in {})",

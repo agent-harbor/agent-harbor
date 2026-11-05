@@ -15,7 +15,8 @@
 //! # What is (and is not) in it
 //!
 //! Counts, states, timestamps, agent and account names, window kinds and
-//! scopes, and the CA's public fingerprint. Never a token (not even a
+//! scopes, the CA's public fingerprint, and the build's version and source
+//! commit. Never a token (not even a
 //! digest: the live tokens are counted, not listed), a credential, a device
 //! id, a capture session id or a request body.
 
@@ -118,6 +119,8 @@ pub struct TrafficStatus {
 pub struct RemoteStatus {
     /// Always `serve-remote`.
     pub service: &'static str,
+    /// The running build: its version and source commit (decision Q114).
+    pub build: crate::build_info::BuildInfo,
     /// When the document was taken (Unix ms).
     pub generated_at_ms: i64,
     /// The CA in use.
@@ -235,6 +238,9 @@ pub struct SwitchingStatus {
     /// agent, outcome, substitution reason); only the keys counted at least
     /// once.
     pub shim_outcomes: Vec<ShimOutcomeCount>,
+    /// Provider `429`s passed on to the agent since the start, per (session
+    /// agent, cause); only the keys counted at least once (decision Q114).
+    pub passed_on: Vec<PassedOnCount>,
 }
 
 /// The switches of one session agent for one reason
@@ -246,6 +252,19 @@ pub struct SwitchCount {
     /// `rate_limit`, `known_limited`, `account_unhealthy` or `auth_failure`.
     pub reason: String,
     /// Switches since the start.
+    pub count: u64,
+}
+
+/// The provider `429`s passed on to sessions of one agent for one cause
+/// (`specs/Remote-LLM-Proxy.md` § Switching counters, decision Q114).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PassedOnCount {
+    /// The sessions' agent.
+    pub agent: String,
+    /// `no_permitted_alternate`, `named`, `replay_bound`, `detour` or
+    /// `not_classified`.
+    pub cause: String,
+    /// `429`s passed on since the start.
     pub count: u64,
 }
 
@@ -398,9 +417,19 @@ impl RemoteStatus {
                 count,
             })
             .collect();
+        let passed_on = counts
+            .passed_on
+            .into_iter()
+            .map(|(agent, cause, count)| PassedOnCount {
+                agent: agent.to_string(),
+                cause: cause.as_str().to_string(),
+                count,
+            })
+            .collect();
 
         Self {
             service: "serve-remote",
+            build: crate::build_info::BuildInfo::current(),
             generated_at_ms: now_ms,
             ca,
             traffic: accounts.traffic.snapshot(),
@@ -418,6 +447,7 @@ impl RemoteStatus {
                 not_adopted,
                 switches,
                 shim_outcomes,
+                passed_on,
             },
             ingest: accounts.book.ingest_snapshot(),
         }
@@ -645,6 +675,21 @@ pub fn render_metrics(status: &RemoteStatus) -> String {
             )
         }),
     );
+    text.family(
+        "limits_passed_on_total",
+        MetricKind::Counter,
+        "Provider 429s passed on to the agent instead of held or switched, by session agent and \
+         cause (decision Q114).",
+        status.switching.passed_on.iter().map(|passed_on| {
+            (
+                vec![
+                    ("agent", passed_on.agent.clone()),
+                    ("cause", passed_on.cause.clone()),
+                ],
+                passed_on.count as f64,
+            )
+        }),
+    );
 
     let ingest: Vec<Sample<'_>> = status
         .ingest
@@ -689,6 +734,10 @@ mod tests {
             .with_timezone(&Utc);
         RemoteStatus {
             service: "serve-remote",
+            build: crate::build_info::BuildInfo {
+                version: "1.2.3",
+                commit: "abc1234".to_string(),
+            },
             generated_at_ms: 1,
             ca: CaStatus {
                 sha256: "ab".repeat(32),
@@ -758,6 +807,11 @@ mod tests {
                         count: 1,
                     },
                 ],
+                passed_on: vec![PassedOnCount {
+                    agent: "claude".to_string(),
+                    cause: "no_permitted_alternate".to_string(),
+                    count: 3,
+                }],
             },
             ingest: Some(IngestSnapshot {
                 buffered: 4,
@@ -783,6 +837,7 @@ mod tests {
             "ah_llm_proxy_account_switches_total{agent=\"goose\",reason=\"rate_limit\"} 2",
             "ah_llm_proxy_switch_shim_outcomes_total{agent=\"goose\",outcome=\"adopted\",reason=\"\"} 1",
             "ah_llm_proxy_switch_shim_outcomes_total{agent=\"goose\",outcome=\"substituted\",reason=\"no_shim\"} 1",
+            "ah_llm_proxy_limits_passed_on_total{agent=\"claude\",cause=\"no_permitted_alternate\"} 3",
             "ah_llm_proxy_account_healthy{agent=\"claude\",account=\"work\"} 0",
             "ah_llm_proxy_account_health_state{agent=\"claude\",account=\"work\",state=\"suspect\"} 1",
             "ah_llm_proxy_account_limited{agent=\"claude\",account=\"work\"} 1",

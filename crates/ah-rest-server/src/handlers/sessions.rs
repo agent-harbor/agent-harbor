@@ -1451,8 +1451,10 @@ fn event_label(event: &SessionEvent) -> String {
             event.state.as_str()
         ),
         SessionEvent::SessionRepoInventorySample(event) => format!(
-            "Repository inventory: {} code lines, {} doc lines, {} tests",
-            event.tracked_code_loc, event.tracked_doc_loc, event.tracked_test_count
+            "Repository inventory: {} code lines, {} doc lines, {}",
+            event.tracked_code_loc,
+            event.tracked_doc_loc,
+            event.test_count_label()
         ),
         SessionEvent::SessionDeepResearchCompleted(event) => {
             format!("Deep research brief completed: {}", event.provider.as_str())
@@ -2127,7 +2129,10 @@ fn reconcile_internal_session_with_events(
     internal
 }
 
-fn placeholder_session_prompt(prompt: &str) -> bool {
+/// Whether `prompt` is a placeholder rather than the task's words: empty, the
+/// "Unknown task" a session without a task row reads back, or a launcher's
+/// `<agent> session`. Shared with the inbox's item titles.
+pub(crate) fn placeholder_session_prompt(prompt: &str) -> bool {
     prompt.trim().is_empty()
         || prompt == "Unknown task"
         || [
@@ -4281,6 +4286,9 @@ pub async fn list_sessions(
             async move { load_session_events_with_ahr(state, &session_id).await.events }
         })
         .await;
+    // The `running` sessions whose recorder has not reconnected since this
+    // daemon started (`specs/Live-Upgrades.md` OD-5).
+    state.reconnect_window.attach(&mut filtered_sessions);
 
     let response_total = session_list_response_total(total)?;
     Ok(Json(SessionListResponse {
@@ -4715,6 +4723,11 @@ pub async fn get_session(
             load_session_events_with_ahr(&state, &session_id).await.events
         })
         .await;
+    // Whether its recorder has not reconnected since this daemon started
+    // (`specs/Live-Upgrades.md` OD-5).
+    state
+        .reconnect_window
+        .attach(std::slice::from_mut(&mut internal_session.session));
     // Expose the authoritative Live/Dormant/Resuming liveness alongside the
     // session (Session-Lifecycle M0). A dormant session resolved here is fully
     // addressable; clients deserializing a bare `Session` ignore the extra
@@ -10292,12 +10305,9 @@ fn direct_session_answer<T: serde::de::DeserializeOwned>(
 /// neither holds output; an unreadable recording is logged and skipped.
 async fn load_terminal_log_entries(state: &AppState, session_id: &str) -> Vec<LogEntry> {
     let mut candidates: Vec<PathBuf> = live_agent_record_out_file(session_id).into_iter().collect();
-    if let Some(dir) = state.config.recordings_dir.as_deref() {
-        if let Ok(Some(path)) = crate::handlers::recording_rpc::held_recording_path(dir, session_id)
-        {
-            if !candidates.contains(&path) {
-                candidates.push(path);
-            }
+    if let Ok(Some(path)) = session_recording_path(state, session_id) {
+        if !candidates.contains(&path) {
+            candidates.push(path);
         }
     }
     if candidates.is_empty() {
@@ -12480,8 +12490,12 @@ pub async fn stream_session_terminal(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     Query(mut query): Query<TerminalWsQuery>,
+    upgrade_activity: Option<Extension<crate::request_activity::UpgradeActivity>>,
     ws: WebSocketUpgrade,
 ) -> ServerResult<Response> {
+    // The upgraded terminal socket is activity of the daemon hosting this
+    // server for as long as it is open (`crate::request_activity`).
+    let held = crate::request_activity::hold_upgraded(upgrade_activity);
     let auto = query.is_auto();
     let session = match require_tenant_session(&state, &tenant_ctx, &session_id).await {
         Ok(session) => session,
@@ -12502,6 +12516,7 @@ pub async fn stream_session_terminal(
                         &query,
                         auto,
                         ws,
+                        held,
                     )
                     .await
                 }
@@ -12570,6 +12585,7 @@ pub async fn stream_session_terminal(
             }
         };
         return Ok(ws.on_upgrade(move |mut socket| async move {
+            let _held = held;
             if greet(&mut socket, &hello).await {
                 relay_terminal_ws_direct(socket, attached, can_inject, binary_framing).await;
             }
@@ -12591,6 +12607,7 @@ pub async fn stream_session_terminal(
         Ok(None) => {}
         Ok(Some(attached)) => {
             return Ok(ws.on_upgrade(move |mut socket| async move {
+                let _held = held;
                 if greet(&mut socket, &hello).await {
                     relay_terminal_ws_remote(socket, attached, can_inject, binary_framing).await;
                 }
@@ -12657,6 +12674,7 @@ pub async fn stream_session_terminal(
 
     Ok(ws.on_upgrade(move |mut socket| async move {
         let _presence = presence;
+        let _held = held;
         if !greet(&mut socket, &hello).await {
             return;
         }
@@ -12676,15 +12694,12 @@ pub async fn stream_session_terminal(
     }))
 }
 
-/// The session's `recording.ahr` this server holds, if any — the source of
-/// what precedes the in-memory backlog (`/pty`, the screen snapshot).
+/// The session's `recording.ahr` on this server, if any — the source of what
+/// precedes the in-memory backlog (`/pty`, the screen snapshot): one it holds
+/// in its `recordings_dir`, or one its own session's recorder wrote
+/// ([`crate::handlers::recording_rpc::session_recording_ahr`]).
 fn session_recording_path(state: &AppState, session_id: &str) -> ServerResult<Option<PathBuf>> {
-    match state.config.recordings_dir.as_ref() {
-        Some(recordings_dir) => {
-            crate::handlers::recording_rpc::held_recording_path(recordings_dir, session_id)
-        }
-        None => Ok(None),
-    }
+    crate::handlers::recording_rpc::session_recording_on(state, session_id)
 }
 
 /// How a JSON follower that fell behind the live stream is brought back: a
