@@ -1529,6 +1529,28 @@ cannot be ordered. "Current" is a separate fact, implemented in LU-M2
     a store path since collected; nothing then starts at login until a
     client starts the daemon.
 
+  - **macOS Local Network access.** macOS lets a process reach hosts on
+    the local network only with the Local Network permission of the
+    process it is charged to (its "responsible" process, inherited from
+    whoever started it), and a background process cannot ask for it.
+    _Observed 2026-11-05 on m3_ (issue
+    `2026-11-05-a-mac-daemon-handed-over-over-ssh-loses-the-lan-hub-when-the-session-ends`):
+    the pin-8 successor, started by an activation that ran over SSH, was
+    charged to that SSH session (`com.apple.sshd-keygen-wrapper`). It reached
+    the hub for 105 s. About 4 s after the session exited, the kernel's
+    network policy (NECP) cut its open connections and has refused every new
+    one to the LAN hub with `EHOSTUNREACH`, while a shell on the Mac still
+    reaches the hub. Inferred from that one trace, not yet tested
+    separately: access follows the live responsible process, so a daemon
+    started from a terminal window keeps it while that terminal app runs,
+    and one handed over from SSH keeps it only while the session lasts. The
+    daemon keeps retrying with new connections. The server pool reports the
+    refusal once per outage at ERROR (`upstream_server_local_network_refused`)
+    and in the server's `last_error`, naming the remedy: run the hand-over
+    again from a terminal window in the Mac's GUI session. How a rollout
+    keeps the permission across upgrades is
+    [OD-21](#od-21-local-network-access-of-a-mac-daemon-across-upgrades).
+
   - The Agent Harbor app bundle's own LaunchAgent (users without Nix) runs
     the bundled CLI. It is the product path and outside the fleet's module.
 
@@ -1937,6 +1959,30 @@ Every new release of an agent is outside its declaration's
 - (c) Upgrade without a probe and warn.
 
 **Decided (2026-11-03):** (a), with a fuller probe: Agent Harbor ships the scenario mock's scenario files with its payload, and the probe runs the new executable through them (§ Versions no declaration covers). The probe skip that (a) gave the forced upgrade is a separate `--no-probe` flag; `--now` does not skip it.
+
+### OD-21: Local Network access of a Mac daemon across upgrades
+
+A Mac's daemon reaches a LAN hub only while the process it is charged to
+holds, or is exempt from, the Local Network permission (§ Daemon replacement,
+"macOS Local Network access"). A successor started over SSH loses it when
+the session ends.
+
+- (a) The predecessor starts its successor, which then inherits the
+  predecessor's attribution (normally the terminal app the first daemon was
+  started from); the activation only asks for the hand-over. This holds
+  while that chain began in a permitted app, and inherits a lost permission
+  as well (m3's current daemon would pass its broken attribution on).
+- (b) The daemon is its own responsible process with a stable code-signing
+  identity (a stably signed `ah`, or a signed helper app holding the
+  permission), approved once in System Settings › Privacy & Security ›
+  Local Network; an upgrade keeps the identity, so the approval holds.
+  Needs a signing identity in the Nix build.
+- (c) Keep the hand-over as it is, and make the fleet procedure run the Mac
+  rollouts' activation from a terminal window in the GUI session; the ERROR
+  alert catches a rollout that does not.
+
+**Not decided.** The alert and the remedy it names ship now; the choice
+between (a), (b) and (c) is the operator's.
 
 ## Remote LLM Proxy Upgrades (proposed, awaiting operator approval)
 
