@@ -1,0 +1,50 @@
+#+TITLE: A full terminal reset from the agent restarts the recording's line numbering
+* Issue
+  :PROPERTIES:
+  :status: confirmed by tests (UX hunt, 2026-11-04; found by code reading, reproduced at the TerminalState layer)
+  :recorded: 2026-11-04
+  :observed_in: agent-harbor @ origin/agents 2026-11-04 (found in the review of the frame scrollback bound)
+  :area: crates/ah-recorder/src/terminal_state.rs (lines_dropped), vt100 fork Screen::ris
+  :END:
+
+* Observed
+
+  Found in the review of the fix for
+  issues/2026-11-03-frame-scrollback-is-unbounded-and-shifts-past-the-cap.org.
+  The vt100 fork handles =ESC c= (RIS, full reset) by replacing the whole
+  screen with a new one: =*self = Self::new(size, scrollback_len)=. That
+  empties the parser's scrollback and sets its
+  =dropped_off_scrollback_lines= counter back to 0. =TerminalState= derives
+  every absolute line index from that counter (=lines_dropped=,
+  =first_line_index_in_memory=, =total_output_lines=) and does not intercept
+  =ESC c=. So after an agent, or a program it runs, sends a full reset:
+
+  - =total_output_lines= goes backwards, and lines written after the reset
+    reuse absolute indices that moments recorded before it already carry;
+  - the scrollback the viewer and =ah agent replay= held before the reset is
+    gone, so earlier moments point at lines that are no longer held, with
+    no notice that they were dropped.
+
+  Confirmed by tests: terminal_state::tests::full_reset_* in
+  crates/ah-recorder fail on the code before the fix (total_output_lines
+  went back from 10 to 4 across the reset; a full-screen agent's frame on
+  the screen at the reset was overwritten by the next frame at the same
+  absolute index).
+
+* Expected
+
+  specs/ah-agent-record.md section 7.7: one absolute line numbering that only
+  grows for the life of a recording. A reset clears the screen the agent
+  sees; it must not renumber lines already recorded, and a moment taken
+  before the reset must either find its line or be reported as no longer
+  held, as for lines past the scrollback cap.
+
+* Suggested direction
+
+  Confirm first with a failing test at the =TerminalState= layer: write
+  some lines, record a moment, send =ESC c=, write more lines, and assert
+  that =total_output_lines= did not go backwards and that the moment's line
+  index still resolves to its own text or is reported as dropped. Then
+  either intercept RIS in =TerminalState= (carry the dropped count and the
+  held scrollback across it) or make the fork's =ris= keep its counter. The
+  spec should say what a full reset does to the held scrollback.
