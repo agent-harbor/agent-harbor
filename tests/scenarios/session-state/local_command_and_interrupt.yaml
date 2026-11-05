@@ -1,0 +1,22 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+# Session-state scenario (specs/Scenario-Format.md § Session-state scenarios).
+name: local_command_and_interrupt
+agent: claude-code
+description: >-
+  A local command (/model, /rate-limit-options) is Claude Code's own record,
+  not a turn, so a session at its prompt stays waiting on the operator. An
+  interrupt ends the turn although no Stop hook follows it.
+steps:
+  - hook: UserPromptSubmit
+    expect: { state: working }
+  - hook: Stop
+    expect: { state: waiting_on_operator, needsInput: true }
+  - transcript: { localCommand: { name: rate-limit-options } }
+    expect: { state: waiting_on_operator, needsInput: true }
+  - hook: UserPromptSubmit
+    expect: { state: working }
+  - transcript: { toolCall: { toolUseId: toolu_long, name: Bash } }
+    expect: { state: working, toolExecutions: 1 }
+  - transcript: { interrupt: {} }
+    expect: { state: waiting_on_operator, needsInput: true }

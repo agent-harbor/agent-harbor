@@ -67,14 +67,20 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
         resume_argv: "claude --resume {id}",
         idle_prompt: "❯ ",
         turn_end_report: Some("Stop hook"),
+        // The task ledger (Session-Activity-States.md T1-T9) reads sub-agents from
+        // the transcripts; it becomes the declared report once a real-agent
+        // lab run measures it (NI-M5), so the version probe does not pass an
+        // unmeasured claim.
         sub_agent_report: None,
-        background_store: "background shells are relay keepers reparented to the supervisor",
+        background_store: "background shells are relay keepers reparented to the supervisor; tasks, Monitors and wakeups are in the transcripts",
         watcher_classes: "a non-relayed child shell of claude is a Monitor",
         observability: Observability {
             tool_executions: true,
             sub_agents: true,
             watchers: true,
             background: true,
+            // Wakeups are read from the transcripts by the task ledger; until
+            // the recorder runs it (NI-M3) they stay unobservable.
             schedules: false,
             queued_input: true,
         },
@@ -84,7 +90,7 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
             rearms_background: false,
         }),
         tested_versions: &["2.1.312"],
-        quirks: "the harness blocks a standalone `sleep` in tool calls. SubagentStop is the spec's unmeasured assumption, so no sub-agent report is declared until a scenario shows it. The turn-end signal is AH's awaiting-input state, fed by its Stop hook.",
+        quirks: "the harness blocks a standalone `sleep` in tool calls. SubagentStop carries no task id, so sub-agents are read from the transcript's task ledger (scenario-proven, NI-M2; lab-measured in NI-M5), not from the hook. The turn-end signal is AH's awaiting-input state, fed by its Stop hook.",
     },
     LiveUpgradeDeclaration {
         agent: "codex",

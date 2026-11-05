@@ -98,6 +98,56 @@ a simple, task-focused design with two main areas:
   - **Blocked (agent stopped)**: Card has a strong visual highlight — amber/red pulsing border, "Needs your input" label, and the card is sorted to the top of the list. Clicking opens the Input Required Modal focused on this task.
   - **Feedback requested (agent still working)**: Card shows a subtle feedback badge (existing "Needs Follow-up" badge) with the question preview. Clicking opens the Input Required Modal.
   - **No input needed**: Standard card appearance.
+
+  ##### Needs Input: Authoritative Requirements
+
+  "Needs your input", the Input-Required inbox and its Prev / Next buttons
+  ([Inbox-Prioritization.md § Navigation](Inbox-Prioritization.md#navigation-prev-and-next-beside-the-bell))
+  all show one state of a session: waiting on the operator. The states, the
+  signals each agent gives and the detector are designed in
+  [Session-Activity-States.md](Session-Activity-States.md).
+
+  ###### NI-AREQ1: A session whose sub-agents run does not need input
+
+  ☐ Planned (operator request R15, 2026-11-05).
+
+  A session needs input only when it waits on the operator. A session whose
+  agent ended its turn while sub-agents, background commands or other work
+  that will resume the agent by itself still run is **not** waiting for input:
+  it is not shown as "Needs your input", it is not an inbox item, and Prev /
+  Next skip it. It needs input once that work has ended and the agent has
+  ended its turn with nothing left running.
+
+  Proposed reading, not stated by the operator and pending their decision
+  ([NI-OD4](Session-Activity-States.md#ni-od4-a-question-while-sub-agents-run)):
+  a session needs input as soon as it asks the operator a question, a
+  permission or a login, whatever runs at that time.
+  - _Rationale:_ the operator: "Most of the sessions that have been brought up
+    for my attention in the inbox's Next/Prev buttons are not idle. They have
+    sub-agents working on something." On one fleet host's 189 recorded
+    Claude Code sessions, about nine in ten of the turn ends the classifier
+    reported as needing input went on by themselves
+    ([Session-Activity-States.md § Evidence](Session-Activity-States.md#evidence)).
+  - _Observed by:_ the scenario tests of NI-AREQ2, and the read-only sample
+    of the real hub in
+    [the milestone file](../milestones/2026-11-05-Needs-Input-Classifier.milestones.org).
+
+  ###### NI-AREQ2: Scenario files that exercise sub-agents prove the classification at every step
+
+  ☐ Planned (operator request R15, 2026-11-05).
+
+  Scenario files exercise sub-agents and background work, and each step
+  states the session's expected state. A test plays every scenario through
+  the real recorder, daemon and REST server and asserts that the reported
+  state, "needs input" and the inbox match the expectation **after every
+  step**, not only at the end. Each scenario whose sessions wait on
+  background work fails on the classifier that predates NI-AREQ1; the
+  others are controls that it already gets right.
+  - _Rationale:_ the operator: "We can surely get this right by designing
+    scenario files that exercise sub-agents and making sure our detector
+    matches the expected states at any time."
+  - _Observed by:_ `tests/scenarios/session-state/*.yaml` and the tests that
+    play them (milestones NI-M1 and NI-M3).
   - **Search Bar** (centered): Trigger button with search icon + "⌘K" shortcut hint.
     Opens a full-screen search overlay (GlobalSearchPanel) that searches across:
     - **Specs and milestones**: Specification documents and milestone progress

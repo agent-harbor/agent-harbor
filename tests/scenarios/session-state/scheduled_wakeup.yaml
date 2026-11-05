@@ -1,0 +1,31 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+# Session-state scenario (specs/Scenario-Format.md § Session-state scenarios).
+name: scheduled_wakeup
+agent: claude-code
+description: >-
+  A pending ScheduleWakeup keeps the session waiting on background work until
+  it fires (NI-OD2), and does not block a safe checkpoint. A wakeup fires as a
+  system scheduled_task_fire line and a meta prompt, which start the turn. A
+  ScheduleWakeup with stopped cancels the pending wakeups.
+steps:
+  - hook: UserPromptSubmit
+    expect: { state: working }
+  - transcript: { scheduleWakeup: { inSeconds: 1200 } }
+    expect: { state: working, schedules: 1 }
+  - hook: Stop
+    expect: { state: waiting_on_background, needsInput: false, checkpoint: true, schedules: 1 }
+  - advance: 19m
+    expect: { state: waiting_on_background, schedules: 1 }
+  - transcript: { wakeupFires: {} }
+    expect: { state: working, schedules: 0 }
+  - transcript: { scheduleWakeup: { inSeconds: 1800 } }
+    expect: { state: working, schedules: 1 }
+  - hook: Stop
+    expect: { state: waiting_on_background, needsInput: false, schedules: 1 }
+  - hook: UserPromptSubmit
+    expect: { state: working, schedules: 1 }
+  - transcript: { scheduleWakeup: { inSeconds: 60, stopped: true } }
+    expect: { state: working, schedules: 0 }
+  - hook: Stop
+    expect: { state: waiting_on_operator, needsInput: true, checkpoint: true, schedules: 0 }
