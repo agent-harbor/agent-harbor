@@ -135,6 +135,8 @@ mod session_effect_namespaces;
 mod task_operations_signed_request;
 #[path = "support/task_wait_events_signed_request.rs"]
 mod task_wait_events_signed_request;
+#[path = "support/workflow_runs_signed_request.rs"]
+mod workflow_runs_signed_request;
 
 fn ensure_drivers() {
     INSTALL.call_once(install_default_drivers);
@@ -374,6 +376,7 @@ fn hosted_config(
             self_enroll_mints_per_minute: None,
             sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
             executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
+            max_session_lifetime_secs: None,
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()
@@ -1847,6 +1850,187 @@ async fn hosted_server_refuses_drifted_task_wait_events() {
     fixture.release().await;
 }
 
+/// `workflow_runs` (Graph-Workflows GW4) is converged by ah-migrate alone:
+/// request SELECT/INSERT/UPDATE in signed org transactions (a run is inserted
+/// exclusively and each controller step commits by compare-and-swap), and on
+/// the product background login only the progress driver's run scan — one
+/// SELECT-only policy over runs that are running or blocked and a
+/// column-level SELECT of the scan columns. Independent drifts, one at a
+/// time, each reverted exactly: RLS no longer FORCED; a request DELETE; the
+/// scan widened to every run; the scan policy dropped; a background-login
+/// write policy; a background-login column UPDATE; a table-wide background
+/// SELECT (the definition, assets and document of every organization's
+/// runs); a background column SELECT of the document; a scan column taken
+/// away; and a platform-worker SELECT. Each must refuse the real hosted boot
+/// naming `workflow_runs`; the reverted catalog must boot again.
+#[tokio::test]
+async fn hosted_server_refuses_drifted_workflow_runs() {
+    let mut log = FailureLog::new("workflow-runs-drift-refusal");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("rlsboot_workflow_runs_drift_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    // RAII from here on; see `guard_hosted_fixture`.
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive product delivery worker role");
+    let request = &names.request;
+    let policy = ah_local_db::HOSTED_RUN_PROGRESS_POLICY;
+    let predicate = ah_local_db::HOSTED_RUN_PROGRESS_POLICY_PREDICATE;
+    let columns = ah_local_db::HOSTED_BACKGROUND_RUN_COLUMNS.join(", ");
+    let drifts = [
+        (
+            "ALTER TABLE public.workflow_runs NO FORCE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.workflow_runs FORCE ROW LEVEL SECURITY".to_string(),
+        ),
+        (
+            format!("GRANT DELETE ON TABLE public.workflow_runs TO {request}"),
+            format!("REVOKE DELETE ON TABLE public.workflow_runs FROM {request}"),
+        ),
+        (
+            format!("ALTER POLICY {policy} ON public.workflow_runs USING (true)"),
+            format!("ALTER POLICY {policy} ON public.workflow_runs USING ({predicate})"),
+        ),
+        (
+            format!("DROP POLICY {policy} ON public.workflow_runs"),
+            format!(
+                "CREATE POLICY {policy} ON public.workflow_runs \
+                   FOR SELECT TO {delivery_worker} USING ({predicate})"
+            ),
+        ),
+        (
+            format!(
+                "CREATE POLICY ah_workflow_run_progress_advance ON public.workflow_runs \
+                   FOR UPDATE TO {delivery_worker} USING ({predicate}) WITH CHECK (true)"
+            ),
+            "DROP POLICY ah_workflow_run_progress_advance ON public.workflow_runs".to_string(),
+        ),
+        (
+            format!("GRANT UPDATE (status) ON TABLE public.workflow_runs TO {delivery_worker}"),
+            format!("REVOKE UPDATE (status) ON TABLE public.workflow_runs FROM {delivery_worker}"),
+        ),
+        (
+            // Table-wide: REVOKE of the table privilege also drops the column
+            // grants, so the revert restores them.
+            format!("GRANT SELECT ON TABLE public.workflow_runs TO {delivery_worker}"),
+            format!(
+                "REVOKE SELECT ON TABLE public.workflow_runs FROM {delivery_worker}; \
+                 GRANT SELECT ({columns}) ON TABLE public.workflow_runs TO {delivery_worker}"
+            ),
+        ),
+        (
+            format!("GRANT SELECT (document) ON TABLE public.workflow_runs TO {delivery_worker}"),
+            format!(
+                "REVOKE SELECT (document) ON TABLE public.workflow_runs FROM {delivery_worker}"
+            ),
+        ),
+        (
+            format!("REVOKE SELECT (status) ON TABLE public.workflow_runs FROM {delivery_worker}"),
+            format!("GRANT SELECT (status) ON TABLE public.workflow_runs TO {delivery_worker}"),
+        ),
+        (
+            format!(
+                "GRANT SELECT ON TABLE public.workflow_runs TO {}",
+                names.worker
+            ),
+            format!(
+                "REVOKE SELECT ON TABLE public.workflow_runs FROM {}",
+                names.worker
+            ),
+        ),
+    ];
+    assert_hosted_boot_refuses_drifts(
+        &mut log,
+        &db_url,
+        || hosted_config(&serving_url, &worker_url, &maintenance_url, &names),
+        "workflow_runs",
+        &drifts,
+    )
+    .await;
+    fixture.release().await;
+}
+
+/// `workflow_node_instances` (GW4) is converged by ah-migrate alone: request
+/// SELECT/INSERT/UPDATE in signed org transactions (instances are written
+/// only with their run's committed step), and nothing for either worker.
+/// Independent drifts, one at a time, each reverted exactly: RLS no longer
+/// FORCED; a request DELETE; the request's UPDATE taken away (a step could
+/// not advance an instance); a cross-org read for the background login (a
+/// SELECT policy and its grant: every organization's inputs and results); a
+/// background-login write policy alone; a background-login column UPDATE;
+/// and a platform-worker SELECT. Each must refuse the real hosted boot naming
+/// `workflow_node_instances`; the reverted catalog must boot again.
+#[tokio::test]
+async fn hosted_server_refuses_drifted_workflow_node_instances() {
+    let mut log = FailureLog::new("workflow-node-instances-drift-refusal");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("rlsboot_node_instances_drift_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive product delivery worker role");
+    let request = &names.request;
+    let table = "public.workflow_node_instances";
+    let drifts = [
+        (
+            format!("ALTER TABLE {table} NO FORCE ROW LEVEL SECURITY"),
+            format!("ALTER TABLE {table} FORCE ROW LEVEL SECURITY"),
+        ),
+        (
+            format!("GRANT DELETE ON TABLE {table} TO {request}"),
+            format!("REVOKE DELETE ON TABLE {table} FROM {request}"),
+        ),
+        (
+            format!("REVOKE UPDATE ON TABLE {table} FROM {request}"),
+            format!("GRANT UPDATE ON TABLE {table} TO {request}"),
+        ),
+        (
+            format!(
+                "CREATE POLICY ah_workflow_run_progress_worker ON {table} \
+                   FOR SELECT TO {delivery_worker} USING (true); \
+                 GRANT SELECT ON TABLE {table} TO {delivery_worker}"
+            ),
+            format!(
+                "DROP POLICY ah_workflow_run_progress_worker ON {table}; \
+                 REVOKE SELECT ON TABLE {table} FROM {delivery_worker}"
+            ),
+        ),
+        (
+            format!(
+                "CREATE POLICY ah_workflow_run_progress_advance ON {table} \
+                   FOR UPDATE TO {delivery_worker} USING (true) WITH CHECK (true)"
+            ),
+            format!("DROP POLICY ah_workflow_run_progress_advance ON {table}"),
+        ),
+        (
+            format!("GRANT UPDATE (status) ON TABLE {table} TO {delivery_worker}"),
+            format!("REVOKE UPDATE (status) ON TABLE {table} FROM {delivery_worker}"),
+        ),
+        (
+            format!("GRANT SELECT ON TABLE {table} TO {}", names.worker),
+            format!("REVOKE SELECT ON TABLE {table} FROM {}", names.worker),
+        ),
+    ];
+    assert_hosted_boot_refuses_drifts(
+        &mut log,
+        &db_url,
+        || hosted_config(&serving_url, &worker_url, &maintenance_url, &names),
+        "workflow_node_instances",
+        &drifts,
+    )
+    .await;
+    fixture.release().await;
+}
+
 /// `workspace_feed_events` (the workspace event log, EP17) is converged by
 /// ah-migrate alone: request SELECT/INSERT in signed org transactions, and the
 /// product background login's SELECT/INSERT through the named
@@ -3191,7 +3375,8 @@ async fn hosted_server_refuses_drifted_executor_features_relation() {
 
 /// The hosted executor-gateway control plane (the gateway login,
 /// `server_nodes`, `executor_gateways`, `issued_svids`, the gateway's slice of
-/// `commands` and the presence resolver) is converged by ah-migrate only, so
+/// `commands`, the presence resolver and the gateway's session-placement
+/// predicate) is converged by ah-migrate only, so
 /// the product boot posture check is the only thing that notices drift.
 /// Independent drifts, one at a time, each reverted exactly; each must refuse
 /// the real hosted boot naming what drifted, and the reverted catalog must
@@ -3231,6 +3416,11 @@ async fn hosted_server_refuses_drifted_executor_gateway_control_plane() {
     let presence = format!(
         "public.{}()",
         ah_local_db::HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION
+    );
+    let placement = format!(
+        "public.{}({})",
+        ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_FUNCTION,
+        ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_ARGUMENT_TYPES
     );
     let tenant_predicate = format!("tenant = {}.current_org_id()", names.sec_schema);
     let lease_predicate = format!("org_id::text = {}.current_org_id()", names.sec_schema);
@@ -3437,6 +3627,21 @@ async fn hosted_server_refuses_drifted_executor_gateway_control_plane() {
             "executor_gateway_presence",
             format!("GRANT EXECUTE ON FUNCTION {presence} TO {gateway}"),
             format!("REVOKE EXECUTE ON FUNCTION {presence} FROM {gateway}"),
+        ),
+        (
+            "executor_session_placement_is_live",
+            format!("GRANT EXECUTE ON FUNCTION {placement} TO PUBLIC"),
+            format!("REVOKE EXECUTE ON FUNCTION {placement} FROM PUBLIC"),
+        ),
+        (
+            "executor_session_placement_is_live",
+            format!("GRANT EXECUTE ON FUNCTION {placement} TO {request}"),
+            format!("REVOKE EXECUTE ON FUNCTION {placement} FROM {request}"),
+        ),
+        (
+            "executor_session_placement_is_live",
+            format!("REVOKE EXECUTE ON FUNCTION {placement} FROM {gateway}"),
+            format!("GRANT EXECUTE ON FUNCTION {placement} TO {gateway}"),
         ),
     ];
     let mut refusals = Vec::new();

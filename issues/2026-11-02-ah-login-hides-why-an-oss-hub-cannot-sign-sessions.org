@@ -1,0 +1,82 @@
+#+TITLE: =ah login --server= against an OSS hub prints only =oauth error session_signing_unavailable=, dropping the server's explanation of the remedy
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-11-02
+  :observed_in: agent-harbor @ fd8227b9eaf (agents); released ah 0.6.16 on nixos-ci-bare-003 against the macbook-2012 fleet hub (0.6.16)
+  :area: crates/ah-cli/src/login/api_key.rs, crates/ah-cli/src/login/mod.rs (oauth_error_summary)
+  :evidence: crates/ah-cli/tests/login_api_key_e2e.rs (=test_login_names_remedy_when_hub_cannot_sign_sessions=); unit tests in crates/ah-cli/src/login/api_key.rs (=session_signing_unavailable_names_the_hub_side_remedy=, =unknown_codes_and_bodies_are_not_echoed=)
+  :END:
+
+* Observed
+
+  The fleet hub runs =ah server start= with an API key, no =AH_JWT_SECRET=
+  and no =--server-token-key=. Logging a device in to it:
+
+  #+begin_example
+  $ ah login --server macbook-2012 --json
+  Error: API-key session exchange against http://macbook-2012.home.arpa:39030 failed: HTTP 503 Service Unavailable: oauth error session_signing_unavailable
+  #+end_example
+
+  The server's response carries an explanation in =message=:
+
+  #+begin_example
+  {"error":"session_signing_unavailable","message":"this server has no session signing key configured (set a JWT secret); the API-key session exchange is unavailable"}
+  #+end_example
+
+  =api_key.rs= formats every non-401 failure through =oauth_error_summary=,
+  which keeps only the =error= code (it redacts response bodies, which is
+  right for the OAuth endpoints). The device's user is left with an error
+  code and no hint that the fix is on the hub, or what it is.
+
+* Expected
+
+  CLI/login.md § "OSS single-user servers": "the server offers the exchange
+  only when it runs single-user with a session signing key (JWT secret)
+  configured". Self-Hosted-Fleet.md §3.3: on an API-key server without
+  =AH_JWT_SECRET=, sessions of the §3.1 exchange are signed with a key
+  derived from =--server-token-key= (or the default =token-signing.key=). The
+  spec does not word the error. Not specified. Proposed: the CLI names the
+  cause and the remedy, which is on the hub, e.g. "the server at <url> cannot
+  issue sessions: it has no session signing key. Start it with
+  =--server-token-key <path>= (or set =AH_JWT_SECRET=)".
+
+* Resolved: CLI side
+
+  The exchange's known error codes now map to fixed CLI messages in
+  =api_key.rs= (=known_exchange_failure=): =session_signing_unavailable= names
+  the server URL, the missing session signing key and the remedy
+  (=--server-token-key <path>=, =AH_JWT_SECRET=); =session_mint_failed= gets
+  its own fixed line. Any other body keeps the redacted
+  =oauth_error_summary=, so no server prose is echoed. Spec:
+  Self-Hosted-Fleet.md §3.1.
+
+  Evidence: =test_login_names_remedy_when_hub_cannot_sign_sessions= drives
+  =ah login= against a single-user server with no signing key and asserts the
+  remedy in its output. It runs the server in-process, because =ah server
+  start= no longer starts without a key. The unit tests cover the mapping.
+
+* Resolved: server side
+
+  Root cause: an API-key hub started without =AH_JWT_SECRET= or
+  =--server-token-key= had no session signing key, so the exchange answered
+  =session_signing_unavailable=. Fixed by Self-Hosted-Fleet.md §3.3: such a hub
+  now provisions =token-signing.key= under its state directory (0600, reused
+  on restart). The 503 message that remains for the defensive case now names
+  =AH_JWT_SECRET= and =--server-token-key <PATH>=
+  (=crates/ah-rest-server/src/handlers/api_key_session.rs=).
+
+  Evidence: =crates/ah-cli/tests/oss_hub_default_token_key.rs=
+  (=test_api_key_hub_provisions_default_token_key=,
+  =test_default_token_key_keeps_sessions_across_restart=). The first fails
+  without the fix (reverted, observed to fail), and both pass with it.
+
+* Related
+
+  The fleet hub's configuration (metacraft-labs/infra
+  =machines/server/macbook-2012/configuration.nix=) is being fixed
+  separately to pass the identity flags. That gap is a deployment omission,
+  not this defect. The dotfiles plan
+  =milestones/2026-11-02-Hub-Launched-Fleet-Sessions.milestones.org= (HL1)
+  found it.

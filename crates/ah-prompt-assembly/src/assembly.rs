@@ -66,8 +66,9 @@ pub struct AssemblyRequest<'a> {
     /// The admin `ah-db://` virtual files the launch path read for the
     /// Extensions' fragments, by reference
     /// ([`crate::virtual_files::resolve_virtual_fragments`]); `None` for a
-    /// launch path that has no organization context to read them with, where an
-    /// `ah-db://` fragment refuses the launch.
+    /// launch path that cannot read them (a local launch configured to use a
+    /// remote server, which holds them), where an `ah-db://` fragment refuses
+    /// the launch.
     pub virtual_files: Option<&'a BTreeMap<String, String>>,
     /// The origin of a configuration key, as `--explain` would describe it;
     /// `None` when the key is unset.
@@ -343,11 +344,12 @@ fn render_fragment(
             let files = virtual_files.ok_or_else(|| {
                 anyhow::anyhow!(
                     "prompt fragment '{id}' of Extension '{name}' names the admin virtual file \
-                     '{path}', which only the server can read: it assembles a session's prompt \
-                     with its organization's virtual files, and this launch has no \
-                     organization context. Launch the session through the server (`--server`, \
-                     or a task created over the REST API), or ship the fragment as a file \
-                     inside the Extension"
+                     '{path}', which this launch cannot read: the organization's virtual files \
+                     are held by the server this launch is configured to use, and a local \
+                     launch reads them only from this machine's database (no server \
+                     configured). Launch the session through that server (`--server`, or a \
+                     task created over the REST API), which assembles its prompt with them, or \
+                     ship the fragment as a file inside the Extension"
                 )
             })?;
             files.get(path).cloned().ok_or_else(|| {

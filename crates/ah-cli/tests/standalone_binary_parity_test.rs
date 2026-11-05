@@ -37,13 +37,18 @@ use ah_fleetctl::{
 };
 use std::process::Command;
 
-// Helper function for locating workspace binaries.
-// Uses the deprecated `cargo_bin` function because the `cargo_bin!` macro
-// only works for binaries defined in the current crate. Since we need to
-// locate binaries from different crates, we must use the function.
-#[allow(deprecated)]
+#[path = "common/workspace_bin.rs"]
+mod workspace_bin;
+
+/// The binary `name`: `ah` is this package's own (Cargo sets
+/// `CARGO_BIN_EXE_ah`); the standalone daemons and `ah-fleetctl` belong to
+/// sibling packages of the same name and are located, or built, by
+/// [`workspace_bin::workspace_bin`].
 fn bin(name: &str) -> std::path::PathBuf {
-    assert_cmd::cargo::cargo_bin(name)
+    match name {
+        "ah" => std::path::PathBuf::from(env!("CARGO_BIN_EXE_ah")),
+        other => workspace_bin::workspace_bin(other, other),
+    }
 }
 
 // =============================================================================
@@ -172,7 +177,13 @@ fn test_access_point_shared_fleet_flags() {
     assert_eq!(accesspointd_args.fleet, Some("test-fleet".to_string()));
 
     // ah agent access-point accepts --fleet-name for fleet services
-    let cli = Cli::try_parse_from(["ah", "agent", "access-point", "--fleet-name", "test-fleet"]);
+    let cli = ah_cli::try_parse_on_ah_main_stack([
+        "ah",
+        "agent",
+        "access-point",
+        "--fleet-name",
+        "test-fleet",
+    ]);
     assert!(
         cli.is_ok(),
         "ah agent access-point should accept --fleet-name"
@@ -197,7 +208,7 @@ fn test_access_pointd_config_arg() {
 /// Test that ah agent access-point accepts fleet config path.
 #[test]
 fn test_ah_access_point_fleet_config_arg() {
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "access-point",
@@ -279,7 +290,7 @@ fn test_fleetctl_exec_vs_followers_run_host_selector() {
             .unwrap();
 
     // ah agent followers run --host node-1 -- echo
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "followers",
@@ -311,7 +322,7 @@ fn test_fleetctl_exec_vs_followers_run_tag_selector() {
             .unwrap();
 
     // ah agent followers run --tag os=linux -- echo
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "followers",
@@ -346,8 +357,16 @@ fn test_fleetctl_exec_vs_followers_run_all_flag() {
         FleetctlCli::try_parse_from(["ah-fleetctl", "exec", "--all", "--", "echo"]).unwrap();
 
     // ah agent followers run --all -- echo
-    let cli =
-        Cli::try_parse_from(["ah", "agent", "followers", "run", "--all", "--", "echo"]).unwrap();
+    let cli = ah_cli::try_parse_on_ah_main_stack([
+        "ah",
+        "agent",
+        "followers",
+        "run",
+        "--all",
+        "--",
+        "echo",
+    ])
+    .unwrap();
 
     match fleetctl.command {
         FleetctlCommands::Exec(args) => {
@@ -371,7 +390,8 @@ fn test_sync_fence_default_timeout_parity() {
     let fleetctl = FleetctlCli::try_parse_from(["ah-fleetctl", "sync-fence"]).unwrap();
 
     // ah agent followers sync-fence (default timeout)
-    let cli = Cli::try_parse_from(["ah", "agent", "followers", "sync-fence"]).unwrap();
+    let cli =
+        ah_cli::try_parse_on_ah_main_stack(["ah", "agent", "followers", "sync-fence"]).unwrap();
 
     match fleetctl.command {
         FleetctlCommands::SyncFence(args) => {
@@ -392,8 +412,15 @@ fn test_sync_fence_custom_timeout_parity() {
         FleetctlCli::try_parse_from(["ah-fleetctl", "sync-fence", "--timeout", "60"]).unwrap();
 
     // ah agent followers sync-fence --timeout 60
-    let cli =
-        Cli::try_parse_from(["ah", "agent", "followers", "sync-fence", "--timeout", "60"]).unwrap();
+    let cli = ah_cli::try_parse_on_ah_main_stack([
+        "ah",
+        "agent",
+        "followers",
+        "sync-fence",
+        "--timeout",
+        "60",
+    ])
+    .unwrap();
 
     match fleetctl.command {
         FleetctlCommands::SyncFence(args) => {
@@ -419,7 +446,7 @@ fn test_sync_fence_project_dir_parity() {
     .unwrap();
 
     // ah agent followers sync-fence --project-dir /path/to/project
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "followers",
@@ -458,7 +485,7 @@ fn test_fleet_list_subcommands_exist() {
     assert!(fleetctl.is_ok(), "ah-fleetctl fleet should parse");
 
     // ah agent followers list
-    let cli = Cli::try_parse_from(["ah", "agent", "followers", "list"]);
+    let cli = ah_cli::try_parse_on_ah_main_stack(["ah", "agent", "followers", "list"]);
     assert!(cli.is_ok(), "ah agent followers list should parse");
 }
 
@@ -475,7 +502,8 @@ fn test_fleet_list_json_parity() {
     }
 
     // ah agent followers list --json
-    let cli = Cli::try_parse_from(["ah", "agent", "followers", "list", "--json"]).unwrap();
+    let cli =
+        ah_cli::try_parse_on_ah_main_stack(["ah", "agent", "followers", "list", "--json"]).unwrap();
     let list_args = extract_followers_list_args(cli);
     assert!(list_args.json, "followers list should accept --json flag");
 }
@@ -495,7 +523,8 @@ fn test_unknown_subcommand_rejected() {
     );
 
     // ah agent followers unknown-subcommand
-    let cli_result = Cli::try_parse_from(["ah", "agent", "followers", "unknown-subcommand"]);
+    let cli_result =
+        ah_cli::try_parse_on_ah_main_stack(["ah", "agent", "followers", "unknown-subcommand"]);
     assert!(
         cli_result.is_err(),
         "ah agent followers should reject unknown subcommand"
@@ -514,7 +543,7 @@ fn test_invalid_flag_values_rejected() {
     );
 
     // ah agent followers sync-fence --timeout not-a-number
-    let cli_result = Cli::try_parse_from([
+    let cli_result = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "followers",
@@ -626,7 +655,7 @@ fn test_subcommand_mapping_documented() {
     // Verify each mapping exists by trying to parse minimal valid commands
 
     // ah-followerd vs ah agent enroll (covered elsewhere, just verify existence)
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "enroll",
@@ -636,21 +665,21 @@ fn test_subcommand_mapping_documented() {
     assert!(cli.is_ok(), "ah agent enroll should be available");
 
     // ah-access-pointd vs ah agent access-point
-    let cli = Cli::try_parse_from(["ah", "agent", "access-point"]);
+    let cli = ah_cli::try_parse_on_ah_main_stack(["ah", "agent", "access-point"]);
     assert!(cli.is_ok(), "ah agent access-point should be available");
 
     // ah-fleetctl exec vs ah agent followers run
-    let cli = Cli::try_parse_from(["ah", "agent", "followers", "run", "--", "echo"]);
+    let cli = ah_cli::try_parse_on_ah_main_stack(["ah", "agent", "followers", "run", "--", "echo"]);
     assert!(cli.is_ok(), "ah agent followers run should be available");
 
     // ah-fleetctl sync-fence vs ah agent followers sync-fence
-    let cli = Cli::try_parse_from(["ah", "agent", "followers", "sync-fence"]);
+    let cli = ah_cli::try_parse_on_ah_main_stack(["ah", "agent", "followers", "sync-fence"]);
     assert!(
         cli.is_ok(),
         "ah agent followers sync-fence should be available"
     );
 
     // ah-fleetctl fleet vs ah agent followers list
-    let cli = Cli::try_parse_from(["ah", "agent", "followers", "list"]);
+    let cli = ah_cli::try_parse_on_ah_main_stack(["ah", "agent", "followers", "list"]);
     assert!(cli.is_ok(), "ah agent followers list should be available");
 }

@@ -149,6 +149,64 @@ Hooks are shell commands or HTTP endpoints invoked at key session events. Releva
 
 ---
 
+### Path-triggered instruction rules
+
+**Partial.** Grok Build has no rule syntax whose predicate is a path or a directory.
+
+Instruction files (`Agents.md`, `AGENTS.md`, `CLAUDE.md`, and top-level `*.md` under `.grok/rules/`) are loaded as context the model is asked to follow. They are not a gate. At session start Grok reads the instruction files from the git root down to the working directory. A later read outside that set can discover an instruction file in a directory the session touched and read it when it applies. `[paths] extra_rule_dirs` loads top-level `*.md` from absolute directories (and `~/…`) for every session; a relative path loads nothing, and subdirectories are not scanned. None of these are "when path Y or directory Z is entered, read file X".
+
+Hooks are the closest enforcement point, and they do not do that either:
+
+| Mechanism                    | What it matches                          | What it can do                                                                                                                                                                            |
+| ---------------------------- | ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `PreToolUse` / `PostToolUse` | A tool name or regex, not a path glob    | `PreToolUse` can deny the call. Either event can return `additionalContext`, a note to the model (clipped, and dropped if the tool is denied). The hook does not itself call `read_file`. |
+| Hook `if` (Claude-style)     | Unsupported                              | The handler is skipped. An enforced or managed hook still runs.                                                                                                                           |
+| Skills                       | The skill description against the prompt | Not the path of the tool call.                                                                                                                                                            |
+
+Hooks fail open: a crash, a timeout, or a non-zero exit does not block the tool, except an explicit `PreToolUse` deny. `PostToolUse` cannot deny; the tool has already run. So a hook can remind the model to read file X, or refuse a call, and it cannot make the read happen.
+
+Documented in `~/.grok/docs/user-guide/12-project-rules.md`, `10-hooks.md`, and `26-config-reference.md` (read 2026-10-29). The empirical sections below were recorded against v0.2.73; this answer follows the user guide shipped with the CLI.
+
+---
+
+### Shorthand instructions and slash commands
+
+**Yes.** Shorthand is a context load or a real command, not macro expansion.
+
+| Kind                | Where it lives                                                                                                                             | Invocation                                                                                                                   |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------- |
+| Skill               | `<scope>/.grok/skills/<name>/SKILL.md`, plus `~/.grok/skills/`, `.claude/skills/`, `.cursor/skills/`, `.agents/skills/`, and plugin skills | `user-invocable` defaults to true, so it appears as `/name`. The body is loaded into context. Trailing text is the argument. |
+| Legacy command file | Flat `*.md` in `.grok/commands/`, `.claude/commands/`, `~/.grok/commands/`, and plugin `commands/`                                         | `/stem`, same load-into-context behavior.                                                                                    |
+| Workflow            | `.grok/workflows/*.js` or `.rhai`                                                                                                          | `/name` launches the workflow. This is a real command, not prompt shorthand.                                                 |
+
+A skill that reuses a built-in name does not replace it. The built-in keeps `/name` and the skill is offered as `/local:name`, `/user:name`, or `/plugin:name`. `/m` is a fixed alias of `/model`, not a user alias. `disable-model-invocation: true` stops the model from auto-invoking the skill. `argument-hint` is autocomplete only. The guide does not document `$ARGUMENTS` substitution, and a shell snippet written in the skill body is literal text, not something the harness executes.
+
+Documented in `08-skills.md`, `04-slash-commands.md`, and `09-plugins.md` (read 2026-10-29).
+
+---
+
+### Modifying the built-in tool list
+
+**Yes.** Built-in tools and MCP tools are separate lists.
+
+Built-ins (`read_file`, `search_replace`, `grep`, `list_dir`, `run_terminal_command`, and the others the session advertises) are changed with:
+
+| Control                              | Effect                                                                                                                                                                 |
+| ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--tools`                            | Allowlist. A name that is not a built-in grants nothing. Always-on MCP meta-tools stay.                                                                                |
+| `--disallowed-tools`                 | Removes those names. `Agent` or `Agent(explore)` blocks subagents. When both flags are set, the denylist wins.                                                         |
+| Config feature flags                 | `disable_web_search`, `features.web_fetch`, `features.write_file`, `features.lsp_tools`, `features.image_gen` / `video_gen`, `subagents.enabled`, `workflows.enabled`. |
+| Permissions `allow` / `ask` / `deny` | Leaves the tool on the list and gates the call (`Read(glob)`, `Edit(glob)`, `Bash(…)`, `MCPTool(server__*)`). Deny wins.                                               |
+| `PreToolUse` deny                    | Blocks that call. Fails open if the hook errors.                                                                                                                       |
+
+`--allowed-tools` and `--disallowedTools` are aliases of the permission flags `--allow` / `--deny`. They do not change the offered tool list. `[toolset.*]` does not add or remove tools.
+
+MCP servers are configured under `[mcp_servers.<name>]` and called through `search_tool` / `use_tool` as `server__tool`. They are not added by `--tools`. Turn one off with `enabled = false`, `grok mcp disable`, `disabled_mcp_servers`, `disabled_mcp_tools`, or an org allow/deny list. `--disallowed-tools CallMcpTool` removes the MCP call tool for that turn.
+
+Documented in `14-headless-mode.md`, `22-permissions-and-safety.md`, `07-mcp-servers.md`, `05-configuration.md`, and `26-config-reference.md` (read 2026-10-29).
+
+---
+
 ### How to skip the initial onboarding screens on first launch?
 
 Grok Build v0.2.73 presents several interactive gates on first launch. Agent Harbor
@@ -934,7 +992,7 @@ Measured 2026-10-26.
 - **UI login** (`/login` while the turn is pending): the sign-in screen opens over the pending turn ("A browser window will open … Paste your token here"); a pasted code did not complete a login against the fake endpoints, so completing it needs a real account.
 - grok 0.2.82 (the dev shell's, outside the window) runs headless, but its TUI stops at "A subscription is required" with the probe's fake account, so its next-turn cells are not measured.
 
-**Selected strategy:** Every measured version: **M1′** (rewrite the file, answer `401`) in the pending turn and after.
+**Selected strategy:** Every measured version: **M1′** (rewrite the file, answer `401`) in the pending turn and after; approved by the operator on 2026-10-28 (Credential-Switching.md Q1). Implemented for remote-mode launches on a held `grok login`, on Linux: the shim rewrites the `https://auth.x.ai::<client-id>` entry of the placeholder `auth.json` in the session `GROK_HOME` under grok's own `flock` on `auth.json.lock`, and the proxy answers the pending request with `{"error": {"message": "Your authentication token has expired.", "type": "invalid_request_error", "code": "token_expired"}}` only after the shim acknowledged the write ([Credential-Switching-Shim.md § M1′](Credential-Switching-Shim.md#m1-implemented-2026-10-28-remote-mode)). Checked with the real grok 1.0.52 on 2026-10-28: a `401` to the turn's request was retried with the rewritten login; a `401` to the title request grok sends beside the turn was not (its next title request kept the old login), so the proxy judges a switch on the turn's retry only. Other versions are substituted.
 
 **Needs a real test account:** The browser sign-in of `/login` and `grok login`; whether the documented `auth.json` watcher reacts to a real `grok login` write.
 
@@ -994,6 +1052,62 @@ Grok-specific behavior still matters at the proxy boundary:
 | Skip permission prompts      | `--always-approve` + `[ui] permission_mode = "always-approve"`                                | Automation                                             | Required for non-interactive matrices                      |
 | ACP process isolation        | `grok agent --no-leader`                                                                      | ACP stdio                                              | Avoid shared `~/.grok/leader.sock` backend                 |
 | MITM trust (prototype)       | `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `CODEX_CA_CERTIFICATE` (injected by `raw-tls-mitm-launch`) | Transparent capture only                               | **Not sufficient alone in M1** — see MITM findings         |
+
+### Remote LLM proxy requests
+
+What grok sends through the remote LLM proxy on a held `grok login`, which
+the proxy's allowlist must name
+([LLM-Request-Capture.md § Remote proxy service](../LLM-Request-Capture.md#remote-proxy-service-llm-api-proxy-serve-remote),
+"Path allowlist"). Measured 2026-10-29 with grok 1.0.52 and 1.0.70 (Linux
+builds) through the real device relay and `serve-remote`, against the
+rotating-provider simulator, in a loopback-only network namespace, and
+with grok run directly against local fake backends
+(`GROK_CLI_CHAT_PROXY_BASE_URL`, `GROK_XAI_API_BASE_URL`):
+
+| Host                      | Requests                                                                                                                                                                                                                   | When                                                  |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| `cli-chat-proxy.grok.com` | `GET /`, `/v1/settings`, `/v1/models`, `/v1/bundle/archive`, `/v1/feedback/config`, `/v1/user`; `POST /v1/responses` (title and, for a Responses-backend model, the turn), `/v1/chat/completions` (the turn), `/v1/traces` | Every session                                         |
+| `cli-chat-proxy.grok.com` | `POST /v1/sessions/<id>/signals` (at start, periodically, at exit), `POST /v1/sessions/<id>/turn-deltas` (one per turn)                                                                                                    | Telemetry on                                          |
+| `api.x.ai`                | `POST /v1/tokenize-text`, three per session (system prompt, tools, `AGENTS.md`), with the login's bearer                                                                                                                   | Telemetry on (the `session_context_snapshot` event)   |
+| `auth.x.ai`               | OpenID discovery and the refresh grant, both answered by the proxy                                                                                                                                                         | A placeholder inside grok's 300-second refresh window |
+
+Telemetry is on when grok's settings say so: `[features] telemetry`,
+`GROK_TELEMETRY_ENABLED`, or the account's remote settings. A real
+SuperGrok account turns it on; the simulator's settings do not, so the
+real-binary checks set `GROK_TELEMETRY_ENABLED=1`. The Mixpanel events go
+to `api.mixpanel.com`, which the proxy does not intercept. Until decision
+Q100 the proxy refused the three telemetry requests.
+
+How grok 1.0.70 treats the answers (its `unified.jsonl` log and stderr):
+
+- A `403` to the turn's model request is final: `inference_failed
+is_retryable=false`, and `grok -p` exits 1 at once with "API error (status
+  403 Forbidden): remote_proxy_path_refused" (the body's `error` code).
+- A `403` to a session report or to the tokenizer is logged ("Signals
+  update rejected (403)", "Failed to send turn delta (non-fatal)",
+  "tokenize-text failed status=403") and skipped; the turn completes.
+- A model answer with no visible content is retried (`kind=empty_response`,
+  up to 15 attempts with growing backoff), which runs for minutes.
+
+🚧 **Open: a macOS hang.** A macOS device on release pin `54db4b6ed`
+running grok 1.0.70 (`ai --ah-lite -p hi grok`, which runs `ah grok
+--no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation
+host -- -p hi`) hung until it was killed at 300 seconds, with the proxy
+logging `remote_proxy_path_refused` for requests on both xAI hosts (the
+operator named `cli-chat-proxy.grok.com` and `api.x.ai/v1/tokenize-text`;
+the full refused paths were not reported). No Linux run reproduced a hang: with the
+refusals in place, grok 1.0.52 and 1.0.70 finished in under a second,
+over HTTP/1.1 and HTTP/2, with a project `AGENTS.md` large enough that the
+tokenizer request exceeds an HTTP/2 stream window; a refused turn failed
+at once. The refusals are therefore not shown to be the cause. Not yet
+checked: grok 1.0.70's macOS build (its per-process trust through
+`GROK_EXTRA_CA_BUNDLE` has never run on a Mac, coverage table G3), and what
+a host-home launch loads from the caller's home (`~/.claude.json` MCP
+servers, plugins, skills). The real-binary check
+`real_grok_with_telemetry_completes_its_turn_on_a_held_login`
+(`crates/llm-api-proxy/tests/remote_grok_session_service.rs`) is the
+regression test for the refusals; on a Mac it needs the macOS counterpart
+of its namespace gate.
 
 ---
 
@@ -1395,3 +1509,27 @@ grok sessions list
 - [OpenCode.md](OpenCode.md) — reference ACP-first integration spec
 - Bundled docs: `~/.grok/docs/user-guide/{02-authentication,07-mcp-servers,10-hooks,14-headless-mode,17-sessions}.md`
 - xAI API keys: <https://console.x.ai>
+
+## Live-upgrade declaration
+
+The per-agent part of [Live-Upgrades.md § Session Activity, Checkpoints and Restart Capture](../Live-Upgrades.md#session-activity-checkpoints-and-restart-capture)
+(fields defined in its § Per-agent declarations). "Verified" means observed on
+real traffic; "assumption" means not yet observed, to be verified by LU-M5
+with the version probe and tests that `RecoveryCapability`
+([Agent-Session-Supervision.md §6](../Agent-Session-Supervision.md#6-versioned-recovery-capability-contract))
+records for each version range.
+
+| Field              | Declaration                                                                                                                                                                |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `resume`           | `grok --resume <id>`; the id is the session's UUIDv7 directory under `$GROK_HOME/sessions/` (§ Session continuation). Verified in code (`session_forker.rs`).              |
+| `quit`             | assumption: `/exit`.                                                                                                                                                       |
+| `idle_prompt`      | assumption.                                                                                                                                                                |
+| `turn_end_report`  | `Stop` / `StopFailure` / `StopCancelled` hooks → `ah agent turn-boundary ended` (in code; not observed in this work).                                                      |
+| `sub_agent_report` | assumption: none.                                                                                                                                                          |
+| `background_store` | assumption: none beyond the process tree.                                                                                                                                  |
+| `watcher_classes`  | assumption: as the generic relay rules.                                                                                                                                    |
+| `rearm`            | measured on 1.0.70 in the lab: a killed turn left no background process, so nothing was re-armed; the resumed turn is reported as failed with committed tool results kept. |
+| `resume_behavior`  | measured on 1.0.70 in the lab (mock LLM): after a checkpoint stop and after a mid-turn stop, grok --resume made no request in 40 to 45 s, so it starts no turn by itself.  |
+| `draft`            | assumption: read from the input line on screen.                                                                                                                            |
+| `quirks`           | no `AH_GROK_BINARY` override, so the pending-upgrade check resolves it from the search path only.                                                                          |
+| `tested_versions`  | 1.0.70 (resume_behavior measured in the lab).                                                                                                                              |

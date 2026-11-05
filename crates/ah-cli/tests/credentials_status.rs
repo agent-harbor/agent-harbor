@@ -25,9 +25,11 @@
 //!
 //! # Mocks
 //!
-//! None. Every account, device and credential is an invented fixture, and the
-//! "secrets" in the registry's credential files are marker strings that exist
-//! only to be searched for in the output.
+//! The provider, where a test needs one: `UsageProvider` and `HeldProvider`
+//! replace the provider APIs on loopback, each justified where it is defined.
+//! Nothing else. Every account, device and credential is an invented fixture,
+//! and the "secrets" in the registry's credential files are marker strings
+//! that exist only to be searched for in the output.
 
 #![cfg(unix)]
 
@@ -199,6 +201,7 @@ impl Fixture {
             .expect("wait for ah");
         let run = Run {
             success: output.status.success(),
+            code: output.status.code(),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         };
@@ -488,6 +491,8 @@ fn work_a_readings_replace_the_seeded_row_at_any_time_of_day() {
 /// One finished run of the command.
 struct Run {
     success: bool,
+    /// The exit status; `None` when a signal ended the command.
+    code: Option<i32>,
     stdout: String,
     stderr: String,
 }
@@ -586,8 +591,9 @@ fn assert_no_token_shaped_word(label: &str, text: &str) {
 // ---------------------------------------------------------------------------
 
 /// The real `ah` against a daemon it starts: the table has the spec's columns,
-/// a held window's account waits "in <duration>", a rolled-over window says it
-/// was not observed since its reset, and `--json` is the REST list shape.
+/// a held window's account waits "in <duration>", a rolled-over window
+/// shows its reset time only (milestone AL51), and `--json` is the REST list
+/// shape.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_credentials_status_table_and_json_against_daemon() {
     let mut log = TestLog::new("table_and_json");
@@ -624,8 +630,8 @@ async fn e2e_credentials_status_table_and_json_against_daemon() {
     assert_waits_minutes(work_a);
     let work_b = row(&table.stdout, "codex:work-b");
     assert!(
-        work_b.contains("(not observed since)") && work_b.contains("reset "),
-        "the rolled-over window: {work_b}"
+        work_b.contains("reset at ") && !work_b.contains("0%"),
+        "the rolled-over window, its reset time only (AL51): {work_b}"
     );
 
     let json = fixture.run(&["--json"], &mut log).await;
@@ -777,7 +783,7 @@ async fn e2e_credentials_status_offline_reads_stored_state() {
     assert!(work_a.contains("72% ↺1h"), "{work_a}");
     assert_waits_minutes(work_a);
     let work_b = row(&table.stdout, "codex:work-b");
-    assert!(work_b.contains("(not observed since)"), "{work_b}");
+    assert!(work_b.contains("reset at "), "{work_b}");
 
     let json = fixture.run_command(offline(&["--json"]), &["--json"], &mut log).await;
     assert!(json.success, "the offline JSON run exits 0");
@@ -818,6 +824,16 @@ async fn e2e_credentials_status_offline_reads_stored_state() {
     command.env("AH_DAEMON_DB_PATH", &old);
     let refused = fixture.run_command(command, &["(old schema)"], &mut log).await;
     assert!(!refused.success, "an old schema is an error");
+    // With no hub configured the local store is the whole view: none to
+    // read is "no local copy exists", exit status 4 (milestone AL42;
+    // `specs/CLI/account-limits.md` § Exit status), not a generic error.
+    assert_eq!(
+        refused.code,
+        Some(4),
+        "nothing printed: exit status 4; {}",
+        refused.stderr
+    );
+    assert!(refused.stdout.is_empty(), "{}", refused.stdout);
     assert!(
         refused.stderr.contains("has no account limits store yet"),
         "the error says why: {}",
@@ -837,6 +853,144 @@ async fn e2e_credentials_status_offline_reads_stored_state() {
             .await
             .expect("count the tables");
     assert_eq!(tables, 1, "the reader created or migrated nothing");
+}
+
+/// Decision Q95 (`specs/Remote-LLM-Proxy-Account-Selection.md` § Account
+/// health; `specs/CLI/credentials.md` § `ah credentials status`): on a proxy
+/// host, the health file the remote LLM proxy keeps in the store
+/// (`account-health.json`, written here with the proxy's own types) is shown
+/// by the table (AVAILABLE), the single-account view ("Health" block: state,
+/// since, why, the 401s and the window, the second channel) and `--json`
+/// (each account's `health` object). The run is offline, which also proves
+/// the health is read from the store and not from the daemon.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_credentials_status_shows_account_health_and_its_evidence() {
+    use ah_credentials::account_health::{
+        AccountHealthBook, HealthSettings, SecondChannelResult, write_account_health,
+    };
+    let mut log = TestLog::new("account_health");
+    let fixture = Fixture::new("ah-q95-").await;
+    let now = now_ms();
+    fixture.seed_windows(now).await;
+
+    // What the proxy recorded: claude:work-a met the persistence rule (three
+    // 401s over 3m10s, no account-page check on this host); codex:work-b
+    // answered one 401 a minute ago and is only suspect.
+    let settings = HealthSettings::default();
+    let mut book = AccountHealthBook::new();
+    let first = now - 4 * MINUTE_MS;
+    book.record_auth_failure("claude:work-a", "authentication_error", first, &settings);
+    book.record_second_channel(
+        "claude:work-a",
+        first,
+        SecondChannelResult::unavailable(
+            first,
+            "no account-page check is available on this proxy host",
+        ),
+    );
+    book.record_auth_failure(
+        "claude:work-a",
+        "authentication_error",
+        first + 2 * MINUTE_MS,
+        &settings,
+    );
+    book.record_auth_failure(
+        "claude:work-a",
+        "authentication_error",
+        first + 3 * MINUTE_MS + 10_000,
+        &settings,
+    );
+    book.record_auth_failure(
+        "codex:work-b",
+        "invalid_api_key",
+        now - MINUTE_MS,
+        &settings,
+    );
+    assert!(book.is_unhealthy("claude:work-a"));
+    let store = CredentialsConfig {
+        ah_home_override: Some(fixture.home().to_path_buf()),
+        ..CredentialsConfig::default()
+    }
+    .storage_dir()
+    .expect("the store directory");
+    write_account_health(&store, &book.to_file(now))
+        .await
+        .expect("write the health file");
+
+    let offline = |args: &[&str]| {
+        let mut command = fixture.command(args);
+        command.env("AH_DAEMON_INPROC", "1");
+        command
+    };
+    let table = fixture.run_command(offline(&[]), &[], &mut log).await;
+    assert!(
+        table.success,
+        "the table run failed; see {}",
+        log.path.display()
+    );
+    let work_a = row(&table.stdout, "claude:work-a");
+    assert!(work_a.contains("unhealthy (401)"), "{work_a}");
+    let work_b = row(&table.stdout, "codex:work-b");
+    assert!(work_b.contains("· 401 suspect"), "{work_b}");
+
+    let detail = fixture
+        .run_command(offline(&["claude:work-a"]), &["claude:work-a"], &mut log)
+        .await;
+    assert!(
+        detail.success,
+        "the detail run failed; see {}",
+        log.path.display()
+    );
+    let text = &detail.stdout;
+    for expected in [
+        "  Available          unhealthy (401)\n",
+        "  Health             unhealthy since ",
+        "    why              3 × 401 (authentication_error) over 3m10s, persisting past the 3m \
+         window\n",
+        "    401s             3 from ",
+        "(window 3m, at least 2)\n",
+        "    second channel   unavailable via none at ",
+        ": no account-page check is available on this proxy host\n",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in\n{text}");
+    }
+
+    let json = fixture.run_command(offline(&["--json"]), &["--json"], &mut log).await;
+    assert!(
+        json.success,
+        "the JSON run failed; see {}",
+        log.path.display()
+    );
+    let list: serde_json::Value = serde_json::from_str(&json.stdout).expect("JSON");
+    let health = &account_json(&list, "claude:work-a")["health"];
+    assert_eq!(health["state"], "unhealthy", "{health}");
+    assert_eq!(health["cause"], "persisted", "{health}");
+    assert_eq!(health["failures"], 3, "{health}");
+    assert_eq!(health["window_ms"], 180_000, "{health}");
+    assert_eq!(health["first_failure_at_ms"], first, "{health}");
+    assert_eq!(
+        health["second_channel"]["outcome"], "unavailable",
+        "{health}"
+    );
+    assert!(
+        health["why"]
+            .as_str()
+            .is_some_and(|why| why.contains("persisting past the 3m window")),
+        "{health}"
+    );
+    let suspect = &account_json(&list, "codex:work-b")["health"];
+    assert_eq!(suspect["state"], "suspect", "{suspect}");
+    assert_eq!(suspect["failure_class"], "invalid_api_key", "{suspect}");
+    // The JSON stays the REST list shape for every other field.
+    let _: AccountLimitsList =
+        serde_json::from_str(&json.stdout).expect("--json is still the list shape");
+    for (label, text) in [
+        ("table", &table.stdout),
+        ("detail", text),
+        ("json", &json.stdout),
+    ] {
+        assert_no_secret(label, text);
+    }
 }
 
 /// With registry credential files holding marker secrets, the table, the JSON
@@ -1088,13 +1242,34 @@ async fn e2e_credentials_status_table_shows_al4b_badges_and_no_data_yet() {
             .filter(|key| !AL4_ACCOUNT_FIELDS.contains(&key.as_str()))
             .collect();
         extra.sort_unstable();
+        // AL31 adds the plan read by the subscription model, for an account
+        // whose limit provider has a modelled subscription family
+        // (`ah_subscriptions::account_plan`; here only the Grok account's
+        // `xai`) and for no other.
+        assert_eq!(
+            object.contains_key("subscription"),
+            account["limit_provider"] == "xai",
+            "subscription in {account}"
+        );
+        extra.retain(|key| key.as_str() != "subscription");
+        // AL48 adds the 5-hour limit and the renamed plan tier, served for
+        // `anthropic` accounts and no other.
+        for field in ["five_hour_limit", "plan"] {
+            assert_eq!(
+                object.contains_key(field),
+                account["limit_provider"] == "anthropic",
+                "{field} in {account}"
+            );
+        }
+        extra.retain(|key| !matches!(key.as_str(), "five_hour_limit" | "plan"));
         // AL28 adds the pacing (the dashboard's default order) and the
-        // registry account's creation time.
+        // registry account's creation time; AL44 the ETA to each limit.
         assert_eq!(
             extra,
             [
                 "created_at_ms",
                 "credential_summary",
+                "limit_eta",
                 "pacing",
                 "vault_credentials"
             ],
@@ -2896,4 +3071,137 @@ async fn e2e_account_limits_history_route_and_cli() {
             assert_no_token_shaped_word(&format!("--history {stream}"), text);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// A refresh in flight does not hold the status (milestone AL25, review R1)
+// ---------------------------------------------------------------------------
+
+/// A provider usage API that accepts each connection and never answers
+/// until released, so a refresh is held in flight for as long as the call's
+/// own timeout (`ah_account_limits::api_collectors::CALL_TIMEOUT`) allows.
+/// No fixture server can hold a call open deterministically; this one
+/// replaces `api.anthropic.com` on loopback for the same reasons as
+/// `UsageProvider` (no real accounts in CI, blast radius).
+struct HeldProvider {
+    url: String,
+    accepted: tokio::sync::mpsc::UnboundedReceiver<std::time::Instant>,
+    held: std::sync::Arc<std::sync::Mutex<Vec<tokio::net::TcpStream>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl HeldProvider {
+    async fn start() -> Self {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind the held provider");
+        let url = format!("http://{}", listener.local_addr().expect("its address"));
+        let (sender, accepted) = tokio::sync::mpsc::unbounded_channel();
+        let held = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let task = tokio::spawn({
+            let held = held.clone();
+            async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    held.lock().expect("the held connections").push(stream);
+                    let _ = sender.send(std::time::Instant::now());
+                }
+            }
+        });
+        Self {
+            url,
+            accepted,
+            held,
+            task,
+        }
+    }
+
+    /// Close every held connection: each call held open fails at once.
+    fn release(&self) {
+        self.held.lock().expect("the held connections").clear();
+    }
+}
+
+impl Drop for HeldProvider {
+    fn drop(&mut self) {
+        self.task.abort();
+        self.release();
+    }
+}
+
+/// Milestone AL25: plain `ah credentials status` (no `--refresh`) never waits
+/// for a refresh in flight. The daemon's staleness trigger refreshes the
+/// never-read `claude:work-a` through the usage API, which holds the call
+/// open; the command meanwhile prints the stored state at once, the account's
+/// AGE marked `refreshing…` (spec § Staleness-triggered refresh and the
+/// setup-token probe, "In-flight refreshes"). The trigger is off while the
+/// daemon starts and turned on after (the daemon re-reads its configuration
+/// every tick), so the held call starts while the test waits for it, and
+/// its call timeout cannot run out during the daemon's start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_plain_status_does_not_wait_for_a_refresh_in_flight() {
+    let mut log = TestLog::new("refresh_in_flight");
+    let mut provider = HeldProvider::start().await;
+    let fixture = Fixture::new("ah-al25-i-").await;
+    fixture.without_auto_refresh();
+    let start = fixture
+        .run_command(
+            fixture.ah_command(&["credentials", "status"], &[], Some(&provider.url)),
+            &[],
+            &mut log,
+        )
+        .await;
+    assert!(
+        start.success,
+        "the daemon's first status failed; see {}",
+        log.path.display()
+    );
+    assert!(
+        !row(&start.stdout, "claude:work-a").contains("refreshing"),
+        "no refresh while the trigger is off: {}",
+        start.stdout
+    );
+
+    // The trigger's default (on); the next tick (every 30 s) refreshes.
+    std::fs::remove_file(fixture.home().join("config.toml")).expect("drop the configuration");
+    let accepted_at = tokio::time::timeout(Duration::from_secs(120), provider.accepted.recv())
+        .await
+        .expect("the staleness trigger calls the usage API")
+        .expect("the held provider runs");
+    log.note(&format!(
+        "held call accepted {:?} ago",
+        accepted_at.elapsed()
+    ));
+
+    let started = std::time::Instant::now();
+    let status = fixture
+        .run_command(
+            fixture.ah_command(&["credentials", "status"], &[], Some(&provider.url)),
+            &[],
+            &mut log,
+        )
+        .await;
+    let took = started.elapsed();
+    log.note(&format!("plain status took {took:?}"));
+    assert!(
+        status.success,
+        "plain status failed; see {}",
+        log.path.display()
+    );
+    // The mark is the proof: a status that waited for the refresh would
+    // print the account after it ended, unmarked.
+    let work_a = row(&status.stdout, "claude:work-a");
+    assert!(
+        work_a.contains("refreshing…"),
+        "the held refresh is marked: {work_a}"
+    );
+    assert!(
+        took < ah_account_limits::api_collectors::CALL_TIMEOUT,
+        "the status did not wait out the held call ({took:?})"
+    );
+    assert!(
+        !row(&status.stdout, "codex:work-b").contains("refreshing"),
+        "an account no collector serves is not marked: {}",
+        status.stdout
+    );
+    provider.release();
 }

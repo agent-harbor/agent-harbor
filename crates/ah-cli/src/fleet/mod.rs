@@ -31,7 +31,7 @@
 //! §2.4.2 is explicit that a self-enrollment failure "is recorded on the
 //! enrollment row and surfaced by `ah enroll status`, but it **never** fails
 //! the user's actual command". A process-local error would not survive the
-//! daemon, and the daemon idles out — so the row carries
+//! daemon, which may stop or be restarted at any time — so the row carries
 //! [`EnrollmentEntry::last_error`] and `ah enroll status` reads it back off
 //! disk.
 
@@ -469,9 +469,23 @@ async fn ensure_auto_row(
     // reconnects with the stored identity and skips the mint entirely. A mint
     // happens on first enrollment and after a revocation, never on every
     // daemon start.
-    if identity_material_is_usable(&ctx.paths, name)
-        || staged_capability_is_usable(&ctx.paths, name)
-    {
+    let identity_usable = identity_material_is_usable(&ctx.paths, name);
+    if identity_usable || staged_capability_is_usable(&ctx.paths, name) {
+        // A capability is staged and still redeemable, but an unusable SVID
+        // sits beside it: an earlier pass (or an older build) minted over an
+        // expired SVID without retiring it. Retire it now, or the connector
+        // takes it for the redeemed identity and never redeems the capability.
+        //
+        // Only when both files are present. The connector redeems only when
+        // no certificate is on disk, and while it does, the directory is
+        // partly written (temp files, then the certificate, then the key), so
+        // "no usable SVID" alone is also the connector's own mid-redeem state;
+        // deleting then would destroy an SVID the server has just issued for a
+        // single-use token. A complete, usable SVID beside a staged token (the
+        // redeemed-but-not-yet-scrubbed window) is left alone as well.
+        if has_identity_material(&ctx.paths, name) && !identity_usable {
+            retire_superseded_identity(&ctx.paths, name)?;
+        }
         let mut row = existing.clone().unwrap_or_else(|| auto_row_skeleton(name, &session.server));
         // Repair the narrow window where a previous pass staged the payload and
         // then died before saving the registry: the capability is on disk and
@@ -508,6 +522,13 @@ async fn ensure_auto_row(
     // which is exactly what the caller does with this error.
     let mint = mint_self_enroll_token(session, device_id.as_str(), &device_name).await?;
 
+    // We only get here when the stored SVID, if any, is unusable (expired,
+    // unreadable or about to expire). It must not outlive the mint that
+    // replaces it: the connector redeems the staged capability only when no
+    // certificate is on disk, so a stale one left behind would be taken for
+    // an already-redeemed identity and the enrollment would never reconnect.
+    retire_superseded_identity(&ctx.paths, name)?;
+
     let bootstrap_path =
         stage_bootstrap_payload(ctx, name, &mint.executor_id, &mint.bootstrap_token)
             .context("stage the self-enroll bootstrap payload")?;
@@ -537,6 +558,32 @@ async fn ensure_auto_row(
         "minted a self-enroll capability for this device"
     );
     Ok(EnsureOutcome::Minted)
+}
+
+/// Delete the SVID a freshly minted capability supersedes.
+///
+/// The daemon's two mint paths call this once the replacement capability is in
+/// hand and before it is staged: the reconciler's (§2.4.2, when the stored SVID
+/// has expired) and the revocation re-mint's (§2.4.1). The reconciler also calls
+/// it when it finds a redeemable capability already staged beside an unusable
+/// SVID. The order matters in both directions. Deleting before the mint would
+/// strand a host whose mint then fails with nothing to reconnect with; staging
+/// beside the old SVID makes the connector skip the redeem, because it redeems
+/// only when no certificate is on disk (`production_connector`'s SPIFFE path).
+///
+/// Only the identity directory goes: `bootstrap.json` is its sibling and is
+/// about to be rewritten, and the row's diagnostics live in the registry.
+fn retire_superseded_identity(paths: &EnrollmentPaths, name: &str) -> Result<()> {
+    let identity = identity_dir(paths, name);
+    if identity.exists() {
+        std::fs::remove_dir_all(&identity).with_context(|| {
+            format!(
+                "remove the superseded identity material {}",
+                identity.display()
+            )
+        })?;
+    }
+    Ok(())
 }
 
 /// A fresh daemon-owned row for `name`, before identity is attached.
@@ -920,9 +967,11 @@ impl crate::server::enrollment_pool::RevocationRecovery for SelfEnrollRecovery {
 ///
 /// The order is chosen so a failure cannot leave the host worse off than it
 /// started: the mint runs **first**, and the refused identity material is
-/// deleted only once a replacement capability is in hand. A crash between the
-/// two leaves a staged, unredeemed capability, which the next reconciliation
-/// pass recognizes (`staged_capability_is_usable`) rather than minting over.
+/// deleted only once a replacement capability is in hand. A crash after the
+/// deletion but before staging leaves neither, and the next reconciliation
+/// pass mints again; a crash after staging leaves a staged, unredeemed
+/// capability, which the next pass recognizes (`staged_capability_is_usable`)
+/// rather than minting over.
 async fn remint_auto_enrollment(
     ctx: &FleetContext,
     name: &str,
@@ -1002,17 +1051,7 @@ async fn remint_auto_enrollment(
     };
 
     // The replacement capability is in hand, so the refused material can go.
-    // Only the identity directory: the staged `bootstrap.json` written below is
-    // a sibling of it, and the row's diagnostics live in the registry.
-    let identity = identity_dir(&ctx.paths, name);
-    if identity.exists() {
-        std::fs::remove_dir_all(&identity).with_context(|| {
-            format!(
-                "remove the refused identity material {}",
-                identity.display()
-            )
-        })?;
-    }
+    retire_superseded_identity(&ctx.paths, name)?;
 
     let bootstrap_path =
         stage_bootstrap_payload(ctx, name, &mint.executor_id, &mint.bootstrap_token)
@@ -1096,7 +1135,15 @@ pub enum DaemonSpawn {
 pub async fn poke_daemon_reconcile(spawn: DaemonSpawn) -> Result<Option<String>> {
     let mut stream = match spawn {
         DaemonSpawn::IfAbsent => {
-            let opts = crate::rest_cli::strict_local_daemon_ensure_options()
+            // The observer recipe: a live daemon is poked as it is, whatever
+            // build it runs, and one is spawned (with the same recipe every
+            // on-demand client uses) only when none answers. The strict recipe
+            // would replace a daemon of another build, which ends the sessions
+            // it runs (Auto-Daemonization.md § "Graceful shutdown"); `ah
+            // login` and `ah server remote-tasks` only have to signal it
+            // (§ "Automatic fleet enrollment", step 2), and the reconcile they
+            // ask for reads the shared login store.
+            let opts = crate::rest_cli::observer_local_daemon_ensure_options()
                 .context("resolve the local daemon's control socket")?;
             ah_server::client::ensure_daemon_running(opts)
                 .await

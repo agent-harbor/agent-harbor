@@ -29,7 +29,9 @@
 //!   `GET /v1/users/me/balance` (Kimi; documented) —
 //!   [`moonshot_balance_body`], and `GET /api/monitor/usage/quota/limit`
 //!   (Z.ai; the community CodexBar's reading) — [`zai_quota_limit_body`]
-//!   (milestone AL20). Copilot's token exchange (`GET
+//!   (milestone AL20);
+//! * `GET /v1/api/openplatform/coding_plan/remains` (MiniMax; the community
+//!   scripts' reading) — [`minimax_remains_body`] (milestone AL29). Copilot's token exchange (`GET
 //!   /copilot_internal/v2/token`, [`GITHUB_COPILOT_TOKEN_CALLS`]) and
 //!   GitHub's OAuth token endpoint (`POST /login/oauth/access_token`,
 //!   [`GITHUB_OAUTH_TOKEN_CALLS`]) only count their calls.
@@ -94,6 +96,8 @@ pub enum UsageFixture {
     Moonshot,
     /// `GET /api/monitor/usage/quota/limit` (Z.ai; milestone AL20).
     Zai,
+    /// `GET /v1/api/openplatform/coding_plan/remains` (MiniMax; milestone AL29).
+    Minimax,
 }
 
 impl UsageFixture {
@@ -109,6 +113,7 @@ impl UsageFixture {
             UsageFixture::DeepSeek => "deepseek",
             UsageFixture::Moonshot => "moonshot",
             UsageFixture::Zai => "zai",
+            UsageFixture::Minimax => "minimax",
         }
     }
 
@@ -124,6 +129,7 @@ impl UsageFixture {
             UsageFixture::DeepSeek => deepseek_balance_body(),
             UsageFixture::Moonshot => moonshot_balance_body(),
             UsageFixture::Zai => zai_quota_limit_body(),
+            UsageFixture::Minimax => minimax_remains_body(),
         })
     }
 }
@@ -345,6 +351,39 @@ pub fn anthropic_usage_body() -> Value {
     })
 }
 
+/// An invented `/api/oauth/usage` body with its windows only in `limits[]`
+/// (milestone AL50, the body variant `v2`; shape only, **U** until AL50's
+/// live capture): a `session`, a `weekly` and two per-model `weekly_scoped`
+/// entries with [`anthropic_usage_body`]'s values, and one entry of a kind
+/// no parser knows, which is skipped. Four windows.
+pub fn anthropic_usage_body_limits_only() -> Value {
+    json!({
+        "limits": [
+            {"kind": "session", "group": "session", "percent": 31.0,
+             "resets_at": "2026-10-22T15:00:00.000000+00:00", "severity": "normal",
+             "is_active": true, "scope": null},
+            {"kind": "weekly", "group": "weekly", "percent": 58.0,
+             "resets_at": "2026-10-27T09:00:00.000000+00:00", "severity": "normal",
+             "is_active": false, "scope": null},
+            {"kind": "weekly_scoped", "group": "weekly", "percent": 12.0,
+             "resets_at": "2026-10-27T09:00:00.000000+00:00", "severity": "normal",
+             "is_active": false, "scope": {"model": {"display_name": "Opus"}}},
+            {"kind": "weekly_scoped", "group": "weekly", "percent": 44.0,
+             "resets_at": null, "severity": "normal",
+             "is_active": false, "scope": {"model": {"display_name": "Sonnet"}}},
+            {"kind": "fixture_unknown_kind", "group": "fixture", "percent": 99.0,
+             "resets_at": null, "severity": "normal", "is_active": false, "scope": null}
+        ],
+        "organization_uuid": "fixture-org-al8-0001"
+    })
+}
+
+/// An invented `/api/oauth/usage` body with an empty `limits[]` and no window
+/// member (milestone AL50): "no subscription windows".
+pub fn anthropic_usage_body_limits_empty() -> Value {
+    json!({"limits": [], "organization_uuid": "fixture-org-al8-0001"})
+}
+
 /// An invented `/backend-api/wham/usage` body: the plan windows, an
 /// additional limit and the credits balance.
 pub fn chatgpt_usage_body() -> Value {
@@ -563,6 +602,36 @@ pub fn zai_quota_limit_body() -> Value {
     })
 }
 
+/// The intervals the MiniMax fixture names, Unix milliseconds: a five-hour
+/// interval ending 2027-01-15T10:00:00Z and a daily one ending
+/// 2027-01-16T00:00:00Z, each as `(start_time, end_time)`.
+pub const MINIMAX_INTERVALS_MS: [(i64, i64); 2] = [
+    (1_799_989_200_000, 1_800_007_200_000),
+    (1_800_000_000_000, 1_800_086_400_000),
+];
+
+/// An invented `/v1/api/openplatform/coding_plan/remains` body in the layout
+/// the community scripts read (`model_remains[]` with per-model interval
+/// counts; unconfirmed on the wire, `ah_account_limits::bodies`): a
+/// five-hour text model, a daily speech model and an unmetered image model.
+pub fn minimax_remains_body() -> Value {
+    let [(text_start, text_end), (speech_start, speech_end)] = MINIMAX_INTERVALS_MS;
+    json!({
+        "model_remains": [
+            {"model_name": "MiniMax-M2", "start_time": text_start, "end_time": text_end,
+             "remains_time": 3_600_000, "current_interval_total_count": 1500,
+             "current_interval_usage_count": 1380},
+            {"model_name": "speech-2.6-hd", "start_time": speech_start,
+             "end_time": speech_end, "remains_time": 43_200_000,
+             "current_interval_total_count": 200, "current_interval_usage_count": 200},
+            {"model_name": "image-01", "start_time": speech_start, "end_time": speech_end,
+             "remains_time": 43_200_000, "current_interval_total_count": 0,
+             "current_interval_usage_count": 0}
+        ],
+        "base_resp": {"status_code": 0, "status_msg": "success"}
+    })
+}
+
 fn has_bearer(headers: &HeaderMap) -> bool {
     headers
         .get(header::AUTHORIZATION)
@@ -662,6 +731,11 @@ pub(crate) async fn moonshot_balance(
 
 pub(crate) async fn zai_quota_limit(State(state): State<AppState>, headers: HeaderMap) -> Response {
     respond(&state, UsageFixture::Zai, &headers, None)
+}
+
+/// `GET /v1/api/openplatform/coding_plan/remains` (MiniMax; milestone AL29).
+pub(crate) async fn minimax_remains(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    respond(&state, UsageFixture::Minimax, &headers, None)
 }
 
 /// `GET /copilot_internal/v2/token`: the exchange of a GitHub token for a

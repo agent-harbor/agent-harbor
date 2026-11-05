@@ -33,6 +33,8 @@ pub mod filesystem_sandbox;
 pub mod format;
 pub mod ipc;
 pub mod link_resolver;
+/// A session's captured LLM traffic (HD-AREQ5), reassembled from its AHR file.
+pub mod llm_traffic;
 pub mod non_interactive;
 pub mod passthrough_recorder;
 pub mod pty;
@@ -41,12 +43,19 @@ pub mod pty_utils;
 #[cfg(windows)]
 #[path = "pty_utils_windows.rs"]
 pub mod pty_utils;
+/// A writer that never blocks its caller and never drops what it accepted:
+/// the live recorder's PTY input and terminal output.
+pub mod queued_writer;
 // session_moments is a Unix-domain-socket IPC server (tokio UnixListener/
 // UnixStream), so it is Unix-only. Nothing references it on Windows.
 /// The gate that decides whether Agent Harbor may answer a third-party
 /// agent's own safety confirmation for a destructive command.
 /// @spec specs/Agent-Safety-Prompts.md § "Auto-accepting safety prompts"
 pub mod safety_prompt_gate;
+/// The terminal model and screen snapshot a late-attaching follower is
+/// painted from.
+/// @spec specs/REST-Service/API.md § "Attach Session Terminal"
+pub mod screen_snapshot;
 #[cfg(unix)]
 pub mod session_moments;
 pub mod snapshot_association;
@@ -116,7 +125,8 @@ pub use terminal_size::{
     InvalidTerminalDimensions, usable_terminal_dimensions, validate_terminal_dimensions,
 };
 pub use terminal_state::{
-    ColumnIndex, InMemoryLineIndex, LineIndex, ScreenLineIndex, TermFeatures, TerminalState,
+    ColumnIndex, InMemoryLineIndex, LineIndex, ProgramCursor, SavedMainScreen, ScreenLineIndex,
+    TermFeatures, TerminalState,
 };
 pub use writer::{AhrWriter, WriterConfig, now_ns};
 
@@ -128,12 +138,14 @@ pub use non_interactive::{
 
 pub mod ahr_events;
 pub mod reader;
+pub mod recording_seal;
 pub mod replay;
 pub use ahr_events::{AhrEvent, AhrSnapshot};
 pub use reader::AhrReader;
 pub use replay::{
-    BranchPointsResult, InterleavedItem, ReplayResult, create_branch_points,
-    interleave_with_terminal_state, replay_ahr_events, replay_ahr_file,
+    BranchPointsResult, InterleavedItem, ReplayResult, TerminalMoment, create_branch_points,
+    interleave_with_terminal_state, replay_ahr_events, replay_ahr_file, terminal_lines,
+    terminal_state_at,
 };
 
 #[cfg(all(test, unix))]

@@ -90,7 +90,8 @@ struct OneShotArgs {
 /// 2026-10-24): `codex exec` (alias `e`, codex 0.162), `opencode run`
 /// (1.19.0), `claude -p/--print`, `grok -p/--single`, `agy -p/--print` with
 /// its `--prompt` alias (1.3.5; `--prompt-interactive` is the interactive
-/// one), and `amp -x/--execute`.
+/// one), `amp -x/--execute`, and `muse exec` (Muse Code 1.4.8; Muse campaign
+/// M4).
 const ONE_SHOT_ARGS: &[OneShotArgs] = &[
     OneShotArgs {
         agent: AgentSoftware::Codex,
@@ -131,6 +132,11 @@ const ONE_SHOT_ARGS: &[OneShotArgs] = &[
                 short: None,
             },
         ],
+    },
+    OneShotArgs {
+        agent: AgentSoftware::Muse,
+        subcommands: &["exec"],
+        options: &[],
     },
     OneShotArgs {
         agent: AgentSoftware::Amp,
@@ -352,6 +358,10 @@ mod tests {
             (AgentSoftware::AntiGravity, &["--prompt=hi"][..]),
             (AgentSoftware::Amp, &["-x", "hi"][..]),
             (AgentSoftware::Amp, &["--execute", "hi"][..]),
+            (
+                AgentSoftware::Muse,
+                &["--trust-workspace", "exec", "hi"][..],
+            ),
         ];
         for (agent, list) in one_shot {
             assert!(
@@ -362,6 +372,8 @@ mod tests {
         let interactive = [
             (AgentSoftware::Codex, &["--search"][..]),
             (AgentSoftware::Codex, &["--", "exec"][..]),
+            (AgentSoftware::Muse, &["--", "exec"][..]),
+            (AgentSoftware::Muse, &["resume", "a-session"][..]),
             (AgentSoftware::Opencode, &["--model", "x/y"][..]),
             (
                 AgentSoftware::Claude,

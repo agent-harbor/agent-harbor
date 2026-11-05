@@ -38,27 +38,74 @@ use tracing::{info, warn};
 /// Dropping this guard is the lifecycle boundary: a never-bound `Server`, a
 /// dropped `BoundServer`, and a cancelled/completed serving future all cancel
 /// the executor/recording/BYO tasks they own.
+///
+/// Each handle carries the name of the task it aborts (see [`task_names`]),
+/// so the tests that check which tasks a server owns name the tasks they
+/// expect instead of only counting them: a task added to the server without
+/// a test update fails with its name in the message.
 #[derive(Default)]
 struct DependencyTaskGuard {
-    handles: Vec<tokio::task::AbortHandle>,
+    handles: Vec<(&'static str, tokio::task::AbortHandle)>,
 }
 
 impl DependencyTaskGuard {
     fn new(handles: Vec<tokio::task::AbortHandle>) -> Self {
-        Self { handles }
+        Self {
+            handles: handles
+                .into_iter()
+                .map(|handle| (task_names::DEPENDENCY_CONSTRUCTION, handle))
+                .collect(),
+        }
     }
 
-    fn push(&mut self, handle: tokio::task::AbortHandle) {
-        self.handles.push(handle);
+    fn push(&mut self, name: &'static str, handle: tokio::task::AbortHandle) {
+        self.handles.push((name, handle));
+    }
+
+    /// The names of the owned tasks, sorted, for the ownership tests.
+    #[cfg(test)]
+    fn names(&self) -> Vec<&'static str> {
+        let mut names: Vec<_> = self.handles.iter().map(|(name, _)| *name).collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// The owned abort handles, for the tests that watch them finish.
+    #[cfg(test)]
+    fn abort_handles(&self) -> Vec<tokio::task::AbortHandle> {
+        self.handles.iter().map(|(_, handle)| handle.clone()).collect()
     }
 }
 
 impl Drop for DependencyTaskGuard {
     fn drop(&mut self) {
-        for handle in &self.handles {
+        for (_, handle) in &self.handles {
             handle.abort();
         }
     }
+}
+
+/// The names [`DependencyTaskGuard`] records for the tasks a server owns.
+mod task_names {
+    /// the tasks dependency construction spawned (`DefaultServerDependencies::into_state_with_abort_handles`), which reach the server unnamed
+    pub(super) const DEPENDENCY_CONSTRUCTION: &str = "dependency construction";
+    pub(super) const GITHUB_PAUSE_SWEEPER: &str = "GitHub pause sweeper";
+    pub(super) const WHATSAPP_RATE_LIMIT_SWEEPER: &str = "WhatsApp rate-limit sweeper";
+    pub(super) const OPERATION_ORPHAN_SWEEPER: &str = "operation orphan sweeper";
+    pub(super) const WORKSPACE_FEED_COMMIT_SWEEP: &str = "workspace feed commit sweep";
+    pub(super) const OPERATION_PROGRESS_DRIVER: &str = "operation progress driver";
+    pub(super) const SUGGESTION_AUTO_APPROVAL_REAPER: &str = "suggestion auto-approval reaper";
+    pub(super) const LOGIN_SURFACE_IDLE_REAPER: &str = "login-surface idle reaper";
+    pub(super) const LOGIN_REQUEST_EXPIRY_SWEEPER: &str = "login-request expiry sweeper";
+    pub(super) const INBOUND_EMAIL_DISPATCHER: &str = "inbound email dispatcher";
+    pub(super) const IMAP_INBOUND_SOURCE: &str = "IMAP inbound source";
+    pub(super) const SCHEDULED_TASKS_RUNNER: &str = "scheduled tasks runner";
+    pub(super) const RATE_LIMIT_WAKE_WORKER: &str = "rate-limit wake worker";
+    pub(super) const CREDENTIAL_FACTS_DERIVER: &str = "account limits credential facts deriver";
+    pub(super) const HISTORY_RETENTION: &str = "account limits history retention";
+    pub(super) const BRANCH_MAINTENANCE: &str = "branch maintenance worker";
+    pub(super) const FEEDBACK_DELIVERY_RECOVERY: &str = "feedback delivery recovery";
+    pub(super) const INBOX_CACHE_EXPIRY_NOTIFIER: &str = "inbox cache-expiry notifier";
 }
 
 /// Prefix used when announcing the server's listening port.
@@ -284,7 +331,7 @@ impl Server {
         let start_unported_global_supervisors = should_start_unported_global_supervisors(&config);
         if start_unported_global_supervisors {
             let sweeper = crate::github_inbound::spawn_pause_sweeper(state.clone());
-            dependency_tasks.push(sweeper.abort_handle());
+            dependency_tasks.push(task_names::GITHUB_PAUSE_SWEEPER, sweeper.abort_handle());
         }
 
         // WhatsApp-Channel M3: spawn the rate-limit sweeper task.  Same
@@ -295,7 +342,10 @@ impl Server {
         // [`crate::whatsapp_inbound::sweep_rate_limit_once`].
         if start_unported_global_supervisors {
             let sweeper = crate::whatsapp_inbound::spawn_rate_limit_sweeper(state.clone());
-            dependency_tasks.push(sweeper.abort_handle());
+            dependency_tasks.push(
+                task_names::WHATSAPP_RATE_LIMIT_SWEEPER,
+                sweeper.abort_handle(),
+            );
         }
 
         // Graph-Workflows GW1: the operation orphan sweep. Every replica runs
@@ -308,7 +358,17 @@ impl Server {
         // settled-operations policy ah-migrate converges and the real-hosted
         // boot verifies (`validate_real_hosted_task_operations_posture`).
         let sweeper = crate::handlers::operations::spawn_orphan_sweeper(state.clone());
-        dependency_tasks.push(sweeper.abort_handle());
+        dependency_tasks.push(task_names::OPERATION_ORPHAN_SWEEPER, sweeper.abort_handle());
+
+        // Inbox Prioritization M4: `SessionCacheExpiring` before a boosted
+        // cache deadline. Started only when `inbox.notify-before` is set and
+        // a notification store is wired.
+        if let Some(notifier) = crate::inbox::start_cache_expiry_notifier(&state) {
+            dependency_tasks.push(
+                task_names::INBOX_CACHE_EXPIRY_NOTIFIER,
+                notifier.abort_handle(),
+            );
+        }
 
         // Enabled-Practices EP17: the workspace feed's commit sweep. A startup
         // pass, then one per `workspace_feed_sweep_interval`: the tracked
@@ -321,7 +381,10 @@ impl Server {
         // without a project materializer directory has nothing it could plan
         // and does not start it.
         if let Some(sweep) = crate::workspace_feed_sweep::start_commit_sweep(&state) {
-            dependency_tasks.push(sweep.abort_handle());
+            dependency_tasks.push(
+                task_names::WORKSPACE_FEED_COMMIT_SWEEP,
+                sweep.abort_handle(),
+            );
         }
 
         // Graph-Workflows GW2: the operation progress driver. Every replica
@@ -338,7 +401,7 @@ impl Server {
         // then makes runs on the request login, signed for the operation's
         // own organization, exactly as that organization's request would.
         let driver = crate::handlers::operations::spawn_progress_driver(state.clone());
-        dependency_tasks.push(driver.abort_handle());
+        dependency_tasks.push(task_names::OPERATION_PROGRESS_DRIVER, driver.abort_handle());
 
         // Session-Sharing M9 (item A11): spawn the auto-approval-after-delay
         // reaper.  It ticks every ~10 s and auto-approves any pending
@@ -348,7 +411,10 @@ impl Server {
         // `handlers::suggestions::run_auto_approval_sweep_at`.
         if start_unported_global_supervisors {
             let reaper = crate::handlers::suggestions::spawn_auto_approval_reaper(state.clone());
-            dependency_tasks.push(reaper.abort_handle());
+            dependency_tasks.push(
+                task_names::SUGGESTION_AUTO_APPROVAL_REAPER,
+                reaper.abort_handle(),
+            );
         }
 
         // Login-Surface-Lifecycle: spawn the idle-surface reaper. It ticks every
@@ -359,7 +425,10 @@ impl Server {
         // tests drive a single tick via `handlers::login::run_login_surface_reap_sweep`.
         if start_unported_global_supervisors {
             let surface_reaper = crate::handlers::login::spawn_login_surface_reaper();
-            dependency_tasks.push(surface_reaper.abort_handle());
+            dependency_tasks.push(
+                task_names::LOGIN_SURFACE_IDLE_REAPER,
+                surface_reaper.abort_handle(),
+            );
         }
 
         // Credential-Automation M24: spawn the login-request expiry sweeper. It
@@ -370,7 +439,10 @@ impl Server {
         if start_unported_global_supervisors {
             let expiry_sweeper =
                 crate::handlers::login::spawn_login_request_expiry_sweeper(state.clone());
-            dependency_tasks.push(expiry_sweeper.abort_handle());
+            dependency_tasks.push(
+                task_names::LOGIN_REQUEST_EXPIRY_SWEEPER,
+                expiry_sweeper.abort_handle(),
+            );
         }
 
         // Inbound Email M3: purpose dispatch consumes the inbound message
@@ -381,14 +453,17 @@ impl Server {
             let dispatcher = std::sync::Arc::new(
                 crate::inbound_email::handlers::production_dispatcher(&state),
             );
-            dependency_tasks.push(dispatcher.spawn(receiver).abort_handle());
+            dependency_tasks.push(
+                task_names::INBOUND_EMAIL_DISPATCHER,
+                dispatcher.spawn(receiver).abort_handle(),
+            );
         }
 
         // Inbound Email M8: a self-hosted deployment's IMAP catch-all
         // mailbox, polled into the same ingestion and purpose dispatch. A
         // misconfigured `[inbound-email.imap]` table refuses startup.
         if let Some(task) = start_imap_inbound_source(&config, &state)? {
-            dependency_tasks.push(task);
+            dependency_tasks.push(task_names::IMAP_INBOUND_SOURCE, task);
         }
 
         // Email-Channel M3: when an email dispatcher + per-row
@@ -563,7 +638,10 @@ impl Server {
                     tracing::error!(error = %e, "Scheduled Tasks Runner exited with error");
                 }
             });
-            dependency_tasks.push(runner_task.abort_handle());
+            dependency_tasks.push(
+                task_names::SCHEDULED_TASKS_RUNNER,
+                runner_task.abort_handle(),
+            );
             (handle.wakeup_tx, handle.shutdown_tx)
         };
         // RAR5: sessions the LLM API proxy parked `Dormant` until their
@@ -575,7 +653,10 @@ impl Server {
                 state.session_store.clone(),
                 state.task_controller.clone(),
             );
-            dependency_tasks.push(tokio::spawn(worker.run()).abort_handle());
+            dependency_tasks.push(
+                task_names::RATE_LIMIT_WAKE_WORKER,
+                tokio::spawn(worker.run()).abort_handle(),
+            );
         }
         // Account limits (AL6): keep this device's credential expiry facts
         // current from the registry's local metadata. Only the open server
@@ -591,7 +672,7 @@ impl Server {
                     device_id,
                     ah_local_db::DEFAULT_TENANT_ID.to_string(),
                 );
-                dependency_tasks.push(deriver.abort_handle());
+                dependency_tasks.push(task_names::CREDENTIAL_FACTS_DERIVER, deriver.abort_handle());
             }
             // Account limits (AL18): prune the history to the retention
             // tiers, on a daemon and on a server alike, holding back this
@@ -601,13 +682,13 @@ impl Server {
                 config.account_limits_device_id.clone(),
                 config.account_limits_sync.clone(),
             );
-            dependency_tasks.push(retention.abort_handle());
+            dependency_tasks.push(task_names::HISTORY_RETENTION, retention.abort_handle());
         }
         let mut state = state;
         state.scheduled_tasks_wakeup_tx = Some(scheduled_tasks_wakeup_tx);
         *state.scheduled_tasks_shutdown_tx.lock().unwrap() = Some(scheduled_tasks_shutdown_tx);
         if let Some(handle) = start_branch_maintenance_worker_from_state(&mut state) {
-            dependency_tasks.push(handle);
+            dependency_tasks.push(task_names::BRANCH_MAINTENANCE, handle);
         }
         // Session-Sharing M11 (WS15): on the real-hosted boot path the cell carries
         // the commercial share backends (concurrency metering + enforced-SSO gate)
@@ -724,6 +805,7 @@ impl Server {
             hosted_request_pool: hosted_request_pool.clone(),
             sdk_tokens: Some(state.sdk_tokens.clone()),
             recording_upload_tokens,
+            ui_auth: Some(state.ui_auth.clone()),
         };
         let novnc_tenant_config = tenant_config.clone();
 
@@ -905,6 +987,12 @@ impl Server {
             // under `/tasks/:id`. See `handlers::sdk::ask`.
             .route("/ask", post(handlers::sdk::ask))
             // Task management
+            // Workspace Template catalog (Workspace-Templates M6): the one
+            // category of `GET /extensions` that exists today.
+            .route(
+                "/extensions",
+                get(handlers::workspace_templates::list_extensions),
+            )
             // Extras management (EX5) — list/info/add/remove/install/publish
             .route(
                 "/extras",
@@ -966,6 +1054,10 @@ impl Server {
             // (re-run the M2 login flow via the M5 orchestrator) / Verify /
             // 2FA / browser-session / reset. All endpoints reuse the tenant
             // middleware and are scoped to the caller's (tenant, user) owner.
+            // Account onboarding (specs/Account-Onboarding.md OB5): a pasted
+            // coding-plan key, checked with its provider, then stored. Same
+            // tenant middleware and owner scoping as the credentials routes.
+            .route("/accounts", post(handlers::credentials::create_account))
             .route("/credentials", get(handlers::credentials::list_credentials))
             .route(
                 "/credentials/:id",
@@ -1104,6 +1196,28 @@ impl Server {
                 get(handlers::operations::list_wait_events)
                     .post(handlers::operations::deliver_wait_event),
             )
+            // GW4: durable workflow-graph runs — a pinned definition lowered
+            // into rounds of node instances, each operation node an operation
+            // of the task. SDK routes: see `handlers::workflow_runs` for the
+            // role gate and `sdk_auth::authorize_workflow_run_tail` for the
+            // allowlist.
+            .route(
+                "/tasks/:id/workflow-runs",
+                get(handlers::workflow_runs::list_workflow_runs)
+                    .post(handlers::workflow_runs::start_workflow_run),
+            )
+            .route(
+                "/tasks/:id/workflow-runs/:run_id",
+                get(handlers::workflow_runs::read_workflow_run),
+            )
+            .route(
+                "/tasks/:id/workflow-runs/:run_id/wait",
+                get(handlers::workflow_runs::wait_workflow_run),
+            )
+            .route(
+                "/tasks/:id/workflow-runs/:run_id/cancel",
+                post(handlers::workflow_runs::cancel_workflow_run),
+            )
             // Where this task's work actually ran (M19). Guarded by NORMAL
             // REST auth and deliberately ABSENT from the SDK allowlist in
             // `sdk_auth.rs`: `requires` and `tier` are write-only inputs to
@@ -1221,6 +1335,12 @@ impl Server {
             .route(
                 "/login-requests/:id/surface",
                 get(handlers::login::get_login_surface),
+            )
+            // GET /login-capabilities - every provider an account can be added
+            // for (Account-Onboarding OB6), so the picker is data.
+            .route(
+                "/login-capabilities",
+                get(handlers::login::get_login_providers),
             )
             // GET /login-capabilities/{provider} - per-provider Add-account consent
             // descriptor (benefit headline + hard-credential grant options).
@@ -1409,6 +1529,15 @@ impl Server {
             .route("/sessions", post(handlers::sessions::create_session))
             // GET /sessions - list sessions
             .route("/sessions", get(handlers::sessions::list_sessions))
+            // GET /inbox - the waiting items in the next-item selector's order
+            // (specs/Inbox-Prioritization.md § "Next-Item Selector")
+            .route("/inbox", get(handlers::inbox::get_inbox))
+            // Federated-Remote-Daemon M2: the coarse lifecycle feed a local
+            // daemon follows for its index of this server's sessions.
+            .route(
+                "/session-lifecycle/events",
+                get(handlers::session_lifecycle::stream_session_lifecycle),
+            )
             .route(
                 "/sessions/:id/files",
                 get(handlers::sessions::list_session_files),
@@ -1561,7 +1690,7 @@ impl Server {
             )
             .route(
                 "/sessions/:id/participants",
-                get(handlers::sessions::get_session_participants),
+                get(handlers::sessions::session_participants),
             )
             // Session-Sharing M7 — Manage panel roster control: remove a
             // participant (DELETE) or downgrade their authority (PATCH).
@@ -1666,6 +1795,33 @@ impl Server {
                 "/sessions/:id/conversation",
                 get(handlers::sessions::export_conversation),
             )
+            // The LLM traffic visualizer (specs/LLM-Traffic-Visualizer.md).
+            .route(
+                "/sessions/:id/llm-traffic",
+                get(handlers::session_llm_traffic::get_llm_traffic),
+            )
+            .route(
+                "/sessions/:id/llm-traffic/exchanges/:exchange_id",
+                get(handlers::session_llm_traffic::get_llm_traffic_exchange),
+            )
+            .route(
+                "/sessions/:id/llm-traffic/stream",
+                get(handlers::session_llm_traffic::stream_llm_traffic),
+            )
+            .route(
+                "/sessions/:id/llm-traffic/export",
+                get(handlers::session_llm_traffic::export_llm_traffic),
+            )
+            // Fleet-Session-Archive FSA5 — search the session index of the
+            // caller's tenant, and excerpt one session around a match.
+            .route(
+                "/search/sessions",
+                get(handlers::session_search::search_sessions),
+            )
+            .route(
+                "/sessions/:id/excerpt",
+                get(handlers::session_search::session_excerpt),
+            )
             // Fleet-Session-Archive FSA4 — register an imported session; its
             // recording uploads through the two routes below.
             .route(
@@ -1691,10 +1847,32 @@ impl Server {
                 "/native-sessions/resume",
                 post(handlers::session_continuation::resume_native_session),
             )
+            // Self-Hosted-Fleet M20 — a local daemon registers a session that
+            // runs on its machine, and serves attach and diff of such sessions
+            // over its reverse stream (Auto-Daemonization.md § Daemon as local
+            // proxy, items 5 and 6).
+            .route(
+                "/sessions/:id/direct",
+                put(handlers::direct_sessions::register_direct_session),
+            )
+            .route(
+                "/daemon-channel",
+                get(handlers::direct_sessions::daemon_channel_stream),
+            )
+            .route(
+                "/daemon-channel/:request_id",
+                post(handlers::direct_sessions::daemon_channel_answer),
+            )
             // M10 — AHR upstream streaming
+            // The default 2 MiB body limit would refuse a single large frame
+            // (an imported tool output of several MiB); the route's own bound
+            // is `RECORDING_APPEND_MAX_BODY_BYTES` (Fleet-Session-Archive.md
+            // §3 "Upload format").
             .route(
                 "/sessions/:id/recording/append",
-                post(handlers::recording::append_recording),
+                post(handlers::recording::append_recording).layer(DefaultBodyLimit::max(
+                    ah_rest_api_contract::RECORDING_APPEND_MAX_BODY_BYTES,
+                )),
             )
             .route(
                 "/sessions/:id/recording/finalize",
@@ -1733,6 +1911,16 @@ impl Server {
             .route(
                 "/executors/summary",
                 get(handlers::executors::get_executor_summary),
+            )
+            // Self-Hosted-Fleet M14: the daemon's connected servers and their
+            // executors, for launching on the fleet from the local WebUI.
+            .route(
+                "/fleet/servers",
+                get(handlers::fleet_servers::list_fleet_servers),
+            )
+            .route(
+                "/fleet/servers/:name/executors",
+                get(handlers::fleet_servers::list_fleet_server_executors),
             )
             // Cloud-VM enrollment (M13).  Token-or-IID → SVID and the
             // second-stage bootstrap-payload pickup.  See
@@ -1883,6 +2071,10 @@ impl Server {
             .route(
                 "/workspaces/:id/configuration",
                 get(handlers::workspaces::get_workspace_configuration),
+            )
+            .route(
+                "/workspaces/:id/org-chart",
+                get(handlers::workspaces::get_workspace_org_chart),
             )
             .route(
                 "/workspaces/:id/enrollment",
@@ -2164,6 +2356,12 @@ impl Server {
                 get(handlers::history::list_conversations),
             )
             .route("/history/search", get(handlers::history::search))
+            // SDS17: the screen-activity archive search (entries, not
+            // conversations; `ah history search --source screen-activity`).
+            .route(
+                "/history/screen-activity/search",
+                get(handlers::screen_activity::search),
+            )
             .route(
                 "/history/conversations/:id",
                 get(handlers::history::get_conversation),
@@ -2615,6 +2813,34 @@ impl Server {
                 // code minted over the control socket (`ah webui --open`);
                 // nothing on HTTP mints one.
                 .route("/auth/ui-login", get(crate::data_auth::ui_login))
+                // Self-Hosted-Fleet §3.9 (step 2a): the WebUI password sign-in.
+                // It authenticates its own caller, so it is tenant-exempt.
+                .route(
+                    "/auth/password/session",
+                    post(crate::webui_password::password_session),
+                )
+                // Self-Hosted-Fleet §3.9 (step 2b): the passkey sign-in. The sign-in
+                // routes authenticate their own caller; enrolment needs a WebUI session.
+                .route(
+                    "/auth/webui/sign-in",
+                    get(crate::webui_passkey::sign_in_methods),
+                )
+                .route(
+                    "/auth/passkey/sign-in/options",
+                    post(crate::webui_passkey::sign_in_options),
+                )
+                .route(
+                    "/auth/passkey/sign-in/session",
+                    post(crate::webui_passkey::sign_in),
+                )
+                .route(
+                    "/auth/passkey/registration/options",
+                    post(crate::webui_passkey::registration_options),
+                )
+                .route(
+                    "/auth/passkey/registration",
+                    post(crate::webui_passkey::registration),
+                )
                 // SDS6: step-up and the data-source audit view. Human-UI-only
                 // (`crate::data_auth::is_human_ui_route`): the data-auth layer
                 // admits a GUI token or the WebUI cookie and nothing else.
@@ -2636,6 +2862,14 @@ impl Server {
                 .route(
                     "/auth/step-up/passkey",
                     post(crate::data_access::handlers::register_passkey),
+                )
+                // SDS27: audit a revealed value copied to the clipboard and arm
+                // a clear-after-timeout. Human-UI-only and under the step-up
+                // path, so it needs a live grant and is reachable only by a
+                // signed-in UI.
+                .route(
+                    "/auth/step-up/clipboard-copy",
+                    post(crate::data_access::handlers::clipboard_copy),
                 )
                 .route(
                     "/audit/data-sources",
@@ -3008,6 +3242,24 @@ impl Server {
         app
     }
 
+    /// Report every REST request to `observer`, from its arrival until its
+    /// response body has been sent or dropped.
+    ///
+    /// The per-user daemon's idle timer uses this: REST traffic never touches
+    /// its IPC sockets, so without it a daemon serving only REST clients would
+    /// look idle (Auto-Daemonization.md §_Activity and idle shutdown_). The
+    /// layer wraps the whole application, the WebUI assets included.
+    pub fn with_request_activity(
+        mut self,
+        observer: std::sync::Arc<dyn crate::request_activity::RequestActivityObserver>,
+    ) -> Self {
+        self.app = self.app.layer(axum::middleware::from_fn_with_state(
+            observer,
+            crate::request_activity::observe_request,
+        ));
+        self
+    }
+
     /// Bind the server to its configured address without starting to serve requests.
     ///
     /// This allows callers to discover the actual bound address before the server
@@ -3181,7 +3433,10 @@ impl Server {
                 ),
                 self.pending_state.background_db.pool().clone(),
             );
-            self.dependency_tasks.push(recovery.abort_handle());
+            self.dependency_tasks.push(
+                task_names::FEEDBACK_DELIVERY_RECOVERY,
+                recovery.abort_handle(),
+            );
         }
 
         let scheduled_tasks_shutdown_tx = self.pending_state.scheduled_tasks_shutdown_tx.clone();
@@ -3445,6 +3700,7 @@ async fn boot_real_hosted_cell(
         EXECUTOR_ACCRUAL_SWEEP_INTERVAL, EXECUTOR_DRAIN_SWEEP_INTERVAL,
         PreparedHostedServingParams, boot_prepared_hosted_serving_cell,
     };
+    use ah_platform_api::third_party::contract::conformance::ApiContractAttestationSource;
     use ah_platform_api::third_party::flags::ThirdPartyFeatureFlagRequest;
     use ah_platform_api::third_party::relay::topology::RelayStoreTopology;
 
@@ -3527,6 +3783,16 @@ async fn boot_real_hosted_cell(
         // added to the params type cannot silently default this one.
         third_party_flags: ThirdPartyFeatureFlagRequest::none(),
         third_party_harness_dir: None,
+        // TPWI M29 unit B5: the M1 gate's other half -- the generated
+        // third-party API contract plus a green conformance run. The source is
+        // a payload-free selector, so this line declares that the deployment
+        // stands behind the contract it was built from and the evidence is
+        // produced by running that contract's conformance suite in-process;
+        // there is no field here a configuration could use to present a run
+        // that never happened. While `third_party_flags` asks for nothing the
+        // interlock short-circuits before resolving it, so it costs this boot
+        // nothing. Spelled out rather than defaulted, like the fields above.
+        third_party_api_contract: ApiContractAttestationSource::MeasuredInProcess,
         // M26, closing M12 residual 3: the deployment topology the relay's three
         // per-process stores are sound under. Spelled out rather than defaulted,
         // because `RelayStoreTopology` has no `Default` — a deployment has to
@@ -4705,6 +4971,19 @@ mod tests {
         );
     }
 
+    /// The sorted names a local server's dependency tasks should carry:
+    /// `names`, plus the workspace feed's commit sweep when this host has the
+    /// `ah` executable that serves the built-in materializer (without it the
+    /// server does not start the sweep).
+    fn expected_dependency_task_names(names: &[&'static str]) -> Vec<&'static str> {
+        let mut expected = names.to_vec();
+        if crate::handlers::execution_profiles::builtin_plain_git().is_some() {
+            expected.push(task_names::WORKSPACE_FEED_COMMIT_SWEEP);
+        }
+        expected.sort_unstable();
+        expected
+    }
+
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn server_new_owns_and_aborts_dependency_tasks_on_drop() {
@@ -4718,15 +4997,28 @@ mod tests {
         };
         config.execution.project_materializer_dir = Some(materializer_dir.path().to_path_buf());
         let server = Server::new(config).await.expect("construct production dependencies");
-        // The sweep also needs the `ah` executable that serves the built-in
-        // materializer; without it the server does not start the sweep.
-        let sweep = usize::from(crate::handlers::execution_profiles::builtin_plain_git().is_some());
+        // Dependency construction spawns two: the executor and the
+        // durable-delivery recovery.
         assert_eq!(
-            server.dependency_tasks.handles.len(),
-            12 + sweep,
-            "local Server::new must own the executor, durable-delivery recovery, five legacy global supervisors (GitHub pause sweeper, WhatsApp rate-limit sweeper, suggestion auto-approval reaper, login-surface idle reaper, login-request expiry sweeper), the operation orphan sweeper, the operation progress driver, the inbound email dispatcher, the scheduled runner, the rate-limit wake worker, and the workspace feed's commit sweep"
+            server.dependency_tasks.names(),
+            expected_dependency_task_names(&[
+                task_names::DEPENDENCY_CONSTRUCTION,
+                task_names::DEPENDENCY_CONSTRUCTION,
+                task_names::GITHUB_PAUSE_SWEEPER,
+                task_names::WHATSAPP_RATE_LIMIT_SWEEPER,
+                task_names::SUGGESTION_AUTO_APPROVAL_REAPER,
+                task_names::LOGIN_SURFACE_IDLE_REAPER,
+                task_names::LOGIN_REQUEST_EXPIRY_SWEEPER,
+                task_names::OPERATION_ORPHAN_SWEEPER,
+                task_names::OPERATION_PROGRESS_DRIVER,
+                task_names::INBOUND_EMAIL_DISPATCHER,
+                task_names::SCHEDULED_TASKS_RUNNER,
+                task_names::RATE_LIMIT_WAKE_WORKER,
+                task_names::HISTORY_RETENTION,
+            ]),
+            "local Server::new must own exactly these dependency tasks"
         );
-        let handles = server.dependency_tasks.handles.clone();
+        let handles = server.dependency_tasks.abort_handles();
         assert!(
             handles.iter().any(|handle| !handle.is_finished()),
             "the retained dependency task must be live before Server drops"
@@ -4868,14 +5160,31 @@ mod tests {
             1
         );
 
-        let sweep = usize::from(crate::handlers::execution_profiles::builtin_plain_git().is_some());
         assert_eq!(
-            server.dependency_tasks.handles.len(),
-            10 + sweep,
-            "injected local state must own five legacy global supervisors (GitHub pause sweeper, WhatsApp rate-limit sweeper, suggestion auto-approval reaper, login-surface idle reaper, login-request expiry sweeper), the operation orphan sweeper, the operation progress driver, the scheduled runner, the rate-limit wake worker, branch maintenance, and the workspace feed's commit sweep"
+            server.dependency_tasks.names(),
+            expected_dependency_task_names(&[
+                task_names::GITHUB_PAUSE_SWEEPER,
+                task_names::WHATSAPP_RATE_LIMIT_SWEEPER,
+                task_names::SUGGESTION_AUTO_APPROVAL_REAPER,
+                task_names::LOGIN_SURFACE_IDLE_REAPER,
+                task_names::LOGIN_REQUEST_EXPIRY_SWEEPER,
+                task_names::OPERATION_ORPHAN_SWEEPER,
+                task_names::OPERATION_PROGRESS_DRIVER,
+                task_names::SCHEDULED_TASKS_RUNNER,
+                task_names::RATE_LIMIT_WAKE_WORKER,
+                task_names::HISTORY_RETENTION,
+                task_names::BRANCH_MAINTENANCE,
+            ]),
+            "injected local state must own exactly these dependency tasks"
         );
-        let handles = server.dependency_tasks.handles.clone();
-        let branch_handle = handles.last().expect("branch handle is registered last").clone();
+        let handles = server.dependency_tasks.abort_handles();
+        let branch_handle = server
+            .dependency_tasks
+            .handles
+            .iter()
+            .find(|(name, _)| *name == task_names::BRANCH_MAINTENANCE)
+            .map(|(_, handle)| handle.clone())
+            .expect("the branch maintenance worker is owned");
         assert!(
             !branch_handle.is_finished(),
             "branch worker must be live before drop"

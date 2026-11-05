@@ -4,7 +4,7 @@
   :PROPERTIES:
   :next_steps: The framework is now END-TO-END: the contract campaign (X0–X6), the on-screen live-app integration (X7), and the production auto-feed (X8) are all complete. A deployed ah-rest-server spawns and supervises exactly ONE plugin-host subprocess (X8a); that host loads the installed plugins over real worker_threads and auto-streams live panel/inbox/activity into the shared PluginFrameHub, so a deployed server auto-emits on GET /api/v1/plugin/{frames,tui-frames,inbox,activity} with no test pushing, and a running ah-tui dashboard auto-populates its plugin panel + status-bar slot from that same host (X8b). The server-owned activation flow makes an installed extra go live for real (X8c): =plugin_install::install_extra= lands the extra's bundled agent skills into ah-agents AND stages its plugin into the host's plugins dir + reloads the host, so the new plugin goes live over the existing feed; disable reverses both — proven end-to-end against a real supervised host. And a real API install now activates a plugin (X8d): the flag-gated =POST /api/v1/plugin/extras/{install,disable}= endpoints invoke that flow on the RUNNING supervised host (reached via a Weak registration the server makes after spawn), so a real HTTP POST makes the plugin's marker appear LIVE on the already-open SSE and lands its skills — proven THROUGH the HTTP layer — and disable reverses it; the endpoints are distinct from the untouched legacy /api/v1/extras/install components installer. Everything stays behind off-by-default experimental.plugins with the default product byte-identical (endpoints 404 with the flag off). X9a then CLOSED both X8 residuals. (1) The full crossterm =run_dashboard= loop is now integration-tested under a pseudo-terminal against a LIVE supervised host: the REAL loop (spawned via the mock-tui-dashboard binary) composites the plugin panel + status-bar slot as real cells (tab strip, VT-parsed BOLD title, provider-derived body) driven only by the =/api/v1/plugin/tui-frames= SSE — the Analytics screen is opened via a gated startup seam because keystroke delivery through the basic test PTY is a documented crossterm limitation (every input-driven dashboard PTY test is =#[ignore]=d for exactly that reason), so this is a real-loop-under-PTY test with a live feed, not a full interactive keystroke drive. (2) The commercial activity auto-feed is now exercised end-to-end by a real commercial =work-activity= fixture whose =activity/item=s appear LIVE on =GET /api/v1/plugin/activity= with the commercial capability on, and which the supervised host tier-gates out (route 404, nothing emitted) on OSS. The natural follow-up that remains is a persisted installed-extras registry that re-activates on server restart. Beyond that: implement planned X10 now that X8 and the X9b-1/X9b-2 execution model are complete and X9c's deterministic provider suites pass. Keep X9/X9c in progress: the real-credential live API smoke remains an explicit rollout gate and must not be reported as completed by X10.
   :campaign_update: 2026-08-25 adds planned X10, replacing the deployed shared JavaScript multiplexer with the reusable Rust =ah-plugin-host= crate and one child process per plugin/isolation scope while preserving the frozen payload contracts. Ported onto this file on 2026-09-21 without altering the existing X0-X9c/F3 records.
-  :last_updated: 2026-10-11
+  :last_updated: 2026-10-27
   :current_milestone: X10
   :executive_summary: EXPERIMENTAL, END-TO-END: a marketplace plugin framework that lets packages contribute live UI to the Analytics screen (plus the activity feed, inbox, and inline slots) via one frame mechanism, compose through host-brokered service interfaces, and store per-plugin time series — validated by an abstract repo-stats plugin over swappable forge/CI providers, and now served by a deployed system. X6 freezes v1 of the whole contract surface (protocol 1.0, the four extension-point contracts, and the promoted forge.provider@1 / ci.provider@1 interfaces) behind a machine-checkable baseline, ships a published conformance test-kit (host mock + plugin mock + a breaking-vs-additive compatibility checker), and finalizes Extras marketplace packaging (ah-extra.json + ah-plugin.json, install/enable/disable/capability-grant flows, install-time version checks). X7 delivers the on-screen live-app integration on the frozen surface: the SolidJS Analytics panel + dashboard inbox/activity cards (X7a/X7b), the ah-tui on-screen panel + slot compositing (X7c), and install-time landing of an extra's bundled third-party coding-agent skills into ah-agents (X7d). X8 then closes the production loop: a deployed ah-rest-server spawns + supervises ONE plugin-host subprocess that auto-feeds the WebUI (panels/inbox/activity via the SSE routes) and the ah-tui dashboard (panel + status-bar slot) with no test pushing frames (X8a/X8b); the server-owned activation flow makes an installed extra's plugin go LIVE in that running host + lands its agent skills, with disable reversing both (X8c); and a flag-gated production HTTP endpoint (=POST /api/v1/plugin/extras/{install,disable}=) invokes that flow on the running host, so a real API install now activates a plugin end-to-end THROUGH the HTTP layer — proven by a real POST making the plugin's marker appear LIVE on the already-open SSE + landing its skills, with disable reversing it (X8d), and distinct from the untouched legacy /api/v1/extras/install installer. The FEATURE stays off by default behind experimental.plugins — what is frozen is the contract, not the enablement — and with the flag off no host is spawned, the routes 404, the install path is inert, and the default product is byte-identical. X9a closes the two X8 residuals: the crossterm PTY dashboard loop is now integration-tested (the REAL =run_dashboard= loop composites the plugin panel + slot as real cells under a pseudo-terminal against a live supervised host feed — Analytics opened via a gated startup seam, since keystroke delivery through the basic test PTY is a documented crossterm limitation), and the commercial activity auto-feed is now exercised end-to-end by a real commercial =work-activity= fixture (live on =/api/v1/plugin/activity= with the commercial capability on; tier-gated out / 404 on OSS).
   :END:
@@ -595,10 +595,22 @@
       resource ceilings, restart policy, and owner instance. Reject duplicate
       identities, path escape, digest drift, unsupported protocols, and
       impossible resource policies before starting any child.
-    - [ ] Add the deny-unknown-fields =[plugin-host]= trusted policy schema and
+    - [X] Add the deny-unknown-fields =[plugin-host]= trusted policy schema and
       documented defaults/ceilings for restart delay/jitter, crash window,
       maximum crashes, stable recovery, shutdown, stderr, queues, and resources.
       Manifest requests may tighten but never widen the effective plan.
+      (Slice 1: the schema, the =Knob= table and the tighten-only merge.
+      Slice 2a, 2026-10-11: loaded from the layered configuration from trusted
+      scopes only by =ah_plugin_host::config::effective_policy=, part of
+      =SchemaRoot= and =specs/config.schema.expected.json= with defaults and
+      bounds, documented in =specs/Configuration.md=; see the 2026-10-11
+      slice-2a record. "Trusted scopes only" holds against a repository's
+      *pin* too since the slice-2a review fix: =config-core= applies a
+      =repo= / =repo-user= =enforced= entry only to keys that layer sets, so
+      =enforced = ["plugin-host"]= alone no longer masks trusted values away;
+      see the slice-2a review-fix record. No owner consumes
+      =effective_policy= yet — the daemon does in slice 2b, the foreground
+      proxy in Active Proxy M3.)
     - [ ] Launch one OS process per =(plugin, isolation scope)= with independent
       stdin, stdout, stderr, queue, deadline, restart/circuit state, and process
       limits. No production outer JavaScript process, worker pool, shared stream
@@ -652,6 +664,218 @@
       file: crates/ah-plugin-host/tests/owner_isolation.rs
       description: Two owner adapters use the same crate but separate plans, children, channels, queues, crash circuits, shutdown, and health sinks; no standalone host service is started. Active Proxy M3 applies this contract to the production foreground proxy.
       status: passing 2026-10-08 (slice 1 after re-review-2 fixes; see the 2026-10-08 evidence)
+    - test_name: a_trusted_scope_s_table_is_the_effective_policy
+      file: crates/ah-plugin-host/tests/layered_config.rs
+      description: The [plugin-host] table set from the system, user or --config file, any database layer or the flags layer, resolved by the real configuration engine, is the effective policy (omitted keys at their defaults); ordinary precedence and pins apply between trusted scopes.
+      status: passing 2026-10-11 (slice 2a; see the 2026-10-11 slice-2a evidence)
+    - test_name: an_untrusted_scope_setting_the_table_is_refused
+      file: crates/ah-plugin-host/tests/layered_config.rs
+      description: A repository's .agents/config.toml or .agents/config.user.toml setting any [plugin-host] key — alone or only tightening a trusted value, valid or not — is refused as plugin_host_untrusted_scope; a repository value masked by a trusted pin, and a repository layer without the table, change nothing.
+      status: passing 2026-10-11 (slice 2a; see the 2026-10-11 slice-2a evidence)
+    - test_name: unknown_keys_are_refused
+      file: crates/ah-plugin-host/tests/layered_config.rs
+      description: An unknown [plugin-host] key in a file layer makes the engine drop that layer and the policy is refused (plugin_host_layer_rejected; an invalid --config is refused by the engine), and in a layer the engine does not validate (database, flags) it is refused as plugin_host_unknown_key.
+      status: passing 2026-10-11 (slice 2a; see the 2026-10-11 slice-2a evidence)
+    - test_name: values_outside_the_hard_bounds_are_refused
+      file: crates/ah-plugin-host/tests/layered_config.rs
+      description: For every knob, the floor and the ceiling are accepted (or refused as unsatisfiable with the other defaults), one above the ceiling and one below a non-zero floor are refused by the configuration schema and by effective_policy; an end-to-end out-of-bounds file layer, an impossible combination and non-integer shapes are refused.
+      status: passing 2026-10-11 (slice 2a; see the 2026-10-11 slice-2a evidence)
+    - test_name: defaults_apply_when_the_table_is_absent
+      file: crates/ah-plugin-host/tests/layered_config.rs
+      description: With no configuration, a configuration without the table, or an empty table, the effective policy is exactly the documented defaults.
+      status: passing 2026-10-11 (slice 2a; see the 2026-10-11 slice-2a evidence)
+    - test_name: the_schema_and_the_specs_cover_exactly_the_knobs
+      file: crates/ah-plugin-host/tests/layered_config.rs
+      description: The checked-in specs/config.schema.expected.json plugin-host schema equals the runtime SchemaRoot's, states every knob's default, floor and ceiling and admits no other key, and the Configuration.md and Plugin-Framework.md tables document exactly the knobs with the same defaults, bounds, direction and requestability.
+      status: passing 2026-10-11 (slice 2a; see the 2026-10-11 slice-2a evidence)
+    - test_name: ah_serves_as_a_plugin_host_reaper_and_keeps_none_of_the_owner_s_memory
+      file: crates/ah-cli/tests/plugin_host_reaper_hook.rs
+      description: Linux. A PluginHost whose reaper executable is the built ah binary starts a plugin child (ready, not halted as containment-unavailable) whose parent is an ah process with the reserved reaper argument; that reaper's own (anonymous) memory does not grow while the owner rewrites a 256 MiB heap and stays under fixed bounds; shutdown retires the tree and the ah reaper exits (that PID with that start time no longer running within 30 s).
+      status: passing 2026-10-11 (slice 2a, Linux in WSL; see the 2026-10-11 slice-2a evidence)
+    - test_name: the_reaper_argument_is_handled_before_argument_parsing
+      file: crates/ah-cli/tests/plugin_host_reaper_hook.rs
+      description: Unix. ah started with the reserved reaper argument by anything but an owner exits 125 silently (the hook ran before argument parsing, which would exit 2); its Windows twin the_reaper_argument_is_an_unknown_argument_on_windows proves the argument reaches clap there, and an_ordinary_argv_returns_from_the_hook_and_ah_starts_normally that ordinary startup is unchanged.
+      status: passing 2026-10-11 (slice 2a, Linux in WSL; the Windows twin on Windows; see the 2026-10-11 slice-2a evidence)
+    - test_name: a_re_run_that_selects_no_test_is_rejected
+      file: crates/ah-plugin-host/src/process/tests/inner_run.rs
+      description: A --exact re-run of this unit-test binary naming a test that does not exist exits successfully and runs nothing, and the judge the namespace tests and the four test_reaper::rerun callers apply to their inner runs (test_log::exactly_one_passed) rejects it; a real one-test re-run is accepted. (The fifth caller, the children-sweep walker test, moved to ah-proc-contain upstream; see its own judge test below.)
+      status: passing 2026-10-11 (slice 2a; see the 2026-10-11 slice-2a evidence)
+    - test_name: the_judge_requires_one_passed_test_and_nothing_else
+      file: crates/ah-proc-contain/src/test_log.rs
+      description: ah-proc-contain's own copy of the re-run judge (its test_log::rerun callers, the children-sweep walker test and the session-adoption / signal-deferral test, now require exactly that test to have passed): zero, two, failed, ignored, other-test or missing-summary libtest output is rejected; its siblings a_re_run_that_selects_no_test_is_rejected and a_re_run_of_exactly_the_named_test_is_accepted show the vacuous pass through this crate's rerun is real and rejected, and a real one-test re-run accepted.
+      status: passing 2026-10-15 (slice 2a rebase onto 314fa54d9; see the slice-2a rebase evidence)
+    - test_name: an_untrusted_pin_cannot_veto_trusted_values
+      file: crates/ah-plugin-host/tests/layered_config.rs
+      description: The slice-2a review's repros, through the real engine with real files. A repository pinning [plugin-host] (or one key in it) without setting it no longer replaces the flags' memory-max-bytes, the database repository layer's max-crashes or (repo-user) --config's queue-capacity with the defaults; a repository that sets and pins a key is still refused as plugin_host_untrusted_scope; a trusted (user) pin on the table at its defaults still binds the flags.
+      status: passing 2026-10-11 (slice 2a review fix; see the slice-2a review-fix evidence)
+    - test_name: an_untrusted_pin_on_a_key_it_does_not_set_masks_nothing
+      file: crates/config-core/tests/untrusted_pins.rs
+      description: The same three shapes generalised off [plugin-host], plus repo-user pinning a key only the repository below it set and a repository pinning the enforced list itself; none binds anything (pinned_by stays empty) and the higher layers' values win. Its siblings in the file: an untrusted table pin narrows to the leaves the layer sets; an untrusted pin cannot hide a security-critical request (sandbox.debug) from the floor's history; trusted pins, including a user pin at the default on agent-session-user, are unchanged, and a table pin's dropped values are recorded at their own paths.
+      status: passing 2026-10-11 (slice 2a review fix; see the slice-2a review-fix evidence)
+    - test_name: every_refused_untrusted_pin_is_recorded_once_with_its_reason
+      file: crates/config-core/tests/pin_refusals.rs
+      description: Provenance::refused_pins records each untrusted pin that was not applied, once, with its reason (sets-nothing, security-critical); the applied pins are exactly the set leaves; configured and invoking-user pins are applied as declared, including unset paths; the security-critical match, path_covers, pin_covering and refused_pins_for are exact.
+      status: passing 2026-10-11 (slice 2a review fix; see the slice-2a review-fix evidence)
+    - test_name: t_an_untrusted_pin_cannot_hide_a_stricter_request_from_the_floor
+      file: crates/ah-cli/src/security_floor.rs
+      description: Through the real resolution and the security floor's own reader. A repository that sets and pins sandbox.debug = true, or pins the sandbox table without setting it, no longer hides the database repository layer's or the flags' stricter false; the floor's effective sandbox.debug stays false.
+      status: passing 2026-10-11 (slice 2a review fix; see the slice-2a review-fix evidence)
+    - test_name: explain_shows_a_refused_untrusted_pin
+      file: crates/ah-cli/src/config_commands.rs
+      description: ah config <key> --explain and --explain-security name a refused untrusted pin with its reason, with the value it would have vetoed winning; its sibling explain_shows_a_table_pin_and_the_value_it_dropped shows a key a trusted table pin holds unset, the table pin that binds it and the dropped override (previously "not found").
+      status: passing 2026-10-11 (slice 2a review fix; see the slice-2a review-fix evidence)
+    - test_name: set_and_delete_refuse_a_write_under_a_table_pin_or_a_leaf_pin
+      file: crates/ah-cli/src/config_commands.rs
+      description: ah config set and ah config <key> --delete refuse a write into the user (or --config) scope that a system pin on a table containing the key, on the key itself, or on a key inside the written table would discard, with an error naming the target scope, the pinning scope and the pinned path, and write nothing; an unpinned sibling stays writable. Its sibling a_write_at_or_below_the_pinning_scope_is_allowed: the pinning scope may edit its own pinned value and a scope below the pin is not refused, while a scope above a user pin, and repo-user above an applied repository pin, are.
+      status: passing 2026-10-12 (slice 2a review fix 2; see the slice-2a review-fix-2 evidence)
+    - test_name: the_remote_tasks_toggle_refuses_a_key_a_table_pin_or_a_leaf_pin_binds
+      file: crates/ah-cli/src/daemon/modes.rs
+      description: ah server remote-tasks enable and disable refuse to write daemon.accept-remote-tasks under a system pin on the daemon table or on the key, before any write or daemon contact.
+      status: passing 2026-10-12 (slice 2a review fix 2; see the slice-2a review-fix-2 evidence)
+    - test_name: set_writes_the_schema_type_of_the_key
+      file: crates/ah-cli/src/config_commands.rs
+      description: ah config set writes a [plugin-host] integer, a boolean and an array as their schema types and a string key's digits as a string, and effective_policy reads the integers it wrote; a value of the wrong type, or outside the schema's range, is refused and writes nothing. Its sibling set_refuses_a_trusted_only_key_into_a_repository_scope refuses a [plugin-host] key into repo and repo-user (and allows --config, and a delete from the repository file).
+      status: passing 2026-10-12 (slice 2a review fix 2; see the slice-2a review-fix-2 evidence)
+    - test_name: config_set_types_plugin_host_values_and_refuses_repository_and_pinned_writes
+      file: crates/ah-cli/tests/config_command_integration.rs
+      description: Through the real ah binary with AH_HOME, ProgramData and the working directory in scratch. ah config plugin-host.memory-max-bytes 67108864 writes a TOML integer that ah config get reads back and effective_policy resolves; ah config set ... --scope repo inside a repository is refused with the [plugin-host] trusted-scopes error and writes nothing; a user pin on the ui_broker table refuses a --config write of ui_broker.mode.
+      status: passing 2026-10-12 (slice 2a review fix 2; see the slice-2a review-fix-2 evidence)
+    - test_name: values_are_written_as_the_key_s_type_and_validated
+      file: crates/config-core/tests/cli_values.rs
+      description: config_core::cli_value over the runtime schema. Real keys resolve to their schema types (plugin-host knobs integer, experimental.plugins boolean, enforced array, editor string, undescribed keys undescribed); values are interpreted by those types, wrong types are refused naming the accepted types, and the schema's own range, item and enum constraints still refuse a well-typed value.
+      status: passing 2026-10-12 (slice 2a review fix 2; see the slice-2a review-fix-2 evidence)
+    - test_name: the_pin_refusing_a_write_is_bound_below_the_target_and_overlaps_the_key
+      file: crates/config-core/tests/pin_refusals.rs
+      description: Provenance::pin_refusing_write returns the pin bound strictly below the target scope on the key, a table containing it or a key inside it (not a mere prefix), the most foundational first and then the shortest path, and nothing for the pinning scope itself or a scope below it.
+      status: passing 2026-10-12 (slice 2a review fix 2; see the slice-2a review-fix-2 evidence)
+    - test_name: config_subcommands_share_one_repository_and_it_is_the_one_ah_task_loads
+      file: crates/ah-cli/tests/config_command_integration.rs
+      description: Through the real ah binary. In a repository without .agents nested under a directory that has one, ah config set --scope repo writes the nested repository's .agents/config.toml — the file ah task's loader reads (VcsRepo::new(cwd).root() through discover_paths) — not the outer one; get, show, explain and --explain read it back; a repository pin refuses a repo-user write and explain reports that pin; --repo is honoured from anywhere; a repository without .agents gets its layer created; outside a repository the repo scope is refused naming --repo.
+      status: passing 2026-10-14 (slice 2a review fix 3; see the slice-2a review-fix-3 evidence)
+    - test_name: config_set_refusals_never_echo_the_value
+      file: crates/ah-cli/tests/config_command_integration.rs
+      description: Through the real ah binary. A wrong type (plugin-host.max-crashes), an enum miss (credentials.storage, sandbox.mode) and an out-of-range number (plugin-host.memory-max-bytes) given a token-shaped value are refused naming the key, the scope and what the key accepts (types, enum values, range), and the value appears in neither stdout nor stderr; nothing is written.
+      status: passing 2026-10-14 (slice 2a review fix 3; see the slice-2a review-fix-3 evidence)
+    - test_name: a_nested_repository_without_agents_is_its_own_root
+      file: crates/config-core/src/paths.rs
+      description: config_core::paths::discover_repo_root is the nearest version-control root: a nested repository without .agents under a directory with one is its own root, and the nearest of two nested repositories wins. Its siblings: the walk goes up; every VcsRepo marker makes a root as a directory or a file; an .agents directory alone is not a repository (None outside any); a file start walks from its directory; a symlinked start resolves canonically (Unix); discover_paths joins the layers under the root found.
+      status: passing 2026-10-14 (slice 2a review fix 3; see the slice-2a review-fix-3 evidence)
+    - test_name: refusals_over_the_real_schema_never_quote_the_value
+      file: crates/config-core/src/cli_value.rs
+      description: typed_cli_value over the runtime schema refuses a wrong type, an enum miss and an out-of-range value naming the key and what it accepts, never the value; its siblings describe_accepted_in_reads_enums_types_and_bounds_from_the_schema (enum values, const, bounds, pattern, length, null excluded) and, in lib.rs, schema_validation_errors_name_the_key_and_never_quote_the_value (validate_against_schema is value-free).
+      status: passing 2026-10-14 (slice 2a review fix 3; see the slice-2a review-fix-3 evidence)
+    - test_name: onboarding_skips_and_reports_every_pinned_write
+      file: crates/ah-cli/src/onboard/mod.rs
+      description: ah onboard's non-interactive core (persist_onboarding) under system pins on multiplexer, remote-server and the daemon table writes none of them, reports each with its pinning scope and pinned path, still writes the unpinned agents and sign-in-skipped, and its summary does not say "You are all set!". Its siblings: with no pin every answer is written and the run is all set; a user-scope pin and a value already in the user's file refuse nothing.
+      status: passing 2026-10-14 (slice 2a review fix 3; see the slice-2a review-fix-3 evidence)
+    - test_name: a_pinned_selection_is_not_written_and_is_reported
+      file: crates/ah-core/src/onboard/config.rs
+      description: ah-core's persist_selections_at skips a system-pinned multiplexer (the user file keeps its own value) and reports it, while writing the unpinned agents; with both pinned the file is not created; with no pin both are written.
+      status: passing 2026-10-14 (slice 2a review fix 3; see the slice-2a review-fix-3 evidence)
+    - test_name: select_tools_refuses_a_pinned_selection_with_conflict
+      file: crates/ah-rest-server/src/handlers/onboard.rs
+      description: POST /api/onboard/select-tools's pin check refuses a system-pinned multiplexer with 409 Conflict naming the key, the pinning scope and the pinned path, and accepts the request with no pin.
+      status: passing 2026-10-14 (slice 2a review fix 3; see the slice-2a review-fix-3 evidence)
+    - test_name: servers_add_and_remove_refuse_an_entry_a_lower_pin_covers
+      file: crates/ah-cli/src/server_catalog.rs
+      description: ah servers add and remove refuse servers.<name> under a system pin on the servers table or a database pin on the entry, naming the pin; an unpinned entry, and a pin bound by the user scope itself, refuse nothing.
+      status: passing 2026-10-14 (slice 2a review fix 3; see the slice-2a review-fix-3 evidence)
+    - test_name: an_extensions_default_edit_under_a_lower_pin_is_refused_and_not_written
+      file: crates/ah-extensions/src/manage.rs
+      description: ah extensions add|remove (write_extras_default) refuse an [extensions] default edit under a system pin on the [extensions] table or on extensions.default, naming the pin, and write nothing; with no pin the edit is written. (Renamed from the [extras] test when upstream retired [extras]; the check named extras.default, which neither pin covers.)
+      status: passing 2026-10-22 (slice 2a rebase onto 52e88d76f; see the slice-2a rebase-3 evidence)
+    - test_name: e2e_practices_enable_disable_refuse_a_table_pin_below_the_scope
+      file: crates/ah-cli/tests/enabled_practices_ep1.rs
+      description: The real ah binary's ah extensions enable, disable and disable --clear at the repo scope are refused under a user-scope pin on [extensions] or [extensions.fb-practice] with the shared refusal (Cannot set|delete 'extensions.fb-practice.enabled' in repo scope: it is enforced by the user scope's pin on '<path>', ...), leaving the repo file unchanged; with the pin gone the same enable writes. Upstream's check refused only a pin on the exact key.
+      status: passing 2026-10-22 (slice 2a rebase onto 52e88d76f; see the slice-2a rebase-3 evidence)
+    - test_name: security_critical_leaves_are_recognised_exactly
+      file: crates/config-core/tests/pin_refusals.rs
+      description: An untrusted (repo) layer's pin on a security-critical leaf or table — sandbox.debug, secret-shielding.secrets, extensions.trust.unsigned, extensions.trust, extensions.default, agent-session-user, sandbox — is refused as SecurityCritical and not applied; a near-miss key (sandbox-extra, sandbox.debugger, plugin-host.max-crashes) is pinned. The keys are upstream's renamed [extensions] spellings (ah-config-types' SecurityCriticalKey, which config-core reads directly).
+      status: passing 2026-10-22 (slice 2a rebase onto 52e88d76f; see the slice-2a rebase-3 evidence)
+    - test_name: unpinned_edits_leaves_out_and_reports_what_a_lower_pin_covers
+      file: crates/ah-tui/src/view_model/settings_dialog.rs
+      description: The TUI settings dialog's per-key save leaves out, and reports, every edit a pin below the target scope covers — the key, its table, a [general] key by its loaded name, a pin inside a written key — and keeps the rest in order; a pin bound by the target scope itself, or nothing pinned, keeps every edit. (Replaces review fix 3's strip_pinned_lines test: upstream's Self-Hosted-Fleet M8/M9 save patches the dialog's own keys onto the file instead of rendering a whole file.)
+      status: passing 2026-10-15 (slice 2a rebase onto 314fa54d9; see the slice-2a rebase evidence)
+    - test_name: a_save_leaves_a_pinned_value_as_it_is_and_writes_the_rest
+      file: crates/ah-tui/src/view_model/settings_dialog.rs
+      description: For the User scope's compare-and-swap commit and the Project / Repo-User atomic write, a save over pinned dialog values leaves the pinned key's existing file value untouched (not overwritten, not deleted), leaves a pinned key the file lacks absent, writes every other dialog value, keeps every foreign key, and reports each pinned value with its pinning scope and pinned path.
+      status: passing 2026-10-15 (slice 2a rebase onto 314fa54d9; see the slice-2a rebase evidence)
+    - test_name: test_enter_save_over_a_pinned_value_keeps_the_dialog_open_on_its_notice
+      file: crates/ah-tui/tests/settings_dialog_integration_tests.rs
+      description: Saving from the dashboard (Enter) into the repo-user scope under the repository layer's pin on theme writes the other values, leaves theme out of the file and the pinning file untouched, and keeps the dialog open with the notice "Cannot save 'theme' in repo-user scope: it is enforced by the repo scope's pin on 'theme', …"; a later save with the pin gone closes the dialog.
+      status: passing 2026-10-15 (slice 2a rebase onto 314fa54d9; see the slice-2a rebase evidence)
+    - test_name: the_settings_dialog_shows_each_pinned_value_a_save_left_out
+      file: crates/ah-tui/src/view/dialogs.rs
+      description: The rendered settings dialog shows a notice naming the key, the scope, the pinning scope and the pinned path of each value the last save left out, above the scope footer, and no notice when the save wrote everything.
+      status: passing 2026-10-15 (slice 2a rebase onto 314fa54d9; see the slice-2a rebase evidence)
+    - test_name: the_pinned_notice_has_a_bold_heading_and_leaves_the_tab_visible
+      file: crates/ah-tui/src/view/dialogs.rs
+      description: With 40 values left out, the notice's heading cell is bold and a value line's is not, and the notice takes at most half the dialog, so the General tab's Theme field and the Scope: footer stay visible.
+      status: passing 2026-10-15 (slice 2a sixth review, rebased onto e8da1eb38; see the sixth-review evidence)
+    - test_name: test_confirmed_save_over_a_pinned_value_keeps_the_dialog_open_on_its_notice
+      file: crates/ah-tui/tests/settings_dialog_integration_tests.rs
+      description: The agents_selector_model.rs save-confirmation popup's "Yes" over the repository pin on theme writes the other values, leaves theme out of the repo-user file and the pinning file untouched, and keeps the dialog open on the theme pin notice; with the pin gone the next confirmed save closes it.
+      status: passing 2026-10-15 (slice 2a sixth review, rebased onto e8da1eb38; see the sixth-review evidence)
+    - test_name: test_dashboard_model_confirmed_save_over_a_pinned_value_keeps_the_dialog_open
+      file: crates/ah-tui/tests/settings_dialog_integration_tests.rs
+      description: The same as the confirmed-save test through the dashboard_model.rs ViewModel's save-confirmation popup.
+      status: passing 2026-10-15 (slice 2a sixth review, rebased onto e8da1eb38; see the sixth-review evidence)
+    - test_name: test_mouse_save_over_a_pinned_value_keeps_the_dialog_open_on_its_notice
+      file: crates/ah-tui/tests/settings_dialog_integration_tests.rs
+      description: The mouse Save (MouseAction::SettingsSave) over the repository pin on theme keeps the dialog open on the theme pin notice and saves the other values; with the pin gone the next mouse Save closes it.
+      status: passing 2026-10-15 (slice 2a sixth review, rebased onto e8da1eb38; see the sixth-review evidence)
+    - test_name: unpinned_removals_leaves_out_and_reports_what_a_lower_pin_covers
+      file: crates/ah-tui/src/view_model/settings_dialog.rs
+      description: The TUI settings dialog's removals (a cleared agent.mcp-config-path, an emptied default-agents.agents) are split by the same rule as its edits: a removal a pin below the target scope covers — the key, its table, a pin inside it — is left out and reported as a delete refusal naming the pinning scope and pinned path; a pin bound by the target scope or above it, or nothing pinned, keeps every removal in order.
+      status: passing 2026-10-15 (slice 2a rebase onto f9fdc77f5; see the slice-2a rebase-2 evidence)
+    - test_name: a_save_does_not_delete_a_cleared_pinned_value_and_reports_it
+      file: crates/ah-tui/src/view_model/settings_dialog.rs
+      description: For the User scope's compare-and-swap commit and the Project / Repo-User atomic write, a save with the MCP config path cleared under a system pin on agent.mcp-config-path keeps the file's /admin/mcp.json (not deleted), still removes the unpinned default-agents.agents, keeps the foreign key next to it, and reports the refused removal (delete, key, target, pinning scope, pinned path). Fails when the removals reach the write unfiltered (the naive merge with upstream 5cfe14ca5).
+      status: passing 2026-10-15 (slice 2a rebase onto f9fdc77f5; see the slice-2a rebase-2 evidence)
+    - test_name: a_save_with_no_pins_removes_the_cleared_values
+      file: crates/ah-tui/src/view_model/settings_dialog.rs
+      description: With nothing pinned a save removes a cleared MCP config path and an emptied default-agents list from the file and reports nothing.
+      status: passing 2026-10-15 (slice 2a rebase onto f9fdc77f5; see the slice-2a rebase-2 evidence)
+    - test_name: test_enter_save_clearing_a_pinned_value_keeps_it_and_the_dialog_open
+      file: crates/ah-tui/tests/settings_dialog_integration_tests.rs
+      description: Enter after clearing the MCP config path under the repository layer's pin on agent.mcp-config-path (the only refusal) keeps the repo-user file's value, writes the other values, leaves the pinning file untouched and keeps the dialog open on "Cannot delete 'agent.mcp-config-path' in repo-user scope: it is enforced by the repo scope's pin on 'agent.mcp-config-path', …"; with the pin gone the next save removes the key and closes the dialog.
+      status: passing 2026-10-15 (slice 2a rebase onto f9fdc77f5; see the slice-2a rebase-2 evidence)
+    - test_name: test_confirmed_save_clearing_a_pinned_value_keeps_it_and_the_dialog_open
+      file: crates/ah-tui/tests/settings_dialog_integration_tests.rs
+      description: The same removal-only refusal through the agents_selector_model.rs save-confirmation popup's "Yes".
+      status: passing 2026-10-15 (slice 2a rebase onto f9fdc77f5; see the slice-2a rebase-2 evidence)
+    - test_name: test_dashboard_model_confirmed_save_clearing_a_pinned_value_keeps_the_dialog_open
+      file: crates/ah-tui/tests/settings_dialog_integration_tests.rs
+      description: The same removal-only refusal through the dashboard_model.rs ViewModel's save-confirmation popup.
+      status: passing 2026-10-15 (slice 2a rebase onto f9fdc77f5; see the slice-2a rebase-2 evidence)
+    - test_name: test_mouse_save_clearing_a_pinned_value_keeps_it_and_the_dialog_open
+      file: crates/ah-tui/tests/settings_dialog_integration_tests.rs
+      description: The same removal-only refusal through the mouse Save (MouseAction::SettingsSave).
+      status: passing 2026-10-15 (slice 2a rebase onto f9fdc77f5; see the slice-2a rebase-2 evidence)
+    - test_name: an_import_under_a_lower_pin_is_refused_naming_the_pin
+      file: crates/ah-cli/src/workspace_cmd.rs
+      description: ah workspace import-legacy-config refuses an import any of whose keys a pin below the workspace-file scope covers (a table holding a pinned key, a [general] key by its loaded name), naming each pin; unpinned keys and the workspace file's own pin import.
+      status: passing 2026-10-14 (slice 2a review fix 3; see the slice-2a review-fix-3 evidence)
+    - test_name: a_cas_retry_never_writes_or_deletes_a_pinned_key
+      file: crates/ah-tui/src/view_model/settings_dialog.rs
+      description: At the User, Project and RepoUser scope the settings dialog's save commits through the compare-and-swap writer; with an editor changing the file inside the race window (config_core::writer::test_hooks), the re-applied patch keeps the editor's change and the file's comments, writes the unpinned values, neither overwrites the system-pinned theme nor deletes the pinned and cleared agent.mcp-config-path, and reports both. Fails on the naive merge (upstream's patch over the dialog's unfiltered edits and removals).
+      status: passing 2026-10-27 (slice 2a rebase onto af2c46937; see the slice-2a rebase-4 evidence)
+    - test_name: every_scope_set_commits_a_typed_value_through_the_compare_and_swap_writer
+      file: crates/ah-cli/src/config_commands.rs
+      description: ah config set at the user, repo, repo-user and --config scope commits through the compare-and-swap writer with the key's schema type: experimental.plugins = true lands as a boolean, an editor's change made in the race window and the file's comments survive. Fails on upstream's string-valued set. (Replaces a_user_scope_set_commits_through_the_compare_and_swap_writer: every scope is CAS since upstream 58b77f911.)
+      status: passing 2026-10-27 (slice 2a rebase onto af2c46937; see the slice-2a rebase-4 evidence)
+    - test_name: the_import_patch_refuses_a_pinned_key_in_the_dry_run_and_the_commit
+      file: crates/ah-cli/src/workspace_cmd.rs
+      description: ah workspace import-legacy-config's compare-and-swap patch refuses a key a system pin covers in both the dry run and the commit, naming the pin, and leaves the workspace file byte for byte; without the pin the same import is made. Fails on upstream's patch, which has no pin check.
+      status: passing 2026-10-27 (slice 2a rebase onto af2c46937; see the slice-2a rebase-4 evidence)
+    - test_name: e2e_role_prompt_resolves_from_the_repository_of_a_subdirectory_launch
+      file: crates/ah-cli/tests/enabled_practices_ep2.rs
+      description: The real ah binary's ah agent start --role launched from a subdirectory of a repository knows a role defined only in the repository's .agents/config.toml — where a local launch assembles the prompt (prompt_assembly.rs) and where a remote --server launch checks the role before dispatch — and still refuses an unknown role at both. Fails when the role is resolved from --cwd literally (upstream).
+      status: passing 2026-10-27 (slice 2a rebase onto af2c46937; see the slice-2a rebase-4 evidence)
+    - test_name: a_table_pin_below_the_user_scope_manages_the_switch
+      file: crates/ah-background/src/always_on.rs
+      description: The background process's always-on switch is managed (cannot be toggled, and its save is refused) under a pin below the user scope on the [background] table, not only on the exact key; a user-scope pin or an unrelated pin does not manage it.
+      status: passing 2026-10-14 (slice 2a review fix 3; see the slice-2a review-fix-3 evidence)
 
 *** Implementation Details
     Preserve completed X0-X9/F3 records as historical evidence for the current
@@ -1843,6 +2067,1231 @@
     whole-function mutant, so its arms are covered by the unit test, not by
     mutation.
 
+    2026-10-11 — Slice 2a (three foundational items; base =agents=
+    =f188928fb=; archive =D:/campaign-test-logs-archive/x10-s2a-20261011/=,
+    holding =final.diff=). X10 stays =in_progress=: slice 2b (the
+    =UiRuntime= daemon migration, the JavaScript single-plugin runner, manager
+    plans, the shutdown drain and the two =ah-rest-server= verification
+    tests) has not started, and nothing in the product consumes the new
+    loader yet.
+    - *The trusted =[plugin-host]= table in the layered configuration.* The
+      single declaration (=Knob= table, =Tighter=, =PluginHostPolicyConfig=)
+      moved from =ah-plugin-host/src/policy.rs= to
+      =ah-config-types/src/plugin_host.rs= (re-exported unchanged by
+      =ah_plugin_host=), next to the other configuration sections, so that
+      =config_core::SchemaRoot= can name it; each knob's doc comment is now
+      also its =Knob::description()=. The table's JSON Schema is written by
+      hand from the knob table (=schemars='s =range= takes literals only):
+      every key an optional =integer= with its =default=, =minimum= (hard
+      floor) and =maximum= (hard ceiling), =additionalProperties: false=. It
+      is the =plugin-host= field of =SchemaRoot=, so the runtime validator
+      rejects unknown keys and out-of-bounds values in file layers like any
+      other section's; =config-core='s =build.rs= includes the same file by
+      path into its =SchemaRoot= mirror (a build script cannot depend on the
+      crates it describes), and =specs/config.schema.expected.json= was
+      regenerated with =just regen-config-schema=.
+      =ah_plugin_host::config::effective_policy(&config_core::Resolved)=
+      yields the effective =PluginHostPolicy=: any =[plugin-host]= key in the
+      resolved provenance from an =Untrusted= scope (=Scope::trust_tier=,
+      the policy floor's one mapping: =repo=, =repo-user=) is refused
+      (=ConfigError::UntrustedScope=, id =plugin_host_untrusted_scope=) —
+      refused, not ignored, like the repository's other trusted-only settings
+      (plaintext credential storage, out-of-workspace secret sources), even
+      when it only tightens (a manifest tightens through =tighten=); a value
+      a trusted pin masked never reaches the resolved document and is not
+      refused. =InvokingUser= (=--config=, flags; =AH_*= variables cannot
+      express a table) and =Configured= (system, user, database layers) are
+      accepted. A file layer the engine dropped because of a =[plugin-host]=
+      schema fault refuses the policy (=LayerRejected=, or =UntrustedScope=
+      for an untrusted layer) instead of silently falling back to defaults;
+      the merged table is checked key by key without quoting values
+      (=UnknownKey=, =NotAnInteger=, =NotATable= — reachable through the
+      database and flags layers, which the engine does not validate) and then
+      by =PluginHostPolicy::from_config= (bounds, cross-key rules: =Policy=).
+      No table yields =PluginHostPolicy::default()=. Documented in
+      =specs/Configuration.md= §"=[plugin-host]= Section" (every key with
+      default, floor, ceiling, direction and requestability) and
+      =specs/Plugin-Framework.md= §"Trusted =[plugin-host]= policy". The
+      repository has no automated configuration "mutual coverage gate" (the
+      Configuration.md text promising one in =ah lint= / CI is not
+      implemented anywhere); for this table it is
+      =the_schema_and_the_specs_cover_exactly_the_knobs=. A file layer
+      dropped for a fault outside the table cannot be told apart from one
+      that never set it; the policy is then computed from the layers that
+      loaded (the engine warns). Tests: =tests/layered_config.rs= (six, each
+      through the real engine with real files at real scope locations; the
+      engine's own stderr warning appears once for each of the five
+      deliberately invalid file layers) and =config::tests=.
+    - *The reaper hook in =ah=.* =crates/ah-cli/src/main.rs= calls
+      =ah_plugin_host::reaper::main_if_requested()= as the first statement of
+      =main=, before the entrypoint thread, the Tokio runtime, logging, the
+      rustls provider and the panic hook. What still runs before it is
+      outside =main=: the C / C++ static constructors of linked native
+      libraries (ONNX Runtime via =fastembed=, libstdc++, OpenSSL); =ah= has
+      no Rust pre-=main= constructors (=cargo tree -i= finds no =ctor=,
+      =inventory=, =linkme=, =static_init= or =startup=). Observed in the
+      started =ah= reaper: one thread, 28 KiB heap — the contract's "no
+      threads before the hook" holds, and the reaper closes every descriptor
+      outside its layout anyway.
+      =crates/ah-cli/tests/plugin_host_reaper_hook.rs=: every OS — =ah
+      --version= unchanged; unix — =ah --ah-plugin-host-reaper-v1= exits 125
+      silently (the hook's not-started-by-an-owner status, so the hook ran
+      before argument parsing); Windows — the argument reaches clap and is
+      refused (exit 2), as documented; Linux — a =PluginHost= with
+      =ReaperExecutable::Path(<built ah>)= runs a shell plugin to ready, the
+      root's parent is an =ah= process with the reserved argument whose parent
+      is the owner, and shutdown retires the tree. =CurrentExe= with =ah= as
+      the owner is not exercised: no =ah= code path embeds a =PluginHost= yet
+      (slice 2b); on Linux it names the same file (=/proc/self/exe=), and the
+      hook-installed flag it also checks is set by the same call.
+    - *Reaper memory as =ah=* (the crate test's method: the owner holds a
+      touched 256 MiB heap before the reaper starts and rewrites it after;
+      =smaps_rollup=): debug =ah= (474 MiB executable), WSL2 kernel 6.18 —
+      the reaper's own memory is 14 840 KiB (=Anonymous=; 14 872 KiB in an
+      earlier run), almost all of it the executable's relocated
+      read-only-after-relocation pages (13 928 KiB =r--p ah=), with
+      53 116 KiB resident (mostly clean pages of the shared executable),
+      unchanged after the owner's rewrite; =oom_score= 666 against the
+      owner's 668. The fixture reaper is about 0.5 MiB. Each live plugin
+      generation of an =ah= owner therefore costs ~14.5 MiB on Linux / macOS
+      in a debug build; the release footprint is NOT measured. The test bounds
+      =Anonymous=, not the crate's =Private_Dirty=: a freshly linked binary's
+      page-cache pages stay dirty until written back and count among the
+      mapping process's dirty pages — the first measurement read 48 MiB
+      private dirty, 32 MiB of it those file pages (=Shared_Dirty= while a
+      concurrent test ran =ah=, =Private_Dirty= once alone); the final run
+      read 48 792 KiB =Private_Dirty= next to 14 840 KiB =Anonymous=, and a
+      run after an =fsync= of the binary read 14 872 KiB for both
+      (=linux/L2d-*=). (The =fsync= itself was dropped from the test: on this
+      host it took over a minute for the 474 MiB file.) The ceilings are
+      =ah=-sized (64 MiB anonymous, 160 MiB resident, growth under 8 MiB), not
+      the fixture's 32 / 64 MiB.
+    - *Linux build of =ah=* (WSL =repro-ubuntu=, glibc 2.35, user-local
+      toolchain rustc 1.92.0): two workarounds, both test-build-only and in
+      the archive's =scripts/linux-ah.sh=: the distro has the ALSA runtime
+      (=libasound.so.2=) but no development files, so a scratch =alsa.pc=
+      and a =libasound.so= symlink let =alsa-sys= link that real library;
+      and =ort-sys='s downloaded prebuilt ONNX Runtime references glibc ≥
+      2.38's =__isoc23_strtol= / =strtoll= / =strtoull=, so a four-function
+      shim object (=scripts/isoc23-shim.c=, forwarding to the classic
+      functions; they differ only in accepting a =0b= prefix) is linked in
+      via =RUSTFLAGS=. The ONNX code never runs in the test. With the hook
+      line removed from =main= (in the WSL copy only, =linux/D1-*=) the
+      Linux reaper test fails in 0.3 s with the child =Halted=
+      (=containment-unavailable=, circuit open) and the exit-125 test fails
+      (clap's usage error instead); with it, both pass (=linux/L4-*=).
+    - *Namespace inner runs.* =run_in_own_namespace= now also requires
+      libtest's output to show exactly the named test ran and the run passed
+      exactly one test, failed none and ignored none
+      (=process/tests/inner_run.rs= =exactly_one_passed=), because libtest
+      exits 0 when =--exact= selects nothing. Its tests live outside
+      =namespace::= (they need no namespace, so they run in every job):
+      =a_re_run_that_selects_no_test_is_rejected= re-runs this binary on a
+      stale name and shows the run succeeds with "running 0 tests" and is
+      rejected; =a_re_run_of_exactly_the_named_test_is_accepted= and the
+      synthetic cases (zero, two, failed, ignored, another test, no / two
+      summaries, no =running= line). The foreign-=/proc= test was already
+      immune (its verdict file is written only by the inner run).
+
+    Evidence (2026-10-11; archive
+    =D:/campaign-test-logs-archive/x10-s2a-20261011/=, which holds the
+    scripts that ran; Windows logs under =gates/=, Linux under =linux/=,
+    mutation under =mutants/=). Final bytes unless stated. Windows: =prek=
+    on every changed file (=gates/G0-*=); =just test-rust-package-focused
+    ah-plugin-host= 118/118 (=G1a-*=); =config-core= 62/62 and
+    =ah-config-types= 190/190 (=G2-*=); =just fmt-rust-check= (=G4-*=); the
+    workspace clippy gate (=cargo clippy --locked --workspace --exclude
+    agent-client-protocol --tests --all-targets --all-features --no-deps -- -D
+    warnings=, =G5-*=); clippy of =ah-plugin-host=, =ah-config-types= and
+    =config-core= alone (=G6w-*=) and cross-target for
+    =x86_64-unknown-linux-gnu= / =aarch64-apple-darwin= (=G7l= / =G7m=);
+    =just regen-config-schema= regenerated the snapshot and every later build
+    verified it (=config-core='s build gate); =ah lint=, =--check-tests= and
+    =--status-gate= on this file (=G9a..c=). Linux (WSL2 6.18, rustc 1.92.0,
+    every =ah-plugin-host= run in a fresh PID + mount namespace, sources
+    hash-verified against the worktree): the full crate suite 186/186, 0
+    skipped, three times (=linux/L1..L3-*=; 175 slice-1 tests plus the 11
+    new), no leftover cgroup; the namespace and inner-run tests listed
+    passing (=linux/F1-*=, 7/7); =config-core= + =ah-config-types= 253/253
+    (=linux/G2L-*=); the =ah-cli= hook tests 3/3 against the built Linux
+    =ah= (=linux/L4-*=, test logs =L4-test-log-*=); =cargo check
+    --all-targets= with warnings denied of =ah-cli= and the changed crates
+    (=G7L-check-*=); Linux-native clippy =-D warnings= of the same
+    (=G7L2-*=, allowing only =clippy::collapsible_else_if=, which two
+    Linux-only functions in files this change does not touch —
+    =use_cmd/desktop/speech.rs=, =convenience.rs= — trip under clippy 0.1.92:
+    =G7L-clippy-*=). =ah-cli= on Windows: the startup-relevant binaries (its
+    =--lib= suite and =plugin_host_reaper_hook=, =cli_tests=,
+    =cli_help_snapshots=, =configuration_layer_load_diagnostics=,
+    =config_command_integration=) ran on the pre-final bytes
+    (=iter/I04-*=): 2307 passed, 14 failed; the same 14 fail on the base
+    =f188928fb= (=gates/B01-*=, =--lib=) — autocomplete root listing, a lint
+    rule, eight =review::merge= submodule-gitlink tests, =sandbox_jobs=, a
+    =task= integration test, two desktop tests; on the final bytes the same
+    binaries again: 2307 passed, the same 14 failed (=gates/G3-*=; the
+    Windows hook tests among the passes). NOT run: macOS (compile- and
+    clippy-checked only, as before), the full =ah-cli= suite (only the
+    startup-relevant binaries above), and =ah-cli= cross-target clippy from
+    Windows (its C build scripts; replaced by the Linux-native runs).
+
+    Mutation testing (cargo-mutants 27.1.0, serial, copy mode,
+    =CARGO_TARGET_DIR= unset, file-scoped; tests: =layered_config= plus the
+    lib unit tests except =process::=; source SHA-256 identical before and
+    after; final bytes on Linux, =mutants/linux-final/=):
+    =ah-plugin-host/src/config.rs= 12 mutants, 12 caught;
+    =ah-config-types/src/plugin_host.rs= 35: 3 caught by tests, 27 refused by
+    =config-core='s build-time schema-snapshot gate (each changes the
+    generated schema, so the build fails naming =just regen-config-schema=;
+    cargo-mutants counts them unviable), 3 that do not compile, 2 missed —
+    =schema_name= → =""= / ="xyzzy"=, equivalent: the schema is not
+    referenceable (=is_referenceable= is =false=; its mutant is caught), so
+    the name is never emitted. The knob table itself is macro-generated and
+    not mutated by cargo-mutants. A pre-final Windows pass on earlier bytes
+    (=mutants/windows-prefinal/=): =config.rs= 12/12 caught;
+    =plugin_host.rs= 33 (3 caught, 28 unviable, the same 2 missed).
+
+    2026-10-11 — Slice 2a review fix (archive
+    =D:/campaign-test-logs-archive/x10-s2a-fix/=, holding =pre.diff= — the
+    reviewed bytes — and =final.diff=; the review is
+    =D:/campaign-test-logs-archive/x10-s2a-review/=). X10 stays
+    =in_progress=.
+    - *DEFECT: an untrusted pin vetoed trusted =[plugin-host]= values.*
+      =config-core= let any layer declare =enforced = [...]=, including paths
+      it never sets, and =effective_policy= reads =provenance.changes=, which
+      is recorded after pins have masked values out. A repository
+      =.agents/config.toml= holding only =enforced = ["plugin-host"]= set no
+      key, so nothing was refused, yet it masked the table out of the
+      database repository layer, =--config= and flags: the reviewer's repros
+      resolved the flags' 64 MiB =memory-max-bytes= to 1 GiB (A),
+      =db-repo='s =max-crashes = 2= to 5 (B) and (=repo-user=) =--config='s
+      =queue-capacity = 8= to 64 (C). A table pin left =provenance.dropped=
+      empty, so =--explain= showed nothing either. The security floor reads
+      the same post-mask history, so a repository pin could also hide a
+      stricter request from a higher layer before the floor saw it.
+    - *Fix (in =config-core=, general rather than =[plugin-host]=-only).*
+      =specs/Configuration.md= says a layer pins "any key it sets"; the
+      untrusted tier (=Scope::trust_tier= =Untrusted=: =repo=, =repo-user=)
+      is now held to that literally (=layer_pins=): each declared path is
+      narrowed to the leaves the layer itself sets at or beneath it, and a
+      narrowed leaf that is, contains or lies within a security-critical key
+      (=SecurityCriticalKey::ALL=) is not pinned at all, because untrusted
+      scopes may only narrow those and the floor decides that from every
+      scope's request. What is not applied is recorded in
+      =Provenance::refused_pins= (=RefusedPin=, reason =PinRefusal::SetsNothing=
+      / =SecurityCritical=). Configured and invoking-user layers keep pinning
+      as declared, including unset paths: the spec's own advice for
+      =agent-session-user= is a system or user pin at the default. A table
+      pin's dropped values are now recorded per leaf, at their own paths.
+      =ah config <key> --explain= finds the pin that binds a key through a
+      table (=Provenance::pin_covering=), explains a key a pin holds unset
+      instead of "not found", and lists refused pins; =--explain-security=
+      does the same per security-critical key. With that,
+      =effective_policy= needs no change: an untrusted scope can no longer
+      mask a trusted =[plugin-host]= value without setting a key, and setting
+      one is refused. Remaining gap (recorded in Configuration.md, "Known
+      gap"): an untrusted pin on an /ordinary/ key it sets still binds the
+      layers above it, the configured =db-repo= layer included — the spec's
+      developer use; a consumer that clamps rather than refuses untrusted
+      values for a key outside the security-critical set would be exposed.
+    - *Consumer audit (no legitimate untrusted unset pin exists).* Every
+      =enforced= producer and pin consumer in the repository: the system /
+      user files (=ah-cli= =config.rs=, =task.rs= tests), the database
+      fragments (=ah-rest-server= =config.rs=, =ah-local-db=,
+      =ah-extensions= =fragment.rs= and its tests, the WebUI org editor) —
+      all configured-tier; =config_commands.rs= / =daemon/modes.rs= read
+      =enforced= / =pinned_by= for display and write refusal; the security
+      floor, the Extras floor, credential storage and =effective_policy=
+      read =changes=. No test, fixture, doc or sample config pins from a
+      repository scope except this slice's own =layered_config= case, which
+      sets the key it pins. The documented unset pin (=agent-session-user=)
+      is a trusted one and is kept (=untrusted_pins.rs=).
+    - *Tests, each shown failing on the unfixed engine* (=config-core='s
+      =lib.rs= / =provenance.rs= and =ah-cli='s =config_commands.rs= reverted
+      to the pre-fix bytes, the new tests kept, the fixed files restored and
+      hash-verified: =iter/O0..O3-*=, failure logs =iter/O-test-logs/=):
+      =ah-plugin-host= =an_untrusted_pin_cannot_veto_trusted_values= (repro
+      A first; B and C are in the same test, and the reviewer's
+      =R1-repro-untrusted-pin.log= shows all three on the same code);
+      =config-core= =tests/untrusted_pins.rs= 4/4 fail (A–C generalised, the
+      table-pin narrowing, the =sandbox.debug= history and the table-drop
+      record); =ah-cli= =t_an_untrusted_pin_cannot_hide_a_stricter_request_from_the_floor=
+      (the floor's effective =sandbox.debug= was =true=). The =--explain=
+      tests (=explain_shows_a_refused_untrusted_pin=,
+      =explain_shows_a_table_pin_and_the_value_it_dropped=) and
+      =tests/pin_refusals.rs= (6) were not run against the old code: the
+      former assert output lines the old renderer never printed (and the old
+      engine resolved the table-pinned key as "not found"), the latter uses
+      API that did not exist.
+    - *Small items.* =config-core/build.rs='s comment named
+      =schema_gate::tests= as the comparison; it is =layered_config.rs='s
+      =the_schema_and_the_specs_cover_exactly_the_knobs=. The judge
+      =exactly_one_passed= moved to =test_log.rs= and now also judges the
+      five =test_reaper::rerun= callers (=reaper/tests.rs= ×3,
+      =descriptors.rs=, =walk/tests.rs=) through
+      =test_reaper::ran_exactly_once=; all five pass with it on Linux. The
+      =ah-cli= reaper-hook test now fails unless the =ah= reaper (that PID
+      with that start time) has exited within 30 s of shutdown — observed:
+      "reaper still running false" (=linux/L5-test-log-ah_serves.log=); the
+      assertion has not been seen failing. The milestone's 14 872 KiB
+      "private" figure is corrected to the final run's 14 840 KiB
+      =Anonymous= (this fix's run measured 14 836 KiB). New tests log
+      through =config-core='s =tests/support= and =ah-cli='s
+      =unit_test_log.rs= (unique log, silent on success, path and size on
+      failure).
+    - *Evidence (final bytes).* D: dropped below =run-test-suite.sh='s
+      20 GiB pre-flight during this work (on its ReFS Dev Drive deleted space
+      was not returned for a long while and writes cost ~1.5×), so the
+      Windows gates after the iteration runs used a Cargo target and test
+      temp root on C: (=scripts/gc.ps1=, =apc-gate-ctemp.ps1=; logs still on
+      D:), and the Linux runs used tmpfs (=/dev/shm=) for the workspace copy,
+      targets and test temp. Windows (=gates/=): =prek= on every changed file
+      (=G0-*=); =config-core= + =ah-config-types= 262/262 (=G2-*=);
+      =ah-plugin-host= 119/119 (=G1-*=); =ah-cli= =--lib= plus
+      =plugin_host_reaper_hook=, =cli_tests=, =cli_help_snapshots=,
+      =configuration_layer_load_diagnostics=, =config_command_integration=,
+      =removal_disabled_state_launch=, =tpwi_m17_policy_floor=: 2317 passed,
+      14 failed — the same 14 as on base =f188928fb=
+      (=x10-s2a-20261011/gates/B01-*=) (=G3-*=); =ah-extensions= 146/146
+      (=G3b=); =ah-rest-server= =config= lib tests plus =config_reload=,
+      =extras_defaults=, =task_create_extras_consume= 54 + 7 (=G3c=, =G3d=);
+      =just fmt-rust-check= (=G4=); the workspace clippy gate (=G5=);
+      =config-core='s build-time schema-snapshot gate re-run (=G6=); =ah=
+      built (=G8=); =ah lint=, =--check-tests=, =--status-gate= on this file
+      (=G9a..c=). Linux (WSL2 6.18, rustc 1.92.0, =linux/=): the full
+      =ah-plugin-host= suite 187/187 three times, each in a fresh PID +
+      mount namespace through =pidns-cargo=, no leftover cgroup (=L1..L3=);
+      =config-core= + =ah-config-types= 263/263 (=G2L=); =ah= built and the
+      =ah-cli= hook tests 3/3 (=L4=, =L5=).
+    - *Mutation* (cargo-mutants 27.1.0, Linux, serial, copy mode,
+      =CARGO_TARGET_DIR= unset, sources hash-identical before and after;
+      =mutants/linux-final/=): =config-core/src/lib.rs= scoped to
+      =layer_pins=, =touches_security_critical_key=, =dropped_leaves=,
+      =value_at= and =load_all_with_policy=: 16 — 12 caught, 4 unviable
+      (=Resolved= has no =Default=; =layer_pins='s three replacements spell
+      =BTreeSet= unqualified and do not resolve); =provenance.rs= scoped to
+      the new functions: 10 — 7 caught, 3 unviable (=Scope= / =RefusedPin=
+      have no =Default=); =ah-plugin-host/src/config.rs= (=effective_policy=
+      and helpers): 12/12 caught. No mutant missed. The unviable
+      =layer_pins= replacements, the pre-fix rule (every tier's pins as
+      declared) and a wrong =pin_covering= were applied by hand with full
+      paths to a tmpfs copy and each fails =config-core='s suite
+      (=mutants/M1-manual-mutants-linux.log=). =ah-cli='s =--explain=
+      rendering was not mutated.
+
+    2026-10-12 — Slice 2a review fix 2 (archive
+    =D:/campaign-test-logs-archive/x10-s2a-fix2/=, holding =pre.diff= — the
+    bytes the second review read, SHA-256 =c10ef85e…= — and =final.diff=;
+    the second review is =D:/campaign-test-logs-archive/x10-s2a-rereview/=).
+    X10 stays =in_progress=.
+    - *DEFECT: =ah config set= / =--delete= and the remote-tasks toggle
+      ignored table pins.* All three refused a write only when
+      =provenance.enforced= held the exact key. Under a system
+      =enforced = ["ui_broker"]=, =ah config explain ui_broker.mode= said
+      PINNED, yet =ah config set ui_broker.mode read-only --scope user= exited
+      0 and wrote a value the merge discarded, and =--delete --user= succeeded
+      (the reviewer's =repro/repro_table_pin_set.log=). *Fix:*
+      =Provenance::pin_refusing_write(key, target)= (=config-core=) returns
+      the pin bound by a scope strictly below the target scope on the key, on
+      a table containing it, or on a key inside it (deleting a table would
+      rewrite a pinned key in it); =ah-cli='s =refuse_pinned_write= turns it
+      into the error "Cannot <set|delete|change> '<key>' in <scope> scope: it
+      is enforced by the <scope> scope's pin on '<path>', which a <scope>
+      value cannot override", used by =set_config_value_at=,
+      =delete_config_value_at= and =run_remote_tasks=. A write into the
+      pinning scope itself or below it is not refused (the pin does not mask
+      it), which is the spec's "read-only to lower scopes" read against the
+      foundation-upward masking; =specs/Configuration.md= §"Admin-enforced
+      values" now says so. *Other exact-key pin checks:* none remain. The
+      search covered =enforced.contains=, =pinned_by= reads and every
+      =write_config_key= caller in the workspace, plus =ah-rest-server=,
+      =ah-extensions= and the WebUI: the REST / extension uses of =enforced=
+      maintain a fragment's own pin list (no write refusal), and the WebUI's
+      read-only flag comes from no OSS endpoint. =ah onboard='s three
+      best-effort user-scope writes (=daemon.autostart=, =remote-server=,
+      =general.sign-in-skipped=) check no pin at all — not changed here,
+      recorded as a residual below.
+    - *DEFECT: the =--explain= pin line held an 18-space run* (a lost =\=
+      continuation in the table-pin format string). Fixed; the test now
+      matches whole lines and rejects any three-space run in the report. No
+      other new or changed =--explain= / =--explain-security= string has one.
+    - *GAP (pre-existing): =ah config set= wrote and validated every value as
+      a string*, so no integer key — all of =[plugin-host]= — and no boolean
+      key could be set through the CLI. *Fix:* =config_core::cli_value=:
+      the key's types are read from the runtime schema the loader validates
+      with (following =$ref=, =allOf= / =anyOf= / =oneOf= and map
+      =additionalProperties=, cutting =$ref= cycles); the text is read as a
+      TOML literal (integer, float, boolean, inline array) and written as that
+      type when the key accepts it (an integer also for =number=), else
+      verbatim as a string when the key accepts a string, else refused naming
+      the accepted types (value-free); the result is then schema-validated, so
+      ranges and enums still refuse. Keys the schema does not describe (the
+      root admits unlisted keys, e.g. =ui_broker.*=, =daemon.*=) or describes
+      without a type are written as strings, as before. Tables are not
+      written from the CLI. Documented in Configuration.md §"Typed values on
+      the command line" and =specs/CLI/config.md=.
+    - *Repository scopes and =[plugin-host]=.* =ah config set --scope repo=
+      / =repo-user= could not work before (the write paths were discovered
+      with no repository, so both scopes errored "unavailable outside a
+      repository"); set and delete now discover the repository from the
+      working directory (=paths::discover_repo_root=, as
+      =--explain-security= does), so the repository's pins are also checked.
+      Setting a =[plugin-host]= key into =repo= / =repo-user= is refused
+      before anything is written (=refuse_trusted_only_write=), since
+      =effective_policy= would refuse that layer and halt every plugin owner;
+      deleting such a key from a repository file (the repair) is allowed.
+    - *Tests, each shown failing on the pre-fix semantics*
+      (=scripts/old_semantics.py= put the old exact-key check, string-only
+      values, no trusted-only refusal, the spaced format string and the
+      repository-less write paths back into the fixed functions, the new
+      tests kept; the fixed files restored and hash-verified,
+      =old-code/O0..O2=, failure logs =old-code/test-logs/=): 7 of the 15
+      targeted =ah-cli= tests fail —
+      =set_and_delete_refuse_a_write_under_a_table_pin_or_a_leaf_pin= (the
+      set under the table pin succeeded),
+      =a_write_at_or_below_the_pinning_scope_is_allowed= (a scope above a
+      user table pin was not refused),
+      =the_remote_tasks_toggle_refuses_a_key_a_table_pin_or_a_leaf_pin_binds=
+      (the table-pinned toggle reached the write; the demonstration stops it
+      there instead of contacting a daemon),
+      =set_writes_the_schema_type_of_the_key= and
+      =set_refuses_a_trusted_only_key_into_a_repository_scope= ("67108864" is
+      not of type "integer"), =explain_shows_a_table_pin_and_the_value_it_dropped=
+      (the spaced line) and the binary test
+      =config_set_types_plugin_host_values_and_refuses_repository_and_pinned_writes=.
+      =config-core='s =cli_values.rs= and the =pin_refusing_write= test use
+      API that did not exist and were not run against old code.
+    - *Mutation* (cargo-mutants 27.1.0, Linux in =repro-ubuntu=, serial
+      =-j 1=, copy mode, =CARGO_TARGET_DIR= unset, the touched sources'
+      SHA-256 identical before and after each group and equal to the final
+      worktree's; =mutants/final/=, run after =prek='s =cargo fmt= pass, which
+      had reflowed the files the first passes in =mutants/= mutated):
+      =cli_value.rs= (whole file): 33 — 29 caught, 4 unviable. A first pass
+      (=mutants/c1-first-*=) over an earlier depth-bounded
+      walker left 8 survivors in the bound and in =of_value='s =||=; the bound
+      was replaced by =$ref=-cycle detection (tested on a direct cycle, a
+      cycle through a combinator and a recursive type) and a negative-integer
+      case was added, and the rerun has none. =provenance.rs=
+      =pin_refusing_write=: 8 — 6 caught, 2 unviable. =ah-cli=
+      =config_commands.rs= write path (=write_paths=, =set_config_value(_at)=,
+      =delete_config_value(_at)=, =write_scope=, =refuse_pinned_write=,
+      =refuse_trusted_only_write=, =parse_config_value=,
+      =config_write_path=), tested by the config / modes unit tests and the
+      =config_command_integration= binary: 17 — 15 caught, 2 unviable. No
+      mutant missed or timed out. =modes.rs='s one call is covered by the
+      old-semantics demonstration, not by a mutant.
+    - *Evidence (final bytes).* The =repro= toolchain was upgraded on
+      2026-10-13 at 11:58 and now refuses the base commit's =repro.nim=
+      (=import repro_dsl_stdlib/packages/prek=: "moved to
+      reprobuild-packages"), so every =just= recipe failed inside
+      =repro exec= before running (=gates/G2-FAILED-repro-exec-broken.log=).
+      =repro.nim= is not part of this change and was not edited; the =just=
+      gates ran through =scripts/gcb.ps1=, which passes just's own
+      =bash -euo pipefail -c= shell line without the =repro exec --= prefix;
+      every tool resolves from the driver's PATH (the dev-env's earlier logs
+      show the same fallback), and =run-test-suite.sh= with its 20 GiB disk
+      pre-flight ran unchanged (=disk-preflight= lines in each log). The
+      Cargo target and test temp were on C: (=gc.ps1= /
+      =apc-gate-ctemp.ps1=), logs on D:. Windows (=gates/=): =prek= on every
+      changed file, clean on the second run after =cargo fmt= reflowed
+      some of the changed Rust files (=G0=, =G0b=); =config-core= + =ah-config-types= 269/269 (=G2=);
+      =ah-plugin-host= 119/119 (=G1=); =ah-cli= =--lib= plus
+      =plugin_host_reaper_hook=, =cli_tests=, =cli_help_snapshots=,
+      =configuration_layer_load_diagnostics=, =config_command_integration=,
+      =removal_disabled_state_launch=, =tpwi_m17_policy_floor=: 2337 run,
+      2323 passed, 14 failed — the same 14 as base =f188928fb=
+      (=gates/base-failures.txt= vs =G3-failures.txt=) (=G3=);
+      =just fmt-rust-check= (=G4=); the hook-exact workspace clippy (=G5=);
+      =config-core='s build-time schema-snapshot gate re-run after
+      =cargo clean -p config-core= (=G6=); =ah= built (=G8=, SHA-256
+      =df317d27…=, =repro/ah.exe.sha256=); =ah lint=, =--check-tests= and
+      =--status-gate= on this file (=G9a..c=). No =ah-rest-server= code
+      changed, so no =ah-rest-server= gate was run. The reviewer's repro on
+      that binary (=repro/repro_table_pin_set.log=): the table-pinned
+      =set= and =--delete= now exit 1 naming =system= and =ui_broker=, no
+      user file is written, and the Pin state line has no space run. Linux
+      (WSL2 6.18, rustc 1.92.0, =linux/=, workspace copy verified byte for
+      byte, on tmpfs and deleted afterwards): =ah-plugin-host= 187/187 three
+      times, each in a fresh PID + mount namespace through =pidns-cargo=, no
+      leftover cgroup (=L1..L3=); =config-core= + =ah-config-types= 270/270
+      (=G2L=); =ah= built with the slice-2a ALSA / glibc-2.38 workarounds,
+      kept out of the diff (=L4=); the =ah-cli= reaper-hook tests 3/3 in a
+      fresh PID + mount namespace (=L5=; reaper =Anonymous= 14 848 KiB) and
+      this fix's =ah-cli= config tests 16/16 (=L6=).
+    - *Residuals.* =--explain-security= still says "cannot be overridden by
+      lower scopes" where =--explain= says "higher scopes" (pre-existing
+      wording, same meaning). (Two residuals recorded here were fixed by
+      review fix 3 and are removed: =ah onboard='s writes and =ah config get= /
+      =show= / =explain= reading no repository layer. The onboard one was also
+      understated: besides the three best-effort writes, =persist_selections=
+      wrote the pinned =multiplexer= / =agents= and the run printed
+      "Configuration saved … You are all set!".)
+
+    2026-10-14 — Slice 2a review fix 3 (archive
+    =D:/campaign-test-logs-archive/x10-s2a-fix3/=, holding =pre.diff= — the
+    bytes the third review read, SHA-256 =ba16c116…= — and =final.diff=; the
+    third review is =D:/campaign-test-logs-archive/x10-s2a-rereview2/=).
+    Rebased onto =agents= =5a8e606ac= (from =f188928fb=). X10 stays
+    =in_progress=.
+    - *Rebase.* Conflicts in =ah-cli/Cargo.toml=, =ah-cli/src/main.rs=,
+      =ah-cli/src/config_commands.rs=, =config-core/src/provenance.rs= and
+      =schema.rs= were both-sides additions and were kept whole (the reaper
+      hook stays =main='s first statement, before the materializer dispatch);
+      =write_config_key= now lives in =config_core::writer= upstream.
+      =specs/config.schema.expected.json= was regenerated
+      (=just regen-config-schema=), not hand-merged. Upstream's per-layer trust
+      tier (=Scope::WorkspaceFile=, =Provenance::layer_tiers=) is now what
+      =layer_pins= judges, so a workspace file at an unenrolled revision pins
+      only what it sets, like a repository; upstream's precedence property test
+      (=workspace_file_scope_precedence.rs=) models that rule.
+    - *DEFECT: the =ah config= subcommands disagreed about the repository.*
+      =set= / =--delete= walked up to the nearest =.agents=, =get= / =show=
+      read no repository, and the walk did not stop at the repository: a
+      nested repository without =.agents= wrote the outer directory's file,
+      which =ah task= (which loads =<VcsRepo root>/.agents/=) never reads; and
+      =ah agent start='s session resolutions took =--cwd= literally while its
+      policy-floor gate walked. *Fix — one rule:* the repository is =--repo=,
+      else the nearest version-control root (=config_core::paths::discover_repo_root=,
+      =VcsRepo='s marker list and canonicalization), which is what the spec's
+      "Repo detection" already said and what =ah task= did. Every =ah config=
+      subcommand resolves through =config_repo_root= / =resolve_here= (one
+      resolution for reporting and for the pins a write is checked against),
+      =--explain-security= and the policy-floor gate use the same walk, and
+      =ah agent start='s Extras / role-Extras / credential-projection /
+      role-prompt resolutions now use the gate's root (=session_repo_root=).
+      The daemon and REST server resolve a session at its explicit workspace
+      root and do no discovery. Documented as =specs/Configuration.md=
+      §"Repository discovery". The M18 / M19 integration fixtures now make
+      their repository a VCS root (=.git=), and M18's out-of-repository
+      precondition checks for VCS markers.
+    - *DEFECT: =ah onboard= wrote over pins and claimed success.* Every
+      onboarding write (=general.multiplexer=, =general.agents=,
+      =daemon.autostart=, =general.sign-in-skipped=, =remote-server=) now goes
+      through =Provenance::refuse_pinned_write= (config-core's =PinnedWrite=,
+      the refusal =ah config set= reports) in =persist_onboarding=; a pinned
+      value is not written and is listed as "Not saved: … The admin-enforced
+      value is in effect."; "Configuration saved to" names only files written
+      and "You are all set!" only when nothing was left unsaved. ah-core's
+      =persist_selections_at= skips and reports a pinned selection. *Other
+      writers* (=write_config_key=, =persist_selections=,
+      =write_text_atomically= callers): =POST /api/onboard/select-tools= refuses
+      a pinned selection with 409 and writes nothing; =ah servers add|remove=
+      (=servers.<name>=), =ah extras= (=extras.default=) and
+      =ah workspace import-legacy-config= refuse; the background process's
+      always-on switch is managed under a table pin too (it checked the exact
+      key only) and its save is refused; the TUI settings dialog's whole-file
+      save leaves pinned values out and logs each. =ah server remote-tasks= was
+      already fixed (fix 2).
+    - *DEFECT: schema refusals echoed the value.* An enum or range refusal of
+      =ah config set= printed jsonschema's message, which embeds the instance
+      (={"storage":"ghp_…"} is not valid …=). Every refusal is now
+      "Cannot set '<key>' in <scope> scope: it takes <what the schema
+      accepts>; the value given is not one" — types, enum values, bounds,
+      pattern, all read from the schema (=cli_value::describe_accepted=), never
+      the value — and =loader::validate_against_schema= is value-free (built
+      from =schema_faults=).
+    - *Tests, each shown failing on the old semantics*
+      (=scripts/old_semantics.py= put the old walk, the repository-less
+      =show= / =get=, the missing pin checks and jsonschema's messages back
+      into the fixed functions with the new tests kept; restored and
+      hash-verified, =old-code/O0..O2=): 19 of the 29 targeted tests fail —
+      the six =discovery_tests= rows that depend on the walk,
+      =refusals_over_the_real_schema_never_quote_the_value=,
+      =schema_validation_errors_name_the_key_and_never_quote_the_value=,
+      =set_writes_the_schema_type_of_the_key=,
+      =onboarding_skips_and_reports_every_pinned_write=, two ah-core onboard
+      tests, =select_tools_refuses_a_pinned_selection_with_conflict=,
+      =servers_add_and_remove_refuse_an_entry_a_lower_pin_covers=,
+      =an_extras_default_edit_under_a_lower_pin_is_refused_and_not_written=,
+      =strip_pinned_lines_leaves_out_and_reports_what_a_lower_pin_covers=,
+      =an_import_under_a_lower_pin_is_refused_naming_the_pin= and the binary
+      tests =config_subcommands_share_one_repository_and_it_is_the_one_ah_task_loads=
+      (the write landed in the outer directory) and
+      =config_set_refusals_never_echo_the_value=; the ten that pass are the
+      positive controls (no pin, the filesystem-root walk, unchanged ah-core
+      onboard tests). =a_table_pin_below_the_user_scope_manages_the_switch=
+      (ah-background) was not run against old code.
+    - *Evidence (final bytes; =gates/=, =linux/=, =repro/=).* =repro exec=
+      works again on this base. =agents= at =2a4b8d9a1= .. =5a8e606ac= does not
+      build on Windows (=agentharborfs-core='s =cfg(windows)= call of
+      =link_node_metadata= lacks its new =branch= argument, an unused
+      =nscope=, =ah-background='s =cfg(unix)= =tier1_daemon_pid_file_path=
+      used unconditionally) and its hook-exact clippy fails on Windows
+      (=ah-agents= dead code / unused import, =acp-client-runs-scenario='s
+      =nix= paths); none of that code is in this change. The Windows gates
+      therefore ran with a local, out-of-diff workaround
+      (=agents-tip-windows-build-workaround.patch=, =scripts/windows_build_workaround.py=);
+      the Linux runs did not use it. Windows: =config-core= +
+      =ah-config-types= 282/282 (=G2=); =ah-plugin-host= 119/119 (=G1=);
+      =ah-cli= =--lib= plus the reaper-hook, CLI, help-snapshot,
+      layer-diagnostics, config, removal, M17 / M18 / M19 policy-floor, Extras
+      floor and onboard-wizard binaries: 2439 run, 15 failed — the same 15 as
+      the base =5a8e606ac= (2421 run; =gates/base-failures.txt= vs
+      =G3-failures.txt=); =ah-core= + =ah-tui= + =ah-extensions= +
+      =ah-background= 2851 run, 6 failed (=G4=): five fail identically on the
+      base (=B4=), the sixth passed on rerun (=G4b=); =ah-rest-server --lib=
+      1055 run, 4 failed, the base 1054 / 4 — identical but for one of two
+      =session_git= lock tests, each of which failed in one run and passed in
+      another (=G4c=, =B4c=, =G4d=); =just fmt-rust-check= (=G6=); the
+      build-time schema-snapshot gate after =cargo clean -p config-core= (=G7=);
+      =ah= built (=G9=); =ah lint=, =--check-tests=, =--status-gate= on this
+      file (=G10a..c=); the ah-tui =settings_dialog= tests again after the
+      mutation-driven test (=G4e=); the workspace clippy is clean except the upstream
+      =acp-client-runs-scenario= errors (=G5=); =prek= on every changed file
+      passes every hook but =clippy= (that upstream error) and
+      =check-added-large-files= (=crates/ah-cli/src/agent/start.rs= is
+      1 055 831 bytes on the base, over the 1 MiB limit, so any edit of it
+      fails that hook) (=G0c=, =G0d=). The reviewer's repros on the final
+      binary (=repro/=): round 3 B — no refusal echoes the value; C — =get=,
+      =show=, =explain= read the repository value =set= wrote; D — =explain=
+      reports the repository pin that refused the =repo-user= write; G — the
+      nested repository's own =.agents/config.toml= is written, not the outer
+      one; H — a repository without =.agents= gets its layer;
+      =repro_table_pin_set= unchanged (refused). =repro_onboard_pin= writes the
+      user file itself instead of running =ah onboard= (interactive), so its
+      output cannot change; the onboard fix is shown by the unit tests above.
+      Linux: (WSL2 6.18, rustc 1.92.0, =linux/=, on a tmpfs copy
+      verified byte for byte with the Windows workaround reverted, deleted
+      afterwards; every test run in a fresh PID + mount namespace):
+      =ah-plugin-host= 187/187 three times, no leftover cgroup (=L1..L3=);
+      =config-core= + =ah-config-types= 293/293 (=L4=); the =ah-cli= config /
+      onboard / writer unit tests, =ah-core='s onboard tests and the
+      =config_command_integration=, M18 and M19 binaries 107/107 (=L5=, built
+      with the slice-2a ALSA / glibc-2.38 test-only workarounds, out of the
+      diff). =ah-background= does not build in that distro (no glib-2.0
+      development files), so its tests ran on Windows only (=G4=).
+    - *Mutation.* (cargo-mutants 27.1.0, Linux, serial =-j 1=, copy mode,
+      =CARGO_TARGET_DIR= unset, each run in a fresh PID + mount namespace,
+      the touched sources' SHA-256 identical before and after every group;
+      =mutants/=): =discover_repo_root=: 3 caught (one by timeout — deleting
+      the =!= loops at the filesystem root); =cli_value= refusals: 36 — 33
+      caught, 3 missed, all in =schema_number='s integral-formatting guard,
+      which is equivalent (=f64='s =Display= already prints an integral value
+      without a fraction); =validate_against_schema= / =refuse_pinned_write= /
+      =loaded_key=: 2 caught in config-core's own suite, and the three it
+      missed, plus =discover_repo_root_from_cwd='s two, are caught by
+      =ah-cli='s tests (applied by hand, restored and hash-verified,
+      =mutants/m9-manual/=); ah-core =persist_selections_at= /
+      =enforced_selection_keys=: 3 caught, 2 unviable (nextest; under cargo's
+      threaded runner the pre-existing onboard tests race on =AH_HOME=);
+      =ah-cli= onboard / repository / writer functions: 26 — 23 caught, 2
+      unviable, 1 missed in upstream =run_create= (matched by the scope regex,
+      not this change's code); =ah-extensions= =write_extras_default=: the pin
+      check caught, 1 missed in the pre-existing retain closure; =ah-tui=: the
+      first pass left =write_scope -> None= alive, so
+      =a_save_is_checked_against_the_scope_it_writes= was added and the rerun
+      has 11 caught, 3 unviable. =ah-background='s =saved_from= was not
+      mutated (no Linux build), =ah-rest-server='s =select_tools_refusal= and
+      =ah agent start='s =session_repo_root= were not mutated.
+    - *Residuals.* The writers with no command-line resolution of their own
+      (REST onboarding, =ah extras=, the background process, the TUI dialog)
+      check only the file layers' pins, not a database-layer or workspace-file
+      pin; the TUI dialog reports a left-out value only in its log; the
+      onboarding wizard still offers the choice for a pinned key (it then
+      saves nothing for it and says so). =--explain-security='s "lower
+      scopes" wording (fix 2) remains.
+
+    2026-10-15 — Slice 2a rebased onto =agents= =314fa54d9= (archive
+    =D:/campaign-test-logs-archive/x10-s2a-rebase/=, holding =pre.diff= —
+    review fix 3's =final.diff=, SHA-256 =4a81430d…= — and =final.diff=; the
+    fourth review, =D:/campaign-test-logs-archive/x10-s2a-rereview3/=, stopped
+    at this rebase because one conflict needed new code). 147 upstream
+    commits; 18 of the slice's files changed upstream. X10 stays
+    =in_progress=.
+    - *Mechanical resolutions* (re-applied with =git apply --3way= from
+      =pre.diff=; each checked). =ah-cli= / =ah-plugin-host= / =config-core=
+      =Cargo.toml=: both sides' dependencies kept, sorted (=ah-plugin-host= +
+      upstream's =ah-proc-contain=; =ah-config-types= + =ah-proc-contain=;
+      =dunce= + upstream's =fs2=). =ah-cli/src/main.rs=: the reaper hook stays
+      =main='s first statement, then upstream's Unix command-supervisor block
+      (in supervisor mode the hook returns at once, the argument differs).
+      =ah-cli/src/config_commands.rs=: upstream's only change — user-scope
+      writes through the compare-and-swap writer (Self-Hosted-Fleet M9) — is
+      carried into =set_config_value_with=: =Scope::User= commits with
+      =write_config_key_cas= and the *typed* value (upstream wrote a string),
+      other scopes with =write_config_key=. The pin and trusted-only refusals
+      run before either; the CAS retry re-applies the same one-key patch, and
+      a change to the user file between the check and the swap cannot add a
+      pin binding the user scope (=pin_refusing_write= takes only pins bound
+      strictly below the target). =start.rs='s hunks applied cleanly inside
+      =impl AgentStartArgs=. =Cargo.lock= was regenerated
+      (=cargo update -w --offline=): exactly the five dependency edges
+      =pre.diff= had. =specs/config.schema.expected.json= was regenerated
+      (=just regen-config-schema=), byte-identical to the 3-way result. No
+      gitlink moves (=platform= stays at the base's =3357e1946=).
+    - *Semantic merge fix (new).* Upstream added =ConfigResult::effective=;
+      the slice's =daemon/modes.rs= test fixture builds a =ConfigResult= and
+      now fills it from =Resolved::sandbox_effective_config= as upstream's
+      =resolve_layers= does (found by the hook clippy, =gates/G0-prek-files.log=).
+    - *TUI settings dialog (new code).* Upstream's M8/M9 rewrote
+      =save_to_scope= to patch only the dialog's own keys onto the existing
+      file (User scope through =commit_patch_cas=), so review fix 3's
+      =strip_pinned_lines= (line-based, over the whole rendered file) no longer
+      applied. Now =save_unpinned_edits= takes the dialog's =owned_edits=,
+      splits them once, before any write, with =unpinned_edits= (the shared
+      =refuse_pinned_write=, a =[general]= key by its loaded name), and patches
+      only the allowed ones — the CAS closure captures that fixed list, so a
+      retry cannot write a refused value. A pinned key's existing file value
+      is untouched (not overwritten, not deleted); a pinned key the file lacks
+      stays absent; foreign keys survive as upstream intended. The refusals go
+      to =SettingsDialogState::unsaved_pinned=; the dialog renders them above
+      the scope footer (=view::dialogs::pinned_notice_lines=: "Saved, except
+      these admin-enforced values …" and each
+      =Cannot save '<key>' in <scope> scope: it is enforced by the <scope> scope's pin on '<path>', …=),
+      and every save path (Enter, the confirmation popup, the dashboard model,
+      the mouse Save) keeps the dialog open when any value was left out; the
+      next save clears or replaces the notice; each refusal is still logged.
+      =save_to_scope= now takes =&mut self= (it records the notice);
+      =save_to_scope_reporting= returns the refusals without recording them.
+    - *Test support move (new code).* Upstream's =65a774104= moved the walker
+      (=walk.rs= and =walk/tests.rs=, with
+      =the_children_sweep_kills_own_children_only_and_wraps=) and the command
+      supervisor into =ah-proc-contain=; =ah-plugin-host= re-exports them, and
+      =ah-proc-contain= got its own copy of the test log and =rerun=. The
+      slice's =ran_exactly_once= is private test code in =ah-plugin-host=, so,
+      following upstream's structure, =ah-proc-contain='s =test_log.rs= now has
+      the same judge (=exactly_one_passed=, =ran_exactly_once=, byte-identical
+      body) and its tests (=test_log::tests=: the synthetic cases and real
+      vacuous / exact re-runs through this crate's =rerun=). Both
+      =ah-proc-contain= =rerun= callers are judged: the moved sweep test and
+      upstream's new =retirement::tests::session_adoption_and_signal_deferral_restore_prior_state=.
+      The four =test_reaper::rerun= callers left in =ah-plugin-host= and its
+      namespace tests keep theirs. Other =--exact= self-spawns in
+      =ah-proc-contain= (=process_tree=, =macos=, =windows= fixtures) are
+      helper processes that report through pid files / pipes, not re-runs
+      judged by exit status, and are unchanged. Every other slice hunk in the
+      =ah-plugin-host= process area (=process/mod.rs=, =reaper/tests.rs=,
+      =tests/descriptors.rs=, =tests/namespace.rs=, =tests/inner_run.rs=,
+      =test_log.rs=, =test_reaper.rs=, =reaper.rs=) targets code still in
+      =ah-plugin-host= and applied unchanged.
+    - *Upstream writers.* The 147 commits add no runtime configuration writer
+      beyond the two above (user-scope =ah config set=, the TUI dialog); the
+      one other new CAS call (=config-core/src/lib.rs=) is in a test. Every
+      non-test caller of =write_config_key=, =write_config_key_cas=,
+      =commit_patch_cas= and =write_text_atomically= is in a file that applies
+      =refuse_pinned_write=.
+    - *Mutation-driven additions.* The first cargo-mutants pass
+      (=mutants/pass1/=) left 11 survivors in the new code: the notice-height
+      arithmetic (5; now =the_pinned_notice_gets_the_rows_its_lines_need=),
+      a redundant =is_writable()= guard next to =write_scope()= (equivalent;
+      the guard is gone, =write_scope() == None= is the read-only test), the
+      save's "only a missing file is an empty base" guard (now
+      =a_save_over_an_unreadable_file_fails_and_leaves_it=), the user-scope
+      CAS selection (now =a_user_scope_set_commits_through_the_compare_and_swap_writer=:
+      a user =set= takes the CAS sidecar lock =<file>.lock=, a repo =set= does
+      not, and the value stays typed), and three =||= → =&&= in the copied
+      judge (now two more synthetic cases — an ok summary with none passed,
+      and one counting a failure — in both crates' judge tests).
+    - *Tests shown failing on the old behaviour* (=old-code/O1=;
+      =scripts/old_semantics.py tui= made =unpinned_edits= keep every edit and
+      refuse none — upstream's pin-unaware save — then restored and
+      hash-verified): =unpinned_edits_leaves_out_and_reports_what_a_lower_pin_covers=,
+      =a_save_leaves_a_pinned_value_as_it_is_and_writes_the_rest= (the pinned
+      =theme= was overwritten) and
+      =test_enter_save_over_a_pinned_value_keeps_the_dialog_open_on_its_notice=
+      (the dialog closed) fail; =a_save_with_no_pins_writes_every_dialog_value=
+      (positive control) passes, and the render test passes too since it sets
+      the notice directly (against the real old code it does not compile: the
+      field is new). The judge mutants replacing =exactly_one_passed= with
+      =Ok(())= are caught (=mutants/=).
+    - *Evidence (final bytes; =gates/=, =linux/=, =repro/=, =mutants/=).*
+      The Windows build workaround of review fix 3 is no longer needed: the
+      =agents= tip builds and its hook-exact clippy is clean on Windows.
+      =prek= on every changed file (=G0z2-prek-files-final=, after =G0z='s
+      =cargo fmt= hook reformatted one new test: every hook,
+      =clippy= and =check-added-large-files= included — =start.rs= is
+      633 146 bytes on this base). Windows: =config-core= + =ah-config-types=
+      310/310 (=G2=); =ah-plugin-host= 119/119 (=F3a=); =ah-proc-contain=
+      65/65 (=F3b=; its =test_log= is Unix-only); =ah-core= 736 run, 3 failed
+      (=G4=) — the same three =resident_autostart= tests as the bare base
+      (=B4=, 733 run); =ah-cli= =--lib= plus the reaper-hook, CLI,
+      help-snapshot, layer-diagnostics, config, removal, M17 / M18 / M19,
+      Extras-floor and onboard-wizard binaries: 2490 run, 26 failed (=F5=) —
+      the identical 26 as the bare base (=B5=, 2471 run;
+      =gates/F5-failures.txt= vs =B5-failures.txt=), the known
+      =run_sessions::tests::test_the_review_registrar_delegates_to_the_shared_spawn_path=
+      among them; =ah-extensions= + =ah-background= 301 run, 2 failed (=G6a=),
+      both =activity_feed= tests that fail on the base too (=B6a= failed a
+      third; reruns: base 3, slice 1 — flaky loopback tests in a file this
+      change does not touch, =B6a2= / =G6a2=); =ah-tui= =--lib= + the two
+      settings-dialog binaries 740 run, 1 failed (=F6b2=) — the base's
+      =recorder_control_link= rebind failure (=B6b=); =ah-rest-server='s
+      =handlers::onboard= 4/4 (=G6c=); =just fmt-rust-check= (=G8z=); the
+      hook-exact workspace clippy (=G9a=, and the =clippy= hook in =G0z=);
+      cross-target clippy of =ah-plugin-host=, =ah-proc-contain=,
+      =config-core= (=--tests=) and =ah-config-types= (=--lib=: its new
+      upstream dev-dependency on =ah-sandbox= pulls =zstd-sys=, which does not
+      cross-compile from Windows) for =x86_64-unknown-linux-gnu= and
+      =aarch64-apple-darwin= (=G10z*=); the build-time schema-snapshot gate
+      after =cargo clean -p config-core= (=G11b=); =ah= built (=F12=);
+      =ah lint=, =--check-tests=, =--status-gate= on this file (=G12a..c=).
+      The reviewer's repros on the final binary (=repro/=, =ah.exe.sha256=):
+      =repro_round3= and =repro_table_pin_set= print, apart from paths,
+      timestamps, workspace ids and debug log lines, exactly what review fix
+      3's binary printed — now with the user-scope writes going through the
+      CAS writer. Linux (WSL2 6.18, rustc 1.92.0, a tmpfs copy verified byte
+      for byte, deleted afterwards; every run in a fresh PID + mount namespace
+      through =pidns-cargo=): =ah-plugin-host= 172/172 three times, no
+      leftover cgroup (=L1..L3-plugin-host=); =ah-proc-contain= 125 run, 1
+      failed, three times (=L1..L3-proc-contain=) — the same
+      =linux::process_tree::tests::only_processes_in_other_mount_namespaces_are_selected_even_when_non_dumpable=
+      the bare base fails there (=LB-base-proc-contain-linux=, 121 run), and
+      the judge, the moved sweep test and the adoption test pass with their
+      PASS lines shown (=L7=); =config-core= + =ah-config-types= 324/324
+      (=L4=); the =ah-cli= config / onboard / writer unit tests,
+      =ah-core='s onboard tests and the config / M18 / M19 binaries 108/108
+      (=L5=); the =ah-tui= settings-dialog tests 71/71 (=L6=).
+    - *Mutation* (cargo-mutants 27.1.0, Linux, serial =-j 1=, copy mode,
+      =CARGO_TARGET_DIR= unset, each run in a fresh PID + mount namespace, the
+      touched sources' SHA-256 identical before and after every group;
+      =mutants/=, first pass in =mutants/pass1/=): the TUI pin save and
+      notice (=unpinned_edits=, =save_unpinned_edits=, =save_to_scope*=,
+      =write_scope=, =patched_document=, =pinned_notice_*=) 28 — 20 caught,
+      8 unviable; =set_config_value_with= / =refuse_pinned_write= /
+      =write_scope= in =config_commands.rs= 6 — 5 caught, 1 unviable;
+      =ah-proc-contain='s judge 14 — 14 caught. The dashboard call sites that
+      keep the dialog open were not mutated (they sit in the very large key
+      and mouse handlers); the Enter path is covered by the integration test.
+      (Corrected 2026-10-15: only the Enter path was; the popup and mouse
+      paths had no test until the record below.)
+    - *Residuals.* The writers with no command-line resolution of their own
+      still check only the file layers' pins (no database-layer or
+      workspace-file pin). The TUI dialog writes every key it owns on each
+      save, so while any of them is pinned below the selected scope every
+      save shows the notice, even when the user did not touch that value; the
+      dialog still offers the pinned value for editing rather than showing the
+      enforced one. =ah-proc-contain= and =ah-plugin-host= each carry a copy
+      of the re-run judge (as upstream copied the test log); a shared
+      test-support crate would remove the duplication.
+
+    2026-10-15 — Slice 2a: the keep-open test gap closed (archive
+    =D:/campaign-test-logs-archive/x10-s2a-tests/=, holding =pre.diff= — the
+    rebased diff above, SHA-256 =c83fb0c8…= — and =final.diff=). The fifth
+    review (=D:/campaign-test-logs-archive/x10-s2a-rereview4/=) found no
+    production defect but one closable test gap: of the four save paths that
+    keep the TUI settings dialog open on its pin notice, only Enter was
+    tested. Removing the keep-open block from the =agents_selector_model.rs=
+    confirmation popup's "Yes", from the =dashboard_model.rs= confirmation
+    popup, or from the mouse =SettingsSave= left the =ah-tui= suite green
+    (=old-code/TEST-GAP-keep-open-paths.txt= there). Tests only (and docs);
+    no production code changed. X10 stays =in_progress=.
+    - *New tests* (=crates/ah-tui/tests/settings_dialog_integration_tests.rs=;
+      the Enter test's repository-pin fixture — =.agents/config.toml=
+      enforcing =theme=, saved into the repo-user scope above it — is now the
+      shared =RepositoryPinFixture=, and the Enter test uses it unchanged in
+      substance):
+      =test_confirmed_save_over_a_pinned_value_keeps_the_dialog_open_on_its_notice=
+      (Enter on the focused scope selector opens the popup with "Yes"
+      selected and saves nothing; Enter answers "Yes"),
+      =test_dashboard_model_confirmed_save_over_a_pinned_value_keeps_the_dialog_open=
+      (the same through the =dashboard_model.rs= =ViewModel=) and
+      =test_mouse_save_over_a_pinned_value_keeps_the_dialog_open_on_its_notice=
+      (=MouseAction::SettingsSave=). Each asserts that the dialog stays open,
+      that its notice is exactly the =theme= pin line, that the repo-user file
+      has the unpinned =activity-lines= but no =theme=, and that the pinning
+      file is untouched; then, with the pin dropped, that the same path closes
+      the dialog. The mouse Save does not clear =has_unsaved_changes= (it
+      never did), so that test does not assert it.
+    - *Cosmetic survivors killed.* The two slice survivors of the fifth
+      review's cargo-mutants run in =render_settings_dialog= — the notice
+      height cap (=inner_area.height / 2= → =* 2=) and the bold heading
+      (=i == 0= → =!==) — are covered by
+      =view::dialogs::tests::the_pinned_notice_has_a_bold_heading_and_leaves_the_tab_visible=
+      (40 left-out values: the heading cell is bold, a value line's is not,
+      and the General tab's =Theme= field and the =Scope:= footer stay
+      visible).
+    - *Shown failing on the removed code* (=old-code/=; the review's
+      =oldcode.py= variants plus the two above, applied one at a time, the
+      =ah-tui= =--lib= + two settings-dialog binaries run, each file restored
+      and SHA-256-verified, the crates diff identical before and after):
+      =keep-open-A= (popup "Yes") is caught by the confirmed-save test,
+      =keep-open-B= (Enter) by the Enter test, =keep-open-C= (dashboard
+      model) by the dashboard-model test, =keep-open-D= (mouse) by the mouse
+      test; =notice-cap-mul= by the render test's footer assertion,
+      =heading-bold-ne= by its bold-heading assertion; =tui-pin-unaware= and
+      =no-record= by all four save-path tests (plus the two unit tests for
+      =tui-pin-unaware=). Each run's only other failure is the base's
+      =recorder_control_link= test.
+    - *Docs.* =specs/Configuration.md='s known gaps now list that the dialog
+      writes every value it owns on each save, so while a pin covers any of
+      them every save shows the notice and keeps the dialog open (Esc closes
+      it), even for an untouched value (previously only in the residuals
+      above).
+    - *Evidence (final bytes; =gates/=, =old-code/=, =linux/=).* =prek= on
+      the changed files, every hook including the workspace =clippy=
+      (=G0-prek-files=, =G0z-prek-files-final=); the hook-flag clippy of
+      =ah-tui= (=G5=); =cargo fmt --check -p ah-tui= (=G8=; =just
+      fmt-rust-check= still fails on this base in the =platform= submodule's
+      =ah-migrate-hosted/tests/migration_pg.rs=, as the fifth review found).
+      Windows, the full =ah-tui= suite: 1836 run, 9 failed (=G2=) — the
+      identical 9 the bare base fails (=B2=, a =git archive= export of
+      =6c10ba09f= and its submodules, 1824 run; =G2-…-failures.txt= vs
+      =B2-…-failures.txt=): =recorder_control_link=, six agent-catalog
+      default-model tests (=arena_opponent_defaults_tests= ×3,
+      =dashboard_defaults_tests=, =event_loop_harness_tests= =ds030=,
+      =model_viewmodel_tests= ×2: this host's catalog offers "Claude Fable"
+      and no Opus) and =tui_dashboard_auto_populates_plugin_surface=. The
+      =--lib= + two settings-dialog binaries: 744 run, 1 failed, the base's
+      =recorder_control_link= (=T1=). Linux (WSL2, rustc 1.92.0, a copy
+      verified byte for byte, deleted afterwards, the run in a fresh PID +
+      mount namespace through =pidns-cargo=): the =ah-tui= settings-dialog
+      tests 79/79 (=L1=; the fifth review's same filter ran 75). =ah lint=,
+      =--check-tests=, =--status-gate= on this file (=G12a..c=).
+
+    2026-10-15 — Slice 2a: sixth review (archive
+    =D:/campaign-test-logs-archive/x10-s2a-rereview5/=). NOT LANDED. Rebased
+    onto =agents= =e8da1eb38= (one mechanical conflict in
+    =config-core/build.rs=: upstream's =inbound-email= field and this slice's
+    =plugin-host= field, both kept; =Cargo.lock= and the schema regenerated;
+    the changed lines otherwise identical), the slice verified: the four
+    keep-open removals, the two cosmetic mutants, =tui-pin-unaware= and
+    =no-record= are each caught, as are the review's own variants that never
+    close the dialog at each of the four sites (=old-code/=); the Windows
+    failures are those of the bare base or a subset (=gates/=); Linux in a
+    fresh PID + mount namespace passes, apart from the one =ah-proc-contain=
+    test the base fails too (=linux/=); the two repros print what the fifth
+    review's binary printed (=repro/=). The landing stopped at the next
+    rebase: =agents= moved to =534649405=, where =5cfe14ca5= gave the
+    dialog's patch save =owned_removals= (a cleared =agent.mcp-config-path=
+    or an emptied =default-agents.agents= is deleted from the file). Those
+    removals bypass the pin check, and the textual merge does not compile
+    (=self= in the now-associated =patched_document=). Passing the removals
+    through unfiltered deletes a pinned key's value with no notice
+    (=repro/rebase2-removal/=). Refusing a pinned removal like a pinned edit
+    is production code, left to the author.
+
+    2026-10-15 — Slice 2a rebased onto =agents= =f9fdc77f5= (archive
+    =D:/campaign-test-logs-archive/x10-s2a-rebase2/=, holding =pre.diff= —
+    the sixth review's worktree diff on =e8da1eb38=, SHA-256 =cc83b96b…= —
+    and =final.diff=). Six upstream commits; the =platform= pin moves with
+    the base to =8c2e165= (it contains =0d81af6=), and the slice changes no
+    gitlink. X10 stays =in_progress=.
+    - *Mechanical resolutions* (re-applied with =git apply --3way= from
+      =pre.diff=). =ah-core/src/onboard/config.rs=: the one textual conflict,
+      in the test module — upstream's
+      =user_config_path_follows_user_config_location= and the slice's three
+      pin tests, both kept. =config-core/build.rs= (upstream's two new
+      =inbound-email= fields next to the slice's =plugin-host= field),
+      =config-core/src/paths.rs= and =ah-cli/src/config_commands.rs= (upstream
+      moved =remove_toml_dotted= into =config_core::writer=; the slice's
+      =delete_config_value_with= still refuses a pinned key before calling it)
+      merged without conflict. =Cargo.lock= regenerated (=cargo update -w=):
+      the same five dependency edges. =specs/config.schema.expected.json=
+      regenerated (=just regen-config-schema=), byte-identical to the 3-way
+      result.
+    - *TUI settings dialog removals (new code).* Upstream =5cfe14ca5=
+      (Self-Hosted-Fleet M8) made the dialog's patch save delete the keys
+      whose dialog state is "unset" (=owned_removals=: a cleared
+      =agent.mcp-config-path=, an emptied =default-agents.agents=). Those
+      deletions bypassed the pin check, so a pinned key's value would be
+      deleted with no notice; the textual merge did not compile either (=self=
+      inside the associated =patched_document=). Now =save_unpinned_edits=
+      computes the removals once, before any write, like the edits, and
+      splits them with =unpinned_removals= — the same
+      =Provenance::refuse_pinned_write= rule (key, table, or a key inside it;
+      only pins bound below the target), verb =delete= as in
+      =ah config --delete=. A pinned key is neither overwritten nor deleted;
+      each refused removal joins the edits' refusals in =unsaved_pinned=, so
+      the notice names it (=Cannot delete 'agent.mcp-config-path' in <scope> scope: it is enforced by the <scope> scope's pin on '<path>', …=)
+      and every save path keeps the dialog open exactly as for an edit.
+      =patched_document= is now a pure function of the file text and the
+      already-checked edits and removals, so the CAS retry re-applies only
+      those. A refused removal is reported whether or not the file holds the
+      key, as a refused edit is.
+    - *Upstream writers re-checked.* Between =e8da1eb38= and =f9fdc77f5= the
+      only new or changed configuration writes are the dialog removals above
+      and the move of =remove_toml_dotted=; the stranded-file notice of
+      =ah-cli/src/config.rs= writes a marker in the local data directory, not
+      a configuration file. Upstream's resolved User path for the dialog and
+      onboarding agrees with =discover_paths=, which both pin checks load.
+    - *Tests.* The seven entries marked "rebase onto f9fdc77f5" above. With
+      the removals passed unfiltered (=repro/naive-merge/=), the landed unit
+      test and all four keep-open tests fail; the filter's own unit test, the
+      unpinned-removal test and upstream's
+      =test_settings_dialog_save_removes_cleared_owned_keys= pass.
+    - *Evidence* (the rebased bytes; =gates/=, =linux/=, =mutants/=,
+      =repro/=). Windows (=S*=): =config-core= + =ah-config-types= 319/319,
+      =ah-plugin-host= 119/119, =ah-proc-contain= 65/65, =ah-rest-server=
+      onboard 4/4; =ah-core= 3, =ah-cli= 26, =ah-tui= 9 failed, each list
+      identical to or a subset of the bare base's (=B*=: a =git archive=
+      export of =f9fdc77f5= with its submodules, every file touched first):
+      =ah-core= and =ah-tui= identical, =ah-cli= the base's 29 less three
+      =autocomplete= tests; =ah-extensions= + =ah-background= fail only
+      =activity_feed::tests::fetches_the_tray_feedback_list=, which the base
+      fails too. =just fmt-rust-check= (both workspaces), the hook's workspace
+      clippy, the cross-target clippy (=x86_64-unknown-linux-gnu=,
+      =aarch64-apple-darwin=), the schema snapshot gate (=config-core= rebuilt
+      after =cargo clean -p=) and =prek= over every changed file pass. The two
+      earlier reviews' repros, on the rebuilt =ah=, print what the sixth
+      review's binary printed apart from upstream's additions (the
+      =--explain= "User configuration file" line, the new migration log line).
+      Linux (WSL2, rustc 1.92.0, a copy verified byte for byte, each run in a
+      fresh PID + mount namespace, scratch deleted): =ah-plugin-host= 172/172
+      three times, the config crates 333/333, the =ah-cli= / =ah-core= config
+      and onboard tests 134/134, the =ah-tui= settings-dialog tests 88/88;
+      =ah-proc-contain= 124/125, the one failure
+      (=only_processes_in_other_mount_namespaces_are_selected_even_when_non_dumpable=)
+      also failing on the base. Mutation (cargo-mutants 27.1.0, Linux, serial,
+      =CARGO_TARGET_DIR= unset, sources hashed before and after: identical):
+      =unpinned_removals=, =save_unpinned_edits=, =patched_document=,
+      =owned_removals= — 16 mutants, 12 caught, 4 unviable, none missed. Two
+      hand mutants cargo-mutants does not generate (=mutants/hand/=): refused
+      removals not reported, and a refused removal still made — both caught.
+
+    2026-10-16 — Slice 2a: seventh review (archive
+    =D:/campaign-test-logs-archive/x10-s2a-rereview6/=). NOT LANDED: the
+    slice verifies, but =agents= cannot take a hook-checked Rust commit from
+    Windows (below). X10 stays =in_progress=.
+    - *Rebases* (=rebase/=, =rebase2/=, =rebase3/=), each re-applied onto
+      the moved tip with the slice's lines compared before and after:
+      =d2bdfe353= and =c612fa570= (no overlapping hunks), then =30a8ba2c1=
+      (=platform= =8ad881e=, which contains =0d81af6=; the slice changes no
+      gitlink). The one conflict, =ah-proc-contain/src/test_log.rs=, keeps
+      the slice's side: upstream gated =rerun= to Linux because its callers
+      were Linux-only, but the slice's own =test_log::tests= call it on every
+      OS, so it is no longer dead on macOS (the =aarch64-apple-darwin=
+      clippy passes). =Cargo.lock= and the schema regenerate byte-identically.
+    - *The removal merge holds.* =owned_removals= is computed once in
+      =save_unpinned_edits=, before any write; =unpinned_removals= refuses
+      with =delete= through =refuse_pinned_write= (a pin on the key, its
+      table or a key inside it; the edits and removals never name the same
+      key); the CAS closure gets only the allowed lists. Reviewer variants
+      (=repro/naive-merge/=): the naive merge and an unreported filter each
+      fail the main unit test and all four keep-open tests; a refused removal
+      still made, and the verb =save= for =delete=, fail those and the
+      filter's unit test; a CAS closure re-deriving the removals unfiltered
+      fails the main unit test. The spec now says a pinned value is reported
+      whether or not the file holds the key.
+    - *Evidence (final bytes; =gates4/=, =linux-final/=, =mutants-final/=,
+      =repro/final/=).* prek over the changed files: all hooks but =clippy=
+      pass. Windows: config 319/319, =ah-plugin-host= 119/119,
+      =ah-proc-contain= 65/65, =ah-rest-server= onboard 4/4 and
+      =onboard_api_test= 10/10; =ah-core= 3, =ah-cli= 26, =ah-tui= 9 and
+      =ah-background= 2 failures, each within the bare base's lists (the
+      =activity_feed= loopback tests fail on the base too: =gates2/=,
+      =gates3/=). =just fmt-rust-check=, the cross-target clippy, the schema
+      snapshot gate and the =ah= build pass; the two earlier repros print
+      what the author's did. Linux (fresh PID + mount namespace):
+      =ah-plugin-host= 172/172 three times, config 333/333, =ah-cli= /
+      =ah-core= config and onboard 134/134, the settings dialog 88/88,
+      =ah-proc-contain= 124/125 (the base fails the same test). Mutation:
+      16 mutants, 12 caught, 4 unviable, none missed.
+    - *Why not landed.* Upstream =54167e13c= gated =ah-core='s
+      =owner_is_unmapped= to =any(target_os = "linux", test)= while its one
+      test is =cfg(unix)=, so on Windows the lib test has dead code and the
+      workspace clippy (the =clippy= hook) fails on =agents= itself; a
+      =--keep-going= run shows it is the workspace's only diagnostic. Until
+      that is fixed, a commit touching Rust cannot pass the hook on Windows.
+      Upstream test hazard noticed on the way: on Windows two upstream tests
+      (=config-core='s =test_stranded_platform_user_config_detection=,
+      =ah-cli='s left-behind notice test) write the real
+      =%APPDATA%/agent-harbor/config.toml=, which then fails the config-core
+      test on every later run.
+
+    2026-10-22 — Slice 2a rebased onto =agents= =52e88d76f= (archive
+    =C:/campaign-test-logs-archive/x10-s2a-rebase3/=, holding =pre.diff= —
+    the seventh review's =final.diff=, SHA-256 =3dc72819…=, on =30a8ba2c1= —
+    and =final.diff=). 854 upstream commits (843 to =1abccbc2c=, which holds
+    Part A =d338c2064=, then 11 that do not touch the slice's code); the
+    =platform= pin moves with the base to =4979a36=; the slice changes no
+    gitlink. X10 stays =in_progress=.
+    - *Mechanical resolutions* (=git apply --3way= of =pre.diff=; four
+      conflicts, =rebase/=). =config-core/build.rs=: upstream's
+      =history= / =data-sources= / =step-up= / =llm-proxy= fields and the
+      slice's =plugin-host= field, both kept. =ah-cli/src/config_commands.rs=:
+      upstream added a =Scope::BuiltIn= arm to the scope-name match the slice
+      replaced with =scope.policy_tag()=, which maps every variant the same
+      (=BuiltIn= → =built-in=); the slice's side. =ah-extensions/src/manage.rs=:
+      both sides added =ExtrasScope::config_scope=; upstream's =pub= one.
+      =specs/User-Onboarding.md=: upstream's auto-launch paragraph, the
+      slice's "Admin-enforced (pinned) values" section, then upstream's
+      implementation pointer. =ah-cli/src/daemon/modes.rs='s test fixture
+      gains upstream's new =ConfigResult::builtin_defaults= (found by the
+      clippy below). =Cargo.lock= (=cargo update -w=: the same five edges) and
+      =specs/config.schema.expected.json= (=just regen-config-schema=: only the
+      =plugin-host= table, byte-identical to the reviewed one) regenerated.
+    - *Production change 1: =[extras]= is now =[extensions]=.* Upstream
+      =8824c4515= retired =[extras]= with no alias; =ah extensions add|remove=
+      (alias =ah extras=) write =extensions.default=, but the slice's pin check
+      in =write_extras_default= still named =extras.default=, which a pin on
+      =[extensions]= or =extensions.default= does not cover — the defect the
+      slice fixed was back. The check, its doc, the test (renamed
+      =an_extensions_default_edit_under_a_lower_pin_is_refused_and_not_written=,
+      now over both a table and a leaf pin) and =specs/Configuration.md= use
+      =extensions.default=. On the old check the test fails (=old-code/=, =O1=).
+    - *Production change 2: the security-critical set.* config-core's
+      =touches_security_critical_key= reads =SecurityCriticalKey::ALL=
+      directly, and upstream renamed those keys (=extensions.default=,
+      =extensions.trust.unsigned=, =extensions.trust.require-signature=), so
+      the untrusted-pin floor follows the rename with no gap.
+      =security_critical_leaves_are_recognised_exactly= still listed
+      =extras.trust.*= (no longer a loadable table); it now checks
+      =extensions.trust.unsigned=, =extensions.trust= and =extensions.default=.
+      The old entries fail on the merged tree (=O3=).
+    - *Production change 3: =ah extensions enable|disable= (new upstream
+      writer, =6aff840ca=).* It refused only a pin on the exact
+      =extensions.<NAME>.enabled= key (=pinned_by.get(&key)=), so a pin on
+      =[extensions]= or =[extensions.<NAME>]= below the target scope let the
+      write (or =--clear=) through. It now calls =refuse_pinned_write= (=set=,
+      or =delete= with =--clear=) and reports the shared refusal; the typed
+      =EnablementRefusal::Pinned= variant is gone. Upstream's EP1 e2e test
+      asserts the standard message now; the new
+      =e2e_practices_enable_disable_refuse_a_table_pin_below_the_scope= fails
+      on the old check, as does the updated upstream test (=O2=).
+      =specs/CLI/extensions.md= and =Configuration.md= say so.
+    - *Writers re-scanned* (=30a8ba2c1..52e88d76f=). New call sites of the
+      configuration write primitives: only =enablement.rs= (above). The two
+      new =write_text_atomically_with= callers (the LLM-proxy client cache,
+      the servers-proxy token file) and =ah-credentials='s private-file writer
+      are not configuration writers. The database-layer writers
+      (=extras_defaults=, =extras_consume=, =upsert_fragment= — the same eight
+      call sites as at =30a8ba2c1=) and the TUI Extras tab's REST intent
+      existed before and were only renamed; =server_catalog.rs='s new XDG
+      fallback still refuses before writing.
+    - *Evidence* (=gates/=, =linux/=, =repro/=, =old-code/=; Rust 1.94.0 from
+      the repro tool store, =repro exec= being broken on this host; base = a
+      =git archive= export of =52e88d76f= with its submodules, every file
+      touched, committed into a scratch repository for the =ah-tui= run).
+      prek over every changed file passes but for =clippy=. The hook-exact
+      workspace clippy fails on =agents= itself (dead code in =ah-ipc= and
+      =browser-credentials-migration=); slice and base report the same
+      diagnostics (=G1= / =G2=), and with an identical temporary =allow= /
+      =cfg(unix)= workaround for upstream's Windows breakage applied to both
+      and reverted, so =ah-cli= and its dependents are checked, the same six
+      upstream diagnostics remain on each (=G3x= / =G4x=). =just
+      fmt-rust-check= (both workspaces) and the schema snapshot gate pass.
+      Windows tests, each failure list equal to the base's: config 352/354
+      (=test_stranded_platform_user_config_detection=,
+      =test_default_sensitive_paths_hide_agent_harbor_state=, both on the
+      base), =ah-plugin-host= 119/119, =ah-proc-contain= 65/65, =ah-core= 3
+      failures, =ah-cli= lib 54 (it compiles on Windows only with the
+      =monitor.rs= =cfg(unix)= workaround, on both trees), =ah-cli= binaries
+      18 (the base 19: its own EP1 test fails on Windows on a path
+      separator, which the standard message removes), =ah-extensions= +
+      =ah-background= 320/320 (the base fails one), =ah-tui= 14,
+      =ah-rest-server= onboard 4/4. Linux (WSL, rustc 1.92.0, fresh PID +
+      mount namespace): config 368/368, =ah-extensions= 170/170, the
+      =ah-cli= / =ah-core= config, onboard, EP1 and extras tests 149/149, the
+      four changed tests by name 4/4 and =pin_refusals= 7/7. The two earlier
+      repros print what the previous binary printed apart from upstream's
+      additions (=[extensions]= keys in =--explain-security=, the built-in
+      layer line). =ah lint= ×3 on this file pass.
+
+    2026-10-27 — Slice 2a rebased onto =agents= =af2c46937=, pinned as the base
+    when the work started (archive =C:/campaign-test-logs-archive/x10-s2a-rebase4/=,
+    holding =pre.diff= — rebase 3's =final.diff=, SHA-256 =73d0bba2…= — and
+    =final.diff=). 781 upstream commits, Part A2 =9a1e79456= included; the
+    =platform= pin moves with the base to =291e140=; the slice changes no
+    gitlink. X10 stays =in_progress=.
+    - *What upstream already does, and what was dropped.* Upstream =58b77f911=
+      ("every config writer commits a comment-preserving CAS patch") moved every
+      writer the slice guards onto a =toml_edit= patch committed through the
+      compare-and-swap writer at every scope. It implements none of the slice's
+      behaviour: no pin refusal beyond =ah config set= / =--delete='s exact-key
+      =enforced.contains(key)= check, no trusted-only refusal, no value-free
+      refusal, string-valued =ah config set=, the older =.agents= walk for
+      =discover_repo_root=, no TUI notice. Dropped as now redundant: the
+      slice's own non-User write paths — =ah config set='s user-only CAS
+      branch (=write_config_key= is CAS everywhere), and the settings dialog's
+      User-only CAS branch, its plain-atomic branch, its =toml::Value=
+      round-trip patch and =atomic_write= — all replaced by upstream's
+      every-scope CAS on the format-preserving document. Kept: everything else.
+    - *Mechanical.* =config-core/build.rs= (upstream's =breakage-reports= mirror
+      field next to the slice's =plugin-host=), =specs/Configuration.md=
+      (upstream's =[breakage-reports]= section and the slice's =[plugin-host]=
+      section), and =ah-cli/src/agent/start.rs= (upstream moved the role-prompt
+      block to =agent/prompt_assembly.rs=; upstream's side, the change re-made
+      there), each keeping both. =Cargo.lock= (=cargo update -w=: the same five
+      edges) and the schema (only the =plugin-host= table, byte-identical)
+      regenerated. The slice's =ah-cli= unit tests take upstream's
+      =#[serial_test::parallel(env)]= (=604f06cf8=; none changes the process
+      environment).
+    - *Re-implemented on the new writer model* (each with a test that fails on
+      the old code, =old-code/= =V1..V8=, every variant restored SHA-checked):
+      the TUI dialog filters its edits and removals once and its CAS patch
+      sets and removes only those (=V1=: the naive merge fails the new
+      =a_cas_retry_never_writes_or_deletes_a_pinned_key= and the ten earlier
+      dialog / keep-open tests); =ah config set= writes the schema-typed value
+      through the every-scope CAS writer after the pin and trusted-only
+      refusals (=V2=: upstream's string value; =V3=: the exact-key check);
+      =ah workspace import-legacy-config= makes the pin refusal part of its
+      CAS patch, so the dry run and every re-application refuse (=V4=); the
+      ah-core onboarding patch sets only the selections no pin covers (=V5=);
+      the onboarding =remote-server= writer re-checks inside its CAS edit and
+      answers whether the committed application wrote (=V7=); =ah extensions
+      add|remove= refuse before upstream's CAS edit (=V8=); the role prompt is
+      resolved from the session's repository at both of upstream's loads —
+      the local assembly in =prompt_assembly.rs= and the remote =--server=
+      role check in =validate_args= (=V6=, the new e2e test).
+      =server_catalog.rs= and =ah extensions enable|disable= needed no change:
+      their refusals already run before upstream's rewritten writers.
+    - *Writers re-scanned* (=52e88d76f..af2c46937=). The one new configuration
+      writer is =ah breakage-reports enable|disable=, which checks
+      =provenance.enforced= on =breakage-reports.enabled= or
+      =[breakage-reports]=: stricter than the shared rule (a user-file pin
+      counts too, by upstream's design and test), so no pinned write gets
+      through; left as it is and described in =Configuration.md=. Every other
+      new call site of the write primitives is one of upstream's rewrites
+      above; the other new file writes are agent-tool configs and tests.
+    - *Not yet covered* (=Configuration.md= §"Repository discovery"): the
+      session-priority default and a direct remote launch's server access
+      still resolve from =--cwd= taken literally.
+    - *Evidence* (=gates/=, =linux/=, =repro/=, =old-code/=, =profiles/=;
+      Rust 1.94.0 from the repro tool store; every test run, the base's and
+      the slice's, with =HOME= / =USERPROFILE= / =APPDATA= / =LOCALAPPDATA= /
+      =XDG_*= / =AH_HOME= pointed at a fresh sentinel tree, and the real
+      profile snapshotted after each step: no configuration file changed, no
+      file appeared or disappeared). prek over every changed file and the
+      hook-exact workspace clippy pass (exit 0); =just fmt-rust-check= and the
+      schema snapshot gate pass. Windows tests, each slice failure list equal
+      to the base's (a =git archive= export of =af2c46937= with its submodules
+      in a scratch repository): config 397/402, =ah-plugin-host= 119/119,
+      =ah-proc-contain= 68/68, =ah-core= 3, =ah-cli= lib 6, =ah-cli= binaries
+      1 (the base 2: its own EP1 test fails on Windows on a path separator,
+      which the slice's standard message removes), =ah-extensions= +
+      =ah-background= 324/324, =ah-tui= 15, =ah-rest-server= onboard 4/4.
+      The two earlier repros print what the previous binary printed apart from
+      upstream's additions and the format-preserving writer's key order.
+      Linux (WSL, rustc 1.92.0, a copy verified byte for byte, each run in a
+      fresh PID + mount namespace, scratch deleted): config 416/416,
+      =ah-extensions= 173/173, the =ah-cli= / =ah-core= config, onboard,
+      extensions, EP1 and EP2 tests 163/163, the =ah-tui= settings-dialog
+      tests 93/93.
+
+    2026-10-27 — Slice 2a: ninth review, LANDED (archive
+    =C:/campaign-test-logs-archive/x10-s2a-rereview8/=). X10 stays
+    =in_progress= (slice 2b remains).
+    - *Verified.* The re-implementations on upstream's CAS-patch writers:
+      every refusal is decided from the loaded pins before the commit, or
+      (=ah workspace import-legacy-config=) inside every application of the
+      patch, and every patch re-applies only the keys already allowed, so a
+      compare-and-swap retry cannot write or delete a refused key (a pin added
+      to the target file meanwhile cannot bind that file's own scope). The
+      dialog filters its edits and removals once; onboarding's selections
+      and =remote-server= are checked per key; =ah extensions enable|disable=
+      and =add|remove= use =refuse_pinned_write=. The two =--cwd=-literal
+      loads of =ah agent start= (session-priority default, direct-remote
+      server access) are named under "Not yet covered" right where
+      Configuration.md states the repository-discovery rule; that is an
+      honest scope, not a contradiction.
+    - *Rebase onto =agents= =1b35f92bf=* (21 upstream commits, platform
+      unchanged at =291e140=): merged without conflict, the slice's lines
+      identical before and after; the reaper hook is still =main='s first
+      statement and upstream added no config load to =ah agent start=.
+      =Cargo.lock= and the schema regenerate unchanged.
+    - *Evidence (final code bytes; =gates/=, =profiles/=, =repro/=).* prek
+      over the changed files (clippy and fmt hooks included) and the
+      hook-exact workspace clippy on Rust 1.94 pass; the schema snapshot gate
+      passes. =just fmt-rust-check= fails only on upstream
+      =crates/agentharborfs-core/src/tests/windows_links.rs= (=68ca822ac=,
+      identical on the base); the slice's files are rustfmt-clean. Focused
+      tests, isolated with sentinel profile directories: config crates 397/402
+      (the five failures are upstream =ah-config-types= tests that fail on the
+      base too), the =ah-tui= / =ah-extensions= / =ah-core= / =ah-background=
+      slice tests 120/120, the =ah-cli= slice modules and binaries 380/382
+      (both failures are in the base's lists), =ah-plugin-host= 119/119,
+      =ah-proc-contain= 68/68. The real profile changed only by
+      =agent-harbor.log= growth.
+
     Superseded slice-1 record (pre-review bytes, kept for history; its
     platform-limits paragraph is replaced by the guarantees above): archive
     =M:/campaign-test-logs-archive/x10-s1-plugin-host-20261005/= held 65
@@ -1853,7 +3302,25 @@
 *** Key Source Files
     - crates/ah-plugin-host/src/host.rs - =PluginHost=, per-child supervisor, writer/reader/stderr tasks, request lifecycle, orphan grace and deadline-miss accounting
     - crates/ah-plugin-host/src/plan.rs - =HostPlan= validation and digests
-    - crates/ah-plugin-host/src/policy.rs - =[plugin-host]= schema, =Knob= table, tighten-only merge
+    - crates/ah-plugin-host/src/policy.rs - =PluginHostPolicy= (bounds, cross-key rules) and the tighten-only merge; re-exports the =[plugin-host]= table
+    - crates/ah-config-types/src/plugin_host.rs - the =[plugin-host]= table's single declaration (=Knob= table, =PluginHostPolicyConfig=) and its hand-written JSON Schema; included by path into =config-core='s =build.rs=
+    - crates/ah-plugin-host/src/config.rs - =effective_policy=: the trusted-scope-only loader of the table from =config_core::Resolved=
+    - crates/config-core/src/schema.rs - =SchemaRoot= (the =plugin-host= field)
+    - crates/ah-cli/src/main.rs - =ah='s =main=, whose first statement is the reaper hook
+    - crates/ah-plugin-host/src/test_log.rs - test-only: unique per-test logs and =exactly_one_passed=, the judge of the unit-test binary's =--exact= re-runs
+    - crates/ah-plugin-host/src/process/tests/inner_run.rs - test-only: the judge's tests
+    - crates/ah-proc-contain/src/test_log.rs - test-only: this crate's copy of the re-run judge (=exactly_one_passed=, =ran_exactly_once=) and its tests, for the walker and retirement tests that moved here or were added upstream
+    - crates/ah-tui/src/view_model/settings_dialog.rs - =save_to_scope= / =save_unpinned_edits= / =unpinned_edits= / =unpinned_removals=: the dialog's patch save writes no pinned value, deletes no pinned key, and records each in =unsaved_pinned=
+    - crates/ah-tui/src/view/dialogs.rs - =pinned_notice_lines=: the on-screen notice of the values a save left out
+    - crates/config-core/src/lib.rs - =layer_pins=: an untrusted layer's pins narrowed to the non-security-critical keys it sets; table-pin drops recorded per leaf
+    - crates/config-core/src/provenance.rs - =Provenance::refused_pins= / =RefusedPin= / =PinRefusal=, =pin_covering=, =refused_pins_for=, =pin_refusing_write= (the pin a write into a scope would be masked by), =refuse_pinned_write= / =PinnedWrite= (the refusal every writer reports), =loaded_key=
+    - crates/config-core/src/cli_value.rs - =typed_cli_value=: a command-line value interpreted by its key's runtime-schema type (=key_shape=) and validated; refusals describe what the key accepts (=describe_accepted=), never the value
+    - crates/ah-cli/src/config_commands.rs - every =ah config= subcommand's repository and resolution (=config_repo_root=, =resolve_here=), =ah config set= / =--delete= (=set_config_value_with=, =delete_config_value_with=, =refuse_pinned_write=, =refuse_trusted_only_write=) and the =--explain= renderers
+    - crates/config-core/src/paths.rs - =discover_repo_root=: the one repository-discovery rule (nearest VCS root, =VCS_ROOT_MARKERS=)
+    - crates/ah-cli/src/extras/enablement.rs - =ah extensions enable|disable=: the =extensions.<NAME>.enabled= writer, refused through =refuse_pinned_write= (=set=, or =delete= with =--clear=)
+    - crates/ah-extensions/src/manage.rs - =write_extras_default=: the =extensions.default= writer of =ah extensions add|remove=, refused through =refuse_pinned_write=
+    - crates/ah-cli/src/onboard/mod.rs - =persist_onboarding= / =render_onboard_summary=: every onboarding write behind the pin check, and an honest summary
+    - crates/ah-core/src/onboard/config.rs - =persist_selections_at=: the selections writer, skipping and reporting pinned keys
     - crates/ah-plugin-host/src/supervision.rs - =CrashLoopTracker= restart/backoff/circuit state machine and the restart-jitter generator
     - crates/ah-plugin-host/src/codec.rs - bounded NDJSON framing and strict envelope decoding
     - crates/ah-plugin-host/src/correlation.rs - generation-scoped =PendingTable= and =RequestId=
@@ -1869,7 +3336,7 @@
     - crates/ah-plugin-host/src/process/reaper/serve.rs - the reaper process: the child's parent, Linux child subreaper, owner-death watchdog, verified exec, =PR_SET_PDEATHSIG= root
     - crates/ah-plugin-host/src/process/reaper/wire.rs - the launch plan the owner hands its reaper
     - crates/ah-plugin-host/src/bin/ah_plugin_host_fixture.rs - test-only fixture plugin child (and test owner process)
-    - crates/ah-plugin-host/src/test_reaper.rs - test-only: the unit-test binary as its own reaper (a pre-=main= initializer), its non-dumpable =setsid()= escapee role (=NODUMP_ARGUMENT=) and =rerun= for tests that change process-wide state
+    - crates/ah-plugin-host/src/test_reaper.rs - test-only: the unit-test binary as its own reaper (a pre-=main= initializer), its non-dumpable =setsid()= escapee role (=NODUMP_ARGUMENT=), =rerun= for tests that change process-wide state and =ran_exactly_once= to judge a re-run
     - crates/ah-proc-contain/src/windows.rs - =WindowsCommandJob::spawn_with_limits= (Job memory ceiling) and =WindowsCommandProcess::root_handle=
 
 *** Outstanding Tasks
@@ -1886,11 +3353,12 @@
       bytes) and an independent cargo-mutants run (81 mutants, the same
       survivors as the fix6 table). macOS still compile- and clippy-checked
       only.
-    - [ ] Make =namespace.rs='s =run_in_own_namespace= require the inner run
+    - [X] Make =namespace.rs='s =run_in_own_namespace= require the inner run
       to report exactly one passed test. Today a namespace test renamed
       without updating its =name= literal would select nothing under
       =--exact= and pass vacuously (re-review 6 observation; the current
-      names match and each inner run executes its test).
+      names match and each inner run executes its test). Done 2026-10-11
+      (slice 2a, =process/tests/inner_run.rs=).
     - [ ] Pin the =sandbox-isolation= =test-plugin-host-namespaces= run (or the
       =test= job's =test-plugin-host=) to a DELEGATED cgroup so CI actually
       exercises the =LinuxCgroup= containment (=cgroup.kill= / =cgroup.events=);
@@ -1903,7 +3371,7 @@
       same-uid escapee is hidden from a viewer without =CAP_SYS_PTRACE= — so
       =process::tests::namespace::a_hidden_escapee_is_killed_through_the_reaper_s_children_and_the_kill_stays_unconfirmed=
       runs it in the single-uid =sandbox-isolation= job.
-    - [ ] Slice 2 / Active Proxy M3: call
+    - [X] Slice 2 / Active Proxy M3: call
       =ah_plugin_host::reaper::main_if_requested()= first thing in =ah='s
       =main= (both the daemon and the foreground proxy are the =ah= binary),
       before the entrypoint thread and the Tokio runtime, and run =ah-cli='s
@@ -1911,6 +3379,9 @@
       until then an =ah=-embedded host would halt every child on Linux /
       macOS with =containment-unavailable= (loud by design). Measure the
       reaper's memory as the =ah= binary (only the fixture binary is measured).
+      Done 2026-10-11 (slice 2a): hook installed, proven on Linux against the
+      built =ah= and on Windows; debug =ah= reaper 14 840 KiB of its own
+      (=Anonymous=) memory in the final run (see the slice-2a record).
     - [ ] Slice 2: implement =UiRuntime: RuntimeAdapter= and embed one
       =PluginHost<UiRuntime>= in the unified daemon, replacing
       =PluginHostSupervisor=; map frames/inbox/activity/service/webhook traffic
@@ -1924,11 +3395,58 @@
     - [ ] Slice 2: manager reconciliation produces =HostPlan=s (package
       digests, grants, limit requests from manifests); daemon shutdown drains
       and kills plugin process trees.
-    - [ ] Slice 2: load the trusted =[plugin-host]= table from the layered
+    - [X] Slice 2: load the trusted =[plugin-host]= table from the layered
       configuration (trusted scopes only under the policy floor), add it to
       =SchemaRoot= / =specs/config.schema.expected.json= and list it in
       =specs/Configuration.md= (mutual coverage gate); until then the schema
-      exists only as =PluginHostPolicyConfig=.
+      exists only as =PluginHostPolicyConfig=. Done 2026-10-11 (slice 2a,
+      =ah_plugin_host::config::effective_policy=); the daemon (slice 2b) and
+      the foreground proxy (M3) must call it. "Trusted scopes only" was false
+      against a repository *pin* (=enforced = ["plugin-host"]= masked every
+      trusted value, leaving the loader nothing to refuse) until the slice-2a
+      review fix made =config-core= apply an untrusted pin only to keys the
+      layer sets, and never to a security-critical key; see that record.
+    - [X] Independent review of slice 2a. The first review (archive
+      =D:/campaign-test-logs-archive/x10-s2a-review/=) rejected
+      =D:/campaign-test-logs-archive/x10-s2a-20261011/final.diff= for the
+      untrusted-pin defect; the fix is =final.diff= in
+      =D:/campaign-test-logs-archive/x10-s2a-fix/=. The second review
+      (=D:/campaign-test-logs-archive/x10-s2a-rereview/=) found the table-pin
+      write-refusal and =--explain= defects; their fix, with typed
+      =ah config set= values, is =final.diff= in
+      =D:/campaign-test-logs-archive/x10-s2a-fix2/=. Review fix 3 is
+      =final.diff= in =D:/campaign-test-logs-archive/x10-s2a-fix3/=; its
+      rebase onto =agents= =314fa54d9= (new code for the TUI dialog's pin
+      handling) is =final.diff= in
+      =D:/campaign-test-logs-archive/x10-s2a-rebase/=. The sixth review
+      (=D:/campaign-test-logs-archive/x10-s2a-rereview5/=) verified it on
+      =e8da1eb38= and stopped at the next rebase; that rebase, onto
+      =f9fdc77f5=, with the pin check for the dialog's removals (new code), is
+      =final.diff= in =D:/campaign-test-logs-archive/x10-s2a-rebase2/=. The
+      seventh review (=D:/campaign-test-logs-archive/x10-s2a-rereview6/=)
+      verified it rebased onto =30a8ba2c1= (=final.diff= there) and could not
+      land it while =agents='s Windows clippy fails in =ah-core=. Its rebase
+      onto =52e88d76f= (Part A =d338c2064= included; production changes for
+      upstream's =[extensions]= rename and the new =ah extensions
+      enable|disable= writer) is =final.diff= in
+      =C:/campaign-test-logs-archive/x10-s2a-rebase3/=. The eighth review
+      (=C:/campaign-test-logs-archive/x10-s2a-rereview7/=) verified it and
+      stopped at the next rebase; that rebase, onto =af2c46937= (upstream
+      =58b77f911= moved every writer onto a comment-preserving CAS patch; the
+      pin checks re-implemented on it), is =final.diff= in
+      =C:/campaign-test-logs-archive/x10-s2a-rebase4/=. The ninth review
+      (=C:/campaign-test-logs-archive/x10-s2a-rereview8/=) accepted it,
+      rebased onto =1b35f92bf=, and landed it on =agents=.
+    - [ ] Measure the =ah= reaper's footprint in a *release* build (only a
+      debug =ah= is measured: ~14.5 MiB private per live plugin generation,
+      mostly relocation pages of the large position-independent executable),
+      and decide before slice 2b / M3 deploy many plugins whether =ah= should
+      name a small dedicated reaper executable (=ReaperExecutable::Path=) —
+      which would need its own shipped artifact — instead of =CurrentExe=.
+    - [ ] Run =ah-cli='s =plugin_host_reaper_hook= Linux test in CI's Linux
+      jobs (it ran in WSL only, with the ALSA / glibc-2.38 build workarounds
+      described in the slice-2a record) and on macOS (where only its exit-125
+      and =--version= tests apply; the reaper test reads =/proc=).
     - [ ] Slice 2: =daemon_ui_plugin_feed_survives_rust_host_migration= and
       =rust_plugin_host_off_mode_spawns_no_children=.
     - [ ] Run the crate suite natively on macOS: it is compile- and

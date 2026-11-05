@@ -217,7 +217,7 @@ fn make_inproc_daemon(
             stop_flag.store(false, Ordering::SeqCst);
             let stop_flag_clone = stop_flag.clone();
             let serve_args = ServeArgs {
-                idle_timeout: 60,
+                idle_timeout: Some(60),
                 daemon_child: false,
                 pid_file: Some(pid_file.clone()),
                 control_sock: Some(control_sock.clone()),

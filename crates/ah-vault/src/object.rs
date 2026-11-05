@@ -126,6 +126,19 @@ pub fn svc_object_id(name: &str, service: &str) -> String {
     sanitize(&raw)
 }
 
+/// The filesystem-safe vault object id of a **session credential**: the
+/// secret one agent session was started with (a REST task's LLM API key),
+/// kept so the same server can relaunch that session after a restart. The
+/// canonical id is `session/{session_id}/llm`, sanitized to one path
+/// component (`session_…`), a namespace no `acct/…` or `svc/…` id shares.
+/// Session credentials are local to the device that runs the session and
+/// are never recorded in the sync ledger (see
+/// [`Vault::seal_session_credential`](crate::Vault::seal_session_credential)).
+pub fn session_credential_object_id(session_id: &str) -> String {
+    let raw = format!("session/{session_id}/llm");
+    sanitize(&raw)
+}
+
 /// The logical (unsanitized) service-secret id used for provenance signatures
 /// (M7) and human-facing display, parallel to [`secret_id`].
 pub fn svc_secret_id(name: &str, service: &str) -> String {

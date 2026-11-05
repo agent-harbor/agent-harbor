@@ -121,4 +121,26 @@ describe('terminalGridLinksForBufferLine', () => {
     expect(link?.targets.map(t => t.path)).toEqual(['a/foo.rs', 'b/foo.rs']);
     expect(link?.text).toBe('a/foo.rs');
   });
+
+  it('counts PTY offsets from where a snapshot stands', () => {
+    let line = 0;
+    const tracker = new TerminalAnchorTracker(() => line);
+    const write = (_segment: Uint8Array, done: () => void) => done();
+    tracker.feed(new TextEncoder().encode('old line\n'), (segment, done) => {
+      line += 1;
+      write(segment, done);
+    });
+    expect(tracker.lineFor(9)).toBe(1);
+
+    line = 40; // the cursor after the snapshot is drawn
+    tracker.paintSnapshot(new TextEncoder().encode('\x1bcSNAPSHOT'), 5000, write);
+    expect(tracker.lineFor(9), 'anchors before the snapshot are gone').toBeUndefined();
+    expect(tracker.lineFor(5000)).toBe(40);
+    expect(tracker.bytesWritten).toBe(5000);
+    tracker.feed(new TextEncoder().encode('next\n'), (segment, done) => {
+      line += 1;
+      write(segment, done);
+    });
+    expect(tracker.lineFor(5005)).toBe(41);
+  });
 });

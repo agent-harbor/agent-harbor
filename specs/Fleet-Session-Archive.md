@@ -1,7 +1,7 @@
 ---
 title: Fleet Session Archive — Importing Native Sessions into the Central Server
 status: Draft
-last_updated: 2026-10-26
+last_updated: 2026-10-28
 ---
 
 # Fleet Session Archive: Importing Native Sessions into the Central Server
@@ -43,8 +43,8 @@ so the body is in the session that opened the PR.
 | Converter fixes found by importing real stores                         | ☐      | FSA2 (Linux) completed 2026-10-22; FSA2m, FSA2w in progress |
 | Faithful import: provenance metadata, sub-agents, original timestamps  | ✓      | FSA3                                                        |
 | Server: imported-session registration + recording upload               | ✓      | FSA4                                                        |
-| Server: full-content session index and `GET /api/v1/search/sessions`   | ☐      | Planned (FSA5)                                              |
-| Bulk and incremental import from a host (`ah session import --upload`) | ☐      | Planned (FSA6)                                              |
+| Server: full-content session index and `GET /api/v1/search/sessions`   | ✓      | FSA5; see §4                                                |
+| Bulk and incremental import from a host (`ah session import --upload`) | ✓      | FSA6; see §3 "Bulk import"                                  |
 | Resume an archived session on any executor (`resume-ahr`)              | ✓      | FSA7: this machine or an enrolled executor; see §5          |
 | Resume a native session in place on the executor that holds it         | ✓      | FSA7b: `--native <agent>:<id> --executor <e>`; see §5       |
 | Fleet backfill and periodic import                                     | ☐      | Planned (FSA8)                                              |
@@ -251,6 +251,24 @@ for each session file:
     by whichever registers second (`ImportedSessions::resolve_links`). A
     session with the same parent id from another origin node or agent is not
     linked.
+  - A parent that Agent Harbor recorded is never imported (Exclusions,
+    below), so no imported session resolves the link. Its sub-agents and
+    forks are imported all the same, linked to the session that recorded
+    it: the import looks the parent's native id up in the recorder's
+    ledger, which names that session, and the registration carries its id
+    as `parent_session_id` beside `parent_native_session_id`. The server
+    sets `parent_session_ids` to it when that session exists in the
+    caller's tenant, whatever kind of session it is (a direct session its
+    host's daemon registered, a placed one, a recorded one). An id the
+    tenant does not hold (the recording never reached this server, or it
+    is another tenant's) does not refuse the registration: the session is
+    imported without that link, and the server logs it. A link
+    `resolve_links` makes to an imported parent of the same native id is
+    then replaced by the named one, at every registration that names it.
+    The recorded parent receives none of the sub-agent's events: the link
+    is made only in `parent_session_ids`, which registers no fan-out, and
+    an imported sub-agent's upload publishes to its own subscribers alone
+    (below).
   - No sub-agent's events are projected into an imported session's
     recording. The server projects a live sub-session's events into its
     parent: it wraps each in a `SubAgent` event and appends it to the
@@ -340,7 +358,11 @@ for each session file:
       a pre-0.4x Gemini CLI session (one JSON document) are converted from the events their readers hand on, which include every
       record they do not convert as an `Unknown` event with its raw record
       (Native-Session-Migration.md R2); those are carried raw. Such a
-      conversion is not prefix-stable either.
+      conversion is not prefix-stable either. Its covered bytes are its
+      frames' payloads as JSON Lines: the conversion reads no record bytes
+      in order, and a store such as the Cursor IDE's `state.vscdb` holds
+      many conversations, so the file's bytes would change with every other
+      conversation's. A change re-imports the session in full.
   - The registration request carries `native_len` (u64, the length in bytes
     of the covered bytes now) and `native_sha256` (lowercase hex SHA-256 of
     them). When the client knows the length the server stored for this key
@@ -372,7 +394,8 @@ for each session file:
     placeholder hash that no native file has (64 zeros, which a request may
     not carry). Then, in one transaction, it compare-and-sets the
     placeholder to the new values, truncates the recording (removes
-    `events.ahr` and drops its cached writer) and resets the index row. The
+    `events.ahr` and drops its cached writer), resets the index row and
+    deletes the session's entry in the session index (§4). The
     compare-and-set comes first: it locks the row and proves the
     placeholder is still there, so of two registrations that both stored it
     only the first truncates, and the other is answered `409` without
@@ -401,6 +424,27 @@ for each session file:
     modification time. A file whose length and modification time are
     unchanged is skipped without a request; the server's stored values are
     authoritative whenever the two disagree.
+    - It lives in `$AH_HOME/session-import/<server key>/` (the first 16 hex
+      digits of the SHA-256 of the server's base URL): a journal,
+      `state.jsonl`, with a line per change, appended and synced as each
+      happens, the last line of a key winning. A torn last line (a run
+      killed mid-write) is ignored, and the next writing run ends it with a
+      newline before it appends, so its own first line is kept. A run that
+      completed compacts it. A run lock (`run.lock`) refuses a second writing
+      run to the same server, so two imports never race their registrations.
+    - The fingerprint is the file's length and modification time, and for a
+      SQLite store also its write-ahead log's. It proves nothing for an
+      OpenCode `storage/` session, whose message and part files change beside
+      the session file: such a session is converted every time it is in
+      scope. After a conversion, covered bytes equal to the cached
+      `native_len` and `native_sha256` (same converter) are skipped without a
+      request too; this is what spares the sessions of a SQLite store that
+      changed elsewhere.
+    - The values the server stored at registration are written to the
+      state at once, before the upload, so a run killed during the upload
+      sends the right `native_prefix` next time, is answered `unchanged`, and
+      uploads the missing frames past `acknowledged_seq` instead of having the
+      session re-imported.
 
 - **Recording generation.** A re-import or an append supersedes an upload
   that may still be running: a client that registered before it (or that
@@ -445,6 +489,24 @@ for each session file:
   standard routes bind it:
   - Frame sequence numbers start at 1. The server drops every frame whose
     sequence is at or below `acknowledged_seq`, which starts at 0.
+  - The append route accepts a request body of up to 64 MiB
+    (`RECORDING_APPEND_MAX_BODY_BYTES`), not the server's 2 MiB default: the
+    AHR record format bounds a frame only by its `u32` length, and one native
+    record (a tool output of several MiB) is one frame. An import's frame
+    payload is at most 32 MiB (`MAX_FRAME_PAYLOAD_BYTES`), half the route's
+    bound, so a frame always fits in an append of its own. A payload over it
+    keeps its event: its longest string values (the tool output, the message,
+    the raw native line) are cut at a character boundary and end with a note
+    saying so, until it fits, and the extension object (`ah_import`, below)
+    gets the key `truncated` with the payload's `original_bytes`, its
+    `original_sha256` and the JSON pointers of the cut values (`fields`). A
+    payload that shortening sixteen strings does not bring under the bound
+    becomes a raw record (`native_type` `oversized_payload`, reason
+    `not_understood`) of its first 16 MiB less 4 KiB, marked the same way.
+    The conversion reports each cut as a warning. This is the only place the
+    import drops native bytes, and only past 32 MiB in one record. It changes
+    no frame a server can already hold (no append of a frame over the old
+    2 MiB limit ever succeeded), so `converter_version` stays 1.
   - The recording's `AgentEvent` payloads are `SessionEvent` JSON
     (`ah_rest_api_contract::SessionEvent`), the type every reader of
     `events.ahr` on the server decodes. A payload of another type is skipped
@@ -558,23 +620,32 @@ for each session file:
     the daemon holds (`FleetRecordingCredentials`), so the import asks the
     daemon over its control socket, which is owner-only (mode 0600):
     - a new `ControlRequest` variant, `ImportToken`, on the wire
-      `{"verb": "import-token", "name": <enrollment name, optional>}` (an
-      explicit serde rename); the default enrollment when the name is
-      absent;
-    - answered by a new `ControlResponse` variant carrying the token, its
-      `expires_in_secs` and the enrollment's `remote_server`, or by `Error`
-      when the enrollment is not connected or the server refused;
+      `{"verb": "import-token", "name": <optional>}` (an explicit serde
+      rename), where `name` is the enrollment, the default one when absent;
+    - answered by a new `ControlResponse` variant, `ImportToken`, on the
+      wire with `kind` `import-token` and the fields `enrollment`,
+      `remote_server`, `token` and `expires_in_secs`, or by `Error` when
+      there is no such enrollment, it is not connected, or the server
+      refused. The daemon asks over the enrollment's live connection,
+      trying a transport failure three times; a refusal is final. The token
+      is never printed (its `Debug` is redacted);
     - the client asks again when the server refuses an expired token, as
       the uploader does through `CredentialRenewal`.
-
-    The client uses the configured API key when it has one, and the
-    daemon's token otherwise.
-
-  - Milestones: FSA4 builds the server side, which is the scope and its
+  - The client uses the server's configured credential when it has one, as
+    every `--server` command resolves it (the session `ah login` stored for
+    it, else its `[servers.<name>]` API key), with the device id; otherwise
+    the daemon's token, of the enrollment whose `remote_server` is the
+    server's URL. With no server named (`--server`, `[import] server`), the
+    server is the default enrollment's, with its token. A multi-tenant
+    server refuses a user's credential with `403`; when the configured
+    credential is refused that way and an enrollment of the host connects
+    to the same server, the run continues with that enrollment's token.
+  - Milestones: FSA4 built the server side, which is the scope and its
     claims, `IssueSessionImportToken` in the gateway, and acceptance in
-    both modes. Its test mints tokens with `RecordingUploadTokens` directly.
-    FSA6 builds the control-socket request and its use by
-    `ah session import --upload`.
+    both modes; its test mints tokens with `RecordingUploadTokens` directly.
+    FSA6 built the control-socket request and its use by
+    `ah session import --upload`, tested over a real hub and enrolled
+    executor.
 
 - **Exclusions.**
   - Agent Harbor's own test sessions written into real stores (Codex
@@ -612,7 +683,8 @@ for each session file:
       (`$AH_HOME/agents/<agent>/`), and skips a store root whose canonical
       path lies under one. The recorder discovers the native session file
       there unless the launch names another home, so this covers most AH
-      recordings.
+      recordings. A session file whose canonical path lies under one (a
+      symbolic link into it) is left out too.
     - A launch that names a home inside a store that discovery scans (an
       explicit `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, child `HOME` and the
       like) leaves an AH-recorded session among the user's own. When the
@@ -623,6 +695,23 @@ for each session file:
       `session_id` and `recorded_at`. Each line is written in one append,
       under an advisory lock. The import skips a session whose
       `(agent, native_session_id)` or canonical path is listed there.
+      Only the listed session itself is left out: its sub-agents' and
+      forks' transcripts (a Claude Code `<id>/subagents/agent-<id>.jsonl`,
+      whose own native id is the file stem and is not listed) are files
+      the recorder does not follow, and are imported linked to the AH `session_id` of the
+      listed parent's line (the last line that lists it), as "Sub-agents
+      and forks" above describes. The path rule applies to a session that is a file of its own; a shared
+      SQLite store (Goose, OpenCode) is listed by its database's path,
+      which holds the user's own sessions too, so its sessions are matched
+      by id only. `agent` is the import's agent name (`claude-code`,
+      `codex`, …; `ledger_agent_name`), and the file is owner-only on Unix.
+      The recorder writes the line when it pins a file, for every launch:
+      it cannot tell which stores an import will scan. A torn last line is
+      ignored, and the next writer starts its line on a new one. Inside a
+      `cargo nextest` run (`NEXTEST` set), the recorder writes the ledger
+      only when `AH_HOME` or `_AH_TEST_HOME` names the state root, so a test
+      that starts `ah agent record` without isolating it never appends to
+      the real user's ledger.
       A transcript followed for an in-place resume of a native session
       (§5, "Native session in place") is not listed: only the turns
       appended during the resume were recorded, and its earlier history
@@ -630,75 +719,316 @@ for each session file:
       launcher installed from an archived recording (§5, "Archived
       session on any executor") is listed, since all of it is on the server
       already. The launcher says which of the two it names when it passes
-      `--follow-native-session`.
+      `--follow-native-session`: an in-place resume also passes
+      `--follow-native-session-in-place`.
     - The recording itself cannot serve: `ah agent record` lowers the
       native session header, which holds the native session id, to no
       `SessionEvent` (`fusion_feed_from_session_file_event` in
       `crates/ah-tui/src/record.rs`), so the server does not know which
       native session a recording came from. A session that both rules miss is uploaded a
       second time as an imported session. That is a duplicate, never a loss.
-      FSA6 builds the ledger line in the recorder and both rules in the
+      FSA6 built the ledger line in the recorder and both rules in the
       import.
   - Files written to within the last 60 seconds; the next run picks them
-    up.
-  - Paths listed in `[import] exclude`.
+    up. For a SQLite store, a write to its write-ahead log counts.
+  - Paths listed in `[import] exclude` (Configuration.md): a path and
+    everything under it, or a glob pattern over the whole path. An excluded
+    file is never read.
+  - Sessions with nothing to import: every record is the agent's own
+    non-conversational one, or the store holds no record of the session
+    (an _empty session_, Native-Session-Migration.md R2). A Codex session
+    that never got a prompt is one: its rollout holds the `session_meta`
+    header and the injected `AGENTS.md` instructions and environment
+    context, which are model input, not a prompt. So are a Claude Code
+    transcript of state records, a Muse session opened and closed without a
+    turn, and an AntiGravity trajectory with no step. Its records describe
+    no conversation, and an imported session with no event would only add
+    an untitled, unsearchable row, so it is not imported. It is excluded
+    with the reason `empty`, which the audit and discovery use for the same
+    sessions, and never reported `unconvertible`, which is kept for files
+    the converter refuses. It is judged by the conversion on every run
+    that takes it in scope (no state is kept for it), so a session that
+    later gets a prompt is imported by the next run. (FSA8: the first
+    fleet dry run reported 1,872 such sessions `unconvertible` on one
+    host, 1,863 of them Codex.)
+
+- **Bulk import** (`ah session import --upload`, FSA6).
+  - **Steps.** One run:
+    1. resolves the server and its credential (Authentication above);
+    2. discovers the native stores as the audit does (§6; Federated-Session-Search.md §4),
+       applying the exclusions above that need no conversion: the quiet
+       period, Agent Harbor's agent homes, `[import] exclude`, and a file the
+       ledger lists by path;
+    3. skips without a request a session whose per-file state says the server
+       holds it as it is now (Native-file check above);
+    4. converts every other session, and leaves out empty sessions (as
+       `empty`, from the conversion), Agent Harbor's own test sessions (judged
+       from the covered records and the working directory the conversion or
+       the store row found) and sessions the ledger lists by id;
+    5. registers it and follows the action: `verify` registers again with
+       `native_prefix`; `created` and `reimport` upload every frame; `append`
+       and `unchanged` upload the frames past `acknowledged_seq` (for
+       `unchanged`, the rest of an upload a killed run left). It then
+       finalizes at the server's high-water mark. Appends carry at most 256
+       frames and 1 MiB of frames each; a larger frame goes alone, which the
+       append route's 64 MiB bound always admits (Upload format above). A `409` naming
+       another recording generation stops the upload, and the session is
+       registered again from the start, without a prefix, so that the server's
+       stored values decide; a `409` of a lost compare-and-set is registered
+       again too; an older converter's `409` is final. At most eight
+       registrations per session.
+  - **Scope.** By default, the sessions whose file changed since the last
+    run that completed without an upload failure started, less two
+    minutes (the quiet period and clock slack); every session when there
+    was no such run. `--all` takes every session; `--since <date>` those
+    changed at or after the date. A session file named on the command line
+    is imported alone, whatever its time. `--agents` limits the formats.
+  - **`--dry-run`** contacts no server and writes nothing: it reports each
+    session in scope as `would-upload` (`new` or `changed`) or `unchanged`
+    by the per-file state, after the same exclusions. After a complete run
+    it therefore reports nothing left to import.
+  - **Limits.** `[import]` (Configuration.md) sets the sessions converted
+    and uploaded at once (`concurrency`, default 2), the upload rate shared
+    by all of them (`max-upload-bytes-per-second`, default 4 MiB/s, as a
+    token bucket holding one second's worth), and whether the process runs
+    at a low IO and CPU priority (`low-priority`, default on: Linux's idle
+    IO class and nice 10, macOS's throttled disk IO policy and nice 10,
+    Windows' background processing mode). On Linux both are per thread, so
+    every thread of the process is set (`/proc/self/task`), and threads
+    started later inherit them. `[import] upload = false` turns uploading off
+    on the host.
+  - **A converter that dies.** Release builds abort on a panic. A marker
+    names each session while it is converted (`converting/` in the state
+    directory), with the file's fingerprint and how many conversions of the
+    file as it is now have started, and is removed when the conversion
+    returns. A run can also die of a kill or a reboot while it converts a
+    session that converts fine, so a marker left once is retried; a session
+    whose conversion two runs started and never finished is reported
+    `unconvertible` and skipped until its file changes, or `--all` retries
+    it, so one bad session cannot end every later run (it ends two).
+  - **Report.** Per session: the action (`created`, `appended`,
+    `reimported`, `resumed`, `unchanged`, `would-upload`, `excluded` with
+    its reason, `unconvertible`, `failed`), the server's session, the frames
+    and bytes sent and the high-water mark before them; and counts per
+    action, exclusion and left-out reason (JSON schema
+    `ah.session-import-upload.v1`). The exit status is non-zero when an
+    upload failed; a session the converter refuses does not fail the run,
+    and is not retried before its file changes or `--all`.
+  - **Fault injection.** `AH_SESSION_IMPORT_FAULT=abort-after-appends:<n>`
+    aborts the process once `n` appends were acknowledged, as a `SIGKILL`
+    would end it, so a test kills a run at a deterministic point. Inert
+    unless set.
 
 ## 4. Index
 
 The server's session index is the chat-history store
-(Encrypted-Chat-History-Database.md, `EncryptedChatHistoryStore`). Today
-recorded sessions reach it only lazily: each chat-history request looks at
-the first 100 sessions the session store lists and indexes, through
-`index_coding_session`, those of them that are not indexed yet; a session
-outside those 100 is never indexed. It takes the task prompt and at most the
-first 64 events of each, keeping user input and thoughts only. It never
-updates a session it indexed once, and leaves the cwd and `ahr_path`
-unset. It reads the session store's events, not `events.ahr`, and finalize
-does not index at all. This becomes a full-content index built at finalize,
-and incrementally on append for live sessions. It covers every recorded
-session.
+(Encrypted-Chat-History-Database.md, `EncryptedChatHistoryStore`). Before
+FSA5, recorded sessions reached it only lazily: each chat-history request
+looked at the first 100 sessions the session store listed and indexed those
+not indexed yet, from the task prompt and at most the first 64 events (user
+input and thoughts only), never updated an entry, left the cwd and
+`ahr_path` unset, and finalize did not index at all. FSA5 replaced that with
+a full-content index of every recorded session, imported or live
+(`crates/ah-rest-server/src/session_index.rs` decides what an entry holds and
+when it is written; `crates/ah-local-db/src/chat_history/session_index.rs`
+stores, searches and excerpts entries).
 
-- **Text indexed:** user and assistant messages, tool names and inputs,
-  tool output truncated per call, session metadata (title, cwd, repo,
-  branch, agent, model, origin, and the pull request the session is linked
-  to: a `SessionInfo` event's `pr_url`, which a Claude Code `pr-link` record
-  converts to, Native-Session-Migration.md R2), and URLs found anywhere in
-  the session. The linked PR matters most: on the hosts audited, a Claude
-  Code transcript's `pr-link` is usually the only record that names its PR.
-- **Source.** The indexer reads `{recordings_dir}/{id}/events.ahr` through
-  the server's `SessionEvent` readers, so it treats an imported and a live
-  recording alike. Re-indexing a session replaces its entry
-  (`index_coding_session` writes it by session id).
-- **Size.** A session's index entry is one sealed payload, which may hold at
-  most 64 MiB uncompressed (`MAX_UNCOMPRESSED_PAYLOAD_BYTES`). FSA5 sets
-  the per-call truncation of tool output, and a cap on the text indexed per
-  session, so that an entry stays under that bound.
+- **One entry per session.** A `chat_sessions` row of kind `coding`, keyed by
+  the session id, under the session's tenant, whose sealed payload holds the
+  session as turns:
+  - turn 0, the session's metadata: title, agent and agent version, model,
+    working directory, repository, branch, origin (node and host), and for an
+    imported session its native session id and path;
+  - turn 1, the pull requests the session is linked to (a `SessionInfo`
+    `pr_url`, which a Claude Code `pr-link` record converts to,
+    Native-Session-Migration.md R2). On the hosts audited, a Claude Code
+    transcript's `pr-link` is usually the only record that names its PR;
+  - turn 2, every URL found in any string of any event of the session,
+    including text truncated away below, in order of first sight (at most
+    4,096);
+  - then one turn per event, in recording order (the `AgentEvent` records of
+    `{recordings_dir}/{id}/events.ahr`, read through the server's event
+    readers, so imported and live recordings are read alike; on a server
+    without a recordings directory, the session store's events): user
+    messages, assistant messages, thinking, tool calls (tool name and input; an object's fields one
+    per line, strings verbatim, so a command or a pull request body reads as
+    written), tool output, logs and errors, file edits, and the native records
+    an import carried raw.
+
+  The kind of every turn is kept in the payload (`index_turn_kinds`), because
+  ranking depends on it, and so is the newest recording event the entry holds
+  (`index_last_event_idx`).
+
+- **Metadata sources.** The session row (the task prompt's first line as the
+  title, the agent, `VcsInfo`), the `imported_sessions` row (origin node and
+  host, native id and path, agent version, model) and an import's
+  session-information frames (`ah_import` `session_info`: cwd, branch, agent
+  version, model, `pr_url`). A session without a prompt takes its first user
+  message's first line as its title.
+- **Bounds.** A sealed payload holds at most 64 MiB uncompressed
+  (`MAX_UNCOMPRESSED_PAYLOAD_BYTES`). Per turn: messages, thinking and tool
+  inputs keep 32 KiB of text; tool output keeps 3 KiB, its first 2 KiB and
+  its last 1 KiB (a `gh pr create` prints the PR URL last); logs and raw
+  records keep 2 KiB; the text left out is counted in the turn. An entry
+  holds at most 16 MiB of turn text (`SESSION_INDEX_MAX_TEXT_BYTES`); events
+  past it count as indexed, keep their URLs and metadata, and mark the entry
+  truncated. The blind index holds every distinct character 3-gram of the
+  entry's words (at most 262,144) and every distinct word (at most 65,536), so
+  any word of any turn is a candidate; the chat history's own builder stops
+  after the first 4,096 words.
+- **When.** With `ServerConfig::index_recordings_on_upload`:
+  - a live session's `recording/append` adds the frames it wrote to the
+    entry, or builds the entry whole when there is none;
+  - every `recording/finalize`, imported or live, rebuilds the entry from the
+    whole `events.ahr`.
+
+  An indexing failure never fails the upload. The flag is on in the daemon
+  (`ah server start`) and the standalone `ah-rest-server`, whose history key
+  storage is configured; a server built from `ServerConfig::default()` (tests,
+  embeds) does not index on upload, so an upload never provisions a key in an
+  OS credential store as a side effect. Whatever the flag, a search, an
+  excerpt and the chat-history routes first index the tenant's sessions whose
+  entry is missing or older than their recording (an entry stores the
+  recording's `acknowledged_seq` it was built from, `index_source_seq`):
+  up to 32 of them, most recently started first, before answering, and the
+  rest in one background task per tenant. That covers the recordings the
+  server writes itself (`push_event`, the delivery worker), which no upload
+  route sees, and any upload whose indexing failed. On a single-user server it
+  also covers the recordings it holds without a session row (its own
+  recorder's).
+
+- **Never twice.** An append adds only events whose `event_idx` is newer than
+  the newest the entry holds, and writes the entry back with a
+  compare-and-set on its content hash (a lost race reads again); a rebuild
+  replaces the entry. A rebuild holds the session's events lock (the lock a
+  re-import's truncation holds, §3) from reading `events.ahr` to committing
+  the entry.
+- **Re-import.** The re-import's transaction that truncates the recording
+  (§3 "Native-file check") also deletes the session's entry and tokens, so the
+  old recording's text is gone with it; the new upload's finalize, or the next
+  search, indexes the new recording.
 - **Tenancy and dialect.** The hosted deployment has no index of its own:
-  it runs the same `ah-rest-server` in `DeploymentMode::MultiTenant`, with
-  the same `/api/v1/chat-history/*` routes over its PostgreSQL pool
-  (`state.db.pool()`), and `platform/` holds no session index. Today that
-  index is unfit for a multi-tenant server. The chat-history tables carry
-  no tenant column, and `EncryptedChatHistoryStore::ensure_schema` creates
-  them outside the migrations with SQLite types (`BLOB`). FSA4's rule that
-  tenant isolation is unchanged therefore binds FSA5, which indexes every
-  recorded session:
-  - the chat-history tables gain the tenant (`org_id`), and are created by
-    the append-only migrations in both dialects (SQLite and PostgreSQL)
-    instead of `ensure_schema`. Existing rows take tenant zero, the tenant
-    of every single-user server;
+  it runs the same `ah-rest-server` in `DeploymentMode::MultiTenant` over
+  its PostgreSQL pool (`state.db.pool()`), and `platform/` holds no session
+  index. Before FSA5 the chat-history tables had no tenant column and were
+  created only by `EncryptedChatHistoryStore::ensure_schema`, with SQLite
+  types. FSA4's rule that tenant isolation is unchanged binds the index:
+  - migration `20261028000100_chat_history_session_index`, in both dialects,
+    creates `chat_history_meta`, `chat_sessions` and `chat_blind_index` when
+    they do not exist (on SQLite in the shape `ensure_schema` creates, so an
+    existing daemon database keeps its rows) and gives `chat_sessions` and
+    `chat_blind_index` the tenant, `org_id`. Existing rows, and every row a
+    single-user server writes, take tenant zero. On PostgreSQL every
+    `chat_sessions` row is a session's entry and is deleted with its session.
+    `chat_history_meta` holds the store's random salt and no tenant data;
+  - on SQLite `ensure_schema` still runs when the store opens: on a migrated
+    database it changes nothing, and it serves a store opened over an
+    unmigrated pool. On PostgreSQL the store is opened without it
+    (`EncryptedChatHistoryStore::open_for_session_index`), and the daemon-only
+    tables (backfill cursors, sync state, FTS snapshots, the history model's
+    tables) do not exist;
   - each session is indexed under its `sessions.org_id`, and every
-    chat-history and session-search query is scoped to the request's
-    tenant (`TenantContext`), so a tenant never finds another tenant's
-    sessions.
-- **`GET /api/v1/search/sessions`:** the server side of
-  Federated-Session-Search.md §3.3, returning its §5 hit schema. The route
-  does not exist yet (FSA5); the nearest existing search is
-  `GET /api/v1/chat-history/sessions`. Imported sessions are
-  `session_kind: agent_harbor` with `imported: true` and their origin
-  fields. `ah search --sessions --server <name>` queries it, and the
-  federated fan-out, once it exists, merges executor hits into the same
-  result. `ah search` searches documentation only today; `--sessions` is
-  new (FSA5).
+    session-index query names the request's tenant and runs in its signed
+    tenant transaction. On the hosted platform both tables are request-signed
+    (Hosted-Tenant-Isolation.md, class R: `SELECT, INSERT, UPDATE, DELETE` on
+    `chat_sessions`, `SELECT, INSERT, DELETE` on `chat_blind_index`);
+  - the personal chat history (`/api/v1/chat-history/*`, `/api/v1/history/*`:
+    backfilled chats, `ah ask`, the daemon's own coding sessions) belongs to
+    the one user of a single-user server. A multi-tenant server answers those
+    routes `501`; its sessions are searched per tenant through
+    `GET /api/v1/search/sessions`. So no chat-history query of a multi-tenant
+    server can reach another tenant's sessions.
+- **`GET /api/v1/search/sessions?q=&limit=&agent=&stream=`:** the server side
+  of Federated-Session-Search.md §3.3, item 1, returning its §5 hit schema
+  (`SessionSearchResponse`: `query`, `hits`, `total_hits`, `truncated`,
+  `elapsed_ms`). `limit` is 1 to 100 (default 20); `agent` keeps one agent's
+  sessions. A hit is returned only for a session the caller may address: its
+  tenant, and its team where teams scope sessions
+  (`existing_session_ids_for_team`, as `GET /api/v1/sessions` lists), and on
+  a single-user server also a recording without a session row. Every hit is
+  `session_kind: agent_harbor`. An imported session's hit has
+  `imported: true`, `has_filesystem_snapshots: false`, `origin_node` (the
+  importing executor), `node_hostname`, `native_session_id` and
+  `native_file_path`; a live session's has `origin_node: "local"`. Both carry
+  `working_directory` when the recording states one, `matched_in` (where the
+  best match was) and the linked `pull_requests`; `task_id` is `null`. The
+  CLI fills `origin_server` with the server it asked. With `stream=true` the
+  same hits arrive as §3.1's stream (`hit` events, the server's `progress`,
+  then `done`): Server-Sent Events when the client accepts
+  `text/event-stream`, newline-delimited JSON objects
+  (`{"event": …, "data": …}`) otherwise. The executors' fan-out (§3.3 item 2) is not built; a streamed search reports the server as its only node.
+- **Ranking.** A session matches when the whole query (case-insensitive, any
+  run of whitespace equal to one space) occurs in one of its turns or its
+  title (a _phrase_ match), when one turn holds every query word, or, weakest,
+  when every query word occurs somewhere in it. Each match is classified by
+  where it was found:
+  - _created_: the input of a call that opens a pull request (`gh pr create`,
+    `hub pull-request`, a `gh api` POST to a repository's `pulls`, a tool named
+    `create_pull_request`), or the pull request the session is linked to;
+  - _authored_: user and assistant messages, thinking, tool inputs, the title
+    and metadata;
+  - _observed_: tool output, logs, raw records and the URL list;
+  - _scattered_: the words are in different turns.
+
+  The best match decides the rank: its tier, then a phrase before words, then
+  how often the query occurs in the session's turns of that tier, then the
+  most recently updated session. With the tiers numbered created 3, authored
+  2, observed 1 and scattered 0, a phrase 1 and words 0, and `n` the
+  occurrences, the score is `(2 × tier + phrase +
+n / (n + 1.2)) / 8`, in `[0, 1)`, so occurrences never lift a session past a
+  stronger tier. A session that created a pull request therefore ranks ahead
+  of sessions that merely listed it: the body it wrote is _created_, the body
+  a `gh pr list` printed is _observed_. Candidates are the sessions whose blind
+  index holds every 3-gram of every query word of three or more characters
+  (and the word itself for a two-character one); a query without such a word
+  scans the 500 most recently updated entries. At most 2,000 candidates, the
+  most recently updated, are decrypted and verified (`truncated` says when
+  there were more).
+
+- **`GET /api/v1/sessions/{id}/excerpt?around=&context=&max=`:** the turns
+  around the first `max` (default 3, at most 20) turns of one session that
+  match `around`, with `context` turns (default 2, at most 10) on each side;
+  each turn names its kind, the matched turn is shortened around the match.
+  A session route, so the session team scope applies, and it first brings the
+  session's entry up to date.
+- **Access on a single-user server.** Both routes serve the
+  `session-history` source, the full text of every recorded session, which
+  before FSA5 a client read through
+  `/api/v1/chat-history/sessions?kind=coding`. On a single-user server they
+  are therefore data endpoints of that source
+  ([Sensitive-Data-Sources.md § "Daemon authentication as implemented (SDS5)"](Sensitive-Data-Sources.md#daemon-authentication-as-implemented-sds5)),
+  registered for `GET` and `HEAD` on exactly these two paths: they refuse
+  the loopback daemon's unauthenticated tenant-zero path
+  (`401 data-auth-required`) and accept a session capability token that lists
+  `session-history`, a UI credential, or a REST credential when REST
+  authentication is configured. Every read is charged to the principal's
+  read budget, masked and audited
+  ([§ "Step-up, budgets, masking and audit as implemented (SDS6)"](Sensitive-Data-Sources.md#step-up-budgets-masking-and-audit-as-implemented-sds6)):
+  a search as one snippet per hit, an excerpt as one transcript, since
+  repeated excerpts with different `around` text would otherwise read a
+  whole session outside the transcript budget. Masking covers a hit's
+  title, snippet, working directory, native path and pull-request URLs,
+  and an excerpt's title and every turn's text. The session's other routes
+  (`/events`, `/conversation`, `/recording`, …) are not data endpoints and
+  keep the tenant-zero path. A multi-tenant server keeps its tenant
+  authentication and scoping above (as on every data endpoint there, the
+  local daemon's session and UI tokens are refused) and neither charges,
+  masks nor audits these reads: its one REST-credential principal is shared
+  by every tenant, so a budget would let one tenant exhaust another's.
+- **CLI.** `ah search --sessions <query>` (options `--server <name|url>`,
+  `--agent`, `--limit`, `--format text|table|json`) asks one server (the one
+  `--server` names, else this machine's daemon) and prints a table, one row
+  per hit (score, session, agent, kind `recorded` or `imported`, origin,
+  update time, title) followed by where it matched and the snippet, or the
+  response as JSON. `ah session show <id> --around <query>` (option
+  `--context <n>`) prints the excerpt, as JSON with `--json`. `ah search`
+  without `--sessions` searches documentation as before. Against this
+  machine's daemon, with no `--api-key` or `--bearer-token`, both commands
+  present a data credential the way `ah history` does: inside a session the
+  session's capability token on the daemon's session listener, otherwise a
+  connection-bound GUI token minted over the daemon's control socket, which
+  the daemon revokes when the command exits. A remote server, or an explicit
+  REST credential, is asked with that credential.
 
 ## 5. Resume
 
@@ -1143,9 +1473,12 @@ type=assistant`), plus its key paths down to two levels; tool payloads
     as Goose's `sessions.db` is, and so are Zed's `threads.db` and its
     legacy LMDB store, one session per thread; a draft conversation, a CLI
     `store.db` without a message, a Copilot Chat session with no request, and
-    a Zed thread or text thread without a message are `empty`. The
-    audit does not yet apply the "recorded by Agent Harbor" rules, which
-    FSA6 builds with the upload.
+    a Zed thread or text thread without a message are `empty`. So is a
+    session whose read or conversion finds only the agent's own
+    non-conversational records, or a store session with no record
+    (Native-Session-Migration.md R2), as the upload excludes it (§3
+    "Exclusions"). The audit does not apply the "recorded by Agent Harbor"
+    rules; the upload does (§3 "Bulk import").
   - **Store files that are no sessions** (Federated-Session-Search.md §4)
     are never read as sessions and never counted as failures. Each is
     counted with the files left out, under the reason
@@ -1176,11 +1509,10 @@ type=assistant`), plus its key paths down to two levels; tool payloads
     `read:transcript-missing`. A summary that cannot be read is the failure
     `read:summary-unreadable`, because it cannot say which of the two the
     session is.
-- `ah session import <file> [--agent <a>] [--output <ahr>]` exists today and
-  converts one native file to a local AHR file
-  (`import_native_session_file_to_ahr`). `--upload` (FSA6) extends that
-  command; the file argument becomes optional when it discovers the stores
-  itself.
+- `ah session import <file> [--agent <a>] [--output <ahr>]` converts one
+  native file to a local AHR file (`import_native_session_file_to_ahr`).
+  `--upload` (FSA6) extends that command (§3 "Bulk import"); the file
+  argument is optional with it, which then discovers the stores itself.
 - Each failure is reduced to its essence and recreated as a minimal,
   anonymized synthetic test before it is fixed.
 
@@ -1267,8 +1599,15 @@ names what does not exist yet and the milestone that builds it.
   `session_import_route`, `issue_session_import_token` and the imported
   half of `authorize_recording_upload` in `recording_upload_auth.rs`;
   `ControlMessage::IssueSessionImportToken` in `control_messages.rs`; the
-  gateway's `issue_session_import_token` in `access_point.rs`. _Not there:_
-  the `import-token` control request (FSA6).
+  gateway's `issue_session_import_token` in `access_point.rs`. The
+  `import-token` control request (FSA6): `ControlRequest::ImportToken` and
+  `ControlResponse::ImportToken` in `control_protocol.rs`, answered with
+  `request_session_import_token` in
+  `crates/ah-cli/src/server/recording_credentials.rs`; the import's side in
+  `crates/ah-cli/src/session_import_upload/credentials.rs`
+  (`EnrollmentDaemon`, `resolve_target`, `DaemonTokenRenewal`), with
+  `RestClient::import_session`, `imported_recording_append` and
+  `imported_recording_finalize` in `crates/ah-rest-client`.
 - **Conversion (§3, §6).** The import pipeline is
   `crates/ah-cli/src/session_import.rs` (FSA3): `convert_native_session`
   returns a `ConvertedSession` (frames, `ImportProvenance`, `ImportStats`,
@@ -1322,21 +1661,71 @@ names what does not exist yet and the milestone that builds it.
   transcript are recognized in
   `crates/ah-agents/src/session_watchers/store_layout.rs` (FSA2 round D);
   the pollution filter is `crates/ah-agents/src/session_pollution.rs` (FSA1).
-  _Not there:_ `[import]` configuration and the
-  `recorded-native-sessions.jsonl` ledger, written by the recorder
-  (`crates/ah-tui/src/record.rs`, `recorder_ingest`) (FSA6).
-- **Index (§4).** `EncryptedChatHistoryStore`, `index_coding_session`,
-  `CodingSessionIndexInput` and `MAX_UNCOMPRESSED_PAYLOAD_BYTES` in
-  `crates/ah-local-db/src/chat_history.rs`; the lazy sync
-  `sync_live_coding_sessions` and the `/api/v1/chat-history/*` routes in
-  `crates/ah-rest-server/src/handlers/chat_history.rs`; the server's key
-  source `AppState::chat_history_keys`. The `events.ahr` readers are
-  `visit_session_events` and `reconstruct_session_events` in
-  `crates/ah-rest-server/src/ahr_events.rs`. `ah search` is `SearchArgs` in
-  `crates/ah-cli/src/search.rs`. _Not there:_ indexing at finalize and on
-  append, `GET /api/v1/search/sessions`, a `SessionSearchHit` type,
-  `ah search --sessions` and `ah session show --around`, and the tenant
-  column of the chat-history tables (FSA5).
+  The ledger (FSA6): `crates/ah-agents/src/recorded_native_sessions.rs`
+  (`RecordedNativeSessionsLedger`, `RecordedNativeSessions`,
+  `ledger_agent_name`), written by the watcher
+  (`NativeSessionWatchPlan::listing_sessions_in` in `recorder_ingest.rs`)
+  of the recorder (`listing_recorded_native_sessions` and
+  `--follow-native-session-in-place` in `crates/ah-tui/src/record.rs`;
+  `RecordLaunch::follow_in_place` in `session_resume_archived.rs`). The
+  agent-home rule is `PlanContext::excluded_roots` in `discovery.rs`.
+- **Bulk import (§3, FSA6).** `crates/ah-cli/src/session_import_upload/`:
+  the run, scope, exclusions and report in `mod.rs` (`run_upload`,
+  `UploadArgs`, `UploadReport`); registration and upload of one session in
+  `engine.rs` (`upload_converted_session`, `UploadHooks`); the per-file
+  state, run lock and conversion markers in `state.rs` (`ImportState`);
+  the rate limit and process priority in `throttle.rs` (`TokenBucket`,
+  `lower_process_priority`); the conversion entry point
+  `convert_planned_session`, the covered bytes (`CoveredBytes`) and the
+  frame bound (`MAX_FRAME_PAYLOAD_BYTES`, `bound_payload_to`) in
+  `session_import.rs`; the append route's bound,
+  `RECORDING_APPEND_MAX_BODY_BYTES`, in `crates/ah-rest-api-contract/src/recording.rs`,
+  applied to the route in `crates/ah-rest-server/src/server.rs`. The ledger's
+  test-run guard is `ledger_is_isolated_for_tests` in
+  `recorded_native_sessions.rs`. `[import]` is
+  `ah_config_types::import::ImportConfig`.
+  Verified by `crates/ah-cli/tests/session_import_upload.rs`.
+- **Index (§4).** `EncryptedChatHistoryStore` and
+  `MAX_UNCOMPRESSED_PAYLOAD_BYTES` in
+  `crates/ah-local-db/src/chat_history.rs`; the session index's storage,
+  search, ranking and excerpt in
+  `crates/ah-local-db/src/chat_history/session_index.rs`
+  (`EncryptedChatHistoryStore::open_for_session_index`,
+  `replace_session_index`, `append_session_index`, `delete_session_index`,
+  `session_index_backlog`, `search_session_index`, `session_index_excerpt`;
+  `IndexedTurnKind`, `MatchTier`, `SessionIndexMetadata`); the tenant column,
+  migration `20261028000100_chat_history_session_index` in both dialects,
+  request-signed in hosted mode (`REQUEST_SIGNED_TENANT_TABLES` in
+  `crates/ah-migrate/src/lib.rs` and the real-hosted boot check in
+  `crates/ah-rest-server/src/dependencies.rs`). What an entry holds and when it
+  is written: `crates/ah-rest-server/src/session_index.rs`
+  (`IndexAccumulator`, `index_session_full`, `index_appended_frames`,
+  `index_finalized_recording`, `catch_up`; `AppState::session_index`), called
+  by `append_live` and `finalize_recording` in `handlers/recording.rs` under
+  `ServerConfig::index_recordings_on_upload`, by `complete_reimport` in
+  `handlers/session_import.rs` (the entry's deletion), and by
+  `index_recorded_sessions` in `handlers/chat_history.rs` (which replaced the
+  lazy `sync_live_coding_sessions`). The routes:
+  `handlers::session_search::search_sessions` and `session_excerpt` in
+  `crates/ah-rest-server/src/handlers/session_search.rs`; the wire types
+  `SessionSearchHit`, `AgentHarborSessionHit`, `AgentNativeSessionHit`,
+  `SessionSearchResponse`, `SessionSearchProgress`, `SessionSearchDone` and
+  `SessionExcerptResponse` in
+  `crates/ah-rest-api-contract/src/session_search.rs`; the client's
+  `search_sessions` and `session_excerpt` in `crates/ah-rest-client`. The CLI:
+  `ah search --sessions` (`SearchArgs` in `crates/ah-cli/src/search.rs`) and
+  `ah session show --around` (`SessionShowArgs` in `session_cmd.rs`), both
+  printing through `crates/ah-cli/src/session_search_cmd.rs`, which reaches
+  the local daemon through `HistoryClient`
+  (`crates/ah-cli/src/history_cmd/client.rs`). The two routes are classified
+  as `session-history` data endpoints by `is_session_search_route` in
+  `crates/ah-rest-server/src/data_auth.rs`, and charged, masked and audited
+  by `begin_session_history_read`, `mask_hit` and `mask_excerpt` in
+  `handlers/session_search.rs`. The server's key
+  source is `AppState::chat_history_keys`; the `events.ahr` readers are in
+  `crates/ah-rest-server/src/ahr_events.rs`. _Not there:_ the federated
+  fan-out to executors (Federated-Session-Search.md §3.3 item 2) and the
+  `--executor`, `--include-native` and `--timeout` options it needs.
 - **Resume (§5).** `AgentSessionWriter` in
   `crates/ah-core/src/session_writer.rs`, implemented per agent in
   `crates/ah-agents/src/*/session_writer.rs`; `SessionForker` in

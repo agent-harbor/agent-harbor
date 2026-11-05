@@ -132,11 +132,11 @@
     <g transform="translate(38, 296)" font-family="ui-sans-serif, system-ui, sans-serif">
       <g transform="translate(0, 0)">
         <rect width="249" height="94" rx="8" fill="#0F172A" stroke="#312E81"/>
-        <text x="124.5" y="24" text-anchor="middle" fill="#A5B4FC" font-size="12" font-weight="700">Executive Manager &amp; Campaigns</text>
+        <text x="124.5" y="24" text-anchor="middle" fill="#A5B4FC" font-size="12" font-weight="700">Two-Tier Manager &amp; Campaigns</text>
         <line x1="20" y1="33" x2="229" y2="33" stroke="#1E1B4B" stroke-width="1"/>
-        <text x="124.5" y="50" text-anchor="middle" fill="#CBD5E1" font-size="10.5">Multi-milestone execution workflows</text>
-        <text x="124.5" y="67" text-anchor="middle" fill="#CBD5E1" font-size="10.5">Scheduled tasks &amp; supervisor loops</text>
-        <text x="124.5" y="84" text-anchor="middle" fill="#CBD5E1" font-size="10.5">Parallel cross-vendor code review</text>
+        <text x="124.5" y="50" text-anchor="middle" fill="#CBD5E1" font-size="10.5">@fleet-manager &amp; @campaign managers</text>
+        <text x="124.5" y="67" text-anchor="middle" fill="#CBD5E1" font-size="10.5">Warm-cache fork-to-act &amp; zero compact</text>
+        <text x="124.5" y="84" text-anchor="middle" fill="#CBD5E1" font-size="10.5">Scheduled tasks &amp; cross-vendor review</text>
       </g>
 
       <g transform="translate(265, 0)">

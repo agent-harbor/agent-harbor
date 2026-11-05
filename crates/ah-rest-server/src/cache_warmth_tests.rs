@@ -94,6 +94,8 @@ fn claude_session(id: &str, api_endpoint: bool) -> Session {
             mount_path: "/tmp/warmth".to_string(),
             host: None,
             devcontainer_details: None,
+
+            bound_clone: None,
         },
         vcs: VcsInfo {
             repo_url: None,
@@ -122,12 +124,15 @@ fn claude_session(id: &str, api_endpoint: bool) -> Session {
         starting_point_fallback_reason: None,
         head_snapshot: None,
         activity: Default::default(),
+        description: None,
+        withheld: Vec::new(),
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{id}"),
             events: format!("/api/v1/sessions/{id}/events"),
             logs: format!("/api/v1/sessions/{id}/logs"),
         },
         priority: Default::default(),
+        allowed_tools: None,
     }
 }
 
@@ -156,6 +161,7 @@ fn llm_request(secs: i64, read: bool, account: Option<&str>) -> SessionEvent {
             task_id: None,
             provider_host: Some(b"api.anthropic.com".to_vec()),
             cache_observation: None,
+            exchange_id: None,
         })),
     })
 }

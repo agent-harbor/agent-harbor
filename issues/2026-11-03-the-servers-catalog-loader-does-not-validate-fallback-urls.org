@@ -1,0 +1,73 @@
+#+TITLE: The CLI's [servers] catalog loader does not validate an entry, so fallback_urls with another scheme, port or path load without an error
+
+* Issue
+  :PROPERTIES:
+  :status: open (mitigated for the account-limits readers by AL49; the loader itself is unchanged)
+  :recorded: 2026-11-03
+  :observed_in: agent-harbor @ f54ff3e3146 (code read, not a measured run)
+  :area: crates/ah-cli/src/server_catalog.rs (load_catalog, load_user_catalog), crates/ah-config-types/src/server.rs (parse_servers_catalog, ServerEntry::validate)
+  :END:
+
+* Observed
+
+  Commit 75e690511c6 added =fallback_urls= to =ServerEntry= and a check in =ServerEntry::validate=:
+  every fallback address must share the scheme, port and path of =url=.
+
+  Two paths read the catalog:
+  - The daemon's upstream server pool reads it through =ah_server::server_pool::parse_valid_catalog=,
+    which calls =validate= on every entry and skips an invalid one with a warning.
+  - Every CLI path that resolves a server by name (=ah login=, =server_access::resolve_server_access=,
+    so =agent start=, the =session= commands, =attach=, and the account-limits readers) reads it
+    through =server_catalog::load_catalog= / =load_user_catalog=, which call
+    =parse_servers_catalog= (=crates/ah-config-types/src/server.rs=). That function deserializes
+    the =[servers]= table and returns it without calling =validate= on any entry.
+
+  =validate= also runs in =ah servers add= (=server_catalog::run_add=), which never writes a
+  =fallback_urls= list (it builds the entry with =fallback_urls: Vec::new()=). An entry with
+  fallback addresses is therefore always hand-written. On the CLI path, a hand-written entry
+  whose fallback is =https= beside an =http= =url=, or another port or path, loads without an
+  error.
+
+  The resolver (=AddressSelector=) takes the addresses as given. A caller that does not check the
+  addresses itself would send the entry's credential to an address of another scheme, port or
+  path. Self-Hosted-Fleet §3.10 refuses that ("Mixed =http= and =https= would let a device's hub
+  key be sent in plain text to another host name").
+
+* Expected
+
+  =specs/Self-Hosted-Fleet.md= §3.10, "Validation at load": "Every address of an entry must
+  share its =url='s scheme, port and path. A difference is a configuration error." The check is
+  meant to run when the catalog is loaded, not only when an entry is added through the CLI.
+
+* Mitigation in place (AL49)
+
+  The account-limits readers check the addresses themselves. =login::resolve_named_server=
+  (through =login_target_for=) refuses an entry whose =fallback_urls= do not share =url='s shape,
+  and =RestClient::with_alternate_bases= checks them again. Other CLI callers of the catalog do not
+  use =fallback_urls= yet.
+
+* Evidence
+
+  Code read at f54ff3e3146 (inferred, not a measured run): =server_catalog::load_catalog= returns
+  =parse_servers_catalog(&content)= unchanged, and =parse_servers_catalog= has no call to
+  =validate=. =ah_server::server_pool::parse_valid_catalog= is the one reader that filters by
+  =validate=. The AL49 test
+  =server_access::tests::fallback_urls_reach_the_access_only_when_they_share_the_urls_shape=
+  (crates/ah-cli/src/server_access.rs) shows the mitigation: with the shape check in
+  =login_target_for= removed, an =https= fallback beside an =http= =url= resolves without an
+  error.
+
+* Suggested direction
+
+  Validate the address shape of every entry in =server_catalog::load_catalog= (the CLI's one
+  loader), as =parse_valid_catalog= does for the daemon, or in =parse_servers_catalog= for both.
+  Decide whether an invalid entry fails the whole catalog (what a TOML error does today) or is
+  dropped with a diagnostic that names the entry and never an address or a key; the daemon drops
+  it today. This belongs to the Self-Hosted-Fleet work that owns §3.10, not to account-limits.
+
+* Related
+
+  - =specs/Self-Hosted-Fleet.md= §3.10, "Validation at load" and "Identity".
+  - =issues/2026-11-03-the-daemons-server-pool-logs-a-catalog-entrys-address-at-info.org=: the
+    daemon's skip warning for an invalid entry quotes its addresses.
+  - =milestones/2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org= AL49.

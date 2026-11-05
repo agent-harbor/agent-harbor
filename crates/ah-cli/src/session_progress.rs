@@ -62,7 +62,8 @@ use ah_notification_routing::{
     ResolvedSlowThreshold, Retraction, SLOW_THRESHOLD_ENV, SLOW_THRESHOLD_KEY,
     SLOW_THRESHOLD_PER_COMMAND_KEY, SlowThresholdInputs, VerifiedConfirmation, VerifiedWithdrawal,
     register_anti_halting_producer, register_issue_confirmed_producer, register_m3_producers,
-    register_safety_prompt_producer, register_workflow_milestone_producer, resolve_slow_threshold,
+    register_proxy_silence_producer, register_safety_prompt_producer,
+    register_workflow_milestone_producer, resolve_slow_threshold,
 };
 use tracing::{debug, warn};
 
@@ -76,9 +77,16 @@ use tracing::{debug, warn};
 /// and why it is this way round, is [`resolve_recipient_session`].
 pub const ENV_SESSION_ID: &str = "AH_SESSION_ID";
 
-/// Environment variable naming the **supervising session** whose
-/// [`ENV_SESSION_ID`] a launcher had to displace, and the first choice of
-/// recipient when it is set.
+/// Environment variable naming the **notification recipient**: the
+/// supervising session whose [`ENV_SESSION_ID`] a launcher had to displace, and
+/// the first choice of recipient when it is set.
+///
+/// It is inherited down the launch tree unchanged unless a launch explicitly
+/// re-targets it, and it is **not** the direct parent: that is
+/// [`ENV_PARENT_SESSION_ID`]. A reviewer's parent is its review-run node, while
+/// its notifications belong to the agent that ran `ah review`
+/// (`specs/Agent-Notification-Channel.md` § "The parent and the notification
+/// recipient are two variables").
 ///
 /// `AH_SESSION_ID` answers *which session am I*: a recorded sub-session needs
 /// its own recording id in it, and twelve launching commands plus
@@ -92,10 +100,26 @@ pub const ENV_SESSION_ID: &str = "AH_SESSION_ID";
 /// It is exported by the component that displaces the child's inheritance —
 /// `agent_launchers::recording_infrastructure_env_vars_for_session` — through
 /// [`supervisor_channel_env_for_children`], and **never** by a person.
+pub const ENV_NOTIFY_SESSION_ID: &str = "AH_NOTIFY_SESSION_ID";
+
+/// **Deprecated** alias of [`ENV_NOTIFY_SESSION_ID`].
+///
+/// It used to carry both the direct parent and the notification recipient.
+/// It now means only the recipient: every exporter writes it beside
+/// [`ENV_NOTIFY_SESSION_ID`] with the same value, for binaries that predate the
+/// split, and readers consult it only when [`ENV_NOTIFY_SESSION_ID`] is absent
+/// ([`notify_session_from_env`]). Nothing reads it as the parent.
 pub const ENV_SUPERVISOR_SESSION_ID: &str = "AH_SUPERVISOR_SESSION_ID";
 
+/// Environment variable naming a sub-session's **direct parent**: the session
+/// a blocker message is addressed to and the first of its recorded
+/// `parent_session_ids`. Exported per launch by `sub_session_reporting` through
+/// the agent's command environment, never inherited as a recipient, and never
+/// a source of [`resolve_recipient_session`].
+pub const ENV_PARENT_SESSION_ID: &str = "AH_PARENT_SESSION_ID";
+
 /// Environment variable naming the daemon database that holds
-/// [`ENV_SUPERVISOR_SESSION_ID`]'s queue.
+/// [`ENV_NOTIFY_SESSION_ID`]'s queue.
 ///
 /// Naming the right session is not enough. `ah review` points a reviewer's
 /// `AH_HOME` and `AH_DAEMON_DB_PATH` at the **run's own** `daemon.sqlite` so the
@@ -107,7 +131,7 @@ pub const ENV_SUPERVISOR_SESSION_ID: &str = "AH_SUPERVISOR_SESSION_ID";
 ///
 /// So the recipient and the database it lives in travel **as a pair**: both are
 /// exported together or neither is, and this one is honoured only when
-/// [`ENV_SUPERVISOR_SESSION_ID`] is the source that named the recipient.
+/// [`ENV_NOTIFY_SESSION_ID`] is the source that named the recipient.
 /// Honouring it on its own would redirect a run's own events into somebody
 /// else's ledger.
 pub const ENV_SUPERVISOR_DAEMON_DB_PATH: &str = "AH_SUPERVISOR_DAEMON_DB_PATH";
@@ -369,12 +393,25 @@ impl ProgressChannel {
         // reason: without this line every park fails closed at admission, so
         // the halt the notification exists to make visible would be silent.
         register_safety_prompt_producer(&mut allowlist);
+        // HD-AREQ2: the LLM proxy's session-silence detector raises the
+        // fourth class-1 kind, and the recorder in this binary delivers it
+        // (`specs/Halt-Discovery.md` § "Session silence detection"). Its own
+        // registrar, following its own detector, and load-bearing the same
+        // way: without this line every silence incident fails closed at
+        // admission and the halt stays invisible.
+        register_proxy_silence_producer(&mut allowlist);
         let queue = AgentEventQueue::new(store.pool().clone(), allowlist);
         let channel = Self::with_queue(queue, org_id, recipient_session);
         // The workspace feed lives in the same file. Opening it is best-effort:
-        // a channel without the mirror still delivers to its recipient.
-        match ah_local_db::Database::open_sqlite_path(database, &ah_local_db::PoolConfig::default())
-            .await
+        // a channel without the mirror still delivers to its recipient, so it
+        // does not wait long on another process's migration of the file
+        // (`crate::run_sessions::LAUNCH_DATABASE_LOCK_WAIT`).
+        match ah_local_db::Database::open_sqlite_path_with_migration_lock_wait(
+            database,
+            &ah_local_db::PoolConfig::default(),
+            ah_local_db::MigrationLockWait::AtMost(crate::run_sessions::LAUNCH_DATABASE_LOCK_WAIT),
+        )
+        .await
         {
             Ok(feed) => Some(channel.with_feed(Arc::new(feed))),
             Err(error) => {
@@ -599,6 +636,27 @@ impl ProgressChannel {
         )
     }
 
+    /// The Class 1 publisher a silent session's incidents are delivered
+    /// through (HD-AREQ2, `specs/Halt-Discovery.md` § "Session silence
+    /// detection").
+    ///
+    /// The shape `anti_halting_channel` has, and for the same reason: this
+    /// layer knows the session's notification database and its tenant, and
+    /// the recorder — which is the party that decides whether a silence is a
+    /// halt — only needs something it can call.
+    #[must_use]
+    pub fn proxy_silence_notifier(
+        &self,
+        subject_session: &str,
+    ) -> ah_notification_routing::ProductionProxySilenceNotifier {
+        ah_notification_routing::ProductionProxySilenceNotifier::new(
+            self.progress.clone(),
+            self.org_id.clone(),
+            self.recipient_session.clone(),
+            subject_session,
+        )
+    }
+
     /// The session whose queue this channel publishes to.
     ///
     /// Exposed so a command whose *whole purpose* is to publish can name the
@@ -716,11 +774,32 @@ pub struct SupervisorChannel {
 /// [`ENV_SESSION_ID`] does: it would key a queue nothing can open.
 #[must_use]
 pub fn supervisor_channel_from_env() -> Option<SupervisorChannel> {
-    let session_id = non_empty(std::env::var(ENV_SUPERVISOR_SESSION_ID).ok())?;
+    let session_id = notify_session_from_env()?;
     Some(SupervisorChannel {
         session_id,
         database: non_empty(std::env::var(ENV_SUPERVISOR_DAEMON_DB_PATH).ok()).map(PathBuf::from),
     })
+}
+
+/// The notification recipient this process carries: [`ENV_NOTIFY_SESSION_ID`],
+/// else its deprecated alias [`ENV_SUPERVISOR_SESSION_ID`]. Blank counts as
+/// absent in both.
+#[must_use]
+pub fn notify_session_from_env() -> Option<String> {
+    non_empty(std::env::var(ENV_NOTIFY_SESSION_ID).ok())
+        .or_else(|| non_empty(std::env::var(ENV_SUPERVISOR_SESSION_ID).ok()))
+}
+
+/// The recipient variables for `session_id`: the name and its deprecated
+/// alias, always together and always equal.
+fn notify_session_env(session_id: &str) -> Vec<(String, String)> {
+    vec![
+        (ENV_NOTIFY_SESSION_ID.to_string(), session_id.to_string()),
+        (
+            ENV_SUPERVISOR_SESSION_ID.to_string(),
+            session_id.to_string(),
+        ),
+    ]
 }
 
 /// The supervisor-channel variables to export into a child whose own
@@ -751,7 +830,7 @@ pub fn supervisor_channel_from_env() -> Option<SupervisorChannel> {
 #[must_use]
 pub fn supervisor_channel_env_for_children() -> Vec<(String, String)> {
     if let Some(channel) = supervisor_channel_from_env() {
-        let mut env = vec![(ENV_SUPERVISOR_SESSION_ID.to_string(), channel.session_id)];
+        let mut env = notify_session_env(&channel.session_id);
         if let Some(database) = channel.database {
             env.push((
                 ENV_SUPERVISOR_DAEMON_DB_PATH.to_string(),
@@ -766,7 +845,7 @@ pub fn supervisor_channel_env_for_children() -> Vec<(String, String)> {
         // way, which since M5 is its own registration.
         return Vec::new();
     };
-    let mut env = vec![(ENV_SUPERVISOR_SESSION_ID.to_string(), session_id)];
+    let mut env = notify_session_env(&session_id);
     match ah_local_db::Database::default_daemon_path() {
         Ok(database) => env.push((
             ENV_SUPERVISOR_DAEMON_DB_PATH.to_string(),
@@ -796,7 +875,7 @@ pub struct Recipient {
 /// `registered_session` is the session this run registered for itself (`None`
 /// for a command that registers none, or whose registration failed);
 /// `enclosing_session` is [`ENV_SESSION_ID`] as read from the environment; and
-/// `supervising_session` is [`ENV_SUPERVISOR_SESSION_ID`], the enclosing
+/// `supervising_session` is [`notify_session_from_env`], the enclosing
 /// session a launcher displaced. Blank or whitespace-only values in any source
 /// are treated as absent, so an exported-but-empty variable cannot become a
 /// recipient nothing resolves.
@@ -821,7 +900,7 @@ pub struct Recipient {
 ///     that reader is concerned. Inverting the precedence would redirect every
 ///     detached child's `session.finished` away from the supervisor that
 ///     launched it, because a detached child *does* hold a registration of its
-///     own (`detach::DetachedChildSettlement`).
+///     own (`detach::LaunchSettlement`).
 ///
 ///     Which variable carries that agent's id depends on what the launch did to
 ///     the environment: [`ENV_SESSION_ID`] for every process a session
@@ -892,9 +971,9 @@ fn recipient_or_log(
             component = "ah-cli",
             operation = "session_progress",
             environment_variable = ENV_SESSION_ID,
-            supervisor_variable = ENV_SUPERVISOR_SESSION_ID,
+            supervisor_variable = ENV_NOTIFY_SESSION_ID,
             "publishing no notifications: this command registered no session of its own, and \
-             neither AH_SUPERVISOR_SESSION_ID nor AH_SESSION_ID names an enclosing session, \
+             neither AH_NOTIFY_SESSION_ID (alias AH_SUPERVISOR_SESSION_ID) nor AH_SESSION_ID names an enclosing session, \
              so there is no queue to publish to"
         );
     }
@@ -1573,6 +1652,7 @@ mod tests {
             assert_eq!(
                 exported,
                 vec![
+                    (ENV_NOTIFY_SESSION_ID.to_string(), "ses_super".to_string()),
                     (
                         ENV_SUPERVISOR_SESSION_ID.to_string(),
                         "ses_super".to_string()
@@ -1602,6 +1682,29 @@ mod tests {
                     .map(|(_, value)| value.as_str()),
                 Some("ses_super"),
                 "a blank variable must not shadow a real supervisor: {exported:?}",
+            );
+        }
+
+        // The split (`AH_NOTIFY_SESSION_ID` / `AH_PARENT_SESSION_ID`): the new
+        // name outranks its deprecated alias, both are exported equal, and the
+        // direct parent is never mistaken for the recipient.
+        {
+            let _session = EnvGuard::set(ENV_SESSION_ID, "0f3b1f4e-recording-id");
+            let _notify = EnvGuard::set(ENV_NOTIFY_SESSION_ID, "ses_super");
+            let _supervisor = EnvGuard::set(ENV_SUPERVISOR_SESSION_ID, "m6-supervisor.security");
+            let _parent = EnvGuard::set(ENV_PARENT_SESSION_ID, "m6-supervisor.security");
+            let _supervisor_db = EnvGuard::unset(ENV_SUPERVISOR_DAEMON_DB_PATH);
+            let exported = supervisor_channel_env_for_children();
+            for key in [ENV_NOTIFY_SESSION_ID, ENV_SUPERVISOR_SESSION_ID] {
+                assert_eq!(
+                    exported.iter().find(|(name, _)| name == key).map(|(_, value)| value.as_str()),
+                    Some("ses_super"),
+                    "{key} carries the notification recipient: {exported:?}",
+                );
+            }
+            assert!(
+                !exported.iter().any(|(name, _)| name == ENV_PARENT_SESSION_ID),
+                "the direct parent is not part of the notification channel: {exported:?}",
             );
         }
     }

@@ -676,7 +676,21 @@ fn merge_credential_views(
             .iter_mut()
             .find(|credential| !own.id.is_empty() && credential.id == own.id)
         {
-            Some(credential) => credential.key_path = own.key_path.clone(),
+            Some(credential) => {
+                credential.key_path = own.key_path.clone();
+                // A re-authentication here (Q85) the vault has not recorded yet:
+                // the new family stays until the next publish records it.
+                if !own.family_sha256.is_empty()
+                    && own.family_sha256 != credential.family_sha256
+                    && own.minted_at > credential.minted_at
+                {
+                    credential.family_sha256 = own.family_sha256.clone();
+                    credential.minted_at = own.minted_at;
+                    if !own.provider_account_sha256.is_empty() {
+                        credential.provider_account_sha256 = own.provider_account_sha256.clone();
+                    }
+                }
+            }
             None => {
                 let mut kept = own.clone();
                 kept.in_vault = false;

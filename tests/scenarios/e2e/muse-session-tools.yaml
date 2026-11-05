@@ -1,0 +1,71 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Muse campaign M5 — the session-file fixture scenario.
+#
+# The real Muse Code binary runs this scenario against the scenario LLM mock
+# (`llm-api-proxy test-server --agent-type muse`) to produce the checked-in
+# `session.jsonl` fixture `crates/ah-agents/tests/fixtures/muse/1.4.8/tools/`
+# and to document the tool-call, tool-result and reasoning record types in
+# `docs/research/Muse-Session-File-Format.md`. One user turn:
+#
+# 1. a short reply and a `read_file` of the invented `notes.txt` (succeeds);
+# 2. a `read_file` of a file that does not exist (Muse reports the failure as
+#    the tool result);
+# 3. a `write_file` creating `summary.txt`;
+# 4. the scripted final reply.
+#
+# Only the LLM is mocked: the binary is real and runs every tool itself. All
+# content is invented.
+
+name: muse_session_tools
+description: 'Real Muse Code runs read, failing read and write tool calls scripted by the mock; the session log is the M5 fixture'
+tags: [e2e, muse, tool_call, file_read, file_write, session_file]
+
+server:
+  mode: mock
+
+acp:
+  models:
+    - modelId: muse-scenario-model
+      name: Muse Scenario Model
+
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Read notes.txt and missing.txt, then write the code word to summary.txt'
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'Reading notes.txt.'
+
+  - agentToolUse:
+      toolName: readFile
+      toolCallId: muse-read-notes-1
+      args:
+        path: 'notes.txt'
+      result: 'The code word is periwinkle.'
+      status: ok
+
+  - agentToolUse:
+      toolName: readFile
+      toolCallId: muse-read-missing-2
+      args:
+        path: 'missing.txt'
+      result: 'not found'
+      status: error
+
+  - agentToolUse:
+      toolName: writeFile
+      toolCallId: muse-write-summary-3
+      args:
+        path: 'summary.txt'
+        content: "periwinkle\n"
+      result: 'written'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'The code word periwinkle is now in summary.txt.'

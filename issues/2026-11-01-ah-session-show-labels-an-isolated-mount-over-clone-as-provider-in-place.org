@@ -1,0 +1,122 @@
+#+TITLE: ah session show cannot distinguish an isolated home-clone run from a true in-place run (both read "provider: in_place")
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-01
+  :observed_in: agent-harbor @ =0d2479ae041= (agents). Launchers: system nix =ah 0.6.16-dev= (channel release) and pinned =~/ah-bin/ah-fixed-004b4c9f5c7=.
+  :area: session record provider recording on the detached launch path (=crates/ah-cli/src/detach.rs=, =crates/ah-cli/src/run_sessions.rs=) and the REST read-path fallbacks (=crates/ah-rest-server/src/models.rs=, =crates/ah-rest-server/src/handlers/sessions.rs=); rendered by =crates/ah-cli/src/session_cmd.rs= =format_session_detail=
+  :END:
+
+* Observed
+
+  With =ah claude --no-sandbox --home-isolation host --working-copy auto
+  --fs-snapshots zfs --detach --non-interactive= (no explicit =--branch=),
+  =ah session show= prints the SAME line whether the session is safely isolated
+  or dangerously running in the operator's real checkout:
+
+  #+begin_example
+  Workspace: /home/zahary/ah/dev/agent-harbor (provider: in_place)
+  #+end_example
+
+  Two runs proved the two underlying states are indistinguishable in this output:
+  - Session =97339659=: =/home= inside the agent's mount namespace was backed by a
+    ZFS clone =zfs_root/root/home-ah_branch_branch-cf847165-...= mounted over the
+    canonical path — **isolated** (host =/home= untouched).
+  - Sessions =80e7c2a1=, =60792365=: =/home= was the real =zfs_root/root/home= for
+    every descendant (verified via =/proc/<pid>/mountinfo=) — **truly in-place**.
+
+  All three rendered =provider: in_place=. An operator (or a coordinator watching
+  =ah agent monitor=) therefore cannot tell a safe isolated run from one that is
+  about to edit the host working tree. This directly caused real operational harm:
+  isolated sessions were repeatedly killed under the false belief they were
+  in-place, and an elaborate guard/rescue apparatus was built on that false signal.
+
+* Root cause (traced at =0d2479ae041=)
+
+  The render is faithful; the record is empty. =format_session_detail=
+  (=crates/ah-cli/src/session_cmd.rs:5014=) prints verbatim at
+  =session_cmd.rs:5073-5076=:
+  #+begin_example
+  "Workspace: {} (provider: {})\n",
+  session.workspace.mount_path, session.workspace.snapshot_provider,
+  #+end_example
+
+  For an =auto=/=isolated= run launched WITHOUT an explicit =--branch=, no provider
+  is ever recorded, and two read paths then substitute the literal ="in_place"=:
+  - =crates/ah-cli/src/detach.rs:807-857=: =workspace_provider= is
+    =branch_workspace.as_ref().map(|b| b.provider...)=, and =branch_workspace= is
+    looked up only when =launch.branch= is =Some=. With no =--branch=, it is =None=,
+    so the recorded workspace falls back to the launcher's own cwd/repo-root.
+  - =crates/ah-cli/src/run_sessions.rs:1070-1080=: the ="workspace"= JSON
+    (=snapshotProvider=/=mountPath=) is written only =if let Some(provider) =
+    descriptor.workspace_provider= — with =None= the key is omitted. (Field doc at
+    =run_sessions.rs:135-140=: =None= means "a run in the checkout it was launched
+    from".)
+  - =crates/ah-rest-server/src/models.rs:2758-2764=:
+    =persisted.workspace.clone().unwrap_or_else(|| WorkspaceInfo { snapshot_provider:
+    "in_place", mount_path: record.workspace_path, .. })=.
+  - =crates/ah-rest-server/src/handlers/sessions.rs:2724-2731=:
+    =summary.workspace_provider.unwrap_or_else(|| "in_place".to_string())=; that
+    summary field is populated only from =AH_RECORD_WORKSPACE_PROVIDER=, set only in
+    tests (=crates/ah-cli/src/agent/agent_launchers.rs:713-717=).
+
+  Crucially, the =--home-isolation host= ZFS clone (clone of =/home= mounted over
+  the canonical path) is an ORTHOGONAL mechanism that the session record does not
+  model AT ALL — there is no field for "isolated via a namespaced home clone"
+  (dataset / mount source). The repo working-copy mode legitimately resolves to
+  in-place in both cases, so absent any home-isolation field the two states
+  serialize identically. The resolved provider IS available in the child: the
+  =SessionEvent::WorkspacePrepared { working_dir, working_copy, provider, .. }=
+  event (=crates/ah-cli/src/agent/start.rs:15473-15494=) and the branch-context env
+  (=AH_SNAPSHOT_PROVIDER= / =AH_BRANCH_ID= / =AH_BRANCH_PROVIDER= /
+  =AH_BRANCH_EXEC_PATH=, =crates/ah-cli/src/branch_context.rs:115-128=) carry it —
+  but nothing threads it onto the row for an auto/isolated run without =--branch=.
+
+* Expected
+
+  =specs/CLI/README.md:187-194= ("Session Workspace Recording") already requires
+  the local launch to record, before spawning the agent:
+  #+begin_quote
+  - provider (zfs|btrfs|agentharborfs|git|disable)
+  - working-copy (auto|cow-overlay|worktree|in-place) — resolved value
+  - workspace_path (if prepared)
+  - provider metadata (JSON): ... for ZFS/Btrfs, dataset/subvolume identifiers
+  #+end_quote
+  So the RESOLVED provider and the ZFS dataset identifiers MUST be recorded. An
+  =auto=/=isolated= run that records nothing and renders ="in_place"= violates this.
+
+  =ah session show= should surface enough that an operator can tell an isolated run
+  (and by which provider / clone) from a true in-place run — at minimum, it must not
+  present an unrecorded-provider run as if it were a confirmed in-place run.
+
+  NOTE: =specs/CLI/session.md= does not currently specify the =ah session show=
+  =Workspace:= / =provider:= output line or mandate the isolated-vs-in-place
+  distinction. This issue PROPOSES adding that clause: =ah session show= must
+  report the resolved workspace provider (and, when isolation is via a namespaced
+  home clone, that fact plus the clone's dataset/mount source), and must render an
+  unrecorded provider distinctly from a confirmed =in_place= run.
+
+* Suggested direction (fix)
+
+  1. Thread the RESOLVED provider onto the session row in production, not only in
+     tests: carry the =WorkspacePrepared= provider (or the branch-context
+     =AH_SNAPSHOT_PROVIDER= / =AH_BRANCH_*=) into =LaunchRunDescriptor.workspace_provider=
+     (=run_sessions.rs:140=, fed at =detach.rs:855=) even when no =--branch= is named,
+     so =run_sessions.rs:1070-1080= persists it and the REST read paths stop
+     defaulting to ="in_place"=.
+  2. Model the home-isolation clone: add a field to =WorkspaceInfo=
+     (=crates/ah-rest-api-contract/src/types.rs:3439-3461=) recording that the run is
+     isolated via a namespaced home clone (dataset / mount source), and render it in
+     =format_session_detail=. The =Session= struct already has
+     =agentharborfs_branch_id= / =base_snapshot= / =head_snapshot= slots but they are
+     not wired from the home-isolation clone.
+  3. Extend the render tests =format_session_detail_surfaces_every_user_visible_field=
+     (=session_cmd.rs:5933=) and =..._every_rest_leaf_value= (=session_cmd.rs:6270=)
+     with an isolated-home-clone sample whose rendered provider differs from a true
+     in-place one.
+  4. Add the spec clause to =specs/CLI/session.md= per Expected.
+
+* Cross-references
+  - =issues/2026-11-01-managed-launches-nondeterministically-run-in-place-even-when-the-snapshot-provider-can-allocate.org= (the underlying isolation defect this reporting gap hides)
+  - =issues/2026-10-30-an-isolated-working-copy-launch-degrades-to-in-place-in-the-canonical-checkout-when-the-snapshot-provider-cannot-allocate.org=

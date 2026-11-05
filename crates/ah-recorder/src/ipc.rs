@@ -45,6 +45,30 @@ pub enum Request {
     /// `ah_domain_types::tui_inject::TuiInjectDecision`. The recorder accepts
     /// one per recording.
     TuiInjection(Vec<u8>),
+    /// Start the per-user daemon on behalf of a process in this recorder's
+    /// session tree (`specs/Live-Upgrades.md` OD-6). The payload is reserved
+    /// and must be 0. Answered by the server's [`DaemonSpawner`], not by the
+    /// recorder loop; [`Response::Success`] means a daemon was spawned (the
+    /// caller waits for it to be ready).
+    EnsureDaemon(u8),
+    /// A deep-research run inside the recorded session produced a brief
+    /// (`specs/Public-Telemetry-Badges.md` § "Deep research briefs"). The
+    /// recorder records it as its own session's `SessionDeepResearchCompleted`
+    /// event: the sender never names the session. Appended last, so every
+    /// earlier variant keeps its union index.
+    DeepResearchCompleted(DeepResearchCompletedPayload),
+}
+
+/// Payload of [`Request::DeepResearchCompleted`]: the provider, the blinded
+/// brief id (never the brief) and when the brief completed.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct DeepResearchCompletedPayload {
+    /// The research provider.
+    pub provider: ah_rest_api_contract::DeepResearchProvider,
+    /// `hex(SHA256("ah-badge-brief-v1:" || brief))`, UTF-8.
+    pub brief_id: Vec<u8>,
+    /// Unix seconds at which the brief completed.
+    pub completed_at: u64,
 }
 
 /// Payload for snapshot notifications that include a tool_use_id for
@@ -157,8 +181,31 @@ pub enum IpcCommand {
         decision: Vec<u8>,
         response_tx: tokio::sync::oneshot::Sender<Response>,
     },
+    /// Record a deep-research brief of the recorded session
+    /// ([`Request::DeepResearchCompleted`]).
+    DeepResearchCompleted {
+        provider: ah_rest_api_contract::DeepResearchProvider,
+        /// The blinded brief id. The handler refuses anything that is not a
+        /// 64-character lowercase hex digest, so no brief text, name or path
+        /// a confused sender put there is ever recorded.
+        brief_id: String,
+        completed_at: u64,
+        response_tx: tokio::sync::oneshot::Sender<Response>,
+    },
     /// Shutdown the IPC server
     Shutdown,
+}
+
+/// Starts the per-user daemon for [`Request::EnsureDaemon`]: the recorder's
+/// own daemon spawn, so a process in the session chooses when a daemon starts
+/// but not what runs. Returns an error message on failure.
+#[derive(Clone)]
+pub struct DaemonSpawner(pub Arc<dyn Fn() -> Result<(), String> + Send + Sync>);
+
+impl std::fmt::Debug for DaemonSpawner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DaemonSpawner(..)")
+    }
 }
 
 /// IPC server configuration
@@ -166,6 +213,8 @@ pub enum IpcCommand {
 pub struct IpcServerConfig {
     /// Path to Unix domain socket (required on Unix platforms)
     pub socket_path: PathBuf,
+    /// Answers [`Request::EnsureDaemon`]; without one the request is refused.
+    pub daemon_spawner: Option<DaemonSpawner>,
 }
 
 /// IPC server handle
@@ -231,8 +280,9 @@ impl IpcServer {
                     Ok(stream) => {
                         debug!("IPC server accepted connection");
                         let tx = command_tx.clone();
+                        let daemon_spawner = config.daemon_spawner.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = handle_connection(stream, tx).await {
+                            if let Err(e) = handle_connection(stream, tx, daemon_spawner).await {
                                 error!("Error handling IPC connection: {}", e);
                             }
                         });
@@ -299,6 +349,7 @@ fn restrict_ipc_socket_parent_permissions(_path: &std::path::Path) -> io::Result
 async fn handle_connection(
     stream: BoxedIpcStream,
     command_tx: mpsc::UnboundedSender<IpcCommand>,
+    daemon_spawner: Option<DaemonSpawner>,
 ) -> io::Result<()> {
     let mut reader = BufReader::new(stream);
 
@@ -328,8 +379,43 @@ async fn handle_connection(
         )
     })?;
 
+    if let Request::EnsureDaemon(_) = request {
+        let response = match daemon_spawner {
+            Some(DaemonSpawner(spawn)) => {
+                match tokio::task::spawn_blocking(move || spawn()).await {
+                    Ok(Ok(())) => Response::success(0, 0, 0),
+                    Ok(Err(message)) => Response::error(message),
+                    Err(error) => Response::error(format!("daemon spawn task failed: {error}")),
+                }
+            }
+            None => Response::error("this recorder does not start daemons".to_string()),
+        };
+        return write_response(reader.into_inner(), &response).await;
+    }
+
     let (response_tx, response_rx) = tokio::sync::oneshot::channel();
     let command = match request {
+        Request::DeepResearchCompleted(payload) => {
+            match String::from_utf8(payload.brief_id) {
+                Ok(brief_id) if is_brief_id(&brief_id) => IpcCommand::DeepResearchCompleted {
+                    provider: payload.provider,
+                    brief_id,
+                    completed_at: payload.completed_at,
+                    response_tx,
+                },
+                // Answered here: the recorder never sees a brief id that
+                // could be anything other than a blinded digest.
+                _ => {
+                    return write_response(
+                        reader.into_inner(),
+                        &Response::error(
+                            "brief_id is not a 64-character lowercase hex digest".into(),
+                        ),
+                    )
+                    .await;
+                }
+            }
+        }
         Request::Snapshot((snapshot_id, label)) => IpcCommand::Snapshot {
             snapshot_id,
             label: String::from_utf8_lossy(&label).into_owned(),
@@ -350,6 +436,7 @@ async fn handle_connection(
             decision,
             response_tx,
         },
+        Request::EnsureDaemon(_) => unreachable!("answered above"),
     };
     command_tx
         .send(command)
@@ -357,19 +444,58 @@ async fn handle_connection(
 
     // Wait for recorder to process snapshot and respond
     let response = response_rx.await.map_err(|_| io::Error::other("Recorder did not respond"))?;
+    write_response(reader.into_inner(), &response).await
+}
 
-    // Send length-prefixed response
+/// Send one length-prefixed response and flush it.
+async fn write_response(mut stream: BoxedIpcStream, response: &Response) -> io::Result<()> {
     let response_bytes = response.as_ssz_bytes();
     let response_len = response_bytes.len() as u32;
-
-    let mut stream = reader.into_inner();
     stream.write_all(&response_len.to_le_bytes()).await?;
     stream.write_all(&response_bytes).await?;
     stream.flush().await?;
-
-    debug!("Sent snapshot response: success={}", response.is_success());
-
+    debug!("Sent IPC response: success={}", response.is_success());
     Ok(())
+}
+
+/// Whether `value` is a blinded brief id: 64 lowercase hex characters.
+fn is_brief_id(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Send [`Request::EnsureDaemon`] to the recorder at `socket_path` and wait
+/// up to `timeout` for its answer, blocking. For a daemon spawner, which runs
+/// inside a synchronous spawn hook (`ah_server::daemon_spawn_route`).
+#[cfg(unix)]
+pub fn request_daemon_spawn_blocking(
+    socket_path: &std::path::Path,
+    timeout: std::time::Duration,
+) -> io::Result<Response> {
+    use std::io::{Read, Write};
+
+    let mut stream = std::os::unix::net::UnixStream::connect(socket_path)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    let request = Request::EnsureDaemon(0).as_ssz_bytes();
+    stream.write_all(&(request.len() as u32).to_le_bytes())?;
+    stream.write_all(&request)?;
+    let mut len = [0u8; 4];
+    stream.read_exact(&mut len)?;
+    let len = u32::from_le_bytes(len) as usize;
+    if len > MAX_REQUEST_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("IPC answer of {len} bytes exceeds {MAX_REQUEST_BYTES}"),
+        ));
+    }
+    let mut answer = vec![0u8; len];
+    stream.read_exact(&mut answer)?;
+    Response::from_ssz_bytes(&answer).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("undecodable IPC answer: {error:?}"),
+        )
+    })
 }
 
 /// IPC client for sending snapshot notifications
@@ -397,6 +523,25 @@ impl IpcClient {
     /// `ah_domain_types::tui_inject::TuiInjectDecision`).
     pub async fn notify_tui_injection(&self, decision: Vec<u8>) -> io::Result<Response> {
         self.send_request(Request::TuiInjection(decision)).await
+    }
+
+    /// Tell the recorder a deep-research run of its session produced the
+    /// brief whose blinded id is `brief_id`
+    /// ([`Request::DeepResearchCompleted`]).
+    pub async fn notify_deep_research_completed(
+        &self,
+        provider: ah_rest_api_contract::DeepResearchProvider,
+        brief_id: &str,
+        completed_at: u64,
+    ) -> io::Result<Response> {
+        self.send_request(Request::DeepResearchCompleted(
+            DeepResearchCompletedPayload {
+                provider,
+                brief_id: brief_id.as_bytes().to_vec(),
+                completed_at,
+            },
+        ))
+        .await
     }
 
     async fn send_request(&self, request: Request) -> io::Result<Response> {
@@ -553,6 +698,7 @@ mod tests {
         let current_byte_offset = Arc::new(AtomicU64::new(0));
         let config = IpcServerConfig {
             socket_path: socket_path.clone(),
+            daemon_spawner: None,
         };
         let (server, _rx) =
             IpcServer::start(config, current_byte_offset).await.expect("start ipc server");
@@ -591,5 +737,97 @@ mod tests {
         );
 
         server.shutdown().await;
+    }
+
+    /// The deep-research notification travels the real socket: the recorder
+    /// receives the provider, the blinded brief id and the completion time,
+    /// and its answer reaches the sender. A brief id that is not a blinded
+    /// digest (here, brief text) is refused by the server before the
+    /// recorder sees it, so it can never be recorded.
+    #[tokio::test]
+    async fn deep_research_completed_reaches_the_recorder_and_refuses_unblinded_ids() {
+        use ah_rest_api_contract::DeepResearchProvider;
+
+        let tmp_dir = tempfile::tempdir().expect("create tempdir");
+        let socket_path = tmp_dir.path().join("recorder.sock");
+        let (server, mut commands) = IpcServer::start(
+            IpcServerConfig {
+                socket_path: socket_path.clone(),
+                daemon_spawner: None,
+            },
+            Arc::new(AtomicU64::new(0)),
+        )
+        .await
+        .expect("start ipc server");
+        let brief_id = "ab".repeat(32);
+
+        let recorder = tokio::spawn(async move {
+            match commands.recv().await {
+                Some(IpcCommand::DeepResearchCompleted {
+                    provider,
+                    brief_id,
+                    completed_at,
+                    response_tx,
+                }) => {
+                    let _ = response_tx.send(Response::success(0, 7, 9));
+                    (provider, brief_id, completed_at, commands)
+                }
+                other => panic!("expected a deep-research command, got {other:?}"),
+            }
+        });
+
+        let client = IpcClient::new(socket_path);
+        let response = client
+            .notify_deep_research_completed(
+                DeepResearchProvider::GeminiDeepResearch,
+                &brief_id,
+                1_700_000_000,
+            )
+            .await
+            .expect("send");
+        assert!(response.is_success(), "{response:?}");
+        let (provider, received, completed_at, mut commands) =
+            recorder.await.expect("recorder task");
+        assert_eq!(provider, DeepResearchProvider::GeminiDeepResearch);
+        assert_eq!(received, brief_id);
+        assert_eq!(completed_at, 1_700_000_000);
+
+        let refused = client
+            .notify_deep_research_completed(
+                DeepResearchProvider::Other,
+                "Findings: the private roadmap",
+                1,
+            )
+            .await
+            .expect("send");
+        assert!(
+            refused.error_message().is_some_and(|m| m.contains("brief_id")),
+            "an unblinded brief id is refused: {refused:?}"
+        );
+
+        // The refusal was answered before any command was queued.
+        assert!(
+            commands.try_recv().is_err(),
+            "the refused notification never reached the recorder"
+        );
+        server.shutdown().await;
+    }
+
+    /// The new variant is appended: every earlier request keeps its SSZ
+    /// union selector, so a recorder built before it still decodes them.
+    #[test]
+    fn deep_research_completed_is_appended_after_every_earlier_request() {
+        assert_eq!(Request::snapshot(1, String::new()).as_ssz_bytes()[0], 0);
+        assert_eq!(Request::Activity(true).as_ssz_bytes()[0], 2);
+        assert_eq!(Request::TuiInjection(Vec::new()).as_ssz_bytes()[0], 3);
+        assert_eq!(Request::EnsureDaemon(0).as_ssz_bytes()[0], 4);
+        let request = Request::DeepResearchCompleted(DeepResearchCompletedPayload {
+            provider: ah_rest_api_contract::DeepResearchProvider::ChatgptPro,
+            brief_id: "0".repeat(64).into_bytes(),
+            completed_at: 5,
+        });
+        let bytes = request.as_ssz_bytes();
+        assert_eq!(bytes[0], 5);
+        assert_eq!(Request::from_ssz_bytes(&bytes).expect("decode"), request);
     }
 }

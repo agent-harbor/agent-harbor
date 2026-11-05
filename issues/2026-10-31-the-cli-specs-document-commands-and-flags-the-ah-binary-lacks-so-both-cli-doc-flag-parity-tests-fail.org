@@ -1,0 +1,232 @@
+#+TITLE: The CLI specs document commands and flags the =ah= binary lacks (=ah inbox list/watch=, =ah session status=, =ah session transcript=, =ah review milestone --diff-base= / =--shared-context-fork=), so both =cli_doc_flag_parity= tests fail on an unmodified =agents=
+
+* Issue
+  :PROPERTIES:
+  :status: fixed (2026-11-01, on agents after f2f4660e76f)
+  :recorded: 2026-10-31
+  :observed_in: agent-harbor @ origin/agents (both tests failing on an unmodified tree, observed 2026-10-29); spec/clap comparison below re-done by reading d64b90934f8
+  :area: crates/ah-cli/tests/cli_doc_flag_parity.rs, specs/CLI/inbox.md, specs/CLI/session.md, specs/CLI/review.md, specs/CLI/db.md, crates/ah-cli/src/lib.rs (Commands), crates/ah-cli/src/session_cmd.rs (SessionCommands), crates/ah-cli/src/review/mod.rs (ReviewMilestoneArgs)
+  :milestone: milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org (note under HL8, where the package suites list =cli_doc_flag_parity= among baseline failures)
+  :END:
+
+* Observed
+
+  On an unmodified =origin/agents= (observed 2026-10-29, in the package
+  suites run for the Host-Home Launch Composition milestones), both tests of
+  =crates/ah-cli/tests/cli_doc_flag_parity.rs= fail:
+
+  - =every_command_the_specs_document_is_a_command_the_binary_accepts=
+    derives every =## ah …= / =### ah …= / =#### ah …= heading whose words
+    are all subcommand words from =specs/CLI.md= and =specs/CLI/*.md=. It
+    runs =ah <words> --help= for each and fails on any heading the binary
+    refuses that is not in =DOCUMENTED_BUT_UNIMPLEMENTED=.
+  - =every_flag_cli_md_documents_is_accepted_and_every_flag_accepted_is_documented=
+    parses the OPTIONS of the fenced block under each heading of its
+    =COMMANDS= table and compares them with =ah … --help=. A flag is exempt
+    only when its line says =NOT IMPLEMENTED= (or =NOT ACCEPTED TODAY=); a
+    =☐= (planned) marker does not exempt it.
+
+  Both tests are meant to fail on exactly this drift. They have been red
+  on the mainline since the headings below landed, which hides any /new/
+  drift behind the old.
+
+  The comparison below was made by reading the specs and the clap
+  definitions at =d64b90934f8=. The test was not re-run for this record:
+  the host was below its disk floor.
+
+** Commands the specs give a heading to and the binary does not have
+
+  | Command | Spec heading | Spec status | Binary |
+  |---------+--------------+-------------+--------|
+  | =ah inbox list= | specs/CLI/inbox.md:24 (=## ah inbox list=) | inbox.md:7: "*Status:* ☐ Proposed (2026-10-23). Nothing here is implemented." Built by FM9 (=:status: planned=), milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org | No =Inbox= variant in =Commands= (=crates/ah-cli/src/lib.rs=) |
+  | =ah inbox watch= | specs/CLI/inbox.md:41 (=## ah inbox watch=) | same | same |
+  | =ah session status= | specs/CLI/session.md:1771 (=#### ah session status=), under =### Planned Changes: Manager Visibility= (session.md:1757) | session.md:1759: "☐ Proposed (2026-10-21)". Built by FM7 (=:status: planned=), whose deliverable names other flags (=--campaign=, =--problems-only=, =--limit=) than the spec block (=--review=, =--children=, =--json=) | No =Status= variant in =SessionCommands= (=crates/ah-cli/src/session_cmd.rs=) |
+  | =ah session transcript= | specs/CLI/session.md:1806 (=#### ah session transcript=), same section | same "☐ Proposed (2026-10-21)". No milestone deliverable builds it; it is referenced from specs/Manager-Agent.md | No =Transcript= variant in =SessionCommands= |
+
+  Not checked by the test, but in the same position:
+  =## ah inbox next / ah inbox prev= (specs/CLI/inbox.md:87). The slash
+  fails the test's word rule, so =next= and =prev= are never looked up.
+  Neither exists.
+
+  The headings came from =68c30b97f6c= (2026-10-21, "docs(specs): fleet
+  manager, campaign managers, capacity signals and inbox review flow") for
+  =ah session status= / =transcript=, and from =081518c2c88= (2026-10-23,
+  "docs(specs): inbox CLI and stream, session-window navigation, manager
+  tree") for =ah inbox=.
+
+** Flags =ah review milestone= documents and does not accept
+
+  =COMMANDS= row: heading ="ah review milestone"=, argv
+  =["review", "milestone"]= (=cli_doc_flag_parity.rs=, around line 74).
+  The spec block is specs/CLI/review.md:579 (=### ah review milestone=),
+  OPTIONS:
+
+  #+begin_example
+  --run-tests           Also run referenced tests before closing.
+  --diff-base <REV>     ☐ Also check the milestone's review record against the
+                        diff since REV, as `ah milestone complete --diff-base`.
+  --shared-context-fork ☐ Warm a single base review session that reads the diff,
+                        […] (Variant Sweep).
+  #+end_example
+
+  =ReviewMilestoneArgs= (=crates/ah-cli/src/review/mod.rs=) takes =ID=,
+  =[FILE]= and only =--run-tests=.
+
+  - =--diff-base <REV>=: documented ☐, not accepted. No code accepts it,
+    including =ah milestone complete=, which the spec cites as the model
+    ("as =ah milestone complete --diff-base="). No milestone names it.
+  - =--shared-context-fork=: documented ☐, not accepted. Built by FM11
+    "Variant Sweeps (--shared-context-fork)" (=:status: planned=). Added by
+    =5a40a92b80e= (2026-10-27, "specs(manager): unify 3-part Manager
+    context…"); the same flag was added to =ah review changes= by
+    =d9811922c46= (2026-10-28).
+  - Accepted but not documented: none found by reading. Inherited global
+    flags are covered by the README's global list.
+
+** =ah state repair= / =ah state import=
+
+  These were reported with this gap, but at =d64b90934f8= no spec has an
+  =ah state= heading. =0ee94fb3136= (2026-10-25, "docs(specs): DBISO
+  flatten-and-reset, interim agents releases, ah db") renamed them =ah db
+  repair= / =ah db import= (specs/CLI/db.md:35 and :93). =6752ce43c68=
+  (2026-10-25) then added both to =DOCUMENTED_BUT_UNIMPLEMENTED=, with the
+  note "approved 2026-10-25, Local-State-Isolation.md … not implemented
+  yet; the Local-State-Isolation milestones build it" (DBISO-M6,
+  milestones/2026-10-24-Local-State-Isolation.milestones.org). They are
+  approved, unbuilt and already exempted, so they do not fail the test
+  today. A failure naming =ah state …= comes from a tree, or a test run,
+  older than =0ee94fb3136=. Whoever sees it again should check which
+  commit the run used.
+
+* Expected
+
+  The test's own contract (=cli_doc_flag_parity.rs=, module doc): "=specs/CLI.md=
+  and the binary must agree about which flags exist". Its failure messages
+  name the two resolutions: "Implement them, or add them to
+  DOCUMENTED_BUT_UNIMPLEMENTED with a note saying why", and "Implement the
+  flag, or move it under a =NOT IMPLEMENTED:= note that says so". The
+  mainline test suite is expected to pass on the mainline.
+
+  Which resolution is right depends on the spec's status, entry by entry:
+
+  - =ah inbox list= / =watch= (inbox.md "☐ Proposed … Nothing here is
+    implemented") and =ah session status= / =transcript= (session.md "☐
+    Proposed (2026-10-21)"): the spec is /proposed/, not approved, and its
+    milestones (FM7, FM9) are planned. Implementing them belongs to those
+    milestones, not to a fix for this issue. The fix here is to list them in
+    =DOCUMENTED_BUT_UNIMPLEMENTED= with a note naming the status and the
+    milestone, as was done for =ah db repair= / =import=. Reconcile
+    FM7's flag set with the spec block while there, because they disagree.
+    A heading with no milestone (=ah session transcript=) should name the
+    spec section that owns it.
+  - =ah review milestone --diff-base= / =--shared-context-fork= (☐ inline
+    in a block whose command is implemented): mark each line =NOT
+    IMPLEMENTED:= with what builds it (FM11 for =--shared-context-fork=;
+    none for =--diff-base=, which is also missing from =ah milestone
+    complete=). Rule 3 of the flag test then checks that the binary refuses
+    them, which it does. Alternatively, teach the parser that =☐= means
+    planned. That is a test-semantics change and needs its own decision.
+  - Optionally fix the heading rule so =ah inbox next / ah inbox prev= is
+    checked, or split that heading into two.
+
+* Reproduction
+
+  Host: any Linux host with the dev shell, with enough free disk for an
+  =ah-cli= test build. The command (do not run it below the host's disk
+  floor):
+
+  #+begin_src sh
+  just test-rust-package-focused ah-cli -E 'binary(cli_doc_flag_parity)'
+  #+end_src
+
+  Expected failure messages on the current tree:
+  - "the CLI specs document these commands but =ah= does not accept them:
+    [\"ah inbox list\", \"ah inbox watch\", \"ah session status\",
+    \"ah session transcript\"]" (order as the specs list them);
+  - "=ah review milestone=: the CLI spec documents [\"--diff-base\",
+    \"--shared-context-fork\"] but the binary rejects them."
+
+  Without building: =ah inbox list --help=, =ah session status --help=,
+  =ah session transcript --help= and =ah review milestone --diff-base x 1=
+  with any installed =ah= at this pin each fail with clap's "unrecognized
+  subcommand" or "unexpected argument".
+
+* Suggested test
+
+  No new test is needed: both existing tests pass after the fix. Mutation
+  check for the fixer: remove one new =DOCUMENTED_BUT_UNIMPLEMENTED= entry
+  and confirm the command test fails naming it. Delete one =NOT
+  IMPLEMENTED:= marker and confirm the flag test fails naming the flag.
+
+* Related
+
+  - milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org: HL8's
+    package-suite note lists =cli_doc_flag_parity= among the baseline
+    failures (then for an undocumented =ah chat-history reattribute=, since
+    exempted).
+  - milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org (FM7,
+    FM9, FM11); milestones/2026-10-24-Local-State-Isolation.milestones.org
+    (DBISO-M6).
+  - Archive: =issues/2026-10-23-cli-doc-flag-parity-still-lists-ah-health-fix-proxy-trust-as-unimplemented.org=
+    (deleted in =102a0db3e92=, 2026-10-24) was the opposite case, a stale
+    exemption; not a duplicate.
+
+* Resolution
+
+  Confirmed on 2026-10-31 against the debug =ah= built from =origin/agents= at
+  =885960227b6= with =just test-rust-package-focused ah-cli -E
+  'binary(cli_doc_flag_parity)'=: both tests failed with exactly the messages
+  listed under Reproduction, and the binary answered =unexpected argument= to
+  =ah review milestone --diff-base= and =--shared-context-fork=.
+
+  Fixed in =f2f4660e76f=, following the resolution the Expected section gives for
+  each entry:
+
+  - =ah inbox list=, =ah inbox watch=, =ah session status=,
+    =ah session transcript= are listed in =DOCUMENTED_BUT_UNIMPLEMENTED= with
+    notes naming the spec status (=☐ Proposed=) and the milestone that builds
+    them (FM9, FM7); =ah session transcript= names its owning spec section,
+    since no milestone builds it. The test's =(true, true)= branch makes each
+    entry fail loudly the day the command ships.
+  - The =ah review milestone= block in =specs/CLI/review.md= records
+    =--diff-base <REV>= and =--shared-context-fork= as =NOT IMPLEMENTED:=
+    paragraphs, in the shape =specs/CLI/ai-workflow.md= already uses for
+    =ah implement=, each naming what builds it (FM11 for
+    =--shared-context-fork=; nothing yet for =--diff-base=, which
+    =ah milestone complete= does not accept either). Rule 3 of the flag test
+    now asserts that the binary refuses both. The =☐= marker was left as the
+    spec's planned convention; teaching the parser that =☐= exempts a flag was
+    not done, as it needs its own decision.
+  - The heading rule of the command test now expands a heading that joins
+    full commands with =/= (=## ah inbox next / ah inbox prev=,
+    =### ah server autostart / ah server remote-tasks=), so =ah inbox next=
+    and =ah inbox prev= are checked too and are exempted with the other inbox
+    verbs. The short joined form (=### ah credentials add / import=,
+    =### ah manager assign / list / retire=) is still not expanded, because
+    which words the later parts share with the first is a guess.
+
+  Mutation checks in the review: removing an exemption fails the command test
+  naming that command (including =ah inbox next= / =ah inbox prev=, which
+  proves the heading rule looks them up); re-declaring =--diff-base= as an
+  OPTIONS entry fails the flag test naming it.
+
+** Left open (product decisions and follow-ups)
+
+  - *FM7 disagrees with the spec about =ah session status=.* The spec block
+    (=specs/CLI/session.md= § Planned Changes: Manager Visibility) and
+    =specs/Manager-Agent.md= describe a per-session record
+    (=ah session status <SESSION_ID>... [--review] [--children] [--json]=);
+    FM7's deliverable in
+    =milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org=
+    describes a fleet-wide problem table
+    (=[--campaign] [--workspace] [--fleet] [--problems-only] [--limit]
+    [--verbose] [--json]=) that no spec specifies. Which one =ah session
+    status= is, and where the fleet-wide table belongs if it is wanted, is a
+    product decision nobody has made. Neither file was changed here; whoever
+    picks up FM7 has to reconcile them first.
+  - *Short-form slash headings hide real gaps.* Probing the same binary found
+    =ah manager assign=, =ah manager list= and =ah manager retire=
+    (=specs/CLI/manager.md= =### ah manager assign / list / retire=) refused,
+    while every other command named by a slash heading exists. Expanding the
+    short form would surface them; that is a separate change with its own
+    exemption or implementation decision.

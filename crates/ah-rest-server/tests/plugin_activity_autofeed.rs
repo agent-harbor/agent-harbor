@@ -25,6 +25,8 @@
 //! the host tier-gates the commercial plugin out before spawning any worker, so
 //! nothing is ever emitted.
 
+mod plugin_host_support;
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -52,7 +54,7 @@ fn host_config(commercial: bool) -> PluginHostConfig {
     let root = repo_root();
     PluginHostConfig {
         plugins_dir: activity_plugins_dir(),
-        tsx_bin: root.join("node_modules/.bin/tsx"),
+        tsx_bin: plugin_host_support::repo_tsx_bin(),
         serve_entry: root.join("js-libs/plugin-host/src/serve.ts"),
         commercial,
         backoff_base: Duration::from_millis(50),
@@ -65,7 +67,10 @@ fn host_config(commercial: bool) -> PluginHostConfig {
 fn set_host_env() {
     let root = repo_root();
     std::env::set_var("AH_PLUGIN_HOST_PLUGINS_DIR", activity_plugins_dir());
-    std::env::set_var("AH_PLUGIN_HOST_TSX_BIN", root.join("node_modules/.bin/tsx"));
+    std::env::set_var(
+        "AH_PLUGIN_HOST_TSX_BIN",
+        plugin_host_support::repo_tsx_bin(),
+    );
     std::env::set_var(
         "AH_PLUGIN_HOST_SERVE_ENTRY",
         root.join("js-libs/plugin-host/src/serve.ts"),

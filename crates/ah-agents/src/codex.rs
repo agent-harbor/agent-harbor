@@ -1950,13 +1950,34 @@ impl AgentExecutor for CodexAgent {
         // only for a Codex version its contract was verified against. Both
         // sets of hooks travel in ONE `hooks={…}` override, because a second
         // `-c hooks=` would replace the first.
+        //
+        // An isolated session home runs Codex with a copy of the user's
+        // `config.toml`, and a host-home launch with a stored account with a
+        // projection `CODEX_HOME` linking the caller's (decision Q109 of
+        // `specs/Credentials-Management.md`), so every hook the user trusted
+        // has a new trust key there and Codex would ask to review it at
+        // start. The user's own trust travels in the same override, re-keyed
+        // onto the home Codex runs with, its hash unchanged
+        // (`crate::codex_hook_trust`). A host-home launch on the caller's own
+        // `CODEX_HOME` carries nothing: an entry already keyed by the home
+        // Codex runs with is never re-keyed.
         let notification_hooks = codex_notification_hook_entries(&config);
-        if config.compaction.is_some() || !notification_hooks.is_empty() {
-            cmd.args(crate::agent_compaction::launch::codex_launch_overrides(
-                config.compaction.as_ref(),
-                &notification_hooks,
-            ));
-        }
+        let carried_trust = {
+            let mut origins: Vec<PathBuf> = explicit_codex_home().into_iter().collect();
+            if !using_custom_home {
+                origins.push(config.home_dir.join(".codex"));
+            }
+            origins.extend(ah_core::resolve_real_user_home().map(|home| home.join(".codex")));
+            crate::codex_hook_trust::relocated_hook_states(&codex_home, &origins)
+        };
+        let hook_overrides = crate::agent_compaction::launch::codex_launch_overrides(
+            config.compaction.as_ref(),
+            &notification_hooks,
+        );
+        cmd.args(crate::codex_hook_trust::merge_hook_states_into_args(
+            hook_overrides.into_iter().map(std::ffi::OsString::from).collect(),
+            &carried_trust,
+        ));
 
         // Add custom API server if specified, including the legacy environment
         // variables used by older Agent Harbor test harnesses and user shells.
@@ -3420,6 +3441,7 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
             mcp_servers: vec![],
             acp_binary: None,
             acp_stdio_command: None,
@@ -3433,6 +3455,7 @@ mod tests {
             passthrough_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
+            allowed_tools: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -3484,6 +3507,7 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
             mcp_servers: vec![],
             acp_binary: None,
             acp_stdio_command: None,
@@ -3497,6 +3521,7 @@ mod tests {
             passthrough_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
+            allowed_tools: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -5165,6 +5190,7 @@ exit 17
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
             mcp_servers,
             acp_binary: None,
             acp_stdio_command: None,
@@ -5178,6 +5204,7 @@ exit 17
             passthrough_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
+            allowed_tools: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();

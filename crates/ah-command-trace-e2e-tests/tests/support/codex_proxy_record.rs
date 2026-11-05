@@ -1,0 +1,517 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! One real Codex turn, recorded by `ah agent record`, through one of the
+//! LLM proxy's paths to the scenario LLM mock. Shared by the Halt Discovery
+//! end-to-end tests (`codex_overload_prevented_halt.rs`,
+//! `llm_traffic_capture_ahr.rs`): what differs between them is the scenario,
+//! the proxy's flags and what they read out of the AHR file afterwards.
+//!
+//! The LLM is the scenario mock (`llm-api-proxy test-server`); Codex, both
+//! proxy paths and the recorder are the production code.
+#![allow(dead_code)]
+
+use std::{
+    path::{Path, PathBuf},
+    process::{Output, Stdio},
+    time::{Duration, Instant},
+};
+
+use tokio::process::Command;
+
+use crate::capture_ahr::{ah_path, llm_api_proxy_path, write_command_log};
+
+/// Upper bound on one recorded Codex run.
+pub(crate) const RECORD_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The proxy path Codex's traffic takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProxyPath {
+    /// `llm-api-proxy proxy` (request rewriting), Codex on an HTTP-only
+    /// Responses provider.
+    Rewriting,
+    /// `llm-api-proxy proxy`, Codex on a provider that declares
+    /// `supports_websockets`: the proxy's Responses-WebSocket handler.
+    RewritingWebSocket,
+    /// TLS MITM, Codex on an HTTP-only Responses provider.
+    MitmHttp,
+    /// TLS MITM, Codex's built-in provider over the Responses WebSocket.
+    MitmWebSocket,
+}
+
+impl ProxyPath {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            ProxyPath::Rewriting => "rewriting",
+            ProxyPath::RewritingWebSocket => "rewriting-ws",
+            ProxyPath::MitmHttp => "mitm-http",
+            ProxyPath::MitmWebSocket => "mitm-ws",
+        }
+    }
+
+    /// Whether the path is the forwarding (request-rewriting) proxy.
+    pub(crate) fn is_rewriting(self) -> bool {
+        matches!(self, ProxyPath::Rewriting | ProxyPath::RewritingWebSocket)
+    }
+}
+
+/// The Codex binary under test: `AH_CODEX_BINARY`, or `codex` on `PATH`.
+pub(crate) fn codex_bin() -> Option<PathBuf> {
+    std::env::var_os("AH_CODEX_BINARY")
+        .map(PathBuf::from)
+        .or_else(|| which::which("codex").ok())
+}
+
+/// Poll `file` until it contains `needle` followed by a port number.
+pub(crate) async fn wait_for_port(file: &Path, needle: &str) -> u16 {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(file) {
+            if let Some(port) = text.split(needle).nth(1).and_then(|rest| {
+                rest.trim_start()
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()
+                    .and_then(|digits| digits.parse().ok())
+            }) {
+                return port;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{} never reported its port ({needle})",
+            file.display()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+pub(crate) fn spawn_logged(program: &Path, args: &[String], log: &Path) -> tokio::process::Child {
+    let out = std::fs::File::create(log).expect("create process log");
+    let err = out.try_clone().expect("clone process log");
+    Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(out)
+        .stderr(err)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap_or_else(|error| panic!("spawn {}: {error}", program.display()))
+}
+
+/// The mock's request log: one JSON object per answered request (with
+/// `--minimize-logs`), its body under `body` and headers under `headers`.
+pub(crate) fn upstream_requests(request_log: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(request_log)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .collect()
+}
+
+/// `/responses` requests the scenario mock answered.
+pub(crate) fn count_upstream_requests(request_log: &Path) -> usize {
+    upstream_requests(request_log)
+        .iter()
+        .filter(|entry| {
+            entry["type"] == "response"
+                && entry["path"].as_str().is_some_and(|path| path.ends_with("/responses"))
+        })
+        .count()
+}
+
+/// A Codex provider at `base_url` that speaks the Responses API over HTTP,
+/// or over the Responses WebSocket when `websockets` (a custom provider
+/// leaves WebSockets off unless it declares `supports_websockets`).
+fn provider_config(base_url: &str, websockets: bool) -> Vec<String> {
+    vec![
+        "-c".to_string(),
+        format!(
+            "model_providers.ah={{ name = \"ah\", base_url = \"{base_url}\", \
+             env_key = \"OPENAI_API_KEY\", wire_api = \"responses\", \
+             supports_websockets = {websockets} }}"
+        ),
+        "-c".to_string(),
+        "model_provider=\"ah\"".to_string(),
+    ]
+}
+
+fn codex_exec_args(codex: &Path, provider_config: &[String], prompt: &str) -> Vec<String> {
+    let mut args = vec![codex.display().to_string(), "exec".to_string()];
+    args.extend(provider_config.iter().cloned());
+    args.extend(
+        [
+            "--skip-git-repo-check",
+            "--json",
+            "-c",
+            "model=gpt-5.1-codex",
+        ]
+        .map(str::to_string),
+    );
+    args.push(prompt.to_string());
+    args
+}
+
+/// Environment a host shell may carry that would steer Codex or its HTTP
+/// stack away from the path under test.
+const SCRUBBED_ENV: &[&str] = &[
+    "OPENAI_BASE_URL",
+    "OPENAI_API_BASE",
+    "CODEX_API_BASE",
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "ALL_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "CODEX_HOME",
+    "AH_NOTIFICATION_SOCKET",
+    "AH_THIRD_PARTY_GRANT",
+];
+
+/// One recorded Codex turn to run.
+pub(crate) struct CodexRecordRun {
+    /// The proxy path.
+    pub(crate) path: ProxyPath,
+    /// Prefix of the run's temporary directory (and of its session id).
+    pub(crate) name: String,
+    /// The scenario the mock plays.
+    pub(crate) scenario_yaml: String,
+    /// Extra flags for the proxy (`proxy` or `raw-tls-mitm-launch`).
+    pub(crate) proxy_args: Vec<String>,
+    /// The prompt Codex is given.
+    pub(crate) prompt: String,
+    /// The key Codex sends (its `OPENAI_API_KEY`). On the rewriting path it
+    /// is also the session key the proxy routes on.
+    pub(crate) api_key: String,
+    /// Files written into Codex's working directory before the run, by name
+    /// (`AGENTS.md`, which Codex sends to the model as instructions).
+    pub(crate) work_files: Vec<(String, String)>,
+}
+
+/// What a run left behind. The directory is kept until the caller removes it
+/// ([`Self::cleanup`]), so a failing assertion leaves the logs to read.
+pub(crate) struct CodexRecordOutcome {
+    pub(crate) dir: PathBuf,
+    pub(crate) ahr: PathBuf,
+    pub(crate) request_log: PathBuf,
+    pub(crate) session_id: String,
+    pub(crate) output: Output,
+    /// A line naming the path and where the logs are, for assertion messages.
+    pub(crate) context: String,
+}
+
+impl CodexRecordOutcome {
+    pub(crate) fn cleanup(&self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The `config.toml` written into every run's isolated `CODEX_HOME`, which
+/// makes the recorded tree hermetic: the LLM endpoint under test is the only
+/// thing Codex is allowed to reach.
+///
+/// `features.plugins = false` is what buys that. With plugins enabled (the
+/// built-in default: `codex-rs/features/src/lib.rs`, `Feature::Plugins` is
+/// `Stage::Stable` with `default_enabled: true`) Codex starts a
+/// `plugins-curated-repo-sync` thread on every `codex exec`, which runs
+/// `git ls-remote` and `git fetch --depth 1` against a HARD-CODED
+/// `https://github.com/openai/plugins.git`
+/// (`codex-rs/core-plugins/src/startup_sync.rs`, `OPENAI_PLUGINS_GIT_URL`).
+/// That call is pure startup work — it has nothing to do with the proxy path
+/// under test — but `codex exec` does not exit while it runs, the supervisor
+/// cannot retire a root that has not exited, and the recorder cannot exit
+/// before the supervisor, so a slow or throttled github reply is spent out of
+/// these cells' [`RECORD_TIMEOUT`] instead of out of the turn. Measured: it
+/// hung twelve cells at the `ls-remote` stage, ~116s after their turn had
+/// already finished. See
+/// `issues/2026-11-02-the-recorder-wrapped-codex-e2e-cells-time-out-deterministically-under-cargo-nextest-on-macos-with-codex-still-alive-after-task-complete.org`.
+///
+/// Why this key and not the alternatives, all measured on codex 0.154.0:
+/// seeding the snapshot the sync looks for (`.tmp/plugins.sha` plus
+/// `.tmp/plugins/.agents/plugins/marketplace.json`) does NOT help, because
+/// `sync_openai_plugins_repo_via_git` runs `ls-remote` *before* it compares
+/// the local sha, so the network call happens either way; and
+/// `CODEX_SANDBOX_NETWORK_DISABLED` / `CODEX_NETWORK_PROXY_ACTIVE` are not
+/// read by the sync at all. `features.plugins = false` gates it at the only
+/// place it is gated: `PluginManager::maybe_start_curated_repo_sync_for_config`
+/// runs only `if config.plugins_enabled`, which is
+/// `features.enabled(Feature::Plugins)`.
+///
+/// This does not weaken what the cells assert. `CODEX_HOME` is a fresh
+/// directory per run, so no plugin is installed and the effective plugin set
+/// is empty with the feature on or off; the cells assert on the proxy's
+/// overload absorption and on the AHR capture of Codex's LLM traffic, neither
+/// of which involves a plugin.
+const HERMETIC_CODEX_CONFIG: &str = "\
+# Written by crates/ah-command-trace-e2e-tests/tests/support/codex_proxy_record.rs.
+# Keeps the recorded Codex tree off the network except for the proxy under
+# test: `plugins` would otherwise fetch github.com/openai/plugins.git at
+# startup and hold the recorder open past the test's own timeout.
+[features]
+plugins = false
+";
+
+/// Fail closed on the hermeticity [`HERMETIC_CODEX_CONFIG`] buys.
+///
+/// The curated-plugins sync takes its lock before it spawns any git, and the
+/// lock file it creates outlives the run
+/// (`lock_curated_plugins_startup_sync` → `<CODEX_HOME>/.tmp/plugins.sync.lock`
+/// in `codex-rs/core-plugins/src/startup_sync.rs`), so its absence is the
+/// cheapest post-hoc witness that the thread never reached the network — it
+/// catches a sync that started even if its git call failed fast. The other two
+/// names are what the sync leaves when it gets further: `git-XXXXXX` is the
+/// `ls-remote` scratch repo the twelve measured hangs were stuck in, and
+/// `plugins-clone-*` / `plugins.sha` are the fetch and its result.
+///
+/// Without this check a future Codex that re-enables the sync (or renames the
+/// feature key) would silently restore the 120s hang, and the only symptom
+/// would be the bare timeout panic the issue complains about.
+fn assert_curated_plugins_sync_never_ran(codex_home: &Path) {
+    let tmp = codex_home.join(".tmp");
+    let traces: Vec<String> = std::fs::read_dir(&tmp)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| {
+            name == "plugins.sync.lock"
+                || name == "plugins.sha"
+                || name == "plugins"
+                || name.starts_with("git-")
+                || name.starts_with("plugins-clone-")
+        })
+        .collect();
+    assert!(
+        traces.is_empty(),
+        "the recorded Codex ran its curated-plugins sync against github.com \
+         despite `features.plugins = false`: {traces:?} in {}. The cells are no \
+         longer hermetic and will hang on a slow github; see the issue named in \
+         HERMETIC_CODEX_CONFIG.",
+        tmp.display()
+    );
+}
+
+/// Run one Codex turn recorded by `ah agent record` through `run.path`.
+pub(crate) async fn record_codex_through_proxy(run: CodexRecordRun) -> CodexRecordOutcome {
+    let codex = codex_bin().expect("codex binary (checked by the caller)");
+    let ah = ah_path();
+    let proxy = llm_api_proxy_path();
+    let dir_buf = tempfile::Builder::new()
+        .prefix(&format!("{}-{}-", run.name, run.path.label()))
+        .tempdir()
+        .expect("tempdir")
+        .keep();
+    let dir = dir_buf.as_path();
+    let log_path = dir.join("record.log");
+    let codex_home = dir.join("codex-home");
+    let work = dir.join("work");
+    std::fs::create_dir_all(&codex_home).expect("create CODEX_HOME");
+    std::fs::write(codex_home.join("config.toml"), HERMETIC_CODEX_CONFIG)
+        .expect("write the hermetic CODEX_HOME config");
+    std::fs::create_dir_all(&work).expect("create work dir");
+    for (name, content) in &run.work_files {
+        std::fs::write(work.join(name), content).expect("write work file");
+    }
+
+    let scenario_file = dir.join("scenario.yaml");
+    std::fs::write(&scenario_file, &run.scenario_yaml).expect("write scenario");
+    let request_log = dir.join("upstream-requests.jsonl");
+    let mock_log = dir.join("scenario-mock.log");
+    let mut mock = spawn_logged(
+        &proxy,
+        &[
+            "test-server".to_string(),
+            "--port".to_string(),
+            "0".to_string(),
+            "--scenario-file".to_string(),
+            scenario_file.display().to_string(),
+            "--agent-type".to_string(),
+            "codex".to_string(),
+            "--request-log".to_string(),
+            request_log.display().to_string(),
+            // The request log records an answered request only with these.
+            "--log-headers".to_string(),
+            "--log-body".to_string(),
+            "--log-responses".to_string(),
+            "--minimize-logs".to_string(),
+        ],
+        &mock_log,
+    );
+    let mock_url = format!(
+        "http://127.0.0.1:{}",
+        wait_for_port(&mock_log, "listening on port").await
+    );
+
+    // A Unix socket path is limited to ~104 bytes: keep it short.
+    let socket_dir = tempfile::Builder::new().prefix("hd-").tempdir_in("/tmp").expect("socket dir");
+    let socket = socket_dir.path().join("n.sock");
+    let session_id = format!("{}-{}", run.name, run.path.label());
+
+    let mut forwarding_proxy = None;
+    let child: Vec<String> = match run.path {
+        ProxyPath::Rewriting | ProxyPath::RewritingWebSocket => {
+            let proxy_log = dir.join("proxy.log");
+            let mut args = vec![
+                "proxy".to_string(),
+                "--port".to_string(),
+                "0".to_string(),
+                "--api-key".to_string(),
+                "placeholder".to_string(),
+                "--notification-socket".to_string(),
+                socket.display().to_string(),
+            ];
+            args.extend(run.proxy_args.iter().cloned());
+            forwarding_proxy = Some(spawn_logged(&proxy, &args, &proxy_log));
+            let proxy_port = wait_for_port(&proxy_log, "listening on port").await;
+            let prepared = reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .expect("http client")
+                .post(format!("http://127.0.0.1:{proxy_port}/prepare-session"))
+                .json(&serde_json::json!({
+                    "api_key": run.api_key,
+                    "providers": [{
+                        "name": "openai",
+                        "base_url": format!("{mock_url}/v1"),
+                        "headers": {"authorization": "Bearer upstream-placeholder"},
+                    }],
+                    "model_mappings": [{
+                        "source_pattern": "gpt",
+                        "provider": "openai",
+                        "model": "gpt-5.1-codex",
+                    }],
+                    "default_provider": "openai",
+                    "auto_switch_enabled": false,
+                }))
+                .send()
+                .await
+                .expect("prepare-session");
+            assert!(
+                prepared.status().is_success(),
+                "prepare-session: {prepared:?}"
+            );
+            codex_exec_args(
+                &codex,
+                &provider_config(
+                    &format!("http://127.0.0.1:{proxy_port}/v1"),
+                    run.path == ProxyPath::RewritingWebSocket,
+                ),
+                &run.prompt,
+            )
+        }
+        ProxyPath::MitmHttp | ProxyPath::MitmWebSocket => {
+            let route = |host: &str| format!("{host}={mock_url},backend={mock_url}");
+            let mut args = vec![
+                proxy.display().to_string(),
+                "raw-tls-mitm-launch".to_string(),
+                // Codex reaches the interceptor through HTTPS_PROXY; the
+                // redirect origin is required by the flag but matches nothing
+                // Codex connects to. On macOS the `Redirector::Native` shim
+                // does load into Codex (it is dynamically linked there, unlike
+                // the static Linux binary) and its `connect(2)` hook sees every
+                // connection, but no rule matches this dummy origin, so the
+                // redirection is HTTPS_PROXY's on both platforms. Measured in
+                // H5; see specs/Halt-Discovery.md § Provider overload
+                // absorption.
+                "--origin".to_string(),
+                "127.0.0.1:9".to_string(),
+                "--out-dir".to_string(),
+                dir.join("mitm").display().to_string(),
+                "--inject-codex-ca".to_string(),
+                "--route".to_string(),
+                route("api.openai.com"),
+                "--route".to_string(),
+                route("chatgpt.com"),
+                "--notification-socket".to_string(),
+                socket.display().to_string(),
+            ];
+            args.extend(run.proxy_args.iter().cloned());
+            for assignment in [
+                "HTTPS_PROXY=http://{mitm_addr}",
+                "HTTP_PROXY=http://{mitm_addr}",
+                "ALL_PROXY=http://{mitm_addr}",
+                "https_proxy=http://{mitm_addr}",
+                "http_proxy=http://{mitm_addr}",
+                "all_proxy=http://{mitm_addr}",
+                "NO_PROXY=localhost,127.0.0.1,::1",
+                "no_proxy=localhost,127.0.0.1,::1",
+            ] {
+                args.push("--child-env-template".to_string());
+                args.push(assignment.to_string());
+            }
+            args.push("--".to_string());
+            let provider = if run.path == ProxyPath::MitmHttp {
+                provider_config("https://api.openai.com/v1", false)
+            } else {
+                Vec::new()
+            };
+            args.extend(codex_exec_args(&codex, &provider, &run.prompt));
+            args
+        }
+    };
+
+    let ahr = dir.join("session.ahr");
+    let mut cmd = Command::new(&ah);
+    cmd.args(["agent", "record", "--headless", "--out-file"])
+        .arg(&ahr)
+        .arg("--notification-socket")
+        .arg(&socket)
+        .args([
+            "--session-id",
+            &session_id,
+            "--cols",
+            "120",
+            "--rows",
+            "40",
+            "--",
+        ])
+        .args(&child)
+        .current_dir(&work)
+        .env("AH_TUI_MINIMAL_TERMINAL", "1")
+        .env("AH_CMDTRACE_LOG", "0")
+        .env("STACKABLE_HOOKS_LOG", "0")
+        .kill_on_drop(true);
+    for name in SCRUBBED_ENV {
+        cmd.env_remove(name);
+    }
+    cmd.env("CODEX_HOME", &codex_home)
+        .env("OPENAI_API_KEY", &run.api_key)
+        .env("CODEX_API_KEY", &run.api_key);
+    if !run.path.is_rewriting() {
+        cmd.env("OPENAI_BASE_URL", "https://api.openai.com/v1");
+    }
+    std::fs::create_dir_all(dir.join(".test-home")).expect("create isolated test home");
+    std::fs::create_dir_all(dir.join(".test-ah-state")).expect("create isolated AH_HOME");
+    cmd.env("_AH_TEST_HOME", dir.join(".test-home"))
+        .env("AH_HOME", dir.join(".test-ah-state"));
+
+    let output = tokio::time::timeout(RECORD_TIMEOUT, cmd.output())
+        .await
+        .unwrap_or_else(|_| panic!("recorded Codex run timed out; logs in {}", dir.display()))
+        .expect("run ah agent record");
+    write_command_log(&log_path, &output);
+    if let Some(mut forwarding_proxy) = forwarding_proxy {
+        let _ = forwarding_proxy.kill().await;
+    }
+    let _ = mock.kill().await;
+    assert_curated_plugins_sync_never_ran(&codex_home);
+
+    let context = format!(
+        "path={}; logs in {} (record log {} bytes)",
+        run.path.label(),
+        dir.display(),
+        crate::capture_ahr::file_size(&log_path)
+    );
+    CodexRecordOutcome {
+        dir: dir_buf,
+        ahr,
+        request_log,
+        session_id,
+        output,
+        context,
+    }
+}

@@ -12,8 +12,8 @@ use ah_agents::{
     codex::CodexAgent, cursor::CursorAgent, gemini::GeminiAgent, grok::GrokAgent,
 };
 use ah_credentials::{
-    AccountHealthResult, AccountRegistry, AccountStatus, AgentSoftware, CredentialsConfig,
-    HealthCheckOptions, check_account_health,
+    Account, AccountHealthResult, AccountRegistry, AccountStatus, AgentSoftware, CredentialKind,
+    CredentialsConfig, HealthCheckOptions, check_account_health,
     storage::{
         cleanup_temp_dirs, credential_file_path, read_account_credentials,
         write_account_credentials,
@@ -212,9 +212,10 @@ pub enum CredentialCommands {
         services: bool,
     },
     /// Show usage-limit windows, reset times, availability and credential
-    /// expiry for every account (or one), from the daemon's account limits
-    /// store. Never prints a secret. With no daemon reachable it reads the
-    /// stored observations (`specs/Account-Limits-Dashboard.md` § CLI).
+    /// expiry for every account (or one): the hub's fleet view, or this
+    /// device's local copy, marked, when the hub cannot be read (exit status
+    /// 3); without a hub, the local daemon's store. Never prints a secret
+    /// (`specs/Account-Limits-Dashboard.md` § CLI).
     Status {
         /// One account: `<agent>:<name>`, a registry name or an alias.
         account: Option<String>,
@@ -227,6 +228,9 @@ pub enum CredentialCommands {
         /// The order of the accounts.
         #[arg(long, value_enum, default_value_t = crate::credentials::status::StatusSort::Provider)]
         sort: crate::credentials::status::StatusSort,
+        /// The hub and the local copy (milestone AL42).
+        #[command(flatten)]
+        hub: crate::credentials::hub_view::HubArgs,
         /// Machine-readable output (the REST list shape); with `--watch`, one
         /// JSON event per line (NDJSON).
         #[arg(long)]
@@ -357,6 +361,15 @@ pub enum CredentialCommands {
         /// Maximum time to wait for the login flow
         #[arg(long, default_value_t = 1800)]
         timeout_seconds: u64,
+        /// Replace a Claude setup token with a regular Claude login (a
+        /// rotating, executor-scoped credential that cannot be shared).
+        /// Without it a setup-token account is re-minted as a setup token.
+        #[arg(long)]
+        allow_kind_change: bool,
+        /// Claude Code binary for the setup-token mint and the Claude login
+        /// (defaults to `claude` on PATH).
+        #[arg(long, default_value = "claude")]
+        claude_bin: String,
     },
     /// Refresh an account's credential by driving its provider-login adapter (M8).
     ///
@@ -1077,18 +1090,25 @@ impl From<ReauthMethod> for crate::credentials::refresh_adapter::RefreshMode {
     }
 }
 
+/// The credentials configuration of a resolved CLI configuration, shared by
+/// `ah credentials` and `ah accounts`.
+pub(crate) fn credentials_config_for(config: &ConfigResult) -> Result<CredentialsConfig> {
+    let mut credentials_config = CredentialsConfig::from_resolved_config(
+        &config.resolved_json,
+        config::base_config_dir(&config.paths),
+    )?;
+
+    // Ensure AH_HOME override in tests still works for storage resolution
+    if credentials_config.base_config_dir.is_none() {
+        credentials_config.base_config_dir = Some(config::base_config_dir(&config.paths));
+    }
+    Ok(credentials_config)
+}
+
 impl CredentialsArgs {
     /// Execute the credential command set.
     pub async fn run(self, config: &ConfigResult) -> Result<()> {
-        let mut credentials_config = CredentialsConfig::from_resolved_config(
-            &config.resolved_json,
-            config::base_config_dir(&config.paths),
-        )?;
-
-        // Ensure AH_HOME override in tests still works for storage resolution
-        if credentials_config.base_config_dir.is_none() {
-            credentials_config.base_config_dir = Some(config::base_config_dir(&config.paths));
-        }
+        let credentials_config = credentials_config_for(config)?;
 
         match self.command {
             CredentialCommands::Mint {
@@ -1130,6 +1150,7 @@ impl CredentialsArgs {
                         cdp,
                         same_account: into.same_account,
                         device_code: into.device_code,
+                        ui_to_stderr: false,
                     },
                 )
                 .await?;
@@ -1312,6 +1333,7 @@ impl CredentialsArgs {
                 provider,
                 agent,
                 sort,
+                hub,
                 json,
                 watch,
                 refresh,
@@ -1338,7 +1360,9 @@ impl CredentialsArgs {
                         account,
                         provider,
                         agent,
-                        sort,
+                        sort: sort.into(),
+                        hub,
+                        dense: false,
                         json: json || self.json,
                         watch,
                         refresh,
@@ -1459,7 +1483,9 @@ impl CredentialsArgs {
                             account,
                             provider: None,
                             agent: None,
-                            sort: crate::credentials::status::StatusSort::Provider,
+                            sort: crate::credentials::status::LimitsSort::Provider,
+                            hub: Default::default(),
+                            dense: false,
                             json: self.json || json,
                             watch: false,
                             refresh: true,
@@ -1476,6 +1502,8 @@ impl CredentialsArgs {
                 method,
                 browser_profile,
                 timeout_seconds,
+                allow_kind_change,
+                claude_bin,
             } => {
                 reauth_account(
                     &credentials_config,
@@ -1484,7 +1512,11 @@ impl CredentialsArgs {
                     method,
                     &browser_profile,
                     timeout_seconds,
-                    self.json,
+                    ReauthOptions {
+                        allow_kind_change,
+                        claude_bin: &claude_bin,
+                        json: self.json,
+                    },
                 )
                 .await
             }
@@ -4059,8 +4091,9 @@ async fn list_accounts(config: &CredentialsConfig, json: bool, compact: bool) ->
                     }
                 );
                 let legacy = legacy_key_present(config, acct);
+                let on_disk = with_secrets_on_disk(config, acct);
                 for credential in ah_credentials::vault_account::credential_list_entries(
-                    acct,
+                    &on_disk,
                     this_device.as_deref(),
                     legacy,
                 ) {
@@ -4072,6 +4105,30 @@ async fn list_accounts(config: &CredentialsConfig, json: bool, compact: bool) ->
     }
 
     Ok(())
+}
+
+/// `account` as listed: a credential whose secret file is no longer in the
+/// store (deleted by hand, lost with a restored backup) has no secret here,
+/// whatever its recorded `key_path` says (Q76: `secret missing`).
+fn with_secrets_on_disk(
+    config: &CredentialsConfig,
+    account: &ah_credentials::Account,
+) -> ah_credentials::Account {
+    let mut listed = account.clone();
+    let Ok(dir) = config.storage_dir() else {
+        return listed;
+    };
+    for credential in &mut listed.credentials {
+        let gone = credential.key_path.as_deref().is_some_and(|path| {
+            let path = std::path::Path::new(path);
+            let encrypted = path.with_extension("enc");
+            !dir.join(path).is_file() && !dir.join(encrypted).is_file()
+        });
+        if gone {
+            credential.key_path = None;
+        }
+    }
+    listed
 }
 
 /// Whether the login a registry entry stores before the vault recorded it
@@ -4095,7 +4152,7 @@ fn list_account_json(
     let mut value = serde_json::to_value(account)?;
     let fields = ah_credentials::vault_account::AccountListFields::of(account);
     let credentials = ah_credentials::vault_account::credential_list_entries(
-        account,
+        &with_secrets_on_disk(config, account),
         this_device,
         legacy_key_present(config, account),
     );
@@ -4183,7 +4240,7 @@ fn credential_line(
 /// its recorded server first — a registration left behind would never expire
 /// on the server (`specs/Email-Login-Link-Forwarding.md` § "CLI") — then
 /// remove the account. A failed revoke stops here unless `force`.
-async fn remove_account_revoking_first(
+pub(crate) async fn remove_account_revoking_first(
     cli_config: &ConfigResult,
     config: &CredentialsConfig,
     identifier: &str,
@@ -4318,6 +4375,76 @@ async fn remove_account(config: &CredentialsConfig, identifier: &str, json: bool
     Ok(())
 }
 
+/// The registry account `reauth` or `verify` (`verb`) acts on for
+/// `identifier`: an account name or alias, `<agent>:<name>`, or a credential
+/// selector `[<agent>:]<name>/<credential>` (decision Q89 of
+/// `specs/Vault-Account-Credentials-Operations.md`; the label or id of one
+/// credential of the account). Both act on a credential on its holder: a
+/// credential whose secret is not on this device is refused, naming its
+/// holder.
+pub(crate) async fn account_for_credential_command(
+    config: &CredentialsConfig,
+    registry: &AccountRegistry,
+    identifier: &str,
+    verb: &str,
+) -> Result<ah_credentials::Account> {
+    use ah_credentials::vault_account::Selector;
+    let not_found = || anyhow::anyhow!("Account '{}' not found", identifier);
+    let Ok(selector) = Selector::parse(identifier) else {
+        return registry.find_account(identifier).await.ok_or_else(not_found);
+    };
+    if selector.agent.is_none() && selector.credential.is_none() {
+        return registry.find_account(identifier).await.ok_or_else(not_found);
+    }
+    let accounts: Vec<ah_credentials::Account> = registry
+        .all_accounts()
+        .await
+        .into_iter()
+        .filter(|account| selector.matches_account(account))
+        .collect();
+    let Some(wanted) = selector.credential.as_deref() else {
+        return match accounts.as_slice() {
+            [account] => Ok(account.clone()),
+            [] => Err(not_found()),
+            _ => anyhow::bail!(
+                "`{identifier}` names {} accounts; name the agent (`<agent>:<name>`)",
+                accounts.len()
+            ),
+        };
+    };
+    let this_device = ah_credentials::held::this_host_device_id(config);
+    let mut held_elsewhere = Vec::new();
+    for account in &accounts {
+        for credential in account
+            .credentials
+            .iter()
+            .filter(|credential| credential.label == wanted || credential.id == wanted)
+        {
+            if credential.secret_here() {
+                return Ok(account.clone());
+            }
+            if let Some(holder) = credential
+                .holder
+                .as_ref()
+                .filter(|holder| Some(holder.device.as_str()) != this_device.as_deref())
+            {
+                held_elsewhere.push(holder.device_name.clone().unwrap_or(holder.device.clone()));
+            }
+        }
+    }
+    if !held_elsewhere.is_empty() {
+        anyhow::bail!(
+            "`ah credentials {verb} {identifier}` acts on a credential on its holder, and that \
+             credential is held by {}: run it there",
+            held_elsewhere.join(", ")
+        );
+    }
+    anyhow::bail!(
+        "no credential of this device matches `{identifier}` (`ah credentials list` shows each \
+         account's credentials by label)"
+    )
+}
+
 async fn verify_account(
     config: &CredentialsConfig,
     identifier: &str,
@@ -4330,10 +4457,8 @@ async fn verify_account(
     let registry = AccountRegistry::new(config.clone());
     registry.load().await?;
 
-    let mut account = registry
-        .find_account(identifier)
-        .await
-        .ok_or_else(|| anyhow::anyhow!("Account '{}' not found", identifier))?;
+    let mut account =
+        account_for_credential_command(config, &registry, identifier, "verify").await?;
 
     if method == ReauthMethod::Web {
         crate::credentials::web_reauth::build_web_acquisition_options(
@@ -4409,6 +4534,47 @@ async fn verify_account(
     Ok(())
 }
 
+/// What `ah credentials reauth` takes beyond the account and the workflow.
+#[derive(Debug, Clone, Copy)]
+struct ReauthOptions<'a> {
+    /// `--allow-kind-change`: replace a Claude setup token with a regular
+    /// Claude login (a rotating, executor-scoped credential).
+    allow_kind_change: bool,
+    /// `--claude-bin`: the Claude Code binary for the setup-token mint and
+    /// the regular login.
+    claude_bin: &'a str,
+    /// `--json`: print a JSON object instead of text.
+    json: bool,
+}
+
+/// The kind the stored credential has: the registry's label, else what the
+/// stored payload classifies as (`None` when it cannot be read).
+async fn stored_credential_kind(
+    config: &CredentialsConfig,
+    account: &Account,
+    passphrase: Option<&str>,
+) -> Option<CredentialKind> {
+    if let Some(kind) = account.credential_kind {
+        return Some(kind);
+    }
+    let payload = read_account_credentials(config, account, passphrase).await.ok()?;
+    Some(CredentialKind::classify_deep(&account.agent, &payload))
+}
+
+/// Re-authenticate an account, choosing the acquirer by the credential kind it
+/// holds (`specs/Credentials-Management.md`, `ah credentials reauth`).
+///
+/// * A Claude account holding a setup token (`LongLivedIssuedToken`) is
+///   re-minted as a setup token through the `ah credentials mint` path, so the
+///   kind, the shared sync tier and the file shape are kept. A regular Claude
+///   login would replace the shareable token with a rotating, executor-scoped
+///   one, so that needs `--allow-kind-change`, and a warning is printed before
+///   anything is driven.
+/// * Every other account re-runs its agent's login. The registry then records
+///   the kind of the login that was stored, so the label and the payload agree.
+///
+/// A failed or cancelled mint or login stores nothing: the credential file and
+/// the registry entry stay as they were.
 async fn reauth_account(
     config: &CredentialsConfig,
     identifier: &str,
@@ -4416,15 +4582,40 @@ async fn reauth_account(
     method: ReauthMethod,
     browser_profile: &str,
     timeout_seconds: u64,
-    json: bool,
+    options: ReauthOptions<'_>,
 ) -> Result<()> {
+    let json = options.json;
     let registry = AccountRegistry::new(config.clone());
     registry.load().await?;
 
-    let existing = registry
-        .find_account(identifier)
-        .await
-        .ok_or_else(|| anyhow::anyhow!("Account '{}' not found", identifier))?;
+    let existing = account_for_credential_command(config, &registry, identifier, "reauth").await?;
+
+    let holds_setup_token = existing.agent == AgentSoftware::Claude
+        && stored_credential_kind(config, &existing, passphrase).await
+            == Some(CredentialKind::LongLivedIssuedToken);
+    if holds_setup_token {
+        if !options.allow_kind_change {
+            if method == ReauthMethod::Web {
+                anyhow::bail!(
+                    "account '{}' holds a Claude setup token (long-lived-issued-token); \
+                     `--method web` would replace it with a regular Claude login \
+                     (rotating-token) that cannot be shared across executors. Run `ah credentials \
+                     reauth {}` to mint a new setup token, or pass --allow-kind-change to replace \
+                     it with a regular login on purpose",
+                    existing.name,
+                    existing.name
+                );
+            }
+            return reauth_setup_token(config, &existing, options.claude_bin, json).await;
+        }
+        eprintln!(
+            "warning: replacing the Claude setup token of '{}' (long-lived-issued-token) with a \
+             regular Claude login (rotating-token): the account stops being shareable across \
+             executors, and only one executor may hold the login. `ah credentials reauth {}` \
+             without --allow-kind-change mints a new setup token instead.",
+            existing.name, existing.name
+        );
+    }
 
     let web_options = match method {
         ReauthMethod::Native => None,
@@ -4441,10 +4632,9 @@ async fn reauth_account(
 
     let acq = match existing.agent {
         AgentSoftware::Codex => {
-            acquire_reauth(
+            reacquire_reauth(
                 &CodexAgent::new(),
-                &existing.name,
-                existing.encrypted,
+                &existing,
                 passphrase,
                 config,
                 web_options.clone(),
@@ -4452,21 +4642,17 @@ async fn reauth_account(
             .await?
         }
         AgentSoftware::Claude => {
-            acquire_reauth(
-                &ClaudeAgent::new(),
-                &existing.name,
-                existing.encrypted,
-                passphrase,
-                config,
-                web_options.clone(),
-            )
-            .await?
+            let claude = if options.claude_bin == "claude" {
+                ClaudeAgent::new()
+            } else {
+                ClaudeAgent::with_binary_path(options.claude_bin)
+            };
+            reacquire_reauth(&claude, &existing, passphrase, config, web_options.clone()).await?
         }
         AgentSoftware::CursorCli => {
-            acquire_reauth(
+            reacquire_reauth(
                 &CursorAgent::new(),
-                &existing.name,
-                existing.encrypted,
+                &existing,
                 passphrase,
                 config,
                 web_options.clone(),
@@ -4474,10 +4660,9 @@ async fn reauth_account(
             .await?
         }
         AgentSoftware::Gemini => {
-            acquire_reauth(
+            reacquire_reauth(
                 &GeminiAgent::new(),
-                &existing.name,
-                existing.encrypted,
+                &existing,
                 passphrase,
                 config,
                 web_options.clone(),
@@ -4485,10 +4670,9 @@ async fn reauth_account(
             .await?
         }
         AgentSoftware::Grok => {
-            acquire_reauth(
+            reacquire_reauth(
                 &GrokAgent::new(),
-                &existing.name,
-                existing.encrypted,
+                &existing,
                 passphrase,
                 config,
                 web_options.clone(),
@@ -4496,10 +4680,9 @@ async fn reauth_account(
             .await?
         }
         AgentSoftware::AntiGravity | AgentSoftware::Antigravity => {
-            acquire_reauth(
+            reacquire_reauth(
                 &AntiGravityAgent::new(),
-                &existing.name,
-                existing.encrypted,
+                &existing,
                 passphrase,
                 config,
                 web_options.clone(),
@@ -4521,6 +4704,16 @@ async fn reauth_account(
         AccountStatus::Active
     };
     updated.last_used = Utc::now();
+    // The registry records the kind of the credential file just written. A
+    // confirmed change from a setup token takes the new login's kind outright;
+    // otherwise a shared kind the new login does not contradict is kept, and
+    // a stale executor-scoped label is dropped when the new login is not one.
+    let recorded = acq.account.credential_kind;
+    updated.credential_kind = if holds_setup_token {
+        recorded
+    } else {
+        recorded.or(existing.credential_kind.filter(|kind| !kind.requires_executor_scope()))
+    };
     if method == ReauthMethod::Web {
         updated.browser_profile = Some(browser_profile.to_string());
     }
@@ -4543,6 +4736,17 @@ async fn reauth_account(
         .await?;
     registry.add_account(updated.clone()).await?;
     registry.save().await?;
+    // The credential keeps its id and label; its new token family is recorded
+    // by the next publish (Q85, "Re-authentication").
+    if let Ok(payload) = read_account_credentials(config, &updated, passphrase).await {
+        crate::credentials::vault_accounts::record_new_family_here(
+            config,
+            &updated.name,
+            updated.agent,
+            &payload,
+        )
+        .await?;
+    }
 
     if json {
         println!(
@@ -4551,6 +4755,7 @@ async fn reauth_account(
                 "account": updated.name,
                 "status": format!("{:?}", updated.status),
                 "method": format!("{:?}", method),
+                "credential_kind": updated.credential_kind.map(|kind| kind.as_str()),
                 "browser_profile": if method == ReauthMethod::Web { Some(browser_profile) } else { None }
             }))?
         );
@@ -4566,20 +4771,62 @@ async fn reauth_account(
     Ok(())
 }
 
-async fn acquire_reauth<A: CredentialAcquirer>(
+/// Re-mint the setup token of a Claude account through the `ah credentials
+/// mint` path (`mint.rs`): the same `claude setup-token` run, the same
+/// `LongLivedIssuedToken` payload and the same store step, which replaces the
+/// old token only after the new one parsed. A mint that fails, is cancelled or
+/// yields no token returns before anything is written.
+async fn reauth_setup_token(
+    config: &CredentialsConfig,
+    existing: &Account,
+    claude_bin: &str,
+    json: bool,
+) -> Result<()> {
+    crate::credentials::mint::run_mint(
+        config,
+        crate::credentials::mint::MintArgs::claude_setup_token(&existing.name, claude_bin, json),
+    )
+    .await?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "account": existing.name,
+                "status": "Active",
+                "method": "SetupToken",
+                "credential_kind": CredentialKind::LongLivedIssuedToken.as_str(),
+                "browser_profile": serde_json::Value::Null,
+            }))?
+        );
+    } else {
+        println!(
+            "Re-minted the setup token of {}",
+            existing.name.as_str().green()
+        );
+    }
+    Ok(())
+}
+
+/// Run `acquirer`'s login for `existing` and store it as that account's
+/// credential file; the registry is left to the caller
+/// ([`AcquisitionService::reacquire_and_store`]).
+async fn reacquire_reauth<A: CredentialAcquirer>(
     acquirer: &A,
-    account_name: &str,
-    encrypted: bool,
+    existing: &Account,
     passphrase: Option<&str>,
     config: &CredentialsConfig,
     options: Option<AcquisitionOptions>,
 ) -> Result<crate::credentials::StoredAcquisition> {
-    match options {
-        Some(opts) => {
-            acquire_with_options(acquirer, account_name, encrypted, passphrase, config, opts).await
-        }
-        None => acquire(acquirer, account_name, encrypted, passphrase, config).await,
-    }
+    let options = match options {
+        Some(options) => options,
+        None => AcquisitionOptions::with_temp_root(config.temp_dir()?),
+    };
+    let stored = crate::credentials::AcquisitionService::new(config.clone())
+        .reacquire_and_store(acquirer, existing, passphrase, Some(options))
+        .await?;
+    // Cleanup stale temp dirs opportunistically
+    let _ = cleanup_temp_dirs(config, 24 * 3600).await;
+    Ok(stored)
 }
 
 async fn encrypt_account(
@@ -5145,6 +5392,7 @@ mod tests {
     /// spend quota), so verify succeeds, the registry records `success` and
     /// status `active`, and `ah credentials list` no longer shows `[error]`.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn verify_of_a_setup_token_succeeds_without_a_request_and_clears_error() -> Result<()> {
         let temp_dir = tempfile::TempDir::new().expect("temp credentials dir");
         let config = test_credentials_config(&temp_dir);
@@ -5206,6 +5454,7 @@ mod tests {
     /// success line says "not probed (setup token)" rather than claiming the
     /// provider verified it; a provider-verified account keeps the old line.
     #[test]
+    #[serial_test::parallel(env)]
     fn verify_success_line_says_a_setup_token_was_not_probed() {
         let mut account = Account::new("invented-setup".to_string(), AgentSoftware::Claude);
         account.credential_kind = Some(ah_credentials::CredentialKind::LongLivedIssuedToken);

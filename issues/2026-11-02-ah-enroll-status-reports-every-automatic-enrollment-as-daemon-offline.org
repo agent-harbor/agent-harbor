@@ -1,0 +1,91 @@
+#+TITLE: =ah enroll status= reports a connected automatic (=source=auto=) enrollment as =(daemon offline)=, because it asks only the enrollment-agent's socket and never the per-user daemon that owns =auto= rows, and =ah enroll pause= / =resume= never reach the =auto= rows either
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-02
+  :observed_in: agent-harbor @ fd8227b9eaf (agents); released ah 0.6.16 on nixos-ci-bare-003
+  :area: crates/ah-cli/src/enroll/mod.rs (run_status, run_list, union_lines, run_pause, run_resume)
+  :END:
+
+* Observed
+
+  After =ah login= against an OSS hub, the per-user daemon self-enrolls the
+  host and the hub lists it as usable. =ah enroll status= on the same host
+  still says the daemon is offline:
+
+  #+begin_example
+  $ ah daemon status
+  running
+  pid=3162515
+  control_sock=<AH_HOME>/daemon.sock
+  $ ah enroll status
+  127.0.0.1: state=Active source=auto remote-server=http://127.0.0.1:39981 default=false (daemon offline)
+  $ ah executor list --server http://127.0.0.1:39981
+  byo-304700aefe91e7b7-ded79ccbb05fb54b92ee87ff0ee900b9	linux/unknown	snapshots=none advertised	sandbox=disabled,local	usable	session-root=unknown
+  #+end_example
+
+  When self-enroll had failed (a hub without =AH_EXECUTOR_GATEWAY_URL=), the
+  row read =state=Active … (daemon offline) last-error=self-enroll refused:
+  …=. "Active" plus "daemon offline" for a device that never joined, while
+  the daemon was running, gives the user two wrong facts out of three.
+
+  =run_status= and =run_list= send =ControlRequest::Status= to
+  =paths.control_socket= (=$XDG_RUNTIME_DIR/agent-harbor/enrollment-daemon.ctl.sock=)
+  only. The =auto= rows are owned by the unified per-user daemon (the
+  comment at =run_list= says so: "the responding enrollment-agent owns the
+  =operator= rows only"), so their live state is never asked for. With no
+  enrollment-agent running, =union_lines= marks every row =DaemonOffline=.
+  =ah enroll pause= / =resume= send their live request to the same socket,
+  so an =auto= row's live connection is not told either (inferred from the
+  code, not measured).
+
+* Expected
+
+  Auto-Daemonization.md (two owners of enrollment rows): "Both processes
+  resolve the same state directory, so =ah enroll list= and
+  =ah enroll status= still show one row per enrollment across both owners."
+  Executor-Enrollment.md §2.4.2: a self-enrollment failure "is recorded on
+  the enrollment row and surfaced by =ah enroll status=". §2.4.4: the =auto=
+  rows are the daemon's. Showing the row per owner means asking each owner
+  for its live state: the per-user daemon for =auto= rows, the
+  enrollment-agent for =operator= rows. A row whose owner is down may say
+  so. A row whose owner is up and connected must not.
+
+* Evidence
+
+  Isolated reproduction with the released 0.6.16 binary: a hub with
+  =AH_EXECUTOR_GATEWAY_URL=, =--server-ca-cert/--server-ca-key/--server-token-key=
+  on loopback. A client with its own HOME/XDG/AH_HOME runs =ah login --server
+  <url> --api-key-file <key>=, then =ah daemon status=, =ah enroll status=
+  and =ah executor list= 15 s later (output above). The code path is read
+  from =crates/ah-cli/src/enroll/mod.rs= at =fd8227b9eaf=.
+
+* Suggested direction
+
+  =run_status= / =run_list= also ask the per-user daemon's control socket
+  for its enrollment status and union both live views with the registry.
+  The marker for a row then reflects its own owner. A test in
+  =ah_enroll_cli_tests.rs= runs a live daemon owning an =auto= row and no
+  enrollment-agent, and asserts the row is not marked offline.
+
+* Related
+
+  =ah daemon remote-tasks status= reports the same enrollment from the
+  daemon's side. HL1 of the dotfiles plan
+  =milestones/2026-11-02-Hub-Launched-Fleet-Sessions.milestones.org= found
+  this.
+
+  2026-11-04, confirmed from the pool side while adding the per-user
+  daemon's idle shutdown (Auto-Daemonization.md § Activity and idle
+  shutdown): =ah enroll pause= on an =auto= row never reaches the daemon's
+  pool. =run_pause= (=crates/ah-cli/src/enroll/mod.rs=) talks only to the
+  enrollment-agent socket, =EnrollmentPool::reload= never sets
+  =RuntimeState::Paused= from a row's =state=, and =spawn_task= always starts
+  =Connecting=. CLI/login.md tells users to pause an =auto= row with
+  =ah enroll pause <name>= to stop fleet enrollment, so today that command
+  leaves the machine connected. It also keeps the daemon up: a paused
+  enrollment does not hold the idle timer, but the auto loop is never paused.
+  The fix belongs with this issue's: tell the row's owner, here the per-user
+  daemon over its control socket (or reconcile with paused rows left out of
+  =connectable_auto_rows=).

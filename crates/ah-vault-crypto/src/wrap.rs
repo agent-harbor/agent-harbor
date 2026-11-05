@@ -143,6 +143,58 @@ pub fn unwrap_with_recipient(recipient: &RecipientKeypair, wrapped: &[u8]) -> Re
     Ok(SymmetricKey::from_bytes(arr))
 }
 
+/// Seal an arbitrary `plaintext` to a recipient public key (libsodium sealed
+/// box over a payload, not just a key).
+///
+/// Used by the Sensitive Data Sources SDS4 sealed ingest spool and the
+/// recorder's `AHRE` recipient envelope: while history is locked, the writer
+/// holds only the public key and seals new content to it; only the holder of
+/// the private key (recovered by unlocking the history key) can open it.
+///
+/// Construction: a fresh per-payload DEK seals the plaintext under the
+/// key-committing AEAD, and the DEK is wrapped to the recipient with
+/// [`wrap_to_recipient`]. The output is `u32 wrapped_len (LE) || wrapped_dek ||
+/// aead_blob`. `aad` is bound into the payload AEAD so a blob cannot be
+/// replayed into a different context; pass the same `aad` to [`open_sealed`].
+pub fn seal_to_recipient(
+    recipient: &RecipientPublicKey,
+    plaintext: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>> {
+    let dek = SymmetricKey::generate();
+    let payload = seal(DEFAULT_ALG, &dek, plaintext, aad)?;
+    let wrapped = wrap_to_recipient(recipient, &dek)?;
+    let wrapped_len = u32::try_from(wrapped.len())
+        .map_err(|_| CryptoError::MalformedInput("wrapped DEK too large"))?;
+
+    let mut out = Vec::with_capacity(4 + wrapped.len() + payload.len());
+    out.extend_from_slice(&wrapped_len.to_le_bytes());
+    out.extend_from_slice(&wrapped);
+    out.extend_from_slice(&payload);
+    Ok(out)
+}
+
+/// Open a payload produced by [`seal_to_recipient`] with the recipient's
+/// private key and the same `aad`. Fails closed under the wrong key or on any
+/// tamper (the key-committing AEAD rejects both).
+pub fn open_sealed(recipient: &RecipientKeypair, blob: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+    if blob.len() < 4 {
+        return Err(CryptoError::MalformedInput(
+            "sealed payload missing length prefix",
+        ));
+    }
+    let wrapped_len = u32::from_le_bytes([blob[0], blob[1], blob[2], blob[3]]) as usize;
+    let rest = &blob[4..];
+    if wrapped_len > rest.len() {
+        return Err(CryptoError::MalformedInput(
+            "sealed payload truncated wrapped DEK",
+        ));
+    }
+    let (wrapped, payload) = rest.split_at(wrapped_len);
+    let dek = unwrap_with_recipient(recipient, wrapped)?;
+    open(&dek, payload, aad)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,6 +230,43 @@ mod tests {
             t[i] ^= 0x01;
             assert!(
                 unwrap_with_recipient(&alice, &t).is_err(),
+                "tamper at byte {i} should fail"
+            );
+        }
+    }
+
+    /// An arbitrary payload sealed to a recipient public key opens only with
+    /// the matching private key and the same AAD; any other key, a wrong AAD,
+    /// or a tampered byte fails closed.
+    #[test]
+    fn test_seal_to_recipient_payload_roundtrip() {
+        let alice = RecipientKeypair::generate();
+        let bob = RecipientKeypair::generate();
+        let aad = b"AH/chat-history/spool/v1|fixture";
+        let plaintext = b"an invented backfilled conversation body";
+
+        let sealed = seal_to_recipient(&alice.public(), plaintext, aad).unwrap();
+
+        // The intended recipient recovers the exact plaintext.
+        assert_eq!(open_sealed(&alice, &sealed, aad).unwrap(), plaintext);
+
+        // A different recipient cannot open it.
+        assert!(open_sealed(&bob, &sealed, aad).is_err());
+
+        // The wrong AAD fails closed (the payload AEAD is bound to its context).
+        assert!(open_sealed(&alice, &sealed, b"AH/chat-history/spool/v1|other").is_err());
+
+        // Fresh ephemeral + DEK per seal, so two seals of the same plaintext differ.
+        let sealed2 = seal_to_recipient(&alice.public(), plaintext, aad).unwrap();
+        assert_ne!(sealed, sealed2);
+        assert_eq!(open_sealed(&alice, &sealed2, aad).unwrap(), plaintext);
+
+        // Any single tampered byte is rejected.
+        for i in 0..sealed.len() {
+            let mut t = sealed.clone();
+            t[i] ^= 0x01;
+            assert!(
+                open_sealed(&alice, &t, aad).is_err(),
                 "tamper at byte {i} should fail"
             );
         }

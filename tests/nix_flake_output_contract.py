@@ -24,9 +24,9 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 
 # Reviewed current-release identity, independent of the mutable lock under test.
-PLATFORM_REV = "291e140e266009d3ece3acca52dc28b31d1ca2ba"
-PLATFORM_NAR = "sha256-iMdNhW2i8KgGmnk2c7QucBG/YraLM/PMDx5P5vGRbns="
-PLATFORM_LAST_MODIFIED = 1793010992
+PLATFORM_REV = "cf6e07d2e3567170a1d15c010f516204500a4154"
+PLATFORM_NAR = "sha256-grbyjGbu6R46FrefbcUa6MSnG7la/M3OUB5US/hJmK8="
+PLATFORM_LAST_MODIFIED = 1793776022
 
 WORKFLOW = ROOT / ".github/workflows/cloud-adapter-mocks.yml"
 MOCK_RUNNER = ROOT / "tests/mock-cloud/run.sh"
@@ -46,7 +46,7 @@ LINT_LOG_GLOB = f"{LINT_LOG_DIR}/nix-flake-output-contract.*.log"
 # not merely a few ordered snippets. A future behavioral shim edit must update
 # this digest in a reviewed contract change. Full-line comments are excluded so
 # comment-only copies of required commands cannot authorize an executable path.
-EXPECTED_PLATFORM_SHIM_ACTIVE_SHA256 = "b4d88450e536b8b6fc90c0c3728f9aaa042886fa8ab650f03a4c9fd61af1bfac"
+EXPECTED_PLATFORM_SHIM_ACTIVE_SHA256 = "6a017bf180b840a42f0d558cf153e100e884b80393121aa16f422a029b0b74c7"
 
 # This wrapper is the required lint CI entrypoint. Its first oracle checks the
 # remaining executable commands here, so a commented, reordered, or masked
@@ -827,9 +827,16 @@ def validate_exact_platform_source_shim(shim: str) -> None:
         'fetched_last_modified="$(jq -er',
         'if [[ "$fetched_nar" != "$lock_nar" || "$fetched_last_modified" != "$lock_last_modified" ]]; then',
         'AH_PLATFORM_OVERRIDE_REF="git+file:${platform_dir}?rev=${gitlink}&shallow=1"',
+        # BPP-M2h: release calls evaluate an unchanged reference lock whose
+        # platform entry names the authenticated local source, never the
+        # canonical GitHub entry (release dry run 41732659870 got HTTP 404).
+        "'.nodes.platform.locked |= {type: \"git\", url: $url, rev, narHash, lastModified, shallow: true}'",
         'ah_platform_source_ref || return 66',
+        'if [[ "${AH_BUILD_CHANNEL:-}" == release ]]; then',
+        'if ! ah_platform_release_lock >"$release_lock"; then',
+        'command nix "$@" --reference-lock-file "$release_lock" --no-update-lock-file || status=$?',
         'command nix "$@" --override-input platform "$AH_PLATFORM_OVERRIDE_REF"',
-        'export -f ah_platform_source_error ah_platform_source_ref nix',
+        'export -f ah_platform_source_error ah_platform_source_ref ah_platform_release_lock nix',
     )
     for fragment in required:
         require(
@@ -2509,8 +2516,30 @@ def assert_exact_platform_shim_mutations_rejected() -> int:
         ),
         (
             "export-only-parent-wrapper",
-            'export -f ah_platform_source_error ah_platform_source_ref nix',
+            'export -f ah_platform_source_error ah_platform_source_ref ah_platform_release_lock nix',
             'export -f nix',
+        ),
+        (
+            # The BPP-M2c release branch that run 41732659870 refused: the
+            # canonical lock makes Nix fetch the private GitHub input.
+            "release-canonical-github-lock",
+            'command nix "$@" --reference-lock-file "$release_lock" --no-update-lock-file || status=$?',
+            'command nix "$@" --no-update-lock-file || status=$?',
+        ),
+        (
+            "release-silent-relock",
+            '--reference-lock-file "$release_lock" --no-update-lock-file || status=$?',
+            '--reference-lock-file "$release_lock" || status=$?',
+        ),
+        (
+            "release-lock-keeps-github-entry",
+            "'.nodes.platform.locked |= {type: \"git\", url: $url, rev, narHash, lastModified, shallow: true}'",
+            "'.'",
+        ),
+        (
+            "release-ignores-lock-write-failure",
+            'if ! ah_platform_release_lock >"$release_lock"; then',
+            'if ! ah_platform_release_lock >"$release_lock" && false; then',
         ),
         (
             "comment-only-preflight-spoof",
@@ -3526,9 +3555,11 @@ def assert_local_platform_override() -> int:
         require(result.returncode == 94, "oracle accepted shim without derivation override")
         cases += 1
 
+        exported_helpers = "export -f ah_platform_source_error ah_platform_source_ref ah_platform_release_lock nix"
+        require(shim_source.count(exported_helpers) == 1, "nested-mutant: missing exact export fixture")
         (mutant_scripts / "nix-override-shim.sh").write_text(
             shim_source.replace(
-                "export -f ah_platform_source_error ah_platform_source_ref nix",
+                exported_helpers,
                 "export -f nix",
                 1,
             ),

@@ -82,9 +82,17 @@ impl HostNames {
 /// `names`: the nested namespaces [`HostNames`] needs, and the sandbox inside
 /// them, probed with the real tool (`ah sandbox -- true`).
 pub async fn sandbox_available_under(names: &HostNames, ah_bin: &Path) -> Result<(), String> {
+    // Probed in an empty scratch directory with its own cache root: from
+    // the test's working directory (inside the agent-harbor checkout) the
+    // probe prepared a Git worktree of the checkout in the developer's
+    // `~/.cache/ah/git-worktrees`, which a killed probe left behind.
+    let scratch = tempfile::tempdir().map_err(|error| format!("scratch directory: {error}"))?;
     let out = names
         .command(ah_bin)
         .args(["sandbox", "--", "true"])
+        .current_dir(scratch.path())
+        .env("AH_CACHE_HOME", scratch.path().join("cache"))
+        .env("XDG_CACHE_HOME", scratch.path().join("cache"))
         .stdin(Stdio::null())
         .output()
         .await

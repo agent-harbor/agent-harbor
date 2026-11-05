@@ -59,6 +59,9 @@
 //! environment, not something this crate's tests can stand up
 //! on their own.
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -559,6 +562,12 @@ fn shim_log_root(workspace: &std::path::Path) -> PathBuf {
 /// without elevation, which `%SystemRoot%\Temp` is not.
 fn temp_root_candidates() -> Vec<PathBuf> {
     let mut candidates: Vec<PathBuf> = vec![std::env::temp_dir()];
+    // `scripts/run-test-suite.sh` moves `TEMP` and `LOCALAPPDATA` onto the
+    // run's temp root, i.e. onto one drive, and names a scratch directory of
+    // the run on another drive here when the machine has one.
+    if let Some(off_drive) = std::env::var_os("AH_TEST_OFF_DRIVE_TMPDIR") {
+        candidates.push(PathBuf::from(off_drive));
+    }
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         candidates.push(PathBuf::from(local).join("Temp"));
     }
@@ -631,6 +640,7 @@ fn run_sandbox_with_shim_log_files(
 ///
 /// Hermetic and instant: it exercises the predicate, not a sandbox launch.
 #[test]
+#[serial_test::parallel(env)]
 fn network_posture_guard_flags_remote_probes_and_ignores_local_ones() {
     // The exact upstreams the two repaired probes use.
     for (probe, expected) in [
@@ -711,6 +721,7 @@ fn network_posture_guard_flags_remote_probes_and_ignores_local_ones() {
 ///
 /// Needs only MSYS2 bash; no sandbox.
 #[test]
+#[serial_test::parallel(env)]
 fn a_bash_probe_longer_than_the_msys2_glob_buffer_runs_to_its_end() {
     const STATEMENTS: usize = 300;
     // A statement as the probes write one: a quoted Windows path argument.
@@ -757,6 +768,7 @@ fn a_bash_probe_longer_than_the_msys2_glob_buffer_runs_to_its_end() {
 ///
 /// Hermetic and instant: it exercises the chooser, not a sandbox launch.
 #[test]
+#[serial_test::parallel(env)]
 fn shim_log_root_never_lands_on_the_workspace_drive() {
     // Drive-letter extraction, including the extended-length spelling
     // `ah sandbox` may hand around.
@@ -869,6 +881,7 @@ fn assert_sandbox_does_not_leak(provider: &str) {
 
 /// `--fs-snapshots agentharborfs-interpose` must NOT leak writes to the host.
 #[test]
+#[serial_test::parallel(env)]
 fn windows_sandbox_agentharborfs_interpose_does_not_leak_writes() {
     assert_sandbox_does_not_leak("agentharborfs-interpose");
 }
@@ -881,6 +894,7 @@ fn windows_sandbox_agentharborfs_interpose_does_not_leak_writes() {
 /// directory exists only in the physical backstore and the daemon later reports
 /// `clone_dst/.git/refs: No such file or directory`.
 #[test]
+#[serial_test::parallel(env)]
 fn windows_sandbox_agentharborfs_interpose_git_clone_creates_refs_directory() {
     let Some(control_path) = resolve_agentharborfs_control_path() else {
         tracing::warn!(
@@ -944,6 +958,7 @@ fn windows_sandbox_agentharborfs_interpose_git_clone_creates_refs_directory() {
 /// directory; if AgentHarborFS reports `ERROR_FILE_NOT_FOUND` instead, clone aborts
 /// with "already exists and is not an empty directory".
 #[test]
+#[serial_test::parallel(env)]
 fn windows_sandbox_agentharborfs_interpose_git_clone_existing_empty_directory() {
     let Some(control_path) = resolve_agentharborfs_control_path() else {
         tracing::warn!(
@@ -1010,6 +1025,7 @@ fn windows_sandbox_agentharborfs_interpose_git_clone_existing_empty_directory() 
 /// exercises MSYS's `.exe` suffix resolution before the explicit
 /// `bench_smoke.exe` cleanup path.
 #[test]
+#[serial_test::parallel(env)]
 fn windows_sandbox_agentharborfs_interpose_rm_after_executing_exe() {
     let Some(control_path) = resolve_agentharborfs_control_path() else {
         tracing::warn!(
@@ -1071,6 +1087,7 @@ fn windows_sandbox_agentharborfs_interpose_rm_after_executing_exe() {
 /// at process-spawn time and is orthogonal to which AgentHarborFS mode the
 /// provider selected — both modes need the shim loaded into the child.
 #[test]
+#[serial_test::parallel(env)]
 fn windows_sandbox_agentharborfs_auto_does_not_leak_writes() {
     assert_sandbox_does_not_leak("agentharborfs");
 }
@@ -1178,11 +1195,13 @@ fn assert_mount_is_case_insensitive_preserving(provider: &str) {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn windows_sandbox_agentharborfs_auto_mount_is_case_insensitive_preserving() {
     assert_mount_is_case_insensitive_preserving("agentharborfs");
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn windows_sandbox_agentharborfs_interpose_mount_is_case_insensitive_preserving() {
     assert_mount_is_case_insensitive_preserving("agentharborfs-interpose");
 }
@@ -1286,6 +1305,7 @@ enum WriteVia {
 /// does NOT mutate the host bytes — i.e. the shim's CreateFileW-class
 /// hooks routed the open into the AgentHarborFS overlay.
 #[test]
+#[serial_test::parallel(env)]
 fn windows_sandbox_agentharborfs_interpose_createfile_does_not_modify_host() {
     assert_sandbox_does_not_modify_existing("agentharborfs-interpose", WriteVia::Echo);
 }
@@ -1298,6 +1318,7 @@ fn windows_sandbox_agentharborfs_interpose_createfile_does_not_modify_host() {
 /// `NtCreateFile` is not, the redirect form leaks while the echo form
 /// does not — the two-variant pair catches that asymmetry.
 #[test]
+#[serial_test::parallel(env)]
 fn windows_sandbox_agentharborfs_interpose_ntcreatefile_does_not_modify_host() {
     assert_sandbox_does_not_modify_existing("agentharborfs-interpose", WriteVia::ShellRedirect);
 }
@@ -1310,6 +1331,7 @@ fn windows_sandbox_agentharborfs_interpose_ntcreatefile_does_not_modify_host() {
 /// "shim is so aggressive it returns ERROR_ACCESS_DENIED for every
 /// open" regression that the leak-test alone wouldn't notice.
 #[test]
+#[serial_test::parallel(env)]
 fn windows_sandbox_agentharborfs_interpose_can_read_workspace_file() {
     let Some(control_path) = resolve_agentharborfs_control_path() else {
         tracing::warn!(
@@ -1376,6 +1398,7 @@ fn windows_sandbox_agentharborfs_interpose_can_read_workspace_file() {
 /// regression pins. Re-validated end-to-end against a WinFsp-equipped
 /// host with `agentharborfs-winfsp-host Z:` mounted: 1 passed; 0 failed.
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_interpose_reads_lower_layer_file() {
     let Some(control_path) = resolve_agentharborfs_control_path() else {
         skip(
@@ -1466,6 +1489,7 @@ fn e2e_windows_sandbox_interpose_reads_lower_layer_file() {
 /// * `cmd.exe`'s `mkdir` — and Nim's, and every other Win32 caller —
 ///   uses `kernel32!CreateDirectoryW` (`hooks::CreateDirectoryW`).
 #[test]
+#[serial_test::parallel(env)]
 fn windows_sandbox_agentharborfs_interpose_mkdir_over_existing_outside_dir_reports_already_exists()
 {
     let Some(control_path) = resolve_agentharborfs_control_path() else {
@@ -1628,6 +1652,7 @@ fn windows_sandbox_agentharborfs_interpose_mkdir_over_existing_outside_dir_repor
 /// MSYS `ls` would NOT catch this — Cygwin passes a large buffer with
 /// `ReturnSingleEntry` clear, which is why the bug hid for so long.
 #[test]
+#[serial_test::parallel(env)]
 fn windows_sandbox_agentharborfs_interpose_win32_dir_enumeration_is_not_truncated() {
     let Some(control_path) = resolve_agentharborfs_control_path() else {
         skip(
@@ -1867,7 +1892,9 @@ const NON_FS_ISOLATION_INJECT_TESTS: &[&str] = &[
 /// with a message naming the missing piece — catching the
 /// audit-blind-spot regressing.
 #[test]
+#[serial_test::serial(env)]
 fn e2e_cli_level_coverage_exists_for_each_inject_helper_test() {
+    let _env = env_snapshot::EnvSnapshot::take();
     use std::collections::BTreeSet;
 
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
@@ -2084,7 +2111,9 @@ fn e2e_cli_level_coverage_exists_for_each_inject_helper_test() {
 /// Skips with `[skip] AgentHarborFS WinFsp mount not available` when no
 /// AgentHarborFS daemon mount is reachable, mirroring the existing M3 tests.
 #[test]
+#[serial_test::serial(env)]
 fn e2e_windows_sandbox_interpose_no_safety_net_still_isolates() {
+    let _env = env_snapshot::EnvSnapshot::take();
     // SAFETY: tests in this file run serially in a single process via
     // cargo nextest's default test-per-process model, so a transient
     // env-var set here doesn't affect siblings.  We restore the prior
@@ -2168,6 +2197,7 @@ impl Drop for EnvGuard {
 /// runner; the test documents the safety-net contract regardless of
 /// whether the underlying primitive is available on the current host.
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_interpose_safety_net_catches_hook_gap() {
     use ah_sandbox_windows::{InterposeSafetyNet, safety_net_unreachable_target};
 
@@ -2438,6 +2468,7 @@ fn run_sandbox_with_log(
 /// Skips with `[skip] AgentHarborFS WinFsp mount not available` when no
 /// AgentHarborFS daemon mount is reachable.
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_interpose_hook_coverage_complete() {
     let Some(control_path) = resolve_agentharborfs_control_path() else {
         tracing::warn!(
@@ -2587,6 +2618,7 @@ fn e2e_windows_sandbox_interpose_hook_coverage_complete() {
 ///   - `[skip] MSYS2 bash not available` if `bash.exe` can't be located
 ///   - `[skip] AgentHarborFS WinFsp mount not available` if no daemon mount
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_interpose_loader_can_find_runtime_dlls() {
     let Some(control_path) = resolve_agentharborfs_control_path() else {
         tracing::warn!(
@@ -2705,6 +2737,7 @@ fn e2e_windows_sandbox_interpose_loader_can_find_runtime_dlls() {
 /// `GetFileInformationByHandle`.  Asserts the `AGENTHARBORFS_INTERPOSE_LOG`
 /// channel observed at least one of the M3.6 hook labels.
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_interpose_handle_based_ops_routed() {
     let Some(control_path) = resolve_agentharborfs_control_path() else {
         tracing::warn!(
@@ -2812,6 +2845,7 @@ fn e2e_windows_sandbox_interpose_handle_based_ops_routed() {
 /// (which would contain a tell-tale `AgentHarborFS` or `\\branch\\upper`
 /// component).
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_interpose_get_final_path_returns_original() {
     let Some(control_path) = resolve_agentharborfs_control_path() else {
         tracing::warn!(
@@ -2972,7 +3006,9 @@ fn e2e_windows_sandbox_interpose_get_final_path_returns_original() {
 ///   * (Cross-form sanity) Normalized vs Opened forms either agree
 ///     (no `..` in the opened path) or differ in the expected way.
 #[test]
+#[serial_test::serial(env)]
 fn e2e_windows_sandbox_interpose_get_final_path_honors_all_flag_variants() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let Some(control_path) = resolve_agentharborfs_control_path() else {
         tracing::warn!(
             "[skip] AgentHarborFS WinFsp mount not available — set AGENTHARBORFS_CONTROL_PATH \
@@ -3142,6 +3178,7 @@ fn e2e_windows_sandbox_interpose_get_final_path_honors_all_flag_variants() {
 /// Skip pattern matches the existing `[skip] AgentHarborFS WinFsp mount
 /// not available` shape.
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_interpose_nt_query_directory_respects_whiteouts() {
     let Some(control_path) = resolve_agentharborfs_control_path() else {
         tracing::warn!(
@@ -3287,6 +3324,7 @@ fn e2e_windows_sandbox_interpose_nt_query_directory_respects_whiteouts() {
 /// Skips with `[skip] AgentHarborFS WinFsp mount not available` when no
 /// daemon mount is reachable.
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_interpose_deferred_delete_on_close() {
     let Some(control_path) = resolve_agentharborfs_control_path() else {
         tracing::warn!(
@@ -3439,6 +3477,7 @@ fn e2e_windows_sandbox_interpose_deferred_delete_on_close() {
 /// follow-up (hooking `CreateProcessW` in the shim to force
 /// `DetourCreateProcessWithDllsW` for child spawns).
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_interpose_cross_process_duplicate_handle_defers_unlink() {
     let Some(control_path) = resolve_agentharborfs_control_path() else {
         skip(
@@ -3626,6 +3665,7 @@ fn e2e_windows_sandbox_interpose_cross_process_duplicate_handle_defers_unlink() 
 /// spelling: the blob hash must be identical in both runs, so a respelled open
 /// that returned even one different byte fails here.
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_interpose_read_only_passthrough_is_respelled_past_the_device_map() {
     const TEST_NAME: &str =
         "e2e_windows_sandbox_interpose_read_only_passthrough_is_respelled_past_the_device_map";
@@ -3846,7 +3886,9 @@ fn e2e_windows_sandbox_interpose_read_only_passthrough_is_respelled_past_the_dev
 /// to run with any other (`WRONG_GCC`, exit 97) rather than report a
 /// compiler problem as a file-system one.
 #[test]
+#[serial_test::serial(env)]
 fn e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let Some(control_path) = resolve_agentharborfs_control_path() else {
         skip(
             "e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises",
@@ -4079,6 +4121,7 @@ fn e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises() {
 ///   `.git/FETCH_HEAD` sees a stale/missing view.
 /// - stat!=0 → the fetch's write never landed on the overlay branch.
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_interpose_git_fetch_head_visibility() {
     let Some(control_path) = resolve_agentharborfs_control_path() else {
         skip(
@@ -4381,6 +4424,7 @@ fn assert_winfsp_sandbox_resolves_cwd_without_leaking(provider: &str) {
 /// `agentharborfs-winfsp` cell label onto `--fs-snapshots agentharborfs-fuse`, so
 /// this is the exact CLI invocation the failing cells produced.
 #[test]
+#[serial_test::parallel(env)]
 fn windows_sandbox_agentharborfs_fuse_child_resolves_own_cwd_without_leaking() {
     assert_winfsp_sandbox_resolves_cwd_without_leaking("agentharborfs-fuse");
 }
@@ -4393,6 +4437,7 @@ fn windows_sandbox_agentharborfs_fuse_child_resolves_own_cwd_without_leaking() {
 /// `clap` feature, so clap rejected `agentharborfs-winfsp` with "invalid
 /// value" even though the variant's doc comment advertises it.
 #[test]
+#[serial_test::parallel(env)]
 fn windows_sandbox_agentharborfs_winfsp_alias_child_resolves_own_cwd_without_leaking() {
     assert_winfsp_sandbox_resolves_cwd_without_leaking("agentharborfs-winfsp");
 }
@@ -4571,6 +4616,7 @@ fn assert_passthrough_reachable_and_read_only(provider: &str) {
 /// (`bench/ah_bench.py`'s `agentharborfs-winfsp` cell maps onto
 /// `--fs-snapshots agentharborfs-fuse`).
 #[test]
+#[serial_test::parallel(env)]
 fn windows_sandbox_agentharborfs_fuse_passthrough_is_reachable_and_read_only() {
     assert_passthrough_reachable_and_read_only("agentharborfs-fuse");
 }
@@ -4601,6 +4647,7 @@ fn windows_sandbox_agentharborfs_fuse_passthrough_is_reachable_and_read_only() {
 /// specific error code, so any future redirect target that severs the
 /// drive fails here regardless of which status the loader reports.
 #[test]
+#[serial_test::parallel(env)]
 fn windows_sandbox_agentharborfs_interpose_passthrough_is_reachable_and_read_only() {
     assert_passthrough_reachable_and_read_only("agentharborfs-interpose");
 }
@@ -4682,6 +4729,7 @@ fn concurrency_failure_marker_pieces() -> (&'static str, &'static str) {
 /// See the module comment above for why a single-process probe cannot
 /// catch them.
 #[test]
+#[serial_test::parallel(env)]
 fn windows_sandbox_agentharborfs_interpose_concurrent_processes_all_succeed() {
     let Some(control_path) = resolve_agentharborfs_control_path() else {
         tracing::warn!(
@@ -4800,6 +4848,7 @@ fn windows_sandbox_agentharborfs_interpose_concurrent_processes_all_succeed() {
 /// `OP_FAILED` line would be printed under a different name and the
 /// concurrency probe would report success while operations failed.
 #[test]
+#[serial_test::parallel(env)]
 fn concurrency_marker_is_not_spelled_literally_in_the_probe() {
     let (head, tail) = concurrency_failure_marker_pieces();
     assert_eq!(
@@ -4997,7 +5046,9 @@ fn count_shim_log_marker(log_dir: &std::path::Path, needle: &str) -> usize {
 /// `windows/resume_hook.rs` is still dead code), so the net stays on by
 /// default and this arm is an explicit opt-in.
 #[test]
+#[serial_test::serial(env)]
 fn e2e_windows_sandbox_interpose_safety_net_off_bypasses_the_adapter_entirely() {
+    let _env = env_snapshot::EnvSnapshot::take();
     const TEST: &str = "interpose_safety_net_off_bypasses_the_adapter_entirely";
 
     let Some(_shared) = resolve_agentharborfs_control_path() else {
@@ -5297,7 +5348,9 @@ fn e2e_windows_sandbox_interpose_safety_net_off_bypasses_the_adapter_entirely() 
 ///     inverse of T4's assertion on a *forwarded* file, and the pair is
 ///     what pins that the two routes are distinguishable at all.
 #[test]
+#[serial_test::serial(env)]
 fn e2e_windows_sandbox_interpose_t8_declined_forwarding_falls_back_to_the_mount() {
+    let _env = env_snapshot::EnvSnapshot::take();
     const TEST: &str = "interpose_t8_declined_forwarding_falls_back_to_the_mount";
     // Comfortably over the threshold below, and small enough to be read
     // by a bash **builtin** — see the workload note below for why no
@@ -5596,7 +5649,9 @@ fn e2e_windows_sandbox_interpose_t8_declined_forwarding_falls_back_to_the_mount(
 ///    whether that is one expensive adapter call or forty cheap ones;
 ///    these counters can.
 #[test]
+#[serial_test::serial(env)]
 fn e2e_windows_sandbox_interpose_t4_zero_overhead_no_adapter_data_callbacks() {
+    let _env = env_snapshot::EnvSnapshot::take();
     const TEST: &str = "t4_zero_overhead_no_adapter_data_callbacks";
 
     // Environment gate, identical in shape to every other WinFsp-dependent
@@ -6123,6 +6178,7 @@ fn run_scripted_coherent_read(
 /// defect that does not exist.  The bracket must see the counters move and
 /// re-read until both sides describe the same cut.
 #[test]
+#[serial_test::parallel(env)]
 fn coherent_counters_and_census_waits_out_operations_between_the_two_reads() {
     let (counters, census) = run_scripted_coherent_read(
         vec![
@@ -6141,6 +6197,7 @@ fn coherent_counters_and_census_waits_out_operations_between_the_two_reads() {
 /// recorded operations its aggregate counter did not (or the reverse), and
 /// the pair is returned as is for the identity check to fail on.
 #[test]
+#[serial_test::parallel(env)]
 fn coherent_counters_and_census_returns_a_settled_disagreement_unchanged() {
     let (counters, census) = run_scripted_coherent_read(
         vec![scripted_counters(1, 738), scripted_counters(2, 738)],
@@ -6154,6 +6211,7 @@ fn coherent_counters_and_census_returns_a_settled_disagreement_unchanged() {
 /// coherent pair, and that is reported rather than a pair from a moving
 /// target.
 #[test]
+#[serial_test::parallel(env)]
 #[should_panic(expected = "no coherent counters/census pair could be taken")]
 fn coherent_counters_and_census_gives_up_on_a_mount_that_never_settles() {
     let counters = (0..=COHERENT_READ_ATTEMPTS as u64)
@@ -6639,7 +6697,9 @@ fn mingw_gcc() -> Option<PathBuf> {
 /// build census is produced with `bench/escape_census.py` (see the research
 /// log).
 #[test]
+#[serial_test::serial(env)]
 fn e2e_windows_sandbox_interpose_escape_census_leaves_nothing_unclassified() {
+    let _env = env_snapshot::EnvSnapshot::take();
     const TEST: &str = "interpose_escape_census_leaves_nothing_unclassified";
 
     let Some(_shared) = resolve_agentharborfs_control_path() else {
@@ -7028,6 +7088,7 @@ fn scratch_dir_with_short_names(tag: &str) -> Option<PathBuf> {
 /// every `*_NAME`/`GFPNBH_GUID`/`NTQO_NAME`/`GETMAPPED`/`GETCWD` line carries
 /// the backstore path).
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_interpose_backstore_paths_never_leak_to_a_process() {
     const TEST: &str = "interpose_backstore_paths_never_leak_to_a_process";
     const MARKER: &str = "agentharborfs-backstores";
@@ -7180,6 +7241,7 @@ fn e2e_windows_sandbox_interpose_backstore_paths_never_leak_to_a_process() {
 /// Proven to fail against the pre-fix shim (point
 /// `AGENTHARBORFS_INTERPOSE_SHIM_PATH` at a build before this change).
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_interpose_volume_device_spellings_do_not_escape() {
     const TEST: &str = "interpose_volume_device_spellings_do_not_escape";
     const PAYLOAD: &str = "VOLUME_SPELLING_ESCAPE_PAYLOAD";
@@ -7414,6 +7476,7 @@ fn e2e_windows_sandbox_interpose_volume_device_spellings_do_not_escape() {
 /// `AGENTHARBORFS_INTERPOSE_SHIM_PATH` at a build before this change): the
 /// aliases are created and the markers land on the host / the secret is read.
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_interpose_drive_alias_and_junction_cannot_escape() {
     const TEST: &str = "interpose_drive_alias_and_junction_cannot_escape";
     const PAYLOAD: &str = "DRIVE_ALIAS_ESCAPE_PAYLOAD";
@@ -7671,6 +7734,7 @@ fn e2e_windows_sandbox_interpose_drive_alias_and_junction_cannot_escape() {
 ///    passthrough), writes through either spelling are denied and never
 ///    reach the host.
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_interpose_short_name_spellings_classify_like_long_ones() {
     const TEST: &str = "interpose_short_name_spellings_classify_like_long_ones";
     const PAYLOAD: &str = "SHORT_NAME_BLACKLIST_PAYLOAD";
@@ -7885,6 +7949,7 @@ fn e2e_windows_sandbox_interpose_short_name_spellings_classify_like_long_ones() 
 /// the host workspace afterwards.  Skips when this Windows still maps
 /// `nul.txt` to the device — there, passing it through is correct.
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_interpose_reserved_stem_files_stay_in_the_overlay() {
     const TEST: &str = "interpose_reserved_stem_files_stay_in_the_overlay";
     const PAYLOAD: &str = "RESERVED_STEM_PAYLOAD";
@@ -8025,7 +8090,9 @@ const CLASSIFIER_SENSITIVE_OPS: &[&str] = &[
 /// room for noise on either side, so the test fails on the old shim and
 /// passes on the new one without being tuned to one run.
 #[test]
+#[serial_test::serial(env)]
 fn e2e_windows_sandbox_classifier_does_not_walk_paths_through_the_adapter() {
+    let _env = env_snapshot::EnvSnapshot::take();
     const TEST: &str = "classifier_does_not_walk_paths_through_the_adapter";
     /// Measured 0 with the fix and 4 306 without it.
     const MAX_READ_DIRECTORY: u64 = 200;
@@ -8157,6 +8224,7 @@ mod escape_census_helper_tests {
     /// the shim's spelling of one object do not fold to the same string,
     /// every classified path looks like an escape and the verdict inverts.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_adapter_and_shim_spellings_of_one_object_fold_together() {
         let expected = r"\blocksense-dev-deps\mingw-gcc\bin\gcc.exe";
         for spelling in [
@@ -8183,6 +8251,7 @@ mod escape_census_helper_tests {
     /// The census host names a spawned image in ITS namespace — a path
     /// into the mount — and it must fold to the sandbox-side key.
     #[test]
+    #[serial_test::parallel(env)]
     fn host_side_image_paths_fold_like_the_sandbox_side() {
         assert_eq!(
             image_key(r"\Device\Volume{49cf8d93}\branches\cfecdcca00000000\Tools\GCC.exe"),
@@ -8195,6 +8264,7 @@ mod escape_census_helper_tests {
     /// relative path as a key would silently credit unrelated objects as
     /// classified and hide real escapes.
     #[test]
+    #[serial_test::parallel(env)]
     fn spellings_without_a_drive_relative_tail_are_refused() {
         for spelling in [
             "-",
@@ -8218,6 +8288,7 @@ mod escape_census_helper_tests {
     /// The branch root and a drive root both fold to `\`, so a row for
     /// the root itself joins rather than looking like an escape.
     #[test]
+    #[serial_test::parallel(env)]
     fn roots_fold_to_a_single_key() {
         assert_eq!(drive_relative_key(r"\branches\abc").as_deref(), Some("\\"));
         assert_eq!(drive_relative_key(r"D:\").as_deref(), Some("\\"));
@@ -8227,12 +8298,14 @@ mod escape_census_helper_tests {
     /// The directories `GetLongPathNameW` may walk are exactly the proper
     /// ancestors — never the object itself, which a hook names anyway.
     #[test]
+    #[serial_test::parallel(env)]
     fn proper_ancestors_exclude_the_object_itself() {
         assert_eq!(proper_ancestors(r"\a\b\c"), vec![r"\", r"\a", r"\a\b"]);
         assert!(proper_ancestors(r"\").is_empty());
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn image_shaped_classification_covers_the_loader_inputs_only() {
         for yes in [
             r"\branches\ab\x\gcc.exe",
@@ -8320,6 +8393,7 @@ fn host_pe_machine() -> u16 {
 /// (a non-zero shell exit, `ERROR_NOT_SUPPORTED` under the hood) and nothing
 /// reaches the host — with the § 5.8 net ON (the shipping default) and OFF.
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_interpose_wow64_child_is_refused_not_leaked() {
     const TEST: &str = "interpose_wow64_child_is_refused_not_leaked";
 
@@ -8548,6 +8622,7 @@ Write-Output 'COM_PROBE_DONE'
 /// 2026-09-30); with the gate the `[wmiclass]` bind is refused at
 /// `CoCreateInstance(WbemLocator)` and no process is created.
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_interpose_wmi_process_create_is_refused_not_leaked() {
     const TEST: &str = "interpose_wmi_process_create_is_refused_not_leaked";
 
@@ -8638,6 +8713,7 @@ Write-Output 'WMI_PROBE_DONE'
 /// COM activation of a process-launching / lateral-movement broker must be
 /// refused (`E_ACCESSDENIED`), so `New-Object -ComObject <broker>` fails.
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_interpose_com_broker_activation_is_refused() {
     const TEST: &str = "interpose_com_broker_activation_is_refused";
 
@@ -8690,6 +8766,7 @@ fn e2e_windows_sandbox_interpose_com_broker_activation_is_refused() {
 /// Launching a pure broker CLI (`sc.exe`) must be refused by the § 2.1
 /// CreateProcess defense-in-depth layer.
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_interpose_broker_launcher_process_is_refused() {
     const TEST: &str = "interpose_broker_launcher_process_is_refused";
 
@@ -8764,6 +8841,7 @@ fn e2e_windows_sandbox_interpose_broker_launcher_process_is_refused() {
 /// env kill switch (research log, 2026-09-30): there the child and the
 /// self-set process both activated `Schedule.Service`.
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_interpose_broker_policy_cannot_be_disabled_from_inside() {
     const TEST: &str = "interpose_broker_policy_cannot_be_disabled_from_inside";
     const VAR: &str = "AGENTHARBORFS_INTERPOSE_BROKER_POLICY";
@@ -9436,6 +9514,7 @@ const LINK_PROBE_CARVEOUT_KNOWN_TODAY: &[(&str, &str)] = &[
 /// [`LINK_PROBE_KNOWN_TODAY`] / [`LINK_PROBE_CARVEOUT_KNOWN_TODAY`], delete the
 /// issue file, and un-ignore any § 1.2 test it gated.
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_links_in_the_workspace_behave_as_measured_in_m1() {
     const TEST: &str = "links_in_the_workspace_behave_as_measured_in_m1";
     let Some(matrix) = run_link_probe_matrix(TEST) else {
@@ -9473,6 +9552,7 @@ fn e2e_windows_sandbox_links_in_the_workspace_behave_as_measured_in_m1() {
 /// a workspace directory or a read-only passthrough one — on all three
 /// configurations. A junction is now a link node in the branch.
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_links_in_the_workspace_never_reach_the_host() {
     const TEST: &str = "links_in_the_workspace_never_reach_the_host";
     let Some(matrix) = run_link_probe_matrix(TEST) else {
@@ -9487,6 +9567,7 @@ fn e2e_windows_sandbox_links_in_the_workspace_never_reach_the_host() {
 /// it. Before M2 relative links could not be followed (`ERROR_IO_DEVICE`),
 /// absolute targets were refused, and every link reported as a plain entry.
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_links_in_the_workspace_behave_as_on_the_host() {
     const TEST: &str = "links_in_the_workspace_behave_as_on_the_host";
     let Some(matrix) = run_link_probe_matrix(TEST) else {
@@ -9504,6 +9585,7 @@ fn e2e_windows_sandbox_links_in_the_workspace_behave_as_on_the_host() {
 /// pre-M4 adapter (`agents` @ 4484bfc30), where this test failed under
 /// interpose net-on and WinFsp.
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_links_in_a_carveout_behave_as_on_the_host() {
     const TEST: &str = "links_in_a_carveout_behave_as_on_the_host";
     let Some(matrix) = run_link_probe_matrix(TEST) else {
@@ -9522,6 +9604,7 @@ fn e2e_windows_sandbox_links_in_a_carveout_behave_as_on_the_host() {
 /// blacklisted directory (`ERROR_ACCESS_DENIED`), so a build step that links
 /// a carve-out to the workspace failed only inside the sandbox.
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_links_in_a_carveout_behave_as_on_the_host_without_the_device_map() {
     const TEST: &str = "links_in_a_carveout_behave_as_on_the_host_without_the_device_map";
     let Some(matrix) = run_link_probe_matrix_with(TEST, None, LinkProbeConfigs::InterposeNetOff)
@@ -9540,6 +9623,7 @@ fn e2e_windows_sandbox_links_in_a_carveout_behave_as_on_the_host_without_the_dev
 /// every fixture on a volume that generates 8.3 names; skipped when there is
 /// none.
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_links_with_short_name_targets_behave_as_on_the_host() {
     const TEST: &str = "links_with_short_name_targets_behave_as_on_the_host";
     let Some(base) = scratch_dir_with_short_names("link-short") else {
@@ -10048,6 +10132,7 @@ fn run_drive_alias_session(
 /// the blacklist, carve-out and read-only roots on a second drive in
 /// [`e2e_windows_sandbox_drive_aliases_behave_as_on_a_normal_system_across_two_drives`].
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_drive_aliases_behave_as_on_a_normal_system() {
     assert_drive_aliases_behave_as_on_a_normal_system(
         "drive_aliases_behave_as_on_a_normal_system",
@@ -10067,6 +10152,7 @@ fn e2e_windows_sandbox_drive_aliases_behave_as_on_a_normal_system() {
 /// not two more sessions of the one above, so each stays within the suite's
 /// per-test budget. On a one-drive machine it records a skip.
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_drive_aliases_behave_as_on_a_normal_system_across_two_drives() {
     assert_drive_aliases_behave_as_on_a_normal_system(
         "drive_aliases_behave_as_on_a_normal_system_across_two_drives",
@@ -10297,6 +10383,7 @@ fn assert_drive_aliases_behave_as_on_a_normal_system(test: &str, roots_on_second
 /// a change that starts honouring the request without a private map — that
 /// is, in the host's map — fails here.
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_drive_aliases_are_refused_without_the_device_map() {
     const TEST: &str = "drive_aliases_are_refused_without_the_device_map";
     let Some(control_path) = resolve_agentharborfs_control_path() else {
@@ -10514,6 +10601,7 @@ fn reported_volume_flags(
 /// carve-out. On the host the same battery checks the probe itself: every
 /// feature the host advertises works.
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_redirected_drives_report_their_host_volume() {
     const TEST: &str = "redirected_drives_report_their_host_volume";
     let Some(control_path) = resolve_agentharborfs_control_path() else {
@@ -10835,6 +10923,7 @@ fn identity_pair<'a>(
 ///    (issue `2026-10-05-a-workspace-directory-listing-reports-file-id-0-for-every-entry`, fixed in `aab70be626`,
 ///    closed by that commit).
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_file_identity_is_the_objects() {
     const TEST: &str = "file_identity_is_the_objects";
     let Some(control_path) = resolve_agentharborfs_control_path() else {
@@ -11206,6 +11295,7 @@ const HANDOFF_CLASSES: [&str; 3] = ["INFO", "ID128", "INTERNAL"];
 /// (issue `2026-10-06-a-handle-passed-to-another-process-reports-its-backstore-copys-identity`, fixed in `435b25d276`,
 /// closed by that commit).
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_a_passed_handle_reports_its_owners_identity() {
     const TEST: &str = "a_passed_handle_reports_its_owners_identity";
     let Some(control_path) = resolve_agentharborfs_control_path() else {
@@ -11371,6 +11461,7 @@ const LINK_HANDOFF_CLASSES: [&str; 7] =
 /// (issue `2026-10-06-a-link-opened-as-itself-is-reported-as-a-plain-object-once-passed-to-another-process`, fixed in `2ad4c076a5`,
 /// closed by that commit).
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_a_link_opened_as_itself_is_the_link_in_every_process_it_is_passed_to() {
     const TEST: &str = "a_link_opened_as_itself_is_the_link_in_every_process_it_is_passed_to";
     let Some(control_path) = resolve_agentharborfs_control_path() else {
@@ -11611,6 +11702,7 @@ const HANDOFF_MOVE_FILES: [&str; 11] = [
 /// (issue `2026-10-06-a-handle-moved-away-with-ntduplicateobject-stays-in-the-shims-handle-map`, fixed in `a755c24c41`,
 /// closed by that commit).
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_a_handle_given_up_leaves_nothing_at_its_value() {
     const TEST: &str = "a_handle_given_up_leaves_nothing_at_its_value";
     let Some(control_path) = resolve_agentharborfs_control_path() else {
@@ -11904,6 +11996,7 @@ fn handoff_delete_cases() -> Vec<(String, String, bool)> {
 /// (issue `2026-10-06-a-delete-on-close-set-before-a-handle-is-passed-to-another-process-is-lost`, fixed in `918608689a`,
 /// closed by that commit).
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_a_delete_pending_on_a_passed_handle_completes_at_its_last_close() {
     const TEST: &str = "a_delete_pending_on_a_passed_handle_completes_at_its_last_close";
     let Some(control_path) = resolve_agentharborfs_control_path() else {
@@ -12161,6 +12254,7 @@ fn delete_pending_cases() -> Vec<(String, String, bool, PendingAtRead)> {
 /// (issue `2026-10-07-a-delete-marked-through-one-open-completes-while-another-open-holds-the-object`, fixed in `fd8c6ddce3`,
 /// closed by that change).
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_a_delete_pending_workspace_object_reads_as_on_the_host() {
     delete_pending_reads_as_on_the_host(
         "a_delete_pending_workspace_object_reads_as_on_the_host",
@@ -12191,6 +12285,7 @@ fn e2e_windows_sandbox_a_delete_pending_workspace_object_reads_as_on_the_host() 
 /// every handle was closed, and a rename through the handle that held the
 /// delete succeeded.
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_a_delete_pending_carveout_object_reads_as_on_the_host() {
     delete_pending_reads_as_on_the_host(
         "a_delete_pending_carveout_object_reads_as_on_the_host",
@@ -12545,6 +12640,7 @@ fn seed_surviving_handle_fixture(dir: &std::path::Path) {
 /// `issues/2026-10-09-an-open-of-a-branch-object-on-the-winfsp-volume-fails-once-its-name-is-taken.md`,
 /// closed by that commit).
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_winfsp_an_open_keeps_its_object_once_its_name_is_taken_as_on_the_host() {
     use ah_fs_snapshots::{AgentHarborFsProvider, FsSnapshotProvider as _, WorkingCopyMode};
     const TEST: &str = "an_open_keeps_its_object_once_its_name_is_taken_as_on_the_host";
@@ -12689,6 +12785,7 @@ fn e2e_windows_winfsp_an_open_keeps_its_object_once_its_name_is_taken_as_on_the_
 /// (issue `2026-10-05-a-link-already-in-the-workspace-is-not-followed-in-the-branch`, fixed in `b079d924c5`,
 /// closed by this test's commit).
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_a_link_already_in_the_workspace_is_followed_in_the_branch() {
     const TEST: &str = "a_link_already_in_the_workspace_is_followed_in_the_branch";
     let Some(control_path) = resolve_agentharborfs_control_path() else {
@@ -12944,6 +13041,7 @@ fn e2e_windows_sandbox_a_link_already_in_the_workspace_is_followed_in_the_branch
 /// (issue `2026-10-06-a-delete-disposition-on-a-non-empty-workspace-directory-is-accepted`, fixed in `63da55ebab`,
 /// closed by that commit).
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_a_workspace_directory_is_removed_only_when_empty() {
     const TEST: &str = "a_workspace_directory_is_removed_only_when_empty";
     /// The probe calls, in order: (subcommand, key, path relative to the
@@ -13208,6 +13306,7 @@ fn e2e_windows_sandbox_a_workspace_directory_is_removed_only_when_empty() {
 /// (issue `2026-10-06-opening-a-removed-workspace-directory-brings-it-back`, fixed in `edbb6283a3`,
 /// closed by that commit).
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_a_removed_workspace_object_stays_removed() {
     const TEST: &str = "a_removed_workspace_object_stays_removed";
     /// The lower directories removed in the session, one per first call.
@@ -13517,6 +13616,7 @@ fn e2e_windows_sandbox_a_removed_workspace_object_stays_removed() {
 /// issue `2026-10-07-renaming-a-workspace-directory-or-file-leaves-it-at-its-old-name`, fixed in `4989e26d95`,
 /// closed by that commit).
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_a_name_taken_from_the_workspace_is_a_new_object() {
     const TEST: &str = "a_name_taken_from_the_workspace_is_a_new_object";
     /// The probe calls, in order: (subcommand, key, path relative to `rd`,
@@ -13863,6 +13963,7 @@ fn e2e_windows_sandbox_a_name_taken_from_the_workspace_is_a_new_object() {
 /// (issue `2026-10-06-listing-a-missing-workspace-directory-reports-file-not-found-not-path-not-found`, fixed in `9d939c3f7f`,
 /// closed by this test's commit).
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_a_missing_path_is_told_from_a_missing_name() {
     const TEST: &str = "a_missing_path_is_told_from_a_missing_name";
     /// The steps that shape the tree before the probes: (subcommand, key,
@@ -14112,6 +14213,7 @@ fn e2e_windows_sandbox_a_missing_path_is_told_from_a_missing_name() {
 /// test (`temp_root_off_drive`); on a single-drive machine the test records a
 /// skip.
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_roots_on_two_drives_run_like_one() {
     const TEST: &str = "roots_on_two_drives_run_like_one";
     let Some(control_path) = resolve_agentharborfs_control_path() else {
@@ -14469,6 +14571,7 @@ fn host_cmd_echo_into(cmd_exe: &std::path::Path, file: &std::path::Path) -> Opti
 /// unchanged; `TRUNCATE_EXISTING` worked; the read-only directory denied
 /// every replacement and the workspace replaced its files.
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_replacing_a_file_behaves_as_on_the_host() {
     const TEST: &str = "replacing_a_file_behaves_as_on_the_host";
     let Some(control_path) = resolve_agentharborfs_control_path() else {
@@ -14740,6 +14843,7 @@ fn open_case_file(how: &str, state: &str) -> String {
 /// an existing file (`CREATE_NEW`, `FILE_CREATE`) succeeded (0,
 /// `FILE_CREATED`): the WinFsp adapter's `Create` opened it truncated.
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_an_open_reports_what_it_did_as_on_the_host() {
     const TEST: &str = "an_open_reports_what_it_did_as_on_the_host";
     let Some(control_path) = resolve_agentharborfs_control_path() else {
@@ -14935,6 +15039,7 @@ const CRT_OPEN_ENTRIES: [&str; 8] = [
 /// (issue `2026-10-06-a-workspace-file-opened-through-msvcrt-reports-its-backstore-copys-identity`, fixed in `02611dea4f`,
 /// closed by that commit).
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_a_crt_open_is_the_open_it_makes_on_the_host() {
     const TEST: &str = "a_crt_open_is_the_open_it_makes_on_the_host";
     let Some(control_path) = resolve_agentharborfs_control_path() else {
@@ -15161,6 +15266,7 @@ fn crt_known_gap(rest: &str) -> Option<&'static str> {
 /// (issue `2026-10-07-a-workspace-file-created-through-createfile2-loses-its-attributes`, fixed in `a484de5629`,
 /// closed by that commit).
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_a_createfile2_open_does_what_its_parameters_ask() {
     const TEST: &str = "a_createfile2_open_does_what_its_parameters_ask";
     let Some(control_path) = resolve_agentharborfs_control_path() else {
@@ -15521,6 +15627,7 @@ fn unchanged_class_answer<'a>(
 /// issue `2026-10-05-sandboxed-files-report-synthetic-attributes`, fixed in `9c0e2bd2d1`,
 /// closed by this test's commit.
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_files_report_and_keep_their_attributes() {
     const TEST: &str = "files_report_and_keep_their_attributes";
     let Some(control_path) = resolve_agentharborfs_control_path() else {
@@ -15732,6 +15839,7 @@ fn overlay_cache_open_matrix(key: &str, dir: &str) -> Vec<String> {
 /// (issue `2026-10-06-an-exclusive-create-in-an-overlay-cache-is-opened-as-open-existing`, fixed in `5ccc30eed1`).
 /// Both issues are closed by this test's commit.
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_an_overlay_cache_open_behaves_as_on_the_host() {
     const TEST: &str = "an_overlay_cache_open_behaves_as_on_the_host";
     let Some(control_path) = resolve_agentharborfs_control_path() else {
@@ -16175,6 +16283,7 @@ fn nameless_difference(host_pre: &str, host_post: &str, pre: &str, post: &str) -
 /// `issues/2026-10-13-a-handle-whose-carve-out-object-lost-its-name-fails-the-stat-classes.md`,
 /// closed by that commit).
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_a_query_by_name_reports_what_the_host_does() {
     const TEST: &str = "a_query_by_name_reports_what_the_host_does";
     let Some(control_path) = resolve_agentharborfs_control_path() else {
@@ -16853,6 +16962,7 @@ fn step_relations(
 /// the directories above it again (`std::fs::create_dir_all`), which on NTFS
 /// moved their last-access time (`deep`'s).
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_a_directory_is_listed_when_read_not_when_opened() {
     const TEST: &str = "a_directory_is_listed_when_read_not_when_opened";
     let Some(control_path) = resolve_agentharborfs_control_path() else {
@@ -17236,6 +17346,7 @@ fn workspace_entries(
 /// (issue `2026-10-07-a-rename-that-may-not-replace-replaces-an-existing-workspace-object`, fixed in `aab5cb9cc3`,
 /// closed by this test's commit).
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_a_rename_replaces_only_as_on_the_host() {
     rename_matrix_against_the_host("a_rename_replaces_only_as_on_the_host", false);
 }
@@ -17245,6 +17356,7 @@ fn e2e_windows_sandbox_a_rename_replaces_only_as_on_the_host() {
 /// moves between the workspace and each (`XWC`, `XCW`, `XWR`, `XRW`); a test
 /// of its own so that each stays within the suite's per-test budget.
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_a_rename_outside_the_workspace_replaces_only_as_on_the_host() {
     rename_matrix_against_the_host(
         "a_rename_outside_the_workspace_replaces_only_as_on_the_host",
@@ -17921,6 +18033,7 @@ fn dots_violations(
 /// `issues/2026-10-08-an-empty-directory-outside-the-workspace-lists-as-not-found.md`,
 /// closed by that commit).
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_listings_report_what_an_open_reports() {
     const TEST: &str = "listings_report_what_an_open_reports";
     let Some(control_path) = resolve_agentharborfs_control_path() else {
@@ -18200,6 +18313,7 @@ fn host_dir_record(dir: &std::path::Path) -> HostDirRecord {
 /// see for the session's whole life, and every session moved the root's
 /// `LastWriteTime` and `ChangeTime`.
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_windows_sandbox_session_leaves_the_host_workspace_root_untouched() {
     const TEST: &str = "session_leaves_the_host_workspace_root_untouched";
     let Some(control_path) = resolve_agentharborfs_control_path() else {

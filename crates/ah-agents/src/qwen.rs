@@ -458,6 +458,7 @@ mod tests {
             unrestricted: true,
             web_search: false,
             snapshot_cmd: None,
+            activity_cmd: None,
             model: Some("gpt-4o".to_string()),
             acp_binary: None,
             acp_stdio_command: None,
@@ -476,6 +477,7 @@ mod tests {
             passthrough_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
+            allowed_tools: None,
         }
     }
 

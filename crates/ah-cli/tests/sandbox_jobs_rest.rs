@@ -307,19 +307,10 @@ impl Drop for Harness {
 /// socket in dev mode). The machine-wide socket is refused: its daemon would
 /// snapshot the host's datasets, `/home` among them.
 fn isolated_snapshots_socket() -> String {
-    let socket = std::env::var("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            ah_domain_types::get_default_socket_path().to_string_lossy().into_owned()
-        });
-    assert!(
-        !socket.starts_with("/run/agentharborfsd"),
-        "refusing to run: the snapshot daemon socket {socket} is the machine-wide one; run in \
-         the development environment (AH_DEV_MODE=1) or set AH_FS_SNAPSHOTS_DAEMON_SOCKET to \
-         this checkout's daemon"
-    );
-    socket
+    ah_domain_types::test_harness::isolated_snapshots_socket()
+        .unwrap_or_else(|refusal| panic!("{refusal}"))
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// The host's `ah_snapshot_branch` ZFS snapshots, or `None` without `zfs`.

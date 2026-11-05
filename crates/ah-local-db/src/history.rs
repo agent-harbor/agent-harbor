@@ -40,9 +40,13 @@
 //! and every caller stay as they are.
 
 mod adapter_store;
+pub mod fts_store;
+pub mod ingest_spool;
+pub mod migration;
 pub mod query;
 
 pub use adapter_store::MAX_MESSAGES_PER_CONVERSATION;
+pub use fts_store::Fts5HistoryStore;
 
 /// The conversation model (`ah_domain_types::conversation`), re-exported so
 /// crates that depend on this one and not on `ah-domain-types` (`ah-bot-manager`,

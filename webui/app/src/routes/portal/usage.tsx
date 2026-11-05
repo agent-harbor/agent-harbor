@@ -31,6 +31,7 @@ import { EnhancedUsagePage } from '@agent-harbor/platform-contract/usage';
 import { PortalUsageChart } from '~/components/portal';
 import { apiClient } from '~/lib/api';
 import { usePlatform } from '~/contexts/PlatformContext';
+import { HostedOnlyRoute } from '~/components/platform/HostedOnlyRoute';
 
 /** Local/OSS core usage view: quota progress bars + stat cards. */
 function CoreUsageView() {
@@ -73,11 +74,13 @@ export default function PortalUsagePage() {
   const { capabilities } = usePlatform();
 
   return (
-    <>
-      <Title>Usage - Agent Harbor Portal</Title>
-      <Show when={capabilities().billing === true} fallback={<CoreUsageView />}>
-        <EnhancedUsageContent />
-      </Show>
-    </>
+    <HostedOnlyRoute areaLabel="Usage statistics">
+      <>
+        <Title>Usage - Agent Harbor Portal</Title>
+        <Show when={capabilities().billing === true} fallback={<CoreUsageView />}>
+          <EnhancedUsageContent />
+        </Show>
+      </>
+    </HostedOnlyRoute>
   );
 }

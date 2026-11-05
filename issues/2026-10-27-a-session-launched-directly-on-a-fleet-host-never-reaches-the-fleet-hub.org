@@ -2,10 +2,11 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: in_progress
   :recorded: 2026-10-27
   :observed_in: agent-harbor, a fleet host running a release build with a healthy per-user daemon, enrolled in the fleet hub; queried from a Mac signed in to the same hub
   :area: crates/ah-server/src/uploader.rs, crates/ah-server/src/recorder.rs (RecordingAggregator), crates/ah-cli/src/daemon/runtime.rs (resolve_daemon_remote_server, uploader wiring), crates/ah-rest-server/src/handlers/recording.rs (require_recording_session), crates/ah-rest-server/src/recording_upload_auth.rs, crates/ah-rest-server/src/handlers/sessions.rs (list_sessions), specs/Auto-Daemonization.md (Remote-mode integration), specs/Self-Hosted-Fleet.md §3.8
+  :milestone: milestones/2026-10-13-Self-Hosted-Fleet.milestones.org M20
   :END:
 
 * Observed
@@ -78,12 +79,6 @@
   is opt-out per launch and whether the launch's working directory and
   prompt are disclosed to the hub.
 
-* Workaround
-
-  Start the work through the hub (=ah task= or =ah agent start= with
-  =--server <hub>= and the host as executor), or attach on the fleet host
-  itself (=ah session attach <id>= over SSH).
-
 * Evidence
 
   - specs/Auto-Daemonization.md:508 and :818 (the promised upstream re-emit).
@@ -97,3 +92,40 @@
     (placement check).
   - crates/ah-rest-server/src/handlers/sessions.rs =list_sessions= (store plus
     local recordings only).
+
+* Related
+
+  - milestones/2026-10-13-Self-Hosted-Fleet.milestones.org M20 (the fix).
+  - specs/Auto-Daemonization.md § Authoritative Requirements (AD-AREQ1 to
+    AD-AREQ5), § Daemon as local proxy and fleet connection broker (items 1,
+    5 and 6) and § AHR streaming upstream.
+  - specs/REST-Service/API.md =PUT /api/v1/sessions/{id}/direct=,
+    =GET /api/v1/daemon-channel=, =POST /api/v1/daemon-channel/{requestId}=.
+
+* Workaround
+
+  Start the work through the hub (=ah task= or =ah agent start= with
+  =--server <hub>= and the host as executor), or attach on the fleet host
+  itself (=ah session attach <id>= over SSH).
+
+* Resolution (in progress)
+
+  Decided by the operator (2026-10-27): a federated model in which the local
+  daemon holds one connection per upstream server, need not be live, and
+  handles disconnects gracefully — AD-AREQ1 to AD-AREQ5 of
+  specs/Auto-Daemonization.md. Implemented under Self-Hosted-Fleet M20:
+
+  - the daemon registers every session that reports to it with each enabled
+    =[servers.<name>]= entry (=PUT /api/v1/sessions/{id}/direct=, naming its
+    device id), uploads its =events.ahr= from the server's last acknowledged
+    record over the pool connection, and finalizes it; what is owed is
+    persisted beside the recording, so outages and daemon restarts lose
+    nothing. No =ah login= is needed: the catalog entry's API key file is the
+    credential (Self-Hosted-Fleet.md §3.5).
+  - an unknown-session answer re-registers the session (bounded); other
+    refusals end that session's upload.
+  - the hub serves list, show and logs from what was uploaded, and attach and
+    diff over the daemon's reverse stream (=GET /api/v1/daemon-channel=).
+  - the two open questions: the hub learns the agent, the times, the status
+    and the events only (no working directory, no prompt); a per-launch
+    opt-out stays open (no flag added).

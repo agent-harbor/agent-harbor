@@ -1,0 +1,52 @@
+---
+source: crates/ah-tui/tests/account_limits_page.rs
+expression: text
+---
+┌ Account limits ────────────────────────────────────────────────────┐
+│Fleet view from hub hub-al43 · live        Sort: 5h underutilization│
+│  Account       5h limit       Weekly         Resets in Resets      │
+│▶ claude:v11    reset at 11:50 -              5h -      —           │
+│                                              wk -                  │
+│  claude:v01    █▎░│░░ under   ██▍│░░ under   5h 2h30m  —           │
+│                ok             ok             wk 3d                 │
+│  claude:stale  ▊│░░░░ under   -              5h 4h     —           │
+│                ok                            wk -                  │
+│  claude:v05    █▊░│░░ under   -              5h 2h30m  —           │
+│                ok                            wk -                  │
+│  claude:v13    █▊░│░░ under   -              5h 2h30m  —           │
+│                ok                            wk -                  │
+│  claude:v12    ████▎│ under   -              5h -      —           │
+│                ok                            wk -                  │
+│  codex:banked  █▊│░░░ under   ████│░ under   5h 3h     3 banked    │
+│                ok             ok             wk 1d6h               │
+│  claude:v00    ███│░░ under   -              5h 2h30m  —           │
+│                ok                            wk -                  │
+│  claude:v04    │░░░░░ over    -              5h 5h     —           │
+│                limit ~1h40m                  wk -                  │
+│  claude:v02    █│███▍ over    -              5h 4h     —           │
+│                limit ~6m                     wk -                  │
+│  claude:v03    │████▊ over    -              5h 5h     —           │
+│                limit ~1m                     wk -                  │
+│  claude:fresh  —              —              —         —           │
+│                                                                    │
+│  claude:v08    -              █▊░░│░ under   5h -      —           │
+│                               ok             wk 2d                 │
+│  claude:v09    ██▍░░░         -              5h -      —           │
+│                                              wk -                  │
+│  claude:v10    -              -              5h -      —           │
+│                                              wk -                  │
+│  opencode:kimi -              -              -         -           │
+│                                                                    │
+│  opencode:mm   ░░░│░░ ?       -              5h 2h     -           │
+│                                              wk -                  │
+│  claude:v07    ▋░░░│░ under   ████│█ full    5h 1h     —           │
+│                ok             limited        wk 2d                 │
+│  claude:v06    ████│█ full    -              5h 1h     —           │
+│                limited                       wk -                  │
+│                                                                    │
+│                                                                    │
+│                                                                    │
+│                                                                    │
+│                                                                    │
+│↑↓ j/k move · Enter details · s sort · Esc back                     │
+└────────────────────────────────────────────────────────────────────┘

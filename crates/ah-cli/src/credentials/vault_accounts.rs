@@ -354,11 +354,50 @@ pub async fn publish(
             credential_file_path(config, &account.name, &account.agent, account.encrypted)
                 .is_ok_and(|path| path.is_file());
         if !present {
+            // Q76: a credential the vault records as held here whose secret
+            // is gone is reported `secret_missing` to every device; it is
+            // never reassigned. An interrupted handover or intake explains a
+            // missing key file, and its journal's recovery decides.
+            if !key_file_present(config, &account) && !journaled(config, &account).await {
+                if let Some(label) = report_missing_secret(vault, &mut snapshot, &device, &account)?
+                {
+                    report.warnings.push(format!(
+                        "{}: credential {label} is held by this device, but its secret is \
+                         missing; it is reported `{SECRET_MISSING}` and not served. A handover \
+                         addressed here is taken by the next pull; otherwise sign in again \
+                         (`ah credentials reauth`, or `remove` and `add`)",
+                        label_of(&account.name, account.agent)
+                    ));
+                }
+            }
             continue;
         }
         let Ok(payload) = read_account_credentials(config, &account, passphrase).await else {
             continue;
         };
+        // Q76, "held by this device, present, but no holder record" (a
+        // restored backup of the registry): the custodian's holder record
+        // of a credential the vault records as held and served here is
+        // rewritten from the entry, so the proxy serves and refreshes it.
+        let mut account = account;
+        let mut held_here = held_here;
+        if device.custodian && account.holder.is_none() {
+            if let Some(holder) =
+                holder_record_to_restore(&snapshot, &account, &payload, &device.id)
+            {
+                registry.accounts[index].holder = Some(holder.clone());
+                account.holder = Some(holder);
+                held_here = true;
+                changed_registry = true;
+                report.warnings.push(format!(
+                    "{}: the vault records this device as the holder of the login, but the \
+                     registry had no holder record (a restored backup?); it is rewritten from \
+                     the vault entry. The token's refresh history cannot be checked: a stale \
+                     copy shows `needs_login` at its first refresh",
+                    label_of(&account.name, account.agent)
+                ));
+            }
+        }
         let single_holder = held_here
             || ah_credentials::held::is_single_holder_login(
                 account.agent,
@@ -501,6 +540,182 @@ fn credential_recording<'a>(
     credentials.iter().find(|credential| {
         !credential.is_held_by(device) && records_hash(snapshot, credential, sha)
     })
+}
+
+/// The holder record to restore for `account`'s login `payload` on the
+/// custodian `device` whose registry lost it (Q76, "held by this device,
+/// present, but no holder record"): the custody fields of the active
+/// credential of the account the vault records as held here and served by
+/// the proxy, when the login is that credential (its id is the one this
+/// device records, or, with no record left, its refresh token is one the
+/// credential records). `None` otherwise.
+fn holder_record_to_restore(
+    snapshot: &VaultSnapshot,
+    account: &Account,
+    payload: &serde_json::Value,
+    device: &str,
+) -> Option<HolderRecord> {
+    let entry = snapshot
+        .account(&account.name, account.agent)
+        .filter(|entry| entry.entry.is_some())?;
+    let sha = custody::refresh_token_sha256(account.agent, payload).unwrap_or_default();
+    let local_ids: BTreeSet<&str> = account
+        .credentials
+        .iter()
+        .filter(|credential| credential.key_path.is_some() && !credential.id.is_empty())
+        .map(|credential| credential.id.as_str())
+        .collect();
+    snapshot
+        .credentials_of(entry)
+        .into_iter()
+        .filter(|credential| {
+            credential.is_non_reusable()
+                && credential.is_held_by(device)
+                && snapshot.effective_state_of(credential) == EntryState::Active
+                && credential.holder.as_ref().is_some_and(|holder| {
+                    holder.serves_or_default() == HolderServes::LlmProxy
+                        && holder.custody.unwrap_or(HolderCustody::Held) == HolderCustody::Held
+                })
+        })
+        .find(|credential| {
+            local_ids.contains(credential.credential.id.as_str())
+                || (local_ids.is_empty() && records_hash(snapshot, credential, &sha))
+        })
+        .and_then(|credential| credential.holder.as_ref().map(HolderRecord::custody_only))
+}
+
+/// Record that the credential `name` of `agent` keeps on this device (at its
+/// key path) is now the new sign-in `payload` (`ah credentials reauth`, or a
+/// `mint` of the credential held here): same id and label, a new
+/// `family_sha256` and `minted_at`, and its identity as the new token's
+/// claims give it (`specs/Vault-Account-Credentials-Operations.md` § Minting
+/// a credential in an existing account, "Re-authentication"). The next
+/// publish records it in the credential entry; an identity that differs from
+/// the account's is then listed `account_identity_mismatch`, and the proxy
+/// does not serve it. Nothing happens for a login the vault does not record
+/// as a credential yet (its first publish records the new family).
+pub async fn record_new_family_here(
+    config: &CredentialsConfig,
+    name: &str,
+    agent: AgentSoftware,
+    payload: &serde_json::Value,
+) -> Result<()> {
+    let Some(family) = custody::refresh_token_sha256(agent, payload).filter(|sha| !sha.is_empty())
+    else {
+        return Ok(());
+    };
+    let identity = model::identity_of(agent, payload);
+    let mut registry = load_registry(config).await.context("load the credential registry")?;
+    let this_device = this_host_device_id(config);
+    let Some(account) = registry
+        .accounts
+        .iter_mut()
+        .find(|account| account.name == name && account.agent == agent)
+    else {
+        return Ok(());
+    };
+    let key_path = legacy_key_path(account);
+    let Some(credential) = account.credentials.iter_mut().find(|credential| {
+        credential.key_path.as_deref() == Some(key_path.as_str())
+            && !credential.id.is_empty()
+            && (credential.holder.is_none() || credential.is_held_by(this_device.as_deref()))
+    }) else {
+        return Ok(());
+    };
+    if credential.family_sha256 == family {
+        return Ok(());
+    }
+    credential.family_sha256 = family;
+    credential.minted_at = Some(Utc::now());
+    if identity.source == IdentitySource::Claims {
+        credential.provider_account_sha256 = identity.provider_account_sha256;
+    }
+    save_registry(config, &registry).await.context("save the credential registry")
+}
+
+/// What the vault's account of a login's name says about the login this
+/// device stores under that name, for the push side of custody
+/// ([`login_verdict`]; Q76 per credential, Q84, VAR-AREQ2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginVerdict {
+    /// The vault has no account entry of the two-level model under the name
+    /// (none, an older release's sealed copy or holder tombstone): the rules
+    /// from before this model apply.
+    NotRecorded,
+    /// A copy of a credential another device holds: its refresh-token hash
+    /// is one the account records. The publish retires it; it is never
+    /// handed over.
+    CopyOf {
+        /// The holder of the credential it copies.
+        holder: HolderRecord,
+    },
+    /// This device's own credential of the account: recorded as held here,
+    /// or a sign-in of the account's claimed identity whose refresh token
+    /// the account does not record (the publish records it as a further
+    /// credential). It stays on this device.
+    Own {
+        /// Whether `target` (the custodian a handover would go to) holds an
+        /// active credential of the account: the custodian then keeps its
+        /// own and this one is not handed over.
+        target_holds: bool,
+    },
+    /// Neither: the publish decides (`account_name_taken`,
+    /// `identity_assertion_required`).
+    Undecided,
+}
+
+/// What the vault (`snapshot`, this device's view) says about `payload`, the
+/// login `account` stores here, when this device is `device` and a handover
+/// would go to `target`.
+pub fn login_verdict(
+    snapshot: &VaultSnapshot,
+    account: &Account,
+    payload: &serde_json::Value,
+    device: &str,
+    target: Option<&str>,
+) -> LoginVerdict {
+    let Some(entry) = snapshot
+        .account(&account.name, account.agent)
+        .filter(|entry| entry.entry.is_some() && entry.lifecycle_state() == EntryState::Active)
+    else {
+        return LoginVerdict::NotRecorded;
+    };
+    let credentials: Vec<CredentialEntry> = snapshot
+        .credentials_of(entry)
+        .into_iter()
+        .filter(|credential| snapshot.effective_state_of(credential) == EntryState::Active)
+        .cloned()
+        .collect();
+    let target_holds = target
+        .is_some_and(|target| credentials.iter().any(|credential| credential.is_held_by(target)));
+    let local_ids: BTreeSet<&str> = account
+        .credentials
+        .iter()
+        .filter(|credential| credential.key_path.is_some() && !credential.id.is_empty())
+        .map(|credential| credential.id.as_str())
+        .collect();
+    if credentials.iter().any(|credential| {
+        credential.is_held_by(device) && local_ids.contains(credential.credential.id.as_str())
+    }) {
+        return LoginVerdict::Own { target_holds };
+    }
+    let sha = custody::refresh_token_sha256(account.agent, payload).unwrap_or_default();
+    if let Some(copied) = credential_recording(snapshot, &credentials, &sha, device) {
+        if let Some(holder) = copied.holder.clone() {
+            return LoginVerdict::CopyOf { holder };
+        }
+    }
+    let identity = model::identity_of(account.agent, payload);
+    let same = entry
+        .entry
+        .as_ref()
+        .and_then(|meta| meta.identity.as_ref())
+        .is_some_and(|recorded| identity.same_claimed_account(recorded));
+    if same {
+        LoginVerdict::Own { target_holds }
+    } else {
+        LoginVerdict::Undecided
+    }
 }
 
 /// The answer to a terminal prompt.
@@ -875,7 +1090,14 @@ async fn publish_own_login(
             .as_ref()
             .and_then(|holder| holder.serves)
             .unwrap_or(HolderServes::Device),
-        (false, None) => HolderServes::Device,
+        // What the vault records for this device's credential stands: a
+        // re-publish never turns a credential the proxy serves into one it
+        // does not.
+        (false, None) => mine
+            .as_ref()
+            .and_then(|credential| credential.holder.as_ref())
+            .and_then(|holder| holder.serves)
+            .unwrap_or(HolderServes::Device),
     };
     // The custody the vault records for this device's credential stands (its
     // `since`, a successor's `handover_from`); a first record takes the
@@ -924,6 +1146,23 @@ async fn publish_own_login(
         (Some(recorded), _, _) => {
             let mut updated = recorded;
             updated.holder = Some(holder.clone());
+            // A re-authentication of this credential on its holder (`reauth`,
+            // or a `mint` of the credential held here) started a new token
+            // family: same id and label, the new `family_sha256`, `minted_at`
+            // and identity (Q85, "Re-authentication").
+            if let Some(local) = account.credentials.iter().find(|local| {
+                local.id == updated.credential.id
+                    && !local.family_sha256.is_empty()
+                    && local.family_sha256 != updated.credential.family_sha256
+                    && local.minted_at.is_some_and(|at| at > updated.credential.minted_at)
+            }) {
+                updated.credential.family_sha256 = local.family_sha256.clone();
+                updated.credential.minted_at = local.minted_at.unwrap_or(now);
+                if !local.provider_account_sha256.is_empty() {
+                    updated.credential.provider_account_sha256 =
+                        local.provider_account_sha256.clone();
+                }
+            }
             updated
         }
         (None, Some(contested), _) => {
@@ -1095,7 +1334,7 @@ async fn publish_own_login(
             device,
             &vault_account,
             account,
-            payload,
+            Some(payload),
             &credential,
             &refresh_sha,
         )?;
@@ -1324,6 +1563,62 @@ fn seal_account_entry(
     Ok(())
 }
 
+/// The state a holder reports for a credential the vault records as held by
+/// it whose secret is not on it (Q76): not served, listed `secret missing`
+/// on every device, never reassigned automatically.
+pub const SECRET_MISSING: &str = "secret_missing";
+
+/// Seal `secret_missing` in the status object of each active non-reusable
+/// credential of `account`'s vault account that this device holds (`account`
+/// has no key file here). Returns the label of the first one reported, or
+/// `None` when the vault records no such credential.
+fn report_missing_secret(
+    vault: &mut Vault,
+    snapshot: &mut VaultSnapshot,
+    device: &ThisDevice,
+    account: &Account,
+) -> Result<Option<String>> {
+    let vault_name = snapshot
+        .account(&account.name, account.agent)
+        .and_then(|entry| entry.entry.as_ref())
+        .and_then(|meta| meta.merged_into.clone())
+        .unwrap_or_else(|| account.name.clone());
+    let Some(entry) = snapshot.account(&vault_name, account.agent).cloned() else {
+        return Ok(None);
+    };
+    let held: Vec<CredentialEntry> = snapshot
+        .credentials_of(&entry)
+        .into_iter()
+        .filter(|credential| {
+            credential.is_non_reusable()
+                && credential.is_held_by(&device.id)
+                && credential
+                    .holder
+                    .as_ref()
+                    .is_none_or(|holder| holder.custody != Some(HolderCustody::HandoverPending))
+                && snapshot.effective_state_of(credential) == EntryState::Active
+        })
+        .cloned()
+        .collect();
+    let mut vault_account = account.clone();
+    vault_account.name = vault_name;
+    let mut first = None;
+    for credential in &held {
+        write_status(
+            vault,
+            snapshot,
+            device,
+            &vault_account,
+            account,
+            None,
+            credential,
+            "",
+        )?;
+        first.get_or_insert_with(|| credential.credential.label.clone());
+    }
+    Ok(first)
+}
+
 /// The refresh state a holder reports for `account` (Q70's states).
 fn holder_state_of(account: &Account, held_here: bool) -> (String, String) {
     if held_here {
@@ -1357,7 +1652,7 @@ fn write_status(
     device: &ThisDevice,
     vault_account: &Account,
     account: &Account,
-    payload: &serde_json::Value,
+    payload: Option<&serde_json::Value>,
     credential: &CredentialEntry,
     refresh_sha: &str,
 ) -> Result<bool> {
@@ -1365,7 +1660,10 @@ fn write_status(
         return Ok(false);
     };
     let held_here = held::is_held_by(account, Some(&device.id));
-    let (state, reason) = holder_state_of(account, held_here);
+    let (state, reason) = match payload {
+        Some(_) => holder_state_of(account, held_here),
+        None => (SECRET_MISSING.to_string(), String::new()),
+    };
     let id = model::credential_status_id(
         &vault_account.name,
         vault_account.agent,
@@ -1408,7 +1706,8 @@ fn write_status(
                 .as_ref()
                 .and_then(|holder| holder.last_refresh)
                 .filter(|_| held_here),
-            access_expires_at: held::access_expires_at(account.agent, payload),
+            access_expires_at: payload
+                .and_then(|payload| held::access_expires_at(account.agent, payload)),
         },
         plan: account.telemetry.plan_tier.clone(),
         limits: Vec::new(),
@@ -2090,14 +2389,255 @@ pub async fn run_lifecycle_command(
         if plain_removal {
             return Ok(LifecycleCommandOutcome::NotInVault);
         }
-        bail!(
-            "the vault is locked: unlock it (`ah credentials unlock`, or AH_VAULT_PASSPHRASE) and \
-             run `ah credentials {verb} {text}` again; nothing was changed"
-        );
+        // `specs/Vault-Account-Registry.md` § Retire and remove (Q73): a
+        // locked vault records the retire like a pending removal; the next
+        // unlocked push, sync or background pass applies it.
+        queue_lifecycle(config, &selector, text, state, force, json).await?;
+        return Ok(LifecycleCommandOutcome::Done);
     }
-    let outcome = lifecycle_in_vault(&mut vault, config, &selector, text, state, force, json).await;
+    let outcome = lifecycle_in_vault(
+        &mut vault, config, &selector, text, state, force, json, false,
+    )
+    .await;
     vault.lock();
     outcome
+}
+
+/// The ledger of retires (and removals of one credential) asked while the
+/// vault was locked, in the credentials directory.
+const PENDING_LIFECYCLE_FILE: &str = "pending-lifecycle.json";
+
+/// One `retire` or `remove <account>/<credential>` asked while the vault was
+/// locked (`specs/Vault-Account-Registry.md` § Retire and remove: "A locked
+/// vault records the retire like a pending removal"). Its confirmation was
+/// asked when it was recorded, from this device's view of the vault.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct PendingLifecycle {
+    /// The selector as given (`<agent>:<name>[/<credential>]`).
+    selector: String,
+    /// `retired` or `removed`.
+    state: EntryState,
+    /// When it was asked.
+    requested_at: chrono::DateTime<Utc>,
+}
+
+fn pending_lifecycle_path(config: &CredentialsConfig) -> Result<std::path::PathBuf> {
+    Ok(config
+        .storage_dir()
+        .context("resolve the credentials directory")?
+        .join(PENDING_LIFECYCLE_FILE))
+}
+
+fn read_pending_lifecycle(config: &CredentialsConfig) -> Result<Vec<PendingLifecycle>> {
+    let path = pending_lifecycle_path(config)?;
+    match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .with_context(|| format!("{} does not parse", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+async fn write_pending_lifecycle(
+    config: &CredentialsConfig,
+    pending: &[PendingLifecycle],
+) -> Result<()> {
+    let path = pending_lifecycle_path(config)?;
+    if pending.is_empty() {
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error).with_context(|| format!("remove {}", path.display())),
+        }
+    }
+    ah_credentials::storage::atomic_write_private_file(&path, &serde_json::to_vec_pretty(pending)?)
+        .await
+        .with_context(|| format!("write {}", path.display()))
+}
+
+/// Record `retire` (or `remove` of one credential) of `selector` while the
+/// vault is locked. What it would destroy is read from this device's view of
+/// the vault (the registry), so Q73's confirmation is asked now, naming each
+/// holder on another device; without a terminal it is refused unless
+/// `force`. A selector the view does not list is refused.
+async fn queue_lifecycle(
+    config: &CredentialsConfig,
+    selector: &model::Selector,
+    text: &str,
+    state: EntryState,
+    force: bool,
+    json: bool,
+) -> Result<()> {
+    use std::io::Write as _;
+    let verb = if state == EntryState::Retired {
+        "retire"
+    } else {
+        "remove"
+    };
+    let this_device = this_host_device_id(config);
+    let registry = load_registry(config).await.context("load the credential registry")?;
+    let matching: Vec<&Account> = registry
+        .accounts
+        .iter()
+        .filter(|account| {
+            account.vault.as_ref().is_some_and(|view| view.in_vault)
+                && selector.agent.is_none_or(|agent| agent == account.agent)
+                && (account.name == selector.account || account.has_alias(&selector.account))
+        })
+        .collect();
+    let chosen: Vec<&LocalCredential> = matching
+        .iter()
+        .flat_map(|account| account.credentials.iter())
+        .filter(|credential| match &selector.credential {
+            None => true,
+            Some(wanted) => credential.label == *wanted || credential.id == *wanted,
+        })
+        .collect();
+    if matching.is_empty() || (selector.is_credential() && chosen.is_empty()) {
+        bail!(
+            "the vault is locked, and this device's view of it lists nothing that `{text}` names \
+             (`ah credentials list`; unlock the vault and `ah credentials pull` first when another \
+             device recorded it); nothing was changed"
+        );
+    }
+    let holders: BTreeSet<String> = chosen
+        .iter()
+        .filter(|credential| {
+            credential.kind == CredentialReuse::NonReusable
+                && credential.state == EntryState::Active
+        })
+        .filter_map(|credential| credential.holder.as_ref())
+        .filter(|holder| Some(holder.device.as_str()) != this_device.as_deref())
+        .map(holder_name)
+        .collect();
+    if !holders.is_empty() && !force {
+        let names = holders.iter().cloned().collect::<Vec<_>>().join(", ");
+        match confirm_on_terminal(
+            &format!(
+                "`{text}`: the login is held by {names}. The vault is locked, so the {verb} is \
+                 recorded here and applied by the next unlocked push, sync or background sync; \
+                 it then deletes the login there at its next sync, and it cannot be restored \
+                 without a new sign-in."
+            ),
+            &format!(
+                "{} {text}?",
+                if state == EntryState::Retired {
+                    "Retire"
+                } else {
+                    "Remove"
+                }
+            ),
+        )? {
+            Confirmation::Yes => {}
+            Confirmation::Declined => bail!("declined; nothing was changed"),
+            Confirmation::NoTerminal => bail!(
+                "`ah credentials {verb} {text}` destroys a login held by {names}, which needs a \
+                 confirmation on a terminal; pass --force to {verb} it without one (nothing was \
+                 changed)"
+            ),
+        }
+    }
+    let mut pending = read_pending_lifecycle(config)?;
+    pending.retain(|queued| !(queued.selector == text && queued.state == state));
+    pending.push(PendingLifecycle {
+        selector: text.to_string(),
+        state,
+        requested_at: Utc::now(),
+    });
+    write_pending_lifecycle(config, &pending).await?;
+    let mut out = std::io::stdout().lock();
+    if json {
+        writeln!(
+            out,
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "action": "pending",
+                "selector": text,
+                "state": state,
+                "holders": holders,
+            }))?
+        )?;
+    } else {
+        writeln!(
+            out,
+            "The vault is locked: `{verb} {text}` is recorded on this device and applied by the \
+             next unlocked `ah credentials push`, `sync` or background sync."
+        )?;
+    }
+    Ok(())
+}
+
+/// Apply the retires and removals of one credential recorded while the vault
+/// was locked ([`queue_lifecycle`]), with `vault` unlocked. Each was
+/// confirmed when it was recorded. One whose selector no longer names
+/// anything is dropped; one that fails stays queued. Returns the lines for
+/// the report.
+pub async fn apply_pending_lifecycle(
+    vault: &mut Vault,
+    config: &CredentialsConfig,
+) -> Result<Vec<String>> {
+    let pending = read_pending_lifecycle(config)?;
+    if pending.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut lines = Vec::new();
+    let mut kept = Vec::new();
+    for queued in pending {
+        let Ok(selector) = model::Selector::parse(&queued.selector) else {
+            lines.push(format!("{}: not a selector; dropped", queued.selector));
+            continue;
+        };
+        match lifecycle_in_vault(
+            vault,
+            config,
+            &selector,
+            &queued.selector,
+            queued.state,
+            true,
+            false,
+            true,
+        )
+        .await
+        {
+            Ok(_) => lines.push(format!(
+                "{}: the {} recorded while the vault was locked is applied",
+                queued.selector,
+                if queued.state == EntryState::Retired {
+                    "retire"
+                } else {
+                    "removal"
+                }
+            )),
+            // `lifecycle_in_vault`'s refusal of a selector that names
+            // nothing ("no account of the vault matches", "no credential of
+            // the vault matches"); any other failure keeps it queued.
+            Err(error) if format!("{error:#}").contains("of the vault matches `") => {
+                lines.push(format!(
+                    "{}: the {} recorded while the vault was locked names nothing now; dropped",
+                    queued.selector,
+                    if queued.state == EntryState::Retired {
+                        "retire"
+                    } else {
+                        "removal"
+                    }
+                ))
+            }
+            Err(error) => {
+                lines.push(format!(
+                    "{}: the {} recorded while the vault was locked is not applied yet: {error:#}",
+                    queued.selector,
+                    if queued.state == EntryState::Retired {
+                        "retire"
+                    } else {
+                        "removal"
+                    }
+                ));
+                kept.push(queued);
+            }
+        }
+    }
+    write_pending_lifecycle(config, &kept).await?;
+    Ok(lines)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2109,6 +2649,7 @@ async fn lifecycle_in_vault(
     state: EntryState,
     force: bool,
     json: bool,
+    quiet: bool,
 ) -> Result<LifecycleCommandOutcome> {
     use std::io::Write as _;
     let (verb, done) = if state == EntryState::Retired {
@@ -2314,6 +2855,9 @@ async fn lifecycle_in_vault(
     drop(view);
 
     let holder_names: Vec<String> = holders.iter().map(holder_name).collect();
+    if quiet {
+        return Ok(LifecycleCommandOutcome::Done);
+    }
     let mut out = std::io::stdout().lock();
     if json {
         writeln!(

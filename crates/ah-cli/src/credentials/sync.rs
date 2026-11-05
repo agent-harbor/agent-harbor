@@ -31,6 +31,7 @@ use crate::config::ConfigResult;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::credentials::adoption;
+use crate::credentials::custodian_sync;
 use crate::credentials::custody;
 use crate::credentials::sync_policy;
 use crate::credentials::vault_accounts;
@@ -76,12 +77,29 @@ impl SyncArgs {
     }
 }
 
-/// Execute `ah credentials sync`.
+/// Execute `ah credentials sync`. On the custodian (the store `serve-remote`
+/// serves) each run that changes something is recorded in the store, as the
+/// unattended sync's health (decision Q75, [`custodian_sync::record_run`]).
 pub async fn run_sync_command(
     config: &ConfigResult,
     credentials_config: &CredentialsConfig,
     args: SyncArgs,
 ) -> Result<()> {
+    let recorded =
+        custodian_sync::is_custodian(credentials_config) && !args.status && !args.dry_run;
+    let started_at = chrono::Utc::now();
+    let result = run_sync(config, credentials_config, args).await;
+    if recorded {
+        custodian_sync::record_run(credentials_config, started_at, &result).await;
+    }
+    result.map(|_| ())
+}
+
+async fn run_sync(
+    config: &ConfigResult,
+    credentials_config: &CredentialsConfig,
+    args: SyncArgs,
+) -> Result<custodian_sync::SyncRunOutcome> {
     let credentials_dir = credentials_config
         .storage_dir()
         .map_err(|e| anyhow::anyhow!("resolve credentials storage dir: {e}"))?;
@@ -123,7 +141,8 @@ pub async fn run_sync_command(
             &mut report,
             upload_only.as_ref(),
         );
-        return print_report(&report, None, &[], &withheld, &server, args.json, "status");
+        print_report(&report, None, &[], &withheld, &server, args.json, "status")?;
+        return Ok(custodian_sync::SyncRunOutcome::default());
     }
 
     // --dry-run: preview the actions in the requested direction.
@@ -135,7 +154,8 @@ pub async fn run_sync_command(
             &mut report,
             upload_only.as_ref(),
         );
-        return print_report(&report, None, &[], &withheld, &server, args.json, "dry-run");
+        print_report(&report, None, &[], &withheld, &server, args.json, "dry-run")?;
+        return Ok(custodian_sync::SyncRunOutcome::default());
     }
 
     // A real sync needs an unlocked vault on both sides of the registry bridge:
@@ -399,6 +419,27 @@ pub async fn run_sync_command(
         bridge.listed.extend(view.listed);
     }
     vault.lock();
+    // The custodian's sync also leaves the merged limits and load of its
+    // accounts for the proxy, which never opens the vault (decision Q86).
+    // A sync server that cannot be reached does not fail the vault's sync:
+    // the view keeps its last `written_at`, and the proxy sees it age.
+    let mut outcome = custodian_sync::SyncRunOutcome {
+        unlocked_with: unlocked.as_ref().map(vault_unlock::UnlockedHow::source),
+        limit_view: None,
+    };
+    if pulls && custodian_sync::is_custodian(credentials_config) {
+        outcome.limit_view = Some(
+            match custodian_sync::write_view(config, credentials_config).await {
+                Ok(state) => state.to_string(),
+                Err(error) => {
+                    bridge.warnings.push(format!(
+                        "the limit view for the LLM proxy was not updated: {error:#}"
+                    ));
+                    "sync_server_unreachable".to_string()
+                }
+            },
+        );
+    }
 
     print_report(
         &report,
@@ -417,7 +458,7 @@ pub async fn run_sync_command(
             skipped_factors.join("\n  ")
         );
     }
-    Ok(())
+    Ok(outcome)
 }
 
 /// The push side of single-holder custody (`specs/Remote-LLM-Proxy-Held-Login-Custody.md`
@@ -505,18 +546,83 @@ async fn hand_over_held_logins(
         this_device.as_deref(),
         |device| roster.contains(device),
     );
+    // What the vault records of each login's account (Q76 per credential,
+    // VAR-AREQ2): a copy of a credential another device holds is retired by
+    // this push's publish, and this device's own credential of an account
+    // the proxy also holds stays here; neither is a copy to refuse the push
+    // for, and neither is handed over.
+    let snapshot = vault_accounts::read_snapshot(vault)?;
+    let mut verdicts: BTreeMap<(String, String), vault_accounts::LoginVerdict> = BTreeMap::new();
+    if let Some(device) = this_device.as_deref() {
+        for account in &candidates {
+            if let Ok(payload) = ah_credentials::storage::read_account_credentials(
+                credentials_config,
+                account,
+                passphrase,
+            )
+            .await
+            {
+                verdicts.insert(
+                    custody::key_of(account),
+                    vault_accounts::login_verdict(
+                        &snapshot,
+                        account,
+                        &payload,
+                        device,
+                        view.handover_target.as_deref(),
+                    ),
+                );
+            }
+        }
+    }
+    let decided_by_the_vault = |account: &ah_credentials::Account| {
+        matches!(
+            verdicts.get(&custody::key_of(account)),
+            Some(
+                vault_accounts::LoginVerdict::CopyOf { .. }
+                    | vault_accounts::LoginVerdict::Own { .. }
+            )
+        )
+    };
     // An account the adoption pass refused (on the proxy store) is reported
     // there and never sealed or uploaded; it does not fail the push.
     let unreported: Vec<ah_credentials::Account> = registry
         .accounts
         .iter()
         .filter(|account| !adoption_skip.contains_key(&custody::key_of(account)))
+        .filter(|account| !decided_by_the_vault(account))
         .cloned()
         .collect();
     custody::refuse_held_copies(&unreported, &view)?;
     let Some(target) = view.handover_target.clone() else {
         return Ok((skip, Vec::new(), BTreeMap::new()));
     };
+    // A copy is never handed over; this device's own credential is not
+    // handed over to a custodian that holds a credential of the account
+    // already (each device keeps its own token family, VAR-AREQ2).
+    let candidates: Vec<ah_credentials::Account> = candidates
+        .into_iter()
+        .filter(|account| match verdicts.get(&custody::key_of(account)) {
+            Some(vault_accounts::LoginVerdict::CopyOf { .. }) => false,
+            Some(vault_accounts::LoginVerdict::Own { target_holds: true }) => {
+                if args.include_rotating {
+                    tracing::warn!(
+                        account = %custody::key_of(account).0,
+                        "not handed over: the LLM proxy host holds a credential of the account \
+                         already, and this release keeps one credential of an account per device"
+                    );
+                    eprintln!(
+                        "  note: {}: not handed over to the LLM proxy host, which holds a \
+                         credential of this account already (one credential of an account per \
+                         device in this release); this device keeps its own",
+                        vault_bridge::account_label(&account.name, &account.agent)
+                    );
+                }
+                false
+            }
+            _ => true,
+        })
+        .collect();
     let opted_in: BTreeSet<(String, String)> = candidates
         .iter()
         .filter(|account| vault_bridge::has_sealed_copy(vault, &account.name, &account.agent))
@@ -599,35 +705,7 @@ pub async fn sync_pass(
             })
         });
         report.pushed.extend(done);
-        // A handover object (sealed to its target device, not under the UMK
-        // alone) that the relay already has at this version was pulled, not
-        // written here: putting it again would meet the relay's version and
-        // open it to resolve the conflict, which only its target can. Only a
-        // handover written here, or a tombstone over one, is uploaded.
-        let has_handover = to_push.iter().any(|id| ah_vault::handover_target(id).is_some());
-        let to_push = if has_handover {
-            let relay: BTreeMap<String, i64> = client
-                .transport()
-                .list_objects()
-                .await?
-                .objects
-                .into_iter()
-                .map(|object| (object.object_id, object.version))
-                .collect();
-            let state = vault.read_sync_state()?;
-            to_push
-                .into_iter()
-                .filter(|id| {
-                    ah_vault::handover_target(id).is_none()
-                        || vault_bridge::is_tombstone_object(vault, id)
-                        || state.objects.get(id).is_none_or(|object| {
-                            relay.get(id).is_none_or(|version| *version < object.version as i64)
-                        })
-                })
-                .collect()
-        } else {
-            to_push
-        };
+        let to_push = without_stored_handovers(client, vault, to_push).await?;
         client.push_objects(vault, &to_push, &mut report).await?;
         let ids = ids
             .into_iter()
@@ -641,6 +719,42 @@ pub async fn sync_pass(
         client.pull(vault, &mut report).await?;
     }
     Ok((report, withheld))
+}
+
+/// `ids` without the handover objects the relay already stores at this
+/// device's version. A handover object is sealed to its target device, not
+/// under the UMK alone: putting it again would meet the relay's version and
+/// open it to resolve the conflict, which only its target can (the open
+/// fails). Such an object was pulled, or uploaded by an earlier run that was
+/// interrupted before it finished (Q72's crash table); only a handover
+/// written here and not stored yet, or a tombstone over one, is uploaded.
+pub(crate) async fn without_stored_handovers(
+    client: &VaultSyncClient,
+    vault: &mut Vault,
+    ids: Vec<String>,
+) -> Result<Vec<String>> {
+    if !ids.iter().any(|id| ah_vault::handover_target(id).is_some()) {
+        return Ok(ids);
+    }
+    let relay: BTreeMap<String, i64> = client
+        .transport()
+        .list_objects()
+        .await?
+        .objects
+        .into_iter()
+        .map(|object| (object.object_id, object.version))
+        .collect();
+    let state = vault.read_sync_state()?;
+    Ok(ids
+        .into_iter()
+        .filter(|id| {
+            ah_vault::handover_target(id).is_none()
+                || vault_bridge::is_tombstone_object(vault, id)
+                || state.objects.get(id).is_none_or(|object| {
+                    relay.get(id).is_none_or(|version| *version < object.version as i64)
+                })
+        })
+        .collect())
 }
 
 /// Remove from a `--dry-run` / `--status` preview the objects a real push
@@ -711,6 +825,7 @@ pub async fn run_background_pass(
     let unlocked = vault.is_unlocked();
     if unlocked {
         vault_bridge::apply_pending_removals(vault, credentials_config).await?;
+        vault_accounts::apply_pending_lifecycle(vault, credentials_config).await?;
     }
     let recovered = if unlocked {
         custody::recover_journals(vault, credentials_config, Some(client))

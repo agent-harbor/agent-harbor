@@ -1,0 +1,58 @@
+#+TITLE: The daemon's upstream server pool logs a catalog entry's address above debug level
+
+* Issue
+  :PROPERTIES:
+  :status: open (found by account-limits AL49; not in AL49's scope)
+  :recorded: 2026-11-03
+  :observed_in: agent-harbor @ f54ff3e3146 plus the AL49 working tree; a test-support =ah= built from it (=ah server start --no-access-point-loop=, the e2e harness of crates/ah-cli/tests/account_limits_hub_view.rs)
+  :area: crates/ah-server/src/server_pool.rs (the "upstream server joined the connection pool" line; parse_valid_catalog's "skipping an invalid servers catalog entry" warning)
+  :END:
+
+* Observed
+
+  A device daemon whose user configuration holds a =[servers.hub]= entry with
+  =url = "http://127.0.0.2:<port>"= (an invented loopback fixture) writes this line to its log at
+  =INFO=:
+
+  #+begin_example
+  INFO ah_server::server_pool: upstream server joined the connection pool server=hub url=http://127.0.0.2:<port>
+  #+end_example
+
+  The line is written by =crates/ah-server/src/server_pool.rs= (the =info!= after =run_connection=
+  is spawned). =redact_url= removes credentials from the URL but keeps the host. The line
+  therefore puts the entry's host name or address into every daemon log.
+
+  A second line, from a code read and not measured: =parse_valid_catalog= skips an invalid entry
+  with =warn!(server, error = %err, "skipping an invalid servers catalog entry")=, and the error
+  of =ServerEntry::validate= for a mismatched fallback quotes both addresses
+  (="fallback url '<address>' must share the scheme, port and path of url '<url>'"=).
+
+* Expected
+
+  =specs/Self-Hosted-Fleet.md= §3.10, "Identity": "The UI and logs show the catalog name, never an
+  address." The line should name the catalog entry (=server=hub=) and move the address to debug
+  level.
+
+  The account-limits paths follow this rule from AL49 (=specs/Account-Limits-Dashboard.md= § "As
+  implemented (AL49)"). The AL49 e2e test leaves this one line out of its log scan (it matches
+  the line's target and message) and cites this issue.
+
+* Evidence
+
+  The e2e test =e2e_al49_a_hub_reachable_only_through_its_fallback_is_the_hub=
+  (crates/ah-cli/tests/account_limits_hub_view.rs), run with the scan's exception removed, fails
+  on the line quoted above, written by device B's daemon. The skip warning is inferred from the
+  code of =parse_valid_catalog= and =ServerEntry::validate= at f54ff3e3146.
+
+* Suggested direction
+
+  Log the catalog name at info and warn, and the address (position or host) at debug only, in
+  both lines. =ServerEntry::validate='s message could name the offending field instead of the
+  address, so every caller of it gets a loggable error; that is a change to =ah-config-types=
+  and belongs to the §3.10 owner.
+
+* Related
+
+  - =specs/Self-Hosted-Fleet.md= §3.10, "Identity".
+  - =issues/2026-11-03-the-servers-catalog-loader-does-not-validate-fallback-urls.org=.
+  - =milestones/2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org= AL49.

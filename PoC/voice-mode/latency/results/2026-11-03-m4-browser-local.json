@@ -1,0 +1,870 @@
+{
+ "schema": "voice-poc.latency.browser.v1",
+ "kind": "functional",
+ "service": "local-test",
+ "stamp": "20261103-m4-browser-local",
+ "repeat": 3,
+ "created": "2026-11-03T14:34:57+0200",
+ "host": "m4",
+ "criterion": {
+  "audible_rms_int16": 300,
+  "audible_window_s": 0.02,
+  "microphone_label_prefix": "Fake ",
+  "silent_output_args": [
+   "--mute-audio",
+   "--disable-audio-output"
+  ],
+  "local_reply_min_correlation": 0.8,
+  "stage_tolerance_s": 0.0015
+ },
+ "threshold": {
+  "load_fraction": 0.25,
+  "memory_pressure": "normal",
+  "feed_lag_max": 0.1,
+  "server_load_fraction": 1.0,
+  "gpu_util_max": 10,
+  "max_talker_clients": 1
+ },
+ "utterances": {
+  "smalltalk": "How are you doing today?",
+  "question": "Which branch is the platform repo on?",
+  "long": "I would like you to look at the conductor in the voice mode prototype, find the place where the brain notes are scheduled, and tell me whether the grace period before a note is spoken could be made shorter without talking over the user."
+ },
+ "local_page": {
+  "play": "webaudio",
+  "silence_ms": 600,
+  "reply_delay_ms": 300,
+  "reply_text": "This is the local test page answering your question."
+ },
+ "note": "functional: the local test page replies after its own constant delays; the numbers check the backend and the bench, they are not a latency measurement",
+ "runs": [
+  {
+   "name": "20261103-m4-browser-local-local-test-smalltalk-r1",
+   "service": "local-test",
+   "utt": "smalltalk",
+   "repeat": 1,
+   "attempt": 1,
+   "rc": 0,
+   "wall": 11.73,
+   "load_before": {
+    "host": "m4",
+    "at": 1793707955.383,
+    "loadavg": [
+     117.3,
+     108.74,
+     91.6
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 64
+   },
+   "load_after": {
+    "host": "m4",
+    "at": 1793707967.094,
+    "loadavg": [
+     116.4,
+     108.83,
+     91.84
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 65
+   },
+   "ok": true,
+   "problems": [],
+   "speech_s": 1.24,
+   "stages": {
+    "mic_opened": 1793707956.407,
+    "input_onset": 1793707957.943,
+    "true_speech_end": 1793707959.183,
+    "input_last_audible": 1793707959.163,
+    "reply_first_audible": 1793707960.083,
+    "reply_last_audible": 1793707962.823
+   },
+   "from_true_end": {
+    "input_last_audible": -0.02,
+    "reply_first_audible": 0.9,
+    "reply_last_audible": 3.64
+   },
+   "reply_audible_s": 2.74,
+   "reply_match": {
+    "correlation": 0.9539772348892006,
+    "lagS": -0.01,
+    "capturedS": 2.74,
+    "referenceS": 2.74,
+    "reference": "/Users/zahary/.cache/agent-harbor/voice-poc/latency/browser/local-reply.wav"
+   },
+   "reply_sources": [
+    "webaudio"
+   ],
+   "transcript": {
+    "user": "heard 1.18 s",
+    "assistant": "This is the local test page answering your question."
+   },
+   "controls_verification": {
+    "status": "verified",
+    "source": "electron-app/src/main/browser-automation/voice/local-test-page/voice-test-page.html"
+   },
+   "evidence": {
+    "microphone_labels": [
+     "Fake Default Audio Input"
+    ],
+    "no_real_audio_device": true,
+    "audio_processes_available": true,
+    "audio_process_samples": 51,
+    "host_audio_processes": [],
+    "args": [
+     "--use-fake-ui-for-media-stream",
+     "--use-fake-device-for-media-stream",
+     "--use-file-for-fake-audio-capture=/Users/zahary/.cache/agent-harbor/voice-poc/latency/browser/runs/20261103-m4-browser-local-local-test-smalltalk-r1-a1/fed.wav%noloop",
+     "--mute-audio",
+     "--disable-audio-output",
+     "--autoplay-policy=no-user-gesture-required"
+    ],
+    "recorder": "worklet",
+    "headless": true
+   },
+   "rejected": [],
+   "accepted": true
+  },
+  {
+   "name": "20261103-m4-browser-local-local-test-smalltalk-r2",
+   "service": "local-test",
+   "utt": "smalltalk",
+   "repeat": 2,
+   "attempt": 1,
+   "rc": 0,
+   "wall": 10.01,
+   "load_before": {
+    "host": "m4",
+    "at": 1793707967.119,
+    "loadavg": [
+     116.4,
+     108.83,
+     91.84
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 65
+   },
+   "load_after": {
+    "host": "m4",
+    "at": 1793707977.138,
+    "loadavg": [
+     117.86,
+     109.4,
+     92.23
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 65
+   },
+   "ok": true,
+   "problems": [],
+   "speech_s": 1.24,
+   "stages": {
+    "mic_opened": 1793707967.735,
+    "input_onset": 1793707969.265,
+    "true_speech_end": 1793707970.505,
+    "input_last_audible": 1793707970.485,
+    "reply_first_audible": 1793707971.425,
+    "reply_last_audible": 1793707974.165
+   },
+   "from_true_end": {
+    "input_last_audible": -0.02,
+    "reply_first_audible": 0.92,
+    "reply_last_audible": 3.66
+   },
+   "reply_audible_s": 2.74,
+   "reply_match": {
+    "correlation": 0.9475038136172244,
+    "lagS": 0.01,
+    "capturedS": 2.74,
+    "referenceS": 2.74,
+    "reference": "/Users/zahary/.cache/agent-harbor/voice-poc/latency/browser/local-reply.wav"
+   },
+   "reply_sources": [
+    "webaudio"
+   ],
+   "transcript": {
+    "user": "heard 1.19 s",
+    "assistant": "This is the local test page answering your question."
+   },
+   "controls_verification": {
+    "status": "verified",
+    "source": "electron-app/src/main/browser-automation/voice/local-test-page/voice-test-page.html"
+   },
+   "evidence": {
+    "microphone_labels": [
+     "Fake Default Audio Input"
+    ],
+    "no_real_audio_device": true,
+    "audio_processes_available": true,
+    "audio_process_samples": 44,
+    "host_audio_processes": [],
+    "args": [
+     "--use-fake-ui-for-media-stream",
+     "--use-fake-device-for-media-stream",
+     "--use-file-for-fake-audio-capture=/Users/zahary/.cache/agent-harbor/voice-poc/latency/browser/runs/20261103-m4-browser-local-local-test-smalltalk-r2-a1/fed.wav%noloop",
+     "--mute-audio",
+     "--disable-audio-output",
+     "--autoplay-policy=no-user-gesture-required"
+    ],
+    "recorder": "worklet",
+    "headless": true
+   },
+   "rejected": [],
+   "accepted": true
+  },
+  {
+   "name": "20261103-m4-browser-local-local-test-smalltalk-r3",
+   "service": "local-test",
+   "utt": "smalltalk",
+   "repeat": 3,
+   "attempt": 1,
+   "rc": 0,
+   "wall": 10.48,
+   "load_before": {
+    "host": "m4",
+    "at": 1793707977.144,
+    "loadavg": [
+     117.86,
+     109.4,
+     92.23
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 65
+   },
+   "load_after": {
+    "host": "m4",
+    "at": 1793707987.618,
+    "loadavg": [
+     118.41,
+     109.79,
+     92.58
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 65
+   },
+   "ok": true,
+   "problems": [],
+   "speech_s": 1.24,
+   "stages": {
+    "mic_opened": 1793707977.725,
+    "input_onset": 1793707979.255,
+    "true_speech_end": 1793707980.495,
+    "input_last_audible": 1793707980.475,
+    "reply_first_audible": 1793707981.415,
+    "reply_last_audible": 1793707984.155
+   },
+   "from_true_end": {
+    "input_last_audible": -0.02,
+    "reply_first_audible": 0.92,
+    "reply_last_audible": 3.66
+   },
+   "reply_audible_s": 2.74,
+   "reply_match": {
+    "correlation": 0.9475038136172244,
+    "lagS": 0.01,
+    "capturedS": 2.74,
+    "referenceS": 2.74,
+    "reference": "/Users/zahary/.cache/agent-harbor/voice-poc/latency/browser/local-reply.wav"
+   },
+   "reply_sources": [
+    "webaudio"
+   ],
+   "transcript": {
+    "user": "heard 1.20 s",
+    "assistant": "This is the local test page answering your question."
+   },
+   "controls_verification": {
+    "status": "verified",
+    "source": "electron-app/src/main/browser-automation/voice/local-test-page/voice-test-page.html"
+   },
+   "evidence": {
+    "microphone_labels": [
+     "Fake Default Audio Input"
+    ],
+    "no_real_audio_device": true,
+    "audio_processes_available": true,
+    "audio_process_samples": 46,
+    "host_audio_processes": [],
+    "args": [
+     "--use-fake-ui-for-media-stream",
+     "--use-fake-device-for-media-stream",
+     "--use-file-for-fake-audio-capture=/Users/zahary/.cache/agent-harbor/voice-poc/latency/browser/runs/20261103-m4-browser-local-local-test-smalltalk-r3-a1/fed.wav%noloop",
+     "--mute-audio",
+     "--disable-audio-output",
+     "--autoplay-policy=no-user-gesture-required"
+    ],
+    "recorder": "worklet",
+    "headless": true
+   },
+   "rejected": [],
+   "accepted": true
+  },
+  {
+   "name": "20261103-m4-browser-local-local-test-question-r1",
+   "service": "local-test",
+   "utt": "question",
+   "repeat": 1,
+   "attempt": 1,
+   "rc": 0,
+   "wall": 10.95,
+   "load_before": {
+    "host": "m4",
+    "at": 1793707987.625,
+    "loadavg": [
+     118.41,
+     109.79,
+     92.58
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 65
+   },
+   "load_after": {
+    "host": "m4",
+    "at": 1793707998.572,
+    "loadavg": [
+     118.56,
+     110.11,
+     92.89
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 65
+   },
+   "ok": true,
+   "problems": [],
+   "speech_s": 2.22,
+   "stages": {
+    "mic_opened": 1793707988.207,
+    "input_onset": 1793707989.717,
+    "true_speech_end": 1793707991.937,
+    "input_last_audible": 1793707991.957,
+    "reply_first_audible": 1793707992.897,
+    "reply_last_audible": 1793707995.637
+   },
+   "from_true_end": {
+    "input_last_audible": 0.02,
+    "reply_first_audible": 0.96,
+    "reply_last_audible": 3.7
+   },
+   "reply_audible_s": 2.74,
+   "reply_match": {
+    "correlation": 0.9740218541007977,
+    "lagS": 0,
+    "capturedS": 2.74,
+    "referenceS": 2.74,
+    "reference": "/Users/zahary/.cache/agent-harbor/voice-poc/latency/browser/local-reply.wav"
+   },
+   "reply_sources": [
+    "webaudio"
+   ],
+   "transcript": {
+    "user": "heard 2.20 s",
+    "assistant": "This is the local test page answering your question."
+   },
+   "controls_verification": {
+    "status": "verified",
+    "source": "electron-app/src/main/browser-automation/voice/local-test-page/voice-test-page.html"
+   },
+   "evidence": {
+    "microphone_labels": [
+     "Fake Default Audio Input"
+    ],
+    "no_real_audio_device": true,
+    "audio_processes_available": true,
+    "audio_process_samples": 49,
+    "host_audio_processes": [],
+    "args": [
+     "--use-fake-ui-for-media-stream",
+     "--use-fake-device-for-media-stream",
+     "--use-file-for-fake-audio-capture=/Users/zahary/.cache/agent-harbor/voice-poc/latency/browser/runs/20261103-m4-browser-local-local-test-question-r1-a1/fed.wav%noloop",
+     "--mute-audio",
+     "--disable-audio-output",
+     "--autoplay-policy=no-user-gesture-required"
+    ],
+    "recorder": "worklet",
+    "headless": true
+   },
+   "rejected": [],
+   "accepted": true
+  },
+  {
+   "name": "20261103-m4-browser-local-local-test-question-r2",
+   "service": "local-test",
+   "utt": "question",
+   "repeat": 2,
+   "attempt": 1,
+   "rc": 0,
+   "wall": 13.49,
+   "load_before": {
+    "host": "m4",
+    "at": 1793707998.578,
+    "loadavg": [
+     118.56,
+     110.11,
+     92.89
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 65
+   },
+   "load_after": {
+    "host": "m4",
+    "at": 1793708012.064,
+    "loadavg": [
+     119.83,
+     110.82,
+     93.44
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 65
+   },
+   "ok": true,
+   "problems": [],
+   "speech_s": 2.22,
+   "stages": {
+    "mic_opened": 1793707999.135,
+    "input_onset": 1793708000.645,
+    "true_speech_end": 1793708002.865,
+    "input_last_audible": 1793708002.885,
+    "reply_first_audible": 1793708003.805,
+    "reply_last_audible": 1793708006.545
+   },
+   "from_true_end": {
+    "input_last_audible": 0.02,
+    "reply_first_audible": 0.94,
+    "reply_last_audible": 3.68
+   },
+   "reply_audible_s": 2.74,
+   "reply_match": {
+    "correlation": 0.9652070164082039,
+    "lagS": 0.01,
+    "capturedS": 2.74,
+    "referenceS": 2.74,
+    "reference": "/Users/zahary/.cache/agent-harbor/voice-poc/latency/browser/local-reply.wav"
+   },
+   "reply_sources": [
+    "webaudio"
+   ],
+   "transcript": {
+    "user": "heard 2.20 s",
+    "assistant": "This is the local test page answering your question."
+   },
+   "controls_verification": {
+    "status": "verified",
+    "source": "electron-app/src/main/browser-automation/voice/local-test-page/voice-test-page.html"
+   },
+   "evidence": {
+    "microphone_labels": [
+     "Fake Default Audio Input"
+    ],
+    "no_real_audio_device": true,
+    "audio_processes_available": true,
+    "audio_process_samples": 60,
+    "host_audio_processes": [],
+    "args": [
+     "--use-fake-ui-for-media-stream",
+     "--use-fake-device-for-media-stream",
+     "--use-file-for-fake-audio-capture=/Users/zahary/.cache/agent-harbor/voice-poc/latency/browser/runs/20261103-m4-browser-local-local-test-question-r2-a1/fed.wav%noloop",
+     "--mute-audio",
+     "--disable-audio-output",
+     "--autoplay-policy=no-user-gesture-required"
+    ],
+    "recorder": "worklet",
+    "headless": true
+   },
+   "rejected": [],
+   "accepted": true
+  },
+  {
+   "name": "20261103-m4-browser-local-local-test-question-r3",
+   "service": "local-test",
+   "utt": "question",
+   "repeat": 3,
+   "attempt": 1,
+   "rc": 0,
+   "wall": 15.37,
+   "load_before": {
+    "host": "m4",
+    "at": 1793708012.072,
+    "loadavg": [
+     119.83,
+     110.82,
+     93.44
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 65
+   },
+   "load_after": {
+    "host": "m4",
+    "at": 1793708027.441,
+    "loadavg": [
+     121.09,
+     111.56,
+     94.01
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 65
+   },
+   "ok": true,
+   "problems": [],
+   "speech_s": 2.22,
+   "stages": {
+    "mic_opened": 1793708012.708,
+    "input_onset": 1793708014.218,
+    "true_speech_end": 1793708016.438,
+    "input_last_audible": 1793708016.458,
+    "reply_first_audible": 1793708017.398,
+    "reply_last_audible": 1793708020.138
+   },
+   "from_true_end": {
+    "input_last_audible": 0.02,
+    "reply_first_audible": 0.96,
+    "reply_last_audible": 3.7
+   },
+   "reply_audible_s": 2.74,
+   "reply_match": {
+    "correlation": 0.9740218541007977,
+    "lagS": 0,
+    "capturedS": 2.74,
+    "referenceS": 2.74,
+    "reference": "/Users/zahary/.cache/agent-harbor/voice-poc/latency/browser/local-reply.wav"
+   },
+   "reply_sources": [
+    "webaudio"
+   ],
+   "transcript": {
+    "user": "heard 2.20 s",
+    "assistant": "This is the local test page answering your question."
+   },
+   "controls_verification": {
+    "status": "verified",
+    "source": "electron-app/src/main/browser-automation/voice/local-test-page/voice-test-page.html"
+   },
+   "evidence": {
+    "microphone_labels": [
+     "Fake Default Audio Input"
+    ],
+    "no_real_audio_device": true,
+    "audio_processes_available": true,
+    "audio_process_samples": 69,
+    "host_audio_processes": [],
+    "args": [
+     "--use-fake-ui-for-media-stream",
+     "--use-fake-device-for-media-stream",
+     "--use-file-for-fake-audio-capture=/Users/zahary/.cache/agent-harbor/voice-poc/latency/browser/runs/20261103-m4-browser-local-local-test-question-r3-a1/fed.wav%noloop",
+     "--mute-audio",
+     "--disable-audio-output",
+     "--autoplay-policy=no-user-gesture-required"
+    ],
+    "recorder": "worklet",
+    "headless": true
+   },
+   "rejected": [],
+   "accepted": true
+  },
+  {
+   "name": "20261103-m4-browser-local-local-test-long-r1",
+   "service": "local-test",
+   "utt": "long",
+   "repeat": 1,
+   "attempt": 1,
+   "rc": 0,
+   "wall": 49.46,
+   "load_before": {
+    "host": "m4",
+    "at": 1793708027.449,
+    "loadavg": [
+     121.09,
+     111.56,
+     94.01
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 65
+   },
+   "load_after": {
+    "host": "m4",
+    "at": 1793708076.907,
+    "loadavg": [
+     151.22,
+     121.17,
+     98.56
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 62
+   },
+   "ok": true,
+   "problems": [],
+   "speech_s": 11.48,
+   "stages": {
+    "mic_opened": 1793708028.07,
+    "input_onset": 1793708029.6,
+    "true_speech_end": 1793708041.08,
+    "input_last_audible": 1793708041.06,
+    "reply_first_audible": 1793708041.96,
+    "reply_last_audible": 1793708044.7
+   },
+   "from_true_end": {
+    "input_last_audible": -0.02,
+    "reply_first_audible": 0.88,
+    "reply_last_audible": 3.62
+   },
+   "reply_audible_s": 2.74,
+   "reply_match": {
+    "correlation": 0.9820552183734406,
+    "lagS": 0.01,
+    "capturedS": 2.74,
+    "referenceS": 2.74,
+    "reference": "/Users/zahary/.cache/agent-harbor/voice-poc/latency/browser/local-reply.wav"
+   },
+   "reply_sources": [
+    "webaudio"
+   ],
+   "transcript": {
+    "user": "heard 11.44 s",
+    "assistant": "This is the local test page answering your question."
+   },
+   "controls_verification": {
+    "status": "verified",
+    "source": "electron-app/src/main/browser-automation/voice/local-test-page/voice-test-page.html"
+   },
+   "evidence": {
+    "microphone_labels": [
+     "Fake Default Audio Input"
+    ],
+    "no_real_audio_device": true,
+    "audio_processes_available": true,
+    "audio_process_samples": 225,
+    "host_audio_processes": [],
+    "args": [
+     "--use-fake-ui-for-media-stream",
+     "--use-fake-device-for-media-stream",
+     "--use-file-for-fake-audio-capture=/Users/zahary/.cache/agent-harbor/voice-poc/latency/browser/runs/20261103-m4-browser-local-local-test-long-r1-a1/fed.wav%noloop",
+     "--mute-audio",
+     "--disable-audio-output",
+     "--autoplay-policy=no-user-gesture-required"
+    ],
+    "recorder": "worklet",
+    "headless": true
+   },
+   "rejected": [],
+   "accepted": true
+  },
+  {
+   "name": "20261103-m4-browser-local-local-test-long-r2",
+   "service": "local-test",
+   "utt": "long",
+   "repeat": 2,
+   "attempt": 1,
+   "rc": 0,
+   "wall": 49.49,
+   "load_before": {
+    "host": "m4",
+    "at": 1793708076.914,
+    "loadavg": [
+     151.22,
+     121.17,
+     98.56
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 62
+   },
+   "load_after": {
+    "host": "m4",
+    "at": 1793708126.4,
+    "loadavg": [
+     170.83,
+     131.23,
+     103.58
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 61
+   },
+   "ok": true,
+   "problems": [],
+   "speech_s": 11.48,
+   "stages": {
+    "mic_opened": 1793708077.573,
+    "input_onset": 1793708079.103,
+    "true_speech_end": 1793708090.583,
+    "input_last_audible": 1793708090.563,
+    "reply_first_audible": 1793708091.463,
+    "reply_last_audible": 1793708094.203
+   },
+   "from_true_end": {
+    "input_last_audible": -0.02,
+    "reply_first_audible": 0.88,
+    "reply_last_audible": 3.62
+   },
+   "reply_audible_s": 2.74,
+   "reply_match": {
+    "correlation": 0.9820552183734406,
+    "lagS": 0.01,
+    "capturedS": 2.74,
+    "referenceS": 2.74,
+    "reference": "/Users/zahary/.cache/agent-harbor/voice-poc/latency/browser/local-reply.wav"
+   },
+   "reply_sources": [
+    "webaudio"
+   ],
+   "transcript": {
+    "user": "heard 11.44 s",
+    "assistant": "This is the local test page answering your question."
+   },
+   "controls_verification": {
+    "status": "verified",
+    "source": "electron-app/src/main/browser-automation/voice/local-test-page/voice-test-page.html"
+   },
+   "evidence": {
+    "microphone_labels": [
+     "Fake Default Audio Input"
+    ],
+    "no_real_audio_device": true,
+    "audio_processes_available": true,
+    "audio_process_samples": 225,
+    "host_audio_processes": [],
+    "args": [
+     "--use-fake-ui-for-media-stream",
+     "--use-fake-device-for-media-stream",
+     "--use-file-for-fake-audio-capture=/Users/zahary/.cache/agent-harbor/voice-poc/latency/browser/runs/20261103-m4-browser-local-local-test-long-r2-a1/fed.wav%noloop",
+     "--mute-audio",
+     "--disable-audio-output",
+     "--autoplay-policy=no-user-gesture-required"
+    ],
+    "recorder": "worklet",
+    "headless": true
+   },
+   "rejected": [],
+   "accepted": true
+  },
+  {
+   "name": "20261103-m4-browser-local-local-test-long-r3",
+   "service": "local-test",
+   "utt": "long",
+   "repeat": 3,
+   "attempt": 1,
+   "rc": 0,
+   "wall": 49.48,
+   "load_before": {
+    "host": "m4",
+    "at": 1793708126.408,
+    "loadavg": [
+     170.83,
+     131.23,
+     103.58
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 61
+   },
+   "load_after": {
+    "host": "m4",
+    "at": 1793708175.888,
+    "loadavg": [
+     179.54,
+     139.98,
+     108.42
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 61
+   },
+   "ok": true,
+   "problems": [],
+   "speech_s": 11.48,
+   "stages": {
+    "mic_opened": 1793708127.035,
+    "input_onset": 1793708128.545,
+    "true_speech_end": 1793708140.025,
+    "input_last_audible": 1793708140.025,
+    "reply_first_audible": 1793708140.925,
+    "reply_last_audible": 1793708143.665
+   },
+   "from_true_end": {
+    "input_last_audible": 0,
+    "reply_first_audible": 0.9,
+    "reply_last_audible": 3.64
+   },
+   "reply_audible_s": 2.74,
+   "reply_match": {
+    "correlation": 0.9820552183734406,
+    "lagS": 0.01,
+    "capturedS": 2.74,
+    "referenceS": 2.74,
+    "reference": "/Users/zahary/.cache/agent-harbor/voice-poc/latency/browser/local-reply.wav"
+   },
+   "reply_sources": [
+    "webaudio"
+   ],
+   "transcript": {
+    "user": "heard 11.44 s",
+    "assistant": "This is the local test page answering your question."
+   },
+   "controls_verification": {
+    "status": "verified",
+    "source": "electron-app/src/main/browser-automation/voice/local-test-page/voice-test-page.html"
+   },
+   "evidence": {
+    "microphone_labels": [
+     "Fake Default Audio Input"
+    ],
+    "no_real_audio_device": true,
+    "audio_processes_available": true,
+    "audio_process_samples": 225,
+    "host_audio_processes": [],
+    "args": [
+     "--use-fake-ui-for-media-stream",
+     "--use-fake-device-for-media-stream",
+     "--use-file-for-fake-audio-capture=/Users/zahary/.cache/agent-harbor/voice-poc/latency/browser/runs/20261103-m4-browser-local-local-test-long-r3-a1/fed.wav%noloop",
+     "--mute-audio",
+     "--disable-audio-output",
+     "--autoplay-policy=no-user-gesture-required"
+    ],
+    "recorder": "worklet",
+    "headless": true
+   },
+   "rejected": [],
+   "accepted": true
+  }
+ ],
+ "rejected": [],
+ "summary": {
+  "utterances": {
+   "smalltalk": {
+    "runs": 3,
+    "first_audible_median": 0.92,
+    "first_audible_min": 0.9,
+    "first_audible_max": 0.92
+   },
+   "question": {
+    "runs": 3,
+    "first_audible_median": 0.96,
+    "first_audible_min": 0.94,
+    "first_audible_max": 0.96
+   },
+   "long": {
+    "runs": 3,
+    "first_audible_median": 0.88,
+    "first_audible_min": 0.88,
+    "first_audible_max": 0.9
+   }
+  },
+  "load_1min": [
+   116.4,
+   179.54
+  ]
+ }
+}

@@ -1,0 +1,56 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-account-limits-hub"
+description = "The account limits hub-view reader: the fleet view pulled from the hub, with the device's marked local copy as its fallback"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+# specs/Account-Limits-Dashboard.md § "Pull: every display surface from the
+# hub": one reader that the device daemon (`ah-rest-server`'s relay), `ah-cli`
+# and `ah-tui` share without depending on each other. It depends on the wire
+# contract and the REST client only; each caller brings its own hub
+# credential (resolved from the `[servers.<name>]` catalog) and its own local
+# copy (the `LocalCopy` trait).
+
+[dependencies]
+# `dense`: the dense table's rules (the pacing score, the ideal-burn marker,
+# the ETA to a limit) that `ah account-limits` and the `ah tui` limits page
+# share. Pure model code; no credential crate (its own dependency-closure
+# test).
+ah-account-limits = { workspace = true }
+# Milestone AL49: the multi-address resolver (`AddressSelector`) of a
+# `[servers.<name>]` entry with `fallback_urls` (Self-Hosted-Fleet.md §3.10).
+ah-config-types = { workspace = true }
+ah-rest-api-contract = { workspace = true }
+# The hub's credential, renewed after a `401` like every other REST call, and
+# the SSE decoder.
+ah-rest-client = { workspace = true }
+async-stream = "0.3"
+async-trait = { workspace = true }
+# `dense::friendly_clock`: a clock time in the caller's time zone.
+chrono = { workspace = true }
+futures = { workspace = true }
+# `{account_id}` is percent-encoded into the path.
+percent-encoding = "2"
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# The route's query, re-encoded from its typed form (never forwarded as
+# received).
+serde_urlencoded = "0.7"
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+# `tests/reader_failures.rs`: a real `ah-rest-server` hub (`RestHarness`) and
+# the daemon's own local copy over a real database.
+ah-local-db = { workspace = true }
+ah-rest-server = { workspace = true, features = ["test-support"] }
+# The property test of `src/lib.rs`.
+proptest = "1.6"
+tempfile = { workspace = true }

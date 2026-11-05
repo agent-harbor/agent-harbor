@@ -84,26 +84,40 @@ pub const EMAIL_SOURCE: &str = "email";
 /// Forum, issue-tracker and code-review threads, written by the history
 /// adapters (SDS9).
 pub const FORUMS_SOURCE: &str = "forums";
+/// Screen activity archives (SDS16), partitioned by trust mode
+/// (`screen-activity:personal`, `screen-activity:agent-session`,
+/// `screen-activity:org-monitored`). The archive is a sensitive data source
+/// read through the daemon (SAA-AREQ6), so it is governed exactly like a
+/// history kind.
+pub const SCREEN_ACTIVITY_SOURCE: &str = "screen-activity";
+/// The trust modes a `screen-activity` source may be partitioned by. A
+/// partition that is not one of these is rejected, so a typo cannot silently
+/// resolve to a governed-but-nonexistent archive.
+pub const SCREEN_ACTIVITY_TRUST_MODES: &[&str] = &["personal", "agent-session", "org-monitored"];
 /// The kind prefix of a directory source (`directory:<name>`).
 pub const DIRECTORY_KIND: &str = "directory";
 /// The kind prefix of an authenticated endpoint (`endpoint:<name>`, SDS10).
 pub const ENDPOINT_KIND: &str = "endpoint";
 /// The sources the daemon serves through its history endpoints: Agent
-/// Harbor's own two (SDS8) and the adapters' three (SDS9).
+/// Harbor's own two (SDS8), the adapters' three (SDS9), and the screen
+/// activity archive (SDS16).
 pub const KNOWN_SOURCES: &[&str] = &[
     LLM_CHAT_HISTORY_SOURCE,
     SESSION_HISTORY_SOURCE,
     MESSAGES_SOURCE,
     EMAIL_SOURCE,
     FORUMS_SOURCE,
+    SCREEN_ACTIVITY_SOURCE,
 ];
-/// The history kinds, each of which may be partitioned by account.
+/// The history-style kinds, each of which may be partitioned: the five history
+/// kinds by account, and `screen-activity` by trust mode (SDS16).
 pub const HISTORY_KINDS: &[&str] = &[
     LLM_CHAT_HISTORY_SOURCE,
     SESSION_HISTORY_SOURCE,
     MESSAGES_SOURCE,
     EMAIL_SOURCE,
     FORUMS_SOURCE,
+    SCREEN_ACTIVITY_SOURCE,
 ];
 /// The longest accepted source name, so a hostile configuration cannot make
 /// every audit record and token carry an unbounded string.
@@ -217,6 +231,17 @@ impl DataSourceName {
                 partition: None,
             }),
             Some("") => Err(format!("data source {raw:?} has an empty partition")),
+            // A `screen-activity` partition is a trust mode (SDS16), a closed
+            // set — reject a typo rather than govern a nonexistent archive.
+            Some(partition)
+                if kind == SCREEN_ACTIVITY_SOURCE
+                    && !SCREEN_ACTIVITY_TRUST_MODES.contains(&partition) =>
+            {
+                Err(format!(
+                    "screen-activity source {raw:?} must be partitioned by a trust mode ({})",
+                    SCREEN_ACTIVITY_TRUST_MODES.join(", ")
+                ))
+            }
             Some(partition) => Ok(Self::History {
                 kind,
                 partition: Some(partition.to_string()),

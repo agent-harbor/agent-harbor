@@ -9,6 +9,5 @@
 
 // Re-export types and functions from ah-core
 pub use ah_core::onboard::{
-    UserSelections as OnboardSelections, persist_selections, read_existing_selections,
-    user_config_path,
+    UserSelections as OnboardSelections, read_existing_selections, user_config_path,
 };

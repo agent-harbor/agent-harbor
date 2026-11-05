@@ -23,9 +23,53 @@
  *   a `snapshot` and stays open;
  * - `GET /__mock__/account-limits/requests`: the recorded requests, oldest
  *   first; `DELETE` clears them.
+ * - `POST /__mock__/account-limits/events` (AL41): sends the body's
+ *   `{event, data}` to every open stream, as the daemon's relay does when the
+ *   hub is lost or back (`view`, then a fresh `snapshot`) or another device's
+ *   reading arrives (`window_updated`), so a test can script the events the
+ *   app's notifications follow. It answers how many streams it reached.
  */
 
 import type * as http from 'node:http';
+
+/** The open `GET /api/v1/account-limits/events` streams, for the scripted events (AL41). */
+const openStreams = new Set<http.ServerResponse>();
+
+/** The longest scripted event body the control route reads. */
+const MAX_SCRIPTED_EVENT_BYTES = 1024 * 1024;
+
+/** The SSE frame of one event; `data` is one line of JSON. */
+function sseFrame(event: string, data: unknown): string {
+  return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+}
+
+/** `POST /__mock__/account-limits/events`: send `{event, data}` to every open stream. */
+function scriptEvent(req: http.IncomingMessage, res: http.ServerResponse): void {
+  let body = '';
+  let tooLarge = false;
+  req.on('data', (chunk: Buffer) => {
+    body += chunk.toString();
+    if (body.length > MAX_SCRIPTED_EVENT_BYTES) tooLarge = true;
+  });
+  req.on('end', () => {
+    let parsed: { event?: unknown; data?: unknown };
+    try {
+      parsed = tooLarge ? {} : (JSON.parse(body) as { event?: unknown; data?: unknown });
+    } catch {
+      parsed = {};
+    }
+    // An event name is one SSE field value: no line break may end it early.
+    if (typeof parsed.event !== 'string' || !/^[a-z_]+$/.test(parsed.event)) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'expected {"event": "<name>", "data": <json>}' }));
+      return;
+    }
+    const frame = sseFrame(parsed.event, parsed.data ?? null);
+    for (const stream of openStreams) stream.write(frame);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ delivered: openStreams.size }));
+  });
+}
 
 /** One recorded request to `/api/v1/account-limits*`. */
 export interface RecordedAccountLimitsRequest {
@@ -134,6 +178,11 @@ export function handleAccountLimitsRoute(
     return true;
   }
 
+  if (pathname === '/__mock__/account-limits/events' && req.method === 'POST') {
+    scriptEvent(req, res);
+    return true;
+  }
+
   if (pathname !== '/api/v1/account-limits' && !pathname.startsWith('/api/v1/account-limits/')) {
     return false;
   }
@@ -159,11 +208,15 @@ export function handleAccountLimitsRoute(
       'Cache-Control': 'no-cache',
       Connection: 'keep-alive',
     });
-    res.write(`event: snapshot\ndata: ${JSON.stringify(fixtureAccountLimitsList(Date.now()))}\n\n`);
+    res.write(sseFrame('snapshot', fixtureAccountLimitsList(Date.now())));
+    openStreams.add(res);
     // A comment line every 15 s keeps the connection open, as the daemon's
     // keep-alive does.
     const keepAlive = setInterval(() => res.write(': keep-alive\n\n'), 15_000);
-    req.on('close', () => clearInterval(keepAlive));
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      openStreams.delete(res);
+    });
     return true;
   }
 

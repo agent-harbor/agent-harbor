@@ -16,7 +16,9 @@
 //! collectors = ["provider_api", "agent_screen", "browser_page"]
 //! browser-enabled = false
 //! agent-screen-enabled = false   # starts agent processes (milestone AL19)
-//! sync-server = ""               # empty = no sync (milestone AL16)
+//! sync-server = ""               # empty = no sync (milestone AL16); the hub (AL40)
+//! hub-timeout = "3s"             # a display read's wait for the hub (AL40)
+//! fallback-max-age = "24h"       # the oldest fleet copy the fallback shows (AL40)
 //!
 //! [credentials.account-limits.fallback-exercise]   # milestone AL23
 //! device-class = "production"    # or "development"; never inferred
@@ -210,6 +212,21 @@ pub struct AccountLimitsConfig {
     /// Key: `credentials.account-limits.probe`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probe: Option<ProbeConfig>,
+
+    /// How long a display read (the daemon's relay, the CLI, the TUI) waits
+    /// for the hub before it serves the local copy (3s; milestone AL40).
+    /// Chooses no destination, so any configuration scope may set it.
+    ///
+    /// Key: `credentials.account-limits.hub-timeout`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_timeout: Option<ConfigDurationValue>,
+
+    /// The oldest fleet copy the local fallback shows; older, it shows this
+    /// device's own rows only (24h; milestone AL40). Any scope.
+    ///
+    /// Key: `credentials.account-limits.fallback-max-age`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_max_age: Option<ConfigDurationValue>,
 }
 
 /// A device's class for the fallback exercise: the only thing that makes a
@@ -588,6 +605,39 @@ pub const DEVELOPMENT_PROBES_PER_DAY: u32 = 48;
 /// that the trigger fires on what a surface shows as "(stale)".
 pub const DEFAULT_AUTO_REFRESH_AFTER: Duration = Duration::from_secs(15 * 60);
 
+/// `key`'s duration (`hub-timeout`, `fallback-max-age`; milestone AL40):
+/// `default` when unset; at least a second (the syntax counts whole seconds,
+/// and zero would never wait for the hub or never show the fleet copy), and
+/// at most `max` when there is one. Fails naming the key, never the value.
+fn hub_view_duration(
+    key: &str,
+    value: Option<&ConfigDurationValue>,
+    default: Duration,
+    max: Option<Duration>,
+) -> Result<Duration, String> {
+    let Some(value) = value else {
+        return Ok(default);
+    };
+    let duration = value.duration().map_err(|error| format!("{key}: {error}"))?;
+    if duration.is_zero() {
+        return Err(format!("{key}: must be at least 1s"));
+    }
+    if let Some(max) = max.filter(|max| duration > *max) {
+        return Err(format!("{key}: must be at most {}s", max.as_secs()));
+    }
+    Ok(duration)
+}
+
+/// `hub-timeout` when unset (milestone AL40).
+pub const DEFAULT_HUB_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The longest `hub-timeout` accepted: a display read that waits longer
+/// is a hang, not a timeout (milestone AL40).
+pub const MAX_HUB_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// `fallback-max-age` when unset (milestone AL40).
+pub const DEFAULT_FALLBACK_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// The effective setup-token probe settings (milestone AL25).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProbeSettings {
@@ -938,6 +988,10 @@ pub struct AccountLimitsSettings {
     pub auto_refresh_after: Duration,
     /// The setup-token probe (milestone AL25).
     pub probe: ProbeSettings,
+    /// How long a display read waits for the hub (milestone AL40).
+    pub hub_timeout: Duration,
+    /// The oldest fleet copy the local fallback shows (milestone AL40).
+    pub fallback_max_age: Duration,
 }
 
 impl Default for AccountLimitsSettings {
@@ -962,6 +1016,8 @@ impl Default for AccountLimitsSettings {
             auto_refresh: true,
             auto_refresh_after: DEFAULT_AUTO_REFRESH_AFTER,
             probe: ProbeSettings::default(),
+            hub_timeout: DEFAULT_HUB_TIMEOUT,
+            fallback_max_age: DEFAULT_FALLBACK_MAX_AGE,
         }
     }
 }
@@ -1052,6 +1108,18 @@ impl AccountLimitsSettings {
                 .map_or(defaults.agent_screen_enabled, ConfigFlag::value),
             sync_server: table.sync_server.clone().filter(|server| !server.trim().is_empty()),
             fallback_exercise,
+            hub_timeout: hub_view_duration(
+                "credentials.account-limits.hub-timeout",
+                table.hub_timeout.as_ref(),
+                defaults.hub_timeout,
+                Some(MAX_HUB_TIMEOUT),
+            )?,
+            fallback_max_age: hub_view_duration(
+                "credentials.account-limits.fallback-max-age",
+                table.fallback_max_age.as_ref(),
+                defaults.fallback_max_age,
+                None,
+            )?,
         };
         if settings.min_interval > settings.max_interval {
             return Err(
@@ -1131,6 +1199,30 @@ mod tests {
         );
         assert!(!settings.allows(AccountLimitsCollectorKind::ProviderApi));
         assert!(toml::from_str::<AccountLimitsConfig>("agent-screen-enabled = \"yes\"\n").is_err());
+    }
+
+    /// Milestone AL40: the hub view's two durations, their defaults and their
+    /// bounds; an error names the key and never the value.
+    #[test]
+    fn the_hub_view_durations_default_and_are_bounded() {
+        let defaults = AccountLimitsSettings::resolve(None, None).expect("defaults");
+        assert_eq!(defaults.hub_timeout, Duration::from_secs(3));
+        assert_eq!(defaults.fallback_max_age, Duration::from_secs(24 * 3600));
+        let set: AccountLimitsConfig = parse("hub-timeout = \"5s\"\nfallback-max-age = 1\n");
+        let settings = AccountLimitsSettings::resolve(Some(&set), None).expect("valid");
+        assert_eq!(settings.hub_timeout, Duration::from_secs(5));
+        assert_eq!(settings.fallback_max_age, Duration::from_secs(1));
+        for (text, key) in [
+            ("hub-timeout = \"0s\"\n", "hub-timeout"),
+            ("hub-timeout = \"2m\"\n", "hub-timeout"),
+            ("hub-timeout = \"soon-xyzzy\"\n", "hub-timeout"),
+            ("fallback-max-age = 0\n", "fallback-max-age"),
+        ] {
+            let table: AccountLimitsConfig = parse(text);
+            let error = AccountLimitsSettings::resolve(Some(&table), None).expect_err(text);
+            assert!(error.contains(key), "{error}");
+            assert!(!error.contains("xyzzy"), "{error}");
+        }
     }
 
     #[test]

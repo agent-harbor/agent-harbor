@@ -92,6 +92,8 @@
 
 // Deny unsafe unwrap/expect patterns for safety
 #![deny(clippy::unwrap_used, clippy::expect_used)]
+// The display text quotes arbitrary agent text; see [`shorten_for_display`].
+#![cfg_attr(not(test), deny(clippy::string_slice))]
 
 pub mod detection;
 pub mod history;
@@ -105,6 +107,23 @@ pub use history::{ActionHistory, AgentAction, TestResult};
 pub use intervention::InterventionMessage;
 pub use patterns::LoopPattern;
 pub use similarity::{command_similarity, normalize_command, normalized_levenshtein};
+
+/// `text` as display text of at most `max_chars` characters: whole when it
+/// fits, otherwise its first `max_chars - 3` characters and `...`.
+///
+/// The text is what the agent ran — a command, a test's failure message —
+/// so it is arbitrary UTF-8, and the limit is counted in `char`s. A byte
+/// offset (`&text[..47]`) panics when it lands inside a multi-byte character
+/// (an em dash spans three bytes), and the live Anti-Halting Monitor builds
+/// this text on the session's own path, where a release build aborts on a
+/// panic (`specs/Agent-Anti-Halting.md` § "Safety Invariants" 1).
+pub(crate) fn shorten_for_display(text: &str, max_chars: usize) -> String {
+    if text.chars().nth(max_chars).is_none() {
+        return text.to_string();
+    }
+    let kept: String = text.chars().take(max_chars.saturating_sub(3)).collect();
+    format!("{kept}...")
+}
 
 #[cfg(test)]
 mod tests {
@@ -608,5 +627,111 @@ mod tests {
         let _ = normalized_levenshtein("a", "b");
         let _ = command_similarity("a", "b");
         let _ = normalize_command("  Test  ");
+    }
+}
+
+/// The detector's display text quotes what the agent ran: its commands and
+/// its tests' failure messages. Both are arbitrary UTF-8, and the live
+/// Anti-Halting Monitor builds this text on the session's own path
+/// (`check_loop_detection`), where a panic in a release build
+/// (`panic = "abort"`) ends `ah` and the agent with it.
+#[cfg(test)]
+mod multi_byte_tests {
+    use super::*;
+
+    /// Multi-byte characters of every width: an em dash (3 bytes), a CJK
+    /// ideograph (3), an emoji (4), and a letter with a combining acute
+    /// accent (1 + 2, two `char`s).
+    const MULTI_BYTE: [&str; 4] = ["—", "中", "😀", "e\u{301}"];
+
+    /// Long text with `ch` at every byte offset from 0 to 110 in ASCII
+    /// padding, so that it straddles every cut the display text makes (after
+    /// 27, 37, 47, 57 and 97 characters).
+    fn every_placement(ch: &str) -> impl Iterator<Item = String> + '_ {
+        (0..=110).map(move |offset| format!("{}{ch}{}", "x".repeat(offset), "y".repeat(120)))
+    }
+
+    #[test]
+    fn command_loop_text_survives_multi_byte_commands() {
+        for ch in MULTI_BYTE {
+            for command in every_placement(ch) {
+                let pattern = LoopPattern::CommandLoop {
+                    command: command.clone(),
+                    count: 3,
+                };
+                let message = pattern.intervention_message();
+                assert!(
+                    message.summary().ends_with("' has been executed 3 times in a row"),
+                    "{command:?}"
+                );
+                assert!(message.summary().contains("..."), "{command:?}");
+                assert!(pattern.brief_description().contains("..."), "{command:?}");
+                assert!(
+                    AgentAction::command(command.clone()).brief_description().ends_with("..."),
+                    "{command:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn oscillation_text_survives_multi_byte_commands() {
+        for ch in MULTI_BYTE {
+            for command in every_placement(ch) {
+                let pattern = LoopPattern::Oscillation {
+                    pattern: vec![command.clone(), "make test".to_string()],
+                    cycles: 3,
+                };
+                assert!(
+                    pattern.intervention_message().summary().contains("..."),
+                    "{command:?}"
+                );
+                assert!(pattern.brief_description().contains("..."), "{command:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_loop_text_survives_multi_byte_failure_messages() {
+        for ch in MULTI_BYTE {
+            for failure in every_placement(ch) {
+                let pattern = LoopPattern::TestLoop {
+                    test_name: "test_auth".to_string(),
+                    count: 3,
+                    last_result: TestResult::Failed {
+                        message: failure.clone(),
+                    },
+                };
+                let message = pattern.intervention_message();
+                assert!(
+                    message
+                        .suggestions()
+                        .iter()
+                        .any(|line| line.starts_with("Last failure: ") && line.ends_with("...")),
+                    "{failure:?}"
+                );
+            }
+        }
+    }
+
+    /// The limits are counted in characters: a short command made of
+    /// multi-byte characters is quoted whole, and a long one is cut to as
+    /// many characters as an ASCII one.
+    #[test]
+    fn display_limits_are_counted_in_characters() {
+        let short = "—".repeat(30);
+        assert_eq!(
+            AgentAction::command(short.clone()).brief_description(),
+            short,
+            "thirty em dashes are 90 bytes but only 30 characters"
+        );
+        assert_eq!(
+            AgentAction::command("中".repeat(60)).brief_description(),
+            format!("{}...", "中".repeat(47))
+        );
+        assert_eq!(
+            AgentAction::command("a".repeat(60)).brief_description(),
+            format!("{}...", "a".repeat(47))
+        );
     }
 }

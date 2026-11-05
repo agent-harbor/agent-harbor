@@ -201,6 +201,7 @@ fn make_request() -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        allowed_tools: None,
     }
 }
 
@@ -264,6 +265,7 @@ async fn seed_source_lease(db: &Database, session_id: &str, source_executor: &st
             shard_id: None,
             region: None,
             attributes: None,
+            expires_at: None,
         })
         .await
         .unwrap();

@@ -1,0 +1,14 @@
+{
+  "id": "promotion-monitor",
+  "version": "0.1.0",
+  "experimental": true,
+  "main": "index.mjs",
+  "surfaces": ["web", "tui"],
+  "contributes": {
+    "panels": [{ "id": "promotions", "title": "Promotions", "minSize": { "w": 40, "h": 3 } }]
+  },
+  "capabilities": {
+    "network": ["api.github.com"],
+    "secrets": ["github_token"]
+  }
+}

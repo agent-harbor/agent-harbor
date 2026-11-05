@@ -104,6 +104,18 @@ pub struct VmLaunchSpec {
     /// such as `AH_NIX_DEVSHELL` so the enrollment daemon can launch
     /// agents inside the cached agent devshell.
     pub runtime_env: BTreeMap<String, String>,
+    /// The session the VM is launched for (`/vm-sessions/launch` derives it
+    /// from the VM name and the token's `jti`). A launcher that keeps a
+    /// `session_instance` lease records it as the lease's `session_id`
+    /// (Durable-Execution-State-and-HA §2); the VM's resource name is
+    /// [`Self::vm_name`]. `None` from a caller with no session.
+    pub session_id: Option<String>,
+    /// The session's hard deadline, Unix seconds (Executor-Enrollment
+    /// §3.1.1, K2, decision D5): the launch time plus the maximum session
+    /// lifetime. The bootstrap token carries the same value, so the VM's SVID
+    /// never outlives it, and a launcher that keeps a lease records it as the
+    /// lease's `expires_at`, which the reaper enforces.
+    pub session_deadline_unix: Option<i64>,
 }
 
 /// Pluggable hook the [`crate::handlers::vm_sessions::launch`] handler
@@ -121,6 +133,30 @@ pub trait VmSessionLauncher: Send + Sync {
     /// itself after this method returns so the timing is consistent
     /// across launcher implementations.
     async fn launch(&self, spec: &VmLaunchSpec) -> Result<(), String>;
+
+    /// Durable-Execution-State-and-HA §2 **I1, ahead of the token**: record
+    /// the `session_instance` lease this launch will run under and return its
+    /// id, or `None` for a launcher that keeps no lease.
+    ///
+    /// The handler calls this **before** it mints the bootstrap token, so the
+    /// token names the lease (`lease_id`, Executor-Enrollment §3.1.1) and the
+    /// SVID the VM redeems records it (`issued_svids.lease_id`). `spec`
+    /// therefore carries an empty `bootstrap_jwt`; every other field, the
+    /// `bootstrap_jti` included, is the one [`Self::launch`] will receive.
+    ///
+    /// The intent must be committed when this returns `Ok(Some(_))`, and
+    /// [`Self::launch`] must then reuse it rather than record a second one.
+    /// A reservation the handler abandons (the session is never recorded, or
+    /// the mint fails) is released through [`Self::teardown`], which must
+    /// accept a lease that never reached the substrate.
+    ///
+    /// Default: no lease (`Ok(None)`). Only the cloud launcher records
+    /// instance leases today; Tart, devcontainer and the unconfigured
+    /// launcher do not.
+    async fn reserve_instance_lease(&self, spec: &VmLaunchSpec) -> Result<Option<String>, String> {
+        let _ = spec;
+        Ok(None)
+    }
 
     /// Durable-Execution-State-and-HA M2 (§5 step 3): the handler invokes
     /// this **after** it observes the in-VM executor enroll in the
@@ -196,6 +232,10 @@ pub struct StubVmSessionLaunchCall {
     pub memory_mb: Option<u32>,
     pub disk_gb: Option<u32>,
     pub runtime_env: BTreeMap<String, String>,
+    /// The session the launch is for ([`VmLaunchSpec::session_id`]).
+    pub session_id: Option<String>,
+    /// The session's hard deadline ([`VmLaunchSpec::session_deadline_unix`]).
+    pub session_deadline_unix: Option<i64>,
 }
 
 /// Test launcher that records every `launch()` invocation and registers
@@ -227,6 +267,15 @@ pub struct StubVmSessionLauncher {
     /// `launch().await` block long enough to drop the request future
     /// while a launch is "in flight".
     pub launch_delay: tokio::sync::Mutex<std::time::Duration>,
+    /// How `reserve_instance_lease()` answers: `None` (the default) keeps no
+    /// lease, as the non-cloud launchers do; `Some(Ok(()))` reserves
+    /// `lease-<jti>`, as the cloud launcher names its leases; `Some(Err(_))`
+    /// fails the reservation.
+    pub instance_lease: tokio::sync::Mutex<Option<Result<(), String>>>,
+    /// Recorded `reserve_instance_lease()` calls: the launch's `jti` and the
+    /// `bootstrap_jwt` the spec carried at that moment (empty when the
+    /// handler reserved before minting).
+    reservation_calls: tokio::sync::Mutex<Vec<(String, String)>>,
 }
 
 impl StubVmSessionLauncher {
@@ -239,7 +288,20 @@ impl StubVmSessionLauncher {
             fail_boot: tokio::sync::Mutex::new(false),
             register_delay: tokio::sync::Mutex::new(std::time::Duration::from_millis(0)),
             launch_delay: tokio::sync::Mutex::new(std::time::Duration::from_millis(0)),
+            instance_lease: tokio::sync::Mutex::new(None),
+            reservation_calls: tokio::sync::Mutex::new(Vec::new()),
         })
+    }
+
+    /// Make `reserve_instance_lease()` reserve `lease-<jti>` (`Ok(())`) or
+    /// fail (`Err(_)`), or keep no lease (`None`).
+    pub async fn set_instance_lease(&self, lease: Option<Result<(), String>>) {
+        *self.instance_lease.lock().await = lease;
+    }
+
+    /// The `(jti, bootstrap_jwt)` of every `reserve_instance_lease()` call.
+    pub async fn recorded_reservation_calls(&self) -> Vec<(String, String)> {
+        self.reservation_calls.lock().await.clone()
     }
 
     pub async fn set_fail_boot(&self, v: bool) {
@@ -298,6 +360,8 @@ impl VmSessionLauncher for StubVmSessionLauncher {
             memory_mb: spec.memory_mb,
             disk_gb: spec.disk_gb,
             runtime_env: spec.runtime_env.clone(),
+            session_id: spec.session_id.clone(),
+            session_deadline_unix: spec.session_deadline_unix,
         });
         if *self.fail_boot.lock().await {
             return Err(format!(
@@ -319,6 +383,18 @@ impl VmSessionLauncher for StubVmSessionLauncher {
             presence.register(&vm_id, &vm_id, std::time::Instant::now()).await;
         });
         Ok(())
+    }
+
+    async fn reserve_instance_lease(&self, spec: &VmLaunchSpec) -> Result<Option<String>, String> {
+        self.reservation_calls
+            .lock()
+            .await
+            .push((spec.bootstrap_jti.clone(), spec.bootstrap_jwt.clone()));
+        match self.instance_lease.lock().await.clone() {
+            None => Ok(None),
+            Some(Ok(())) => Ok(Some(format!("lease-{}", spec.bootstrap_jti))),
+            Some(Err(detail)) => Err(detail),
+        }
     }
 
     async fn on_enrolled(

@@ -528,9 +528,9 @@ pub async fn get_status(
         (None, None, None)
     };
 
-    // TODO: Determine if onboarding is completed
-    let onboarding_completed = current_config.is_some()
-        && current_config.as_ref().map(|c| !c.agents.is_empty()).unwrap_or(false);
+    // The `[onboarding].completed` record in the user config, with the
+    // upgrade rule for configs from before it existed (see `is_onboarding_completed`).
+    let onboarding_completed = ah_core::onboard::is_onboarding_completed();
 
     Ok(Json(OnboardStatusResponse {
         platform_connection,
@@ -707,16 +707,39 @@ pub async fn select_tools(
         agents: req.agents,
     };
 
-    // Persist selections
-    ah_core::onboard::persist_selections(&selections)?;
+    // A selection an administrator pinned below the user scope (a system pin
+    // on `multiplexer`, say) is refused with 409 naming the key, the pinning
+    // scope and the pinned path, before anything is written: this response
+    // cannot report a partial save, and `success: true` for a value the merge
+    // discards is the failure `specs/Configuration.md` §"Admin-enforced values"
+    // forbids. (Kept out of the doc comment, which is the OpenAPI description.)
+    let pins = ah_core::onboard::user_scope_pins()?;
+    select_tools_refusal(&pins)?;
 
-    // Get config path
-    let config_path = ah_core::onboard::user_config_path().to_string_lossy().to_string();
+    // Persist selections. Completion is not recorded here: the wizard may still
+    // be abandoned, and only POST /api/onboard/complete marks the run done.
+    let config_path = ah_core::onboard::user_config_path();
+    ah_core::onboard::persist_selections_at(&config_path, &selections, &pins, false)?;
+    let config_path = config_path.to_string_lossy().to_string();
 
     Ok(Json(SelectToolsResponse {
         success: true,
         config_path,
     }))
+}
+
+/// `409 Conflict` naming every onboarding selection a pin keeps out of the user
+/// scope, or `Ok` when none is pinned.
+fn select_tools_refusal(pins: &config_core::provenance::Provenance) -> ServerResult<()> {
+    let enforced = ah_core::onboard::enforced_selection_keys(pins);
+    if enforced.is_empty() {
+        return Ok(());
+    }
+    let reasons: Vec<String> = enforced.iter().map(ToString::to_string).collect();
+    Err(crate::ServerError::Conflict(format!(
+        "{}; nothing was saved, and the admin-enforced value is in effect",
+        reasons.join("; ")
+    )))
 }
 
 /// POST /api/onboard/import-credentials - Import credentials from system locations
@@ -849,11 +872,12 @@ pub async fn migrate_cookies(
     tag = "onboarding"
 )]
 pub async fn complete() -> ServerResult<Json<CompleteResponse>> {
-    // TODO: Implement marking onboarding as complete in config
-    // For now, just return success with current timestamp
+    // Writes `[onboarding].completed = true` (with its time and version) to the
+    // user config, and reports the time it wrote.
+    let onboarding_completed_at = ah_core::onboard::mark_onboarding_completed()?;
     Ok(Json(CompleteResponse {
         success: true,
-        onboarding_completed_at: chrono::Utc::now().to_rfc3339(),
+        onboarding_completed_at,
     }))
 }
 
@@ -955,6 +979,43 @@ mod tests {
         assert!(
             err.contains("discovered local browser profile"),
             "unexpected validation error: {err}"
+        );
+    }
+
+    /// `POST /api/onboard/select-tools` refuses a selection a system pin
+    /// covers with 409, naming the key, the pinning scope and the pinned path,
+    /// and accepts the same request when nothing is pinned. Before, the
+    /// endpoint wrote the pinned key and answered `success: true` for a value
+    /// the merge discarded.
+    #[test]
+    fn select_tools_refuses_a_pinned_selection_with_conflict() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pins = |system: &str| {
+            let paths = config_core::paths::Paths {
+                system: dir.path().join("system.toml"),
+                user: dir.path().join("user.toml"),
+                repo: None,
+                repo_user: None,
+                cli_config: None,
+            };
+            std::fs::write(&paths.system, system).expect("write system");
+            config_core::load_all(&paths, None).expect("resolve").provenance
+        };
+
+        let refused = select_tools_refusal(&pins("enforced = [\"multiplexer\"]\n"))
+            .expect_err("a pinned multiplexer must be refused");
+        match refused {
+            crate::ServerError::Conflict(message) => assert_eq!(
+                message,
+                "Cannot save 'multiplexer' in user scope: it is enforced by the system scope's \
+                 pin on 'multiplexer', which a user value cannot override; nothing was saved, \
+                 and the admin-enforced value is in effect"
+            ),
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+        assert!(
+            select_tools_refusal(&pins("")).is_ok(),
+            "with no pin the selection is accepted"
         );
     }
 }

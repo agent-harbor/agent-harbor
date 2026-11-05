@@ -1,0 +1,52 @@
+#+TITLE: =ah executor list= on an empty fleet tells the user to run =ah enroll install= (operator enrollment) and never mentions =ah login=, the spec's default way to add one's own machine
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-02
+  :observed_in: agent-harbor @ fd8227b9eaf (agents); released ah 0.6.16 on nixos-ci-bare-003 against the macbook-2012 fleet hub
+  :area: ah executor list (empty-fleet message)
+  :END:
+
+* Observed
+
+  #+begin_example
+  $ ah executor list --server macbook-2012
+  no executors: this fleet has none enrolled. You are entitled to see them, so this is the whole fleet and not a filtered view. Enroll a machine with `ah enroll install` on it, or `ah executor provision --host <user@host> --enroll`.
+  #+end_example
+
+  The operator of this fleet followed that hint: no host was ever logged
+  in, and none appears as an executor. Both suggested commands are the
+  operator path for shared machines (Executor-Enrollment.md §2.3).
+
+* Expected
+
+  Executor-Enrollment.md §2.4: "§2.3 describes how an operator enrolls a host
+  they administer … It is the wrong shape for the single most common case: a
+  developer who … wants the machine they are already sitting at to show up in
+  their own fleet. For that case there is no enrollment ceremony at all":
+  the host joins while the daemon runs and the user holds a platform session
+  (=ah login=). CLI/login.md § "What logging in gets you": "Automatic Fleet
+  Enrollment". The empty-fleet hint should lead with =ah login --server
+  <this server>= on the machine to add (with the remote-tasks mode on, CLI/server.md
+  § =ah server remote-tasks=). =ah enroll install= is the alternative for a
+  shared machine.
+
+* Evidence
+
+  The command above, run on 2026-11-02 against =[servers.macbook-2012]=.
+  The wording of the hint is not specified. That the default path is
+  =ah login= is (§2.4).
+
+* Suggested direction
+
+  Name =ah login --server <name>= first, worded for "your own machine".
+  Keep =ah enroll install= and =ah executor provision= as the shared-machine
+  alternatives. Where the caller is known to be signed in already, the hint
+  can point at =ah server remote-tasks status=. A CLI test pins the hint
+  text.
+
+* Related
+
+  issues/2026-11-02-ah-login-hides-why-an-oss-hub-cannot-sign-sessions.org
+  (the next obstacle on this path).

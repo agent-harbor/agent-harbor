@@ -5,7 +5,68 @@ use anyhow::{Context, Result};
 use regex::Regex;
 use std::path::Path;
 use std::process::Stdio;
+use std::time::Duration;
 use tokio::process::Command;
+
+/// How long `nix` is given to print `builtins.currentSystem`.
+///
+/// The expression is a constant, so the whole cost of answering it is `nix`'s
+/// own startup -- and a `nix` that cannot start in ten seconds will not
+/// evaluate a flake in any useful time either. Ten seconds is an order of
+/// magnitude over a warm invocation.
+const NIX_LIVENESS_DEADLINE: Duration = Duration::from_secs(10);
+
+/// How long an evaluation of the flake itself is given, once `nix` has shown
+/// it can answer at all. Evaluating a real flake's `devShells` is honest work
+/// and may legitimately be slow, so this is generous; the regex fallback
+/// answers if it is not enough.
+const NIX_EVAL_DEADLINE: Duration = Duration::from_secs(120);
+
+/// What one bounded `nix` invocation did.
+///
+/// `Failed` and `TimedOut` are kept apart because they justify opposite next
+/// moves: a `nix` that ANSWERED and said no is worth asking a different
+/// question, while a `nix` that ran out of time will run out of time again.
+enum NixOutcome {
+    Answered(String),
+    /// It ran and did not succeed, or could not be started at all.
+    Failed,
+    /// It did not finish within the deadline.
+    TimedOut,
+}
+
+impl NixOutcome {
+    /// The stdout of an invocation that answered, for the callers that do not
+    /// need to tell a refusal from a deadline.
+    fn answered(self) -> Option<String> {
+        match self {
+            NixOutcome::Answered(stdout) => Some(stdout),
+            NixOutcome::Failed | NixOutcome::TimedOut => None,
+        }
+    }
+}
+
+/// Run `nix` with the arguments given, bounded by `deadline`.
+///
+/// `kill_on_drop` is what makes the deadline real: dropping the future that
+/// `timeout` abandons kills the child, so a `nix` wedged behind something
+/// else does not outlive the call that gave up on it.
+async fn nix_stdout(args: &[&str], deadline: Duration) -> NixOutcome {
+    let mut command = Command::new("nix");
+    command
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    match tokio::time::timeout(deadline, command.output()).await {
+        Err(_) => NixOutcome::TimedOut,
+        Ok(Err(_)) => NixOutcome::Failed,
+        Ok(Ok(output)) => match String::from_utf8(output.stdout) {
+            Ok(stdout) if output.status.success() => NixOutcome::Answered(stdout),
+            _ => NixOutcome::Failed,
+        },
+    }
+}
 
 /// Extract devshell names from a flake.nix file
 ///
@@ -13,80 +74,124 @@ use tokio::process::Command;
 /// It first tries to use `nix eval` to properly parse the flake for the current system,
 /// then falls back to parsing all devShells regardless of system, and finally
 /// uses regex parsing as a last resort for malformed flakes.
+///
+/// Every `nix` invocation it makes is on a deadline
+/// ([`NIX_LIVENESS_DEADLINE`], [`NIX_EVAL_DEADLINE`]), so a `nix` that is
+/// slow or wedged for reasons that have nothing to do with this flake costs
+/// a bounded amount of time and then the regex fallback answers.
+///
+/// That trade has a cost `.config/nextest.toml` names: the regex cannot see
+/// devshells defined through an overlay or a `let`, so a deadline can turn a
+/// complete answer into a quietly incomplete one. Whenever a deadline is what
+/// sent this to the regex it logs a warning saying so, which is the part the
+/// objection was actually about -- the names are best effort by construction,
+/// but "best effort" has to be visible at the moment it degrades.
 pub async fn devshell_names(root: &Path) -> Result<Vec<String>> {
     let flake_path = root.join("flake.nix");
     if !flake_path.exists() {
         return Ok(Vec::new());
     }
 
-    // First try using nix eval to properly parse the flake for current system
-    if let Ok(shells) = devshell_names_for_current_system(&flake_path).await {
-        return Ok(shells);
-    }
+    // `nix` is asked for the current system before it is asked about the
+    // flake, and under a short deadline, so that a `nix` which cannot answer
+    // takes ten seconds off this call rather than however long it would have
+    // taken to hang twice. On a host below its `min-free` threshold EVERY nix
+    // invocation first runs a garbage-collection scan, which is minutes --
+    // 2026-10-30, `Rust tests | aarch64-darwin`: the five tests here and in
+    // `ah-cli` that write a flake.nix each hit nextest's 300s timeout, while
+    // the two that write none passed instantly. Neither of the two `nix`
+    // strategies can work without an answer here, so both are skipped and the
+    // regex fallback -- which is what the deliberately malformed flakes in
+    // those tests need anyway -- is what answers.
+    if let Some(current_system) = current_system().await {
+        let (shells, timed_out) =
+            devshell_names_for_system(&flake_path, current_system.trim()).await;
+        if let Some(shells) = shells {
+            return Ok(shells);
+        }
 
-    // Fallback: try to get all devShells regardless of system
-    if let Ok(shells) = devshell_names_all_systems(&flake_path).await {
-        return Ok(shells);
+        // A `nix` that ran out of time on ONE system's `devShells` will run
+        // out of time on every system's, so the second strategy is skipped
+        // rather than paid for. Asking anyway cost each of the five devshell
+        // tests a second `NIX_EVAL_DEADLINE` back to back. A `nix` that
+        // ANSWERED and said no is a different case, and still worth the
+        // second question.
+        if timed_out {
+            // The one thing `.config/nextest.toml` asks of a bound here.
+            //
+            // Its devshell override argues against bounding these calls at
+            // all, and the reason is exact: "a timeout there would make a
+            // healthy-but-slow flake fall through to the regex parse, which
+            // cannot see devshells defined through overlays or let-bindings.
+            // That trades a visible timeout for a silently wrong answer in
+            // production."
+            //
+            // The objection is to the SILENCE, and it is right. A flake whose
+            // `devShells` are built by an overlay or bound in a `let` has
+            // names the regex cannot see, so a caller that gets the regex's
+            // answer after a deadline has an incomplete list and no reason to
+            // doubt it. So say so. The list is still returned -- a bounded
+            // partial answer is what the fallback chain is for -- but it is no
+            // longer indistinguishable from a complete one.
+            tracing::warn!(
+                flake = %flake_path.display(),
+                deadline_secs = NIX_EVAL_DEADLINE.as_secs(),
+                "`nix eval` did not answer within its deadline; falling back to parsing \
+                 flake.nix with a regex. Devshells defined through an overlay or a \
+                 let-binding are invisible to that parse, so this list may be incomplete."
+            );
+        } else {
+            // Fallback: try to get all devShells regardless of system
+            if let Ok(shells) = devshell_names_all_systems(&flake_path).await {
+                return Ok(shells);
+            }
+        }
     }
 
     // Final fallback to regex parsing for malformed flakes (e.g., in tests)
     devshell_names_regex(&flake_path).await
 }
 
-/// Try to get devshell names for the current system using nix eval
-async fn devshell_names_for_current_system(flake_path: &Path) -> Result<Vec<String>> {
-    // Get the current system first
-    let system_output = Command::new("nix")
-        .args([
+/// The system `nix` reports for this host, or `None` when `nix` cannot say so
+/// within [`NIX_LIVENESS_DEADLINE`].
+async fn current_system() -> Option<String> {
+    nix_stdout(
+        &[
             "eval",
             "--impure",
             "--raw",
             "--expr",
             "builtins.currentSystem",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .await
-        .context("Failed to run nix eval for current system")?;
+        ],
+        NIX_LIVENESS_DEADLINE,
+    )
+    .await
+    .answered()
+}
 
-    if !system_output.status.success() {
-        return Err(anyhow::anyhow!("nix eval failed for current system"));
-    }
-
-    let current_system = String::from_utf8(system_output.stdout)
-        .context("Invalid UTF-8 in nix eval output")?
-        .trim()
-        .to_string();
-
-    // Evaluate the devShells attribute for the current system
+/// Try to get devshell names for `current_system` using nix eval
+async fn devshell_names_for_system(
+    flake_path: &Path,
+    current_system: &str,
+) -> (Option<Vec<String>>, bool) {
     let flake_ref = format!("{}#devShells.{}", flake_path.display(), current_system);
-    let output = Command::new("nix")
-        .args([
+    let outcome = nix_stdout(
+        &[
             "eval",
             "--json",
             "--no-warn-dirty",
             &flake_ref,
             "--apply",
             "builtins.attrNames",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .await
-        .context("Failed to run nix eval for devShells")?;
-
-    if !output.status.success() {
-        return Err(anyhow::anyhow!("nix eval failed for devShells"));
+        ],
+        NIX_EVAL_DEADLINE,
+    )
+    .await;
+    match outcome {
+        NixOutcome::Answered(json_str) => (serde_json::from_str(&json_str).ok(), false),
+        NixOutcome::Failed => (None, false),
+        NixOutcome::TimedOut => (None, true),
     }
-
-    let json_str =
-        String::from_utf8(output.stdout).context("Invalid UTF-8 in nix eval devShells output")?;
-
-    let names: Vec<String> =
-        serde_json::from_str(&json_str).context("Failed to parse JSON output from nix eval")?;
-
-    Ok(names)
 }
 
 /// Try to get devshell names for all systems using nix eval
@@ -97,29 +202,20 @@ in if systems == [] then []
 else builtins.attrNames (devShells.${builtins.head systems})"#;
 
     let flake_ref = format!("{}#devShells", flake_path.display());
-    let output = Command::new("nix")
-        .args([
+    let json_str = nix_stdout(
+        &[
             "eval",
             "--json",
             "--no-warn-dirty",
             &flake_ref,
             "--apply",
             nix_expr,
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .await
-        .context("Failed to run nix eval for devShells (all systems)")?;
-
-    if !output.status.success() {
-        return Err(anyhow::anyhow!(
-            "nix eval failed for devShells (all systems)"
-        ));
-    }
-
-    let json_str = String::from_utf8(output.stdout)
-        .context("Invalid UTF-8 in nix eval devShells output (all systems)")?;
+        ],
+        NIX_EVAL_DEADLINE,
+    )
+    .await
+    .answered()
+    .ok_or_else(|| anyhow::anyhow!("nix eval failed for devShells (all systems)"))?;
 
     let names: Vec<String> = serde_json::from_str(&json_str)
         .context("Failed to parse JSON output from nix eval (all systems)")?;

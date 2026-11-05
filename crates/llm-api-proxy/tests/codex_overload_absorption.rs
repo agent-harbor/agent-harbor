@@ -445,9 +445,18 @@ async fn run_codex(test: &str, path: Transport, scenario: &str, policy: &[&str])
             let mut command = Command::new(proxy_bin());
             command
                 .arg("raw-tls-mitm-launch")
-                // Codex reaches the interceptor through HTTPS_PROXY (a
-                // statically linked binary cannot be connect-redirected);
-                // the redirect origin is required but unused.
+                // Codex reaches the interceptor through HTTPS_PROXY, so the
+                // redirect origin is required by the flag but matches nothing
+                // Codex connects to. The reason differs per platform; the
+                // outcome does not. On Linux the Codex binary is statically
+                // linked, so `Redirector::Native`'s LD_PRELOAD never takes and
+                // there is no interposed `connect(2)` at all. On macOS the shim
+                // does load, and every connect Codex makes runs through its
+                // hook — measured on `m4` over both MITM paths (H5): 32 Codex
+                // launches, 77 interposed connects, every one `no-match`
+                // against this dummy origin and none redirected. Redirection
+                // is HTTPS_PROXY's on both platforms. See
+                // specs/Halt-Discovery.md § Provider overload absorption.
                 .args(["--origin", "127.0.0.1:9"])
                 .arg("--out-dir")
                 .arg(&out_dir)

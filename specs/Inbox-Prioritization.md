@@ -1,8 +1,10 @@
 # Inbox Prioritization
 
-> **Status:** ☐ Proposed, 2026-10-13. Implemented so far: session priority, the
-> surface catalog and warmth function, and the REST server's warmth estimate
-> (milestones M0 to M2 of
+> **Status:** ☐ Proposed, 2026-10-13; navigation, familiarity and drafts added
+> 2026-10-21. Implemented so far: session priority, the
+> surface catalog and warmth function, the REST server's warmth estimate, and
+> the next-item selector serving `GET /api/v1/inbox` with `SessionCacheExpiring`
+> (milestones M0 to M2 and M4 of
 > `milestones/2026-10-14-Inbox-Prioritization.milestones.org`). Option names,
 > the recency boost, the four priority levels and the no-money UI rule were decided
 > on 2026-10-13; keeping a cache warm through a fork is under investigation
@@ -33,6 +35,14 @@ This document specifies the session priority, the cache-warmth estimate, the
 **next-item selector** that combines them, and a cache-aware timing mode for the
 existing auto-answer mechanism
 ([Agent Question Automation](Agent-Question-Automation.md#answering-policy-the---auto-answer-knob)).
+
+☐ Proposed (2026-10-21) on top of that: the inbox is not a separate screen but
+**Prev / Next buttons beside the notifications icon** that walk the selector's order
+through each item's own page ([Navigation](#navigation-prev-and-next-beside-the-bell));
+each item shows how much context the operator needs, from a model of
+[the operator's memory of the session](#the-operators-memory-of-a-session); and a
+manager's **draft answer** is shown on the item once it exists
+([Drafts on the item](#drafts-on-the-item)).
 
 ## Goals
 
@@ -288,10 +298,15 @@ How the REST server does it (`crates/ah-rest-server/src/cache_warmth.rs`):
   (`llmProvider.baseUrl`), else its agent's provider host. The model is the
   request's, or for activity alone the session's configured model. The auth
   mode is API key when the session names its own endpoint and key, else the mode
-  of the request's serving credentials account (its limit provider in the
-  credential registry), else API key when the server hands the agent its
-  provider's API-key variable. The plan state is read from the account's
-  recorded limit windows and re-read whenever they change.
+  of the request's serving credentials account, else API key when the server
+  hands the agent its provider's API-key variable. The account's mode is its
+  limit provider: in the server's own credential registry, else in the account
+  limits its database holds. On a hub the second covers the accounts a
+  remote proxy host pushed ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md),
+  AL17): a remote-mode fleet session is served by one of those, and the hub's
+  registry does not hold it. The plan state is read from the account's
+  recorded limit windows and re-read whenever they change, and so is an auth
+  mode that was still unknown: the windows can arrive after the first request.
 - **Timed transitions.** Each session has exactly one pending wake-up, at the
   instant its state next changes on its own: where the reach margin begins
   while it is `warm`, the deadline while it is `expiring`, none after. The
@@ -368,10 +383,17 @@ Every item shows why it is where it is, in one line, for example:
 - "High priority · cache warm, 3:12 left"
 - "Normal priority, raised · stopped 2 minutes ago"
 - "Normal priority · cache cold"
-- "Low priority · request-billed plan, timing does not change cost"
+- "Low priority · request-billed plan, timing does not matter"
 
 The countdown is shown for `exact` and `estimated` confidence. A `learned` estimate
 is shown as "likely warm" without seconds.
+
+The line is the level (", raised" when a boost lifted it), then what places the
+item, joined by " · ": the cache's state (nothing for an `unknown` surface or a
+working agent), and "stopped … ago" while the recency boost holds. An item with
+neither says how long it has waited ("waiting 2 hours"), and an async feedback
+request says "agent still working". No line contains a currency, a price, a cost,
+a token count or the stake.
 
 ### Notifications
 
@@ -380,13 +402,156 @@ is not open, a `SessionCacheExpiring` event is raised through
 [Notification Routing](Notification-Routing.md), so the user can be told on another
 channel.
 
+As implemented (M4): the deadline is the **cache** boost's (the cache deadline
+minus the reach margin); a recency boost raises nothing, since it saves no cache.
+The notice is raised once per wait of a session (an item), to the organization's
+`operator` role, with the item's explanation as its body. The server cannot yet
+tell whether an inbox is open: that needs the inbox stream and cursors
+([CLI and Streaming](#cli-and-streaming)). Until they exist the notice is raised
+whether or not one is.
+
+### How the server serves it
+
+`GET /api/v1/inbox` ([REST-Service/API.md](REST-Service/API.md#inbox)) is computed
+in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inbox`:
+
+- **Candidates.** Every session the caller may list (the session list's scoping)
+  whose work has no final outcome and whose timeline says it waits. A `stopped`
+  session is not final: one that stopped or went dormant on an unanswered question
+  stays in the inbox, as
+  [Agent-Question-Automation.md](Agent-Question-Automation.md#human-fallback-inline-card--inbox-on-stop)
+  requires. No event marks a wait answered, so a fold
+  over the timeline decides it: the agent parks (`session_awaiting_input`, its
+  `session_awaiting_input_kind` refinement, `agent_question`, `login_required`) and
+  is released by a resume, user input, a tool call or a final status. The fold is
+  kept per session, hydrated from the session's history (store and recording) the
+  first time the inbox reads it and then fed the store's live events.
+- **Kinds.** A question or a pending-question refinement is a blocked question; a
+  login request is a login request; any other park is an ended turn. A native
+  agent's permission prompt reaches the server as a pending question, so it is
+  listed as a blocked question: no timeline event tells a permission gate apart yet.
+  Async feedback requests are not collected yet.
+- **Entered time.** The first park of the wait; the item's id is the session and
+  that time, so it stays the same while the wait is refined.
+- **Time.** The server's warmth clock (`CacheWarmthTracker::clock`), so tests move
+  it. The response carries `nextChangeAt`, the next instant a boost ends or a cache
+  changes state, so clients fetch again then instead of polling.
+
+## Navigation: Prev and Next beside the Bell
+
+☐ The Input Required Modal is retired. A modal shrinks the screen the operator
+decides on, and the task-details page — with the review record of
+[Milestones-Files.md → Review record](Milestones-Files.md#review-record) in its
+sidebar — gives more context for a decision than a modal can.
+
+Instead, the header carries two buttons immediately beside the notifications icon:
+
+- **Next** opens the top item of the selector's order (excluding the one on screen)
+  on its own page: the task-details page of the waiting session, focused on the
+  waiting session and scrolled to the question card; or, for an async feedback
+  request with prepared content, the feedback request screen
+  ([Agent-Feedback.md](Agent-Feedback.md)).
+- **Prev** walks back through the items visited in this inbox session, as before.
+
+The notifications icon keeps its counter and the two urgency levels. Answering an
+item on its page does not navigate on its own; the operator presses **Next** when
+ready, so a page is never replaced while being read (the [Stability](#stability)
+rule). Keyboard: `]` for Next and `[` for Prev when no text field has focus. The TUI
+dashboard gets the same two actions.
+
+**Auto-switch** (☐ FES-AREQ7, stated by the developer on 2026-11-04; off by
+default, a per-surface option). As soon as the item on screen leaves its
+waiting state because of the operator's own action (an instruction sent, a
+question answered, a permission granted, so the session is working again), the
+surface moves on to the next item and puts the focus in that item's input box.
+The operator keeps typing or speaking to get one session after another out of
+its idle state, without pressing Next. Why: the developer wants the most
+efficient way to unblock many sessions. Observed: with auto-switch on, sending
+an instruction to an idle session brings up the next waiting item with its
+input box focused; with it off, nothing moves. Auto-switch never moves while
+the operator is typing, never moves for a change the operator did not cause
+(the [Stability](#stability) rule still holds), and stops at the end of the
+inbox.
+
+An item's page shows the selector's one-line [explanation](#explanation) in a strip
+under the header while the operator arrived through Next, with the position
+("2 of 5").
+
+## CLI and Streaming
+
+☐ Proposed (2026-10-23). The inbox is a server feature other tools build on, not
+something each tool re-implements (FM-AREQ16): a terminal tool that shows the
+operator their waiting sessions, a manager watching its campaign, a status line.
+They all read the selector's order and move a shared **cursor**:
+
+- `ah inbox list`, `ah inbox watch` (a stream of `item.added`, `item.updated` and
+  `item.resolved`, resumable with `--since`, with a blocking `--until-event` form)
+  and `ah inbox next` / `ah inbox prev` ([CLI/inbox.md](CLI/inbox.md)).
+- REST: `GET /api/v1/inbox` (the order, as now), `GET /api/v1/inbox/events` (SSE of
+  the same events, `Last-Event-ID` resumable), and
+  `POST /api/v1/inbox/cursors/{name}/next` and `…/prev`, which return the item
+  landed on.
+- A **cursor** is server state per user: the item it is on and the items it visited.
+  Prev / Next beside the WebUI bell, in the session TUI's status line
+  ([Agent-Activity-TUI-PRD.md → Inbox and progress in the status line](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line))
+  and `ah inbox next` use the user's default cursor per client device, so the
+  terminal and the browser on one machine walk the inbox together; a tool that keeps
+  its own place names its own cursor.
+- A manager follows the items of its own campaign with
+  `ah inbox watch --launched-by @<self>`, and is woken by
+  `session.awaiting_input` on its notification channel
+  ([Agent-Notification-Channel.md → 2](Agent-Notification-Channel.md#2-progress-from-sessions-this-agent-spawned)).
+
+## The Operator's Memory of a Session
+
+☐ How much context an item needs depends on whether the operator still remembers
+the session. Agent Harbor models that with one fact per (operator, session): the
+time of the operator's **last interaction** — a message or answer they sent to the
+session, a terminal they attached to it, or its task-details page in the foreground
+for more than `familiarity-dwell` (default 20 seconds).
+
+- **Familiar** — the last interaction is within `familiarity-window` (default 2
+  hours). The item is shown in the most vanilla way: the third-party agent's own
+  messages since the operator was last there, and the question it raised. No
+  summary is put in front of them.
+- **Unfamiliar** — otherwise, including a session the operator never interacted
+  with. The item leads with the session's **executive summary** — the plan's
+  `:executive_summary:` and current milestone, or for a session without a plan its
+  stored summary ([CLI/session.md → ah session status](CLI/session.md#ah-session-status))
+  — above the same messages.
+
+The summary is made current **when the item enters the inbox**, not when it is
+displayed: a stopped session's cache is warmest at that moment, so the refresh is a
+cheap maintenance turn
+([Keeping the cache warm](#keeping-the-cache-warm-experimental), strategy 1), and the
+summary is ready before the operator arrives. It is refreshed only if it is stale:
+its last change predates the session's last milestone transition, commit or
+question. The refresh writes the durable summary; nothing is generated for the view
+itself ([WebUI-PRD.md → No LLM-generated screens](WebUI-PRD.md#no-llm-generated-screens)).
+An unfamiliar item whose summary could not be refreshed shows the last one with its
+age.
+
+The recency boost below uses the session's stop time, not this fact; the two answer
+different questions — whose cache and memory are freshest, and whether this operator
+needs reminding.
+
+## Drafts on the Item
+
+☐ Once a manager has prepared a draft
+([Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline)),
+the item's question card shows it pre-selected or pre-filled with its rationale,
+confidence and drafter, and a **Send draft** button. The explanation line gains
+"draft ready". A draft does not change the item's place in the order.
+
 ## WebUI Changes
 
-- **Input Required Modal.** Items follow the selector's order. Each shows its
-  priority chip, the warmth chip with the countdown and the explanation line, and a
-  priority control. **Next** and auto-advance after an answer use the selector. The
-  progress indicator stays ("2 of 5").
-- **Auto-show inbox.** Opens on the selector's top item rather than the newest.
+- **Prev / Next beside the bell** replace the Input Required Modal
+  ([Navigation](#navigation-prev-and-next-beside-the-bell)). Each item's page shows
+  its priority chip, the warmth chip with the countdown, the explanation line and a
+  priority control.
+- **Auto-show inbox** is retired with the modal: nothing takes over the screen when
+  an item arrives. The counter and, where configured, a desktop notification tell
+  the operator; **Next** takes them there.
 - **Session cards.** A priority chip (except `normal`), and, on stopped sessions, a
   warmth indicator: "warm 12m", "expiring", "cold", or nothing for `neutral` and
   `unknown`.
@@ -410,11 +575,11 @@ knows about the cache.
 `--auto-answer-timing` selects when the Manager's decision for a waiting item is
 evaluated:
 
-| Value            | Evaluated                                                                                        |
-| ---------------- | ------------------------------------------------------------------------------------------------ |
-| `elapsed`        | When the autonomy curve schedules it, by time since the question. Today's behavior; the default. |
-| `cache-deadline` | At `deadline − fire margin` if the user has not answered by then; otherwise as `elapsed`.        |
-| `earliest`       | At whichever of the two comes first.                                                             |
+| Value            | Evaluated                                                                                                                                                                                       |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `elapsed`        | At `time-to-answer` after the item entered the inbox, or when an explicit autonomy curve schedules it ([answering timeline](Agent-Question-Automation.md#the-answering-timeline)). The default. |
+| `cache-deadline` | At `deadline − fire margin` if the user has not answered by then; otherwise as `elapsed`.                                                                                                       |
+| `earliest`       | At whichever of the two comes first.                                                                                                                                                            |
 
 The cache deadline is used only when the session is `warm`, the confidence is
 `exact` or `estimated`, and the stake is at least `boost-threshold`. On other
@@ -517,21 +682,26 @@ ships.
 
 ## Configuration
 
-These keys are added to [Configuration](Configuration.md) and
-`configuration-keys-inventory.md` when the implementation lands.
+The `inbox.*` keys are in [Configuration](Configuration.md#inbox-section) and
+`configuration-keys-inventory.md` (M4, 2026-11-05: `default-priority` and the six
+selector keys; the familiarity and navigation keys arrive with their milestones).
+The `manager.*` keys are added when their milestones land.
 
-| Key                           | Type                                | Default               | Purpose                                                                                           |
-| ----------------------------- | ----------------------------------- | --------------------- | ------------------------------------------------------------------------------------------------- |
-| `inbox.default-priority`      | `urgent\|high\|normal\|low`         | `normal`              | Priority of a session created without one                                                         |
-| `inbox.cache-boost`           | boolean                             | `true`                | Apply the cache-warm boost                                                                        |
-| `inbox.boost-threshold`       | integer (token equivalents)         | `25000`               | Minimum stake for a cache-warm boost                                                              |
-| `inbox.local-boost-threshold` | duration                            | `10s`                 | Minimum expected prefill time for a cache-warm boost on local inference                           |
-| `inbox.recency-window`        | duration or `off`                   | `10m`                 | How long a session that just stopped stays boosted                                                |
-| `inbox.reach-margin`          | duration or `auto`                  | `auto` (60 s / 3 min) | Time a user needs to answer an item                                                               |
-| `inbox.notify-before`         | duration or `off`                   | `off`                 | Raise `SessionCacheExpiring` this long before a boosted deadline                                  |
-| `manager.auto-answer-timing`  | `elapsed\|cache-deadline\|earliest` | `elapsed`             | When the Manager's decision is evaluated; CLI `--auto-answer-timing`, env `AH_AUTO_ANSWER_TIMING` |
-| `manager.keep-cache-warm`     | `off\|auto`                         | `off`                 | Keep a waiting session's cache warm; CLI `--keep-cache-warm`, env `AH_KEEP_CACHE_WARM`            |
-| `manager.keep-warm-max-idle`  | duration                            | `2h`                  | Stop keeping a session warm after this long without a reply                                       |
+| Key                           | Type                                | Default               | Purpose                                                                                                                                 |
+| ----------------------------- | ----------------------------------- | --------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `inbox.default-priority`      | `urgent\|high\|normal\|low`         | `normal`              | Priority of a session created without one                                                                                               |
+| `inbox.cache-boost`           | boolean                             | `true`                | Apply the cache-warm boost                                                                                                              |
+| `inbox.boost-threshold`       | integer (token equivalents)         | `25000`               | Minimum stake for a cache-warm boost                                                                                                    |
+| `inbox.local-boost-threshold` | duration                            | `10s`                 | Minimum expected prefill time for a cache-warm boost on local inference                                                                 |
+| `inbox.recency-window`        | duration or `off`                   | `10m`                 | How long a session that just stopped stays boosted                                                                                      |
+| `inbox.reach-margin`          | duration or `auto`                  | `auto` (60 s / 3 min) | Time a user needs to answer an item                                                                                                     |
+| `inbox.notify-before`         | duration or `off`                   | `off`                 | Raise `SessionCacheExpiring` this long before a boosted deadline                                                                        |
+| `inbox.familiarity-window`    | duration                            | `2h`                  | How long after the operator's last interaction a session counts as familiar                                                             |
+| `inbox.familiarity-dwell`     | duration                            | `20s`                 | Foreground time on a task-details page that counts as an interaction                                                                    |
+| `inbox.navigation`            | `follow\|open`                      | `follow`              | What Next does in a terminal when no local window shows the session: follow it in the current session TUI, or open a new window or pane |
+| `manager.auto-answer-timing`  | `elapsed\|cache-deadline\|earliest` | `elapsed`             | When the Manager's decision is evaluated; CLI `--auto-answer-timing`, env `AH_AUTO_ANSWER_TIMING`                                       |
+| `manager.keep-cache-warm`     | `off\|auto`                         | `off`                 | Keep a waiting session's cache warm; CLI `--keep-cache-warm`, env `AH_KEEP_CACHE_WARM`                                                  |
+| `manager.keep-warm-max-idle`  | duration                            | `2h`                  | Stop keeping a session warm after this long without a reply                                                                             |
 
 ## Testing Strategy
 
@@ -567,6 +737,19 @@ test and its harness.
   explanation lines, the countdown, that no money is shown, and that the visible
   item is not replaced while it is shown; a contract test keeping the mock server's
   responses on the server's OpenAPI schema; a TUI golden snapshot.
+- **Navigation.** Playwright against the mock server: Next opens the top item's
+  task-details page focused on its question card, or the feedback request screen;
+  Prev walks visit history; answering does not navigate; `[` and `]` work outside
+  text fields; no modal exists.
+- **Familiarity.** Unit tests of the interaction rules (message, attach, dwell
+  threshold) with a test clock; a REST test that an item entering the inbox for an
+  unfamiliar session with a stale summary schedules exactly one refresh and a
+  familiar one none; a WebUI test that the summary leads only unfamiliar items.
+- **Drafts.** A Manager golden-snapshot test of the Draft answer prompt for both
+  drafters; a REST and WebUI test that a draft appears on the item, Send draft
+  delivers it through `Session::deliver`, and a draft arriving after the operator
+  answered is discarded; a timer test that `time-to-answer` is held while the
+  item is on screen.
 - **Auto-answer timing.** Schedule unit tests per mode, and a Manager
   golden-snapshot test in the style of
   [Agent Question Automation, Layer 5](Agent-Question-Automation.md#layer-5--manager-stream-golden-snapshot-e2e-for-auto-answering-the-load-bearing-coverage):
@@ -588,6 +771,8 @@ test and its harness.
    ([Fork Keep-Warm](../docs/research/Prompt-Cache-Lifetimes/Fork-Keep-Warm.md)).
 2. Do provider terms allow automated keep-warm traffic on subscription plans?
 3. Is 10 minutes the right default recency window?
+4. Is 2 hours the right familiarity window, and should it grow with how long the
+   operator spent on the session?
 
 ## Implementation Outline
 
@@ -601,6 +786,8 @@ order:
 5. Next-item selector and WebUI changes.
 6. Deadline-anchored auto-answer timing.
 7. TUI parity.
+   7a. Prev / Next navigation replacing the modal; the familiarity record and
+   summary refresh at inbox entry; drafts on the item.
 8. Maintenance turns before expiry for campaign sessions.
 9. Keep-warm strategies (experimental), gated per agent and surface by the fork
    results.

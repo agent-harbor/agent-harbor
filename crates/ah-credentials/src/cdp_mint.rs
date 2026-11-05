@@ -856,7 +856,7 @@ pub async fn probe_organization(
         .header("anthropic-version", "2023-06-01")
         .header("anthropic-beta", "oauth-2025-04-20")
         .json(&json!({
-            "model": "claude-haiku-4-5",
+            "model": ah_domain_types::model_defaults::ANTHROPIC_PROBE,
             "max_tokens": 1,
             "messages": [{ "role": "user", "content": "ping" }],
         }))

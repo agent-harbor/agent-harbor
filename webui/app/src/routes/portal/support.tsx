@@ -12,12 +12,15 @@
 
 import { Title } from '@solidjs/meta';
 import { SupportTicketForm } from '~/components/portal';
+import { HostedOnlyRoute } from '~/components/platform/HostedOnlyRoute';
 
 export default function PortalSupportPage() {
   return (
-    <>
-      <Title>Support - Agent Harbor Portal</Title>
-      <SupportTicketForm />
-    </>
+    <HostedOnlyRoute areaLabel="Support tickets">
+      <>
+        <Title>Support - Agent Harbor Portal</Title>
+        <SupportTicketForm />
+      </>
+    </HostedOnlyRoute>
   );
 }

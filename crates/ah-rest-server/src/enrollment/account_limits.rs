@@ -23,6 +23,12 @@
 //! whose own `executor_id` claim differs from the SVID is refused and audited.
 //! Every refusal carries only a fixed code; the reason is logged to the
 //! `ah_audit` target, never told to the peer.
+//!
+//! From milestone AL39 a report may also carry the credential facts of the
+//! credentials the executor holds (`facts`), stored under the same device in
+//! the batch's transaction; one carrying a roster or a device status is
+//! refused `bad_request` and stores nothing (an executor holds no registry
+//! and shows no dashboard).
 
 use ah_executor_control_proto::account_limits::{
     AccountLimitObservationsRefused, AccountLimitObservationsReported, BAD_REQUEST_CODE,
@@ -90,6 +96,7 @@ pub async fn report_executor_observations(
         Ok(Ok(ack)) => Ok(AccountLimitObservationsReported {
             acked_through_seq: ack.acked_through_seq,
             clock_skew_ms: ack.clock_skew_ms,
+            accepted: ack.accepted,
         }),
         // The executor restarted its numbering (a lost or restored database):
         // it renumbers above the server's sequence and reports again. The

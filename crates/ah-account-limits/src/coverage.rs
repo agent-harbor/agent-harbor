@@ -556,12 +556,38 @@ pub const PROVIDERS: &[ProviderCoverage] = &[
             source(ProviderApi, "moonshot.balance", C, &[]),
         ],
     },
+    // Milestone AL29: MiniMax's Token Plan, an OpenCode `minimax` key, by the
+    // same rules as AL20's providers. The remains endpoint is the community's
+    // reading until AL29's live step.
+    ProviderCoverage {
+        provider: LimitProvider::Minimax,
+        sources: &[
+            source(ProxyBody, "minimax.remains", U, &[AgentOwnUsageCall]),
+            source(ProviderApi, "minimax.remains", U, &[]),
+        ],
+    },
     ProviderCoverage {
         provider: LimitProvider::Zai,
         sources: &[
             source(ProxyBody, "zai.quota_limit", U, &[AgentOwnUsageCall]),
             source(ProviderApi, "zai.quota_limit", U, &[]),
         ],
+    },
+    // Milestone AL32: the Kimi Code membership. Moonshot publishes no usage
+    // endpoint for it, so its only source is its own Messages answer's
+    // rate-limit headers, read by the `kimi_code.key_check` collector — a
+    // quota probe, run only within `[credentials.account-limits.probe]`'s
+    // bounds, like the setup-token probe. Whether the gateway sends such a
+    // header family at all is unconfirmed until the live step; an answer
+    // without one records no window and is not a failure.
+    ProviderCoverage {
+        provider: LimitProvider::KimiCode,
+        sources: &[source(
+            QuotaProbe,
+            "kimi_code.key_check",
+            U,
+            &[Requirement::ProbeAllowed],
+        )],
     },
     ProviderCoverage {
         provider: LimitProvider::Qwen,
@@ -604,6 +630,10 @@ pub const AGENTS: &[AgentCoverage] = &[
             LimitProvider::DeepSeek,
             LimitProvider::Moonshot,
             LimitProvider::Zai,
+            // Milestone AL29: its MiniMax key.
+            LimitProvider::Minimax,
+            // Milestone AL32: its Kimi Code membership key.
+            LimitProvider::KimiCode,
             LimitProvider::AnthropicApi,
             LimitProvider::OpenAiApi,
             LimitProvider::GoogleApi,
@@ -729,8 +759,8 @@ mod tests {
     use super::*;
     use crate::api_collectors::{
         AnthropicOauthUsageCollector, ChatgptWhamUsageCollector, DeepSeekBalanceCollector,
-        GithubCopilotUserCollector, GoogleCodeAssistQuotaCollector, MoonshotBalanceCollector,
-        OpenRouterKeyCollector, ZaiQuotaLimitCollector,
+        GithubCopilotUserCollector, GoogleCodeAssistQuotaCollector, MinimaxRemainsCollector,
+        MoonshotBalanceCollector, OpenRouterKeyCollector, ZaiQuotaLimitCollector,
     };
     use crate::bodies::UsageEndpoint;
     use crate::browser_pages::BrowserService;
@@ -739,6 +769,127 @@ mod tests {
     use crate::model::{CredentialAuth, CredentialFamily};
     use crate::screens::ScreenSurface;
     use crate::text::MessageSurface;
+
+    /// The usage sources of the coding-plan providers, in one place, because
+    /// an operator-side limits sweeper reads them: for each provider, the
+    /// `--service` name a browser page would be read under, the origin and
+    /// the path of the key-based endpoint, and whether a browser page exists
+    /// at all.
+    ///
+    /// **No coding-plan provider has a browser page.** Their only usage
+    /// source is the key-based endpoint below, which is also the call the
+    /// vendor's own web app makes (that is how the community scripts found
+    /// the Z.ai and MiniMax ones), so reading it with the key needs no
+    /// browser session. [`BrowserService`] therefore has no variant for any
+    /// of them, and the coverage table lists no `browser_page` source; this
+    /// test fails if either changes without the other.
+    ///
+    /// `moonshot` here is the pay-as-you-go Kimi API Platform. The Kimi Code
+    /// membership (`kimi-code`) is listed too, with no usage endpoint of its
+    /// own: Moonshot publishes none, so its source is the Messages answer's
+    /// rate-limit headers, read by the `kimi_code.key_check` quota probe
+    /// (milestone AL32).
+    #[test]
+    fn the_coding_plan_providers_usage_endpoints_are_pinned_for_the_sweeper() {
+        for (provider, service_name, origin, endpoint) in [
+            (
+                LimitProvider::Moonshot,
+                "moonshot",
+                crate::api_collectors::MOONSHOT_BASE_URL,
+                UsageEndpoint::MoonshotBalance,
+            ),
+            (
+                LimitProvider::Zai,
+                "zai",
+                crate::api_collectors::ZAI_BASE_URL,
+                UsageEndpoint::ZaiQuotaLimit,
+            ),
+            (
+                LimitProvider::Minimax,
+                "minimax",
+                crate::api_collectors::MINIMAX_BASE_URL,
+                UsageEndpoint::MinimaxRemains,
+            ),
+        ] {
+            // The stored spelling is the service name a browser page would
+            // use, as every `BrowserService::as_str` is its provider's.
+            assert_eq!(provider.as_str(), service_name);
+            assert_eq!(endpoint.limit_provider(), provider);
+            assert_eq!(endpoint.method(), "GET");
+            assert!(origin.starts_with("https://"), "{origin}");
+
+            // No browser page: not in `BrowserService`, and no
+            // `browser_page` source in the coverage table.
+            assert_eq!(
+                BrowserService::for_limit_provider(provider),
+                None,
+                "{provider} has no browser page"
+            );
+            let entry = provider_coverage(provider).expect("listed");
+            assert!(
+                entry.sources.iter().all(|source| source.source != CoverageSource::BrowserPage),
+                "{provider} lists a browser_page source but has no BrowserService"
+            );
+
+            // Exactly one provider-API source, and it is this endpoint's
+            // collector.
+            let api: Vec<&str> = entry
+                .sources
+                .iter()
+                .filter(|source| source.source == CoverageSource::ProviderApi)
+                .map(|source| source.surface)
+                .collect();
+            assert_eq!(api.len(), 1, "{provider}");
+            assert!(
+                api[0].starts_with(service_name),
+                "{provider}: the collector id {} should name its service",
+                api[0]
+            );
+        }
+
+        // The membership has no usage endpoint at all: its one source is a
+        // quota probe against its own Messages API, and it has no browser
+        // page either.
+        assert_eq!(LimitProvider::KimiCode.as_str(), "kimi-code");
+        assert_eq!(
+            crate::key_check::KIMI_CODE_BASE_URL,
+            "https://api.kimi.ai/coding"
+        );
+        assert!(
+            !UsageEndpoint::ALL
+                .iter()
+                .any(|endpoint| endpoint.limit_provider() == LimitProvider::KimiCode),
+            "the Kimi Code membership publishes no usage endpoint"
+        );
+        assert_eq!(
+            BrowserService::for_limit_provider(LimitProvider::KimiCode),
+            None
+        );
+        let membership = provider_coverage(LimitProvider::KimiCode).expect("listed");
+        assert_eq!(
+            membership
+                .sources
+                .iter()
+                .map(|source| (source.source, source.surface))
+                .collect::<Vec<_>>(),
+            vec![(CoverageSource::QuotaProbe, "kimi_code.key_check")]
+        );
+
+        // The three paths, spelled out, so a change to any of them is a
+        // change to this test and to the sweeper's note in the spec.
+        assert_eq!(
+            UsageEndpoint::MoonshotBalance.path(),
+            "/v1/users/me/balance"
+        );
+        assert_eq!(
+            UsageEndpoint::ZaiQuotaLimit.path(),
+            "/api/monitor/usage/quota/limit"
+        );
+        assert_eq!(
+            UsageEndpoint::MinimaxRemains.path(),
+            "/v1/api/openplatform/coding_plan/remains"
+        );
+    }
 
     /// Forces a decision for a new agent variant at compile time: adding a
     /// variant to `AgentSoftware` breaks this match until someone reads this
@@ -970,6 +1121,11 @@ mod tests {
                 "moonshot.balance",
             ),
             (CredentialFamily::Zai, LimitProvider::Zai, "zai.quota_limit"),
+            (
+                CredentialFamily::Minimax,
+                LimitProvider::Minimax,
+                "minimax.remains",
+            ),
         ] {
             let entry = provider_coverage(provider).expect("listed");
             assert!(!entry.sources.is_empty());
@@ -1076,9 +1232,14 @@ mod tests {
             Box::new(DeepSeekBalanceCollector::new()),
             Box::new(MoonshotBalanceCollector::new()),
             Box::new(ZaiQuotaLimitCollector::new()),
+            Box::new(MinimaxRemainsCollector::new()),
         ];
-        // The setup-token probe (AL25) is its own rank.
-        let probe = crate::probe::AnthropicUnifiedProbeCollector::new();
+        // The quota probes (AL25's setup-token probe, AL32's Kimi Code key
+        // check) are their own rank.
+        let probes: Vec<Box<dyn AccountLimitCollector>> = vec![
+            Box::new(crate::probe::AnthropicUnifiedProbeCollector::new()),
+            Box::new(crate::KimiCodeKeyCheckCollector::new()),
+        ];
         for entry in AGENTS {
             for provider in entry.providers {
                 for kind in kinds() {
@@ -1103,8 +1264,11 @@ mod tests {
                         .map(|collector| collector.id().as_str())
                         .collect();
                     assert_eq!(listed(ProviderApi), supported, "provider_api: {what}");
-                    let probed: BTreeSet<&'static str> =
-                        probe.supports(&account).then(|| probe.id().as_str()).into_iter().collect();
+                    let probed: BTreeSet<&'static str> = probes
+                        .iter()
+                        .filter(|probe| probe.supports(&account))
+                        .map(|probe| probe.id().as_str())
+                        .collect();
                     assert_eq!(listed(QuotaProbe), probed, "quota_probe: {what}");
 
                     let bodies: BTreeSet<&'static str> = UsageEndpoint::ALL

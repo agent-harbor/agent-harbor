@@ -199,6 +199,9 @@ pub enum NotificationKind {
     ExecutorUnhealthy,
     QuotaExceeded,
     ResourceCleanupSuggested, // level-triggered: a resource is a prime cleanup candidate (see Task-Resource-Management.md)
+
+    // Inbox-driven
+    SessionCacheExpiring,     // a boosted inbox item's cache deadline is within inbox.notify-before (see Inbox-Prioritization.md)
 }
 
 pub enum Urgency {

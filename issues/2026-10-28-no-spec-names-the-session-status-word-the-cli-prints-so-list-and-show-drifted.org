@@ -1,0 +1,96 @@
+#+TITLE: No specification names the session status word the CLI prints, so =ah session list= rendered =Running= while =ah session show=, =--status= and the JSON carried =running=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-28
+  :observed_in: agent-harbor @ a22c9283441
+  :area: crates/ah-cli/src/session_cmd.rs, crates/ah-cli/src/task.rs, crates/ah-rest-api-contract/src/types.rs, crates/ah-notification-routing/src/agent_session_producers.rs, specs/CLI/session.md
+  :END:
+
+* Observed
+
+  One session status, three spellings across the human-facing CLI text at
+  =a22c9283441=:
+
+  - =ah session list= rendered the status column with the =Debug= derive, so
+    a running session printed as =Running= and a completed one as
+    =Completed= (=format_session_list_row= in =session_cmd.rs=). The unit
+    test =session_list_rows_carry_the_reported_outcome= pinned exactly that:
+    #+begin_example
+    demo-repo/feature	Running	outcome: partial
+    #+end_example
+  - =ah session show= rendered the same field with =Display=, which is the
+    lowercase wire word (=SessionStatus='s =Display= in
+    =ah-rest-api-contract/src/types.rs=): =Status:    running=.
+  - =ah session report= and =ah agent monitor= print how the work ended with
+    a third word set — =succeeded= / =failed= / =cancelled= —
+    (=TerminalOutcome::as_str= in =agent_session_producers.rs=), alongside
+    the lifecycle status =completed= / =failed= / =cancelled=.
+
+  A reader who copies the word =list= printed into =ah session list --status
+  Running= filters on a word the server does not know; a reader comparing
+  the output of =list= with =show= sees two words for one state.
+
+  =ah task sessions= has the same shape of defect one row over: its
+  =status= field is a plain string, and =TaskIdRestArgs::run_sessions= in
+  =task.rs= formats it with ={:?}=, so the row prints the word in quotes
+  (="running"=). That path is read from source, not measured on a live
+  server.
+
+* Expected
+
+  Not specified. =specs/CLI/session.md= § "ah session list" writes the
+  status word only as a filter value — "use =ah session list --status
+  running= to discover recent running sessions" (body text under SESSION
+  IDENTIFIERS) — and § "ah session children" writes it only as a JSON value
+  (="status": "running"=, ="status": "completed"=). Neither says what the
+  human-readable column prints, and no spec says whether the outcome words
+  of a report (=succeeded=) and the lifecycle words of a status
+  (=completed=) are meant to be one vocabulary or two.
+
+  Proposed: add a clause to =specs/CLI/session.md= stating that every
+  human-facing rendering of a session's lifecycle status (=list=, =show=,
+  =report=, =monitor=, =task sessions=) prints the same word the JSON
+  =status= field carries and =--status <STATUS>= accepts — the lowercase
+  value set of =SessionStatus= (=queued=, =provisioning=, =running=,
+  =pausing=, =paused=, =resuming=, =stopping=, =stopped=, =completed=,
+  =failed=, =cancelled=, =finished=, =reclaimed=) — so that a listed word
+  feeds back as a filter unchanged. The same clause should name the outcome
+  axis (=succeeded= / =failed= / =cancelled=, how a unit of work ended) as
+  a distinct vocabulary from the lifecycle axis, or decide to fold the two,
+  so that a reader seeing =failed= in a report and =failed= in a list knows
+  whether they read the same fact.
+
+* Evidence
+
+  Code read at =a22c9283441=: =format_session_list_row= used ={:?}= on
+  =session.status=; =format_session_detail= used ={}=; =SessionStatus= is
+  =#[serde(rename_all = "lowercase")]= with a matching =Display=. The
+  pre-fix unit test asserted the PascalCase row quoted above. Found by a
+  CLI-surface audit on 2026-10-28; this file records the gap it exposed,
+  not the fix.
+
+  The fix for the =list= / =show= half is on =fix/ah-session-state-vocabulary=
+  (commit "fix(cli): render the session status in =ah session list= with
+  the same word =ah session show= prints"): =list= now uses =Display=, and
+  =session_list_and_show_render_a_status_with_one_vocabulary= asserts, for
+  every =SessionStatus= variant, that the =list= column, the =show= line and
+  the serde value are one string. What remains open is the spec clause, the
+  outcome-versus-lifecycle decision, and the =ah task sessions= row.
+
+* Suggested direction
+
+  Write the spec clause first, since it decides whether =TerminalOutcome='s
+  words change. If the two axes stay distinct — which the code's own doc
+  comment argues for (=TerminalOutcome= "is NOT the terminal set, and the
+  difference is deliberate") — the clause costs one paragraph and no code.
+  Folding them would retire =succeeded= in favour of =completed= across the
+  report and the notification channel, which touches stored reports.
+
+* Related
+
+  - [[file:2026-10-28-the-three-session-state-views-disagree-for-a-stopped-session.org]]
+    — the same three commands disagreeing on the /state/ (stopped versus
+    running versus absent), not on the /spelling/ of one state.
+  - =specs/CLI/session.md= § "ah session list", § "ah session children".

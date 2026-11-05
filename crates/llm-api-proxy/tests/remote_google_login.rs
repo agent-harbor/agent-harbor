@@ -614,7 +614,10 @@ async fn google_login_failures_and_the_per_host_ca_rule() {
     .await;
     log.check(
         status == 502,
-        format!("the Google token host is refused: {head:?}"),
+        format!(
+            "the Google token host is refused under the Q26 CA (remote_proxy_ca_rotation_required \
+             stays 502, Q111): {head:?}"
+        ),
     );
     let (status, _, _) = connect_tunnel(
         proxy.addr(),
@@ -730,7 +733,7 @@ async fn google_login_failures_and_the_per_host_ca_rule() {
 
     let gcp = device.open_session(&proxy, &ca_pem, "agy", "agy-gcp").await;
     log.check(
-        gcp.status == 502 && error_code(&gcp) == "remote_proxy_unsupported_credential",
+        gcp.status == 403 && error_code(&gcp) == "remote_proxy_unsupported_credential",
         format!("a gcp login is not served: {}", error_code(&gcp)),
     );
     log.check(

@@ -99,6 +99,7 @@
 
 * Related
 
+  - [[file:2026-10-29-ah-session-show-fetches-the-whole-session-table-to-count-one-sessions-children.org]] — the same absent query paid by `ah session show` on every invocation, with the server's `perPage: 0` reconciliation on top; proposes a child count on the session view as the `show`-side fix
   - `specs/Agent-Notification-Channel.md` § "2. Progress from sessions this agent spawned", § "Keeping the bar high"
   - `milestones/2026-10-01-agentic-ux-improvements.milestones.org` § M1, § M2 — what closed the rest of this file
   - `crates/ah-notification-routing/src/fan_out_parent.rs` — `FanOutParent`, which already reasons over the child set

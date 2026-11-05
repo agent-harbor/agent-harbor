@@ -1,0 +1,100 @@
+#+TITLE: The first launch after a successful hot upgrade replaces the upgraded daemon, and a daemon a recorder respawns is replaced by the next launch of the same build
+
+* Issue
+  :PROPERTIES:
+  :status: fixed (2026-11-03, LU-M1; the PATH part of the identity remains, see Remaining gap)
+  :recorded: 2026-11-03
+  :observed_in: fleet pin 7521d7f30 (ah 0.6.16 release) handing over to a debug build of agents 2abe08905, in an isolated AH_HOME on nixos-ci-bare-003
+  :area: crates/ah-cli/src/daemon/upgrade.rs (spawn_activation_successor), crates/ah-cli/src/daemon/runtime.rs (DaemonPidFile.version), crates/ah-tui/src/record.rs (daemon_spawn_args_for_recording), crates/ah-server/src/client.rs (payload version policy)
+  :related: [[file:2026-10-31-a-daemon-restart-marks-a-running-interactive-session-stopped.org][2026-10-31-a-daemon-restart-marks-a-running-interactive-session-stopped]], [[file:2026-11-02-an-agent-session-keeps-calling-the-ah-it-was-launched-with-after-the-host-upgrades.org][2026-11-02-an-agent-session-keeps-calling-the-ah-it-was-launched-with-after-the-host-upgrades]]
+  :END:
+
+* Observed
+
+  Two interactive =ah claude= sessions ran on the fleet-pin daemon.
+  =ah daemon activate-installed-version --installed-version-dir /tmp/ahlu/iv-new
+  --storage-mode external-immutable= (the new build) completed in 1.5 s: the
+  successor served, the predecessor exited, both sessions kept running and
+  their next turns reached the successor with no lost or duplicated timeline
+  events.
+
+  The next =ah claude --detach= launched with the *same* new build then
+  terminated the successor and started a fresh daemon:
+
+  #+begin_example
+  WARN ah_server::client: live daemon PID file belongs to a different payload version;
+  terminating and respawning daemon pid=2535933 pid_version=iv-new
+  expected_version=0.6.16-dev|bin:/tmp/ahlu/iv-new/bin/ah:31:1028080:673585648:...|runtime-tools:...
+  #+end_example
+
+  The fresh daemon's startup then marked the five live sessions =stopped=
+  (the related 2026-10-31 issue), though their agents kept running.
+
+  The same replacement happens without any upgrade. When a daemon goes away,
+  the first recorder that reconnects respawns it through
+  =daemon_spawn_args_for_recording=, which passes the recorder's own
+  environment and no =AH_DAEMON_PAYLOAD_VERSION=. That daemon publishes the
+  bare crate version (=pid_version=0.6.16=), and the next launch of the same
+  build replaced it:
+
+  #+begin_example
+  WARN ah_server::client: live daemon PID file belongs to a different payload version;
+  terminating and respawning daemon pid=2517878 pid_version=0.6.16 expected_version=0.6.16-dev|bin:/nix/store/03fb...
+  #+end_example
+
+  The dotfiles milestone =2026-10-16-Fleet-Agent-Credentials-via-Agent-Harbor=
+  records the same symptom on macOS after a hand-over: "the first launch
+  afterwards respawned it ... the same binary, recorded under a different
+  identity".
+
+* Cause
+
+  A strict client (every =ah <agent>= launch, =ah sandbox --via-daemon=,
+  =ah exec=) accepts a daemon only when the PID file's =version= equals
+  =payload_version_for_executable= of its own executable (=PayloadVersionMatch::Exact=).
+  The daemon writes whatever its spawner put in =AH_DAEMON_PAYLOAD_VERSION=,
+  else =CARGO_PKG_VERSION= (=runtime.rs=). Only the CLI's own spawn sets the
+  variable to the identity clients compute. The hand-over successor is
+  stamped with the installed-version directory's name
+  (=upgrade.rs=, =AH_DAEMON_PAYLOAD_VERSION = store_name=), and a
+  recorder-spawned daemon is not stamped at all. No client computes either
+  value.
+
+* Expected
+
+  specs/Daemon-Hot-Upgrades.md § Goals: the daemon binary is replaced while
+  sessions continue, and the activation leaves the successor serving. A
+  successor (or any daemon of a build) must be accepted by the strict clients
+  of that build. Replacing it is a disruptive restart the hot upgrade exists
+  to avoid.
+
+* Evidence
+
+  /tmp/ahlu/evidence on nixos-ci-bare-003 (lab, not kept): H-launch.log,
+  G-launch.log, obs-T2-*.txt, T6-activate.out.
+
+* Fix (LU-M1)
+
+  The daemon publishes the payload identity of its *identity executable*,
+  the rule strict clients already apply to themselves (=AH_BIN= when set,
+  else the running executable; =crate::daemon::identity_executable=, now
+  shared by =rest_cli= and the daemon). The successor and the rollback
+  daemon get =AH_BIN= set to their own daemon binary instead of inheriting
+  the coordinator's, and lose the directory-name stamp. Regression tests in
+  =crates/ah-cli/tests/daemon_hot_upgrade_handover.rs=:
+  =unstamped_daemon_publishes_its_executable_identity=,
+  =successor_behind_a_wrapper_publishes_the_identity_its_clients_compute=
+  (the Nix wrapper shape), and =assert_publishes_this_builds_identity= in
+  every successful hand-over test. Verified end to end in the lab: the same
+  fleet-pin → fixed-build hand-over followed by an =ah claude= launch of the
+  fixed build kept the successor (pid unchanged) and the live session
+  =running=.
+
+* Remaining gap
+
+  The identity also fingerprints the host tools on =PATH=. A successor
+  started with a different =PATH= from the person's shells (an activation
+  hook, a systemd unit) is still replaced by the first strict launch.
+  specs/Live-Upgrades.md OD-18 decided both fixes (LU-M2); until they land, run
+  =ah server activate-installed-version= from a shell with the same =PATH=
+  as the sessions'.

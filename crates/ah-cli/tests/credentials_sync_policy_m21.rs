@@ -45,6 +45,9 @@
 //! No secret is printed: the per-test log records command lines and exit
 //! statuses, and output only for commands whose output cannot carry a value.
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use std::collections::BTreeSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -524,8 +527,9 @@ fn vault_object_ids(host: &Host) -> BTreeSet<String> {
 // =============================================================================
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn test_credentials_push_and_pull_round_trip_through_the_relay() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let log = TestLog::new("round-trip");
     let relay = Relay::start().await;
 
@@ -823,8 +827,9 @@ async fn test_credentials_push_and_pull_round_trip_through_the_relay() {
 // =============================================================================
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn test_device_bound_refused_and_rotating_gated_on_opt_in() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let log = TestLog::new("policy");
     let relay = Relay::start().await;
     let source = Host::new("source");

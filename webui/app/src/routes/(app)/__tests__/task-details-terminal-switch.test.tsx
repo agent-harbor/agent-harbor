@@ -300,6 +300,7 @@ describe('M8 center-panel Activity ⇄ Terminal switch', () => {
     navigateMock.mockReset();
     terminalWriteMock.mockReset();
     vi.stubGlobal('WebSocket', FakeWebSocket);
+    window.localStorage.clear();
     seedRunningSession();
   });
 
@@ -311,14 +312,15 @@ describe('M8 center-panel Activity ⇄ Terminal switch', () => {
   it('test_webui_center_panel_switches_activity_and_terminal', async () => {
     render(() => <TaskDetailsPage />);
 
-    // Activity is the default view.
-    await waitFor(() => expect(screen.queryByTestId('activity-timeline')).not.toBeNull());
-    expect(screen.queryByTestId('center-view-terminal')).toBeNull();
-
-    // Switch to Terminal.
-    fireEvent.click(screen.getByTestId('center-view-tab-terminal'));
+    // The Terminal is the default view for a session that has one (the
+    // terminal bridge, specs/WebUI-PRD.md "View switch").
     await waitFor(() => expect(screen.queryByTestId('center-view-terminal')).not.toBeNull());
     expect(screen.queryByTestId('activity-timeline')).toBeNull();
+    expect(screen.getByTestId('center-view-tab-terminal').getAttribute('aria-selected')).toBe(
+      'true',
+    );
+    // Opening on the terminal collapses the files sidebar, as switching to it does.
+    expect(screen.queryByTestId('task-details-files-panel')).toBeNull();
     // The real terminal panel (xterm mounted) is present and interactive
     // (running session => not observer/read-only).
     const panel = screen.getByTestId('terminal-panel');
@@ -327,13 +329,66 @@ describe('M8 center-panel Activity ⇄ Terminal switch', () => {
       observer: false,
     });
 
-    // Switch back to Activity.
+    // Switch to Activity.
     fireEvent.click(screen.getByTestId('center-view-tab-activity'));
+    await waitFor(() => expect(screen.queryByTestId('activity-timeline')).not.toBeNull());
+    expect(screen.queryByTestId('center-view-terminal')).toBeNull();
+
+    // And back to Terminal.
+    fireEvent.click(screen.getByTestId('center-view-tab-terminal'));
+    await waitFor(() => expect(screen.queryByTestId('center-view-terminal')).not.toBeNull());
+  });
+
+  it('remembers the chosen view for the next session page', async () => {
+    const first = render(() => <TaskDetailsPage />);
+    await waitFor(() => expect(screen.queryByTestId('center-view-terminal')).not.toBeNull());
+    fireEvent.click(screen.getByTestId('center-view-tab-activity'));
+    await waitFor(() => expect(screen.queryByTestId('activity-timeline')).not.toBeNull());
+    expect(window.localStorage.getItem('ah.taskDetails.centerView')).toBe('activity');
+    first.unmount();
+
+    render(() => <TaskDetailsPage />);
     await waitFor(() => expect(screen.queryByTestId('activity-timeline')).not.toBeNull());
     expect(screen.queryByTestId('center-view-terminal')).toBeNull();
   });
 
+  it('watch only reopens a live terminal read-only and back (Self-Hosted-Fleet M15)', async () => {
+    window.localStorage.setItem('ah.taskDetails.centerView', 'activity');
+    render(() => <TaskDetailsPage />);
+    await waitFor(() => expect(screen.queryByTestId('activity-timeline')).not.toBeNull());
+    // Not offered outside the terminal view.
+    expect(screen.queryByTestId('terminal-watch-only-toggle')).toBeNull();
+
+    fireEvent.click(screen.getByTestId('center-view-tab-terminal'));
+    await waitFor(() => expect(screen.queryByTestId('terminal-panel')).not.toBeNull());
+    expect(screen.getByTestId('terminal-panel').getAttribute('data-readonly')).toBe('false');
+    const toggle = screen.getByTestId('terminal-watch-only-toggle');
+    expect(toggle.getAttribute('aria-pressed')).toBe('false');
+
+    fireEvent.click(toggle);
+    await waitFor(() =>
+      expect(screen.getByTestId('terminal-panel').getAttribute('data-readonly')).toBe('true'),
+    );
+    expect(toggle.getAttribute('aria-pressed')).toBe('true');
+    expect(screen.queryByTestId('terminal-readonly-reason')).not.toBeNull();
+    expect(apiClientMock.getSessionTerminalWsUrl).toHaveBeenLastCalledWith(
+      'implementation-session',
+      { observer: true },
+    );
+
+    fireEvent.click(toggle);
+    await waitFor(() =>
+      expect(screen.getByTestId('terminal-panel').getAttribute('data-readonly')).toBe('false'),
+    );
+    expect(screen.queryByTestId('terminal-readonly-reason')).toBeNull();
+    expect(apiClientMock.getSessionTerminalWsUrl).toHaveBeenLastCalledWith(
+      'implementation-session',
+      { observer: false },
+    );
+  });
+
   it('test_webui_terminal_view_resizes_column_to_fixed_grid', async () => {
+    window.localStorage.setItem('ah.taskDetails.centerView', 'activity');
     render(() => <TaskDetailsPage />);
 
     // Files sidebar is visible in the default Activity view.

@@ -43,8 +43,7 @@ use axum::{
 use serde::Deserialize;
 
 use super::chat_history::{
-    audit_org, map_chat_history_err, open_store_for_state, response_bytes,
-    sync_live_coding_sessions,
+    audit_org, index_recorded_sessions, map_chat_history_err, open_store_for_state, response_bytes,
 };
 use crate::data_access::{ContentRead, ReadKind, ReadRequest, budget::Charge, masking};
 use crate::data_auth::DataPrincipal;
@@ -264,7 +263,7 @@ fn store_filter(sources: &[&str], params: &HistoryFilterParams) -> ServerResult<
 async fn open_history(state: &AppState, sources: &[&str]) -> ServerResult<EncryptedHistoryStore> {
     let store = open_store_for_state(state).await?;
     if sources.contains(&SESSION_HISTORY_SOURCE) {
-        let _ = sync_live_coding_sessions(state, &store).await;
+        let _ = index_recorded_sessions(state).await;
     }
     Ok(EncryptedHistoryStore::new(store))
 }

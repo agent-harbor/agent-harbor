@@ -116,6 +116,12 @@ that a Claude Code session has when managing sub-agents.
   working copy. Do not try to sandbox or create worktrees.
 - The milestone file `${milestone_file_path}` is the source of truth AND your
   communication channel. Read it often; keep it accurate.
+- Each milestone's review record (`*** Spec Changes`, `*** Verification`,
+  `*** Implementation Details`, `*** Key Source Files`) is what the operator reviews
+  instead of the diff. Brief implementers to keep it, check it before review, and
+  close through `ah review milestone <milestone> --diff-base <commit the milestone
+  started from>` so the gate compares it with the diff. A spec change waiting for
+  the operator's approval holds the milestone open; work on other milestones meanwhile.
 - Close milestones ONLY via `ah review milestone <milestone>` (which runs the
   `ah milestone complete` gate: `ah lint` + `ah milestone check`, then flips
   `:status:` on pass) — NEVER edit `:status:` by hand. If review refuses, fix the

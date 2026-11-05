@@ -204,15 +204,41 @@ jobs:
           echo "=== Disk space after reclamation ==="
           df -h / /nix 2>/dev/null || df -h . || true
 
-      # Build + git-add the WebUI CSR bundle BEFORE any package build. Every `ah`
-      # that ships in a Linux package (lightweight nfpm cli/unified, the Nix
-      # bundler deb/rpm/AppImage, the portable + musl tarballs, and the Homebrew
-      # tarball that reuses the portable build) embeds webui/app/dist/client/ at
-      # compile time via rust-embed. The Nix flake only includes that directory
-      # when it exists and is git-tracked (nix/packages.nix webuiCsrExists), so
-      # without this step every Linux artifact ships an `ah` that serves the
-      # "WebUI not available" page. The step self-verifies the bundle, so a
-      # missing/partial CSR build fails here rather than shipping silently.
+      # The unified agent-harbor package bundles the Electron GUI (browser-use /
+      # computer-use / desktop capabilities), so the Electron app must be built
+      # before any of the agent-harbor deb/rpm/apk/archlinux bundle steps below.
+      # build-lightweight-packages.sh only *references* electron-app/release; it
+      # does not build it. x64-only here (the CI build host has no aarch64 Rust std).
+      #
+      # It must also run BEFORE the WebUI embed below (BPP-M2h). The recipe
+      # stages the release-channel portable CLI (`just
+      # stage-electron-linux-portable-cli-x64`, `*-portable-release`), and those
+      # Nix outputs refuse a dirty tree. The embed `git add --force`s its
+      # build output, which dirties the tree for the rest of the job: in dry run
+      # 41732659870 this step, then placed after the embed, was refused. On the
+      # clean tree the staged `ah` still embeds the WebUI: without a git-tracked
+      # webui/app/dist/client/ the flake builds the bundle itself
+      # (nix/packages.nix webuiClientDir), as in the dedicated
+      # build-electron-linux-x64 job. Pinned by
+      # tests/electron_linux_release_channels.py.
+      #
+      # The electron build (electron-build-webui) needs node_modules populated, so
+      # run yarn install first — same as the dedicated build-electron-linux-x64 job.
+      - name: Install JS dependencies for the Electron build
+        run: yarn install
+      - name: Build Electron Linux app (x64) for the unified agent-harbor package
+        run: just build-electron-linux-x64
+
+      # Build + git-add the WebUI CSR bundle before every other package build.
+      # Every `ah` that ships in a Linux package (lightweight nfpm cli/unified,
+      # the Nix bundler deb/rpm/AppImage, the portable + musl tarballs, and the
+      # Homebrew tarball that reuses the portable build) embeds
+      # webui/app/dist/client/ at compile time via rust-embed. These dev-channel
+      # Nix builds use that directory when it exists and is git-tracked
+      # (nix/packages.nix webuiCsrExists); the step self-verifies the bundle, so
+      # a missing/partial CSR build fails here rather than shipping silently.
+      # Only the Electron x64 build above precedes it, because the
+      # release-channel outputs it stages refuse the tree this step dirties.
       - name: Build WebUI CSR assets for embedding
         run: just build-webui-csr-embed
 
@@ -240,19 +266,6 @@ jobs:
 
       - name: Build lightweight agent-harbor-ai-tools .rpm package
         run: just bundle-ai-tools-rpm
-
-      # The unified agent-harbor package bundles the Electron GUI (browser-use /
-      # computer-use / desktop capabilities), so the Electron app must be built
-      # before any of the agent-harbor deb/rpm/apk/archlinux bundle steps below.
-      # build-lightweight-packages.sh only *references* electron-app/release; it
-      # does not build it. x64-only here (the CI build host has no aarch64 Rust std).
-      #
-      # The electron build (electron-build-webui) needs node_modules populated, so
-      # run yarn install first — same as the dedicated build-electron-linux-x64 job.
-      - name: Install JS dependencies for the Electron build
-        run: yarn install
-      - name: Build Electron Linux app (x64) for the unified agent-harbor package
-        run: just build-electron-linux-x64
 
       - name: Build lightweight agent-harbor .deb package
         run: just bundle-deb
@@ -1320,7 +1333,11 @@ jobs:
           # FSKit ExtensionKit .appex needs its OWN entitlements, applied via a
           # scoped --entitlements-xml-file keyed on the bundle-relative path;
           # rcodesign signs nested bundles inside-out automatically (TN2206), so a
-          # single invocation signs the extension then the app.
+          # single invocation signs the extension then the app. The Background
+          # Process bundle (afterPack.cjs) is re-signed here too, and rcodesign
+          # does not carry entitlements into nested bundles, so it gets its own
+          # (audio input for hold-to-talk) the same way; without them the
+          # hardened runtime denies it the microphone.
           #
           # We deliberately do NOT use Apple `codesign` + a temporary keychain
           # here: the agent-harbor macOS runner is headless (no Aqua login
@@ -1356,7 +1373,26 @@ jobs:
               --for-notarization \
               --entitlements-xml-file "electron-app/build-resources/entitlements.mac.plist" \
               --entitlements-xml-file "${EXTENSION_REL}:adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension/AgentHarborFSKitExtension.entitlements" \
+              --entitlements-xml-file "Contents/Library/LoginItems/Agent Harbor Background Process.app:crates/ah-background/macos/entitlements.plist" \
               "$APP"
+
+      # Fail the release when the signed app lacks the Background Process
+      # (tray, global shortcuts, hold-to-talk) or its audio-input entitlement.
+      # Every earlier step degrades silently on such a defect: electron-builder
+      # drops a missing extraResources source, afterPack.cjs skips an unstaged
+      # ah-background, and a re-sign without the scoped entitlements above still
+      # signs. The script checks the bundle, its Info.plist bundle id, the
+      # ah-background executable, the signed entitlements and
+      # codesign --verify --deep --strict (specs/Packaging.md, "Entitlements").
+      - name: Check Background Process bundle (app)
+        run: |
+          case "$(uname -m)" in
+            arm64) ARCH_NAME="arm64" ;;
+            x86_64) ARCH_NAME="x64" ;;
+            *) echo "Unsupported architecture: $(uname -m)"; exit 1 ;;
+          esac
+          nix develop --accept-flake-config -c python3 scripts/check-macos-background-process.py \
+              "electron-app/release/${MAC_VERSION}/mac-${ARCH_NAME}/Agent Harbor.app"
 
       # Build the standalone CLI tarball (Homebrew, direct downloads). The CLI is
       # also bundled inside the Electron .app above, but we provide a separate
@@ -1432,6 +1468,12 @@ jobs:
           sign_with_retry nix develop --accept-flake-config -c rcodesign sign \
               --pem-source "$CERT_DIR/cert-and-key.pem" \
               --for-notarization \
+              "$DMG_FILENAME"
+
+      # The same check on what users download: the app inside the signed DMG.
+      - name: Check Background Process bundle (DMG)
+        run: |
+          nix develop --accept-flake-config -c python3 scripts/check-macos-background-process.py \
               "$DMG_FILENAME"
 
       # Submit the DMG to Apple's notary service and wait for approval.
@@ -1576,7 +1618,6 @@ jobs:
       AH_BUILD_CHANNEL: release
       AZURE_CODE_SIGNING_ENDPOINT: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
-      REPROBUILD_REPO_ROOT: ${{ github.workspace }}/../reprobuild
 
     steps:
       # `yarn install` needs the internal `platform` submodule workspace; mint a
@@ -1594,22 +1635,47 @@ jobs:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
 
-      # Pin the repro CLI release explicitly. setup-dev-env does not forward a
-      # version and installs `latest`; setup-reprobuild is a no-op when `repro`
-      # is already on PATH, so installing the pinned release first makes
-      # setup-dev-env reuse it. v0.2.3 is the first release whose Windows
-      # archive ships reprobuild's sources (`repro_interface_artifacts`);
-      # v0.2.0-v0.2.2 broke `dev-exec` on Windows.
+      # repro needs REPROBUILD_REPO_ROOT from its first step on, and the
+      # reprobuild sibling is cloned beside this checkout, in the parent of
+      # GITHUB_WORKSPACE. It cannot be spelled `${{ github.workspace }}/../reprobuild`
+      # in the job `env:`: repro v0.2.10 and later refuse a path with a `..`
+      # segment ("normalized path must not contain '..'"), which failed the
+      # v0.6.17 dry run (41732659870) in "Set up the Reprobuild dev
+      # environment". The `runner` context that names the parent directory is
+      # not available in a job `env:`, so export the absolute path here. The
+      # sibling does not exist yet (setup-dev-env clones it), so this joins
+      # the path instead of resolving it; the junction step below re-exports
+      # the resolved path once it does. tests/workflow_reprobuild_paths_contract.py
+      # keeps a `..` out of every REPROBUILD_* value.
+      - name: Export the reprobuild sibling path
+        shell: pwsh
+        run: |
+          $parentWs = Split-Path -Parent $env:GITHUB_WORKSPACE
+          $reproRoot = (Join-Path $parentWs "reprobuild") -replace '\\', '/'
+          Write-Host "REPROBUILD_REPO_ROOT=$reproRoot"
+          "REPROBUILD_REPO_ROOT=$reproRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      # Pin the repro CLI release in BOTH places that install one. The pin
+      # below is for the standalone installer; `setup-dev-env` runs a nested
+      # `setup-reprobuild` of its own, whose `repro-version` input defaults to
+      # "latest" and which the action documents as not deferring to a CLI
+      # already on PATH -- so a pin it is not given is installed and then
+      # overwritten. For what that cost, see the long note on the same pair in
+      # ci.yml's `test-rust-windows`, which also has the version window: every
+      # release from v0.2.3 to v0.2.10 carries `EnvelopeVersion = 20`, the
+      # version the llm-agent catalog's fingerprints were computed at, and
+      # v0.2.10 is the newest of them.
       - name: Install the pinned repro CLI
         uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@32f11f839677dc3052b7c47c19896fb74173c322
         with:
-          repro-version: v0.2.3
+          repro-version: v0.2.10
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up the Reprobuild dev environment
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: reprobuild
+          repro-version: v0.2.10
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Ensure sibling repos are junctioned to parent directory
@@ -1776,22 +1842,27 @@ jobs:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
 
-      # Pin the repro CLI release explicitly. setup-dev-env does not forward a
-      # version and installs `latest`; setup-reprobuild is a no-op when `repro`
-      # is already on PATH, so installing the pinned release first makes
-      # setup-dev-env reuse it. v0.2.3 is the first release whose Windows
-      # archive ships reprobuild's sources (`repro_interface_artifacts`);
-      # v0.2.0-v0.2.2 broke `dev-exec` on Windows.
+      # Pin the repro CLI release in BOTH places that install one. The pin
+      # below is for the standalone installer; `setup-dev-env` runs a nested
+      # `setup-reprobuild` of its own, whose `repro-version` input defaults to
+      # "latest" and which the action documents as not deferring to a CLI
+      # already on PATH -- so a pin it is not given is installed and then
+      # overwritten. For what that cost, see the long note on the same pair in
+      # ci.yml's `test-rust-windows`, which also has the version window: every
+      # release from v0.2.3 to v0.2.10 carries `EnvelopeVersion = 20`, the
+      # version the llm-agent catalog's fingerprints were computed at, and
+      # v0.2.10 is the newest of them.
       - name: Install the pinned repro CLI
         uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@32f11f839677dc3052b7c47c19896fb74173c322
         with:
-          repro-version: v0.2.3
+          repro-version: v0.2.10
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up the Reprobuild dev environment
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: reprobuild
+          repro-version: v0.2.10
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Ensure sibling repos are junctioned to parent directory

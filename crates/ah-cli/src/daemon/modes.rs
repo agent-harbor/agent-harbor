@@ -4,11 +4,13 @@
 //! `ah server autostart` and `ah server remote-tasks` — the two user-facing
 //! switches over software the installer already put on the machine.
 //!
-//! Neither command installs anything. The service artifacts are laid down once
+//! Neither command installs software. The service artifacts are laid down once
 //! by the installer or the OS package, with the privileges that step already has
-//! (`specs/Public/Packaging.md` §_Installed Services vs. Activated Modes_).
-//! These commands activate *modes*: `autostart` writes a per-user login
-//! registration, `remote-tasks` writes a config key and reconciles a data row.
+//! (`specs/Packaging.md` §_Installed Services vs. Activated Modes_), and that
+//! includes the per-user startup service. These commands activate *modes*:
+//! `autostart` writes the "run at startup" setting (`daemon.autostart`), which
+//! the startup service reads at login, registering the service first where no
+//! installer did; `remote-tasks` writes a config key and reconciles a data row.
 //! Neither prompts for a password, in either direction, on any platform.
 //!
 //! The normative contract is `specs/Public/CLI.md`
@@ -70,7 +72,14 @@ pub struct RemoteTasksArgs {
 #[derive(Debug, Clone, Serialize)]
 pub struct AutostartReport {
     pub mode: &'static str,
-    /// `None` for `status`; the mutation that happened otherwise.
+    /// The "run at startup" setting (`daemon.autostart`) as the configuration
+    /// resolves it after this invocation: whether the startup service starts a
+    /// daemon at login. Distinct from `state`, which is the registration.
+    pub run_at_startup: bool,
+    /// Where the setting was written, when this invocation wrote it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_file: Option<PathBuf>,
+    /// `None` for `status`; what happened to the registration otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub action: Option<&'static str>,
     #[serde(flatten)]
@@ -120,11 +129,20 @@ const STATE_POLICY_DENIED: &str = "policy-denied";
 // =============================================================================
 
 impl AutostartArgs {
-    pub async fn run(self, global_json: bool) -> Result<()> {
+    pub async fn run(self, config: &ConfigResult, global_json: bool) -> Result<()> {
         let json = self.json || global_json;
-        let report = run_autostart(self.action)?;
+        let report = run_autostart(self.action, config)?;
         emit(&report, json, || {
-            let mut out = report.status.summary();
+            let mut out = format!(
+                "run at startup: {}\n{} = {}",
+                if report.run_at_startup { "on" } else { "off" },
+                ResidentMode::Autostart.config_key(),
+                report.run_at_startup
+            );
+            if let Some(path) = &report.config_file {
+                out.push_str(&format!(" ({})", path.display()));
+            }
+            out.push_str(&format!("\n{}", report.status.summary()));
             if let Some(action) = report.action {
                 out = format!("{out}\n{action}");
             }
@@ -157,34 +175,166 @@ pub fn daemon_autostart_spec() -> Result<AutostartSpec> {
                 .map_err(|bad| anyhow::anyhow!("daemon spawn argument is not valid UTF-8: {bad:?}"))
         })
         .collect::<Result<Vec<_>>>()?;
+    // `--at-startup` makes the service read the run-at-startup setting before
+    // anything else and exit 0 when it is off (CLI/server.md § `ah server
+    // start`). The rest of the argv is the on-demand recipe unchanged, so the
+    // daemon it does start is the one every `ah` command expects.
+    let args = args.into_iter().chain([AT_STARTUP_FLAG.to_owned()]);
+    // Started at login beside a daemon that is already running, the unit's
+    // daemon exits with DAEMON_ALREADY_RUNNING_EXIT_STATUS: that daemon is
+    // serving, so the unit must not restart in a loop beside it.
     Ok(AutostartSpec::new(DAEMON_APP, program)
         .with_args(args)
-        .with_environment(daemon_identity_environment()))
+        .with_environment(daemon_identity_environment())
+        .with_success_exit_statuses([super::runtime::DAEMON_ALREADY_RUNNING_EXIT_STATUS])
+        // Under `--at-startup` every deliberate end is exit 0 ("run at startup
+        // is off", "a daemon is already serving"), so launchd may restart the
+        // job after a crash, as the unit's `Restart=on-failure` does.
+        .with_keep_alive_after_failure(true))
 }
 
-pub(crate) fn run_autostart(verb: ModeVerb) -> Result<AutostartReport> {
+/// The `ah server start` flag the startup service passes
+/// (`AccessPointArgs::at_startup`).
+pub const AT_STARTUP_FLAG: &str = "--at-startup";
+
+/// `ah server autostart <verb>`: the run-at-startup setting, over a startup
+/// service that is always registered (Auto-Daemonization.md §_Toggling
+/// afterwards_; product-owner decision of 2026-11-04).
+///
+/// * `enable` writes `daemon.autostart = true`, then registers the service (or
+///   rewrites a stale registration AH owns) and starts it now **only when no
+///   daemon is running**: beside a running daemon a start would just find the
+///   instance lock held and exit.
+/// * `disable` writes `daemon.autostart = false` and registers the service the
+///   same way without starting it. It removes nothing and stops nothing.
+/// * `status` writes nothing.
+///
+/// The setting is written **before** the registration is touched, because a
+/// service started by `enable` reads it at once; written after, the service
+/// would see it off and exit. A platform that cannot register at all
+/// (`unsupported`, `unmanaged`) is refused before anything is written, so the
+/// setting never claims a mode the machine cannot have.
+pub(crate) fn run_autostart(verb: ModeVerb, config: &ConfigResult) -> Result<AutostartReport> {
     let engine = AutostartEngine::for_current_host(DAEMON_APP)
         .context("resolve the per-user login registration paths")?;
     let spec = daemon_autostart_spec()?;
+    let key = ResidentMode::Autostart.config_key();
 
-    let (action, status) = match verb {
-        ModeVerb::Status => (None, engine.status(&spec)),
-        ModeVerb::Enable => {
-            let outcome = engine.enable(&spec).map_err(naming_error)?;
-            (Some(outcome.action.as_str()), outcome.status)
-        }
-        ModeVerb::Disable => {
-            let outcome = engine.disable(&spec).map_err(naming_error)?;
-            (Some(outcome.action.as_str()), outcome.status)
+    let mut start_deferred = false;
+    let (action, status, run_at_startup, config_file) = match verb {
+        ModeVerb::Status => (
+            None,
+            engine.status(&spec),
+            crate::daemon::runtime::run_at_startup_configured(&config.resolved_json),
+            None,
+        ),
+        ModeVerb::Enable | ModeVerb::Disable => {
+            let desired = verb == ModeVerb::Enable;
+            // An enforced key is an administrator's decision about this host,
+            // exactly as for `remote-tasks`: refuse rather than write a user
+            // value the merge would discard and report success.
+            crate::config_commands::refuse_pinned_write(
+                &config.provenance,
+                key,
+                config_core::Scope::User,
+                "change",
+            )?;
+            refuse_unregistrable(&engine.status(&spec))?;
+            let target = config.paths.user.clone();
+            crate::config_commands::write_config_key(&target, key, toml::Value::Boolean(desired))
+                .with_context(|| format!("record {key} = {desired} in {}", target.display()))?;
+            start_deferred = desired && daemon_running();
+            let start_now = desired && !start_deferred;
+            // The setting is already written (the service reads it the moment
+            // it starts), so a registration that fails now leaves it saved.
+            // Say so rather than roll it back: the setting is what the user
+            // asked for, and the next `enable`/`disable` or the installer's
+            // own registration makes it effective.
+            let outcome = engine.enable(&spec.with_start_now(start_now)).map_err(|err| {
+                naming_error(err).context(format!(
+                    "{key} = {desired} was saved in {}, but the startup service could not be \
+                     registered, so the setting has no effect at login until it is",
+                    target.display()
+                ))
+            })?;
+            (
+                Some(outcome.action.as_str()),
+                outcome.status,
+                desired,
+                Some(target),
+            )
         }
     };
 
+    let mut status = status;
+    if start_deferred {
+        status.notes.push(
+            "a daemon is already running, so the startup service was not started now; it \
+             starts at the next login"
+                .to_owned(),
+        );
+    }
+    let legacy = legacy_ungated(&status);
+    if legacy {
+        status.notes.push(format!(
+            "this registration was written by an earlier release and starts the daemon at \
+             login whatever {key} says; `ah server autostart enable` or `disable` rewrites it"
+        ));
+    }
+
+    // The mode is in effect only when the supervisor holds a registration that
+    // will run AND the setting is on, or the registration predates the setting
+    // and so starts the daemon regardless.
+    let mut mode_status = ModeStatus::from(&status);
+    mode_status.enabled = mode_status.enabled && (run_at_startup || legacy);
+
     Ok(AutostartReport {
         mode: ResidentMode::Autostart.as_str(),
+        run_at_startup,
+        config_file,
         action,
-        mode_status: ModeStatus::from(&status),
+        mode_status,
         status,
     })
+}
+
+/// Refuse a change the platform cannot honour, before anything is written.
+fn refuse_unregistrable(status: &AutostartStatus) -> Result<()> {
+    use ah_core::resident::AutostartState;
+    match status.state {
+        AutostartState::Unsupported => Err(naming_error(AutostartError::UnsupportedPlatform {
+            os: std::env::consts::OS.to_owned(),
+        })),
+        AutostartState::Unmanaged => Err(naming_error(AutostartError::Unmanaged {
+            detail: status.reason.clone().unwrap_or_default(),
+        })),
+        AutostartState::Enabled | AutostartState::Disabled => Ok(()),
+    }
+}
+
+/// Whether the AH-owned registration on disk predates the run-at-startup
+/// setting: it starts the daemon without `--at-startup`, so the setting does
+/// not govern it until `enable` or `disable` rewrites it. Such a registration
+/// reads stale, and the next `enable`, `disable` or self-heal rewrites it.
+fn legacy_ungated(status: &AutostartStatus) -> bool {
+    status.managed_by.is_none()
+        && status.stale
+        && status
+            .registration
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .is_some_and(|artifact| !artifact.contains(AT_STARTUP_FLAG))
+}
+
+/// Whether a per-user daemon is serving now: its PID file names a live
+/// process. Read-only; never takes the instance lock, which a daemon that is
+/// starting at this moment needs.
+fn daemon_running() -> bool {
+    let pid_file = crate::daemon::resolve_active_pid_file_path();
+    ah_server::pidfile::read_pid_file_opt(&pid_file)
+        .ok()
+        .flatten()
+        .is_some_and(|existing| ah_server::pidfile::is_pid_alive(existing.pid))
 }
 
 /// Turn an [`AutostartError`] into the user's error without ever suggesting an
@@ -254,10 +404,14 @@ pub(crate) async fn run_remote_tasks(
             let desired = verb == ModeVerb::Enable;
             // An enforced key is an administrator's decision about this host;
             // silently writing a user-scope value that the merge would discard
-            // would report success for a change that never took effect.
-            if config.provenance.enforced.contains(key) {
-                anyhow::bail!("cannot change '{key}': it is enforced by system configuration");
-            }
+            // would report success for a change that never took effect. The
+            // pin may be on the key or on a table containing it (`daemon`).
+            crate::config_commands::refuse_pinned_write(
+                &config.provenance,
+                key,
+                config_core::Scope::User,
+                "change",
+            )?;
             let target = config.paths.user.clone();
             crate::config_commands::write_config_key(&target, key, toml::Value::Boolean(desired))
                 .with_context(|| format!("record {key} = {desired} in {}", target.display()))?;
@@ -406,4 +560,91 @@ fn emit<T: Serialize>(value: &T, json: bool, text: impl FnOnce() -> String) -> R
         println!("{rendered}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use config_core::{InjectedLayer, Scope, load_all_with_injected, paths::Paths};
+
+    /// A [`ConfigResult`] resolved only from `system_layer` (as the system
+    /// scope) over files in `dir`, which do not exist.
+    fn config_with_system_layer(
+        dir: &std::path::Path,
+        system_layer: serde_json::Value,
+    ) -> ConfigResult {
+        let paths = Paths {
+            system: dir.join("system.toml"),
+            user: dir.join("user.toml"),
+            repo: None,
+            repo_user: None,
+            cli_config: None,
+        };
+        let resolved = load_all_with_injected(
+            &paths,
+            None,
+            &[InjectedLayer::new(Scope::System, system_layer)],
+        )
+        .expect("resolve");
+        let effective = resolved.sandbox_effective_config();
+        ConfigResult {
+            effective,
+            config: serde_json::from_value(resolved.json.clone()).expect("typed config"),
+            clamped_keys: crate::security_floor::ClampedConsumerKeys::resolve(
+                &resolved.provenance,
+                ah_config_types::policy_floor::SessionPolicy::UNRESTRICTED,
+            ),
+            provenance: resolved.provenance,
+            resolved_json: resolved.json,
+            paths,
+            conflicts: resolved.conflicts,
+            command_execution: Default::default(),
+            layer_errors: resolved.layer_errors,
+            sandbox_clamp: Default::default(),
+            workspace: None,
+            db_workspace: None,
+            builtin_defaults: Vec::new(),
+        }
+    }
+
+    /// `ah server remote-tasks enable|disable` refuses to write
+    /// `daemon.accept-remote-tasks` when a system pin binds it — on the key, or
+    /// on the `daemon` table containing it. Before the fix only the exact-key
+    /// pin was refused; a table pin let the toggle write a user value the merge
+    /// discarded and report success.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_remote_tasks_toggle_refuses_a_key_a_table_pin_or_a_leaf_pin_binds() {
+        // The toggle is async and `logged` is not: run it first, then check
+        // and log the outcomes.
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut outcomes = Vec::new();
+        for (pin, verb) in [
+            ("daemon", ModeVerb::Enable),
+            ("daemon", ModeVerb::Disable),
+            ("daemon.accept-remote-tasks", ModeVerb::Enable),
+        ] {
+            let config =
+                config_with_system_layer(temp.path(), serde_json::json!({ "enforced": [pin] }));
+            let error = run_remote_tasks(verb, &config).await.err().map(|e| e.to_string());
+            outcomes.push((pin, verb, error));
+        }
+        let user_written = temp.path().join("user.toml").exists();
+        crate::unit_test_log::logged(
+            "the_remote_tasks_toggle_refuses_a_key_a_table_pin_or_a_leaf_pin_binds",
+            |log| {
+                for (pin, verb, error) in &outcomes {
+                    let expected = format!(
+                        "Cannot change 'daemon.accept-remote-tasks' in user scope: it is enforced \
+                         by the system scope's pin on '{pin}', which a user value cannot override"
+                    );
+                    log.ensure(
+                        error.as_deref() == Some(expected.as_str()),
+                        format!("{verb:?} under a pin on {pin} is refused: {error:?}"),
+                    )?;
+                }
+                log.ensure(!user_written, "no user config was written")
+            },
+        );
+    }
 }

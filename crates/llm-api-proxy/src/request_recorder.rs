@@ -38,8 +38,11 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
+use ah_config_types::monitoring::RawBodyCaptureSink;
+use ah_config_types::session_trust::SessionTrustClass;
+use ah_third_party_sinks::request_capture::{RequestCaptureSink, RequestMetadataRecord};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
@@ -211,7 +214,13 @@ pub enum WireProtocol {
 }
 
 impl WireProtocol {
-    fn as_str(self) -> &'static str {
+    /// The protocol's stable id, as it appears in a capture record.
+    ///
+    /// Public since TPWI M29 unit D2: it is also the value
+    /// [`ah_third_party_sinks::request_capture::RequestMetadataRecord::of`]
+    /// checks against its allowlist, so the two sinks name the same protocol
+    /// with the same string instead of transcribing it twice.
+    pub fn as_str(self) -> &'static str {
         match self {
             WireProtocol::Chat => "chat",
             WireProtocol::Amp => "amp",
@@ -342,6 +351,29 @@ impl RequestRecorder {
     }
 
     /// Append one captured request to the consolidated sink.
+    ///
+    /// # The boundary this append crosses (TPWI M29 unit D2)
+    ///
+    /// `requests.jsonl` carries [`CapturedRequest::full_body`] — the complete
+    /// request payload — so it is one of the two raw-body sinks
+    /// `platform/specs/Third-Party-Web-Integration.md` §"Data handling,
+    /// no-store, and redaction" governs. Since M29 unit D2 the append goes
+    /// through [`RequestCaptureSink`], and which of its two surfaces is reached
+    /// is decided by the session trust class rather than by a flag:
+    ///
+    /// * a **trusted-local** session holds the witness, so a
+    ///   [`RawBodyCaptureSink`] can be constructed and the record is written
+    ///   with its body, byte for byte as before; and
+    /// * a session under a **third-party grant** cannot construct one at all,
+    ///   so the body-bearing surface is unreachable and one
+    ///   [`RequestMetadataRecord`] line is written instead — digested
+    ///   identifiers, the wire id, the tool count, the body's length and its
+    ///   SHA-256, which is §"Request-capture defaults"'s *"metadata/hashes
+    ///   only"*.
+    ///
+    /// Recording *nothing* for a granted session was the other option and it is
+    /// the wrong one: an absence from a sink nobody writes to is not evidence,
+    /// which is the empty sweep that section rejects by name.
     pub fn record(&self, captured: &CapturedRequest) -> Result<()> {
         let Some(sink) = self.sink.as_deref() else {
             return Ok(());
@@ -364,27 +396,78 @@ impl RequestRecorder {
         let _write_guard = self.write_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 
         if sink == "stdout" {
+            // stdout is not the capture plane: it is a developer's terminal, it
+            // is not a durable sink, and the trust-class decision for it is the
+            // launcher's `--request-log` choice rather than this writer's. Left
+            // exactly as it was so the decision has one home.
             let _ = writeln!(std::io::stdout(), "{}", json);
             return Ok(());
         }
 
-        if let Some(parent) = Path::new(sink).parent() {
-            std::fs::create_dir_all(parent).map_err(|e| Error::Scenario {
-                message: format!("Failed to create request-log directory: {}", e),
-            })?;
+        let class = session_trust_class();
+        match class {
+            SessionTrustClass::TrustedLocal(witness) => {
+                let capability = RawBodyCaptureSink::for_trusted_local(witness, Path::new(sink));
+                RequestCaptureSink::raw_body(&capability).append_request_body(&json).map_err(
+                    |refusal| Error::Scenario {
+                        message: format!("Failed to write request log {sink}: {refusal}"),
+                    },
+                )?;
+            }
+            SessionTrustClass::ThirdPartyNoStore(_) => {
+                let body = serde_json::to_vec(&captured.full_body).unwrap_or_else(|_| Vec::new());
+                let metadata = RequestMetadataRecord::of(
+                    class,
+                    &captured.request_id,
+                    &captured.agent,
+                    captured.wire.as_str(),
+                    u32::try_from(captured.tools.len()).unwrap_or(u32::MAX),
+                    &body,
+                    captured_at_ms(&captured.timestamp),
+                )
+                .map_err(|refusal| Error::Scenario {
+                    message: format!(
+                        "Failed to build a request-capture metadata record: {refusal}"
+                    ),
+                })?;
+                RequestCaptureSink::metadata_only(Path::new(sink))
+                    .append_request_metadata(&metadata)
+                    .map_err(|refusal| Error::Scenario {
+                        message: format!("Failed to write request log {sink}: {refusal}"),
+                    })?;
+            }
         }
-
-        let mut file =
-            std::fs::OpenOptions::new().create(true).append(true).open(sink).map_err(|e| {
-                Error::Scenario {
-                    message: format!("Failed to open request log {}: {}", sink, e),
-                }
-            })?;
-        writeln!(file, "{}", json).map_err(|e| Error::Scenario {
-            message: format!("Failed to write request log {}: {}", sink, e),
-        })?;
         Ok(())
     }
+}
+
+/// This process's session trust class, resolved once from the
+/// executor-propagated environment marker.
+///
+/// The same resolution `ah_rest_server::ahr_events` uses, and for the same
+/// reason: the class is fixed at launch, the marker exists precisely so
+/// unrelated call sites can read one spelling of it, and
+/// [`SessionTrustClass::from_env`] is **fail-safe** — anything other than an
+/// explicitly falsy or absent marker reads as a grant, so a drifted spelling
+/// errs toward recording metadata rather than bodies.
+///
+/// Resolved once rather than per record, so one session's sink cannot be half
+/// bodies and half summaries.
+fn session_trust_class() -> &'static SessionTrustClass {
+    static CLASS: OnceLock<SessionTrustClass> = OnceLock::new();
+    CLASS.get_or_init(SessionTrustClass::from_env)
+}
+
+/// [`CapturedRequest::timestamp`] as milliseconds since the Unix epoch.
+///
+/// Zero when the RFC 3339 string does not parse, rather than `now()`: a
+/// metadata record is evidence about when a request was captured, and
+/// substituting the current time would make an unparseable timestamp look like
+/// a successfully recorded one.
+fn captured_at_ms(timestamp: &str) -> i64 {
+    chrono::DateTime::parse_from_rfc3339(timestamp)
+        .map(|parsed| parsed.timestamp_millis())
+        .unwrap_or(0)
 }
 
 /// The consolidated [`RequestRecorder`] plus the CLI-supplied `agent`/`version`

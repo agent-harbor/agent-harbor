@@ -1,0 +1,198 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# claude-code-session-start — Claude Code SessionStart hook for Agent Harbor
+# cloud sessions. Registered by `claude-code-setup` in ~/.claude/settings.json;
+# can also be referenced from a repository's .claude/settings.json (see
+# docs/Claude-Code-Cloud-Setup.md).
+#
+# This is the per-session half of the legacy `<provider>-setup` flow, i.e.
+# the parts that need what the cached setup script cannot see:
+#
+#   every start (startup/resume/clear/compact):
+#     * persist the task's `@agents-setup` variables (`get-task
+#       --get-setup-env`, filtered by common-setup-env) and any extras
+#       post-install environment into $CLAUDE_ENV_FILE, which Claude Code
+#       sources before every Bash command
+#       (https://code.claude.com/docs/en/hooks#persist-environment-variables);
+#
+#   once per VM and checkout (guarded by a marker, since VMs restored after
+#   idling keep their files):
+#     * EXTRAS requested through the environment's variables or the task;
+#     * ~/.netrc for GitLab / Bitbucket tokens (github.com is deliberately
+#       skipped: the session's GitHub proxy already authenticates it and a
+#       netrc token would bypass the proxy's scoping);
+#     * download-internet-resources for URLs in the task description;
+#     * the project's own .agents/claude-code-setup and
+#       .agents/common-post-setup hooks;
+#     * materialization of AH_EXTRAS_BUNDLE_BASE64 into $HOME.
+#
+# Output contract: SessionStart stdout is added to Claude's context, so only a
+# one-line status goes there; the full transcript goes to a log file whose
+# path is printed on failure (stderr is shown to the user on non-zero exit).
+#
+# Outside Claude Code cloud sessions (CLAUDE_CODE_REMOTE != true) the hook is
+# a no-op, so a repository can commit it safely for local users too.
+# AH_FORCE_SESSION_START=1 overrides the check (used by tests).
+
+set -uo pipefail
+
+if [ "${CLAUDE_CODE_REMOTE:-}" != "true" ] && [ "${AH_FORCE_SESSION_START:-}" != "1" ]; then
+  exit 0
+fi
+
+AH_DIR="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)"
+AH_STATE_DIR="${AH_STATE_DIR:-/var/lib/agent-harbor}"
+PROJECT_DIR="${CLAUDE_PROJECT_DIR:-$PWD}"
+
+# The hook's JSON input on stdin is not needed; drain it so the writer never
+# blocks on a full pipe.
+if [ ! -t 0 ]; then
+  cat >/dev/null || true
+fi
+
+if ! mkdir -p "$AH_STATE_DIR" 2>/dev/null || [ ! -w "$AH_STATE_DIR" ]; then
+  AH_STATE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/agent-harbor"
+  mkdir -p "$AH_STATE_DIR" || exit 1
+fi
+
+LOG_FILE="$AH_STATE_DIR/session-start.log"
+FAILURES=()
+
+. "$AH_DIR/common-setup-env"
+
+ah_log() { echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] $*" >>"$LOG_FILE"; }
+ah_fail() {
+  FAILURES+=("$1")
+  ah_log "FAILED: $1"
+}
+
+# Run "$@" with its output captured in the log file.
+ah_run() {
+  ah_log "\$ $*"
+  "$@" >>"$LOG_FILE" 2>&1
+}
+
+# Stable per-checkout key for the once-per-VM marker.
+ah_checkout_key() {
+  printf '%s' "$PROJECT_DIR" | sha256sum | cut -c1-16
+}
+
+# --- every start -----------------------------------------------------------
+
+ah_persist_env() {
+  # Without CLAUDE_ENV_FILE (older Claude Code, or a manual run) we can still
+  # export into this process for the once-per-VM steps below.
+  local env_file="${CLAUDE_ENV_FILE:-}"
+
+  local post_install="$AH_STATE_DIR/post-install-env.sh"
+  if [ ! -f "$post_install" ] && [ -f /var/lib/agent-harbor/post-install-env.sh ]; then
+    post_install=/var/lib/agent-harbor/post-install-env.sh
+  fi
+  if [ -f "$post_install" ]; then
+    # shellcheck disable=SC1090
+    . "$post_install" >>"$LOG_FILE" 2>&1 || ah_fail "sourcing $post_install"
+    if [ -n "$env_file" ]; then
+      printf '. %q\n' "$post_install" >>"$env_file"
+    fi
+  fi
+
+  local setup_env
+  if setup_env="$(cd "$PROJECT_DIR" && "$AH_DIR/bin/get-task" --get-setup-env 2>>"$LOG_FILE")"; then
+    ah_export_setup_env "$setup_env" "$env_file" 2>>"$LOG_FILE"
+  else
+    # Expected when the checkout is not an Agent Harbor task branch.
+    ah_log "no task setup environment: $setup_env"
+  fi
+}
+
+# --- once per VM -----------------------------------------------------------
+
+ah_install_extras() {
+  if [ -z "${EXTRAS:-}" ] && [ "${NIX:-}" != "1" ]; then
+    return 0
+  fi
+  local post_install="$AH_STATE_DIR/post-install-env.sh"
+  ah_run "$AH_DIR/bin/install-extras" --out-post-install-script="$post_install" ||
+    ah_fail "install-extras (${EXTRAS:-nix})"
+  if [ -f "$post_install" ]; then
+    # shellcheck disable=SC1090
+    . "$post_install" >>"$LOG_FILE" 2>&1
+    if [ -n "${CLAUDE_ENV_FILE:-}" ]; then
+      printf '. %q\n' "$post_install" >>"$CLAUDE_ENV_FILE"
+    fi
+  fi
+}
+
+ah_configure_netrc() {
+  local netrc="$HOME/.netrc"
+  local entries=""
+  if [ -n "${GITLAB_TOKEN:-}" ] && ! grep -qs '^machine gitlab.com' "$netrc"; then
+    entries+=$'machine gitlab.com\n  login oauth2\n  password '${GITLAB_TOKEN}$'\n'
+  fi
+  if [ -n "${BITBUCKET_TOKEN:-}" ] && ! grep -qs '^machine bitbucket.org' "$netrc"; then
+    entries+=$'machine bitbucket.org\n  login x-token-auth\n  password '${BITBUCKET_TOKEN}$'\n'
+  fi
+  if [ -n "$entries" ]; then
+    (umask 077 && printf '%s' "$entries" >>"$netrc") || ah_fail "writing ~/.netrc"
+    chmod 600 "$netrc" 2>/dev/null || true
+    ah_log "configured ~/.netrc for non-GitHub hosts"
+  fi
+}
+
+ah_project_hooks() {
+  local hook
+  for hook in .agents/claude-code-setup .agents/common-post-setup; do
+    if [ -f "$PROJECT_DIR/$hook" ]; then
+      (cd "$PROJECT_DIR" && ah_run bash "./$hook") || ah_fail "$hook"
+    fi
+  done
+}
+
+ah_once_per_vm() {
+  local marker_dir="$AH_STATE_DIR/session-setup"
+  local marker
+  marker="$marker_dir/$(ah_checkout_key).done"
+  mkdir -p "$marker_dir" || return 1
+
+  # Serialize with a concurrent run (e.g. the hook registered both in user and
+  # repository settings under different command strings).
+  exec 9>"$marker_dir/lock"
+  if command -v flock >/dev/null 2>&1; then
+    flock 9
+  fi
+
+  if [ -f "$marker" ]; then
+    ah_log "once-per-VM setup already done for $PROJECT_DIR"
+    return 0
+  fi
+
+  ah_install_extras
+  ah_configure_netrc
+  (cd "$PROJECT_DIR" && ah_run ruby "$AH_DIR/bin/download-internet-resources") ||
+    ah_fail "download-internet-resources"
+  ah_project_hooks
+  # A subshell, because the helper exits non-zero (fail-closed) on a corrupt
+  # bundle, which must not abort the remaining steps of this hook.
+  ah_run sh "$AH_DIR/common-materialize-extras" || ah_fail "materializing the Extras bundle"
+
+  # Only a clean run is recorded, so failed steps are retried next start.
+  if [ "${#FAILURES[@]}" -eq 0 ]; then
+    : >"$marker"
+  fi
+}
+
+main() {
+  ah_log "session start in $PROJECT_DIR"
+  ah_persist_env
+  ah_once_per_vm
+
+  if [ "${#FAILURES[@]}" -gt 0 ]; then
+    echo "Agent Harbor session setup had failures: ${FAILURES[*]}. Log: $LOG_FILE" >&2
+    return 1
+  fi
+  echo "Agent Harbor session setup complete (get-task and start-work are on PATH)."
+}
+
+main

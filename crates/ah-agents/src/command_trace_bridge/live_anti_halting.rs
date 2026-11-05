@@ -390,6 +390,9 @@ pub struct LiveAntiHaltingSetup {
     clock: Option<Arc<dyn MonitorClock>>,
     takeover: Option<Arc<dyn CommandTakeover>>,
     takeover_harness: Option<&'static str>,
+    /// Where the monitor publishes its open stall incidents, for a reader in
+    /// the same process ([`OpenStallIncidents`]).
+    open_incidents: OpenStallIncidents,
 }
 
 impl std::fmt::Debug for LiveAntiHaltingSetup {
@@ -409,6 +412,7 @@ impl std::fmt::Debug for LiveAntiHaltingSetup {
             .field("clock", &self.clock)
             .field("takeover", &self.takeover.is_some())
             .field("takeover_harness", &self.takeover_harness)
+            .field("open_incidents", &self.open_incidents.snapshot().len())
             .finish()
     }
 }
@@ -432,7 +436,19 @@ impl LiveAntiHaltingSetup {
             clock: None,
             takeover: None,
             takeover_harness: None,
+            open_incidents: OpenStallIncidents::default(),
         }
+    }
+
+    /// The monitor's open stall incidents, readable while it runs.
+    ///
+    /// Held by whoever owns the session (the recorder), so a session-silence
+    /// incident can link to a hang the monitor already diagnosed instead of
+    /// raising a second alarm for it (`specs/Halt-Discovery.md` § "Session
+    /// silence detection").
+    #[must_use]
+    pub fn open_incidents(&self) -> OpenStallIncidents {
+        self.open_incidents.clone()
     }
 
     /// Install the [`CommandTakeover`] transport the monitor drives for an
@@ -539,6 +555,18 @@ impl LiveAntiHaltingSetup {
     ) -> Self {
         self.session_events = Some(events);
         self
+    }
+
+    /// The session id and recorded-event sender this setup records with, for
+    /// another observer of the same session's commands that records session
+    /// events too (the bridge's badge attribution,
+    /// [`super::CommandTraceBridgeConfig::with_badge_attribution`]). `None`
+    /// when the setup records no session events.
+    #[must_use]
+    pub fn session_event_sink(
+        &self,
+    ) -> Option<(String, mpsc::UnboundedSender<RecordedSessionEvent>)> {
+        self.session_events.clone().map(|events| (self.session_id.clone(), events))
     }
 
     /// The process hosting the agent — the recorder. A shell that is the
@@ -1123,6 +1151,55 @@ enum Placed {
     Unrelated,
 }
 
+/// One of the Anti-Halting Monitor's currently open stall incidents, as
+/// anyone outside the monitor task sees it ([`OpenStallIncidents`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenStallIncident {
+    /// The incident's `intervention_id`, which the AHR event that eventually
+    /// confirms it carries too.
+    pub intervention_id: String,
+    /// What the stalled command was found blocked on
+    /// ([`ah_command_trace_server::anti_halting::stall_type_for`]).
+    pub stall_type: String,
+}
+
+/// The monitor's open stall incidents, readable from outside its task.
+///
+/// The registry itself lives inside the monitor task and is reachable only
+/// through its input channel, which is one-way. This is a snapshot the task
+/// republishes whenever the registry changes, so another part of the same
+/// process can ask "does an open incident explain what I am seeing?" without
+/// a round trip — which is what a session-silence incident does before it
+/// raises a second alarm for a hang the monitor already diagnosed
+/// (`specs/Halt-Discovery.md` § "Session silence detection").
+///
+/// Empty when no monitor runs at all (`[anti_halting] enabled = false`, or
+/// `--no-monitoring`), which reads as "nothing explains it".
+#[derive(Debug, Clone, Default)]
+pub struct OpenStallIncidents(Arc<std::sync::Mutex<Vec<OpenStallIncident>>>);
+
+impl OpenStallIncidents {
+    /// The incidents open right now, oldest first.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<OpenStallIncident> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// The most recently opened incident, if any: the one most likely to
+    /// explain what is happening now.
+    #[must_use]
+    pub fn latest(&self) -> Option<OpenStallIncident> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).last().cloned()
+    }
+
+    /// Replace the published snapshot. The monitor task's own call; a test
+    /// that needs a reader to see an open incident without running a monitor
+    /// uses it to stand in for one.
+    pub fn publish(&self, incidents: Vec<OpenStallIncident>) {
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = incidents;
+    }
+}
+
 /// A concluded stall waiting for the session to show progress.
 struct OpenIncident {
     incident: StallIncident,
@@ -1154,6 +1231,9 @@ struct LiveCommands {
     /// recurse).
     placing: bool,
     incidents: VecDeque<OpenIncident>,
+    /// The published snapshot of [`Self::incidents`], refreshed by
+    /// [`Self::publish_open_incidents`] after every change.
+    open_incidents: OpenStallIncidents,
     queued_output: Arc<AtomicUsize>,
     capacity_warned: bool,
     agent_side_full_warned: bool,
@@ -1231,6 +1311,7 @@ impl LiveCommands {
             clock,
             takeover,
             takeover_harness: _,
+            open_incidents,
         } = setup;
         let engine = engine.unwrap_or_else(|| {
             Arc::new(HangDiagnosticEngine::for_current_platform(
@@ -1332,6 +1413,7 @@ impl LiveCommands {
             agent_side: HashMap::new(),
             placing: false,
             incidents: VecDeque::new(),
+            open_incidents,
             queued_output,
             capacity_warned: false,
             agent_side_full_warned: false,
@@ -1894,6 +1976,7 @@ impl LiveCommands {
         let _ = command.monitor.stop_command(None);
         self.take_conclusions();
         self.incidents.retain(|open| open.stalled != key);
+        self.publish_open_incidents();
         info!(
             component = "ah-agents",
             operation = "live_anti_halting",
@@ -2158,6 +2241,7 @@ impl LiveCommands {
                 None => true,
             }
         });
+        self.publish_open_incidents();
         for (incident, event) in confirmed {
             info!(
                 component = "ah-agents",
@@ -2230,7 +2314,22 @@ impl LiveCommands {
                 stalled,
                 preexisting: self.commands.keys().copied().filter(|key| *key != stalled).collect(),
             });
+            self.publish_open_incidents();
         }
+    }
+
+    /// Republish the open incidents for readers outside this task
+    /// ([`OpenStallIncidents`]).
+    fn publish_open_incidents(&self) {
+        self.open_incidents.publish(
+            self.incidents
+                .iter()
+                .map(|open| OpenStallIncident {
+                    intervention_id: open.incident.intervention_id.clone(),
+                    stall_type: open.incident.stall_type.clone(),
+                })
+                .collect(),
+        );
     }
 
     /// One tick: notice commands whose process is gone, and check the rest.
@@ -2773,6 +2872,7 @@ impl LiveCommands {
                 "the session ended with stall incidents unconfirmed"
             );
             self.incidents.clear();
+            self.publish_open_incidents();
         }
         // The monitors are gone; with these last references the forwarder's
         // sender closes and the producer ends after acting on what it has.
@@ -7018,6 +7118,157 @@ mod tests {
             events.iter().any(|event| event.kind.as_str() == STALL_CONCLUDED
                 && event.summary.contains(&format!("pid {pid}"))),
             "the conclusion degrades to the queue: {events:#?}"
+        );
+        live.finish().await;
+    }
+
+    /// The live monitor of an in-place session persists a concluded stall's
+    /// bundle in the session's working tree — `.ah/diagnostics` anchored at
+    /// `--repo`, as `ah agent record` resolves it — and the queued
+    /// `stall.concluded` names that bundle, yet the working copy's
+    /// `git status` stays clean: the evidence is never committed.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_a_live_conclusion_leaves_the_working_copys_status_clean() {
+        use ah_command_trace_server::anti_halting::{
+            DEFAULT_EVIDENCE_DIR, ManualClock, ProcessTimeoutMode, ProcessTimeoutSettings,
+        };
+        use ah_hang_diag::engine::LevelFindings;
+        use ah_hang_diag::{BlockedCategory, Classification, DiagnosticLevel, EngineConfig};
+        use ah_notification_routing::{
+            AdmissionAllowlist, AgentEventQueue, AgentSessionProgress, AntiHaltingChannel,
+            STALL_CONCLUDED, register_anti_halting_producer,
+        };
+
+        const ORG: &str = "org-evidence";
+        const SESSION: &str = "ses_evidence_in_place";
+        let mut log = TakeoverLog::new("live_conclusion_status_clean");
+        let git = |log: &mut TakeoverLog, dir: &Path, args: &[&str]| -> String {
+            let output = std::process::Command::new("git")
+                .args(["-c", "core.hooksPath=/dev/null"])
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .output()
+                .expect("run git");
+            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+            log.line(format!(
+                "$ git {}\n{stdout}{}",
+                args.join(" "),
+                String::from_utf8_lossy(&output.stderr)
+            ));
+            assert!(output.status.success(), "git {args:?} failed: {log}");
+            stdout
+        };
+
+        // The session's working copy: a repository with its own tracked
+        // `.ah/config.toml`, clean before the session runs.
+        let repo = tempfile::tempdir().expect("working copy");
+        std::fs::create_dir_all(repo.path().join(".ah")).expect("create .ah");
+        std::fs::write(repo.path().join(".ah/config.toml"), "[anti_halting]\n")
+            .expect("write the repository's configuration");
+        git(&mut log, repo.path(), &["init", "-q", "-b", "main"]);
+        git(&mut log, repo.path(), &["add", "-A"]);
+        git(&mut log, repo.path(), &["commit", "-q", "-m", "init"]);
+        assert_eq!(
+            git(
+                &mut log,
+                repo.path(),
+                &["status", "--porcelain", "--untracked-files=all"]
+            ),
+            "",
+            "clean before the session: {log}"
+        );
+
+        let directory = tempfile::tempdir().expect("queue dir");
+        let store = queue_store(directory.path()).await;
+        let mut allowlist = AdmissionAllowlist::new();
+        register_anti_halting_producer(&mut allowlist);
+        let queue = AgentEventQueue::new(store.pool().clone(), allowlist);
+        let channel = AntiHaltingChannel::new(
+            AgentSessionProgress::new(queue.clone(), "recorder:evidence"),
+            ORG,
+            SESSION,
+            SESSION,
+        );
+        let pid = std::process::id(); // a live pid the monitor can inspect
+        let backend = ah_hang_diag::engine::mock::MockBackend::new()
+            .with_process(pid, std::process::id(), "sh")
+            .with_level(
+                pid,
+                DiagnosticLevel::L1,
+                LevelFindings::classified(Classification::new(BlockedCategory::Interactive, 0.95)),
+                Duration::ZERO,
+            );
+        let engine = Arc::new(HangDiagnosticEngine::new(
+            Arc::new(backend),
+            EngineConfig::default(),
+        ));
+        let config = AntiHaltingConfig::default()
+            .with_initial_timeout(Duration::from_millis(5))
+            .with_max_timeout_extensions(0)
+            .with_evidence_dir(repo.path().join(DEFAULT_EVIDENCE_DIR))
+            .with_process_timeouts(
+                ProcessTimeoutSettings {
+                    mode: ProcessTimeoutMode::Monitor,
+                    ..ProcessTimeoutSettings::default()
+                }
+                .validated()
+                .0,
+            );
+        let setup = LiveAntiHaltingSetup::new(config, SESSION)
+            .with_channel(channel)
+            .with_engine(engine)
+            .with_clock(Arc::new(ManualClock::new()));
+        let mut live = LiveCommands::new(setup, Arc::new(AtomicUsize::new(0)));
+        live.started(
+            u64::from(pid),
+            pid,
+            std::process::id(),
+            "/bin/sh",
+            &args(&["/bin/sh", "-c", "read x"]),
+            StartMarks::default(),
+        );
+        conclude(&mut live);
+
+        let events = eventually_events(&queue, ORG, SESSION, |events| {
+            events.iter().any(|event| event.kind.as_str() == STALL_CONCLUDED)
+        })
+        .await;
+        let follow_up = events
+            .iter()
+            .find(|event| event.kind.as_str() == STALL_CONCLUDED)
+            .and_then(|event| event.follow_up.clone())
+            .unwrap_or_else(|| panic!("a stall.concluded with a follow-up: {events:#?}"));
+        let evidence = repo.path().join(DEFAULT_EVIDENCE_DIR);
+        let evidence = evidence.to_str().expect("utf-8 path");
+        assert!(
+            follow_up.contains(evidence),
+            "the follow-up names a bundle in the working tree: {follow_up}"
+        );
+
+        assert_eq!(
+            git(
+                &mut log,
+                repo.path(),
+                &["status", "--porcelain", "--untracked-files=all"]
+            ),
+            "",
+            "the persisted bundle must not show in git status: {log}"
+        );
+        git(&mut log, repo.path(), &["add", "-A"]);
+        assert_eq!(
+            git(&mut log, repo.path(), &["diff", "--cached", "--name-only"]),
+            "",
+            "git add -A stages no evidence: {log}"
         );
         live.finish().await;
     }

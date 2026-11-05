@@ -127,6 +127,36 @@ pub fn child_env(config: &AgentLaunchConfig, name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// The Claude Code config directory the agent's process uses, where a
+/// resumed session is carried ([`carry_claude_session`]): this launch's own
+/// `CLAUDE_CONFIG_DIR` when it sets one; otherwise, for an isolated home,
+/// `<home>/.claude` (the launcher keeps an inherited `CLAUDE_CONFIG_DIR` from
+/// the agent, so the managed home's configuration and credentials are the
+/// ones it reads, and a sandbox drops it from the agent's environment anyway);
+/// otherwise the inherited `CLAUDE_CONFIG_DIR`, else `~/.claude`.
+///
+/// Before, an inherited `CLAUDE_CONFIG_DIR` was always taken: an `ah server`
+/// started with one carried a relaunched session there while its isolated,
+/// sandboxed agent looked in `<home>/.claude`, and `claude --resume` answered
+/// "No conversation found".
+pub fn claude_config_dir(config: &AgentLaunchConfig, isolated_home: bool) -> PathBuf {
+    let from_launch = config
+        .env_vars
+        .iter()
+        .rev()
+        .find(|(key, _)| key == "CLAUDE_CONFIG_DIR")
+        .map(|(_, value)| PathBuf::from(value))
+        .filter(|value| !value.as_os_str().is_empty());
+    if let Some(dir) = from_launch {
+        return dir;
+    }
+    if isolated_home {
+        return child_home(config, true).join(".claude");
+    }
+    child_env(config, "CLAUDE_CONFIG_DIR")
+        .unwrap_or_else(|| child_home(config, false).join(".claude"))
+}
+
 /// The `HOME` the agent's process runs with: `config.home_dir` when the
 /// adapter sets `HOME` to it (`sets_home`), else the inherited one, either
 /// way unless this launch's own `env_vars` name another.
@@ -786,6 +816,41 @@ mod tests {
                 "a symlink out of the workspace: {result:?}"
             );
         }
+    }
+
+    /// A resumed Claude Code session goes where the agent reads its
+    /// configuration: an isolated home's `.claude` even when the launcher
+    /// inherited a `CLAUDE_CONFIG_DIR` (the agent does not get it), the
+    /// launch's own `CLAUDE_CONFIG_DIR` when it names one, and for a host
+    /// home the inherited one.
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_resumed_claude_session_goes_to_the_config_dir_the_agent_reads() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path().join("agents/claude");
+        let operator = temp.path().join("operator/.claude");
+        let previous = std::env::var_os("CLAUDE_CONFIG_DIR");
+        // SAFETY: serialised with every other env-mutating test (`serial(env)`).
+        unsafe { std::env::set_var("CLAUDE_CONFIG_DIR", &operator) };
+        let mut config = AgentLaunchConfig::new(&home);
+        config.home_dir = home.clone();
+        let isolated = claude_config_dir(&config, true);
+        let host = claude_config_dir(&config, false);
+        config.env_vars.push((
+            "CLAUDE_CONFIG_DIR".to_string(),
+            temp.path().join("launch").display().to_string(),
+        ));
+        let launch = claude_config_dir(&config, true);
+        // SAFETY: as above.
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("CLAUDE_CONFIG_DIR", value),
+                None => std::env::remove_var("CLAUDE_CONFIG_DIR"),
+            }
+        }
+        assert_eq!(isolated, home.join(".claude"));
+        assert_eq!(host, operator);
+        assert_eq!(launch, temp.path().join("launch"));
     }
 
     /// The adapters re-check the path they are handed: `..` components are

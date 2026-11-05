@@ -535,14 +535,34 @@ pub fn resolve_device_name(override_name: Option<&str>) -> String {
 /// Placeholder used when the host refuses to report a hostname.
 pub const UNKNOWN_DEVICE_NAME: &str = "unknown-device";
 
-/// The default human-facing device name: this host's name.
-pub fn default_device_name() -> String {
-    gethostname::gethostname()
-        .to_str()
-        .map(str::trim)
+/// The environment variable that names this machine in place of its host
+/// name: for a host whose name says nothing (a container's random one) and
+/// for tests, which must not depend on the build machine's name. Honoured
+/// wherever the device name is the default ([`default_device_name`]): the
+/// device name a login enrolls and the host a direct session's registration
+/// names (`specs/REST-Service/API.md` `PUT /api/v1/sessions/{id}/direct`).
+pub const DEVICE_NAME_ENV: &str = "AH_DEVICE_NAME";
+
+/// The name this machine reports for itself: [`DEVICE_NAME_ENV`] when set,
+/// else its host name; `None` when neither names it.
+pub fn reported_device_name() -> Option<String> {
+    std::env::var(DEVICE_NAME_ENV)
+        .ok()
+        .map(|name| name.trim().to_string())
         .filter(|name| !name.is_empty())
-        .unwrap_or(UNKNOWN_DEVICE_NAME)
-        .to_string()
+        .or_else(|| {
+            gethostname::gethostname()
+                .to_str()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+        })
+}
+
+/// The default human-facing device name: [`reported_device_name`], or
+/// [`UNKNOWN_DEVICE_NAME`] when the machine reports none.
+pub fn default_device_name() -> String {
+    reported_device_name().unwrap_or_else(|| UNKNOWN_DEVICE_NAME.to_string())
 }
 
 #[cfg(test)]

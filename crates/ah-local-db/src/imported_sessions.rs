@@ -394,6 +394,42 @@ impl ImportedSessions {
         Ok(())
     }
 
+    /// Link the imported session `child` of `org_id` to `parent`, a session
+    /// that Agent Harbor recorded, named by its id because it is never
+    /// imported (Fleet-Session-Archive.md §3, "Sub-agents and forks"):
+    /// `child`'s `parent_session_ids` becomes `[parent]`, replacing a link
+    /// [`Self::resolve_links`] made.
+    ///
+    /// Only when `parent` is a session of `org_id` other than `child`, checked
+    /// in the same statement; `false`, and nothing changes, otherwise.
+    pub async fn link_to_session(
+        conn: &mut sqlx::AnyConnection,
+        org_id: &str,
+        child: &str,
+        parent: &str,
+    ) -> crate::Result<bool> {
+        if child == parent {
+            return Ok(false);
+        }
+        let encoded = SpawnParentage::of_spawner(parent).encode();
+        let sql = portable_conn(
+            conn,
+            "UPDATE sessions SET parent_session_ids = ? WHERE id = ? AND CAST(org_id AS TEXT) = ? \
+             AND EXISTS (SELECT 1 FROM sessions parent WHERE parent.id = ? \
+             AND CAST(parent.org_id AS TEXT) = ?)",
+        );
+        let linked = sqlx::query(&sql)
+            .bind(encoded)
+            .bind(child)
+            .bind(org_id)
+            .bind(parent)
+            .bind(org_id)
+            .execute(&mut *conn)
+            .await?
+            .rows_affected();
+        Ok(linked == 1)
+    }
+
     /// The session ids of the imported sessions under `session`'s origin node
     /// and agent whose `column` names `session`'s native id, oldest
     /// registration first.
@@ -604,6 +640,55 @@ mod tests {
             missing.is_err(),
             "an import with no session row to mark must fail: {missing:?}"
         );
+    }
+
+    /// A link to a session named by its id is made only to a session of the
+    /// child's tenant: one of another tenant, one that does not exist, or the
+    /// child itself changes nothing, and a valid one replaces the link to an
+    /// imported parent.
+    #[tokio::test]
+    async fn link_to_session_links_only_within_the_tenant() {
+        let db = crate::Database::open_in_memory().await.expect("db");
+        let tenant = TenantContext::default();
+        let org = tenant.org_id().as_str().to_string();
+        let other_org = "00000000-0000-4000-8000-0000000000b2";
+        for id in ["child", "recorded", "imported-parent"] {
+            crate::test_insert_minimal_session_row(db.pool(), id, &org)
+                .await
+                .expect("session row");
+        }
+        crate::test_insert_minimal_session_row(db.pool(), "foreign", other_org)
+            .await
+            .expect("foreign session row");
+        let parents = |id: &'static str| {
+            let store = crate::SessionStore::new(db.pool(), &tenant);
+            async move {
+                let row = store.get(id).await.expect("read").expect("row");
+                SpawnParentage::decode(row.parent_session_ids.as_deref()).ids().to_vec()
+            }
+        };
+
+        let mut tx = db.pool().begin().await.expect("tx");
+        set_parent(tx.as_mut(), &org, "child", "imported-parent").await.expect("set");
+        for refused in ["foreign", "absent", "child"] {
+            assert!(
+                !ImportedSessions::link_to_session(tx.as_mut(), &org, "child", refused)
+                    .await
+                    .expect("link"),
+                "{refused} is no parent of a session of this tenant"
+            );
+        }
+        tx.commit().await.expect("commit");
+        assert_eq!(parents("child").await, ["imported-parent"]);
+
+        let mut tx = db.pool().begin().await.expect("tx");
+        assert!(
+            ImportedSessions::link_to_session(tx.as_mut(), &org, "child", "recorded")
+                .await
+                .expect("link")
+        );
+        tx.commit().await.expect("commit");
+        assert_eq!(parents("child").await, ["recorded"]);
     }
 
     /// The migration marks the sessions imported before it from their

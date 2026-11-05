@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed (2026-10-29; the second suggested direction)
   :recorded: 2026-10-01
   :observed_in: agent-harbor @ 2338c1ca (`agents`)
   :area: `crates/ah-agents/src/extras_translate.rs` (`materialize`, `teardown`, `mcp_config_target`); `crates/ah-agents/src/mcp_config.rs` (`merge_and_write_mcp_config`); `crates/ah-cli/src/agent/start.rs` (the launch root)
@@ -100,3 +100,50 @@
     `.mcp.json`". That section describes the repo-root `.mcp.json` that this
     teardown would delete.
   - Archive search: `git log --all -i -S'mcp.json' -- issues/` found nothing.
+
+* Resolution (2026-10-29)
+
+  The second direction. For Claude Code, whose launcher already writes the
+  session's MCP servers into `--mcp-config <home>/mcp-config.json`, a launch
+  now delivers an Extension's MCP servers only that way and writes no
+  `.mcp.json` into the workspace:
+
+  - `crates/ah-agents/src/extras_translate.rs`: `TranslationOutcome` carries
+    `mcp_delivery` (`McpDelivery::NativeFile`, the default, or
+    `SessionLaunchConfig`); `launch_mcp_delivery` picks
+    `SessionLaunchConfig` for Claude, and `TranslationOutcome::for_launch`
+    sets it. `materialize` writes, and `teardown` removes, the native MCP file
+    only for `NativeFile`, so teardown never deletes a file it did not write.
+  - The command-line launch (`crates/ah-cli/src/agent/extras_launch.rs`,
+    `materialize_and_apply_with_options`) translates `for_launch`; the servers
+    reach the agent through `apply_to_launch_config`.
+  - The REST server (`crates/ah-rest-server/src/extras_consume.rs`) returns
+    the task set's servers (`ConsumedExtras::launch_mcp_servers`) instead of
+    writing them into the provisioned workspace, and the executor
+    (`session_extension_mcp_config`) writes them into an owner-only file in the
+    session's private directory and passes it to the launch as
+    `--mcp-config`. The task's request is stored with the session
+    (`InternalSession::extras_request`, in its persisted record), and every
+    launch builds the file from it: the first launch, and a relaunch after a
+    park (which removes the file) or a server restart (which loses anything
+    held only in memory; the request used to live in an in-process registry).
+    A relaunch whose Extensions cannot be delivered is refused with the reason
+    (review of 2026-10-29: a relaunch after a park ran without them).
+    Before this, a REST-launched
+    session saw an Extension's MCP servers only through the workspace file,
+    which a session under a tool allow-list never reads (`--setting-sources ""`).
+  - A REST task whose requested Extension cannot be resolved, loaded or
+    materialized is now refused at launch with that reason; it used to be
+    logged and the agent started without the Extension.
+  - A launch under a tool allow-list also passes `--strict-mcp-config`, so no
+    MCP server but the session's own reaches it.
+
+  Remote executors and role roots keep the native file (`NativeFile`): the
+  remote materialization writes it into the executor's own home, and a role's
+  root is its own directory.
+
+  Measured by
+  `tests/extension-mcp-session-config/t_only_the_sessions_mcp_servers_reach_an_allow_listed_agent.py`
+  (`just t_only_the_sessions_mcp_servers_reach_an_allow_listed_agent`): through a real `ah server` and
+  through `ah agent start` with the real Claude Code, a repository's tracked
+  `.mcp.json` is byte-identical after the session and the worktree is clean.

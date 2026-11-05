@@ -14,13 +14,14 @@ use std::{
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
     CreateAgentHarborFsBranchRequest, CreateSnapshotRequest, CreateTaskRequest, FilterQuery,
-    LogQuery, OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType, SessionLiveness,
-    SessionStatus,
+    LogQuery, OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType, SessionEvent,
+    SessionLiveness, SessionLogLevel, SessionStatus,
 };
 use ah_rest_client::{AuthConfig, RestClient};
 use ah_rest_server::{
     Server, ServerConfig,
     dependencies::{DefaultServerDependencies, TaskController},
+    models::SessionStore,
     state::AppState,
 };
 use anyhow::{Context, Result, bail};
@@ -162,7 +163,11 @@ async fn wait_for_health(base_url: &str) {
 
 async fn create_m18_server(
     temp: &Path,
-) -> Result<(RunningServer, Arc<RecordingPromptTaskController>)> {
+) -> Result<(
+    RunningServer,
+    Arc<RecordingPromptTaskController>,
+    Arc<dyn SessionStore>,
+)> {
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse()?,
         database_path: temp.join("rest.sqlite").to_string_lossy().to_string(),
@@ -178,7 +183,8 @@ async fn create_m18_server(
     );
     let controller = Arc::new(RecordingPromptTaskController::default());
     state.task_controller = Some(controller.clone());
-    Ok((start_server(state).await?, controller))
+    let session_store = state.session_store.clone();
+    Ok((start_server(state).await?, controller, session_store))
 }
 
 fn sample_task_request(workspace: &Path, prompt: &str) -> CreateTaskRequest {
@@ -237,6 +243,7 @@ fn sample_task_request(workspace: &Path, prompt: &str) -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        allowed_tools: None,
     }
 }
 
@@ -453,9 +460,30 @@ async fn test_cli_session_prompt_remote_backend() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+/// Runs on `ah`'s own 16 MiB stack ([`ah_cli::on_ah_main_stack`]) rather
+/// than on the 2 MiB test thread `#[tokio::test]` would `block_on` it on, and
+/// gives the runtime's workers, which run the in-process REST server, the same
+/// stack. The test never parses the `ah` command tree in-process (every CLI
+/// call is a child `ah`), but in a debug build both its own future (which
+/// holds every step's locals and polls the REST client inline) and the
+/// server's request handling overflow a 1.5 MiB stack
+/// (`RUST_MIN_STACK=1572864`), so the default 2 MiB leaves no margin as steps
+/// or handler layers are added.
+#[test]
 #[serial]
-async fn e2e_complete_rest_m18_cli_blackbox_against_server() -> Result<()> {
+fn e2e_complete_rest_m18_cli_blackbox_against_server() -> Result<()> {
+    ah_cli::on_ah_main_stack(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .thread_stack_size(ah_core::async_entrypoint::ENTRYPOINT_STACK_BYTES)
+            .enable_all()
+            .build()
+            .context("build the test's tokio runtime")?
+            .block_on(cli_blackbox_against_server())
+    })
+}
+
+async fn cli_blackbox_against_server() -> Result<()> {
     let mut log = TestLog::new("cli-blackbox-against-server");
     let temp = tempfile::tempdir()?;
     let _cwd_guard = CurrentDirGuard::enter(temp.path())?;
@@ -463,7 +491,7 @@ async fn e2e_complete_rest_m18_cli_blackbox_against_server() -> Result<()> {
     fs::create_dir_all(&workspace)?;
     fs::write(workspace.join("story.txt"), "base\n")?;
 
-    let (server, prompt_controller) = create_m18_server(temp.path()).await?;
+    let (server, prompt_controller, session_store) = create_m18_server(temp.path()).await?;
     let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
     let task = client
         .create_task(&sample_task_request(
@@ -714,6 +742,28 @@ async fn e2e_complete_rest_m18_cli_blackbox_against_server() -> Result<()> {
         workspace.to_string_lossy().to_string()
     );
 
+    // Session logs are the agent's output. This server runs no task (see
+    // `create_m18_server`), so nothing would ever write one; the line below
+    // stands in for the agent's, written through the server's own session
+    // store exactly as a running agent's log events are. The prompt sent
+    // above is not a log: since the delivered-history fix (a human prompt is
+    // recorded as typed `user_input`, never as a `user: …` log line that
+    // would read as assistant output) it reaches the session's events and
+    // recording, which the recording checks below assert, and must stay out
+    // of its logs.
+    const AGENT_LOG: &str = "agent: applied the requested change";
+    session_store
+        .add_session_event(
+            &session_id,
+            SessionEvent::log(
+                SessionLogLevel::Info,
+                AGENT_LOG.to_string(),
+                None,
+                u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default(),
+            ),
+        )
+        .await?;
+
     let logs_api = client
         .get_session_logs(
             &session_id,
@@ -725,8 +775,12 @@ async fn e2e_complete_rest_m18_cli_blackbox_against_server() -> Result<()> {
         )
         .await?;
     assert!(
-        logs_api.items.iter().any(|entry| entry.message == "user: blackbox follow-up"),
-        "REST API should expose the live prompt in session logs: {logs_api:?}"
+        logs_api.items.iter().any(|entry| entry.message == AGENT_LOG),
+        "REST API should expose the session's log lines: {logs_api:?}"
+    );
+    assert!(
+        !logs_api.items.iter().any(|entry| entry.message == "user: blackbox follow-up"),
+        "a delivered human prompt must not appear as a session log line: {logs_api:?}"
     );
 
     let logs_cli = run_ah_json(
@@ -744,10 +798,10 @@ async fn e2e_complete_rest_m18_cli_blackbox_against_server() -> Result<()> {
         ],
     )?;
     assert!(
-        logs_cli["items"].as_array().is_some_and(|items| items
-            .iter()
-            .any(|entry| entry["message"] == "user: blackbox follow-up")),
-        "ah session logs should expose live prompt logs from the REST API: {logs_cli}"
+        logs_cli["items"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|entry| entry["message"] == AGENT_LOG)),
+        "ah session logs should expose the session's log lines from the REST API: {logs_cli}"
     );
 
     let timeline_api = client.get_session_timeline(&session_id).await?;
@@ -1125,7 +1179,16 @@ fn assert_implemented_cli_examples_parse(rows: &[ParityRow]) -> Result<()> {
         }
 
         let argv = example_cli_argv(&row.command);
-        if let Err(err) = ah_cli::Cli::command().try_get_matches_from(argv.clone()) {
+        // Built and matched on the stack `ah` runs Clap on: the whole command
+        // tree takes about 1.5 MiB of stack in a debug build, at the edge of
+        // a test thread's 2 MiB (`ah_cli::on_ah_main_stack`).
+        let matched = {
+            let argv = argv.clone();
+            ah_cli::on_ah_main_stack(move || {
+                ah_cli::Cli::command().try_get_matches_from(argv).map(|_| ())
+            })
+        };
+        if let Err(err) = matched {
             bail!(
                 "implemented CLI mapping `{}` -> `{}` does not parse through clap\nargv: {:?}\n{}",
                 row.command,
@@ -1152,6 +1215,11 @@ fn example_cli_argv(command: &str) -> Vec<String> {
             "<CHANNEL_ID>" => "cli".to_string(),
             "<PATH>" => "story.txt".to_string(),
             "<TYPE>" => "cli".to_string(),
+            // `--agent` of `ah session resume` takes only the agents that can
+            // resume a session (`claude-code`, `codex`), and `--native` one of
+            // them with that agent's own session id.
+            "<AGENT>" => "claude-code".to_string(),
+            "<AGENT:NATIVE_ID>" => "claude-code:4a0c9f6e-1b2d-4c3e-8f70-0123456789ab".to_string(),
             "<FILE>" => "response.json".to_string(),
             other if other.starts_with('<') && other.ends_with('>') => "value".to_string(),
             other => other.to_string(),

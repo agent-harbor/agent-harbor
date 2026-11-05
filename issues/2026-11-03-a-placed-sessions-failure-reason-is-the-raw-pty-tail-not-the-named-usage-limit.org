@@ -1,0 +1,81 @@
+#+TITLE: A session placed on an executor fails with the raw PTY tail as its reason (carriage returns and terminal escapes included), not the named usage limit a local session gets
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-03
+  :observed_in: released ah 0.6.16 (fleet pin b693fde, agent-harbor 7521d7f3) on the executor nixos-ci-bare-003 and on the hub macbook-2012; the code path is unchanged on agents @ d537d9cfd
+  :area: crates/ah-cli/src/server/in_vm_local_services.rs (agent_failure_stderr, captured_output_tail), crates/ah-cli/src/session_settle.rs (usage_limit_cause), crates/ah-agents/src/acp_session.rs (usage_limit_text)
+  :END:
+
+* Observed
+
+  A session placed through the hub on a login-enrolled executor:
+
+  #+begin_example
+  $ ah agent start --server macbook-2012 --executor byo-304700aefe91e7b7-… --agent claude --cwd ~/.local/share/hub-launch-place-1103 --prompt '…' --json
+  { "task_id": "e38190e2-…", "session_ids": ["b86bb6cb-1558-4136-8985-ac513ac27f19"], "status": "queued", … }
+  #+end_example
+
+  The agent account had used its weekly quota, so Claude Code printed its
+  notice and exited 1 after eight seconds. The session's =failure_reason=
+  (=ah session show --json=), and the error event it carries, are the
+  verbatim terminal tail:
+
+  #+begin_example
+  "failure_reason": "agent 'claude' exited with status 1; PTY output tail:\nYou've hit your weekly limit · resets Nov 8, 7am (Europe/Sofia)\r\n\u001b[?25h"
+  #+end_example
+
+  The text view prints it across three lines, ending in the raw
+  carriage return and the =ESC [ ? 25 h= cursor-show sequence:
+
+  #+begin_example
+  Failure:   agent 'claude' exited with status 1; PTY output tail:
+  You've hit your weekly limit · resets Nov 8, 7am (Europe/Sofia)^M
+  ^[[?25h
+  #+end_example
+
+  The usage limit is not named as the cause. A filter on the =Failure:=
+  line, which is how a fleet script reads it, sees only "exited with status
+  1; PTY output tail:", and the control bytes reach every log and JSON
+  consumer.
+
+* Expected
+
+  Sub-Session-Reporting.md, "The cause of a failure is named": a failed
+  session carries "the causal failure reason (for example a provider usage
+  limit and its reset time)", recognised "by the providers' own notice
+  prefixes (the list =ah_agents::acp_session::usage_limit_text= keeps), at
+  the start of a line, and named as =usage limit reached: <notice>=". "It is
+  one line of at most 300 characters with control characters removed, quoted
+  and labelled as observed, agent-supplied and unverified text." The notice
+  here begins with =You've hit your=, which is in =USAGE_LIMIT_PREFIXES=, so
+  the reason should read =usage limit reached: You've hit your weekly limit ·
+  resets Nov 8, 7am (Europe/Sofia)=, on one line and without control
+  characters.
+
+* Evidence
+
+  Session =b86bb6cb-1558-4136-8985-ac513ac27f19= on the hub macbook-2012,
+  2026-11-03 06:43:06–06:43:14Z, placed on executor
+  =byo-304700aefe91e7b7-ded79ccbb05fb54b92ee87ff0ee900b9=
+  (nixos-ci-bare-003). The executor builds the reason in
+  =agent_failure_stderr=: it takes the last bytes of the PTY buffer through
+  =String::from_utf8_lossy= and =trim()=, then formats "PTY output tail:\n{tail}".
+  It does not strip control characters, and does not call
+  =session_settle::usage_limit_cause=, which a local session's settlement
+  uses to name the same notice.
+
+* Suggested direction
+
+  Give the hosted path the settlement's cause rule: run the PTY tail through
+  =usage_limit_cause= (it already applies =inert_text=), and fall back to the
+  last non-empty line with control characters removed, capped at 300
+  characters. Keep the full tail in the session log, where
+  =ah session logs= shows it.
+
+* Related
+
+  issues/2026-11-02-ah-session-logs-of-a-placed-session-omit-its-terminal-output.org
+  (a placed session's terminal output, of which this tail is the only part
+  that reaches the hub)

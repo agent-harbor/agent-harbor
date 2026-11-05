@@ -1,0 +1,177 @@
+#+TITLE: The disk pre-flight's remedy list is unusable: reap-orphan-test-binaries reports zero strays under restricted ptrace, and `sweep-cargo-deps --dry-run` is not a flag it has
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-01
+  :observed_in: agent-harbor @ 5be86954b88 (origin/agents), NixOS, kernel.yama.ptrace_scope=1
+  :area: scripts/reap-orphan-test-binaries.sh, scripts/sweep-cargo-deps.sh, scripts/run-test-suite.sh (the disk pre-flight's remedy list)
+  :END:
+
+* Observed
+
+  =just reap-orphan-test-binaries= reported
+
+  : reap-orphan-test-binaries: root=/home/zahary/.cache/ah/cargo-target
+  : reap-orphan-test-binaries: 0 process(es) running from the root, 0 orphaned
+
+  while **eight** processes were running from binaries under exactly that
+  root, each up 357 000 s (4 days 3 h):
+
+  : /home/zahary/.cache/ah/cargo-target/dd58b402a3382b74/release/ah-fs-snapshots-daemon
+  : /home/zahary/.cache/ah/cargo-target/dd58b402a3382b74/release/agentharborfs-fuse-host
+  : /home/zahary/.cache/ah/cargo-target/7d64fb6bf828202b/release/ah-fs-snapshots-daemon
+  : /home/zahary/.cache/ah/cargo-target/7d64fb6bf828202b/release/agentharborfs-fuse-host
+  : /home/zahary/.cache/ah/cargo-target/456dcf959342e112/release/ah-fs-snapshots-daemon
+  : /home/zahary/.cache/ah/cargo-target/456dcf959342e112/release/agentharborfs-fuse-host
+  : /home/zahary/.cache/ah/cargo-target/da79f0fade0122b5/release/ah-fs-snapshots-daemon
+  : /home/zahary/.cache/ah/cargo-target/da79f0fade0122b5/release/agentharborfs-fuse-host
+
+  It is not that they were judged supervised or too young — =seen_count= itself
+  was 0, so they were never candidates at all.
+
+* Expected
+
+  A process whose executable lives under the cargo-target root is counted,
+  whatever the host's ptrace policy. =seen_count= is the number the operator
+  reads to answer "is anything at all running from the target dir", and the
+  =--all= flag exists specifically to answer it; both are wrong here. A tool
+  whose whole job is to find strays must not report a clean host when eight of
+  them are running, because the next two steps in the remedy chain are
+  documented to under-reclaim precisely when strays are present.
+
+* Root cause
+
+  =exe_path_of= (=scripts/reap-orphan-test-binaries.sh:208-218=) resolves a
+  PID's executable as:
+
+  #+begin_src bash
+  if [[ -r "/proc/$pid/exe" ]]; then
+    link="$(readlink "/proc/$pid/exe" 2>/dev/null)" || return 0
+    printf '%s\n' "${link% (deleted)}"
+    return 0
+  fi
+  ps -p "$pid" -o comm= 2>/dev/null || true
+  #+end_src
+
+  On Linux, reading =/proc/<pid>/exe= needs =PTRACE_MODE_READ= on the target,
+  which under =kernel.yama.ptrace_scope >= 1= is granted only for a
+  **descendant** of the reader — same uid is not enough. Measured on this host
+  (=ptrace_scope=1=, all processes uid 1003, the reader's own
+  =/proc/$$/exe= readable):
+
+  : pid 168810: [ -r /proc/168810/exe ] -> false, readlink -> (empty)
+  : pid 399669: [ -r /proc/399669/exe ] -> false, readlink -> (empty)
+
+  So the branch falls through to the =ps -o comm== fallback, and on Linux that
+  prints the 15-character accounting name, not a path:
+
+  : pid 168810  comm=ah-fs-snapshots   args=/home/zahary/.cache/ah/cargo-target/dd58b402a3382b74/release/ah-fs-snapshots-daemon
+
+  =under_target_root "ah-fs-snapshots"= is false for every registered root
+  spelling, =continue= fires before =seen_count= is incremented, and the
+  process disappears from the report.
+
+  The script's own comment already records half of this — "macOS =ps -o comm==
+  prints the full path (unlike Linux's =comm=, which is only the 15-char
+  accounting name...)" — so the Linux fallback was known to be useless. What
+  was missed is that the Linux branch it falls back FROM is not always
+  available. The fallback chain is therefore empty on exactly the hosts that
+  restrict ptrace, which includes every stock NixOS and Ubuntu install.
+
+* Why it matters beyond the report
+
+  This is the first step of the remedy list the disk pre-flight prints when it
+  refuses a run (=scripts/run-test-suite.sh=, the =require_free_disk_space=
+  heredoc), and the list says why it is first: "A test binary that outlived its
+  run pins the =deps/= artifact it was exec'd from and can hold an incremental
+  session open, so the two sweeps below silently reclaim less than they report."
+  An operator who runs step 1, reads "0 orphaned", and moves on to
+  =sweep-cargo-deps= is sweeping with the pins still in place — and has been
+  told by the tool that there are none.
+
+  That happened here. The pre-flight refused a test run with
+  =free=14GiB required=20GiB= on
+  =/home/zahary/.cache/ah/cargo-target/a79a3ed8b2041948=, step 1 reported a
+  clean host, and =sweep-cargo-target --dry-run= then reported
+  =0 path(s), 0GiB reclaimable=.
+
+* Second defect in the same remedy list: step 2's command does not exist
+
+  Found while following the list. The pre-flight prints, verbatim:
+
+  :     2. `deps/` is where the space actually is -- measured at 239 GB of a 289 GB
+  :        target dir, against 47 GB for incremental/. Reports only until --apply.
+  :
+  :          just sweep-cargo-deps --dry-run
+  :          just sweep-cargo-deps --apply
+
+  The first of those fails:
+
+  : ERROR: unknown argument: --dry-run (try --help)
+  : error: recipe `sweep-cargo-deps` failed on line 8935 with exit code 2
+
+  =scripts/sweep-cargo-deps.sh= accepts =--days=N=, =--maxsize=SIZE=, =--apply=
+  and =-h/--help=, and its own usage text says "Reports only, unless
+  =--apply=" — so the report-only mode is the ARGUMENTLESS form, and
+  =--dry-run= is a spelling only its sibling =sweep-cargo-target.sh= has. The
+  remedy list carried the sibling's flag over.
+
+  Either teach =sweep-cargo-deps.sh= to accept =--dry-run= as a no-op alias of
+  its default (preferable — two neighbouring tools in one printed remedy list
+  should not disagree about how to ask for a report), or correct the heredoc to
+  print the bare =just sweep-cargo-deps=. The two scripts also disagree on the
+  escalation flag (=--free-floor-gb= vs =--maxsize=), which is worth a look at
+  the same time.
+
+* Third observation: a nix auto-GC is what actually freed the space
+
+  Not a defect in these scripts, but it is what resolved the refusal here and
+  it is not in the list. On this host every =nix= invocation announces
+
+  : running auto-GC to free 42466541568 bytes
+  : waiting for the big garbage collector lock...
+
+  and a single dev-shell entry made without =--option min-free 0= eventually
+  took the lock and took the volume from 14 GiB to 25 GiB free — more than the
+  whole remedy list offered. The cost is that the invocation blocks on the GC
+  lock for minutes, which is why callers suppress it. Worth a line in
+  =docs/contributors/Cargo-Target-Disk-Policy.md=: on a host whose nix store
+  shares the volume, the store, not =deps/=, may be where the space is.
+
+* Suggested direction
+
+  Add =args= (argv[0]) as a third rung of the fallback, used only when it is
+  absolute and under a registered root prefix. The main loop already reads
+  =args= from =ps -eo pid=,etime=,args=, so nothing extra has to be collected.
+  argv[0] is spoofable in general, which is why the comment dismisses it — but
+  the test here is "does this absolute path sit under OUR cargo-target root",
+  and a process that lies about that to get itself reaped is not a threat model
+  this script has. Prefer =/proc/<pid>/exe= when readable, keep =comm= for
+  macOS, and fall back to =args= rather than to nothing.
+
+  Two smaller points worth fixing in the same pass:
+
+  - =readlink= failing is currently =return 0= with no output, which is
+    indistinguishable from "resolved to the empty string". A diagnostic when a
+    candidate's executable cannot be resolved AT ALL would have surfaced this
+    immediately instead of silently.
+  - =--all= should report processes it could not resolve, with the reason,
+    rather than omitting them. The flag's documented purpose is to answer "is
+    anything at all running from the target dir", and silence is the one answer
+    it must never give wrongly.
+
+* Not measured
+
+  - Whether the eight strays actually pin =deps/= artifacts on this host. The
+    causal claim is the remedy list's own; this issue only establishes that the
+    detector cannot see them.
+  - macOS behaviour. The =comm= rung is untouched by this and is presumably
+    still correct there; no darwin host was available.
+  - Whether =sweep-cargo-deps= would reclaim more once the strays are gone.
+
+* Related
+
+  - =scripts/run-test-suite.sh= =require_free_disk_space= — the caller whose
+    remedy list this is step 1 of.
+  - =docs/contributors/Cargo-Target-Disk-Policy.md= — the policy the list cites.

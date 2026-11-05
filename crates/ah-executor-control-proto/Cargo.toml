@@ -14,6 +14,9 @@ repository.workspace = true
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 quinn = { workspace = true }
+# SVID renewal's proof of possession: ECDSA P-256 signing and verification
+# (`src/svid_renewal.rs`). Already in the graph through rustls and rcgen.
+ring = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

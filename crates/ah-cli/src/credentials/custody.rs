@@ -811,6 +811,7 @@ pub async fn recover_journals(
                 .and_then(|credential| credential.holder.clone());
             match handover_recovery(
                 &journal,
+                &device,
                 key_file.is_file(),
                 retired.as_ref().is_some_and(|path| path.is_file()),
                 holder.as_ref(),
@@ -978,6 +979,11 @@ async fn upload_and_mark(
         let state = vault.read_sync_state()?;
         objects.iter().filter(|id| state.objects.contains_key(*id)).cloned().collect()
     };
+    // A run interrupted after the handover object was stored has nothing to
+    // put again for it (and could not resolve the conflict a second put
+    // meets: the object opens only on its target).
+    let present =
+        crate::credentials::sync::without_stored_handovers(client, vault, present).await?;
     let mut uploaded = ah_vault_sync_client::SyncReport::default();
     client.push_objects(vault, &present, &mut uploaded).await?;
     let state = vault.read_sync_state()?;
@@ -1114,6 +1120,54 @@ pub async fn take_handover(
     // replaced by a tombstone so it is not considered again.
     let registry = load_registry(config).await?;
     if let Some(current) = registry.find_account_by_name_and_agent(&meta.name, &meta.agent) {
+        // Another credential of the account is on this device already. This
+        // release keeps one credential of an account per device, at the
+        // account's key path (`specs/Vault-Account-Credentials.md`,
+        // implementation note 1 of phase 2): the handover is left untaken,
+        // never written over the other credential's key file, and the
+        // operator decides which one this device keeps.
+        let key_here = !current.is_metadata_entry()
+            && current.status != AccountStatus::Retired
+            && [false, true].iter().any(|encrypted| {
+                ah_credentials::storage::credential_file_path(
+                    config,
+                    &meta.name,
+                    &meta.agent,
+                    *encrypted,
+                )
+                .is_ok_and(|path| path.is_file())
+            });
+        if key_here {
+            let sha =
+                custody::refresh_token_sha256(meta.agent, &envelope.credential).unwrap_or_default();
+            if let crate::credentials::vault_accounts::HandoverRecord::Pending(credential_id) =
+                crate::credentials::vault_accounts::handover_record(
+                    vault, &meta.name, meta.agent, device, &sha,
+                )?
+            {
+                let own: Vec<&str> = current
+                    .credentials
+                    .iter()
+                    .filter(|credential| credential.key_path.is_some() && !credential.id.is_empty())
+                    .map(|credential| credential.id.as_str())
+                    .collect();
+                if !credential_id.is_empty()
+                    && !own.is_empty()
+                    && !own.contains(&credential_id.as_str())
+                {
+                    let label = vault_bridge::account_label(&meta.name, &meta.agent);
+                    return Ok(HandoverOutcome::Deferred {
+                        warning: format!(
+                            "{id}: this device already holds another credential of {label}, and \
+                             this release keeps one credential of an account per device; the \
+                             handover of credential {credential_id} is not taken (nothing was \
+                             overwritten). Remove one of the two (`ah credentials remove \
+                             {label}/<credential>`) and pull again"
+                        ),
+                    });
+                }
+            }
+        }
         if current.status != AccountStatus::Retired && held::is_held_by(current, Some(device)) {
             let holder = current.holder.clone().expect("a held account has a holder record");
             let tombstone = RegistryVaultPayload::tombstone(current, holder);
@@ -1295,6 +1349,7 @@ mod tests {
                 state: LlmProxyHeldState::Ok,
                 state_changed_at: Utc::now(),
             }],
+            custodian: None,
         }
     }
 

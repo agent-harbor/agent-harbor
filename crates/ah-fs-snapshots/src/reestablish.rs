@@ -8,7 +8,8 @@
 //! removed: its **durable data** persists on disk (the FSKit backing image, the
 //! ZFS dataset, the FUSE backing dir, the container volume), but its
 //! **ephemeral handles** (mounts, attachments, running containers) are wiped by
-//! a reboot. On daemon startup — **before the daemon serves new work** — this
+//! a reboot. On daemon startup (in a background task; the local daemon does not
+//! hold its PID file for it, see `specs/Task-Resource-Management.md` § 7) this
 //! pass walks every `running` resource intent (the M1 ledger) and, per M2
 //! provider:
 //!
@@ -159,7 +160,8 @@ pub struct ReestablishReport {
 
 impl Reconciler {
     /// Run one daemon-startup re-establishment pass over every provider (§6/§7).
-    /// The caller invokes this **once at startup, before serving new work**; the
+    /// The caller invokes this **once at startup** (the local daemon runs it in a
+    /// background task while it serves); the
     /// ongoing drift is then handled by the periodic [`reconcile_once`](Self::reconcile_once).
     pub async fn reestablish_once(
         &self,
@@ -323,10 +325,34 @@ impl Reconciler {
 // Startup + periodic driver (the daemon-lifecycle wiring)
 // ---------------------------------------------------------------------------
 
+/// The daemon's switch for this reconciler (`0`/`false`/`no`/`off` turns it
+/// off; read by `ah-cli`'s daemon runtime). Under the test harness it is also
+/// the explicit opt-in for the host-wide ZFS inventory ([`full_inventory_includes`]).
+pub const FS_RECONCILE_ENABLED_ENV: &str = "AH_FS_RECONCILE_ENABLED";
+
+/// Whether the background and periodic **full-inventory** passes include the
+/// provider of `kind`.
+///
+/// Every provider, except ZFS when `host_wide_zfs` is false. The ZFS full
+/// inventory is one `zfs list -t filesystem,snapshot` over the whole host plus
+/// two `zfs get` per Agent Harbor object, every interval. A test daemon that
+/// outlived its test ran it for as long as it lived; that was one of the two
+/// host-wide ZFS pollers behind the 2026-11-05 meltdown, so under the test
+/// harness it runs only when the test sets [`FS_RECONCILE_ENABLED_ENV`]`=1`
+/// (`ah_domain_types::test_harness::host_wide_zfs_pass_allowed`).
+pub fn full_inventory_includes(kind: ResourceProviderKind, host_wide_zfs: bool) -> bool {
+    host_wide_zfs || kind != ResourceProviderKind::Zfs
+}
+
 /// Wire the local resource reconciler into a long-running privileged daemon:
 /// run the **startup re-establishment pass** (M4) and the **startup reconcile
-/// pass** (M3) — both **before the daemon serves new work** — then spawn the
-/// **periodic reconcile** loop on `interval`.
+/// pass** (M3), then spawn the **periodic reconcile** loop on `interval`.
+///
+/// The returned future completes when the startup passes do. The daemon
+/// (`ah-cli`) runs it in a background task and does not hold its PID file for
+/// it: the passes do substrate work per ledger row, which on a busy host took
+/// longer than ten minutes (issue
+/// `2026-10-29-hot-upgrade-successor-stuck-starting`).
 ///
 /// This is the concrete driver the M3 pass primitive was factored to accept:
 /// the daemon entry point (which links this crate, e.g. via `ah-cli`) opens the
@@ -361,11 +387,10 @@ fn spawn_local_reconciler_send(
     Box::pin(async move {
         let reconciler = Reconciler::new(config);
 
-        // The AWAITED startup passes run against a LEDGER-SCOPED view of each
+        // The startup passes run against a LEDGER-SCOPED view of each
         // substrate: they only ever ask "is *this* branch's resource up?", and
         // the ledger names every resource they can ask about. Enumerating the
-        // whole substrate to answer that is pure cost on the path the daemon
-        // awaits before writing its PID file — for ZFS, a whole-pool
+        // whole substrate to answer that is pure cost on the startup passes — for ZFS, a whole-pool
         // `zfs list` the kernel serves behind a pool-wide lock, so concurrent
         // daemons serialize instead of overlapping. See
         // [`crate::resource_provider::scoped`] for why that is safe and what
@@ -387,9 +412,22 @@ fn spawn_local_reconciler_send(
         // scans, and two scans seconds apart are far weaker evidence of a real
         // orphan than two an interval apart. So the catch-up pass covers the
         // scoped providers only, and is skipped entirely when none was scoped.
+        // Under the test harness the host-wide ZFS enumeration is off unless
+        // the test asked for it ([`full_inventory_includes`]). The startup
+        // passes above stay: they are ledger-scoped, so a test's own ZFS
+        // intents are still re-established and reconciled there.
+        let host_wide_zfs =
+            ah_domain_types::test_harness::host_wide_zfs_pass_allowed(FS_RECONCILE_ENABLED_ENV);
+        if !host_wide_zfs {
+            tracing::info!(
+                "M3: host-wide ZFS inventory off under the test harness (set \
+                 {FS_RECONCILE_ENABLED_ENV}=1 to run it)"
+            );
+        }
         let background_providers: Vec<Box<dyn ResourceProvider>> =
             local_resource_providers_with_branch_control(branch_control.clone())
                 .into_iter()
+                .filter(|p| full_inventory_includes(p.kind(), host_wide_zfs))
                 .filter(|p| scoped_kinds.contains(&p.kind()))
                 .map(|p| {
                     Box::new(crate::resource_provider::CachingResourceProvider::new(p))
@@ -413,6 +451,7 @@ fn spawn_local_reconciler_send(
         let providers: Vec<Box<dyn crate::resource_provider::ResourceProvider>> =
             local_resource_providers_with_branch_control(branch_control)
                 .into_iter()
+                .filter(|p| full_inventory_includes(p.kind(), host_wide_zfs))
                 .map(|p| {
                     Box::new(crate::resource_provider::CachingResourceProvider::new(p))
                         as Box<dyn crate::resource_provider::ResourceProvider>
@@ -452,7 +491,7 @@ fn spawn_local_reconciler_send(
         };
 
         // M4: startup re-establishment — re-mount/re-attach durable branches, reap
-        // intents whose on-disk data is gone. Runs BEFORE serving new work.
+        // intents whose on-disk data is gone.
         match reconciler.reestablish_once(&pool, &startup_providers, now).await {
             Ok(report) => {
                 let (reestablished, reaped): (usize, usize) =
@@ -463,7 +502,7 @@ fn spawn_local_reconciler_send(
                     providers = startup_providers.len(),
                     reestablished,
                     reaped_missing_data = reaped,
-                    "M4: startup re-establishment pass complete (before serving new work)"
+                    "M4: startup re-establishment pass complete"
                 );
             }
             Err(e) => {
@@ -472,17 +511,17 @@ fn spawn_local_reconciler_send(
         }
 
         // M3: startup reconcile — adopt/renew, reap past salvage, quarantine
-        // unknowns, degraded→recover. Runs BEFORE serving new work.
+        // unknowns, degraded→recover.
         match reconciler.reconcile_once(&pool, &startup_providers, SystemTime::now()).await {
             Ok(_) => {
-                tracing::info!("M3: startup reconcile pass complete (before serving new work)");
+                tracing::info!("M3: startup reconcile pass complete");
             }
             Err(e) => {
                 tracing::warn!(error = %e, "M3: startup reconcile pass failed; continuing");
             }
         }
 
-        // M10: startup cleanup-candidate publish (before serving new work), so a
+        // M10: startup cleanup-candidate publish, so a
         // fresh daemon surfaces the standing condition immediately rather than
         // waiting a full interval.
         if let Some(router) = cleanup_router.as_ref() {
@@ -498,10 +537,7 @@ fn spawn_local_reconciler_send(
             .await
             {
                 Ok(action) => {
-                    tracing::info!(
-                        ?action,
-                        "M10: startup cleanup-candidate publish complete (before serving new work)"
-                    );
+                    tracing::info!(?action, "M10: startup cleanup-candidate publish complete");
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "M10: startup cleanup-candidate publish failed; continuing");
@@ -719,6 +755,24 @@ mod tests {
     // ------------------------------------------------------------------
     // Pure-decision unit tests
     // ------------------------------------------------------------------
+
+    /// A test daemon's full-inventory passes leave the host's ZFS alone unless
+    /// the test opted in; every other provider, and the user's daemon's ZFS
+    /// provider, stay.
+    #[test]
+    fn full_inventory_drops_only_zfs_when_host_wide_zfs_is_off() {
+        for kind in [
+            ResourceProviderKind::AgentHarborFsFskit,
+            ResourceProviderKind::Btrfs,
+            ResourceProviderKind::AgentHarborFsFuse,
+            ResourceProviderKind::AgentHarborFsBranch,
+        ] {
+            assert!(full_inventory_includes(kind, false), "{kind:?}");
+            assert!(full_inventory_includes(kind, true), "{kind:?}");
+        }
+        assert!(!full_inventory_includes(ResourceProviderKind::Zfs, false));
+        assert!(full_inventory_includes(ResourceProviderKind::Zfs, true));
+    }
 
     #[test]
     fn decide_reestablish_covers_the_three_branches() {

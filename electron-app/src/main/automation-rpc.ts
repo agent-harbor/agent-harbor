@@ -74,6 +74,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'path';
 import vm from 'node:vm';
 import { chromium, type Browser, type BrowserContext, type Frame, type Page } from 'playwright';
 import { type AutomationShell } from './browser-automation/automation-shell';
+import { chooseManagedSessionStore } from './browser-automation/managed-session-store';
 import { AutomationStdioLink, armShutdownDeadline } from './automation-stdio';
 import {
   launchRealChromiumContext,
@@ -4682,21 +4683,21 @@ function resolveElectronSessionProfilePath(chromiumProfilePath: string): string 
   }
   tightenPrivateDirectoryPermissions(defaultProfilePath);
 
+  // The rule lives in browser-automation/managed-session-store.ts so the
+  // browser voice backend resolves the same store without Electron.
   const defaultCookieCount = readSqliteCookieRowCount(
     resolveManagedChromiumCookieDbPath(defaultProfilePath, chromiumProfilePath),
   );
-  if (defaultCookieCount === null || defaultCookieCount <= 0) {
-    return chromiumProfilePath;
-  }
-
-  const rootCookieCount = readSqliteCookieRowCount(
-    resolveManagedChromiumCookieDbPath(chromiumProfilePath, chromiumProfilePath),
-  );
-  if (rootCookieCount === null || rootCookieCount <= 0) {
-    return defaultProfilePath;
-  }
-
-  return chromiumProfilePath;
+  // The root store is read only when Default/ could win.
+  const rootCookieCount =
+    defaultCookieCount !== null && defaultCookieCount > 0
+      ? readSqliteCookieRowCount(
+          resolveManagedChromiumCookieDbPath(chromiumProfilePath, chromiumProfilePath),
+        )
+      : null;
+  return chooseManagedSessionStore(defaultCookieCount, rootCookieCount) === 'default'
+    ? defaultProfilePath
+    : chromiumProfilePath;
 }
 
 function readSqliteCookieRowCount(cookieDbPath: string): number | null {

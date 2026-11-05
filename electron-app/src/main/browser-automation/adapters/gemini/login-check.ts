@@ -55,6 +55,19 @@ export function classifyGeminiLoginHost(url: string): GeminiLoginHost {
 }
 
 /**
+ * Whether `url` is Google's cookie and data-use consent page
+ * (`consent.google.com`, "Before you continue to Google"), the interstitial a
+ * Google host redirects to until the visitor answers it.
+ */
+export function isGoogleConsentHost(url: string): boolean {
+  try {
+    return new URL(url).hostname.toLowerCase() === 'consent.google.com';
+  } catch {
+    return false;
+  }
+}
+
+/**
  * In-page: classify the document as signed in, signed out, or neither.
  *
  * Self-contained, because Playwright serializes it into the page

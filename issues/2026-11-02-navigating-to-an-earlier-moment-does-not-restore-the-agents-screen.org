@@ -1,0 +1,76 @@
+#+TITLE: Navigating to an earlier moment does not restore the agent's screen as it was at that moment
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-02
+  :observed_in: agent-harbor origin/agents f8d6839a49 plus the gutter retirement of issues/2026-10-31-the-session-viewer-reserves-a-gutter-column-for-retired-snapshot-indicators.org
+  :area: crates/ah-tui/src/view_model/session_viewer_model.rs (land_on_moment, scroll_to_snapshot, show_task_entry_at_latest_snapshot, navigate_to_previous_snapshot), crates/ah-tui/src/view/session_viewer.rs (render_terminal_content), crates/ah-recorder/src/terminal_state.rs (no rewind primitive), specs/ah-agent-record.md §6.0.1
+  :END:
+
+* Observed
+
+  With the snapshot-indicator gutter retired (2026-10-31), a moment is
+  reached only by navigating to it: the §6.0.1 keys
+  (=keys:move-to-previous-snapshot= / =keys:move-to-next-snapshot=,
+  Ctrl+Shift+Up / Ctrl+Shift+Down) and the timeline. Navigating to an earlier
+  moment in the native session viewer (=ah agent record=, every =ah <agent>=
+  launch, the post-record review) does not show the agent's screen as it
+  was at that moment.
+
+  =SessionViewerViewModel::land_on_moment= scrolls the viewer's line history
+  (the vt100 scrollback plus the frame scrollback that
+  =capture_frame_to_scrollback= keeps of full-screen redraws) so that the
+  moment's line is visible, and the view draws the branch banner ("The agent
+  session will be branched here") on that line and dims every line after it.
+  For an agent that redraws its whole screen (Claude Code, Codex, any
+  alternate-screen TUI) that line history is not the screen: the viewport
+  shows the later screen, dimmed, under the banner, and not the rows the
+  agent had on its screen when the moment was recorded.
+
+  The reproduction is
+  =crates/ah-tui/tests/session_viewer_moments.rs::navigating_to_an_earlier_moment_restores_the_agents_screen=:
+  a full-screen agent draws =MOMENT-ONE row 0..4= on the alternate screen, a
+  moment is recorded, the agent clears and draws =MOMENT-TWO row 0..4=, and
+  the user presses =keys:move-to-previous-snapshot=. The rendered viewport
+  shows the instructions box at the moment's line, the branch banner in place
+  of =MOMENT-TWO row 0=, and =MOMENT-TWO row 1..4= under it, dimmed; none of
+  the =MOMENT-ONE= rows is on screen (they are only in the frame scrollback
+  above).
+
+  No primitive for it exists in the viewer: =TerminalState= has no
+  =rewind_to_snapshot= (the API §6.0.1 names), and the viewer never replays
+  the recording up to a moment. The one place a screen at a moment is
+  reconstructed is server side: the M13 recording seek RPC
+  (=crates/ah-rest-server/src/handlers/recording_rpc.rs=, =render_up_to= /
+  =render_grid=) replays the AHR up to a moment and returns its grid, as
+  plain text. The =ah session view= follower uses it only for a moment older
+  than its buffered window (Session-Sharing M14, =scrub_grid=), and the
+  local viewer not at all.
+
+* Expected
+
+  [[file:../specs/ah-agent-record.md][ah-agent-record.md §6.0.1 "Navigating to a Moment"]]
+  (the operator's decision of 2026-10-31, which retired the gutter):
+  navigating to an earlier moment restores the native TUI's screen as it was
+  at that moment, ready to fork from there. The viewport shows every row of
+  the agent's terminal grid as the agent had drawn it when the moment was
+  recorded, in place, with its colors and attributes, and nothing the agent
+  drew after it; the branch point is marked and the instructions box stays
+  at the bottom. Navigating forward to the latest moment, or dismissing the
+  instructions box, returns to the agent's current terminal.
+
+  The same holds for the leader (local recording) and for the follower
+  (whose in-buffer moments are scrolled to today, and whose pre-backlog
+  moments show an uncolored grid).
+
+* Test
+
+  =navigating_to_an_earlier_moment_restores_the_agents_screen= runs the
+  spec's assertions inside a =known_failure= wrapper: it passes while they
+  fail the way this issue records (the later screen under the branch banner),
+  and fails as an UNEXPECTED PASS once the restore is built. Building it:
+  remove the wrapper, so the case is the regression test, and close this
+  issue. A higher-layer case (a recorded =ah <agent>= session in a tmux pane,
+  as in =crates/ah-cli/tests/recorder_terminal_input_e2e.rs=) belongs with
+  the fix.

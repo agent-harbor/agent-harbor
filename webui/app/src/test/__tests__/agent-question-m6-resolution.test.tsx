@@ -319,6 +319,32 @@ describe('agent question resolution', () => {
     });
   }
 
+  // Inbox-on-stop (specs/Agent-Question-Automation.md § "Human Fallback"): a
+  // session that stops on a question is answered from its page, so neither
+  // the authoritative status nor a live `stopped` status retires it. (The
+  // retired Input Required Modal was the only place this held before.)
+  it('keeps a stopped session question answerable, from its status and a live stop', async () => {
+    let push: ((event: SessionEvent) => void) | undefined;
+    render(() => (
+      <ActivityTimeline
+        sessionId="s"
+        initialEventsOwnerSessionId="s"
+        initialEvents={[question()]}
+        sessionStatus={'stopped' as SessionStatus}
+        onAnswerQuestion={vi.fn()}
+        subscribeToSessionEvents={(_id, onEvent) => {
+          push = onEvent as (event: SessionEvent) => void;
+          return () => {};
+        }}
+      />
+    ));
+    await screen.findByRole('radiogroup', { name: 'Choose q1' });
+    push?.({ type: 'status', status: 'stopped', ts: '2026-11-05T00:00:00Z' } as SessionEvent);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(screen.getByRole('article', { name: /AGENT QUESTION — PENDING/i })).toBeTruthy();
+    expect(screen.queryAllByRole('radio').length).toBeGreaterThan(0);
+  });
+
   it('retires on live resume, keeps a later question pending, and handles terminal SSE', async () => {
     let receive!: (event: SessionEvent) => void;
     render(() => (

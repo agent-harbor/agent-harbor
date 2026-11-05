@@ -20,9 +20,8 @@
 //!   position is per-adapter, which is why it is a call each adapter makes and
 //!   not something done to the finished command.
 //! - **What it already decides.** When the operator chose a model after `--`,
-//!   Agent Harbor must not add a `--model` of its own (`specs/Configuration.md`
-//!   §"Quality-first model defaults": native choices are not displaced by a
-//!   policy model). [`selects_model`] answers that per agent, using the same
+//!   Agent Harbor must not add a `--model` of its own (`specs/Model-Selection.md`:
+//!   two model arguments must never meet on one command line). [`selects_model`] answers that per agent, using the same
 //!   option scanner ([`contains_option`]) that de-duplicating Agent Harbor's
 //!   own flags against the passthrough arguments needs.
 //!

@@ -72,8 +72,10 @@ mod process_timeouts;
 pub use ah_loop_detector::TestResult;
 pub use config::{
     AntiHaltingConfig, AntiHaltingSettings, BehaviourTuning, DEFAULT_EVIDENCE_DIR, DiagnosticDepth,
-    DiagnosticsConfig, EngineTuning, InteractiveBackgroundSettings, LoopDetectorSettings,
-    NoticeLevel, OutputGuardSettings, SettingsNotice, ThinkingStallSettings, TimeoutSettings,
+    DiagnosticsConfig, EngineTuning, InteractiveBackgroundSettings, InvestigatorSettings,
+    LoopDetectorSettings, NoticeLevel, OutputGuardSettings, PROXY_SILENCE_ACTIONS,
+    PROXY_SILENCE_ACTIONS_DEFERRED, PROXY_SILENCE_ACTIONS_HONOURED, ProxySilenceSettings,
+    SettingsNotice, ThinkingStallSettings, TimeoutSettings, parse_settings_duration,
     settings_notices,
 };
 pub use events::{

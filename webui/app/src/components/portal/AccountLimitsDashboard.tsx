@@ -3,14 +3,16 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * AccountLimitsDashboard (Account-Limits-Dashboard AL5; the dense table of
- * AL28, AL-WEBUI-SORT with AL-WEBUI-DENSE).
+ * AL28, AL-WEBUI-SORT with AL-WEBUI-DENSE; the AL44 polish).
  *
  * Draws the account limits page from the view model's `DashboardModel`: the
  * sort control and filters, then a dense table with one compact row per
  * account (one table per limit provider in the "By provider" order). A row
- * shows what matters at a glance: the account with its provider and plan, the
- * 5-hour and weekly limit bars with their ideal-burn marker, the compact time
- * to each reset, the bankable resets, and how fresh the reading is. Everything
+ * shows what matters at a glance: the account with its provider icon, agent
+ * and plan, the 5-hour and weekly limit bars with their ideal-burn marker and
+ * their ETA to the limit (AL44; no printed percentage), the compact time to
+ * each reset, the Resets count (the bankable resets, renamed by AL44), and how
+ * fresh the reading is, with the row's word on a manual refresh. Everything
  * else (every window's meter with its absolute reset and status, the pacing,
  * the refresh record and fallback, the collector notes, the banked-reset
  * details, the per-account Refresh button and the credential expiry) is in the
@@ -31,10 +33,26 @@
  *
  * **Responsive collapse** (least important first): the liveness column's
  * source text goes first (below `lg`), then the liveness column itself, whose
- * dot moves into the account cell (below `md`), then the provider and plan
- * line (below `sm`). The bars, the reset times and the bankable count are
+ * dot moves into the account cell (below `md`), then the agent and plan line
+ * (below `sm`). The bars, the reset times and the Resets count are
  * never hidden; on the narrowest screens the table scrolls sideways inside
  * its frame rather than squeezing them.
+ *
+ * Where the data comes from (AL41): above the table, one `role="status"`
+ * region says it, "Fleet view from hub hub-a · live" as a quiet line, or, for
+ * a local copy (the hub could not be read, or the copy was asked for), a
+ * warning banner naming the hub and the copy's time. A `view` event changes
+ * the same element, so a switch is announced. The AL16 sync line stays below
+ * it only while this device's own readings are not reaching the hub.
+ *
+ * **One adaptive layout** (operator principle of 2026-11-02; spec § WebUI
+ * dashboard, "One adaptive layout"): this dense table is the page's only
+ * layout. Where the data comes from (hub, local fallback, local only), how
+ * fresh it is, and what an older server leaves out change the banners,
+ * lines, cells and placeholders, never the structure: the toolbar, the view
+ * line region and the table's column headers are drawn in every state, and
+ * a table without rows (loading, unreadable, no account, all filtered out)
+ * holds the model's `placeholder` in its body.
  *
  * Manual refresh (AL11b): each row with a limit source has a Refresh button in
  * its detail, and the toolbar a "Refresh all". A button that cannot be used
@@ -51,18 +69,26 @@ import { createEffect, createMemo, createSignal, For, Show, type JSX } from 'sol
 import type {
   AccountCardModel,
   AccountLimitsFilters,
+  AccountLimitsLiveMode,
   AccountLimitsSortMode,
   AccountStateFilter,
   CredentialDeviceModel,
   DashboardModel,
   LimitBarModel,
+  NoFiveHourCapModel,
+  LimitEtaState,
   LimitTone,
   PaceTone,
+  ProviderGroupModel,
+  ProviderMarkModel,
   RefreshAllModel,
   RefreshButtonModel,
   RefreshTone,
+  TablePlaceholderKind,
+  TablePlaceholderModel,
   WindowFreshness,
   WindowMeterModel,
+  AccountGuidanceModel,
 } from '../../viewmodel/account-limits-vm';
 import { SORT_OPTIONS } from '../../viewmodel/account-limits-vm';
 import type { UrgencySeverity } from '../../viewmodel/credentials-vm';
@@ -72,7 +98,7 @@ import type { UrgencySeverity } from '../../viewmodel/credentials-vm';
 // =============================================================================
 
 /** How the page currently receives updates. */
-export type LiveMode = 'connecting' | 'live' | 'polling';
+export type LiveMode = AccountLimitsLiveMode;
 
 export interface AccountLimitsDashboardProps {
   model: DashboardModel;
@@ -128,6 +154,18 @@ const PACE_FILL: Record<PaceTone, string> = {
   over: 'bg-status-warning',
   depleted: 'bg-status-error',
   unknown: 'bg-status-neutral',
+};
+
+/** The hover text of an ETA the window cannot give (`unknown`): nothing is printed. */
+const NO_ETA_TITLE = "No ETA: this window's share, reset or length is not known";
+
+/** The ETA phrase under a bar (AL44): amber when the limit comes before the reset. */
+const ETA_TEXT: Record<LimitEtaState, string> = {
+  exhausts_at: 'font-medium text-status-warning',
+  not_before_reset: 'text-muted',
+  limited: 'font-medium text-status-error',
+  idle: 'text-muted',
+  unknown: 'text-muted',
 };
 
 const TONE_BADGE: Record<LimitTone, string> = {
@@ -212,58 +250,146 @@ function KeyedFor<T>(props: {
 // =============================================================================
 
 /**
- * A 5-hour or weekly limit bar: the used share, the ideal-burn marker at the
- * elapsed share of the window, and the percentage. A dash without the window.
+ * The provider's icon (AL44): a rounded monogram badge in the provider's hue,
+ * never a logo. Its accessible name and hover text are the provider's label;
+ * a provider without a mark gets a neutral grey badge. The hue is set inline
+ * (an HSL value of the view model's, not a design token), at a lightness that
+ * keeps white text legible on light and dark themes alike.
  */
-function LimitBar(props: { bar: LimitBarModel | null; testId: string }) {
+function ProviderIcon(props: { mark: ProviderMarkModel; testId: string }) {
+  return (
+    <span
+      role="img"
+      aria-label={props.mark.label}
+      title={props.mark.label}
+      class="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[9px] leading-none font-bold tracking-tight text-white"
+      classList={{ 'bg-status-neutral': props.mark.hue === null }}
+      style={
+        props.mark.hue === null ? {} : { 'background-color': `hsl(${props.mark.hue} 55% 40%)` }
+      }
+      data-testid={props.testId}
+      data-known={props.mark.hue === null ? 'false' : 'true'}
+    >
+      <span aria-hidden="true">{props.mark.monogram}</span>
+    </span>
+  );
+}
+
+/**
+ * A 5-hour or weekly limit bar: the used share and the ideal-burn marker at
+ * the elapsed share of the window, with the window's ETA to its limit under
+ * it (AL44). No percentage is printed (the bar shows the consumption); the
+ * share is the meter's `aria-valuenow`, value text and hover text, and the
+ * row detail prints it. Each missing field has its placeholder in the same
+ * cell (spec § WebUI dashboard, "One adaptive layout"): a dash, named for
+ * assistive technology and on hover, when the account has no such window,
+ * and an empty ETA line named "No ETA" when the window states no share,
+ * reset or length (an older server's account included: the ETA is
+ * evaluated from `windows`, never read from `limit_eta` alone). A window
+ * whose reset passed since it was last read (AL51) holds its reset time
+ * only ("reset at 14:05"), named "5h limit reset at 14:05; not read since".
+ */
+function LimitBar(props: {
+  bar: LimitBarModel | null;
+  label: string;
+  testId: string;
+  /**
+   * AL48: the account has no 5-hour limit. The cell holds "No 5h cap" in
+   * place of the bar: no meter, no ideal-burn marker, no share and no ETA
+   * (spec § "Accounts with no 5-hour limit", "The cell, on every surface").
+   */
+  noCap?: NoFiveHourCapModel | null;
+}) {
   return (
     <Show
       when={props.bar}
       fallback={
-        <span class="text-muted" data-testid={`${props.testId}-none`}>
-          —
-        </span>
+        <Show
+          when={props.noCap}
+          fallback={
+            <span
+              class="text-muted"
+              title={`No ${props.label} window reported`}
+              data-testid={`${props.testId}-none`}
+            >
+              <span aria-hidden="true">—</span>
+              <span class="sr-only">No {props.label} window reported</span>
+            </span>
+          }
+        >
+          {noCap => (
+            <span
+              class="whitespace-nowrap text-[11px] text-secondary"
+              role="img"
+              aria-label={noCap().title}
+              title={noCap().title}
+              data-testid={`${props.testId}-no-cap`}
+            >
+              <span aria-hidden="true">{noCap().label}</span>
+            </span>
+          )}
+        </Show>
       }
     >
       {bar => (
-        <div
-          class="flex min-w-24 items-center gap-1.5"
-          data-testid={props.testId}
-          data-pace={bar().pace}
-          title={bar().description}
+        <Show
+          when={bar().kind === 'bar'}
+          fallback={
+            // AL51 (Open Question 23, Option B): a rolled-over window is its
+            // reset time only: no meter, no dashed track, no marker, no ETA.
+            <span
+              class="whitespace-nowrap text-[11px] text-secondary"
+              role="img"
+              aria-label={bar().description}
+              title={bar().description}
+              data-testid={`${props.testId}-reset`}
+            >
+              <span aria-hidden="true">{bar().resetLabel}</span>
+            </span>
+          }
         >
           <div
-            role="meter"
-            aria-label={`${bar().label} used`}
-            aria-valuemin={0}
-            aria-valuemax={100}
-            aria-valuenow={bar().percent ?? undefined}
-            aria-valuetext={bar().description}
-            class="relative h-2 min-w-14 flex-1 overflow-hidden rounded-full bg-bdr"
+            class="flex w-28 flex-col gap-1"
+            data-testid={props.testId}
+            data-pace={bar().pace}
+            title={bar().description}
           >
-            <Show when={bar().percent !== null}>
-              <div
-                class={`h-full rounded-full ${PACE_FILL[bar().pace]}`}
-                data-testid={`${props.testId}-fill`}
-                style={{ width: `${bar().percent ?? 0}%` }}
-              />
-            </Show>
-            <Show when={bar().expectedPercent !== null}>
-              <div
-                aria-hidden="true"
-                class="absolute inset-y-0 w-0.5 -translate-x-1/2 bg-text-heading"
-                data-testid={`${props.testId}-marker`}
-                style={{ left: `${bar().expectedPercent ?? 0}%` }}
-              />
-            </Show>
+            <div
+              role="meter"
+              aria-label={`${bar().label} used`}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={bar().percent ?? undefined}
+              aria-valuetext={bar().description}
+              class="relative h-1.5 w-full overflow-hidden rounded-full bg-surface-inset ring-1 ring-bdr-subtle"
+              data-testid={`${props.testId}-meter`}
+            >
+              <Show when={bar().percent !== null}>
+                <div
+                  class={`h-full rounded-full ${PACE_FILL[bar().pace]}`}
+                  data-testid={`${props.testId}-fill`}
+                  style={{ width: `${bar().percent ?? 0}%` }}
+                />
+              </Show>
+              <Show when={bar().expectedPercent !== null}>
+                <div
+                  aria-hidden="true"
+                  class="absolute inset-y-0 w-px -translate-x-1/2 bg-text-heading"
+                  data-testid={`${props.testId}-marker`}
+                  style={{ left: `${bar().expectedPercent ?? 0}%` }}
+                />
+              </Show>
+            </div>
+            <span
+              class={`truncate text-[10px] leading-none ${ETA_TEXT[bar().eta?.state ?? 'unknown']}`}
+              title={bar().eta?.title ?? NO_ETA_TITLE}
+              data-testid={`${props.testId}-eta`}
+              data-state={bar().eta?.state ?? 'unknown'}
+            >
+              {bar().eta?.label ?? <span class="sr-only">No ETA</span>}
+            </span>
           </div>
-          <span
-            class="w-10 shrink-0 text-right font-mono text-[11px] text-primary tabular-nums"
-            data-testid={`${props.testId}-percent`}
-          >
-            {bar().percentLabel}
-          </span>
-        </div>
+        </Show>
       )}
     </Show>
   );
@@ -294,41 +420,89 @@ function ResetEntry(props: { bar: () => LimitBarModel | null; short: string; tes
   );
 }
 
-/** The compact times to the 5-hour and weekly resets, the clock time on hover. */
+/**
+ * The compact times to the 5-hour and weekly resets, the clock time on hover.
+ * AL48: an account with no 5-hour limit has a dash on the 5-hour side, named
+ * as its 5h cell is: an absent limit has no reset.
+ */
 function ResetTimes(props: { card: AccountCardModel; testId: string }) {
   return (
     <div class="flex flex-col font-mono text-[11px] text-primary tabular-nums">
-      <ResetEntry
-        bar={() => props.card.fiveHour}
-        short="5h"
-        testId={`${props.testId}-rolling_5h`}
-      />
+      <Show
+        when={props.card.noFiveHourCap}
+        fallback={
+          <ResetEntry
+            bar={() => props.card.fiveHour}
+            short="5h"
+            testId={`${props.testId}-rolling_5h`}
+          />
+        }
+      >
+        {noCap => (
+          <span
+            class="whitespace-nowrap"
+            title={noCap().title}
+            data-testid={`${props.testId}-rolling_5h-no-cap`}
+          >
+            <span class="text-muted">5h</span> <span aria-hidden="true">—</span>
+            <span class="sr-only">{noCap().title}</span>
+          </span>
+        )}
+      </Show>
       <ResetEntry bar={() => props.card.weekly} short="wk" testId={`${props.testId}-weekly`} />
-      <Show when={!props.card.fiveHour?.resetIn && !props.card.weekly?.resetIn}>
-        <span class="text-muted">—</span>
+      <Show
+        when={
+          !props.card.noFiveHourCap && !props.card.fiveHour?.resetIn && !props.card.weekly?.resetIn
+        }
+      >
+        <span
+          class="text-muted"
+          title="No reset time reported"
+          data-testid={`${props.testId}-none`}
+        >
+          <span aria-hidden="true">—</span>
+          <span class="sr-only">No reset time reported</span>
+        </span>
       </Show>
     </div>
   );
 }
 
 /**
- * The bankable resets (AL27): the count (`3 banked`, `0 banked`, `1
- * available`, `next: 18:00`), marked when stale or unconfirmed; a greyed dash
- * for a provider or account without the feature.
+ * The "Resets" column (the bankable resets of AL27, renamed by AL44): the
+ * count (`3 banked`, `0 banked`, `1 available`, `next: 18:00`), marked when
+ * stale or unconfirmed; a greyed dash for a provider without the feature, and
+ * a plain dash for an account whose provider has it but whose count was not
+ * observed yet. The test ids keep the AL27 word.
  */
 function BankableCell(props: { card: AccountCardModel; testId: string }) {
   return (
     <Show
       when={props.card.bankableResets}
       fallback={
-        <span
-          class="text-muted opacity-60"
-          title="This provider reports no bankable resets"
-          data-testid={props.testId}
-          data-supported="false"
+        <Show
+          when={props.card.bankableSupported}
+          fallback={
+            <span
+              class="text-muted opacity-60"
+              title="This provider reports no reset count"
+              data-testid={props.testId}
+              data-supported="false"
+            >
+              —
+            </span>
+          }
         >
-          —
-        </span>
+          <span
+            class="text-muted"
+            title="No reset count observed yet"
+            data-testid={props.testId}
+            data-supported="true"
+            data-observed="false"
+          >
+            —
+          </span>
+        </Show>
       }
     >
       {banked => (
@@ -378,27 +552,64 @@ function LivenessDot(props: { card: AccountCardModel }) {
   );
 }
 
+/** The freshness word's color: a stale reading stands out, a fresh one does not. */
+const FRESHNESS_TEXT: Record<WindowFreshness, string> = {
+  fresh: 'text-muted',
+  held: 'text-status-error',
+  stale: 'font-medium text-status-warning',
+  rolled_over: 'text-muted',
+};
+
+/**
+ * The row's Data cell: how fresh the newest reading is (the word colored for
+ * a stale one), its age and source, "Refreshing…" while a refresh runs, and
+ * under it the row's word on a manual refresh (AL44: `queued`, or why the
+ * account was not refreshed, the full sentence on hover).
+ */
 function LivenessCell(props: { card: AccountCardModel; testId: string }) {
   return (
     <div
-      class="flex items-center gap-1.5 text-[11px] text-muted"
+      class="flex flex-col gap-0.5 text-[11px] text-muted"
       data-testid={`account-limits-liveness-${props.testId}`}
       data-freshness={props.card.provenance?.freshness ?? undefined}
       data-refreshing={props.card.refreshing !== null ? 'true' : undefined}
     >
-      <LivenessDot card={props.card} />
-      <Show
-        when={props.card.refreshing === null}
-        fallback={<span class="text-secondary">Refreshing…</span>}
-      >
-        <Show when={props.card.provenance} fallback={<span>no data</span>}>
-          {provenance => (
-            <span class="whitespace-nowrap">
-              {provenance().freshnessLabel} · {provenance().age}
-              <span class="hidden lg:inline"> · {provenance().source}</span>
-            </span>
-          )}
+      <span class="flex items-center gap-1.5">
+        <LivenessDot card={props.card} />
+        <Show
+          when={props.card.refreshing === null}
+          fallback={<span class="text-secondary">Refreshing…</span>}
+        >
+          <Show when={props.card.provenance} fallback={<span>no data</span>}>
+            {provenance => (
+              <span
+                class="whitespace-nowrap"
+                title={`Newest reading ${provenance().observedAt} via ${provenance().source}`}
+              >
+                <span class={FRESHNESS_TEXT[provenance().freshness]}>
+                  {provenance().freshnessLabel}
+                </span>{' '}
+                · {provenance().age}
+                <span class="hidden lg:inline"> · {provenance().source}</span>
+              </span>
+            )}
+          </Show>
         </Show>
+      </span>
+      <Show when={props.card.rowRefreshNote}>
+        {note => (
+          <span
+            class={`truncate pl-3 ${REFRESH_TONE_TEXT[note().tone]}`}
+            title={note().title}
+            data-testid={`account-limits-row-refresh-${props.testId}`}
+            data-tone={note().tone}
+          >
+            <Show when={note().text !== 'queued'}>
+              <span class="sr-only">Not refreshed: </span>
+            </Show>
+            {note().text}
+          </span>
+        )}
       </Show>
     </div>
   );
@@ -429,14 +640,12 @@ function Meter(props: { meter: WindowMeterModel; accountTestId: string }) {
             </span>
           </Show>
         </span>
-        <Show
-          when={props.meter.display === 'meter'}
-          fallback={
-            <span class="font-mono text-primary" data-testid={`${testId()}-balance`}>
-              {props.meter.balanceLabel}
-            </span>
-          }
-        >
+        <Show when={props.meter.display === 'balance'}>
+          <span class="font-mono text-primary" data-testid={`${testId()}-balance`}>
+            {props.meter.balanceLabel}
+          </span>
+        </Show>
+        <Show when={props.meter.display === 'meter'}>
           <span class="font-mono text-primary" data-testid={`${testId()}-percent`}>
             {props.meter.percentLabel}
             <Show when={props.meter.usedLabel}>
@@ -453,13 +662,9 @@ function Meter(props: { meter: WindowMeterModel; accountTestId: string }) {
           aria-valuemax={100}
           aria-valuenow={props.meter.barPercent ?? undefined}
           aria-valuetext={props.meter.percentLabel}
-          class={`h-1.5 w-full overflow-hidden rounded-full bg-bdr ${
-            props.meter.freshness === 'rolled_over'
-              ? 'border border-dashed border-bdr-interactive'
-              : ''
-          }`}
+          class="h-1.5 w-full overflow-hidden rounded-full bg-surface-inset ring-1 ring-bdr-subtle"
         >
-          <Show when={props.meter.barPercent !== null && props.meter.freshness !== 'rolled_over'}>
+          <Show when={props.meter.barPercent !== null}>
             <div
               class={`h-full rounded-full ${TONE_BAR[props.meter.tone]}`}
               style={{ width: `${props.meter.barPercent ?? 0}%` }}
@@ -513,6 +718,7 @@ function CredentialFacts(props: { device: CredentialDeviceModel; accountTestId: 
                 <dt class="text-muted">{row().label}</dt>
                 <dd
                   class={SEVERITY_TEXT[row().severity]}
+                  title={row().at ?? undefined}
                   data-testid={`expiry-${props.accountTestId}-${row().kind}`}
                   data-severity={row().severity}
                 >
@@ -591,7 +797,7 @@ function AccountDetail(props: {
 }) {
   const testId = () => props.testId;
   return (
-    <div class="grid grid-cols-1 gap-4 p-3 md:grid-cols-2">
+    <div class="grid grid-cols-1 gap-x-8 gap-y-4 px-4 py-3 md:grid-cols-2">
       <div class="space-y-3">
         <p class="flex items-center gap-2 text-xs">
           <span
@@ -606,9 +812,20 @@ function AccountDetail(props: {
             data-testid={`account-limits-pacing-${testId()}`}
             data-state={props.card.pacing.state}
           >
-            5h pace: {props.card.pacingLabel}
+            {props.card.pacing.basis === 'weekly' ? 'Pace' : '5h pace'}: {props.card.pacingLabel}
           </span>
         </p>
+        {/* AL48: the 5-hour limit's verdict and its evidence. */}
+        <Show when={props.card.fiveHourLimitNote}>
+          {note => (
+            <p
+              class="text-xs text-secondary"
+              data-testid={`account-limits-five-hour-limit-${testId()}`}
+            >
+              {note()}
+            </p>
+          )}
+        </Show>
 
         <Show when={props.card.noLimitSource}>
           <p
@@ -667,7 +884,7 @@ function AccountDetail(props: {
               class="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted"
               data-testid={`account-limits-provenance-${testId()}`}
             >
-              <span>
+              <span title={provenance().observedAt}>
                 From {provenance().source}, {provenance().age}
               </span>
               <span
@@ -820,6 +1037,108 @@ function AccountDetail(props: {
  * `<tbody>` keeps the AL5 card's test id, fragment id and focus mark, so a
  * link from the Credentials page (`#<account_id>`) still lands on it.
  */
+const GUIDANCE_TONE_CLASS: Record<AccountGuidanceModel['tone'], string> = {
+  error: 'border-status-error/40 bg-status-error/5',
+  warning: 'border-status-warning/40 bg-status-warning/5',
+  info: 'border-bdr bg-surface-inset/40',
+};
+
+/**
+ * Where dismissed guidance is remembered, per viewer: `{ <account id>: <kind> }`.
+ * Keyed by kind, so a different problem on the same account shows again.
+ * Browser storage may be unavailable (private window, blocked site data); the
+ * note then simply shows until dismissed in this page view.
+ */
+const GUIDANCE_DISMISSED_KEY = 'ah.account-limits.dismissed-guidance';
+
+function readDismissed(): Record<string, string> {
+  try {
+    const raw = globalThis.localStorage?.getItem(GUIDANCE_DISMISSED_KEY);
+    const parsed: unknown = raw ? JSON.parse(raw) : {};
+    return parsed !== null && typeof parsed === 'object' ? (parsed as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function rememberDismissed(accountId: string, kind: string): void {
+  try {
+    const dismissed = readDismissed();
+    dismissed[accountId] = kind;
+    globalThis.localStorage?.setItem(GUIDANCE_DISMISSED_KEY, JSON.stringify(dismissed));
+  } catch {
+    // Storage unavailable: the dismissal lasts for this page view only.
+  }
+}
+
+/**
+ * The row's guidance (G3): re-authenticate, update Agent Harbor, or why no
+ * limits show. Always visible under the row, never replacing its readings,
+ * and dismissible.
+ */
+function GuidanceRow(props: { card: AccountCardModel; testId: string }) {
+  const [dismissed, setDismissed] = createSignal(readDismissed()[props.card.accountId] ?? null);
+  const guidance = () => {
+    const current = props.card.guidance;
+    return current !== null && current.kind !== dismissed() ? current : null;
+  };
+  return (
+    <Show when={guidance()}>
+      {shown => (
+        <tr data-testid={`account-limits-guidance-${props.testId}`} data-kind={shown().kind}>
+          <td colSpan={COLUMN_COUNT} class="px-2 pb-1.5">
+            <div
+              role={shown().tone === 'error' ? 'alert' : 'status'}
+              class={`flex items-start gap-2 rounded-md border px-3 py-2 text-xs ${GUIDANCE_TONE_CLASS[shown().tone]}`}
+            >
+              <div class="min-w-0 flex-1 space-y-1">
+                <p class="font-semibold text-heading">{shown().title}</p>
+                <p class="text-secondary">{shown().text}</p>
+                <Show when={shown().command}>
+                  {command => (
+                    <p>
+                      <code
+                        class="rounded bg-surface-inset px-1 font-mono text-[11px]"
+                        data-testid={`account-limits-guidance-command-${props.testId}`}
+                      >
+                        {command()}
+                      </code>
+                    </p>
+                  )}
+                </Show>
+                <Show when={shown().href}>
+                  {href => (
+                    <a
+                      class="text-brand-primary underline"
+                      href={href()}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      {shown().hrefLabel ?? href()}
+                    </a>
+                  )}
+                </Show>
+              </div>
+              <button
+                type="button"
+                class="shrink-0 rounded px-1 text-muted hover:text-primary"
+                aria-label={`Dismiss: ${shown().title}`}
+                data-testid={`account-limits-guidance-dismiss-${props.testId}`}
+                onClick={() => {
+                  rememberDismissed(props.card.accountId, shown().kind);
+                  setDismissed(shown().kind);
+                }}
+              >
+                ×
+              </button>
+            </div>
+          </td>
+        </tr>
+      )}
+    </Show>
+  );
+}
+
 function AccountRow(props: {
   card: AccountCardModel;
   focused: boolean;
@@ -842,7 +1161,7 @@ function AccountRow(props: {
       aria-labelledby={`account-limits-title-${testId()}`}
     >
       <tr
-        class={`align-middle hover:bg-surface-hover ${
+        class={`align-middle transition-colors hover:bg-surface-hover ${
           props.focused
             ? 'border-l-2 border-brand-primary bg-brand-primary/10'
             : props.open
@@ -851,10 +1170,10 @@ function AccountRow(props: {
         }`}
         data-testid={`account-limits-row-${testId()}`}
       >
-        <th scope="row" class="px-2 py-1.5 text-left font-normal">
+        <th scope="row" class="px-3 py-2 text-left font-normal">
           <button
             type="button"
-            class="flex w-full min-w-0 items-center gap-1.5 text-left"
+            class="flex w-full min-w-0 items-center gap-2 rounded-sm text-left focus-visible:ring-2 focus-visible:ring-brand-primary focus-visible:outline-none"
             aria-expanded={props.open ? 'true' : 'false'}
             aria-controls={detailId()}
             data-testid={`account-limits-toggle-${testId()}`}
@@ -876,10 +1195,15 @@ function AccountRow(props: {
           >
             <span
               aria-hidden="true"
-              class={`text-[10px] text-muted transition-transform ${props.open ? 'rotate-90' : ''}`}
+              class={`w-2 shrink-0 text-[9px] text-muted transition-transform ${props.open ? 'rotate-90' : ''}`}
             >
               ▶
             </span>
+            {/* AL44: the provider's icon replaces its label to save width. */}
+            <ProviderIcon
+              mark={props.card.providerMark}
+              testId={`account-limits-provider-icon-${testId()}`}
+            />
             <span class="min-w-0">
               <span
                 id={`account-limits-title-${testId()}`}
@@ -887,15 +1211,43 @@ function AccountRow(props: {
               >
                 {props.card.name}
               </span>
-              <span class="hidden truncate text-[11px] text-muted sm:block">
+              <span class="mt-0.5 hidden truncate text-[11px] text-muted sm:block">
                 <span
-                  class="mr-1 rounded border border-bdr bg-surface-inset px-1 font-mono text-[10px] text-secondary"
+                  class="mr-1 rounded-sm border border-bdr bg-surface-inset px-1 font-mono text-[10px] text-secondary"
                   data-testid={`account-limits-provider-${testId()}`}
                 >
                   {props.card.agent}
                 </span>
-                {props.card.providerLabel}
-                <Show when={props.card.planTier}> · {props.card.planTier}</Show>
+                {/* AL31: the plan as the subscription model reads it (an
+                    unknown tier verbatim and marked); AL48: a Claude plan
+                    by its renamed tier; else the raw plan. */}
+                <Show
+                  when={props.card.subscription}
+                  fallback={
+                    <Show
+                      when={props.card.planLabel}
+                      fallback={<Show when={props.card.planTier}>{props.card.planTier}</Show>}
+                    >
+                      {label => (
+                        <span data-testid={`account-limits-plan-${testId()}`}>{label()}</span>
+                      )}
+                    </Show>
+                  }
+                >
+                  {subscription => (
+                    <span
+                      data-testid={`account-limits-subscription-${testId()}`}
+                      data-tier-unknown={subscription().tierUnknown ? 'true' : undefined}
+                      title={
+                        subscription().surfaceLabels.length > 0
+                          ? `One subscription for: ${subscription().surfaceLabels.join(', ')}`
+                          : undefined
+                      }
+                    >
+                      {subscription().label}
+                    </span>
+                  )}
+                </Show>
               </span>
             </span>
             <span class="ml-auto md:hidden">
@@ -903,22 +1255,32 @@ function AccountRow(props: {
             </span>
           </button>
         </th>
-        <td class="px-2 py-1.5">
-          <LimitBar bar={props.card.fiveHour} testId={`account-limits-5h-${testId()}`} />
+        <td class="px-3 py-2">
+          <LimitBar
+            bar={props.card.fiveHour}
+            label="5h limit"
+            testId={`account-limits-5h-${testId()}`}
+            noCap={props.card.noFiveHourCap}
+          />
         </td>
-        <td class="px-2 py-1.5">
-          <LimitBar bar={props.card.weekly} testId={`account-limits-weekly-${testId()}`} />
+        <td class="px-3 py-2">
+          <LimitBar
+            bar={props.card.weekly}
+            label="weekly limit"
+            testId={`account-limits-weekly-${testId()}`}
+          />
         </td>
-        <td class="px-2 py-1.5">
+        <td class="px-3 py-2">
           <ResetTimes card={props.card} testId={`account-limits-reset-${testId()}`} />
         </td>
-        <td class="px-2 py-1.5">
+        <td class="px-3 py-2">
           <BankableCell card={props.card} testId={`account-limits-bankable-${testId()}`} />
         </td>
-        <td class="hidden px-2 py-1.5 md:table-cell">
+        <td class="hidden px-3 py-2 md:table-cell">
           <LivenessCell card={props.card} testId={testId()} />
         </td>
       </tr>
+      <GuidanceRow card={props.card} testId={testId()} />
       <tr id={detailId()} hidden={!props.open} class="bg-surface-inset/40" data-testid={detailId()}>
         <td colSpan={COLUMN_COUNT} class="border-t border-bdr">
           <AccountDetail card={props.card} testId={testId()} onRefresh={props.onRefresh} />
@@ -940,18 +1302,111 @@ function SortHeader(props: {
   return (
     <th
       scope="col"
-      class={`px-2 py-1.5 text-left font-medium ${props.class ?? ''}`}
+      class={`px-3 py-2 text-left font-semibold ${props.class ?? ''}`}
       aria-sort={active() ? 'ascending' : 'none'}
     >
       <button
         type="button"
-        class={`hover:text-heading ${active() ? 'text-heading underline' : ''}`}
+        class={`inline-flex items-center gap-1 uppercase hover:text-heading ${
+          active() ? 'text-heading' : ''
+        }`}
         data-testid={`account-limits-sort-column-${props.sort}`}
         onClick={() => props.onSortChange(props.sort)}
       >
         {props.label}
+        <span aria-hidden="true" class={active() ? 'text-brand-primary' : 'invisible'}>
+          ▾
+        </span>
       </button>
     </th>
+  );
+}
+
+/** The dense table's column headers, the same in every data state. */
+function TableHead(props: {
+  sort: AccountLimitsSortMode;
+  onSortChange: (sort: AccountLimitsSortMode) => void;
+}) {
+  return (
+    <thead class="border-b border-bdr bg-surface-inset text-[10px] tracking-wide text-muted">
+      <tr>
+        <SortHeader
+          label="Account"
+          sort="alphabetical"
+          current={props.sort}
+          onSortChange={props.onSortChange}
+        />
+        <SortHeader
+          label="5h limit"
+          sort="underutilization"
+          current={props.sort}
+          onSortChange={props.onSortChange}
+        />
+        <th scope="col" class="px-3 py-2 text-left font-semibold uppercase">
+          Weekly limit
+        </th>
+        <SortHeader
+          label="Resets in"
+          sort="nearest_reset"
+          current={props.sort}
+          onSortChange={props.onSortChange}
+        />
+        <th
+          scope="col"
+          class="px-3 py-2 text-left font-semibold uppercase"
+          title="Rate-limit resets the provider lets you bank and spend"
+          data-testid="account-limits-resets-header"
+        >
+          Resets
+        </th>
+        <th scope="col" class="hidden px-3 py-2 text-left font-semibold uppercase md:table-cell">
+          Data
+        </th>
+      </tr>
+    </thead>
+  );
+}
+
+/**
+ * The test id of each placeholder: the AL5 ones (`account-limits-loading`,
+ * `account-limits-empty`, `account-limits-filtered-empty`) are kept, so
+ * the page's and the e2e's assertions still find them.
+ */
+const PLACEHOLDER_TEST_ID: Record<TablePlaceholderKind, string> = {
+  loading: 'account-limits-loading',
+  unavailable: 'account-limits-unavailable',
+  empty: 'account-limits-empty',
+  filtered: 'account-limits-filtered-empty',
+};
+
+/** The group that carries the placeholder: the flat table's. */
+const PLACEHOLDER_GROUP: ProviderGroupModel = { provider: 'all', label: 'All accounts', cards: [] };
+
+/**
+ * The table body when there is no row to show: one row spanning every
+ * column, under the same headers as the accounts' rows. Its words are a
+ * status region inside the cell (the cell keeps its table semantics), and
+ * the body stays mounted while the placeholder changes kind (loading, then
+ * empty or unavailable), so each change is announced in place.
+ */
+function PlaceholderBody(props: { placeholder: TablePlaceholderModel }) {
+  return (
+    <tbody data-testid="account-limits-placeholder" data-kind={props.placeholder.kind}>
+      <tr>
+        <td
+          colSpan={COLUMN_COUNT}
+          class="px-4 py-10 text-center"
+          data-testid={PLACEHOLDER_TEST_ID[props.placeholder.kind]}
+        >
+          <div role="status" data-testid="account-limits-placeholder-status">
+            <p class="text-sm text-secondary">{props.placeholder.title}</p>
+            <Show when={props.placeholder.hint}>
+              {hint => <p class="mt-1 text-xs text-muted">{hint()}</p>}
+            </Show>
+          </div>
+        </td>
+      </tr>
+    </tbody>
   );
 }
 
@@ -969,6 +1424,12 @@ export const AccountLimitsDashboard = (props: AccountLimitsDashboardProps) => {
   });
   const toggle = (accountId: string) =>
     setOpenAccountId(open => (open === accountId ? null : accountId));
+  // The tables to draw: the model's groups, or, while there is no row to
+  // show, the one flat table that carries the placeholder (the "By
+  // provider" order has no group without accounts).
+  const tableGroups = createMemo(() =>
+    props.model.placeholder === null ? props.model.groups : [PLACEHOLDER_GROUP],
+  );
 
   return (
     <div class="space-y-4" data-testid="account-limits-dashboard">
@@ -1070,7 +1531,34 @@ export const AccountLimitsDashboard = (props: AccountLimitsDashboardProps) => {
         </span>
       </div>
 
-      {/* AL16: where the merged state comes from. */}
+      {/*
+        AL41: where the accounts come from. One status region, updated in
+        place on a `view` event so a switch is announced: a quiet line for
+        the hub's view and for a device without a hub, a warning banner (its
+        border, background, glyph and words) for a local copy, which must
+        never be mistaken for the hub's view.
+      */}
+      <div
+        role="status"
+        data-testid="account-limits-view"
+        data-origin={props.model.viewLine.origin}
+        data-tone={props.model.viewLine.tone}
+        data-banner={props.model.viewLine.banner ? 'true' : 'false'}
+        class={
+          props.model.viewLine.banner
+            ? 'flex items-start gap-2 rounded-lg border border-status-warning/40 bg-status-warning/10 px-3 py-2 text-sm font-medium text-status-warning'
+            : 'text-xs text-secondary'
+        }
+      >
+        <Show when={props.model.viewLine.banner}>
+          <span aria-hidden="true" class="shrink-0">
+            ⚠
+          </span>
+        </Show>
+        <span data-testid="account-limits-view-text">{props.model.viewLine.text}</span>
+      </div>
+
+      {/* AL16, narrowed by AL41: this device's own readings are not reaching the hub. */}
       <Show when={props.model.syncLine}>
         {line => (
           <p
@@ -1090,77 +1578,33 @@ export const AccountLimitsDashboard = (props: AccountLimitsDashboardProps) => {
         )}
       </Show>
 
-      <Show
-        when={props.model.totalAccounts > 0}
-        fallback={
-          <div
-            class="rounded-lg border border-bdr bg-surface-card px-4 py-12 text-center"
-            data-testid="account-limits-empty"
+      {/*
+        One adaptive layout (spec § WebUI dashboard, "One adaptive layout";
+        operator principle of 2026-11-02): the dense table with its column
+        headers is drawn in every data state. With no row to show (loading,
+        the list unreadable, no account, everything filtered out) one
+        table's body holds the placeholder instead; there is no second
+        layout, card list or bare message.
+      */}
+      <KeyedFor each={tableGroups()} keyOf={group => group.provider}>
+        {group => (
+          <section
+            class="space-y-2"
+            data-testid={`account-limits-group-${testIdOf(group().provider)}`}
+            aria-label={group().label}
           >
-            <p class="text-sm text-secondary">No accounts yet</p>
-            <p class="mt-1 text-xs text-muted">
-              Add an agent account on the Credentials page to see its limits here.
-            </p>
-          </div>
-        }
-      >
-        <Show
-          when={props.model.shownAccounts > 0}
-          fallback={
-            <p class="text-sm text-muted" data-testid="account-limits-filtered-empty">
-              No account matches these filters.
-            </p>
-          }
-        >
-          <KeyedFor each={props.model.groups} keyOf={group => group.provider}>
-            {group => (
-              <section
-                class="space-y-2"
-                data-testid={`account-limits-group-${testIdOf(group().provider)}`}
-                aria-label={group().label}
+            <Show when={props.sort === 'provider' && props.model.placeholder === null}>
+              <h2 class="text-sm font-semibold text-heading">{group().label}</h2>
+            </Show>
+            <div class="overflow-x-auto rounded-lg border border-bdr bg-surface-card">
+              <table
+                class="w-full border-collapse text-xs"
+                data-testid={`account-limits-table-${testIdOf(group().provider)}`}
               >
-                <Show when={props.sort === 'provider'}>
-                  <h2 class="text-sm font-semibold text-heading">{group().label}</h2>
-                </Show>
-                <div class="overflow-x-auto rounded-lg border border-bdr bg-surface-card">
-                  <table
-                    class="w-full border-collapse text-xs"
-                    data-testid={`account-limits-table-${testIdOf(group().provider)}`}
-                  >
-                    <thead class="border-b border-bdr text-[11px] text-secondary">
-                      <tr>
-                        <SortHeader
-                          label="Account"
-                          sort="alphabetical"
-                          current={props.sort}
-                          onSortChange={props.onSortChange}
-                        />
-                        <SortHeader
-                          label="5h limit"
-                          sort="underutilization"
-                          current={props.sort}
-                          onSortChange={props.onSortChange}
-                        />
-                        <th scope="col" class="px-2 py-1.5 text-left font-medium">
-                          Weekly limit
-                        </th>
-                        <SortHeader
-                          label="Resets in"
-                          sort="nearest_reset"
-                          current={props.sort}
-                          onSortChange={props.onSortChange}
-                        />
-                        <th scope="col" class="px-2 py-1.5 text-left font-medium">
-                          Bankable
-                        </th>
-                        <th
-                          scope="col"
-                          class="hidden px-2 py-1.5 text-left font-medium md:table-cell"
-                        >
-                          Data
-                        </th>
-                      </tr>
-                    </thead>
+                <TableHead sort={props.sort} onSortChange={props.onSortChange} />
+                <Show
+                  when={props.model.placeholder}
+                  fallback={
                     <KeyedFor each={group().cards} keyOf={card => card.accountId}>
                       {card => (
                         <AccountRow
@@ -1172,13 +1616,15 @@ export const AccountLimitsDashboard = (props: AccountLimitsDashboardProps) => {
                         />
                       )}
                     </KeyedFor>
-                  </table>
-                </div>
-              </section>
-            )}
-          </KeyedFor>
-        </Show>
-      </Show>
+                  }
+                >
+                  {placeholder => <PlaceholderBody placeholder={placeholder()} />}
+                </Show>
+              </table>
+            </div>
+          </section>
+        )}
+      </KeyedFor>
     </div>
   );
 };

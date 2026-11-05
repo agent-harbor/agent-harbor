@@ -13,8 +13,9 @@ The server starts agent work on its own in two ways, both owned by an
 - a **practice-owned schedule** periodically runs an idempotent workflow — the
   [agents-to-dev promotion](#agents-to-dev-promotion) is the first;
 - a **persistent agent** is a durable session the server keeps alive and wakes
-  when it has unread events — the [Coordinator](Coordinator-Agent.md) is the
-  first.
+  when it has unread events — the [fleet manager](Manager-Agent.md#the-fleet-manager)
+  is the first (it supersedes the [Coordinator](Coordinator-Agent.md), which was
+  specified here as the first and is not built).
 
 Both are materialized and retired by owned-resource reconciliation
 ([Enabled Practices → Practice-owned server resources](Enabled-Practices.md#practice-owned-server-resources)).
@@ -181,7 +182,7 @@ apply to every turn and fork it runs.
 
 **Prerequisite:** a workspace-wide event feed with durable per-subscriber
 consumption checkpoints, for accumulating agents. The producer and log are
-specified in [Coordinator → What it is fed](Coordinator-Agent.md#what-it-is-fed).
+specified in [Workspace Feed → What the feed carries](Workspace-Feed.md#what-the-feed-carries).
 EP17 delivered the log, the checkpoints, the session producer and the commit
 producer, and the server runs the commit sweep from its start over the branches
 each enrolled workspace's membership tracks
@@ -236,5 +237,5 @@ operations. The Coordinator keeps its messaging-only authority.
 - [Scheduled Tasks](Scheduled-Tasks.md)
 - [Manager invocations](Manager-Agent-Invocations.md)
 - [Persistent Agents](Persistent-Agents.md)
-- [Coordinator](Coordinator-Agent.md)
+- [Fleet manager](Manager-Agent.md#the-fleet-manager) (supersedes the [Coordinator](Coordinator-Agent.md))
 - [Implementation plan](../milestones/2026-10-06-Enabled-Practices.milestones.org)

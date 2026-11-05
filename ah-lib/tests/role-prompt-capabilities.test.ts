@@ -206,7 +206,7 @@ describe('the lite variant stays lite', () => {
 describe('sub-session reporting instructions are actionable', () => {
   const fragment = fs.readFileSync(path.join(FRAGMENTS_DIR, 'sub-session-reporting.md'), 'utf8');
   it('names the blocker command, its server dependency and print-mode fallback', () => {
-    expect(fragment).toContain('ah agent command message "$AH_SUPERVISOR_SESSION_ID" --message');
+    expect(fragment).toContain('ah agent command message "$AH_PARENT_SESSION_ID" --message');
     expect(fragment).toContain('`--await` does not park for a parent');
     expect(fragment).toContain('upstream server');
     expect(fragment).toContain('--print');

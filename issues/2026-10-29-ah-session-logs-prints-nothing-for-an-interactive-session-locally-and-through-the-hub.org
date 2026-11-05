@@ -1,0 +1,76 @@
+#+TITLE: =ah session logs= prints nothing, with success, for an interactive session — on its own machine and through the hub
+
+* Issue
+  :PROPERTIES:
+  :status: in_progress
+  :recorded: 2026-10-29
+  :observed_in: the Self-Hosted-Fleet M20 fleet check, agent-harbor pin 35467432b with the hub upgraded: an interactive =ai --ah-lite claude= session on a fleet host
+  :area: crates/ah-rest-server/src/handlers/sessions.rs (get_session_logs), crates/ah-rest-server/src/terminal_logs.rs, crates/ah-rest-server/src/daemon_channel.rs, crates/ah-server/src/direct_upstream.rs, crates/ah-cli/src/session_cmd.rs
+  :END:
+
+* Observed
+
+  From another machine, =ah session list=, =show= and =attach --server <hub>=
+  worked for the session — attach painted its live screen (a banner, a prompt
+  and an API error) and delivered input — but
+  =ah session logs <id> --server <hub>= printed nothing and exited 0. On the
+  session's own machine, =ah session logs <id>= also printed nothing.
+
+* Expected
+
+  =ah session logs= returns the session's terminal output, on its own
+  machine and through the hub, and fails with a clear error (non-zero exit)
+  when the logs cannot be obtained, rather than printing nothing with success.
+
+* Evidence
+
+  - The M20 test log of =direct_launch_is_listed_shown_logged_diffed_and_attached_through_the_hub=
+    records 0 PTY =Data= records in the host's =events.ahr= (what is uploaded);
+    the agent's screen is in =<recordings>/<id>/recording.ahr=.
+  - Before the fix the handler built logs only from =SessionEvent::Log= entries
+    (=session_event_log_entry= in crates/ah-rest-server/src/handlers/sessions.rs);
+    the daemon writes =[exit]= and =[pty:exit]= =log= events when the agent exits
+    (crates/ah-server/src/recorder.rs).
+
+* Related
+
+  - milestones/2026-10-13-Self-Hosted-Fleet.milestones.org M20 (deliverable
+    and verification entries; the fleet re-check is its outstanding task).
+  - The open operator question of M20 on what is uploaded: this resolution
+    uploads nothing new.
+
+* Root cause
+
+  - *Locally.* =GET /api/v1/sessions/{id}/logs= returned only =log= events
+    (and stored log rows, and Codex's native session file). An interactive
+    agent writes none: it talks to its user through its terminal, which the
+    direct launcher's recorder writes to =<recordings>/<id>/recording.ahr=, a
+    file the logs endpoint never read. The session's =events.ahr= holds its
+    agent events only; once the session ends it gains the daemon's
+    =[exit] status=…= and =[pty:exit]= lines, so an ended session's logs were
+    those lines alone, and a running one's were empty.
+  - *Through the hub.* A direct session's logs were served from what its
+    daemon uploaded, which is its =events.ahr= record for record. That file
+    holds no PTY =Data= record for a direct launch (the terminal is in
+    =recording.ahr=, which is not uploaded), so the hub had nothing to show
+    either. Both statements made during the M20 review are partly right:
+    everything in =events.ahr= is uploaded as recorded, and for a direct
+    launch that does not include its terminal output.
+
+* Resolution
+
+  - The logs endpoint merges the session's terminal output, rendered from its
+    recording through the session viewer's =TerminalState= (one =info= entry
+    per non-blank line, stamped with when the line was first painted), with
+    its log entries (specs/REST-Service/API.md § Logs and Events).
+  - The hub asks a direct session's origin for its logs over the reverse
+    stream (a new =logs= request, answered like =diff=), so terminal output
+    stays on the origin and is sent only when a user asks; while the origin is
+    unreachable the hub answers =503 origin_unreachable= instead of the
+    uploaded =[exit]= lines (specs/REST-Service/API.md
+    =GET /api/v1/daemon-channel=, specs/Auto-Daemonization.md § Daemon as
+    local proxy, item 6).
+  - =ah session logs= without =--json= or =--follow= says on stderr that a
+    session has no log output yet, instead of printing nothing
+    (specs/CLI/session.md).
+

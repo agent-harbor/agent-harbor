@@ -1,0 +1,5 @@
+---
+source: crates/ah-tui/tests/snapshot_session_viewer_status_bar.rs
+expression: status_row(&narrow_live_recording())
+---
+ ⛨ 3 • ◳ 5 · 412 MB              AH TUI  Ctrl+^ AH commands

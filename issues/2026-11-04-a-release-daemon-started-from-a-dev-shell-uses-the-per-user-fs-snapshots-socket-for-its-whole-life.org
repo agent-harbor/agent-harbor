@@ -1,0 +1,78 @@
+#+TITLE: A release-build daemon started from a dev shell uses the per-user fs-snapshots socket for its whole life, not the machine-wide service
+
+* Issue
+  :PROPERTIES:
+  :status: fixed
+  :recorded: 2026-11-04
+  :observed_in: agent-harbor @ d9e4d8c446 (agents; code reading during review of that change)
+  :area: crates/ah-domain-types/src/workspace.rs (=DaemonPaths::socket_path= and the other =is_dev_mode()= checks that pick the fs-snapshots socket), crates/ah-server/src/spawn.rs (=configure_detached_daemon_env=), specs/Local-State-Channels.md, specs/FS-Snapshots/FS-Snapshots-Overview.md
+  :END:
+
+* Observed
+
+  Since d9e4d8c446 a =release= build ignores the =AH_DEV_MODE= worktree
+  suffix, so an installed =ah= run from an agent-harbor dev shell uses the
+  user's primary daemon. But =AH_DEV_MODE= still selects the fs-snapshots
+  daemon's socket in both channels:
+  - On Linux, =DaemonPaths::socket_path= skips the machine-wide
+    =/run/agentharborfsd= socket in dev mode and uses the per-user
+    =$XDG_RUNTIME_DIR/agentharborfsd/= one.
+  - On macOS, the same check moves it from =/var/run/agent-harbor= to the
+    per-user cache directory.
+
+  So an installed =ah= run from a dev shell looks for a user-started
+  fs-snapshots daemon instead of the installed system service. If that
+  =ah= auto-starts the primary daemon, the daemon inherits =AH_DEV_MODE=,
+  because =configure_detached_daemon_env= passes the caller's environment
+  through. The primary daemon then looks for the wrong socket for its whole
+  life, for every session it records, including ones launched later from
+  outside the dev shell. A daemon started by the NixOS or systemd service,
+  or from a shell without the dev environment, is unaffected.
+
+* Expected
+
+  The operator's decision of 2026-11-04 (issue
+  [[file:2026-11-04-a-session-launched-inside-an-agent-harbor-dev-shell-is-recorded-by-a-stale-worktree-daemon.org][2026-11-04-a-session-launched-inside-an-agent-harbor-dev-shell-is-recorded-by-a-stale-worktree-daemon]]):
+  isolated state is for explicit dev-build tests only. An installed build
+  uses the machine's own services whatever the shell it was started from.
+  So a =release= build resolves the fs-snapshots socket as if
+  =AH_DEV_MODE= were unset, in the client and in every daemon it starts.
+  A dev build keeps today's behaviour.
+
+* The =--unrestricted= default
+
+  The =--unrestricted= default of an =ah-fs-snapshots-daemon= started by
+  hand with =AH_DEV_MODE=1= is a separate meaning of the variable, noted in
+  the review of d9e4d8c446, and it stays in both channels. Its safety rested
+  on dev mode always resolving a per-user socket. After this fix a =release=
+  daemon in dev mode resolves the production socket, so one running as root
+  binds the system-wide socket every user reaches, and it would serve it
+  default-open. So =AH_DEV_MODE= opens the validators by default only for a
+  daemon whose socket is not the Linux or macOS system-wide one
+  (=dev_mode_default_open_for= in =ah-fs-snapshots-daemon=). An explicit
+  =--unrestricted= is unchanged.
+
+* Resolution
+
+  Fixed by fe743e120e (fix(fs-snapshots): a release build resolves the
+  daemon socket as if AH_DEV_MODE were unset).
+  - =dev_mode_for(channel, dev_mode)= in
+    =crates/ah-domain-types/src/workspace.rs= is the one rule. It is true
+    only for a =dev= build with =AH_DEV_MODE= set. The worktree suffix,
+    the Linux socket choice (=socket_path_for=) and the macOS socket base
+    all use it, so client and daemon agree in each channel.
+  - Review found that the =--unrestricted= default had become unsafe.
+    =AH_DEV_MODE= opens the snapshot daemon's validators, which was safe
+    only while dev mode always meant a per-user socket. A release daemon
+    run as root from a dev shell would now bind the machine-wide socket.
+    Now =AH_DEV_MODE= never opens a system-wide socket
+    (=dev_mode_default_open_for=); an explicit =--unrestricted= is
+    unchanged.
+
+  Left open:
+  - =crates/ah-cli/src/sandbox.rs= hard-codes a macOS socket default
+    (=~/Library/Caches/agent-harbor/run/ah-fs-snapshots-daemon.sock=) that
+    matches neither channel's path. It is older than this fix.
+  - The macOS system-socket check compares =/var/run/agent-harbor=
+    literally. An explicit =--socket-path= under =/private/var/run= is not
+    recognised as system-wide.

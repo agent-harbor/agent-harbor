@@ -462,6 +462,11 @@ impl RecorderQuestionPipe {
         let events = vec![
             SessionEvent::session_awaiting_input(request.clone(), now),
             SessionEvent::agent_question(request.clone(), kind, prompt, &options, now),
+            SessionEvent::session_awaiting_input_kind(
+                request.clone(),
+                ah_rest_api_contract::AwaitingInputKind::QuestionPending,
+                now,
+            ),
         ];
 
         if self.auto_answer {
@@ -672,6 +677,11 @@ impl RecorderQuestionPipe {
                 SessionAgentQuestionKind::Confirmation,
                 text,
                 &options,
+                now,
+            ),
+            SessionEvent::session_awaiting_input_kind(
+                request.to_string(),
+                ah_rest_api_contract::AwaitingInputKind::QuestionPending,
                 now,
             ),
         ]
@@ -1248,7 +1258,7 @@ mod tests {
 
             // Both paths surface the prompt as a blocking Input-Required
             // question: the halt is never invisible.
-            assert_eq!(events.len(), 2, "{label}: {events:?}");
+            assert_eq!(events.len(), 3, "{label}: {events:?}");
             assert!(
                 matches!(events[0], SessionEvent::SessionAwaitingInput(_)),
                 "{label}: {events:?}"
@@ -1406,7 +1416,7 @@ mod tests {
 
         pipe.observe(&frame);
         let events = pipe.on_settled_at(1_000);
-        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events.len(), 3, "{events:?}");
         match &events[1] {
             SessionEvent::AgentQuestion(question) => {
                 let prompt = String::from_utf8_lossy(&question.prompt);
@@ -1466,7 +1476,7 @@ mod tests {
             Some(notifier.clone()),
         );
         pipe.observe(&frame);
-        assert_eq!(pipe.on_settled_at(1_000).len(), 2);
+        assert_eq!(pipe.on_settled_at(1_000).len(), 3);
         assert!(sink.lock().unwrap().is_empty(), "nothing injected");
         let published = notifier.published();
         assert_eq!(published.len(), 1, "{published:?}");
@@ -1501,7 +1511,7 @@ mod tests {
 
         for round in 1..=3u64 {
             pipe.observe(&claude_safety_frame());
-            assert_eq!(pipe.on_settled_at(round * 1_000).len(), 2, "round {round}");
+            assert_eq!(pipe.on_settled_at(round * 1_000).len(), 3, "round {round}");
             // The agent's own countdown expires and it denies the call, so the
             // prompt leaves the screen without Agent Harbor answering it.
             pipe.observe(b"\x1b[2J\x1b[HClaude Code denied this request.\r\n");
@@ -1558,7 +1568,7 @@ mod tests {
         );
 
         pipe.observe(&claude_safety_frame());
-        assert_eq!(pipe.on_settled_at(1_000).len(), 2);
+        assert_eq!(pipe.on_settled_at(1_000).len(), 3);
         assert!(
             sink.lock().unwrap().is_empty(),
             "an unrecordable acceptance must not reach the agent's terminal: {:?}",
@@ -1588,7 +1598,7 @@ mod tests {
         );
         pipe.observe(&claude_safety_frame());
         let events = pipe.on_settled_at(10);
-        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events.len(), 3, "{events:?}");
         assert!(sink.lock().unwrap().is_empty(), "nothing injected");
         assert!(pipe.is_parked());
     }
@@ -1630,7 +1640,7 @@ mod tests {
         pipe.observe(CODEX_FRAME);
         let events = pipe.on_settled_at(1000);
         // Park emits SessionAwaitingInput + AgentQuestion.
-        assert_eq!(events.len(), 2, "park must emit awaiting-input + question");
+        assert_eq!(events.len(), 3, "park must emit awaiting-input + question");
         assert!(matches!(events[0], SessionEvent::SessionAwaitingInput(_)));
         match &events[1] {
             SessionEvent::AgentQuestion(q) => {
@@ -1674,7 +1684,7 @@ mod tests {
 
         pipe.observe(CODEX_FRAME);
         let events = pipe.on_settled_at(10);
-        assert_eq!(events.len(), 2, "park emits awaiting-input + question");
+        assert_eq!(events.len(), 3, "park emits awaiting-input + question");
         assert!(pipe.is_parked());
         // No keystrokes injected yet — waiting on the human.
         assert!(
@@ -1734,7 +1744,7 @@ mod tests {
         let before = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
         let events = pipe.on_settled();
         let after = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
-        assert_eq!(events.len(), 2);
+        assert_eq!(events.len(), 3);
         let SessionEvent::AgentQuestion(question) = &events[1] else {
             panic!("question");
         };
@@ -1760,7 +1770,7 @@ mod tests {
                 ScreenSize::default(),
             );
             pipe.observe(CODEX_FRAME);
-            assert_eq!(pipe.on_settled_at(10).len(), 2);
+            assert_eq!(pipe.on_settled_at(10).len(), 3);
             pipe.observe(b"\x1b[2J\x1b[H");
             pipe.observe(transcript.as_bytes());
             pipe.observe(CODEX_FRAME);
@@ -1781,7 +1791,7 @@ mod tests {
             ScreenSize::default(),
         );
         pipe.observe(CODEX_FRAME);
-        assert_eq!(pipe.on_settled_at(10).len(), 2);
+        assert_eq!(pipe.on_settled_at(10).len(), 3);
         pipe.observe(CODEX_ANSWERED);
         let events = pipe.on_settled_at(20);
         assert!(!pipe.is_parked());
@@ -1833,7 +1843,7 @@ mod tests {
         let events = pipe.on_settled_at(1000);
         assert_eq!(
             events.len(),
-            2,
+            3,
             "park emits awaiting-input + question at 120x50"
         );
         match &events[1] {
@@ -1891,7 +1901,7 @@ mod tests {
 
         pipe.observe(CODEX_FRAME);
         let events = pipe.on_settled_at(1000);
-        assert_eq!(events.len(), 2, "park emits awaiting-input + question");
+        assert_eq!(events.len(), 3, "park emits awaiting-input + question");
         match &events[1] {
             SessionEvent::AgentQuestion(q) => {
                 // The PROXY prompt/options win over the screen-scraped ones.

@@ -75,13 +75,24 @@ pub fn api_key_payload_for_add() -> Result<Value> {
 
 /// Read a key typed on the terminal with echo off.
 fn read_key_on_terminal() -> Result<String> {
-    if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
-        bail!(
+    read_secret_on_terminal(
+        "Amp API key (sgamp_…, not shown): ",
+        &format!(
             "set {} to the Amp API key (`sgamp_…`), or run the command on a terminal to type it",
             amp_login::AMP_API_KEY_ENV
-        );
+        ),
+    )
+}
+
+/// Read one secret typed on the terminal with echo off, after `prompt` on
+/// stderr. Refuses with `not_a_terminal` when stdin or stderr is not a
+/// terminal, so a script is told how to supply the secret instead of
+/// hanging. Shared by `ah credentials add amp` and `ah accounts add`.
+pub(crate) fn read_secret_on_terminal(prompt: &str, not_a_terminal: &str) -> Result<String> {
+    if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
+        bail!("{not_a_terminal}");
     }
-    eprint!("Amp API key (sgamp_…, not shown): ");
+    eprint!("{prompt}");
     let _ = std::io::stderr().flush();
     let stdin = std::io::stdin();
     #[cfg(unix)]
@@ -102,7 +113,7 @@ fn read_key_on_terminal() -> Result<String> {
         let _ = nix::sys::termios::tcsetattr(&stdin, nix::sys::termios::SetArg::TCSANOW, &original);
     }
     eprintln!();
-    read.context("read the Amp API key")?;
+    read.context("read the secret from the terminal")?;
     Ok(line.trim().to_string())
 }
 

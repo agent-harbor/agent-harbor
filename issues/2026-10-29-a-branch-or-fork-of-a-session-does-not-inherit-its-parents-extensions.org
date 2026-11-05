@@ -1,0 +1,43 @@
+#+TITLE: A branch or fork of a session does not inherit its parent's Extensions
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-29
+  :observed_in: agent-harbor @ b2b0c4727f (`agents`) plus the change that stores a task's Extensions request with its session
+  :area: `crates/ah-rest-server/src/handlers/session_continuation.rs` (the continuation's `InternalSession`); `crates/ah-rest-server/src/handlers/sessions.rs`; `crates/ah-rest-server/src/models.rs` (`InternalSession::extras_request`)
+  :END:
+
+* Observed
+
+  A task's Extensions request (`CreateTaskRequest::extras`) is stored with the
+  session it creates (`InternalSession::extras_request`), and every launch of
+  that session builds its Extensions from it: the first launch, a relaunch after
+  a park, and a relaunch after a server restart.
+
+  A session made from another one, a continuation, branch or fork
+  (`handlers/session_continuation.rs`, `handlers/sessions.rs`), is created with
+  `extras_request: None`. It therefore launches with no Extension, although its
+  parent ran with them, and nothing reports the difference. The same held before
+  the request was stored with the session (it lived in an in-process registry
+  keyed by the parent's id only), so this is not a regression, but it is now the
+  one launch path that drops a session's Extensions silently.
+
+  A continuation of a session that ran under a tool allow-list is refused
+  outright (`a_continuation_of_an_allow_listed_session_is_refused`), so a
+  session bounded by `allowedTools` cannot reach this path.
+
+* Expected
+
+  A branch, fork or continuation either carries its parent's stored Extensions
+  request (and is refused, like any launch, when they cannot be delivered), or
+  is refused when its parent had Extensions, with a reason that names them.
+  `specs/REST-Service/API.md` ("MCP tools on the list come from the task's
+  Extensions") states the current behaviour and links this issue.
+
+* Test to add with the fix
+
+  A session created with an Extension, then branched (and forked, and
+  continued): the child's launch inputs carry the Extension's MCP servers as
+  `--mcp-config`, or the child is refused with a reason naming the Extension;
+  never a launch without them.

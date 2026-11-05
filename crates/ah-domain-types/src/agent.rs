@@ -451,10 +451,9 @@ impl AgentSoftware {
     /// `ah agent start --agent <agent>`. Internal agent types (mock, acp, cloud-*)
     /// do not have launchers.
     pub fn has_direct_launcher(&self) -> bool {
-        // Muse joins this list with its `ah muse` launcher (Muse campaign M4):
-        // the task executor and the REST server launch a direct-launcher
-        // agent as `ah <cli_arg>`, so listing it before the subcommand exists
-        // would turn every Muse task into an unknown-command failure.
+        // The task executor and the REST server launch a direct-launcher
+        // agent as `ah <cli_arg>`, so an agent belongs here only once that
+        // subcommand exists (Muse joined with `ah muse`, Muse campaign M4).
         matches!(
             self,
             AgentSoftware::Codex
@@ -463,6 +462,7 @@ impl AgentSoftware {
                 | AgentSoftware::Gemini
                 | AgentSoftware::Goose
                 | AgentSoftware::Grok
+                | AgentSoftware::Muse
                 | AgentSoftware::Amp
                 | AgentSoftware::CursorCli
                 | AgentSoftware::Cursor
@@ -471,6 +471,20 @@ impl AgentSoftware {
                 | AgentSoftware::AntiGravity
                 | AgentSoftware::Antigravity
         )
+    }
+
+    /// Whether this agent's launcher maps a per-task tool allow-list
+    /// (`CreateTaskRequest::allowedTools`, `ah agent start --allowed-tools`)
+    /// onto the agent CLI's own allow-list and stops bypassing its permission
+    /// prompts (`specs/REST-Service/API.md` § "Per-task tool allow-list").
+    ///
+    /// An agent belongs here only once its launcher enforces the list. Every
+    /// other agent REFUSES a launch that carries one, at task creation and in
+    /// `ah agent start`: running it with its full tool set while the caller
+    /// believed it bounded would be the silent widening the field exists to
+    /// prevent.
+    pub fn supports_tool_allow_list(&self) -> bool {
+        matches!(self, AgentSoftware::Claude)
     }
 
     /// Check if this agent has native ACP (Agent Client Protocol) support.
@@ -1813,6 +1827,47 @@ pub fn remote_proxy_provider_hosts() -> Vec<&'static str> {
     hosts.into_iter().collect()
 }
 
+/// agy's Unleash feature-flag catalog host
+/// (`specs/3rd-Party-Agents/AntiGravity.md` § Through the remote LLM proxy,
+/// "Before Cloud Code"): agy 1.4.5 reaches it (and `play.googleapis.com`, its
+/// updater and the Playwright download hosts) before its first model
+/// request, forward-only and needless to complete a turn, outside
+/// [`REMOTE_PROXY_AUTH_HOSTS`] and [`REMOTE_PROXY_IDENTITY_HOSTS`].
+///
+/// It is deliberately **not** one of [`remote_proxy_optional_ca_hosts`]: that
+/// would widen the single fleet CA's name constraints to cover it, which is
+/// the fleet-wide blast-radius increase decision Q113 rejects. A remote
+/// proxy instead signs a leaf for it under a second, narrowly-scoped CA
+/// ([`remote_proxy_second_ca_hosts`], `specs/Remote-LLM-Proxy-Trust.md`
+/// § Per-host CA selection).
+pub const REMOTE_PROXY_AGY_UNLEASH_HOST: &str = "antigravity-unleash.goog";
+
+/// The hosts a remote LLM proxy routes under a CA other than the fleet CA
+/// ([`remote_proxy_intercept_hosts`]): each is narrowly scoped to its own CA
+/// (least privilege — a leaked key signs for only that CA's own hosts), per
+/// decision Q113. Currently just [`REMOTE_PROXY_AGY_UNLEASH_HOST`].
+///
+/// Disjoint from [`remote_proxy_intercept_hosts`] by construction
+/// (`remote_proxy_intercept_hosts_and_second_ca_hosts_are_disjoint`): a host
+/// never appears in both, so a host's CA is never ambiguous.
+pub fn remote_proxy_second_ca_hosts() -> impl Iterator<Item = &'static str> {
+    [REMOTE_PROXY_AGY_UNLEASH_HOST].into_iter()
+}
+
+/// Every host a remote LLM proxy routes (admits a `CONNECT` for and
+/// intercepts), under any CA: the fleet CA's [`remote_proxy_intercept_hosts`]
+/// plus [`remote_proxy_second_ca_hosts`]. Sorted and deduplicated.
+///
+/// This is the route-table source; the two name-constraint sets (one per CA)
+/// are built from the two functions it unions, never from this one, so a
+/// leaked key of either CA still covers only its own narrower host set.
+pub fn remote_proxy_all_routed_hosts() -> Vec<&'static str> {
+    let mut hosts: std::collections::BTreeSet<&'static str> =
+        remote_proxy_intercept_hosts().into_iter().collect();
+    hosts.extend(remote_proxy_second_ca_hosts());
+    hosts.into_iter().collect()
+}
+
 /// Software and version combination for an agent
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -3043,6 +3098,47 @@ mod tests {
         );
     }
 
+    /// Decision Q113: agy's Unleash host is routed under a second, narrowly
+    /// scoped CA, not folded into the fleet CA's own permitted set, and the
+    /// two host sets never overlap (so a host's CA is never ambiguous).
+    #[test]
+    fn remote_proxy_intercept_hosts_and_second_ca_hosts_are_disjoint() {
+        let fleet = super::remote_proxy_intercept_hosts();
+        let second: Vec<&str> = super::remote_proxy_second_ca_hosts().collect();
+        assert_eq!(
+            second,
+            vec![super::REMOTE_PROXY_AGY_UNLEASH_HOST],
+            "the second-CA host set is exactly agy's Unleash host"
+        );
+        assert_eq!(
+            super::REMOTE_PROXY_AGY_UNLEASH_HOST,
+            "antigravity-unleash.goog"
+        );
+        for host in &second {
+            assert!(
+                !fleet.contains(host),
+                "{host} must not also be a fleet-CA (intercepted) host"
+            );
+            assert!(
+                !super::remote_proxy_optional_ca_hosts().any(|h| h == *host),
+                "{host} must not be an optional fleet-CA host either"
+            );
+        }
+
+        let all = super::remote_proxy_all_routed_hosts();
+        let mut expected: Vec<&str> = fleet.iter().copied().chain(second.iter().copied()).collect();
+        expected.sort_unstable();
+        expected.dedup();
+        assert_eq!(all, expected);
+        for host in &second {
+            assert!(all.contains(host), "{host} is routed");
+        }
+        let mut sorted = all.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(all, sorted, "result must be sorted and deduplicated");
+    }
+
     /// Decision Q32: Google's OAuth and API hosts reach the proxy only for a
     /// session whose placeholder needs them; every other session's processes
     /// keep reaching them directly with the device's own credentials.
@@ -3540,11 +3636,11 @@ mod tests {
         assert_eq!(muse.to_acp_command_string(), "muse");
 
         // No ACP endpoint; resume by session id; no session writer/watcher,
-        // hooks or credential flow yet (M5, M7, M10); `ah muse` is M4.
+        // hooks or credential flow yet (M5, M7, M10); `ah muse` exists (M4).
         assert!(!muse.supports_acp());
         assert!(!AgentSoftware::acp_capable_variants().contains(&muse));
         assert!(muse.supports_resume());
-        assert!(!muse.has_direct_launcher());
+        assert!(muse.has_direct_launcher());
         assert!(!muse.supports_credentials());
         assert!(!AgentSoftware::credential_capable_variants().contains(&muse));
         assert!(!muse.has_session_writer());

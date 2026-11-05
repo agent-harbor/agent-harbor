@@ -22,7 +22,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use ah_connectivity::control_messages::{ControlMessage, IssueRecordingUploadToken};
+use ah_connectivity::control_messages::{
+    ControlMessage, IssueRecordingUploadToken, IssueSessionImportToken, RecordingUploadTokenIssued,
+};
 use ah_rest_client::{AuthMethod, CredentialRenewal};
 use tokio::sync::{Mutex, RwLock};
 use tracing::{debug, warn};
@@ -162,13 +164,28 @@ async fn request_token(
     conn: &quinn::Connection,
     session_id: &str,
 ) -> Result<Result<String, String>, String> {
-    let (mut send, mut recv) =
-        conn.open_bi().await.map_err(|err| format!("open a token stream: {err}"))?;
     let message = ControlMessage::IssueRecordingUploadToken(IssueRecordingUploadToken {
         session_id: session_id.to_string(),
     });
+    Ok(exchange_token_request(conn, &message)
+        .await?
+        .map(|issued| issued.token)
+        .map_err(|code| {
+            format!("the hub refused a recording-upload token for session {session_id} ({code})")
+        }))
+}
+
+/// Send one token request (`message`) on a fresh bidirectional stream of
+/// `conn` and read the gateway's answer: the issued token, or the refusal's
+/// code. The outer `Err` is a transport failure.
+async fn exchange_token_request(
+    conn: &quinn::Connection,
+    message: &ControlMessage,
+) -> Result<Result<RecordingUploadTokenIssued, String>, String> {
+    let (mut send, mut recv) =
+        conn.open_bi().await.map_err(|err| format!("open a token stream: {err}"))?;
     let encoded =
-        serde_json::to_vec(&message).map_err(|err| format!("encode the token request: {err}"))?;
+        serde_json::to_vec(message).map_err(|err| format!("encode the token request: {err}"))?;
     send.write_all(&encoded)
         .await
         .map_err(|err| format!("send the token request: {err}"))?;
@@ -180,14 +197,60 @@ async fn request_token(
     match serde_json::from_slice::<ControlMessage>(&answer)
         .map_err(|err| format!("decode the token answer: {err}"))?
     {
-        ControlMessage::RecordingUploadTokenIssued(issued) => Ok(Ok(issued.token)),
-        ControlMessage::RecordingUploadTokenRefused(refused) => Ok(Err(format!(
-            "the hub refused a recording-upload token for session {session_id} ({})",
-            refused.code
-        ))),
+        ControlMessage::RecordingUploadTokenIssued(issued) => Ok(Ok(issued)),
+        ControlMessage::RecordingUploadTokenRefused(refused) => Ok(Err(refused.code)),
         other => Err(format!(
             "unexpected answer {:?}",
             std::mem::discriminant(&other)
         )),
     }
+}
+
+/// Ask the hub, over the enrollment's live connection `live`, for a
+/// recording-upload token with the `session_import` scope
+/// ([`IssueSessionImportToken`], Fleet-Session-Archive.md §3
+/// "Authentication"), which `ah session import --upload` obtains through the
+/// enrollment daemon's `import-token` control request.
+///
+/// A transport failure (or no live connection yet) is tried
+/// [`TOKEN_REQUEST_ATTEMPTS`] times; the gateway's refusal is final.
+///
+/// # Errors
+///
+/// The refusal, or the last transport failure, as a message.
+pub async fn request_session_import_token(
+    live: &RwLock<Option<LiveConnection>>,
+) -> Result<RecordingUploadTokenIssued, String> {
+    let message = ControlMessage::IssueSessionImportToken(IssueSessionImportToken::default());
+    let mut last_failure = String::new();
+    for attempt in 1..=TOKEN_REQUEST_ATTEMPTS {
+        let conn = live.read().await.as_ref().map(|live| live.conn.clone());
+        match conn {
+            None => last_failure = "this executor has no live connection to its hub".to_string(),
+            Some(conn) => {
+                match tokio::time::timeout(
+                    TOKEN_REQUEST_TIMEOUT,
+                    exchange_token_request(&conn, &message),
+                )
+                .await
+                {
+                    Ok(Ok(Ok(issued))) => return Ok(issued),
+                    Ok(Ok(Err(code))) => {
+                        return Err(format!("the hub refused a session-import token ({code})"));
+                    }
+                    Ok(Err(transport)) => last_failure = transport,
+                    Err(_) => {
+                        last_failure =
+                            format!("no answer within {}s", TOKEN_REQUEST_TIMEOUT.as_secs());
+                    }
+                }
+            }
+        }
+        if attempt < TOKEN_REQUEST_ATTEMPTS {
+            tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
+        }
+    }
+    Err(format!(
+        "could not obtain a session-import token: {last_failure}"
+    ))
 }

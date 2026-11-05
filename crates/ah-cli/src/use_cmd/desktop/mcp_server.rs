@@ -148,36 +148,29 @@ impl McpServerArgs {
                 }
             };
 
-        // Computer-Use M3.c: when an isolated executor session is selected the
-        // request is *executed*, through the same `provider` functions the CLI
-        // verbs call — which is what makes the CLI and MCP payloads identical by
-        // construction rather than by hand. Without such a route the server
-        // keeps its describe-only behaviour (the Appium executor integration for
-        // current-user mode is tracked separately). See `super::mcp_exec`.
-        let result_text = match super::mcp_exec::execute_tool(
-            &desktop_request,
-            self.session.as_deref(),
-            &self.endpoint,
-        )
-        .await
-        {
-            Ok(Some(value)) => {
-                serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string())
-            }
-            Ok(None) => {
-                serde_json::to_string_pretty(&desktop_request).unwrap_or_else(|_| "{}".to_string())
-            }
-            // A failed automation call must surface as a JSON-RPC error. Falling
-            // back to a description here would hand the client a plausible
-            // looking success for something that never ran.
-            Err(e) => {
-                return json_rpc_error(
-                    request.id.clone(),
-                    -32603,
-                    &format!("{tool_name} failed: {e:#}"),
-                );
-            }
-        };
+        // Without a route the server describes the request. With an isolated
+        // executor route selected it never performs a desktop verb itself: the
+        // verb is refused by name with `route-through-daemon-required`, because
+        // the daemon holds the grant (GA7, D7). Remote-view verbs run here as
+        // before. See `super::mcp_exec`.
+        let result_text =
+            match super::mcp_exec::execute_tool(&desktop_request, self.session.as_deref()).await {
+                Ok(Some(value)) => {
+                    serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string())
+                }
+                Ok(None) => serde_json::to_string_pretty(&desktop_request)
+                    .unwrap_or_else(|_| "{}".to_string()),
+                // A failed automation call must surface as a JSON-RPC error. Falling
+                // back to a description here would hand the client a plausible
+                // looking success for something that never ran.
+                Err(e) => {
+                    return json_rpc_error(
+                        request.id.clone(),
+                        -32603,
+                        &format!("{tool_name} failed: {e:#}"),
+                    );
+                }
+            };
 
         serde_json::json!({
             "jsonrpc": "2.0",

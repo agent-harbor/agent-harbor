@@ -1,7 +1,8 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Detached child-process spawn primitive (Unix `setsid()` + null stdio).
+//! Detached child-process spawn primitive (Unix `setsid()` + null stdio), and
+//! the [`DetachedChild`] handle that reaps the child when it is dropped.
 
 use std::ffi::{OsStr, OsString};
 
@@ -58,30 +59,95 @@ fn append_to(path: &std::path::Path) -> Result<std::process::Stdio> {
     Ok(std::process::Stdio::from(file))
 }
 
+/// A detached child process: the handle [`spawn_detached`] and
+/// [`spawn_detached_with_output`] return.
+///
+/// `setsid()` detaches the child from the launcher's session, terminal and
+/// process group, but not from the launcher itself: it stays the launcher's
+/// child until the launcher exits, and on Unix a child that exits stays a
+/// zombie until its parent waits for it. `std::process::Child` never waits on
+/// drop, so a launcher that dropped the handle kept every daemon it ever
+/// started as a zombie — one per failed start-up attempt, and one per healthy
+/// daemon that exited later — for as long as it ran. A recorder retrying
+/// against a daemon that could not start piled up tens of thousands of them
+/// (`specs/Auto-Daemonization.md` § "Reaping the spawned daemon").
+///
+/// It is the shared [`ah_proc_contain::ReapOnDrop`], so reaping is the
+/// default: dropping it hands a child that has not been reaped yet to a
+/// dedicated thread that waits for it. Dropping it therefore neither kills the
+/// child nor blocks the caller, and the child's life stays independent of the
+/// launcher's: the thread only waits, and it dies with the launcher, whose exit
+/// re-parents the child as before.
+///
+/// It dereferences to the [`std::process::Child`], so a caller that wants the
+/// exit status itself (`try_wait`, `wait`) or the handle
+/// ([`ah_ipc::ReadinessWaiter::watch_child`]) uses it as before; a child it has
+/// already reaped is not handed to the thread. Once the handle is dropped the
+/// thread owns the pid: a raw `waitpid` on it elsewhere in the process races
+/// the thread and may find it already reaped (`ECHILD`).
+///
+/// A double fork, which would make the daemon a child of `init` instead, was
+/// not taken: it would hand back the pid of the intermediate process rather
+/// than the daemon's, and a detached `ah review` needs the real child to tell a
+/// run that died at start-up from one that is running.
+pub type DetachedChild = ah_proc_contain::ReapOnDrop;
+
 /// Spawn a detached child with the daemon stdio convention.
 ///
 /// Thin wrapper over [`spawn_detached_with_output`]; see [`DetachedOutput`].
 pub fn spawn_detached(
     args: Vec<OsString>,
     env: Vec<(OsString, OsString)>,
-) -> Result<std::process::Child> {
+) -> Result<DetachedChild> {
     spawn_detached_with_output(args, env, DetachedOutput::DaemonLogFile)
 }
 
-/// Spawn the detached child and hand back its [`std::process::Child`].
+/// Spawn the detached child and hand back its [`DetachedChild`].
 ///
 /// The handle is returned rather than dropped so the caller can arm
 /// [`ah_ipc::ReadinessWaiter::watch_child`] with it: on Windows that process
 /// handle is the only way a child that dies before signalling readiness can be
 /// observed as an event instead of as an elapsed timeout. Callers that do not
-/// need it may drop it immediately — the child is already detached, so dropping
-/// the handle neither kills nor waits for it.
-#[cfg(unix)]
+/// need it may drop it immediately: dropping it neither kills the child nor
+/// waits for it on the caller's thread, and on Unix it hands the child to a
+/// reaper thread so that it does not stay a zombie once it exits (see
+/// [`DetachedChild`]).
+#[cfg(any(unix, windows))]
 pub fn spawn_detached_with_output(
     args: Vec<OsString>,
     env: Vec<(OsString, OsString)>,
     output: DetachedOutput,
-) -> Result<std::process::Child> {
+) -> Result<DetachedChild> {
+    spawn_detached_inner(args, env, output, InheritEnv::Yes)
+}
+
+/// [`spawn_detached`] with exactly `env` as the child's environment (still
+/// without the recorder-scoped variables), inheriting nothing from this
+/// process. For a spawn whose inherited environment belongs to another build
+/// (`crate::current_build::CurrentBuild::daemon_spawn`).
+#[cfg(any(unix, windows))]
+pub fn spawn_detached_exact_env(
+    args: Vec<OsString>,
+    env: Vec<(OsString, OsString)>,
+) -> Result<DetachedChild> {
+    spawn_detached_inner(args, env, DetachedOutput::DaemonLogFile, InheritEnv::No)
+}
+
+/// Whether a detached child starts from this process's environment.
+#[cfg(any(unix, windows))]
+#[derive(Clone, Copy)]
+enum InheritEnv {
+    Yes,
+    No,
+}
+
+#[cfg(unix)]
+fn spawn_detached_inner(
+    args: Vec<OsString>,
+    env: Vec<(OsString, OsString)>,
+    output: DetachedOutput,
+    inherit: InheritEnv,
+) -> Result<DetachedChild> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
@@ -94,7 +160,7 @@ pub fn spawn_detached_with_output(
     for arg in iter {
         cmd.arg(arg);
     }
-    configure_detached_daemon_env(&mut cmd, env);
+    configure_detached_daemon_env(&mut cmd, env, inherit);
     cmd.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
 
     unsafe {
@@ -104,16 +170,18 @@ pub fn spawn_detached_with_output(
         });
     }
 
-    cmd.spawn().context("spawning detached daemon child")
+    cmd.spawn().map(DetachedChild::new).context("spawning detached daemon child")
 }
 
-/// See the Unix variant for why the [`std::process::Child`] is returned.
+/// See the Unix variant for why the [`DetachedChild`] is returned. Windows has
+/// no zombie state, so dropping it only closes the process handle.
 #[cfg(windows)]
-pub fn spawn_detached_with_output(
+fn spawn_detached_inner(
     args: Vec<OsString>,
     env: Vec<(OsString, OsString)>,
     output: DetachedOutput,
-) -> Result<std::process::Child> {
+    inherit: InheritEnv,
+) -> Result<DetachedChild> {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
 
@@ -136,7 +204,7 @@ pub fn spawn_detached_with_output(
     for arg in iter {
         cmd.arg(arg);
     }
-    configure_detached_daemon_env(&mut cmd, env);
+    configure_detached_daemon_env(&mut cmd, env, inherit);
     cmd.stdin(Stdio::null())
         .stdout(stdout)
         .stderr(stderr)
@@ -160,7 +228,9 @@ pub fn spawn_detached_with_output(
     // Clearing the inherit flag for the duration of the spawn is the narrow
     // fix. It is restored immediately afterwards so later children of this
     // process (agent CLIs, node loop scripts) still inherit the console.
-    with_std_handles_uninheritable(|| cmd.spawn()).context("spawning detached daemon child")
+    with_std_handles_uninheritable(|| cmd.spawn())
+        .map(DetachedChild::new)
+        .context("spawning detached daemon child")
 }
 
 /// Serializes the clear/spawn/restore window below.
@@ -233,7 +303,15 @@ pub fn spawn_detached_with_output(
     _args: Vec<OsString>,
     _env: Vec<(OsString, OsString)>,
     _output: DetachedOutput,
-) -> Result<std::process::Child> {
+) -> Result<DetachedChild> {
+    anyhow::bail!("ah-daemon spawn_detached is not supported on this platform")
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn spawn_detached_exact_env(
+    _args: Vec<OsString>,
+    _env: Vec<(OsString, OsString)>,
+) -> Result<DetachedChild> {
     anyhow::bail!("ah-daemon spawn_detached is not supported on this platform")
 }
 
@@ -269,9 +347,17 @@ fn stderr_for_log_file(args: &[OsString]) -> Result<std::process::Stdio> {
 }
 
 #[cfg(any(unix, windows))]
-fn configure_detached_daemon_env(cmd: &mut std::process::Command, env: Vec<(OsString, OsString)>) {
+fn configure_detached_daemon_env(
+    cmd: &mut std::process::Command,
+    env: Vec<(OsString, OsString)>,
+    inherit: InheritEnv,
+) {
     cmd.env_clear();
-    cmd.envs(sanitized_detached_daemon_env(std::env::vars_os(), env));
+    let inherited: Vec<(OsString, OsString)> = match inherit {
+        InheritEnv::Yes => std::env::vars_os().collect(),
+        InheritEnv::No => Vec::new(),
+    };
+    cmd.envs(sanitized_detached_daemon_env(inherited, env));
 }
 
 #[cfg(any(unix, windows))]
@@ -294,6 +380,11 @@ fn is_recorder_scoped_env_key(key: &OsStr) -> bool {
         || matches!(
             key.as_ref(),
             "AH_RECORDER_IPC_SOCKET"
+                // The daemon is outside every session: the sessions it
+                // launches advertise their own spawn route.
+                | "AH_DAEMON_SPAWN_SOCKET"
+                | "AH_DAEMON_SPAWN_OWNER_PID"
+                | "AH_DAEMON_SPAWN_PID_FILE"
                 | "LD_PRELOAD"
                 | "DYLD_INSERT_LIBRARIES"
                 | "STACKABLE_HOOKS_LOG"
@@ -333,6 +424,27 @@ mod tests {
         let dangling: Vec<OsString> =
             ["ah", "server", "--log-file"].iter().map(OsString::from).collect();
         assert_eq!(daemon_log_file_from_args(&dangling), None);
+    }
+
+    /// The test-suite identity reaches the daemon: it is what binds a daemon a
+    /// test auto-starts to the test run (`ah_cli::daemon::test_run_binding`,
+    /// `specs/Auto-Daemonization.md` § "Test-run binding"), and what the
+    /// suite's guard finds it by (`scripts/check-test-daemons.sh`).
+    #[test]
+    fn detached_daemon_spawn_keeps_the_test_suite_identity() {
+        let identity = [
+            os_pair("AH_TEST_SUITE_RUN_ID", "0123456789abcdef"),
+            os_pair("AH_TEST_SUITE_OWNER_PID", "4242"),
+            os_pair("AH_TEST_SUITE_OWNER_START_TIME", "987654"),
+            os_pair("AH_TEST_HARNESS", "1"),
+            os_pair("NEXTEST", "1"),
+        ];
+        let env = sanitized_detached_daemon_env(identity.clone(), [])
+            .into_iter()
+            .collect::<HashMap<_, _>>();
+        for (key, value) in identity {
+            assert_eq!(env.get(&key), Some(&value), "{key:?} must reach the daemon");
+        }
     }
 
     #[test]

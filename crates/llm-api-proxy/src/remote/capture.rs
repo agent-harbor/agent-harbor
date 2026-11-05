@@ -324,7 +324,12 @@ pub struct AccountEventLine {
     /// When.
     pub at: DateTime<Utc>,
     /// `account_selected`, `account_switched`, `waiting_for_limit_reset` or
-    /// `limit_wait_completed`.
+    /// `limit_wait_completed`; for a switched session with a credential
+    /// shim (`specs/3rd-Party-Agents/Credential-Switching-Shim.md`),
+    /// `switch_ordered` (the shim wrote the new login, the request got the
+    /// agent's retryable answer), `switch_substituted` (the request was
+    /// substituted; the reason says why), `switch_adopted` and
+    /// `switch_not_adopted`.
     pub event: String,
     /// The account the session is (now) bound to.
     pub account: String,
@@ -332,7 +337,7 @@ pub struct AccountEventLine {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_account: Option<String>,
     /// Why (a [`SelectionReason`] spelling, `rate_limit`, `auth_failure`,
-    /// `known_limited`, `within_threshold`, `no_permitted_alternate`,
+    /// `known_limited`, `within_threshold`, `no_permitted_alternate`, `named`,
     /// `resumed_same_account`).
     pub reason: String,
     /// The limit's reset, Unix ms, for a wait.
@@ -689,6 +694,17 @@ impl CaptureSessions {
             },
             sessions: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// How many sessions are open at `now`: in memory, not closed and not
+    /// expired (an expired session is swept on the next issue or bind).
+    /// Sessions only on disk (issued before a restart and not bound since)
+    /// are not counted.
+    pub fn active_count(&self, now: DateTime<Utc>) -> usize {
+        self.lock()
+            .values()
+            .filter(|session| !session.is_closed() && !session.is_expired_at(now))
+            .count()
     }
 
     /// The live sessions at `now` of every agent, per session agent and

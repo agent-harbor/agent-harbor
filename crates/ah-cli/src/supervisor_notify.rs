@@ -385,8 +385,14 @@ pub fn workspace_root_for(working_dir: &Path) -> PathBuf {
 pub struct SupervisorNotifyScope {
     /// Upstream fixed by the launcher, never accepted from the sandbox peer.
     pub remote_server: Option<String>,
-    /// The session whose queue receives the events.
+    /// The session whose queue receives the events: the notification
+    /// recipient (`AH_NOTIFY_SESSION_ID`).
     pub recipient_session: String,
+    /// The launch's direct parent (`AH_PARENT_SESSION_ID`): the only session a
+    /// parent message through this endpoint can be addressed to. `None` when
+    /// the launch recorded no parent of its own, in which case messages go to
+    /// [`Self::recipient_session`].
+    pub parent_session: Option<String>,
     /// The database holding that queue — the supervisor's, resolved by the
     /// component whose view of it was still the supervisor's.
     pub database: PathBuf,

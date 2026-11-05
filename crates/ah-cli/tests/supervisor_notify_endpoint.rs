@@ -110,6 +110,7 @@ impl Bound {
         let endpoint = SupervisorNotifyEndpoint::bind(SupervisorNotifyScope {
             remote_server,
             recipient_session: SUPERVISOR.to_string(),
+            parent_session: None,
             database,
             org_id: ORG.to_string(),
             confirming_session: SUB_SESSION.to_string(),
@@ -679,7 +680,7 @@ async fn r5_parent_message_cli_uses_the_carried_socket_and_fixed_upstream() {
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_ah"))
         .env("AH_HOME", bound._root.path().join("ah-home"))
         .env("AH_SESSION_ID", SUB_SESSION)
-        .env("AH_SUPERVISOR_SESSION_ID", SUPERVISOR)
+        .env("AH_PARENT_SESSION_ID", SUPERVISOR)
         .env("AH_SUPERVISOR_NOTIFY_SOCKET", bound.socket())
         .env("AH_REMOTE_SERVER", "http://127.0.0.1:9")
         .args([

@@ -26,6 +26,7 @@ import type {
   AccountLimitWindow,
   AccountLimits,
   AccountLimitsEvent,
+  AccountLimitsView,
 } from '@agent-harbor/rest-client';
 
 import {
@@ -644,5 +645,131 @@ test.describe('account limits stream: stopping', () => {
     (pending as unknown as () => void)();
     await new Promise(resolve => setTimeout(resolve, 50));
     expect(fetches).toBe(1);
+  });
+});
+
+// AL41: the stream relays the hub's fleet view; a switch between it and the
+// daemon's local copy is followed by a snapshot of the other origin.
+test.describe('account limits notifications: the hub view (AL41)', () => {
+  const HUB: AccountLimitsView = { origin: 'hub', hub: 'al41-hub', as_of_ms: 1_000_000 };
+  const FALLBACK: AccountLimitsView = {
+    origin: 'local_fallback',
+    hub: 'al41-hub',
+    as_of_ms: 900_000,
+    hub_unreachable_since_ms: 950_000,
+    reason: 'unreachable',
+    scope: 'fleet',
+  };
+  const viewed = (view: AccountLimitsView, ...accounts: AccountLimits[]): AccountLimitsEvent => ({
+    type: 'snapshot',
+    data: { now_ms: 1_000_000, accounts, view },
+  });
+  const viewEvent = (view: AccountLimitsView): AccountLimitsEvent => ({ type: 'view', data: view });
+
+  test('the snapshot after a view change is a baseline, both ways', () => {
+    const { n } = notifier();
+    n.handle(viewed(HUB, account(PINNED, LIMITED, [window('weekly', 50)])), ON);
+    // The hub is lost: the local copy says available and 95 %, the hub said
+    // limited and 50 %. Not a change of the account.
+    expect(n.handle(viewEvent(FALLBACK), ON)).toEqual([]);
+    expect(
+      n.handle(viewed(FALLBACK, account(PINNED, AVAILABLE, [window('weekly', 95)])), ON),
+    ).toEqual([]);
+    // And back to the hub, which still says limited and 50 %.
+    expect(n.handle(viewEvent(HUB), ON)).toEqual([]);
+    expect(n.handle(viewed(HUB, account(PINNED, LIMITED, [window('weekly', 50)])), ON)).toEqual([]);
+    // The positive control: a change within one origin still notifies.
+    expect(
+      n.handle(windowUpdated(PINNED, AVAILABLE, window('weekly', 92)), ON).map(item => item.kind),
+    ).toEqual(['available', 'crossed']);
+  });
+
+  test("a snapshot of another origin is a baseline without a view event, and the same origin's is not", () => {
+    const { n } = notifier();
+    n.handle(viewed(HUB, account(PINNED, LIMITED, [])), ON);
+    expect(n.handle(viewed(FALLBACK, account(PINNED, AVAILABLE, [])), ON)).toEqual([]);
+    // Same origin (the fallback stream re-sends a snapshot after local writes).
+    n.handle(viewed(FALLBACK, account(PINNED, LIMITED, [])), ON);
+    expect(
+      n.handle(viewed(FALLBACK, account(PINNED, AVAILABLE, [])), ON).map(item => item.kind),
+    ).toEqual(['available']);
+  });
+
+  test("another device's reading through the relayed stream notifies once", () => {
+    const { n } = notifier();
+    n.handle(viewed(HUB, account(PINNED, AVAILABLE, [window('rolling_5h', 60)])), ON);
+    const otherDevice = (percent: number) =>
+      windowUpdated(
+        PINNED,
+        AVAILABLE,
+        window('rolling_5h', percent, { device_id: 'al41-executor-invented' }),
+      );
+    const first = n.handle(otherDevice(91), ON);
+    expect(first.map(item => item.kind)).toEqual(['crossed']);
+    expect(JSON.stringify(first)).not.toContain('al41-executor-invented');
+    expect(n.handle(otherDevice(95), ON)).toEqual([]);
+  });
+
+  test("a reconnected stream's first snapshot is a baseline", () => {
+    const { n } = notifier();
+    n.handle(viewed(HUB, account(PINNED, LIMITED, [window('weekly', 50)])), ON);
+    n.rebaseline();
+    expect(n.handle(viewed(HUB, account(PINNED, AVAILABLE, [window('weekly', 95)])), ON)).toEqual(
+      [],
+    );
+    // Only the first: the next change is a transition again.
+    n.handle(windowUpdated(PINNED, LIMITED, window('weekly', 100)), ON);
+    expect(n.handle(credentialsUpdated(PINNED, AVAILABLE), ON).map(item => item.kind)).toEqual([
+      'available',
+    ]);
+  });
+
+  test('the feed passes view events on, and tells the notifier when a stream opens', async () => {
+    expect(toAccountLimitsEvent({ event: 'view', data: '{"origin":"hub","as_of_ms":1}' })).toEqual({
+      type: 'view',
+      data: { origin: 'hub', as_of_ms: 1 },
+    });
+    const encoder = new TextEncoder();
+    const order: string[] = [];
+    const fetchImpl = (async () => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode('event: snapshot\ndata: {"now_ms":1,"accounts":[]}\n\n'),
+          );
+          controller.close();
+        },
+      });
+      return new Response(body, { status: 200 });
+    }) as unknown as typeof fetch;
+    const refused = (async () => new Response('', { status: 503 })) as unknown as typeof fetch;
+    let retries = 0;
+    const options = {
+      setTimeoutImpl: (() => {
+        retries += 1;
+        return 1;
+      }) as unknown as typeof setTimeout,
+      clearTimeoutImpl: (() => undefined) as unknown as typeof clearTimeout,
+      logger: { warn: () => undefined },
+      onOpen: () => order.push('open'),
+    };
+    const feed = new AccountLimitsEventFeed(event => order.push(event.type), {
+      ...options,
+      fetchImpl,
+    });
+    feed.start({ url: 'http://127.0.0.1:4411/', token: 'invented-open-token' });
+    await expect.poll(() => retries).toBe(1);
+    expect(order).toEqual(['open', 'snapshot']);
+    feed.stop();
+    // A refused stream never opened.
+    const closed = new AccountLimitsEventFeed(event => order.push(event.type), {
+      ...options,
+      fetchImpl: refused,
+    });
+    order.length = 0;
+    closed.start({ url: 'http://127.0.0.1:4411/', token: 'invented-open-token' });
+    await expect.poll(() => retries).toBe(2);
+    expect(order).toEqual([]);
+    closed.stop();
   });
 });

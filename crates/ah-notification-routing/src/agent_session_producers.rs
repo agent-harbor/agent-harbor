@@ -230,11 +230,17 @@ impl TerminalOutcome {
     /// A failure is a `Warning`, not an `Error`: the thing that broke is the
     /// work the parent delegated, not the parent's own machinery, and the
     /// parent's next action is to read the report either way.
+    ///
+    /// A cancellation is `Info`, like a success: nothing broke. The session
+    /// was stopped on purpose (`ah session stop`, a cancelled run), and a
+    /// reader keying on severity must be able to tell an intended stop from
+    /// a crash — the outcome word in the summary says *which* terminal state
+    /// was reached, the severity says only whether something went wrong.
     #[must_use]
     pub fn severity(&self) -> EventSeverity {
         match self {
-            Self::Succeeded => EventSeverity::Info,
-            Self::Failed | Self::Cancelled => EventSeverity::Warning,
+            Self::Succeeded | Self::Cancelled => EventSeverity::Info,
+            Self::Failed => EventSeverity::Warning,
         }
     }
 }
@@ -2004,6 +2010,20 @@ mod tests {
                 "{running} is not terminal, so it publishes nothing",
             );
         }
+    }
+
+    /// Only a failure asks to be looked at. A deliberately stopped session
+    /// must not stream with the same severity as a crashed one, or a reader
+    /// watching `ah agent monitor` cannot tell the two apart by severity.
+    #[test]
+    fn only_a_failure_is_a_warning() {
+        assert_eq!(TerminalOutcome::Succeeded.severity(), EventSeverity::Info);
+        assert_eq!(TerminalOutcome::Failed.severity(), EventSeverity::Warning);
+        assert_eq!(
+            TerminalOutcome::Cancelled.severity(),
+            EventSeverity::Info,
+            "an intended stop is not an error",
+        );
     }
 
     #[test]

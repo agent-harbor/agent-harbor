@@ -1,4 +1,4 @@
-<!-- cspell:words XCUI Accessib Sagent undisrupted winsta avfoundation screencapture videotoolbox ddagrab gdigrab DXGI rustdesk DTLS framebuffers toolkits libei kwin atspi Odilia enigo nvaccess Xephyr unviable asid PPPC dlopen dlsym SLSCreateLoginSession SLSCopySessionList SLSReleaseSession loginwindow collab TEMPFAIL wlrctl guiassert -->
+<!-- cspell:words XCUI Accessib Sagent undisrupted winsta avfoundation screencapture videotoolbox ddagrab gdigrab DXGI rustdesk DTLS framebuffers toolkits libei kwin atspi Odilia enigo nvaccess Xephyr unviable asid PPPC dlopen dlsym SLSCreateLoginSession SLSCopySessionList SLSReleaseSession loginwindow collab TEMPFAIL wlrctl guiassert HLTH PLCS tccutil hyprctl focuswindow WINDOWID fevil fadmin ccount guiassert -->
 
 ## Computer Use Automation
 
@@ -433,18 +433,225 @@ both of which require the calling binary to hold the **Accessibility** grant
 (System Settings → Privacy & Security → Accessibility). When it is missing the
 OS does not report an error — it returns empty trees and silently discards
 input — so `ah desktop` checks the grant up front and fails with an actionable
-message. `ah desktop doctor --request-permissions` raises the system prompt.
+message. `ah health fix-accessibility` raises the system prompt (☐ proposed,
+[HLTH-AREQ2](../CLI/repo.md#hlth-areq2-the-macos-grants-can-be-requested-from-ah-health);
+today it is `ah desktop doctor --request-permissions`, which becomes a deprecated
+alias). Screen Recording is a separate grant, raised by
+`ah health fix-screen-recording`.
 
-When running from a terminal the grant attaches to the terminal application,
-not to `ah`.
+Today, when running from a terminal, the grant attaches to the terminal
+application, not to `ah`. ☐ Proposed: on macOS the daemon performs desktop
+input and capture, and the one grant is to Agent Harbor
+([DMI-AREQ1](#dmi-areq1-one-grant-to-agent-harbor-makes-ah-desktop-work-from-anywhere)).
 
 AX roles and actions are translated into the AT-SPI vocabulary used throughout
 this document (`AXButton` → `push button`, `AXPress` → `click`), so scripts and
 assertions are portable across platforms.
 
+##### Inside a terminal multiplexer (tmux, screen, zellij) `(proposed)`
+
+🚧 Operator's finding of 2026-11-02, unverified (no Apple source found; the
+general responsible-process model it rests on is relied on in
+`crates/ah-cli/src/use_cmd/desktop/macos_isolated.rs:95-105`): inside `tmux`, the
+terminal application's grant does **not** reach `ah`, because TCC attributes the
+access to the tmux server, which is reparented to `launchd`. Granting iTerm or
+the tmux binary is therefore not the remedy. The remedy is that the `ah` process
+never performs desktop input at all:
+[Daemon-mediated desktop input](#daemon-mediated-desktop-input-dmi-areq1-statusproposed).
+
+### Daemon-mediated desktop input (DMI-AREQ1) `[status:proposed]`
+
+Stated by the operator on 2026-11-02 and captured here as proposed; it becomes
+authoritative only when the developer confirms it
+([Spec-Driven-Development](../../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design)).
+Nothing below is implemented.
+
+#### DMI-AREQ1: One grant to Agent Harbor makes `ah desktop` work from anywhere
+
+☐ Proposed. On macOS the desktop input and accessibility verbs (`click`, `type`,
+`key`, `scroll`, `drag`, `action`, `focus`, `tree`, `find`, `element`, `windows`)
+and the capture verbs (`screenshot`, `record`, `ocr`) are performed by the
+auto-daemonized Agent Harbor daemon, not by the `ah` process that was typed.
+Observed: after the user grants Accessibility and Screen Recording **once** to
+Agent Harbor (System Settings lists "Agent Harbor", not a terminal, not `tmux`),
+`ah desktop click`, `type` and `tree` succeed from a Terminal window, from iTerm,
+from inside `tmux` or `screen`, over `ssh` into the user's session (subject to
+the per-session consent below), and from a script, with no further grant, and
+`ah health` reports the grants as present. Why: the OS attributes a grant to the
+process's responsible application. An `ah` inside tmux is attributed to the tmux
+server, so a grant to the terminal or to tmux does not help and a grant to either
+is unstable or impossible; the long-lived daemon has one stable identity.
+
+#### Current behavior (investigated 2026-11-02)
+
+| #   | Fact                                                                                                                                                                                                                                                                                                                      | Where                                                                                                    |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| M1  | The native macOS verbs run in the `ah` process itself: `AXIsProcessTrustedWithOptions`, `AXUIElement*` and `CGEventPost` are called from `macos_substrate.rs` in the caller's process.                                                                                                                                    | `crates/ah-cli/src/use_cmd/desktop/macos_substrate.rs:97-135,178-186`                                    |
+| M2  | The grant check is for the calling process, and the failure text tells the user to grant "the terminal application (or `ah` itself)".                                                                                                                                                                                     | `macos_substrate.rs:192-206`; `Computer-Use.md` macOS specifics                                          |
+| M3  | A daemon-side path exists only for the managed executor image: each verb is dispatched as a per-invocation LaunchAgent whose program is the signed `dev.agentharbor.ah` bundle executable, because "a launchd job is its own responsible process"; it is not a standing daemon service.                                   | `use_cmd/desktop/macos_isolated.rs:95-110`, `:1020`; `provider.rs:300-305`                               |
+| M4  | The `ah` CLI already auto-starts a per-user daemon, detached (`spawn_detached` of `current_exe`) and reachable on a control socket; its requests are the `ControlRequest` enum (`LaunchTask`, `SendPrompt`, `MintSessionCapability`, ...), with no desktop request.                                                       | `crates/ah-server/src/client.rs:170,246,312`; `crates/ah-core/src/control_plane_wire.rs:646-668`         |
+| M5  | The control socket attests its peer: sandboxed peers are refused for credentials; on macOS the peer must be signed like the daemon; Windows cannot attest a pipe peer. A per-session capability (`MintSessionCapability`) already lets a session's wrapper write limits without being an unsandboxed Agent Harbor binary. | `crates/ah-server/src/rpc/server.rs:575-640`, `:640-680`; `crates/ah-server/src/rpc/client.rs:1209-1222` |
+| M6  | Long-lived desktop sessions exist for Linux (`ah desktop session new/list/info/kill`, `SessionSupervisor`, an internal session host process); there is no macOS daemon-held session.                                                                                                                                      | `use_cmd/desktop/session.rs:49-100,182`; `use_cmd/desktop/session_supervisor.rs:1-60`                    |
+| M7  | The daemon that `ensure_daemon_running` cold-starts is a detached child of whoever ran `ah`. Whether TCC treats such a child of a tmux-hosted `ah` as its own responsible process is **unverified**; if it inherits tmux's responsibility the daemon would suffer the same problem.                                       | `client.rs:246`; `Auto-Daemonization.md` (no statement)                                                  |
+| M8  | A per-user autostart exists (`autostart` mode: a login registration in the user's own login items) and Tier 1 is a signed login-item bundle with its own identity (`com.agentharbor.AgentHarbor.BackgroundProcess`).                                                                                                      | `crates/ah-cli/src/daemon/modes.rs:1-30`; `Auto-Daemonization.md:1324-1334`                              |
+
+#### Design
+
+Serves: DMI-AREQ1.
+
+**Architecture.** The `ah desktop` verbs listed above become a thin client on
+macOS: parse arguments, ensure the daemon is running (the usual auto-start),
+send one desktop request over the control socket, print the daemon's
+`DesktopResult` in the existing output formats (the `--json` shapes of
+[desktop.md § JSON results](../CLI/desktop.md#json-results) do not change). The
+**daemon owns the TCC-attributed process** and a `DesktopBackend`:
+
+```rust
+trait DesktopBackend: Send + Sync {            // in the daemon; the fake lives here too
+    fn grants(&self) -> GrantSnapshot;          // accessibility, screen-recording, holder identity
+    fn request_grant(&self, g: Grant) -> RequestOutcome;
+    fn act(&self, req: DesktopRequest, ctx: &DesktopCallContext) -> Result<DesktopResult, DesktopError>;
+}
+```
+
+`NativeMacBackend` is today's `macos_substrate.rs` / `macos_capture.rs` code,
+moved behind the trait and called only inside the daemon; `GuiAssertBackend`
+(GA5b) is the same trait over the signed GuiAssert helper; `FakeBackend`
+(always built, selected by the daemon's test configuration only) records calls
+and returns scripted results. The wire is new `ControlRequest::Desktop(..)` and
+`ControlRequest::DesktopGrants(..)` variants in `control_plane_wire.rs` carrying
+the existing verb arguments (`sessionId`, element path, coordinates, text, key),
+answered by `DesktopResult`/`DesktopError` with stable codes
+(`grant-missing{grant}`, `daemon-not-eligible`, `not-authorized`,
+`rate-limited`, `kill-switch`, `backend-unavailable`).
+
+**Which process holds the grant (decision D6).** The process that calls AX,
+`CGEvent` and the capture APIs must be one with a stable identity that the OS
+does not attribute to the caller's terminal. Recommended: the daemon, started by
+**launchd** from the signed Agent Harbor bundle (the identity the managed image
+already pre-grants, `dev.agentharbor.ah`, `macos_isolated.rs:95-110`), not
+cold-started as a detached child of the CLI. On macOS the `ensure_daemon_running`
+path for a daemon that will serve desktop requests therefore starts it through
+launchd (the autostart registration, M8) so that it is its own responsible
+process; a daemon that was started as a child of a CLI in tmux reports
+`daemon-not-eligible` for desktop requests and `ah health` names the one-step
+remedy (restart through launchd, `fix-daemon`). 🚧 M7 is the unverified point
+the first NEEDS-LIVE run settles; the alternatives if it fails are a separate
+launchd-registered desktop helper process of the same bundle that the daemon
+talks to, or disclaiming responsibility at spawn.
+
+**Authorization of a desktop request** (the daemon holds a standing OS grant, so
+this is the security boundary):
+
+1. Same user only: the control socket is owner-only, as today; a peer with
+   another uid is refused. Windows keeps the owner-only pipe as the boundary.
+2. An **attested Agent Harbor client** (`ah` signed like the daemon, or the app,
+   M5) may send desktop requests for an interactive session the user started.
+3. A **sandboxed or agent-launched caller** (the usual case of an agent driving
+   the desktop) needs a **per-session desktop capability**, minted at launch for
+   a GUI-class session whose launch policy allows desktop control, exactly as
+   `MintSessionCapability` mints the limit-ingest capability: bound to the
+   session id, the verbs allowed (`read` only, or `input`), the target
+   applications, and an expiry. A sandboxed caller without it gets
+   `not-authorized`; a capability is never accepted for another session.
+4. **Per-session consent:** the first input request of a session that has not
+   been approved shows a native confirmation (Agent Harbor's own, not
+   scriptable), naming the session, the agent and the applications; the choice
+   is remembered for the session only. `ah desktop` run by the user at a
+   terminal in an attested client needs no extra dialog (the user is the
+   operator).
+5. **Audit:** every request is logged (session, caller, verb, target
+   application; the text typed is recorded as its length, never the text; no
+   screenshots in the log). **Rate limit:** a per-session token bucket (default
+   20 input events per second, burst 50). **Kill switch:** `ah desktop stop-all`,
+   a tray item and a global shortcut revoke every capability and refuse new
+   requests until the user re-enables; password and secure fields stay excluded
+   as in the Screen Activity Archive's exclusions. **Visible indicator:** while
+   any desktop session is active the tray shows the automation state (the Tier-1
+   icon takes an "automating" badge) and a request that moves the pointer or
+   types raises a throttled notification on the first event after 30 s idle.
+
+**Lifecycle.** A desktop request to a stopped daemon starts it (auto-start; on
+macOS through launchd as above), waits for readiness, then retries once. The
+grant belongs to the code identity, so the identity must survive upgrades: the
+daemon binary that serves desktop requests lives in the signed app bundle at a
+stable path (`/Applications/Agent Harbor.app/...`), signed with the same
+Developer ID and bundle id on every release, with the hardened runtime and the
+entitlements of `electron-app/build-resources/entitlements.mac.plist`;
+a Nix store path or an ad-hoc signature changes with each build and drops the
+grant, so such builds are development-only and `ah health` says so (grants given
+to them do not carry over). The hot-upgrade hand-over
+([Daemon-Hot-Upgrades.md](../Daemon-Hot-Upgrades.md)) starts the successor from
+the same bundle path, so TCC sees the same identity; the old daemon drains
+desktop requests (finishing in-flight events, refusing new ones with a retry
+hint) before exit. A revoked grant while running is noticed on the next request
+(`grant-missing`), not cached; the daemon re-reads the state each time and
+emits an event that `ah health` and the Health page show.
+
+**Other platforms.** Linux and Windows keep their existing path in this
+requirement: no per-process TCC grant exists there, and the Linux managed
+sessions (Appium, AT-SPI, GuiAssert) already outlive the CLI
+(M6). The `DesktopBackend` trait and the wire are platform-neutral, so a later
+requirement may route them through the daemon too; until then
+`ah health fix-accessibility` / `fix-screen-recording` say the grant does not
+exist there and exit `0`.
+
+**Failure modes.** The daemon lacks a grant: `DesktopError::grant-missing`, which
+the CLI prints with the one-step instruction ("Grant Agent Harbor in System
+Settings → Privacy & Security → Accessibility; run `ah health fix-accessibility`")
+and exits non-zero with the verb's usual code; it is the same code `ah health`
+reports. The daemon is not eligible (M7): `daemon-not-eligible`. The daemon is
+unreachable or the wrong build: the CLI says so and does **not** fall back to
+performing input in its own process on macOS (that would attribute the action to
+the wrong identity and hide the cause); an explicit `--substrate native-local`
+opt-out is not offered. Headless and CI: the daemon is started with the
+`FakeBackend`; no OS API is called.
+
+**Why not the alternatives** (recorded so they are not reopened): granting the
+`tmux` binary gives every program in every tmux session control of every
+application, and a Nix store or Homebrew Cellar path changes on update, dropping
+the grant; granting the `ah` binary is fragile for the same reason and may not
+be honored when the responsible process is the tmux server; launching `ah`
+outside tmux defeats agents that live in tmux windows, which is Agent Harbor's
+default arrangement; a separate always-on signed helper app is not needed when
+the daemon, started by launchd from the signed bundle, already has the stable
+identity, and is kept only as the fallback of M7.
+
+**Test strategy (hermetic).**
+
+- _Fake backend, justified._ Real AX, `CGEvent` and capture APIs need a logged-in
+  Mac, a grant and a screen. The fake replaces only the backend trait; the
+  client, the wire, the authorization, rate limiting, audit and error mapping are
+  real, run over a real control socket in a temp directory.
+- _The CLI never calls the OS._ On every platform the CLI binary is built with the
+  OS input modules excluded from the macOS thin-client path (a `cfg` boundary
+  tested by a build check that the CLI's macOS desktop path links no
+  `macos_substrate` symbol), and a process-boundary test runs `ah desktop click`
+  against a daemon with the `FakeBackend` and asserts that the fake recorded the
+  call under the daemon's pid and the CLI process opened no AX or `CGEvent`
+  symbol (a spy `DesktopBackend` also installed in the CLI process panics if
+  called).
+- _Authorization:_ other-uid peer refused; sandboxed peer without a capability
+  refused; with a capability for another session refused; expired and wrong-verb
+  capability refused; unattested peer refused; per-session consent required and
+  remembered per session only; rate limit and burst; kill switch refuses and
+  `stop-all` revokes; audit lines hold lengths and no typed text.
+- _Upgrade identity, as far as testable:_ the hand-over starts the successor from
+  the recorded bundle path (path equality and signer-id comparison with a fake
+  signature reader, not a real signature); a store-path or ad-hoc identity is
+  classified `identity-unstable` and surfaced as a health finding.
+- _Health:_ `ah health` against a fake daemon reporting each grant snapshot
+  (`granted`, `denied`, `not-determined`), `daemon-not-eligible`, an unreachable
+  daemon and a wrong-build daemon.
+- _NEEDS-LIVE:_ the real grant to the signed bundle; a tmux-hosted
+  `ah desktop click` and `ah desktop tree` succeeding with no terminal grant; the
+  M7 question (responsible process of a launchd-started daemon versus a
+  CLI-spawned one); the grant surviving an upgrade of a signed build and being
+  lost on an ad-hoc one; revocation while running.
+
 ### Capability Model and Session Contract
 
-All public desktop automation commands are gated by capabilities discovered via `ah desktop doctor --json`.
+All public desktop automation commands are gated by capabilities discovered via `ah health --checks desktop --json` (its `desktop_automation` section; `ah desktop doctor --json` prints the same report as a deprecated alias for a period, [desktop.md](../CLI/desktop.md#ah-desktop-doctor-deprecated)).
 
 #### Capability Discovery
 
