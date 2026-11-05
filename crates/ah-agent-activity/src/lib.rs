@@ -29,6 +29,7 @@ mod draft;
 mod probe;
 mod record;
 mod snapshot;
+mod subagent;
 mod tracker;
 
 pub use capture::{
@@ -50,4 +51,5 @@ pub use snapshot::{
     CAPTURE_EVENT, DISCREPANCY_EVENT, SNAPSHOT_EVENT, record_from_snapshot, recovery_capture,
     snapshot_json,
 };
+pub use subagent::{AGENT_TOOL, tool_use_id_for_agent};
 pub use tracker::{ActivityTracker, Observability, ParkKind, Signal};
