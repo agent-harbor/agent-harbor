@@ -238,18 +238,6 @@ size_mib() {
     awk 'NR == 1 { mib = int($1 / 1024) } END { printf "%d\n", mib }'
 }
 
-# First 16 hex of the sha256 of a string, matching the workspace-id scheme in
-# nix/devshell.nix. macOS ships `shasum`; the Nix dev shell and Linux hosts
-# ship `sha256sum`. Accept either so the script also works outside the shell.
-workspace_id() {
-  local value="$1"
-  if command -v sha256sum >/dev/null 2>&1; then
-    printf '%s' "$value" | sha256sum | cut -c1-16
-  else
-    printf '%s' "$value" | shasum -a 256 | cut -c1-16
-  fi
-}
-
 # Free space, in whole GiB, on the volume holding $1. Prints nothing and
 # returns non-zero when it cannot be determined, so the caller can decline to
 # escalate rather than escalate on a guess.
@@ -264,28 +252,10 @@ free_space_gib() {
          END { exit !found }'
 }
 
-# True when nothing at or just below $1 has been written within the last $2 days.
-#
-# The target dir's OWN mtime is not a usable idle signal, and that is measured
-# rather than assumed: on the host this script was written for, the actively
-# built `f29b3676d3d00311` target dir had an mtime two days stale while its
-# `debug/deps` had been written eight minutes earlier. A directory's mtime only
-# moves when an entry is added or removed directly inside it, and a target
-# dir's top-level entries (`debug/`, `release/`, `CACHEDIR.TAG`,
-# `.rustc_info.json`, ...) stop changing after the first few builds. Trusting
-# it would classify a checkout that is built every day as idle and delete
-# hundreds of GB of live artifacts -- the exact destructive outcome
-# --orphan-age-days exists to prevent.
-#
-# Depth 2 reaches the paths Cargo rewrites on every build (`.rustc_info.json`,
-# `<profile>/deps`, `<profile>/.fingerprint`, `<profile>/incremental`, and
-# their `<target-triple>/<profile>/...` equivalents) while stopping before
-# their contents, so it costs a few hundred stat calls rather than a walk of
-# millions of files.
-target_dir_is_idle() {
-  local dir="$1" days="$2"
-  [[ -z "$(find "$dir" -maxdepth 2 -mtime "-$days" -print 2>/dev/null)" ]]
-}
+# `target_dir_is_idle` (scripts/lib/cargo-target-root.sh) is the --orphans age
+# test. It reads the paths Cargo writes on every build, NOT the target dir's own
+# mtime, which goes stale on a dir built every day; see the library for the
+# measurement. scripts/sweep-cargo-target-lru.sh ranks by the same set.
 
 freed_mib=0
 removed_count=0
@@ -312,7 +282,7 @@ if repo_root="$(git rev-parse --show-toplevel 2>/dev/null)"; then
   while IFS= read -r worktree; do
     [[ -n "$worktree" ]] || continue
     canonical="$(cd "$worktree" 2>/dev/null && pwd -P)" || continue
-    live_ids="$live_ids $(workspace_id "$canonical")"
+    live_ids="$live_ids $(ah_workspace_id "$canonical")"
   done < <(git -C "$repo_root" worktree list --porcelain 2>/dev/null |
     awk '/^worktree /{ print substr($0, 10) }')
 fi
