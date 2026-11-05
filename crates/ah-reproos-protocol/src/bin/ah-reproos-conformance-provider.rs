@@ -20,13 +20,13 @@ fn report(line: &str) {
     let _ = out.flush();
 }
 
-#[cfg(unix)]
 fn main() -> std::process::ExitCode {
-    use ah_reproos_protocol::client::ClientError;
+    use ah_reproos_protocol::client::{ClientError, connect_host};
     use ah_reproos_protocol::conformance::{DONE_MARKER, Invocation, ScenarioError, run_agent_v1};
     let result = Invocation::from_lookup(|name| std::env::var(name).ok()).and_then(|inv| {
-        let stream = std::os::unix::net::UnixStream::connect(&inv.socket)
-            .map_err(|e| ScenarioError::Client(ClientError::Io(e)))?;
+        // A Unix socket, or on Windows the host's provider pipe.
+        let stream =
+            connect_host(&inv.socket).map_err(|e| ScenarioError::Client(ClientError::Io(e)))?;
         run_agent_v1(&inv, stream)
     });
     match result {
@@ -39,11 +39,4 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
     }
-}
-
-#[cfg(not(unix))]
-fn main() -> std::process::ExitCode {
-    // The host's sockets are Unix domain sockets; ReproOS is Linux.
-    report("conformance-failed: the provider socket needs a Unix platform");
-    std::process::ExitCode::FAILURE
 }

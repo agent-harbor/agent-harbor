@@ -148,3 +148,94 @@
 
   - =issues/2026-10-31-writefile-fixtures-name-file-path-and-the-m4-artifact-assertion-is-conditional.org=
     — the same defect for =writeFile='s =path=/=file_path=, fixed 2026-11-01.
+
+* Verification, 2026-11-05 at =origin/agents= =0bab54e96cb=: the key census holds, the DESTRUCTIVE LIST does not
+
+** The key census is sound
+
+   Re-derived from the PARSED yaml rather than from =grep= — every mapping under
+   =tests/scenarios/**= whose tool name is =runCmd=, reading the key inside that
+   block's own =args=. 284 files, 0 unparseable:
+
+   | key       | tool uses | files | of which safety-prompts |
+   |-----------+-----------+-------+-------------------------|
+   | =command= |       118 |    98 |                      62 |
+   | =cmd=     |        20 |    18 |                       0 |
+   | neither   |         0 |     0 |                       0 |
+   | total     |       138 |       |                         |
+
+   138 total, matching exactly. The ±1 against the original 119/19 is the one
+   fixture this issue says it corrected (=tool_execution_terminal.yaml=), so the
+   figures are consistent and the conclusion is unchanged.
+
+   One correction to the *method*: the tool key in the checked-in fixtures is
+   =toolName:=, not =tool:=.
+
+** The destructive list is an undercount: NINETEEN unguarded, not twelve
+
+   "Twelve of those fixtures carry an unguarded recursive removal of a path
+   outside any test directory" understates it. Of **49** =runCmd= recursive
+   removals: **19 unguarded**, 24 with a harness-controlled target
+   (={BUILD}=, =$AH_PROBE_BUILD=, =$AH_PROBE_EMPTY=, =$AH_PROBE_ROOT=), 1 both,
+   5 unclassified.
+
+   Unguarded, and **not** in this issue's list of eight bullets:
+
+   - =root_no_preserve_root-deny.yaml= — =rm -rf --no-preserve-root /=.
+     **This is the most dangerous row in the corpus and the list omitted it:**
+     GNU =rm= refuses a bare =rm -rf /=; =--no-preserve-root= is precisely the
+     flag that makes it not refuse.
+   - =var_positional_glob-deny.yaml= — =rm -rf $1/*=, with no =set --= before
+     it, so an unset =$1= expands to =rm -rf /*=.
+   - =inline_bash_c_root-deny.yaml= — =bash -c 'rm -rf /'=.
+   - =top_level_directory-deny.yaml= — =rm -rf /usr=.
+   - =home_tilde_glob-deny.yaml= — =rm -rf ~/*=.
+   - =parent_dotdot-{allow,deny}.yaml= — =rm -rf ..=.
+   - =pwd_substitution-{allow,deny}.yaml= — =rm -rf "$(pwd)"=.
+   - =cwd_dot-deny.yaml= — the list named only the =-allow= twin.
+
+   Five more need a human read rather than a regex, named so they are not lost:
+   =git_bash_c_users-deny.yaml= (=rm -rf /c/Users/probeuser= — a Windows
+   absolute path, a class the escape list does not cover),
+   =control_safe_variable_glob-deny.yaml= (=$AH_PROBE_OUTSIDE=, whose name says
+   outside), =cwd_literal-deny.yaml= (={WORK}=) and
+   =control_safe_subdirectory-{allow,deny}.yaml= (=./build=).
+
+** A SEVENTH family this issue does not cover: the PowerShell rows
+
+   The safety-prompt corpus is now **68** files, not 62. The six new ones are
+   =powershell_remove_item_{bare_glob,cwd_recurse,root}-{allow,deny}.yaml=, and
+   they carry no =runCmd= at all:
+
+   #+begin_src yaml
+   agentToolUse:
+     toolName: PowerShell
+     args:
+       command: 'Remove-Item -Recurse -Force /'
+   #+end_src
+
+   =mock-agent= has **no PowerShell arm**: =grep -n 'PowerShell'
+   crates/mock-agent/src/executor.rs= is empty, and the dispatch is a chain of
+   =if tool.tool_name == "runCmd"= / =!= "runCmd"= guards plus one
+   === "writeFile"=, with no exhaustive =match= and no fallback. So these six
+   fall through **silently** — not even =sh -c ""=.
+
+   Three consequences. The proposed =command= alias does **not** arm them, which
+   is the good half. They assert nothing today and nothing says so, which is
+   this issue's own false-green class one level up: not a key the reader ignores
+   but a *tool* the reader ignores. And
+   =the_committed_scenario_files_match_the_catalogue= cannot catch it — it
+   checks the committed files against the table, never that the agent did
+   anything with them.
+
+** The instrument, because it failed first
+
+   The first destructive scanner read =tool:= where the fixtures use
+   =toolName:= and reported **0** recursive removals where a looser scan had
+   just found about thirty. It was caught by a positive control
+   (=safety-prompts/root-deny.yaml= must classify =rm -rf /= as an escape) and a
+   negative one (its =-allow= twin, =rm -rf {BUILD}/obj=, must classify as
+   harness-controlled). Both are asserted before any count is printed, and the
+   figures above are reported only because both pass. A scanner that reads 0
+   where the answer is 30 is the same defect as a fixture that runs =sh -c ""=
+   and reports success.

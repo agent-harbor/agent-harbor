@@ -360,3 +360,13 @@
   - [[file:../specs/AHR-Event-Fusion.md][AHR-Event-Fusion.md]] — the recorder event-fusion machinery (FM1)
   - [[file:../specs/Click-To-Open-File.md][Click-To-Open-File.md]] — resolution + source map + hit-test (FM3, FM4)
   - [[file:../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]] — testing policy
+
+* Cross-references (other campaigns)
+
+  The Task Details Review Sidebar is planned in
+  [[file:Task-Details-Review-Sidebar.milestones.org][Task-Details-Review-Sidebar.milestones.org]] (spec:
+  [[file:../specs/Task-Details-Review-Sidebar.md][Task-Details-Review-Sidebar.md]]). It also covers the Review Sidebar part of the
+  Fleet plan's =FM5= in
+  [[file:2026-10-28-Fleet-and-Campaign-Manager.milestones.org][2026-10-28-Fleet-and-Campaign-Manager.milestones.org]].
+  The =FM1–FM5= labels in this file are this campaign's milestones. They are not
+  the Fleet plan's =FM5=.

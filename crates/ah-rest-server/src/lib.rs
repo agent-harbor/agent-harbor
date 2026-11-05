@@ -121,6 +121,7 @@ pub mod recording_upload_auth;
 pub mod registry_credentials_provider;
 pub mod request_activity;
 pub mod resume_machinery;
+pub mod review_record;
 pub mod safety_fallback;
 pub mod sandbox_defaults;
 pub mod sandbox_jobs;
@@ -170,6 +171,7 @@ pub mod task_socket;
 pub mod terminal_logs;
 /// The screen snapshot an attaching terminal follower is painted from.
 pub mod terminal_snapshot;
+pub mod terminal_viewers;
 /// Test-only: which unit tests may change the process environment
 /// (`serial(env)`) and which run beside each other (`parallel(env)`).
 #[cfg(test)]

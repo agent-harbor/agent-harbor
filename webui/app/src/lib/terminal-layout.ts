@@ -133,3 +133,32 @@ export function computeTerminalViewLayout(input: TerminalViewLayoutInput): Termi
     scroll,
   };
 }
+
+/** The terminal's font size. It is fixed: the browser never scales it (TDP-AREQ10). */
+export const TERMINAL_FONT_PX = 13;
+
+export interface ViewerGridInput {
+  /** The space the terminal may use (the pane's content box). */
+  widthPx: number;
+  heightPx: number;
+  /** The size of one cell at the fixed font. */
+  cellWidthPx: number;
+  cellHeightPx: number;
+}
+
+/**
+ * This viewer's size: the whole cells its pane holds at the fixed font, "like a
+ * real terminal" (operator, 2026-11-05: "the browser should not scale the font.
+ * The browser should compute effective size by keeping the fonts at a fixed
+ * size"). It is reported to the terminal sizing work, which sizes the agent's
+ * pty as the minimum over the active viewers. A pane with no size (hidden, or a
+ * warm page) has no viewer grid.
+ */
+export function viewerGridForPane(input: ViewerGridInput): TerminalGrid | null {
+  if (!(input.widthPx > 0) || !(input.heightPx > 0)) return null;
+  if (!(input.cellWidthPx > 0) || !(input.cellHeightPx > 0)) return null;
+  return {
+    cols: Math.max(1, Math.floor(input.widthPx / input.cellWidthPx)),
+    rows: Math.max(1, Math.floor(input.heightPx / input.cellHeightPx)),
+  };
+}

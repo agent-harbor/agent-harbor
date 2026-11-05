@@ -3259,11 +3259,88 @@ pub async fn ask(
         );
     }
 
+    // Badge attribution of a deep-research ask to the session the token was
+    // minted for. Best effort for the same reason as the booking above.
+    if request.modality == crate::ask_service::AskModality::DeepResearch {
+        record_sdk_deep_research_briefs(&state, &tenant_ctx, &sdk, &results).await;
+    }
+
     Ok(Json(AskResponse {
         results,
         asks_spent: spent,
         ask_limit: state.ask_accounting.limit(),
     }))
+}
+
+/// Attribute the briefs of a completed deep-research ask to the calling
+/// session (`specs/Public-Telemetry-Badges.md` § "Deep research briefs"):
+/// one `SessionDeepResearchCompleted` event per provider whose brief
+/// completed — no error, non-empty content — added to the session the SDK
+/// token's session claim names ([`SdkAuthContext::session_id`]), so it lands
+/// in that session's durable event log and `events.ahr`. The event carries
+/// the blinded `brief_id` and the provider mapping `ah ask --deep-research`
+/// uses ([`ah_badge_attribution::research`]), never the brief.
+///
+/// Records nothing when the token carries no session claim (an `ah exec`
+/// workflow's token, a REST caller's), or when the claimed session is not a
+/// session of the token's task in the token's tenant: the claim is signed,
+/// but it is re-checked here so attribution never reaches a session outside
+/// the scope the rest of the token is confined to. Never fails the ask, whose
+/// answer the caller has already paid for; returns how many briefs it
+/// recorded.
+async fn record_sdk_deep_research_briefs(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    sdk: &SdkAuthContext,
+    results: &[crate::ask_service::AskProviderResult],
+) -> usize {
+    let Some(session_id) = sdk.session_id.as_deref().filter(|id| !id.trim().is_empty()) else {
+        return 0;
+    };
+    match crate::sdk_auth::session_belongs_to_task(state, tenant_ctx, session_id, &sdk.task_id)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::warn!(
+                task_id = %sdk.task_id,
+                session_id,
+                "the SDK token's session claim names no session of its task; \
+                 the deep-research ask is not attributed"
+            );
+            return 0;
+        }
+        Err(err) => {
+            tracing::warn!(
+                task_id = %sdk.task_id,
+                session_id,
+                error = %err,
+                "could not check the SDK token's session claim; \
+                 the deep-research ask is not attributed"
+            );
+            return 0;
+        }
+    }
+
+    let completed_at = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+    let mut recorded = 0;
+    for result in results.iter().filter(|r| r.error.is_none() && !r.content.trim().is_empty()) {
+        let event = ah_rest_api_contract::SessionEvent::session_deep_research_completed(
+            session_id,
+            ah_badge_attribution::research::provider_for(&result.provider),
+            ah_badge_attribution::research::brief_id(&result.content),
+            completed_at,
+        );
+        match state.session_store.add_session_event(session_id, event).await {
+            Ok(()) => recorded += 1,
+            Err(err) => tracing::warn!(
+                session_id,
+                provider = %result.provider,
+                "could not record a deep-research brief: {err:#}"
+            ),
+        }
+    }
+    recorded
 }
 
 /// How many providers this ask is about to reach.
@@ -5109,6 +5186,7 @@ mod tests {
             subject: "sdk-team-test".to_string(),
             role: "manager".to_string(),
             origin: None,
+            session_id: None,
         };
         let request = |parent: &str| SpawnSubSessionRequest {
             role: "reviewer".to_string(),
@@ -5227,6 +5305,7 @@ mod tests {
             subject: format!("session:{role}"),
             role: role.to_string(),
             origin: None,
+            session_id: None,
         }
     }
 

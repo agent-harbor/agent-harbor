@@ -22,7 +22,13 @@ import { join, relative, sep } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import allowlist from './page-architecture-allowlist.json';
-import { checkPageStory, checkRoute, checkView, isPageStory } from './page-architecture-rules';
+import {
+  checkPageStory,
+  checkRoute,
+  checkView,
+  checkViewModel,
+  isPageStory,
+} from './page-architecture-rules';
 
 const SRC = join(__dirname, '..');
 
@@ -133,6 +139,7 @@ describe('page architecture (repository scan)', () => {
     .map(rel)
     .filter(p => !SHELL_ROUTES.has(p));
   const views = files(join(SRC, 'pages'), p => p.endsWith('View.tsx')).map(rel);
+  const viewModels = files(join(SRC, 'pages'), p => /-page-vm\.tsx?$/.test(p)).map(rel);
   const stories = files(SRC, p => p.endsWith('.stories.tsx'))
     .map(rel)
     .filter(p => isPageStory(readFileSync(join(SRC, p), 'utf8')));
@@ -140,6 +147,9 @@ describe('page architecture (repository scan)', () => {
   const violators = {
     route: routes.filter(p => checkRoute(readFileSync(join(SRC, p), 'utf8')).length > 0).sort(),
     view: views.filter(p => checkView(readFileSync(join(SRC, p), 'utf8')).length > 0).sort(),
+    vm: viewModels
+      .filter(p => checkViewModel(readFileSync(join(SRC, p), 'utf8')).length > 0)
+      .sort(),
     story: stories
       .filter(p => checkPageStory(readFileSync(join(SRC, p), 'utf8')).length > 0)
       .sort(),
@@ -150,6 +160,7 @@ describe('page architecture (repository scan)', () => {
     expect(violators, `current violators:\n${JSON.stringify(violators, null, 2)}`).toEqual({
       route: [...allowlist.route].sort(),
       view: [...allowlist.view].sort(),
+      vm: [...allowlist.vm].sort(),
       story: [...allowlist.story].sort(),
     });
   });
@@ -158,5 +169,25 @@ describe('page architecture (repository scan)', () => {
     expect(routes).toContain('routes/(app)/tasks/[id].tsx');
     expect(routes).toContain('routes/(app)/index.tsx');
     expect(stories).toContain('stories/Pages.stories.tsx');
+  });
+});
+
+describe('page ViewModel rule (fixtures)', () => {
+  it('wta_areq6_viewmodel_rule_fails_on_a_view_model_that_reaches_services', () => {
+    const bad = `
+      import { apiClient } from '../../lib/api';
+      import { useNavigate } from '@solidjs/router';
+      export function createXPageVM() { fetch('/x'); }`;
+    const found = checkViewModel(bad).join('\n');
+    expect(found).toContain("imports the service module '../../lib/api'");
+    expect(found).toContain('uses fetch directly');
+    expect(found).toContain('imports useNavigate from the router');
+  });
+
+  it('wta_areq6_viewmodel_rule_passes_a_view_model_that_uses_its_services', () => {
+    const good = `
+      import type { XServices } from './services';
+      export function createXPageVM(services: XServices) { return { load: () => services.api.load() }; }`;
+    expect(checkViewModel(good)).toEqual([]);
   });
 });

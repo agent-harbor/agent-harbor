@@ -4,8 +4,9 @@
  *
  * The terminal bridge, at the panel (specs/WebUI-PRD.md, "Terminal bridge
  * decisions"): the server's `hello` decides whether the panel may type, the
- * terminal takes focus when it opens interactive, "Fit agent to window" sends
- * exactly one resize, and a recording without terminal output says so.
+ * terminal takes focus when it opens interactive, it reports its grid as one
+ * of the session's viewers (specs/WebUI-Terminal-Size.md) and offers no "Fit
+ * agent to window", and a recording without terminal output says so.
  *
  * Mocks, justified: xterm.js needs a canvas/DOM measurement jsdom does not
  * provide, so a recording stand-in replaces it; the socket and event source
@@ -16,7 +17,7 @@
  */
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@solidjs/testing-library';
+import { cleanup, render, screen, waitFor } from '@solidjs/testing-library';
 
 import {
   TerminalPanel,
@@ -34,6 +35,12 @@ const xtermState = vi.hoisted(() => ({
 vi.mock('@xterm/xterm', () => ({
   Terminal: class {
     buffer = { active: { baseY: 0, cursorY: 0 } };
+    cols: number;
+    rows: number;
+    constructor(options: { cols: number; rows: number }) {
+      this.cols = options.cols;
+      this.rows = options.rows;
+    }
     write(data: string | Uint8Array, cb?: () => void) {
       xtermState.written.push(typeof data === 'string' ? data : new TextDecoder().decode(data));
       cb?.();
@@ -45,7 +52,16 @@ vi.mock('@xterm/xterm', () => ({
     registerLinkProvider() {
       return { dispose() {} };
     }
-    open() {}
+    // An 8 x 16 px cell, and a pane that holds 132 x 43 of them.
+    open(host: HTMLElement) {
+      const screenEl = document.createElement('div');
+      screenEl.className = 'xterm-screen';
+      Object.defineProperty(screenEl, 'offsetWidth', { get: () => this.cols * 8 });
+      Object.defineProperty(screenEl, 'offsetHeight', { get: () => this.rows * 16 });
+      host.appendChild(screenEl);
+      Object.defineProperty(host, 'clientWidth', { configurable: true, value: 132 * 8 });
+      Object.defineProperty(host, 'clientHeight', { configurable: true, value: 43 * 16 });
+    }
     resize() {}
     focus() {
       xtermState.focused += 1;
@@ -55,18 +71,12 @@ vi.mock('@xterm/xterm', () => ({
   },
 }));
 
-vi.mock('@xterm/addon-fit', () => ({
-  FitAddon: class {
-    fit() {}
-    proposeDimensions() {
-      return { cols: 132, rows: 43 };
-    }
-    dispose() {}
-  },
-}));
-
 /** A socket the test feeds server frames into. */
-function fakeSocket(): TerminalSocket & { sent: string[]; deliver(frame: unknown): void } {
+function fakeSocket(): TerminalSocket & {
+  sent: string[];
+  deliver(frame: unknown): void;
+  open(): void;
+} {
   const sent: string[] = [];
   const listeners = new Map<string, Array<(event: { data: string }) => void>>();
   return {
@@ -83,7 +93,12 @@ function fakeSocket(): TerminalSocket & { sent: string[]; deliver(frame: unknown
         handler({ data: JSON.stringify(frame) });
       }
     },
-  } as TerminalSocket & { sent: string[]; deliver(frame: unknown): void };
+    open() {
+      for (const handler of listeners.get('open') ?? []) {
+        handler({ data: '' });
+      }
+    },
+  } as TerminalSocket & { sent: string[]; deliver(frame: unknown): void; open(): void };
 }
 
 afterEach(() => {
@@ -162,17 +177,21 @@ describe('terminal bridge — panel', () => {
     expect(xtermState.focused).toBe(0);
   });
 
-  it('"Fit agent to window" sends exactly one resize of the fitting grid', async () => {
+  it('reports its grid as a viewer when connected, and offers no "Fit agent to window"', async () => {
     const socket = fakeSocket();
     render(() => (
-      <TerminalPanel sessionId="s-fit" wsUrl="ws://x/terminal" createSocket={() => socket} />
+      <TerminalPanel sessionId="s-viewer" wsUrl="ws://x/terminal" createSocket={() => socket} />
     ));
-    const fit = await screen.findByTestId('terminal-fit-agent');
-    expect(socket.sent, 'nothing is resized until asked').toHaveLength(0);
-    fireEvent.click(fit);
+    // The socket is wired in the same step that installs the input handler.
+    await waitFor(() => expect(xtermState.onData).toBeDefined());
+    expect(socket.sent, 'nothing before the socket opens').toHaveLength(0);
+    socket.open();
+    // The grid the pane holds at the panel's fixed font; the server
+    // sizes the PTY from the viewers' reports (specs/WebUI-Terminal-Size.md).
     expect(socket.sent.map(frame => JSON.parse(frame))).toEqual([
-      { type: 'resize', cols: 132, rows: 43 },
+      { type: 'viewer', cols: 132, rows: 43, active: true },
     ]);
+    expect(screen.queryByTestId('terminal-fit-agent')).toBeNull();
   });
 
   it('reports a recording that held no terminal output', async () => {

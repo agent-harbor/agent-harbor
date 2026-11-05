@@ -226,9 +226,19 @@ When an Agent Harbor session executes on an enrolled executor, local daemon, or 
      `gemini_deep_research`, Claude → `claude_research`, Perplexity → `perplexity`, any other
      service and every local agent → `other`.
    - Recording is best effort: a recorder that is absent, refuses or does not answer within 3
-     seconds never fails the ask. Outside a recorded session nothing is recorded. A
-     deep-research ask made through `POST /api/v1/ask` (the SDK's `ask()`) is not attributed by
-     this version.
+     seconds never fails the ask. Outside a recorded session nothing is recorded.
+   - **SDK asks** (`POST /api/v1/ask`, the SDK's `ask()`) are attributed to the calling session
+     when it is identifiable, and only then. The session is identified by the SDK token's signed
+     `sessionId` claim, which the server adds only to a token minted for one session's launch
+     (`specs/Task-Orchestration-SDK.md` § "Authentication and scope", "The session claim"). When
+     the claim names a session of the token's task in the token's tenant, the server records one
+     `SessionDeepResearchCompleted` event per provider whose brief completed (no error, non-empty
+     content) for a `deep-research` ask, with the same `brief_id` and `provider` mapping as
+     above, computed in the server over the answer text it returns. It adds each event to that
+     session (its durable event log and `events.ahr`) and never records the brief. Nothing is
+     recorded for a token without the claim (the `ah exec` workflow loop's, a REST caller's),
+     for a claim naming a session of another task or tenant, or for an `instant` or `deep-think`
+     ask. Recording is best effort and never fails or changes the ask's response.
 
 ### 2. Server-Side Verification & Deduplication
 
@@ -304,8 +314,11 @@ rolling time windows (`7d`, `30d`, `90d`) anchored at the rollup evaluation time
   window. `GitThroughputDerivation` writes a `field=tests` sample only for a sample that carries
   a count, so a repository whose count was never reported has no `tests` sample, while a
   reported 0 is a sample of 0, and a later sample with no count leaves an earlier reported count
-  in place. When no repository has a `tests` sample the test total is unknown, not 0. When some
-  repositories have one and others do not, the test total sums only those that have one.
+  in place. When no repository has a `tests` sample the test total is unknown, not 0, and is
+  omitted. When some repositories have one and others do not, the test total sums those that
+  have one and is **partial**: a lower bound, flagged as such in `telemetry-badge.json` and
+  rendered with a `+` suffix on the card (§ "SVG Visual Layout Specification", Card 8). A total
+  is exact (not partial) only when every repository counted has a `tests` sample.
 
 ---
 
@@ -415,6 +428,12 @@ Returns the structured JSON backing the SVG badge (respecting the exact same `en
 `visibility` redaction rules), allowing documentation sites, CLI tools, and integration tests to
 inspect the numbers without scraping XML.
 
+The tracked test total (§ "Tracked Code & Tests") is carried as two fields: `tests`, the
+summed count, and `tests_partial`, a boolean that is `true` when some counted repositories have
+no reported count (the total is then a lower bound) and `false` when every counted repository
+reported one. When the total is unknown (no repository reported a count) both fields are absent;
+`tests` is never `0` for an unknown total.
+
 ### 3. `GET /api/v1/user/telemetry-badge-config` & `PUT /api/v1/user/telemetry-badge-config`
 
 Authenticated endpoints allowing the logged-in user to read and update their `TelemetryBadgeConfig`,
@@ -451,8 +470,10 @@ and `ui-monospace, SFMono-Regular, monospace`) with zero external asset fetches:
      sub-label `~<avg> commits/day sustained`.
    - **Card 8 (`TRACKED CODE & TESTS`)**: `<code_loc>+ LOC` across Agent Harbor-managed
      repositories and sub-label `<doc_loc> doc LOC · <tests> tests`. When the test total is
-     unknown (§ "Tracked Code & Tests") the sub-label omits the test part (`<doc_loc> doc LOC`)
-     and `telemetry-badge.json` carries no test total; neither shows `0 tests`.
+     partial (§ "Tracked Code & Tests") it is shown as a lower bound with a `+` after the number
+     (for example `1,204+ tests`) and `telemetry-badge.json` sets `tests_partial: true`. When it
+     is unknown the sub-label omits the test part (`<doc_loc> doc LOC`) and
+     `telemetry-badge.json` carries no test total; neither shows `0 tests`.
 
 ---
 

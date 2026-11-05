@@ -14,6 +14,7 @@ pub mod active_proxy;
 pub mod agent;
 pub mod agent_harbor_state;
 pub mod agent_version;
+pub mod auto_answer_timing;
 pub mod browser_profile;
 pub mod build_channel;
 pub mod canonical_json;
@@ -74,6 +75,7 @@ pub use agent::{
     remote_proxy_all_routed_hosts, remote_proxy_intercept_hosts, remote_proxy_optional_ca_hosts,
     remote_proxy_provider_hosts, remote_proxy_relay_hosts, remote_proxy_second_ca_hosts,
 };
+pub use auto_answer_timing::{AutoAnswerTiming, UnknownAutoAnswerTiming};
 pub use build_channel::{BUILD_CHANNEL, BuildChannel, BuildIdentity, CHECKOUT_ID};
 pub use command_diagnostics::redact_cli_args_for_diagnostics;
 pub use convergence::{

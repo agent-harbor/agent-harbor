@@ -1,0 +1,8 @@
+{"candidates": [
+ {"key": "b-brand-navy", "name": "B  Brand cyan on navy (gradient)", "tile": ["#12304A", "#0A121C"], "dots": ["#8FF5FF", "#65AFFF"],
+  "mark_scale": 0.74, "tile_stroke": "#2B4A66",
+  "note": "The operator's pick as reviewed: Brand Primary to Tertiary dots."},
+ {"key": "b-pure-cyan-navy", "name": "B-pure  Brand cyan on navy (solid)", "tile": ["#12304A", "#0A121C"], "dots": ["#8FF5FF"],
+  "mark_scale": 0.74, "tile_stroke": "#2B4A66",
+  "note": "Same navy tile and rim; every dot Brand Primary #8FF5FF."}
+]}

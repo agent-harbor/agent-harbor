@@ -970,6 +970,171 @@ is added when BPP-M2 ships the binary.
 > entry only on the Health page, which made BPP-M3 depend on GUI plan M9 (and
 > GA8) and left the notification pointing at a page that did not exist yet.
 
+## Background Process Login Start From an AppImage `(proposed)`
+
+> **Status:** ☐ Proposed, awaiting operator approval. Nothing below is
+> implemented. It is deliverable 1 of BPP-M2i in
+> [2026-11-02-Background-Process-Packaging.milestones.org](../milestones/2026-11-02-Background-Process-Packaging.milestones.org),
+> filed as
+> [the AppImage login registration issue](../issues/2026-11-03-an-appimage-registers-the-background-process-for-login-at-a-path-inside-its-temporary-mount.org).
+> It is implemented only after the operator approves it and settles the
+> [Decision Needed](#open-questions-for-appimage-login-start).
+
+When the GUI runs from an AppImage, its login registration for the Background
+Process (B6) must name a program that still exists at the next login. Today it
+names a path inside the image's temporary mount, which is gone once the app
+quits.
+
+### Why the approved specs do not decide it
+
+- [Auto-Daemonization.md](Auto-Daemonization.md) §_Tier 1_ makes Tier 1 the
+  always-alive process, and §_The mode matrix_ makes "Start at startup" on by
+  default. §_Toggling afterwards_ requires a registration "pointing at a stale
+  binary path" to be rewritten on the next `enable` or daemon start. None of
+  them says what an AppImage, whose path is new on every launch, registers.
+- [Native OS Integration](#native-os-integration) says the GUI "ensures Tier 1
+  is installed and running" and passes "the AppImage path for an AppImage" as
+  `AH_BACKGROUND_APP_BIN`. That is the app Tier 1 opens, not the program the
+  registration starts.
+- [Background Process Problems](#background-process-problems) §_Scope_ records
+  that the expected path "for an AppImage is inside its temporary mount", and
+  §_Interaction with the login registration_ puts a registration that points
+  at a missing path out of its scope.
+- [Packaging.md](Packaging.md) §_Canonical Locations_ gives the AppImage channel
+  a side-by-side root under `~/.local/share/agent-harbor/versions/<version>/`
+  that exposes `bin/ah`. That row belongs to the CLI's hot-upgrade activation
+  store, does not list `ah-background`, and the electron-builder AppImage
+  creates no such root.
+
+### Facts (2026-11-05)
+
+| #   | Fact                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | Source                                                                                               |
+| --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| A1  | Each packaged launch runs `<resourcesPath>/cli/ah-background install --binary <resourcesPath>/cli/ah-background` (B6). For an AppImage, `resourcesPath` is inside the image's mount. `render_linux_systemd_unit` writes that path into `ExecStart=` verbatim.                                                                                                                                                                                                                                                                                              | `background-process.ts` `ensureBackgroundProcessRunning`; `crates/ah-core/src/resident/autostart.rs` |
+| A2  | The AppImage runtime mounts the image at a new directory, `/tmp/.mount_<name><random>/`, on every launch, and removes the mount when the app's main process exits ([AppImage runtime](https://github.com/AppImage/type2-runtime), [AppImage specification](https://github.com/AppImage/AppImageSpec/blob/master/draft.md)).                                                                                                                                                                                                                                | AppImage documentation                                                                               |
+| A3  | The unit has `Restart=on-failure` and `RestartSec=5s`. systemd counts an `ExecStart=` it cannot execute (status `203/EXEC`) as a failure, and its default start limit is 5 starts in 10 s, so it retries such a unit every 5 s for the whole session ([systemd.service(5)](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#Restart=), [systemd.unit(5)](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#StartLimitIntervalSec=interval)). This is read from the documentation and was not observed. | `render_linux_systemd_unit`                                                                          |
+| A4  | The copy the GUI spawns also runs from the mount, and it gets `AH_BACKGROUND_AH_BIN=<resourcesPath>/cli/ah`. Whether it keeps working after the GUI quits depends on how long the runtime keeps serving the mount. That was not measured: home-pc cannot run the type-2 runtime, because `/lib64/ld-linux-x86-64.so.2` is a stub loader on NixOS.                                                                                                                                                                                                          | `background-process.ts`; `electron-app/src/main/index.ts`                                            |
+| A5  | A Tier 1 started at login has no `AH_BACKGROUND_AH_BIN`, so it starts the daemon with the `ah` it finds on `PATH`. An AppImage puts nothing on `PATH`.                                                                                                                                                                                                                                                                                                                                                                                                     | `crates/ah-background/src/lib.rs` `submit_task_to_daemon`                                            |
+| A6  | On NixOS an AppImage runs through `appimage-run`, which extracts it into `$XDG_CACHE_HOME/appimage-run/<sha256>/` and keeps that directory. The registration then works until that cache is removed. `$APPIMAGE` itself cannot be executed there.                                                                                                                                                                                                                                                                                                          | BPP-M2 smoke evidence (`login_registration_exec_start`)                                              |
+| A7  | electron-builder's `AppRun` is a bash script whose `EXIT` trap `exec`s the image's `agent-harbor-gui` with its own arguments. Every start of the image therefore starts the Electron main process. Electron 33 ships Node 20, which has no `process.execve` (added in Node 22.15 and 23.11), so the main process cannot replace itself with the launcher.                                                                                                                                                                                                  | `AppRun` of `Agent Harbor-0.6.16.AppImage`                                                           |
+| A8  | The Linux helper is `resources/cli/ah-background`, an 807-byte launcher, plus `resources/lib/ah-background/`, 429 files and 106 MiB for x64 0.6.16. The launcher finds its runtime at `../lib/ah-background` relative to itself. `runtime.json` lists the SHA-256 of every runtime file.                                                                                                                                                                                                                                                                   | `linux-unpacked/resources/` of the 0.6.16 x64 build; [Packaging.md](Packaging.md) §_Linux_           |
+| A9  | The AppImage's file name carries its version (`Agent Harbor-<version>.AppImage`), so a downloaded update is a new file at a new path. Agent Harbor ships no in-app updater. [AppImageLauncher](https://github.com/TheAssassin/AppImageLauncher) moves an image it integrates into its applications directory (`~/Applications` by default), and its "Remove" action deletes the file. It does not know about Agent Harbor's registration.                                                                                                                  | `electron-app/electron-builder.yml`; AppImageLauncher documentation                                  |
+
+### Options
+
+**Option 1: register the AppImage itself.** The registration is
+`ExecStart=$APPIMAGE --background-process`. The main process sees the flag
+before it takes the single-instance lock, starts the launcher from the new
+mount and stays alive while it runs, because the mount lasts only as long as
+the main process (A2, A7). The GUI's own spawn could go the same way.
+
+**Option 2: copy the helper to a stable per-user directory.** The GUI copies
+the launcher and its runtime to
+`$XDG_DATA_HOME/agent-harbor/background/<id>/{cli/ah-background,lib/ah-background/}`
+(`$XDG_DATA_HOME` defaults to `~/.local/share`). `<id>` is the SHA-256 of the
+packaged launcher followed by `runtime.json`. The GUI registers and spawns
+that copy. It removes other copies that are neither registered nor in use.
+
+**Option 3: register nothing from an AppImage.** The GUI starts Tier 1 on each
+launch as today, writes no login registration and removes one that points
+into an AppImage mount. It tells the user once that the tray and shortcuts
+start with the app, and that the `.deb` or `.rpm` starts them at login.
+
+| Situation                                             | Option 1: `$APPIMAGE` with a flag                                                                                                                                          | Option 2: stable copy                                                                                                     | Option 3: no login start                                       |
+| ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| App quits, next login                                 | Starts                                                                                                                                                                     | Starts                                                                                                                    | Nothing starts; this is stated                                 |
+| Resident cost at login                                | An Electron main process for the whole session, plus a FUSE mount. Tier 1's sub-50 MiB budget (Auto-Daemonization.md §_Tier 1_) was set to exclude Electron. Not measured. | Tier 1 only                                                                                                               | None                                                           |
+| New version downloaded (new file, A9)                 | The old file keeps starting at login until the new one is launched once; then the registration is rewritten                                                                | A new `<id>`. The old copy keeps starting until the new version is launched once, then it is removed when nothing uses it | Nothing to update                                              |
+| Image moved or renamed (AppImageLauncher integration) | `203/EXEC` every 5 s at login (A3) until the app is launched from the new place                                                                                            | Unaffected                                                                                                                | Unaffected                                                     |
+| Image deleted (AppImageLauncher "Remove")             | `203/EXEC` every 5 s at every login until the user removes the unit by hand                                                                                                | The copy keeps starting Tier 1 for an app that is gone, unless the rule in [Recommendation](#recommendation) removes it   | Nothing left behind                                            |
+| NixOS with `appimage-run` (A6)                        | Does not start: `$APPIMAGE` cannot be executed directly; the unit would have to name `appimage-run`                                                                        | Starts: the runtime brings its own loader                                                                                 | Nothing starts                                                 |
+| What the GUI's own spawn runs from (A4)               | A second mount, if routed through the flag                                                                                                                                 | The copy, which does not depend on the GUI's mount                                                                        | The mount, as today                                            |
+| Disk                                                  | None                                                                                                                                                                       | About 106 MiB for each version kept                                                                                       | None                                                           |
+| Conflicts with an approved spec                       | Tier 1's memory budget                                                                                                                                                     | None                                                                                                                      | "Start at startup" is on by default and Tier 1 is always alive |
+
+A5 is the same in all three options. A Tier 1 started at login can open the
+app, but it can start the daemon only when an `ah` is on `PATH`. Copying the
+242 MB bundled `ah` as well is the variant that Packaging.md's side-by-side
+AppImage root describes. That variant needs that root to exist, so it is a
+change to Packaging.md, not to this section.
+
+### Recommendation
+
+Option 2, with these rules:
+
+1. **When.** On every packaged launch with `APPIMAGE` set, and before
+   `install`, the GUI makes sure the copy for this image's `<id>` exists. A copy
+   is made in `<id>.tmp-<pid>` beside the final directory, every file is checked
+   against `runtime.json` and the launcher against the packaged one, and then
+   the directory is renamed to `<id>`. An existing `<id>` is reused after
+   checking that each file listed in `runtime.json` exists with the right size.
+   Startup does not wait for the copy.
+2. **What is registered and spawned.** `<copy>/cli/ah-background` is both the
+   `install --binary` argument and the program the GUI spawns. Background
+   Process Problems applies to it unchanged, with this path as `expectedPath`.
+3. **Failure.** If the copy cannot be made, the GUI logs why, leaves the
+   existing registration alone and spawns the launcher from the mount, as it
+   does today.
+4. **Cleanup.** After registering, the GUI removes every other directory under
+   `background/` that is not the registered copy and that no running process
+   maps (any `/proc/<pid>/maps` entry under it). It also removes stale
+   `*.tmp-<pid>` directories whose process is gone.
+5. **A deleted image.** A Tier 1 started at login (no `AH_BACKGROUND_APP_BIN` in
+   its environment) whose recorded app path (`ah-background-app-path`) no
+   longer exists removes its login registration, removes its own copy, and
+   exits with code 0. The next launch of the app from anywhere registers it
+   again. The cost is that a moved image that is not launched again stops
+   starting the tray at login. In that state the tray could not open the app
+   anyway.
+
+Option 2 is the only option that starts Tier 1 at login without an Electron
+process, survives moves, works on NixOS, and also gives the GUI's own spawn a
+home that does not depend on the GUI's mount.
+
+### Tests
+
+These are the tests BPP-M2i needs once an option is approved. They are written
+for Option 2.
+
+- **AppImage smoke** (`tests/linux_appimage_background_smoke.py`, which now
+  asserts today's registration). It asserts that `ExecStart=` names
+  `<private XDG_DATA_HOME>/agent-harbor/background/<id>/cli/ah-background`,
+  that `<id>` matches the image, and that the copy's files match the image's
+  `runtime.json`. After the GUI quits, it deletes the `appimage-run`
+  extraction directory, which stands in for the vanished mount. It then runs
+  the registered `ExecStart=` and requires a new Active tray item from that
+  copy. The negative control is today's code: the registered path is inside
+  the extraction directory, so the run fails.
+- **Main-process test** (unit project, real filesystem). A fake AppImage
+  layout is copied. A second launch reuses the copy. A tampered file aborts
+  the copy and leaves the registration unchanged. A stale `<id>` is removed.
+  A stale `<id>` that a live process maps is kept. An interrupted
+  `*.tmp-<pid>` is cleaned up.
+- **Tier 1 test** (Rust, real files). A login start whose recorded app is
+  missing removes the registration and its copy and exits 0. One whose app
+  exists starts normally. A start with `AH_BACKGROUND_APP_BIN` set never
+  removes anything.
+- **Real runtime** (NEEDS-HOST: a Linux desktop with an FHS loader and FUSE 2).
+  It runs the image through its own runtime, quits it, logs out and in, and
+  sees the tray.
+
+### Open questions for AppImage login start
+
+> **Decision Needed:** What does an AppImage register to start the Background
+> Process at login?
+>
+> - Option 1: `$APPIMAGE --background-process`, keeping an Electron main
+>   process resident.
+> - Option 2 (recommended): a verified copy under
+>   `$XDG_DATA_HOME/agent-harbor/background/<id>/`, with cleanup and the
+>   deleted-image rule above.
+> - Option 3: no login start from an AppImage, and the user is told so.
+>
+> With Option 2, two smaller choices are also needed. Keep the deleted-image
+> rule (5), or leave the copy running until the user removes it? And should
+> the login instance's missing `ah` (A5) be recorded as its own issue, or
+> folded into Packaging.md's side-by-side AppImage root?
+
 ## CLI Tool Integration
 
 ### Bundled CLI Tools
@@ -1149,7 +1314,7 @@ Integration tests require a mock server that simulates the `ah webui` backend wi
 [pretest]
     |
     v
-Build Electron app (vite build, copy native addon)
+Build Electron app (yarn build:dev: libraries, main, preloads, renderers, output check)
     |
     v
 [test:electron]

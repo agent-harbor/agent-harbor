@@ -20,4 +20,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+# The session-state scenario files and their Claude Code transcript renderer (NI-M1).
+ah-scenario-format = { workspace = true }
 tempfile = { workspace = true }

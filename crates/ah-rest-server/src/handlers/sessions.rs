@@ -2129,7 +2129,10 @@ fn reconcile_internal_session_with_events(
     internal
 }
 
-fn placeholder_session_prompt(prompt: &str) -> bool {
+/// Whether `prompt` is a placeholder rather than the task's words: empty, the
+/// "Unknown task" a session without a task row reads back, or a launcher's
+/// `<agent> session`. Shared with the inbox's item titles.
+pub(crate) fn placeholder_session_prompt(prompt: &str) -> bool {
     prompt.trim().is_empty()
         || prompt == "Unknown task"
         || [
@@ -10547,6 +10550,45 @@ fn apply_log_query(logs: &mut Vec<LogEntry>, query: &LogQuery) {
 }
 
 #[cfg(test)]
+mod terminal_viewer_frame_tests {
+    use super::*;
+
+    /// TSIZE-AREQ2: a viewer report is read only when it could come from a
+    /// terminal window, and says whether the viewer is active.
+    #[test]
+    fn a_viewer_report_is_read_only_when_well_formed() {
+        assert_eq!(
+            parse_terminal_ws_text(r#"{"type":"viewer","cols":197,"rows":43,"active":true}"#),
+            Some(TerminalWsInput::Viewer {
+                cols: 197,
+                rows: 43,
+                active: true
+            })
+        );
+        for refused in [
+            r#"{"type":"viewer","cols":197,"rows":43}"#,
+            r#"{"type":"viewer","cols":0,"rows":43,"active":true}"#,
+            r#"{"type":"viewer","cols":70000,"rows":43,"active":true}"#,
+            r#"{"type":"viewer","cols":1001,"rows":43,"active":true}"#,
+        ] {
+            assert_eq!(parse_terminal_ws_text(refused), None, "{refused}");
+        }
+    }
+
+    /// The relays learn the PTY's grid from the resize frames they pass on,
+    /// without parsing output frames.
+    #[test]
+    fn only_a_resize_frame_announces_a_grid() {
+        let resize = framed_bytes(&TaskManagerMessage::PtyResize((197, 43)));
+        assert_eq!(frame_grid(&resize), Some((197, 43)));
+        let output = framed_bytes(&TaskManagerMessage::PtyData(vec![b'x'; 64]));
+        assert_eq!(frame_grid(&output), None);
+        let tiny = framed_bytes(&TaskManagerMessage::PtyData(b"x".to_vec()));
+        assert_eq!(frame_grid(&tiny), None);
+    }
+}
+
+#[cfg(test)]
 mod fs_snapshots_policy_tests {
     use super::*;
 
@@ -12581,10 +12623,18 @@ pub async fn stream_session_terminal(
                 return Ok(crate::handlers::direct_sessions::origin_unreachable_response(&err));
             }
         };
+        let relay_session = session_id.clone();
         return Ok(ws.on_upgrade(move |mut socket| async move {
             let _held = held;
             if greet(&mut socket, &hello).await {
-                relay_terminal_ws_direct(socket, attached, can_inject, binary_framing).await;
+                relay_terminal_ws_direct(
+                    socket,
+                    attached,
+                    &relay_session,
+                    can_inject,
+                    binary_framing,
+                )
+                .await;
             }
         }));
     }
@@ -12603,10 +12653,18 @@ pub async fn stream_session_terminal(
         Err(refusal) => return Ok(refusal),
         Ok(None) => {}
         Ok(Some(attached)) => {
+            let relay_session = session_id.clone();
             return Ok(ws.on_upgrade(move |mut socket| async move {
                 let _held = held;
                 if greet(&mut socket, &hello).await {
-                    relay_terminal_ws_remote(socket, attached, can_inject, binary_framing).await;
+                    relay_terminal_ws_remote(
+                        socket,
+                        attached,
+                        &relay_session,
+                        can_inject,
+                        binary_framing,
+                    )
+                    .await;
                 }
             }));
         }
@@ -13203,6 +13261,7 @@ fn attach_refusal_response(err: &ah_connectivity::control_messages::AttachErr) -
 async fn relay_terminal_ws_remote(
     socket: WebSocket,
     attached: ah_connectivity::attach_client::AttachedStream,
+    session_id: &str,
     can_inject: bool,
     binary: bool,
 ) {
@@ -13213,6 +13272,10 @@ async fn relay_terminal_ws_remote(
         leading,
     } = attached;
     let (mut ws_tx, mut ws_rx) = socket.split();
+    // This connection is one of the session's viewers here (TSIZE-AREQ6).
+    let (viewer, mut resize_orders) =
+        crate::terminal_viewers::shared().join(session_id, can_inject);
+    let down_viewer = Arc::clone(&viewer);
 
     let downstream = async move {
         // Session bytes that shared a read with the handshake answer come
@@ -13221,6 +13284,9 @@ async fn relay_terminal_ws_remote(
         let mut carried = leading;
         loop {
             while let Some(frame) = take_leading_frame(&mut carried) {
+                if let Some(grid) = frame_grid(&frame) {
+                    down_viewer.observe_grid(grid);
+                }
                 let Some(message) = downstream_message(frame, binary) else {
                     continue;
                 };
@@ -13237,15 +13303,28 @@ async fn relay_terminal_ws_remote(
     };
 
     let upstream = async move {
-        while let Some(Ok(message)) = ws_rx.next().await {
-            // Read-only is enforced here, at the executor, and at the edge: a
-            // read-only viewer has nothing to say that the session needs to
-            // hear. A message of the other framing is skipped, as guessing
-            // would corrupt the stream for every frame after it.
-            let bytes = match upstream_step(message, can_inject, binary) {
-                UpstreamStep::Close => break,
-                UpstreamStep::Skip => continue,
-                UpstreamStep::Write(bytes) => bytes,
+        loop {
+            let bytes = tokio::select! {
+                message = ws_rx.next() => {
+                    let Some(Ok(message)) = message else { break };
+                    if let Some(report) = viewer_report(&message, can_inject) {
+                        viewer.report(report);
+                        continue;
+                    }
+                    // Read-only is enforced here, at the executor, and at the
+                    // edge: a read-only viewer has nothing to say that the
+                    // session needs to hear. A message of the other framing is
+                    // skipped, as guessing would corrupt the stream for every
+                    // frame after it.
+                    match upstream_step(message, can_inject, binary) {
+                        UpstreamStep::Close => break,
+                        UpstreamStep::Skip => continue,
+                        UpstreamStep::Write(bytes) => bytes,
+                    }
+                }
+                Some(grid) = resize_orders.recv() => {
+                    TaskManagerMessage::PtyResize(grid).to_length_prefixed_bytes()
+                }
             };
             if send.write_all(&bytes).await.is_err() {
                 break;
@@ -13272,6 +13351,7 @@ async fn relay_terminal_ws_remote(
 async fn relay_terminal_ws_direct(
     socket: WebSocket,
     attached: crate::daemon_channel::DirectAttachment,
+    session_id: &str,
     can_inject: bool,
     binary: bool,
 ) {
@@ -13283,11 +13363,18 @@ async fn relay_terminal_ws_direct(
         input,
     } = attached;
     let (mut ws_tx, mut ws_rx) = socket.split();
+    // This connection is one of the session's viewers here (TSIZE-AREQ6).
+    let (viewer, mut resize_orders) =
+        crate::terminal_viewers::shared().join(session_id, can_inject);
+    let down_viewer = Arc::clone(&viewer);
 
     let downstream = async move {
         let mut carried = leading;
         loop {
             while let Some(frame) = take_leading_frame(&mut carried) {
+                if let Some(grid) = frame_grid(&frame) {
+                    down_viewer.observe_grid(grid);
+                }
                 let Some(message) = downstream_message(frame, binary) else {
                     continue;
                 };
@@ -13306,11 +13393,23 @@ async fn relay_terminal_ws_direct(
     };
 
     let upstream = async move {
-        while let Some(Ok(message)) = ws_rx.next().await {
-            let bytes = match upstream_step(message, can_inject, binary) {
-                UpstreamStep::Close => break,
-                UpstreamStep::Skip => continue,
-                UpstreamStep::Write(bytes) => bytes,
+        loop {
+            let bytes = tokio::select! {
+                message = ws_rx.next() => {
+                    let Some(Ok(message)) = message else { break };
+                    if let Some(report) = viewer_report(&message, can_inject) {
+                        viewer.report(report);
+                        continue;
+                    }
+                    match upstream_step(message, can_inject, binary) {
+                        UpstreamStep::Close => break,
+                        UpstreamStep::Skip => continue,
+                        UpstreamStep::Write(bytes) => bytes,
+                    }
+                }
+                Some(grid) = resize_orders.recv() => {
+                    TaskManagerMessage::PtyResize(grid).to_length_prefixed_bytes()
+                }
             };
             if !input.send(&bytes) {
                 break;
@@ -13338,6 +13437,43 @@ pub(crate) fn downstream_message(frame: Vec<u8>, binary: bool) -> Option<WsMessa
         Some(WsMessage::Binary(frame))
     } else {
         decode_framed(&frame).as_ref().and_then(pty_to_ws_message)
+    }
+}
+
+/// The viewer report a client message carries, if it is one: read-only
+/// viewers report too (they count when no writer is active).
+pub(crate) fn viewer_report(
+    message: &WsMessage,
+    writable: bool,
+) -> Option<ah_recorder::viewer_grid::ViewerReport> {
+    let WsMessage::Text(text) = message else {
+        return None;
+    };
+    match parse_terminal_ws_text(text) {
+        Some(TerminalWsInput::Viewer { cols, rows, active }) => {
+            Some(ah_recorder::viewer_grid::ViewerReport {
+                grid: (cols, rows),
+                writable,
+                active,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The grid a session-socket frame announces, if it is a `PtyResize`.
+///
+/// Every relayed frame passes here, so only a frame short enough to be a
+/// resize (a length prefix, a variant selector and two `u16`s) is decoded;
+/// output frames are never parsed for it.
+pub(crate) fn frame_grid(frame: &[u8]) -> Option<(u16, u16)> {
+    const RESIZE_FRAME_MAX: usize = 16;
+    if frame.len() > RESIZE_FRAME_MAX {
+        return None;
+    }
+    match decode_framed(frame) {
+        Some(TaskManagerMessage::PtyResize(grid)) => Some(grid),
+        _ => None,
     }
 }
 
@@ -13371,7 +13507,8 @@ pub(crate) fn upstream_step(message: WsMessage, can_inject: bool, binary: bool) 
             Some(TerminalWsInput::Resize { cols, rows }) => UpstreamStep::Write(
                 TaskManagerMessage::PtyResize((cols, rows)).to_length_prefixed_bytes(),
             ),
-            None => UpstreamStep::Skip,
+            // A viewer report is this server's to count (`viewer_report`).
+            Some(TerminalWsInput::Viewer { .. }) | None => UpstreamStep::Skip,
         },
         _ => UpstreamStep::Skip,
     }
@@ -13435,6 +13572,10 @@ async fn relay_terminal_ws(
     resync: Option<ScreenResync>,
 ) {
     let (mut ws_tx, mut ws_rx) = socket.split();
+    // This connection is one of the session's viewers (TSIZE-AREQ2..6).
+    let (viewer, mut resize_orders) =
+        crate::terminal_viewers::shared().join(&session_id, can_inject);
+    let outbound_viewer = Arc::clone(&viewer);
 
     // Outbound: the backlog (a snapshot, or the retained frames), then the
     // live broadcast.
@@ -13448,6 +13589,7 @@ async fn relay_terminal_ws(
             skip,
             mut receiver,
         } = start;
+        observe_backlog_grid(&outbound_viewer, &backlog);
         if !send_terminal_start(&mut ws_tx, backlog, painted, offset, false).await {
             return;
         }
@@ -13462,6 +13604,9 @@ async fn relay_terminal_ws(
                     let Some(msg) = resent.admit(msg) else {
                         continue;
                     };
+                    if let TaskManagerMessage::PtyResize(grid) = &msg {
+                        outbound_viewer.observe_grid(*grid);
+                    }
                     if let Some(frame) = pty_to_ws_message(&msg) {
                         if ws_tx.send(frame).await.is_err() {
                             return;
@@ -13503,6 +13648,7 @@ async fn relay_terminal_ws(
             );
             receiver = painted.receiver;
             resent = crate::task_socket::ResentFilter::new(painted.skip);
+            observe_backlog_grid(&outbound_viewer, &painted.backlog);
             if !send_terminal_start(
                 &mut ws_tx,
                 painted.backlog,
@@ -13534,6 +13680,7 @@ async fn relay_terminal_ws(
                         &inbound_session,
                         &text,
                         can_inject,
+                        &viewer,
                     )
                     .await;
                 }
@@ -13543,9 +13690,34 @@ async fn relay_terminal_ws(
         }
     };
 
+    // The grid the session's viewers settled on, applied through this
+    // connection when it is the one asked to.
+    let resizer_controller = Arc::clone(&controller);
+    let resizer_session = session_id.clone();
+    let resizer = async move {
+        while let Some((cols, rows)) = resize_orders.recv().await {
+            let _ = resizer_controller.inject_resize(&resizer_session, cols, rows).await;
+        }
+        std::future::pending::<()>().await;
+    };
+
     tokio::select! {
         _ = outbound => {}
         _ = inbound => {}
+        _ = resizer => {}
+    }
+}
+
+/// Tell `viewer` the last grid a backlog announces.
+fn observe_backlog_grid(
+    viewer: &crate::terminal_viewers::ViewerHandle,
+    backlog: &[TaskManagerMessage],
+) {
+    if let Some(grid) = backlog.iter().rev().find_map(|msg| match msg {
+        TaskManagerMessage::PtyResize(grid) => Some(*grid),
+        _ => None,
+    }) {
+        viewer.observe_grid(grid);
     }
 }
 
@@ -13605,18 +13777,29 @@ async fn handle_terminal_ws_text(
     session_id: &str,
     text: &str,
     can_inject: bool,
+    viewer: &crate::terminal_viewers::ViewerHandle,
 ) {
+    let parsed = parse_terminal_ws_text(text);
+    // Every viewer reports its grid; only a read-write one types.
+    if let Some(TerminalWsInput::Viewer { cols, rows, active }) = parsed {
+        viewer.report(ah_recorder::viewer_grid::ViewerReport {
+            grid: (cols, rows),
+            writable: can_inject,
+            active,
+        });
+        return;
+    }
     if !can_inject {
         return;
     }
-    match parse_terminal_ws_text(text) {
+    match parsed {
         Some(TerminalWsInput::Input(bytes)) => {
             let _ = controller.inject_bytes(session_id, &bytes).await;
         }
         Some(TerminalWsInput::Resize { cols, rows }) => {
             let _ = controller.inject_resize(session_id, cols, rows).await;
         }
-        None => {}
+        Some(TerminalWsInput::Viewer { .. }) | None => {}
     }
 }
 
@@ -13628,6 +13811,10 @@ pub(crate) enum TerminalWsInput {
     Input(Vec<u8>),
     /// `{"type":"resize","cols":c,"rows":r}`.
     Resize { cols: u16, rows: u16 },
+    /// `{"type":"viewer","cols":c,"rows":r,"active":bool}`: the grid the
+    /// viewer's panel holds at its fixed font, and whether it counts
+    /// (`specs/WebUI-Terminal-Size.md`, TSIZE-AREQ2).
+    Viewer { cols: u16, rows: u16, active: bool },
 }
 
 /// Decode a text frame of the terminal WebSocket's JSON envelope; `None` for
@@ -13653,6 +13840,20 @@ pub(crate) fn parse_terminal_ws_text(text: &str) -> Option<TerminalWsInput> {
             Some(TerminalWsInput::Resize {
                 cols: u16::try_from(cols).unwrap_or(u16::MAX),
                 rows: u16::try_from(rows).unwrap_or(u16::MAX),
+            })
+        }
+        Some("viewer") => {
+            let cols = value.get("cols").and_then(|v| v.as_u64())?;
+            let rows = value.get("rows").and_then(|v| v.as_u64())?;
+            let active = value.get("active").and_then(|v| v.as_bool())?;
+            // A report no terminal window could make is not counted.
+            let (max_cols, max_rows) = ah_recorder::viewer_grid::MAX_GRID;
+            let fits = (1..=u64::from(max_cols)).contains(&cols)
+                && (1..=u64::from(max_rows)).contains(&rows);
+            fits.then_some(TerminalWsInput::Viewer {
+                cols: cols as u16,
+                rows: rows as u16,
+                active,
             })
         }
         _ => None,

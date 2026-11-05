@@ -1515,6 +1515,25 @@ The `manager.auto-answer` knob is the **hard capability gate**; the Manager's au
 (the timing bias in [Manager-Agent.md](Manager-Agent.md#autonomy-bias)) is an orthogonal
 refinement that may still defer an enabled category early.
 
+`manager.auto-answer-timing` chooses **when** the Manager evaluates a waiting item, where
+`auto-answer` chooses whether it may answer:
+
+```toml
+[manager]
+auto-answer-timing = "cache-deadline"   # elapsed (default) | cache-deadline | earliest
+```
+
+- **Flag**: `--auto-answer-timing <MODE>` on `ah task`. Declared as an `Option` with no clap
+  default.
+- **ENV**: `AH_AUTO_ANSWER_TIMING`.
+- **REST**: `manager.autoAnswerTiming` on `CreateTaskRequest`.
+
+**Precedence**: the standard chain, as for `auto-answer`. The default, `elapsed`, is applied
+after the layers merge. An invalid value in any layer is an error naming that layer, even when a
+higher layer overrides it. The modes, the fire margin and what the Manager may do at the
+deadline are specified in
+[Inbox-Prioritization.md → Deadline-anchored timing](Inbox-Prioritization.md#deadline-anchored-timing).
+
 ☐ Proposed: the answering timeline adds four keys beside `auto-answer`, specified in
 [Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline):
 
@@ -1525,6 +1544,37 @@ time-to-prepare-draft = "1m"       # when the draft is prepared, from the item e
 time-to-answer = "10m"             # when an auto-answer category is answered for the operator
 drafter = "campaign-manager"       # campaign-manager | fresh-agent
 ```
+
+### `[voice.desktop]` Section: the Manager's name
+
+☐ Planned (approved 2026-11-03 by Zahary Karadjov, Manager naming decisions
+MN-Q1, MN-Q8 and MN-Q10;
+[Voice-Channel.md → Configuration](Voice-Channel.md#manager-name-configuration)).
+This section defines the value names only. Like every other setting, each can
+be stored in any writable scope, and the scope is the user's choice: the user
+scope names the Manager of every workspace that does not set its own, and the
+repo scope (shared with the repository's other users) or the repo-user scope
+(personal) of a workspace root names that workspace's Manager.
+
+```toml
+[voice.desktop]
+# leader = "Vega"       # example only: set when the user names the Manager; no default
+leader_suffix = ""      # optional word required after the name; default empty
+```
+
+- `voice.desktop.leader`: string, no default — the Manager's name, the word
+  that opens an always-on utterance (for example, a user who named the Manager
+  Vega says `Vega, run the tests`). Unset, the Manager has no name and
+  always-on listening does not run for that workspace.
+  No built-in value takes its place: `Harbor` is not a default. Two workspaces
+  may not resolve to the same name
+  ([Voice-Channel.md → How the listener learns every name](Voice-Channel.md#how-the-listener-learns-every-name)).
+- `voice.desktop.leader_suffix`: string, default empty — a word the listener
+  requires after the name (`please` makes the phrase `Vega, please …`).
+- `background.always-on-voice`: boolean, default `false` — always-on listening.
+  It is a resident mode: onboarding, the tray item and Settings switch it with
+  `set_mode(ResidentMode::AlwaysOnVoice, …)`
+  ([User-Onboarding.md → Data Structures](User-Onboarding.md#data-structures)).
 
 ### `[inbox]` Section
 

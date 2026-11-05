@@ -874,6 +874,7 @@ name = "ah-agent-activity"
 version = "0.6.16"
 dependencies = [
  "ah-credentials",
+ "ah-scenario-format",
  "regex",
  "serde",
  "serde_json",
@@ -1315,6 +1316,7 @@ dependencies = [
  "ah-account-limits-hub",
  "ah-acp-bridge",
  "ah-activation-store",
+ "ah-agent-activity",
  "ah-agents",
  "ah-ampa-ui-adapter-sdk",
  "ah-analytics",
@@ -1867,6 +1869,7 @@ dependencies = [
  "ah-repo",
  "ah-rest-api-contract",
  "ah-rest-client",
+ "ah-vault",
  "ah-workflows",
  "anyhow",
  "async-stream",
@@ -3585,6 +3588,7 @@ dependencies = [
  "ci-skip-tracker",
  "thiserror 1.0.69",
  "tracing",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]

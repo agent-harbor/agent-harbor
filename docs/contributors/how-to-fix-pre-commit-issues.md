@@ -43,6 +43,73 @@ is not a pre-commit/prek shim, it has left that hook alone; run
 `repro hooks ensure --vcs`. `nix build .#checks.<system>.git-hook-install-real-tools`
 drives this with the real pre-commit and prek.
 
+## Clippy: what each stage lints
+
+| Stage                                         | Hook               | Lints                                                                    |
+| --------------------------------------------- | ------------------ | ------------------------------------------------------------------------ |
+| `pre-commit`                                  | `clippy`           | the packages the staged paths belong to, plus their reverse dependencies |
+| `pre-push`, `manual`                          | `clippy-workspace` | the whole workspace                                                      |
+| CI (`Run Lint` in `.github/workflows/ci.yml`) | `clippy-workspace` | the whole workspace                                                      |
+
+Both hooks run the same entry, so they share every safeguard: the skip inside
+a Nix package build, the macOS exclusions and features when macFUSE is
+missing, `CARGO_INCREMENTAL=0`, the toolchain check
+(`scripts/check-cargo-subcommand-toolchain.sh`), and
+`cargo clippy --locked ... --tests --all-targets --all-features --no-deps -- -D warnings`
+with `agent-client-protocol` excluded.
+
+The pre-commit selection (`scripts/hooks/clippy-scope.py`):
+
+1. Each staged `.rs` file or package `Cargo.toml`, and each path the index
+   deletes (prek passes no deletions, so the selector asks git), maps to the
+   workspace member whose manifest directory contains it, the deepest one
+   when members nest. Membership comes from
+   `cargo metadata --no-deps --locked`.
+2. A member that compiles a file of another package through a literal
+   `#[path = "..."]` or `include!("...")` (also
+   `include!(concat!(env!("CARGO_MANIFEST_DIR"), "..."))`) counts as touched
+   when that file is, or, when the file declares out-of-line modules, when
+   anything under its directory is. The tracked sources are read with
+   `git grep --recurse-submodules`, and includes of included files are
+   followed. This covers the test helpers several crates share by `#[path]`
+   without depending on the crate that owns them.
+3. Every member that depends on a selected one by path (normal, dev or build
+   dependency, any target) is added, transitively.
+4. The whole workspace is linted instead when a staged path can change every
+   crate's result: the root `Cargo.toml`, `Cargo.lock`, `.cargo/config` or
+   `.cargo/config.toml`, `clippy.toml` or `.clippy.toml`, `rust-toolchain` or
+   `rust-toolchain.toml`, `scripts/rustc-workspace-wrapper.sh`, or the
+   selector itself. A Rust source that no member owns, and that is not inside
+   another Cargo package, also selects the whole workspace, because a member
+   may compile it through `#[path]` or `include!`.
+5. Nothing is linted for a source inside a crate that is not a workspace
+   member (`PoC/`, `[workspace].exclude`), since no clippy run of this
+   workspace lints it, nor for a change with no Rust input.
+
+The `platform/` crates that are members of this workspace are selected like
+any other member, but the outer repository stages the submodule as one gitlink,
+never as `.rs` paths, so a commit here never selects them; the
+whole-workspace runs (pre-push when the push touches Rust inputs, and CI) and
+the platform repository's own hooks lint them. The
+platform workspace's other members (`platform/Cargo.toml`) are linted by
+`just lint-rust` and the platform repository, not by these hooks.
+
+The hooks use the dev shell's `CARGO_TARGET_DIR` (one per checkout, see
+`Cargo-Target-Disk-Policy.md`), never a temporary one, so successive commits
+reuse each other's clippy artefacts. Cargo unifies dependency features across
+the selected packages only, so a scoped run can need dependency builds with a
+different feature set from the whole-workspace run; Cargo keeps both under
+distinct hashes, and neither evicts the other.
+
+If the selection cannot be computed (`cargo metadata` fails, for example
+because a member's submodule is not checked out, or git cannot be read), the
+hook fails; it never passes having linted nothing.
+
+`verify-clippy-scope` (`scripts/test_clippy_scope.py`) tests the selection and
+runs the real hook through prek in a throwaway repository: a lint in a touched
+crate, or in a crate that depends on it, blocks the commit, and a lint in an
+unrelated crate does not.
+
 ## cspell (Spell Checking) Issues
 
 ### Problem

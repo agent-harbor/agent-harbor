@@ -41,7 +41,6 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[cfg(test)]
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
@@ -62,7 +61,8 @@ use crate::fleet_upstream::{
 };
 use crate::handlers::sessions::{
     AUTO_READ_ONLY_REASON, SessionSseStream, TerminalWsQuery, UpstreamStep, downstream_message,
-    public_session_event_json, take_leading_frame, terminal_hello, upstream_step,
+    frame_grid, public_session_event_json, take_leading_frame, terminal_hello, upstream_step,
+    viewer_report,
 };
 use crate::state::AppState;
 
@@ -464,6 +464,7 @@ pub(crate) async fn fleet_terminal_response(
     let can_inject = !options.read_only;
     let binary = query.is_binary_framing();
     let hello = (!binary).then(|| terminal_hello(!can_inject, reason));
+    let relay_session = entry.session_id.clone();
     Ok(ws
         .on_upgrade(move |mut socket| async move {
             // Activity for as long as the relay runs (`crate::request_activity`).
@@ -473,7 +474,7 @@ pub(crate) async fn fleet_terminal_response(
                     return;
                 }
             }
-            relay_fleet_terminal(socket, terminal, can_inject, binary).await;
+            relay_fleet_terminal(socket, terminal, &relay_session, can_inject, binary).await;
         })
         .into_response())
 }
@@ -491,6 +492,7 @@ pub(crate) async fn fleet_terminal_response(
 async fn relay_fleet_terminal(
     socket: WebSocket,
     terminal: FleetTerminal,
+    session_id: &str,
     can_inject: bool,
     binary: bool,
 ) {
@@ -501,12 +503,20 @@ async fn relay_fleet_terminal(
     } = terminal;
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (mut ws_tx, mut ws_rx) = socket.split();
+    // This connection is one of the session's viewers here
+    // (specs/WebUI-Terminal-Size.md, TSIZE-AREQ6).
+    let (viewer, mut resize_orders) =
+        crate::terminal_viewers::shared().join(session_id, can_inject);
+    let down_viewer = Arc::clone(&viewer);
 
     let downstream = async move {
         let mut carried = Vec::new();
         let mut chunk = vec![0u8; 8192];
         loop {
             while let Some(frame) = take_leading_frame(&mut carried) {
+                if let Some(grid) = frame_grid(&frame) {
+                    down_viewer.observe_grid(grid);
+                }
                 if let Some(message) = downstream_message(frame, binary) {
                     if ws_tx.send(message).await.is_err() {
                         return;
@@ -524,11 +534,23 @@ async fn relay_fleet_terminal(
     };
 
     let upstream = async move {
-        while let Some(Ok(message)) = ws_rx.next().await {
-            let frame = match upstream_step(message, can_inject, binary) {
-                UpstreamStep::Close => break,
-                UpstreamStep::Skip => continue,
-                UpstreamStep::Write(frame) => frame,
+        loop {
+            let frame = tokio::select! {
+                message = ws_rx.next() => {
+                    let Some(Ok(message)) = message else { break };
+                    if let Some(report) = viewer_report(&message, can_inject) {
+                        viewer.report(report);
+                        continue;
+                    }
+                    match upstream_step(message, can_inject, binary) {
+                        UpstreamStep::Close => break,
+                        UpstreamStep::Skip => continue,
+                        UpstreamStep::Write(frame) => frame,
+                    }
+                }
+                Some(grid) = resize_orders.recv() => {
+                    TaskManagerMessage::PtyResize(grid).to_length_prefixed_bytes()
+                }
             };
             if writer.write_all(&frame).await.is_err() || writer.flush().await.is_err() {
                 break;

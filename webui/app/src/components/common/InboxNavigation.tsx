@@ -16,7 +16,7 @@
 
 import { For, Show, createSignal, onCleanup, onMount } from 'solid-js';
 
-import { liveExplanation } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
+import { inboxSessionLabel, liveExplanation } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
 import { useInbox } from '../../contexts/InboxContext';
 import { InputRequiredIndicator } from './InputRequiredIndicator';
 
@@ -107,12 +107,9 @@ export function InboxNavigation() {
                       >
                         <span class="flex w-full min-w-0 items-baseline gap-2 text-xs text-primary">
                           <span class="font-mono text-muted">{item.position}.</span>
-                          <span class="min-w-0 truncate">
-                            {item.session.title ?? item.session.id}
+                          <span class="min-w-0 truncate" data-testid="inbox-list-item-label">
+                            {inboxSessionLabel(item.session)}
                           </span>
-                          <Show when={item.session.host}>
-                            {host => <span class="ml-auto shrink-0 text-muted">{host()}</span>}
-                          </Show>
                         </span>
                         <span class="text-[11px] text-secondary">
                           {liveExplanation(item, inbox().serverNow())}

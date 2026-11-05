@@ -96,6 +96,7 @@ function jsxTagNames(file: ts.SourceFile): Set<string> {
 const ROUTE_WRAPPERS = new Set([
   'PageServicesProvider',
   'Suspense',
+  'For',
   'ErrorBoundary',
   'Show',
   'Navigate',
@@ -208,5 +209,20 @@ export function checkPageStory(source: string): Violation[] {
     }
   }
   if (local.length > 0) found.push(`declares its own components: ${local.sort().join(', ')}`);
+  return found;
+}
+
+/**
+ * Rule 4: a page ViewModel reaches the world only through its services. It
+ * imports no service module, performs no I/O and calls no router hook (the
+ * route builds the router adapters). Until a page's services are injected, its
+ * ViewModel is on the allowlist and the allowlist test makes it shrink.
+ */
+export function checkViewModel(source: string): Violation[] {
+  const file = parse(source);
+  const found = [...serviceImportViolations(file), ...ioViolations(file)];
+  for (const { specifier, names } of valueImports(file)) {
+    if (specifier === '@solidjs/router') found.push(`imports ${names.join(', ')} from the router`);
+  }
   return found;
 }

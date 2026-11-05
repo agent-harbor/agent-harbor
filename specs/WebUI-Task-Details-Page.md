@@ -18,24 +18,30 @@ terminal sizing rule belong to the terminal work. The inbox selector and the
 Prev/Next strip belong to the inbox work. This spec states only what it needs
 from them (TDP-AREQ1).
 
-## Header model (shared by TDP-AREQ2, 5, 6, 8)
+## Header model (shared by TDP-AREQ2, 5, 6, 8, 9)
 
-One header row, left to right:
+The header has two rows: one row of controls and, under it, a separate wrapping
+row for secondary chips and actions. The row of controls, left to right:
 
-| Slot | Content                                                          | Source                           |
-| ---- | ---------------------------------------------------------------- | -------------------------------- |
-| 1    | Left sidebar toggle                                              | `TaskDetailsSidebarToggleButton` |
-| 2    | Hamburger menu (`HamburgerMenu`)                                 | nav registry                     |
-| 3    | Priority light (`PriorityLight`)                                 | `task.priority`                  |
-| 4    | `SessionBreadcrumbs`: task title, fork name, progress, live pill | existing                         |
-| 5    | Status chips (prevented halts, recorded changes)                 | existing `TaskHealthChips`       |
-| 6    | Inbox indicator, search                                          | existing                         |
-| 7    | Right sidebar toggle                                             | `TaskDetailsSidebarToggleButton` |
+| Slot | Content                                                          | Source                            |
+| ---- | ---------------------------------------------------------------- | --------------------------------- |
+| 1    | Left sidebar toggle                                              | `TaskDetailsSidebarToggleButton`  |
+| 2    | Hamburger menu (`HamburgerMenu`)                                 | nav registry                      |
+| 3    | Priority light (`TaskPriorityLight`)                             | inbox context, `task.priority`    |
+| 4    | `SessionBreadcrumbs`: task title, fork name, progress, live pill | existing, with no workspace crumb |
+| 5    | Inbox controls (Prev, bell, Next), semantic search               | `InboxNavigation`, existing       |
+| 6    | Right sidebar toggle                                             | `TaskDetailsSidebarToggleButton`  |
+
+The info row (`task-details-header-info`) holds the agent badge, the health
+chips, the pending-feedback badge, the starting-point, maintenance and image
+cleanup chips, the session and branch selectors, Share, Open in IDE, export
+and the LLM traffic link. It is a separate wrapping row, so a chip can never be
+painted over the breadcrumb, whatever the width.
 
 The app layout (`routes/(app).tsx`) renders the global `Navbar` on every route
-except the task details route, which supplies the row above. The row is a
+except `/tasks/<id>`, which supplies the header above. The row of controls is a
 single flex line: slot 4 is the only `flex-1 min-w-0` element and truncates
-first; slots 5 to 7 keep their natural width and never paint over slot 4.
+first; the other slots keep their natural width and never paint over slot 4.
 
 ### TDP-AREQ1: Next is a visibility swap
 
@@ -59,6 +65,17 @@ only changes which item is visible.
   mark. When the selector re-ranks, the entry that is no longer next is
   evicted and its follower closed; the new next warms. An entry attaches its
   terminal without sending a resize (the terminal sizing rule stands).
+  Two details the first slice settled. The inbox moves its own answers on
+  before the route reaches the item Next opens (the item is neither next nor
+  previous for a moment), so the inbox also names the item it is opening and the
+  cache keeps that entry until the route arrives; otherwise the warm page would
+  be dropped just before it is needed. The page of the item on screen is
+  `active`: a warm page binds no window shortcut (Ctrl+M, Esc, the priority
+  keys), makes no inbox "seen" mark and neither reads nor writes the URL's
+  query. A warm page whose view is the terminal keeps its terminal attached as a
+  follower (it draws what the agent prints, forwards no keystroke, takes no
+  focus and reports no size), so switching to it is instant; showing it enables
+  input on the same terminal and socket.
 - _Observed:_ a component test drives the cache with a fake selector and
   asserts the DOM (one visible, the others `hidden`+`inert`), that keystrokes
   to a warm terminal are dropped and that eviction closes the follower. A
@@ -134,8 +151,9 @@ level and opens a menu to change it.
   on it brings a menu to set the priority. This can be just in front of the
   task name in the top bar."
 - _Design:_ `PriorityLight` takes `priority` (`low | normal | high | urgent`)
-  and `onChange`. A pure function `priorityLight(level)` returns lit chevron
-  count (`normal` 0 lit with a dim base mark, `low` 1 dim, `high` 2, `urgent` 3) and the tone, reusing the inbox chip tones. The button has
+  and `onChange`. A pure function `priorityLight(level)` returns the lit chevron
+  count (three chevrons are always drawn; `urgent` lights three, `high` two,
+  `normal` one, `low` none) and a tone with a glow. The button has
   `aria-haspopup="menu"`, `aria-label="Priority: <level>"`; the menu has one
   `menuitemradio` per level, the current one `aria-checked`. Choosing calls the
   existing priority API and updates optimistically, reverting on error with the
@@ -256,10 +274,10 @@ from 360 px up.
 
 - _Rationale:_ the operator reported that in the Storybook Pages task-details
   story "the top bar's status chips overlap the breadcrumb text."
-- _Design:_ the header is one flex row (Header model). Slot 4 has `min-w-0`
-  and truncates; the status chips (slot 5) are `flex-none` and collapse to
-  icon-only below `lg`, and wrap under the breadcrumb below `sm`. No absolute
-  positioning in the row.
+- _Design:_ the header has a row of controls and a separate info row (Header
+  model). Slot 4 of the first row has `min-w-0` and truncates; every chip lives
+  in the info row, which wraps, so none can overlap the breadcrumb. No absolute
+  positioning in either row.
 - _Observed:_ a Playwright test opens both the Pages story and the live route
   at widths 360, 768, 1280 and 1920, collects `getBoundingClientRect` of every
   direct header child and the breadcrumb text node, and asserts pairwise
@@ -285,7 +303,21 @@ terminal grid is clipped, covered or scrolled out of view.
   it; that rule (fixed monospace font, grid is the minimum over the active
   viewers) decides the grid, and this requirement only demands that the pane
   never be larger than its column and the grid never be larger than the pane.
-  The agent's PTY is not resized by a sidebar toggle. The terminal work owns
+  The font is fixed at 13 px and the browser never scales it (operator,
+  2026-11-05: "the browser should not scale the font. The browser should
+  compute effective size by keeping the fonts at a fixed size, like a real
+  terminal"). On every resize of the pane the panel counts the whole cells the
+  pane's content box holds (`viewerGridForPane` in `lib/terminal-layout.ts`) and
+  reports them as this viewer's size through `onViewerSize`, which the page
+  ViewModel exposes as `terminalViewerSize`. A pane with no size (hidden, a warm
+  page) reports nothing. The terminal work's rule sizes the agent's PTY as the
+  minimum over the active viewers; this page never sends a resize for a sidebar
+  toggle. The same grid goes to the server as this viewer's report on the
+  terminal socket (`{"type":"viewer","cols","rows","active"}`,
+  [WebUI-Terminal-Size.md](WebUI-Terminal-Size.md) TSIZE-AREQ2); a warm page's
+  terminal reports itself inactive, so it never sizes the PTY. The pane declares no minimum width: the old minimum, the grid's
+  natural width, pushed the pane past its column when a sidebar opened and hid
+  its right part. The agent's PTY is not resized by a sidebar toggle. The terminal work owns
   the grid computation; this spec owns the pane contract.
 - _Observed:_ a Playwright test attaches a terminal to an isolated session
   with a known screen, toggles each sidebar and asserts after each toggle that

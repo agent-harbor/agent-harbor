@@ -1,0 +1,30 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+# Session-state scenario (specs/Scenario-Format.md § Session-state scenarios).
+name: stop_hook_feedback_continues_the_turn
+agent: claude-code
+description: >-
+  A Stop hook's feedback is fed back as a meta prompt and the agent continues
+  the turn the Stop had ended; so do peer and auto-continuation messages,
+  which are meta prompts with an origin. None of these waits on the operator.
+steps:
+  - hook: UserPromptSubmit
+    expect: { state: working }
+  - hook: Stop
+    expect: { state: waiting_on_operator, needsInput: true }
+  - transcript: { metaPrompt: { text: 'Stop hook feedback: the build is still red' } }
+    expect: { state: working, needsInput: false }
+  - transcript: { toolCall: { toolUseId: toolu_fix, name: Bash } }
+    expect: { state: working, toolExecutions: 1 }
+  - transcript: { toolResult: { toolUseId: toolu_fix } }
+    expect: { state: working, toolExecutions: 0 }
+  - hook: Stop
+    expect: { state: waiting_on_operator, needsInput: true }
+  - transcript: { userPrompt: { origin: peer } }
+    expect: { state: working, needsInput: false }
+  - hook: Stop
+    expect: { state: waiting_on_operator, needsInput: true }
+  - transcript: { userPrompt: { origin: auto-continuation } }
+    expect: { state: working, needsInput: false }
+  - hook: Stop
+    expect: { state: waiting_on_operator, needsInput: true, checkpoint: true }

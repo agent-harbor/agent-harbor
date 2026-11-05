@@ -10,6 +10,8 @@
 //! [`ActivityRecord`] current and logs a discrepancy when an agent's own report
 //! disagrees with what the generic signals show.
 
+use std::collections::HashMap;
+
 use crate::discrepancy::{ActivityDiscrepancy, reconcile_running};
 use crate::record::{ActivityItem, ActivityRecord, Draft, Observed, Turn, Ui};
 
@@ -29,7 +31,16 @@ pub enum ParkKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Signal {
     TurnStarted,
+    /// The agent parked, at the tracker's clock. Prefer [`Signal::ParkedAt`]
+    /// where the park's own time is known.
     Parked(ParkKind),
+    /// The agent parked at `at_ms`: the `Stop` hook's arrival, or the time of
+    /// the transcript line that ended the turn (an interrupt, an API error).
+    /// Transcript evidence older than this does not restart the turn.
+    ParkedAt {
+        kind: ParkKind,
+        at_ms: u64,
+    },
     /// A tool call the agent started, from its command relay.
     ToolStarted {
         id: String,
@@ -74,7 +85,60 @@ pub enum Signal {
     QueuedInputTaken {
         text: String,
     },
+    /// The agent took its newest queued item (Claude Code's queue `dequeue`,
+    /// which names no item and follows the `enqueue` it takes;
+    /// Session-Activity-States.md T9).
+    QueuedInputTakenNewest,
+    /// A background task the agent's transcript names by id (T2), with the
+    /// time it started; its end is a [`Signal::TaskEnded`].
+    BackgroundTaskStarted {
+        id: String,
+        command: String,
+        now_ms: u64,
+    },
+    /// A watcher that ends by itself at `deadline_ms` at the latest (a
+    /// non-persistent Monitor, T7). `None` for a persistent one.
+    WatcherDeadline {
+        id: String,
+        deadline_ms: Option<u64>,
+    },
+    /// A scheduled wakeup or cron, pending until `at_ms` (T3).
+    ScheduleAdded {
+        id: String,
+        kind: String,
+        at_ms: u64,
+    },
+    /// A task named by id ended (a status notification or a stop, T4),
+    /// whichever class holds it.
+    TaskEnded {
+        id: String,
+    },
+    /// The clock: sets the tracker's time, and expires deadlines, schedules
+    /// and presumed ends (T3, T7, T8).
+    Tick {
+        now_ms: u64,
+    },
+    /// The agent's transcript shows it working at `at_ms` (a prompt it took,
+    /// a queued item it took, its own output). It starts a turn only when it
+    /// is newer than the last turn end: a line written before a `Stop` and
+    /// read after it must not undo that `Stop` (Session-Activity-States.md
+    /// § Turn starts).
+    TurnEvidence {
+        at_ms: u64,
+    },
+    /// The agent process exited: none of its tasks survives it (T6).
+    AgentExited,
 }
+
+/// How long an item may stay queued after a turn end before it counts as
+/// taken (T9): an agent that ends a turn with input queued starts the next
+/// turn at once, so an item still queued after this was taken without a
+/// record naming it.
+pub const QUEUED_INPUT_TAKEN_AFTER_STOP_MS: u64 = 60_000;
+
+/// How long a background task whose end no signal observes counts as
+/// running (Session-Activity-States.md NI-OD3, `inbox.background-presumed-ended-after`).
+pub const BACKGROUND_PRESUMED_ENDED_AFTER_MS: u64 = 2 * 60 * 60 * 1_000;
 
 /// Which classes the session's agent lets the runner observe (its live-upgrade
 /// declaration). A class that is not observed can never be read as empty.
@@ -127,6 +191,21 @@ impl Observability {
 pub struct ActivityTracker {
     record: ActivityRecord,
     discrepancies: Vec<ActivityDiscrepancy>,
+    /// When each item that ends by itself ends, by id: watcher deadlines,
+    /// schedules and presumed background ends.
+    deadlines: HashMap<String, u64>,
+    /// The bound of NI-OD3; `None` keeps a background task until it is seen to end.
+    background_bound_ms: Option<u64>,
+    /// Whether the agent has started any turn since the tracker was created.
+    had_turn: bool,
+    /// How many queued items were added, to give each one an id.
+    queued_count: u64,
+    /// The tracker's clock, set by [`Signal::Tick`].
+    now_ms: u64,
+    /// When the turn last ended, by the tracker's clock.
+    turn_ended_at_ms: Option<u64>,
+    /// The agent process exited.
+    exited: bool,
 }
 
 impl ActivityTracker {
@@ -148,7 +227,35 @@ impl ActivityTracker {
         Self {
             record,
             discrepancies: Vec::new(),
+            deadlines: HashMap::new(),
+            background_bound_ms: Some(BACKGROUND_PRESUMED_ENDED_AFTER_MS),
+            had_turn: false,
+            queued_count: 0,
+            now_ms: 0,
+            turn_ended_at_ms: None,
+            exited: false,
         }
+    }
+
+    /// Sets the NI-OD3 bound (`None`: no bound).
+    pub fn with_background_bound(mut self, bound_ms: Option<u64>) -> Self {
+        self.background_bound_ms = bound_ms;
+        self
+    }
+
+    /// Whether the agent has started a turn since the tracker was created.
+    pub fn had_turn(&self) -> bool {
+        self.had_turn
+    }
+
+    /// Whether the agent process has exited.
+    pub fn exited(&self) -> bool {
+        self.exited
+    }
+
+    /// The earliest instant an item ends by itself, if any.
+    pub fn next_deadline(&self) -> Option<u64> {
+        self.deadlines.values().copied().min()
     }
 
     /// The record as the signals have left it.
@@ -170,8 +277,12 @@ impl ActivityTracker {
     /// Applies one observation.
     pub fn apply(&mut self, signal: Signal) {
         match signal {
-            Signal::TurnStarted => self.record.turn = Turn::Running,
-            Signal::Parked(park) => self.park(park),
+            Signal::TurnStarted => {
+                self.record.turn = Turn::Running;
+                self.had_turn = true;
+            }
+            Signal::Parked(park) => self.park(park, self.now_ms),
+            Signal::ParkedAt { kind, at_ms } => self.park(kind, at_ms),
             Signal::ToolStarted { id, command } => push(
                 &mut self.record.tool_executions,
                 item("relay", Some(id), Some(command), None),
@@ -195,23 +306,154 @@ impl ActivityTracker {
             }
             Signal::WatcherEnded { id } => remove_id(&mut self.record.watchers, &id),
             Signal::Screen(ui) => self.record.ui = ui,
-            Signal::QueuedInput { text } => push(
-                &mut self.record.queued_input,
-                ActivityItem {
-                    source: "queued".into(),
-                    text: Some(text),
-                    ..Default::default()
-                },
-            ),
+            Signal::QueuedInput { text } => {
+                self.queued_count += 1;
+                // Input queued while the turn has ended gets the T9 bound
+                // from now, as input left queued at the turn end does.
+                if self.record.turn == Turn::Ended {
+                    self.deadlines.insert(
+                        format!("queued-{}", self.queued_count),
+                        self.now_ms.saturating_add(QUEUED_INPUT_TAKEN_AFTER_STOP_MS),
+                    );
+                }
+                push(
+                    &mut self.record.queued_input,
+                    ActivityItem {
+                        source: "queued".into(),
+                        id: Some(format!("queued-{}", self.queued_count)),
+                        text: Some(text),
+                        ..Default::default()
+                    },
+                )
+            }
             Signal::QueuedInputTaken { text } => {
-                remove_first_text(&mut self.record.queued_input, &text)
+                // Like `end_task`, a take never makes an unobservable queue known.
+                if let Observed::Known(items) = &mut self.record.queued_input {
+                    if let Some(index) =
+                        items.iter().position(|item| item.text.as_deref() == Some(text.as_str()))
+                    {
+                        let taken = items.remove(index);
+                        if let Some(id) = taken.id {
+                            self.deadlines.remove(&id);
+                        }
+                    }
+                }
+            }
+            Signal::QueuedInputTakenNewest => {
+                // Like `end_task`, a take never makes an unobservable queue known.
+                if let Observed::Known(items) = &mut self.record.queued_input {
+                    if let Some(taken) = items.pop() {
+                        if let Some(id) = taken.id {
+                            self.deadlines.remove(&id);
+                        }
+                    }
+                }
+            }
+            Signal::BackgroundTaskStarted {
+                id,
+                command,
+                now_ms,
+            } => {
+                if let Some(bound) = self.background_bound_ms {
+                    self.deadlines.insert(id.clone(), now_ms.saturating_add(bound));
+                }
+                push(
+                    &mut self.record.background,
+                    item("agent-report", Some(id), Some(command), None),
+                );
+            }
+            Signal::WatcherDeadline { id, deadline_ms } => match deadline_ms {
+                Some(at) => {
+                    self.deadlines.insert(id, at);
+                }
+                None => {
+                    self.deadlines.remove(&id);
+                }
+            },
+            Signal::ScheduleAdded { id, kind, at_ms } => {
+                self.deadlines.insert(id.clone(), at_ms);
+                push(
+                    &mut self.record.schedules,
+                    ActivityItem {
+                        source: "agent-report".into(),
+                        id: Some(id),
+                        schedule_kind: Some(kind),
+                        ..Default::default()
+                    },
+                );
+            }
+            Signal::TaskEnded { id } => self.end_task(&id),
+            Signal::TurnEvidence { at_ms } => {
+                let newer = self.turn_ended_at_ms.is_none_or(|ended| at_ms > ended);
+                if self.record.turn != Turn::Running && newer {
+                    self.record.turn = Turn::Running;
+                    self.had_turn = true;
+                }
+            }
+            Signal::Tick { now_ms } => {
+                self.now_ms = self.now_ms.max(now_ms);
+                let expired: Vec<String> = self
+                    .deadlines
+                    .iter()
+                    .filter(|(_, at)| **at <= now_ms)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in expired {
+                    self.end_task(&id);
+                }
+            }
+            Signal::AgentExited => {
+                self.exited = true;
+                self.deadlines.clear();
+                for class in [
+                    &mut self.record.tool_executions,
+                    &mut self.record.sub_agents,
+                    &mut self.record.watchers,
+                    &mut self.record.background,
+                    &mut self.record.schedules,
+                    &mut self.record.queued_input,
+                ] {
+                    if let Observed::Known(items) = class {
+                        items.clear();
+                    }
+                }
             }
         }
     }
 
-    fn park(&mut self, park: ParkKind) {
+    /// Ends the task `id` in whichever class holds it. Classes are searched
+    /// without making an unobservable one known.
+    fn end_task(&mut self, id: &str) {
+        self.deadlines.remove(id);
+        for class in [
+            &mut self.record.sub_agents,
+            &mut self.record.background,
+            &mut self.record.watchers,
+            &mut self.record.schedules,
+            &mut self.record.queued_input,
+        ] {
+            if let Observed::Known(items) = class {
+                items.retain(|item| item.id.as_deref() != Some(id));
+            }
+        }
+    }
+
+    fn park(&mut self, park: ParkKind, at_ms: u64) {
         match park {
-            ParkKind::TurnEnded => self.record.turn = Turn::Ended,
+            ParkKind::TurnEnded => {
+                self.record.turn = Turn::Ended;
+                self.turn_ended_at_ms = Some(at_ms);
+                // Input still queued at a turn end is taken by the next turn
+                // at once; give each item the T9 bound in case no record of
+                // its take arrives.
+                for item in self.record.queued_input.items() {
+                    if let Some(id) = &item.id {
+                        self.deadlines
+                            .entry(id.clone())
+                            .or_insert(at_ms.saturating_add(QUEUED_INPUT_TAKEN_AFTER_STOP_MS));
+                    }
+                }
+            }
             // A question is a pending tool execution inside the turn, so the turn
             // has not ended. The screen shows the question (OD-19 (a)).
             ParkKind::QuestionPending => {
@@ -299,11 +541,4 @@ fn push(field: &mut Observed, item: ActivityItem) {
 
 fn remove_id(field: &mut Observed, id: &str) {
     field.items_mut().retain(|item| item.id.as_deref() != Some(id));
-}
-
-fn remove_first_text(field: &mut Observed, text: &str) {
-    let items = field.items_mut();
-    if let Some(index) = items.iter().position(|item| item.text.as_deref() == Some(text)) {
-        items.remove(index);
-    }
 }

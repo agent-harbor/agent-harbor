@@ -217,4 +217,14 @@ describe('Task Details starting-point branch-maintenance VM', () => {
 
     expect(vm, `log: ${logPath}`).toBeNull();
   });
+
+  it('shows no badge for a server that tracks no refs (the unconfigured 200)', () => {
+    const vm = buildTaskDetailsStartingPointMaintenanceStatus({
+      session: session('main'),
+      status: { configuredTrackedRefs: [], statuses: [], count: 0 },
+    });
+    const logPath = writeTestLog('starting-point-maintenance-unconfigured', String(vm));
+
+    expect(vm, `log: ${logPath}`).toBeNull();
+  });
 });

@@ -484,6 +484,7 @@ pub async fn inbox_for(
             .collect(),
         generated_at: ranked.now,
         next_change_at: ranked.next_change_at,
+        degraded: Vec::new(),
     })
 }
 
@@ -554,25 +555,36 @@ async fn ranked_inbox(
     })
 }
 
+/// An item's title: the session's description, else its prompt's title,
+/// unless the prompt is withheld. A placeholder in either place (the
+/// "Unknown task" a session without a task row reads back) is no title, so
+/// the clients label the item by agent, host and short id instead
+/// ([`InboxSessionSummary::label`]).
+fn inbox_title(description: Option<&str>, prompt: &str, withheld: bool) -> Option<String> {
+    let real = |text: &&str| !crate::handlers::sessions::placeholder_session_prompt(text.trim());
+    description.filter(real).map(str::to_string).or_else(|| {
+        (!withheld && real(&prompt))
+            .then(|| ah_domain_types::agent::session_prompt_title(prompt))
+            .flatten()
+    })
+}
+
 fn summary(session: &Session) -> InboxSessionSummary {
     let withheld = session.withholds(ah_rest_api_contract::SESSION_WITHHELD_PROMPT);
-    let title =
-        session
-            .description
-            .clone()
-            .filter(|title| !title.trim().is_empty())
-            .or_else(|| {
-                (!withheld)
-                    .then(|| ah_domain_types::agent::session_prompt_title(&session.task.prompt))
-                    .flatten()
-            });
-    InboxSessionSummary {
+    let mut summary = InboxSessionSummary {
         id: session.id.clone(),
-        title,
+        title: inbox_title(
+            session.description.as_deref(),
+            &session.task.prompt,
+            withheld,
+        ),
         host: session.workspace.host.clone().filter(|host| !host.is_empty()),
         agent: session.agent.agent.software,
         status: session.status.clone(),
-    }
+        label: String::new(),
+    };
+    summary.label = summary.label();
+    summary
 }
 
 fn wire_kind(kind: ah_inbox::InboxItemKind) -> InboxItemKind {
@@ -623,6 +635,7 @@ fn wire_item(item: RankedItem, context: ItemContext) -> InboxItem {
         entered_at: item.candidate.entered_at,
         question: context.question,
         cache_warmth: context.cache_warmth,
+        server: None,
     }
 }
 
@@ -837,6 +850,143 @@ fn expiry_notification(
         correlation_id: Some(key.clone()),
         idempotency_key: Some(key),
     }
+}
+
+// ---------------------------------------------------------------------------
+// A fleet's inbox through the local daemon
+// ---------------------------------------------------------------------------
+
+/// How long the daemon waits for one connected server's inbox before it
+/// serves the merge without it (listed as degraded): a slow hub must not
+/// hold the local inbox up.
+pub(crate) const FLEET_INBOX_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `local` merged with every connected server's inbox, when this daemon has
+/// a fleet (`specs/Inbox-Prioritization.md` § "A fleet's inbox through the
+/// local daemon"); `local` unchanged otherwise.
+pub(crate) async fn with_fleet(state: &AppState, local: InboxResponse) -> InboxResponse {
+    let Some(upstream) = state.config.fleet_upstream.get() else {
+        return local;
+    };
+    let servers = upstream.servers();
+    if servers.is_empty() {
+        return local;
+    }
+    let reads = servers.into_iter().map(|server| {
+        let upstream = upstream.clone();
+        async move {
+            let read =
+                tokio::time::timeout(FLEET_INBOX_TIMEOUT, upstream.inbox(&server.name)).await;
+            let result = match read {
+                Ok(Ok(inbox)) => Ok(inbox),
+                Ok(Err(error)) => Err(crate::error::ServerError::from(error).to_string()),
+                Err(_) => Err(format!(
+                    "its inbox did not answer within {} s",
+                    FLEET_INBOX_TIMEOUT.as_secs()
+                )),
+            };
+            (server.name, result)
+        }
+    });
+    merge_fleet_inboxes(local, futures::future::join_all(reads).await)
+}
+
+/// Merge the daemon's own inbox with its servers' (each in its server's
+/// order, or the reason it could not be read).
+///
+/// The stake that ranks items within a level never leaves a server, so the
+/// merged order is not recomputed: it repeatedly takes the best of the
+/// lists' first items by the rules the items show (§ "Order" rules 1 to 4
+/// and 6, as `ah_inbox`'s selector applies them), the local list first and
+/// the servers by name on a tie. Comparing only first items keeps each
+/// server's order and is well defined, where a comparator over all items
+/// that mixed a server's order with "the older first" could loop.
+pub(crate) fn merge_fleet_inboxes(
+    local: InboxResponse,
+    mut servers: Vec<(String, Result<InboxResponse, String>)>,
+) -> InboxResponse {
+    servers.sort_by(|(a, _), (b, _)| a.cmp(b));
+    let mut next_change_at = local.next_change_at;
+    let mut degraded = local.degraded;
+    let mut lists = vec![std::collections::VecDeque::from(local.items)];
+    for (server, read) in servers {
+        match read {
+            Ok(inbox) => {
+                next_change_at = match (next_change_at, inbox.next_change_at) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                lists.push(
+                    inbox
+                        .items
+                        .into_iter()
+                        .map(|mut item| {
+                            item.server = Some(server.clone());
+                            item
+                        })
+                        .collect(),
+                );
+            }
+            Err(reason) => {
+                degraded.push(ah_rest_api_contract::InboxDegradedServer { server, reason })
+            }
+        }
+    }
+
+    let mut items = Vec::with_capacity(lists.iter().map(std::collections::VecDeque::len).sum());
+    loop {
+        // The first list whose first item no later list's beats: on a tie
+        // the earlier list (local, then servers by name) wins.
+        let best = lists
+            .iter()
+            .enumerate()
+            .filter_map(|(index, list)| list.front().map(|item| (index, item)))
+            .reduce(|best, candidate| {
+                if merge_order(candidate.1, best.1) == std::cmp::Ordering::Less {
+                    candidate
+                } else {
+                    best
+                }
+            })
+            .map(|(index, _)| index);
+        let Some(index) = best else { break };
+        let Some(mut item) = lists[index].pop_front() else {
+            break;
+        };
+        item.position = u32::try_from(items.len() + 1).unwrap_or(u32::MAX);
+        items.push(item);
+    }
+
+    InboxResponse {
+        items,
+        generated_at: local.generated_at,
+        next_change_at,
+        degraded,
+    }
+}
+
+/// § "Order" as a served item shows it: higher effective priority, boosted
+/// first with the earlier deadline (an open-ended boost after every timed
+/// one), a stopped agent before async feedback, then the older. The stake
+/// (rule 5) is not on the wire.
+fn merge_order(a: &InboxItem, b: &InboxItem) -> std::cmp::Ordering {
+    let deadline_key = |item: &InboxItem| {
+        let deadline = item.boost.as_ref().and_then(|boost| boost.deadline);
+        (deadline.is_none(), deadline)
+    };
+    let stopped = |item: &InboxItem| item.kind != InboxItemKind::AsyncFeedback;
+    b.effective_priority
+        .cmp(&a.effective_priority)
+        .then_with(|| b.boost.is_some().cmp(&a.boost.is_some()))
+        .then_with(|| {
+            if a.boost.is_some() && b.boost.is_some() {
+                deadline_key(a).cmp(&deadline_key(b))
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .then_with(|| stopped(b).cmp(&stopped(a)))
+        .then_with(|| a.entered_at.cmp(&b.entered_at))
 }
 
 #[cfg(test)]

@@ -383,8 +383,9 @@ timeline, measured from the moment it entered the inbox:
   gate, and a category outside it is never answered, whatever the timer says. The
   `continue` action stays always allowed, as `ConsentBoundary` already makes it.
 - **Timing modes compose.** `time-to-answer` is the `elapsed` arm of
-  `--auto-answer-timing`; under `cache-deadline` or `earliest` the answer fires at
-  the cache deadline minus the fire margin when that comes first
+  `--auto-answer-timing`. Under `cache-deadline` the answer fires at the cache
+  deadline minus the fire margin instead, when that deadline applies; under
+  `earliest`, at whichever of the two comes first
   ([Inbox Prioritization → Deadline-anchored timing](Inbox-Prioritization.md#deadline-anchored-timing)).
   An explicitly configured autonomy curve overrides `time-to-answer` for the
   categories it covers.
@@ -403,6 +404,20 @@ timeline, measured from the moment it entered the inbox:
 All four are precedence-participating, with defaults applied after the layers merge,
 and are carried per task on `CreateTaskRequest` beside `autoAnswer`
 (`{ "manager": { "autoDraft": [...], "timeToPrepareDraft": "1m", "timeToAnswer": "10m", "drafter": "campaign-manager" } }`).
+
+`manager.auto-answer-timing` (Inbox Prioritization M6) chooses
+when the decision is evaluated, as the bullet above describes. It is resolved
+like the keys in the table: `--auto-answer-timing <elapsed|cache-deadline|earliest>`,
+then `AH_AUTO_ANSWER_TIMING`, then the repo-user, repo, user and system
+`[manager] auto-answer-timing`, with `elapsed` applied after the layers merge. An
+invalid value is an error naming its layer. It is carried per task as
+`{ "manager": { "autoAnswerTiming": "cache-deadline" } }`. The schedule, the fire
+margin and what the Manager may do at the deadline are specified in
+[Inbox Prioritization → Deadline-anchored timing](Inbox-Prioritization.md#deadline-anchored-timing).
+The setting is resolved, validated and carried to the task executor, but no Manager
+scheduler fires evaluations at a scheduled time yet, so it does not yet change when
+a running session is answered
+([issue](../issues/2026-11-05-manager-has-no-evaluation-scheduler.org)).
 
 ## Human Fallback: Inline Card + Inbox-on-Stop
 

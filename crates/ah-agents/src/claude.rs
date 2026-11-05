@@ -2092,6 +2092,22 @@ fn snapshot_hook_settings(
                 "command": format!("{} --activity resumed || true", activity_cmd),
                 "timeout": 10 }] }]),
         );
+        // A sub-agent is open from its `Agent` call to its `SubagentStop` (LU-M5).
+        // The start names the call's tool_use_id; the stop names only the
+        // sub-agent, and the command reads the call from the parent transcript.
+        hooks.insert(
+            "PreToolUse".to_string(),
+            serde_json::json!([{ "matcher": "Agent",
+                "hooks": [{ "type": "command",
+                "command": format!("{} --subagent started || true", activity_cmd),
+                "timeout": 10 }] }]),
+        );
+        hooks.insert(
+            "SubagentStop".to_string(),
+            serde_json::json!([{ "hooks": [{ "type": "command",
+                "command": format!("{} --subagent stopped || true", activity_cmd),
+                "timeout": 10 }] }]),
+        );
     }
     if let Some(snapshot_cmd) = snapshot_cmd {
         hooks.insert(
@@ -2142,6 +2158,27 @@ mod tests {
             settings["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"],
             "ah agent fs snapshot --activity resumed || true"
         );
+    }
+
+    /// A sub-agent is reported from its `Agent` call (PreToolUse, matched to that
+    /// tool only) to its `SubagentStop` (LU-M5). Both hooks run the same activity
+    /// command as the turn boundaries, and only with one installed.
+    #[test]
+    fn claude_hooks_report_the_sub_agent_start_and_stop() {
+        let settings = snapshot_hook_settings(Some("ah agent fs snapshot"), None);
+        assert_eq!(settings["hooks"]["PreToolUse"][0]["matcher"], "Agent");
+        assert_eq!(
+            settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+            "ah agent fs snapshot --subagent started || true"
+        );
+        assert_eq!(
+            settings["hooks"]["SubagentStop"][0]["hooks"][0]["command"],
+            "ah agent fs snapshot --subagent stopped || true"
+        );
+
+        let without = snapshot_hook_settings(None, None);
+        assert!(without["hooks"].get("SubagentStop").is_none(), "{without}");
+        assert!(without["hooks"].get("PreToolUse").is_none(), "{without}");
     }
 
     /// Continuous snapshots are opt-in: without a snapshot command the launch

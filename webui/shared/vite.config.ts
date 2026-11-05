@@ -23,7 +23,8 @@ function collectSourceEntries(directory: string): Record<string, string> {
     const stat = statSync(absolutePath);
 
     if (stat.isDirectory()) {
-      if (item === '__tests__') {
+      // Test-only code (tests and their fixtures) is not part of the library.
+      if (item === '__tests__' || item === '__fixtures__') {
         continue;
       }
 
