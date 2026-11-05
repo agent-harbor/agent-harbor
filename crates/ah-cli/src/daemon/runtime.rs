@@ -3160,6 +3160,19 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             .collect(),
     };
     let mut watchdog: Option<ShutdownWatchdog> = None;
+    super::displacement::spawn_test_child_if_requested();
+    // A daemon whose coordinates are taken over while it runs leaves once its
+    // children are gone, instead of running on unreachable beside its
+    // successor (`super::displacement`).
+    let displaced = async {
+        match instance_lock_guard.as_ref() {
+            Some(lock) => {
+                super::displacement::wait_until_displaced_and_idle(lock, pid_file_path.clone())
+                    .await
+            }
+            None => std::future::pending().await,
+        }
+    };
     let result = tokio::select! {
         join_res = &mut daemon_handle => {
             daemon_join_result(join_res)
@@ -3173,6 +3186,13 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         signal = shutdown_signals.recv() => {
             info!(signal, "received shutdown signal; exiting daemon");
             watchdog = Some(ShutdownWatchdog::arm(signal, owned_endpoints.clone(), 0));
+            daemon_handle.abort();
+            let _ = daemon_handle.await;
+            Ok(())
+        }
+        reason = displaced => {
+            warn!(%reason, "the displaced daemon has no children left; exiting");
+            watchdog = Some(ShutdownWatchdog::arm("displaced", owned_endpoints.clone(), 0));
             daemon_handle.abort();
             let _ = daemon_handle.await;
             Ok(())

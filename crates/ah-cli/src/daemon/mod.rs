@@ -42,6 +42,7 @@ pub mod activate;
 pub mod agent_screen_collector;
 pub mod browser_page_collector;
 pub mod desktop_input;
+pub(crate) mod displacement;
 pub mod footprint;
 pub(crate) mod handover;
 pub mod modes;
