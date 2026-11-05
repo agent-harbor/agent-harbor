@@ -135,6 +135,7 @@
     - [x] S3b: sessions in the TaskCard look and grid, every datum and action of the session card kept (share, stop, cancel, priority and warmth chips, origin and host, reported outcome, account and rate-limit badges, feedback badge, change summary, three fixed activity rows); no invented fields
     - [x] S3c: the draft card's repository and branch selectors, Arena and model chips kept deliberately and restyled to the compact look
     - [x] S3d: the Pages/Dashboard story renders DashboardPageView (Default and Empty, over a fixture with activity, a paused session awaiting input and finished sessions); the hand-composed DashboardPage story is deleted from Pages.stories.tsx (1048 to 850 lines) and the parity test passes
+    - [x] S3e: the Linux visual-regression baselines of the UI slice 3 and the task details page changed (task feed light and dark, mobile and tablet, draft card, active and completed session card, keyboard selection, save status, session details) are regenerated from the real production page. Still to do on their own platforms: the macOS and Windows baselines of the same ten tests. The toast, footer and diff-viewer baselines were already stale on Linux before this work and are left as they are
     - [ ] S4: each TDP and WTA requirement that names the dashboard is re-evaluated; the dashboard routes left the allowlist with S1, and Pages.stories.tsx stays on it for the other pages it still hand-composes
 
 *** Verification
