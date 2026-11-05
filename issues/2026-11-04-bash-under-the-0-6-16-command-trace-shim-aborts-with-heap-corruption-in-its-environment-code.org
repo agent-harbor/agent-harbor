@@ -98,3 +98,16 @@
   =just test-rr= / =test-soft= among them) fail when an agent runs it from
   its session, while CI, which has no shim, is unaffected. The current
   workaround is to run them with =env -u LD_PRELOAD=.
+
+* Also observed: a cargo child deadlocks between fork and exec (2026-11-05, nixos-ci-bare-003)
+
+  =just test-rust-package acp-client-runs-scenario= run from an agent session
+  stalled for 30 minutes in =scripts/build-fuse-test-binaries.sh=. Its
+  =cargo build --release --package ah-fs-snapshots-daemon --bins= (holding the
+  release target's =.cargo-lock= and the package cache) had a forked child
+  with the identical command line, no build-script environment, two zombie
+  =rustc= siblings, and =wchan= =futex_do_wait=. The child had
+  =libah_command_trace_shim.so= mapped: a fork of a multithreaded cargo that
+  waits on a lock before it reaches =exec=, which fits the shim's =fork=
+  wrapper. No output, no exit: the run hangs rather than aborts, so a caller
+  sees only silence. Killed and rerun with =env -u LD_PRELOAD=.

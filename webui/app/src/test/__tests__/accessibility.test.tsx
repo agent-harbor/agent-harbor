@@ -211,6 +211,7 @@ function setupMocks(
     changeAgentSelections: vi.fn(),
     canSubmit: () => true,
     isSubmitting: () => false,
+    interaction: () => ({}),
     submit: vi.fn(),
     removeDraft: vi.fn(),
     launchExtras: () => [],

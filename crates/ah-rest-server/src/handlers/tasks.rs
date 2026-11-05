@@ -2047,6 +2047,9 @@ pub(crate) async fn create_task_from_body(
                 if !effective.is_empty() {
                     executor_config = executor_config.auto_answer(effective);
                 }
+                if let Some(timing) = manager.auto_answer_timing {
+                    executor_config = executor_config.auto_answer_timing(timing);
+                }
             }
 
             let executor_config = executor_config.build().map_err(|e| {
@@ -2335,6 +2338,9 @@ pub(crate) async fn create_task_from_body(
                 let effective = manager.effective_auto_answer();
                 if !effective.is_empty() {
                     executor_config = executor_config.auto_answer(effective);
+                }
+                if let Some(timing) = manager.auto_answer_timing {
+                    executor_config = executor_config.auto_answer_timing(timing);
                 }
             }
 

@@ -5803,7 +5803,7 @@ mod watch_server_slot_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     //! Unit tests for the human-readable session formatters.
     //!
     //! These tests pin the bug fix for Issue B (`ah session show / logs /
@@ -6325,7 +6325,7 @@ mod tests {
         );
     }
 
-    fn sample_session() -> Session {
+    pub(crate) fn sample_session() -> Session {
         Session {
             id: "demo-repo/feature".to_string(),
             org_id: Some("tenant-alpha".to_string()),

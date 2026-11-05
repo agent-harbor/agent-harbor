@@ -391,6 +391,14 @@ An empty task card is always visible at the top of the task feed for immediate t
   - "Agent(s)" is plural if multiple agents are selected
   - Enter key launches the task (calls Go button action)
   - Shift+Enter creates a new line in the text area
+- **Validation messages wait for the user**: an untouched card is incomplete,
+  not in error, and shows no validation message ("Prompt is required",
+  "Select at least one model", "Select a repository"). They appear once the
+  user edits the card (types in the prompt, changes the models or the
+  repository) or tries to launch it (Enter in the text area while the card
+  cannot launch); from then on every requirement still unmet is listed, so a
+  disabled Go button always has its reason beside it. Focusing a control,
+  hydrating a saved draft and filling a default branch are not edits.
 
 ##### Task Description Text Area
 
@@ -808,10 +816,10 @@ After using the page on the real fleet the operator called it "very user-unfrien
         - **Components**: Text area for instructions, Agents selector (inherited from task, can override), Send button, Options button
         - **Forking behavior**: Dragging/positioning the card between events sets the fork point; events below fork point become "dimmed" (discarded timeline)
         - **CONTEXT indicator displayed within the instructions card**: Displays context window usage metrics
-          - **Visual Progress**: Circular progress indicator showing percentage used
+          - **Visual Progress**: Circular progress indicator showing percentage used: the session's context occupancy as [LLM-Request-Capture.md § LRC-AREQ3](LLM-Request-Capture.md#lrc-areq3) defines it, the figure the session viewer's status bar shows
           - **Token Breakdown**: Shows input tokens, output tokens, and total used vs limit
           - **Warning States**: Yellow at 60-80% usage, red at 80%+ usage
-          - **Hover Detail**: Tooltip with full breakdown and cost estimates
+          - **Hover Detail**: Tooltip with full breakdown and cost estimates: the context breakdown of [LRC-AREQ4](LLM-Request-Capture.md#lrc-areq4) and the session cost of [LRC-AREQ2](LLM-Request-Capture.md#lrc-areq2)
       - **Chat box** (bottom 20% of panel): Chat box for sending agent instructions/prompts
         - **Context Window Indicator** (upper right corner): Advanced token usage tracking
           - **Visual Indicator**: Circular progress indicator with percentage display

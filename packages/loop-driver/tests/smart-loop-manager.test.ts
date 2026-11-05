@@ -15,6 +15,9 @@
  * @see packages/loop-driver/src/strategies/smart-loop.ts
  */
 
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
 import { describe, it, expect } from 'vitest';
 
 import {
@@ -573,6 +576,32 @@ describe('renderAnswerQuestionPrompt', () => {
     expect(result).toContain('medium autonomy');
     // No unresolved placeholders remain
     expect(result).not.toContain('{{');
+  });
+
+  it('fills every placeholder of the shipped ah-lib template', () => {
+    // The real template, not a copy: a placeholder added to the ah-lib file
+    // must be filled here too, or the Manager is sent a literal `{{VAR}}`.
+    const shipped = readFileSync(
+      fileURLToPath(
+        new URL('../../../ah-lib/agents/manager/Answer-Implementer-Question.md', import.meta.url),
+      ),
+      'utf8',
+    );
+    const result = renderAnswerQuestionPrompt(shipped, {
+      question: 'Which database?',
+      askingAgentMessages: '',
+      currentPlan: '',
+      autonomyBias: 0.5,
+      elapsedSinceRequest: '1h 0m',
+      recommendation: '',
+      specRoot: '/repo/specs',
+      consentBoundary: 'continue only',
+      userPreferences: '',
+      instructionsInbox: '',
+    });
+
+    expect(result.match(/\{\{[A-Z_]+\}\}/g) ?? []).toEqual([]);
+    expect(result).toContain('this evaluation is on the elapsed-time schedule');
   });
 });
 
