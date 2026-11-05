@@ -508,6 +508,163 @@ settings they are read from the command line and the environment at startup:
 - **Visual gallery** (`electron-app/scripts/capture-tray-icon-gallery.ts`): renders every state × animation phase × agent-count variant — plus the macOS monochrome rows — into a single PNG sprite-sheet (`screenshots/tray-icon-gallery.png`) against a split light/dark background. The renderer has no Electron dependencies, so the gallery rasterizes via `sharp` without booting the full app. Used with the [visual review workflow](../docs/contributors/how-to-iterate-on-visual-designs.md) to iterate on legibility, contrast, fill discrimination, and badge centering.
 - **Storybook stories** (`webui/app/src/stories/electron/TrayIcon.stories.tsx`): mount the same pure renderer (via the `@agent-harbor/tray-activity` alias) for live, interactive design review. Provided stories include the full state gallery (static and animated), per-state focused views, an Idle Decay Timeline that fast-forwards the 10-minute decay in ~10 seconds, a streaming-rate demo, and dedicated **macOS — light appearance** / **macOS — dark appearance** stories that mirror the activity gallery in monochrome. The Playground story exposes every TrayActivity input plus an `appearance` selector (`state` / `mac-light` / `mac-dark`) so any input combination can be previewed in either rendering mode. The Storybook test runner verifies all stories render without errors.
 
+## The App Works and Shows the Fleet `(proposed)`
+
+> **Status:** ☐ Proposed, pending the operator. Written for the operator's
+> report of 2026-11-05 on the Nix-built app of agent-harbor `f0c31f91`
+> (operator-request ledger row R30). Plan:
+> [2026-11-05-macOS-App-Packaging-and-Fleet-View.milestones.org](../milestones/2026-11-05-macOS-App-Packaging-and-Fleet-View.milestones.org).
+
+The operator's report, verbatim: "it was showing me a black screen for quite
+some time before loading the dashboard"; "The app doesn't show me inbox
+notifications like the hub's webui. I also don't see the hub's tasks on the
+dashboard. It shows 'No executors'. Clicking on Account limits doesn't do
+anything." and "Actually, clicking on anything doesn't work." DevTools showed
+`Unable to load preload script: …/dist-electron/renderer/preload.mjs` (ENOENT).
+
+### DAPP-AREQ1: Every window of a packaged app works
+
+Every packaged build (the Nix-built macOS app, the DMG and `.pkg`, the Linux
+and Windows packages) contains every file its main process loads: the
+preloads of the main, onboarding and Health windows and the onboarding and
+Health renderers. In the main window `window.electronAPI` exists, an IPC call
+(`getAppVersion`) answers, and the WebUI responds to clicks, including the top
+bar's "Account limits".
+
+**Cause of the report (2026-11-05).** db609145a (2026-11-04) added the Health
+window's preload as a second input of the one preload build in
+`electron-app/vite.config.ts`. `vite-plugin-electron/simple` builds every
+preload with `output.inlineDynamicImports: true` (a sandboxed preload must be
+one CommonJS file), which Rollup refuses for more than one input, so the
+preload build failed. `build:dev` ran `(vite build || true)`, which hid the
+failure; `index.js` and the two renderers come from other builds, so the
+payload looked complete. The DMG pipeline runs the same `build:dev`.
+
+**Design.**
+
+- One preload build per preload (`preloadBuild()` in `vite.config.ts`, the
+  flat `vite-plugin-electron` API with the output options the `simple` API
+  used). `build:dev` no longer ignores a failed `vite build`.
+- `electron-app/bundle-files.json` lists every file the main process loads
+  relative to `dist-electron/`. `scripts/check-electron-app-payload.py` checks
+  a `dist-electron/` directory or a finished `.app`: each file present and not
+  empty, each local `src`/`href` of the HTML files present, each preload one
+  CommonJS file. It runs in the Nix derivation (`electronAppDist`, and the
+  finished bundle before signing) and in `scripts/build-macos-electron-app.sh`
+  before electron-builder. The Linux and Windows packages run the same
+  `build:dev`, so a failed preload build now fails them too; running the
+  checker in their pipelines is a follow-up.
+- A unit test fails when `src/main` gains a `join(__dirname, …)` path that the
+  manifest neither lists nor names as development-only.
+
+**Tests.** `scripts/test_check_electron_app_payload.py` (the checker and the
+source scan; it fails on the payload of `f0c31f91`). `electron-app/tests/packaged-app.spec.ts`
+launches a copy of a built `Agent Harbor.app` (path in `AH_PACKAGED_APP`) the
+way the [packaged-build check](#tests) does (its own `AH_HOME`, `WEBUI_URL` at
+the Electron tests' mock server, `PLAYWRIGHT_TEST=1`, the Background Process
+binary removed so nothing is registered for login) and asserts: no
+`preload-error` and no "Unable to load preload script" console message,
+`window.electronAPI` present, `getAppVersion()` equal to the bundle's
+`CFBundleShortVersionString`, and the top bar's "Account limits" opening the
+dashboard. On the payload of `f0c31f91` (the copy with its preloads removed)
+it fails.
+
+### DAPP-AREQ2: The window shows a branded loading state at once
+
+Launching the app shows its window within 2 seconds of its main process
+starting (Electron's own start, about 0.8 s on an M1, included), with the
+Agent Harbor mark and "Starting Agent Harbor…" on the WebUI's page colour, never an empty
+or black window. The loading state stays until the WebUI's first page has
+rendered its content, then gives way to it without a flash. A start that
+fails replaces it with the existing error page.
+
+**Cause.** The main window was created hidden and shown on its first
+`ready-to-show` or `did-finish-load`, but nothing was loaded into it until
+`ah webui` was ready and the GUI token obtained (`ah webui --gui-token`, a
+spawn and a daemon round trip). When the WebUI page did load, the window
+appeared on the WebUI's page colour (`--surface-page`, `#05070d`) while the
+WebUI fetched its first data. The measured phases are recorded in the plan.
+
+**Design.** The main window is created with `backgroundColor` set to the
+WebUI's page colour and immediately loads the loading page
+(`electron-app/src/main/loading-page.ts`): a `data:` URL, so nothing is
+packaged for it, with no script and a CSP that allows none. It draws the
+mark (the 13-dot geometry the tray icon uses, in the logo gradient), the app
+name and a status line, which the main process sets with
+`executeJavaScript` as start-up proceeds ("Starting Agent Harbor…",
+"Connecting…", "Loading…"). The window is shown on that page's first paint.
+The WebUI URL is loaded when the subprocess is ready, as before; Electron
+keeps the loading page on screen until the WebUI's page commits.
+
+**Test.** `electron-app/tests/startup-timing.spec.ts` launches the app (the
+unpackaged build with a stand-in `ah webui` that becomes ready after 3 s,
+and with `AH_PACKAGED_APP` the packaged copy whose WebUI serves its first
+page 3 s late) and asserts: the window is visible within 2 s of the main
+process starting and shows the loading page then, a `capturePage` sample
+has the mark's colours, the status line is set, and the WebUI's top bar
+replaces it after the delay. It records the times in its log. On the code
+before this change the window first appeared at 3.8 s, on the WebUI.
+
+### DAPP-AREQ3: The app shows the configured hub like the hub's own WebUI
+
+On a workstation whose daemon is connected to a hub (`[servers.<name>]`,
+[Self-Hosted-Fleet.md §3.8](Self-Hosted-Fleet.md#38-a-desktop-workstation-as-the-interface-to-the-fleet)),
+the app shows what the hub's WebUI shows the operator, through the local
+daemon (the app still talks to nothing else):
+
+1. **Tasks and sessions.** The dashboard lists the hub's sessions with their
+   server and executor (Self-Hosted-Fleet M15, implemented), and they open
+   when clicked.
+2. **Executors.** The executor summary counts the hub's executors: the
+   daemon's `GET /api/v1/executors/summary` adds each connected server's own
+   summary (its `GET /api/v1/executors/summary`, read over the daemon's
+   connection with the catalog entry's credential, M13–M15) to its own
+   counts and lists it under `servers` (`server`, `total`, `available`,
+   `byOs`, or `error` when the server is not online or did not answer
+   within 3 s, in which case it is not counted). The daemon asks each server
+   for `?scope=local`, its own executors only, so two daemons connected to
+   each other never ask each other in a loop and a hub two of them share is
+   counted once. "No executors" means none anywhere; with nothing counted
+   and a server unreachable the badge says so ("No executors (1 server
+   unreachable)").
+3. **Inbox.** The daemon's `GET /api/v1/inbox` includes the connected hub's
+   inbox items, each tagged with its server (an optional item field; absent
+   for a local item), in one order; an item opens its fleet session through
+   the daemon (M15's routing). A hub that cannot be asked leaves the local
+   items and marks the response `degraded` with the server's name. The
+   order across servers is specified in
+   [Inbox-Prioritization.md](Inbox-Prioritization.md) (an amendment the
+   inbox work owns).
+4. **Notifications.** An inbox item that waits for the operator's input
+   (`blocked_question`, `permission_gate`, `login_request` or `ended_turn`;
+   not `async_feedback`), local or from the hub, raises one OS notification
+   from the app, once per item (its `id` with its server);
+   clicking it opens the item's session in the app. This is the
+   "needs input" notification of Self-Hosted-Fleet §3.8 (its M16).
+
+The hub's credential and address never reach the renderer, as for M15's
+terminal bridge.
+
+**Tests.** A Rust integration test per relay against a stub hub (the existing
+fleet-session test harness of M15): the summary adds the hub's counts and
+lists it under `servers`; an unreachable hub is listed with `error` and the
+summary still answers within the timeout; the inbox includes the hub's items
+tagged with their server and is `degraded` when the hub is down. The
+app's notifier (`electron-app/src/main/inbox-notifications.ts`) is tested
+over scripted inbox bodies through an injected fetch: only the three
+awaiting-input kinds notify, the items waiting at start are the baseline,
+each later item notifies once, and neither a failed poll, a daemon restart
+nor an item that drops out and returns notifies again. A live check on m1
+against `macbook-2012` compares the app's executor count and inbox length
+with `ah inbox list --server macbook-2012`.
+
+**Notifications, design.** The main process polls the daemon's inbox every
+15 s while the WebUI is ready. The items waiting when the app starts raise
+no notification (the WebUI's inbox shows them; 86 items on the operator's
+hub would otherwise be a burst at every launch). Item ids stay remembered
+after the item leaves the inbox (up to 5,000), so an item that disappears
+while a hub is unreachable and returns does not notify twice.
+
 ## Health Page `(proposed)`
 
 > **Status:** ☐ Proposed, pending the operator. Serves

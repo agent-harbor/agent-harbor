@@ -1,0 +1,210 @@
+#+TITLE: macOS App Packaging and Fleet View Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Build the Nix app on m1 from the committed tree and run tests/packaged-app.spec.ts and tests/startup-timing.spec.ts against it (and packaged-app.spec.ts against a copy with its preloads removed, which must fail). Regenerate public-repo/api/openapi.json for the ExecutorSummaryResponse.servers field and run the ah-rest-server relay test. Agree the inbox relay owner with the inbox session (nixos-ci-bare-003:inbox@agent-upgrades), then MAF-M4 and MAF-M5. The operator approves the DAPP-AREQ1..3 spec section.
+  :last_updated: 2026-11-05
+  :current_milestone: MAF-M1
+  :executive_summary: The Nix app of f0c31f91 shipped without its preloads (a failed preload build hidden by `vite build || true`); fixed with per-preload builds and a payload check in every macOS build. Loading state and the hub's executors in the app in progress; hub inbox and notifications planned.
+  :status: active
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: The packaged macOS app works (every window's preload loads, clicks and IPC work), shows a branded loading state at once instead of a black window, and shows the configured hub's tasks, executors and inbox like the hub's own WebUI, with OS notifications for items awaiting input (operator-request ledger row R30).
+  :related_specs: [[file:../specs/Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]] (§ The App Works and Shows the Fleet, DAPP-AREQ1..3), [[file:../specs/Self-Hosted-Fleet.md][Self-Hosted-Fleet.md]] (§3.8), [[file:../specs/Packaging.md][Packaging.md]] (§ Nix-Built macOS App)
+  :END:
+
+  The operator's report (2026-11-05, m1-mini, app from pin8 = agent-harbor
+  =f0c31f91=): a black screen for some time before the dashboard; no inbox
+  notifications like the hub's WebUI; no hub tasks on the dashboard; "No
+  executors"; clicking on anything does nothing. DevTools: =Unable to load
+  preload script: …/dist-electron/renderer/preload.mjs= (ENOENT).
+
+  Measured on m1 (2026-11-05), whose daemon is connected to the same hub
+  (=[servers.macbook-2012]=, online): the daemon's =GET /api/v1/sessions=
+  already includes the hub's sessions (Self-Hosted-Fleet M15);
+  =GET /api/v1/executors/summary= counted 0 (local only) while the hub has 9
+  executors; =GET /api/v1/inbox= had 1 item while the hub's inbox
+  (=ah inbox list --server macbook-2012=) had 86.
+
+  Published builds: no tag contains db609145a (the commit that broke the
+  preload build); the latest release is v0.6.16 (2026-10-23). The one
+  release.yml run on a commit containing it (41948982353, =c26d46d7a4=) failed
+  before packaging (=nix build .#ai-coding-agents=) and published nothing. So
+  no DMG, cask or download needs replacing; the next release run carries the
+  fix.
+
+  Host: m1 (aarch64-darwin builds and the app tests). m4 lacks the disk space;
+  m1-mini is the operator's desktop and is never touched except to read.
+
+* Milestones
+
+** MAF-M1: Every window of the packaged app works (DAPP-AREQ1)
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :complexity: medium
+   :requires: os.macos
+   :END:
+
+*** Deliverables
+    - [x] Root cause: db609145a added the Health preload as a second input of the single preload build; =vite-plugin-electron/simple= forces =output.inlineDynamicImports: true=, which Rollup refuses for several inputs, so the preload build failed; =build:dev='s =(vite build || true)= hid it. The DMG pipeline runs the same =build:dev=.
+    - [x] =electron-app/vite.config.ts=: one preload build per preload (=preloadBuild()=, the flat =vite-plugin-electron= API with the =simple= API's output options).
+    - [x] =build:dev= runs =vite build= without =|| true= (fingerprint repinned in =nix/webui-csr.nix= and =tests/webui_csr_deps_contract.py=; the dependency set and the cache hash are unchanged).
+    - [x] =electron-app/bundle-files.json= and =scripts/check-electron-app-payload.py=, run in =electronAppDist=, on the finished bundle before signing (=nix/macos-app.nix=) and in =scripts/build-macos-electron-app.sh= (DMG).
+    - [x] Browser-automation shell: its preload path pointed outside =dist-electron= and never loaded (and could not work with context isolation off); the dead reference is removed.
+    - [x] Sweep for ignored build failures: no =package.json= script remains with =|| true=; =electron-app/scripts/copy-cli-binary.sh= no longer ignores a failed ad-hoc signature. The remaining =|| true= in the packaging scripts are diagnostics, cleanup, or =install_name_tool= rewrites that a later =/nix/store= reference check backs.
+    - [x] Issue: [[file:../issues/2026-11-05-the-packaged-macos-app-has-no-preload-scripts.org][the packaged macOS app has no preload scripts]].
+    - [x] Adversarial review (separate reviewer, 2026-11-05): 14 findings, of which the fixed ones are the executor-relay recursion and double counting, the loading page cancelled under =WEBUI_URL=, the missing OpenAPI regeneration, the notification kinds, "No executors" for an unreachable hub, asking offline servers, formatting, the preload-error listener, the test's WebUI-ready condition and capture retry, and stale comments; the inbox relay (MAF-M4) and the Linux/Windows checker run are tracked as open.
+    - [x] The Nix app built on m1 (=8qsh98dw…-agent-harbor-macos-app-0.6.16=) passes the payload check inside its build (=electronAppDist= and the finished bundle) and =tests/packaged-app.spec.ts=; a copy with its preload removed fails both.
+    - [ ] Pushed to =agents=; hashes sent to the manager for the next pin.
+
+*** Spec Changes
+    - spec: specs/Agent-Harbor-GUI.md
+      sections: The App Works and Shows the Fleet (DAPP-AREQ1)
+      summary: New requirement that every window of a packaged app works, with the cause of the 2026-11-05 report, the per-preload build, the payload manifest and checker, and the tests.
+      commits: pending
+      approval: pending
+    - spec: specs/Packaging.md
+      sections: Nix-Built macOS App
+      summary: The bundle row names the payload check run in electronAppDist, on the finished bundle and in the DMG script.
+      commits: pending
+      approval: pending
+
+*** Verification
+    - test_name: python3 -m unittest scripts/test_check_electron_app_payload.py
+      description: The payload checker (missing, empty, HTML assets, split or ES-module preloads, the app layout) and the source scan that every join(__dirname, ...) path of src/main is in bundle-files.json.
+      status: passing 2026-11-05 on m1 (16 tests)
+
+    - test_name: python3 scripts/check-electron-app-payload.py --dist-electron
+      description: Against the electronAppDist payload of the unfixed tree it reports "missing: renderer/preload.mjs" and "missing: renderer/health-preload.mjs" (exit 1); against the fixed local build:dev output it passes.
+      status: passing 2026-11-05 on m1 (fails on the unfixed payload as required; passes on the fixed build, 5 files)
+
+    - test_name: loads its preload, answers IPC and opens Account limits from the top bar menu
+      file: electron-app/tests/packaged-app.spec.ts
+      description: The built Agent Harbor.app (AH_PACKAGED_APP), copied and isolated: no preload error, window.electronAPI present, getAppVersion() equals the bundle version, the top bar menu's Account limits opens the dashboard, no "Unable to load preload script" in the renderer log.
+      status: passing 2026-11-05 on m1 against the Nix-built /nix/store/8qsh98dwsbw4xyv7bkhmxm5rbr0s67v3-agent-harbor-macos-app-0.6.16 (built from the tree with the preload fix, before the loading page); failing, as required, on a copy of it with renderer/preload.mjs removed (window.electronAPI undefined), which the payload check also rejects
+
+*** Key Source Files
+    - electron-app/vite.config.ts - =preloadBuild()=, one build per preload.
+    - electron-app/package.json - =build:dev=.
+    - electron-app/bundle-files.json - the files the main process loads.
+    - scripts/check-electron-app-payload.py - the payload checker.
+    - nix/macos-app.nix - runs the checker in =electronAppDist= and on the bundle.
+    - scripts/build-macos-electron-app.sh - runs it before electron-builder.
+    - electron-app/tests/helpers/packaged-app.ts - launching an isolated copy of a built app.
+
+** MAF-M2: A branded loading state at once (DAPP-AREQ2)
+   :PROPERTIES:
+   :status: partially_completed
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [x] =electron-app/src/main/loading-page.ts=: the loading page (the 13-dot mark in the logo gradient, the name, a status line) as a script-free =data:= URL on the WebUI's page colour.
+    - [x] The main window is created with that background colour, loads the loading page at once and is shown on its first paint; the status line follows start-up ("Starting Agent Harbor…", "Connecting…", "Loading…").
+    - [x] Measured (m1, unpackaged app, =ah webui= taking 3 s): before, the window first appeared at 3.8 s of main-process uptime, already on the WebUI (it was created hidden and nothing was loaded until =ah webui= was ready and the GUI token fetched); after, it appears at 0.8–1.1 s on the loading page, and the WebUI's top bar replaces it at about 5 s.
+    - [x] The error pages set their own colours (the window background is now dark) and are percent-encoded: as unencoded =data:text/html,= URLs the first =#= cut them off, so their error details never showed.
+    - [x] With =WEBUI_URL= the WebUI load waits for the loading page to commit, so it does not cancel it (adversarial review finding 3).
+    - [ ] The packaged-app case of the timing test against the Nix-built app, and a measurement of the operator's real start (=ah webui= of the real daemon) with the packaged app.
+
+*** Spec Changes
+    - spec: specs/Agent-Harbor-GUI.md
+      sections: The App Works and Shows the Fleet (DAPP-AREQ2)
+      summary: The window shows a branded loading state within 1 s and keeps it until the WebUI has loaded.
+      commits: pending
+      approval: pending
+
+*** Verification
+    - test_name: loading page
+      file: electron-app/src/main/__tests__/loading-page.test.ts
+      description: The page's mark, name, status line and colour; no script and a CSP forbidding one; escaping; the data URL (also with a #); the status script sets text only and does nothing on another page.
+      status: passing 2026-11-05 on m1 (7 tests)
+
+    - test_name: the window shows the loading page while ah webui starts
+      file: electron-app/tests/startup-timing.spec.ts
+      description: Unpackaged app with a stand-in ah whose webui is ready after 3 s: the window is visible within 2 s of the main process's start, on the loading page, with the mark drawn, and the WebUI's top bar replaces it.
+      status: passing 2026-11-05 on m1 (visible at 1124 ms on the loading page, top bar at 5270 ms); failing on the code before the change (visible at 3828 ms, on the WebUI), as required
+
+    - test_name: the packaged app shows the loading page while its WebUI loads
+      file: electron-app/tests/startup-timing.spec.ts
+      description: The same against the packaged copy whose WebUI serves its first page 3 s late.
+      status: failing 2026-11-05 on m1 against 8qsh98dw… as expected (that build predates the loading page: window first visible at 3453 ms); to be re-run on a build of the pushed tree
+
+** MAF-M3: The hub's executors in the app (DAPP-AREQ3 item 2)
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [x] =FleetUpstream::executor_summary= (the hub's own =GET /api/v1/executors/summary= over the daemon's connection), served by =UpstreamBroker= through =RestClient::get_executor_summary=.
+    - [x] The daemon's summary adds each connected server's counts, asked concurrently within 3 s each for =?scope=local= (its own executors only: two daemons connected to each other never ask each other in a loop, and a shared hub is counted once), and lists them under =servers=; a server that is not online is listed at once with its state, one that fails or times out with the reason.
+    - [x] WebUI: the executor dropdown lists the connected servers (=serverRows=), an unreachable one as such, and the badge says "No executors (1 server unreachable)" instead of "No executors" when nothing was counted because a server could not be asked.
+    - [x] =public-repo/api/openapi.json= regenerated (=cargo run -p ah-rest-api-contract --example dump_openapi=; the only change is the new schema and field).
+    - [ ] Live check on m1: the app's badge shows the hub's executor count.
+
+*** Verification
+    - test_name: daemon_summary_counts_the_connected_hubs_executors
+      file: crates/ah-rest-server/tests/executor_summary_fleet_relay.rs
+      description: A real server with a stand-in upstream of three hubs (answering, refusing, never answering): the hub's counts are added, every server listed, the silent one with "no answer within 3 s", and the request answers within 10 s.
+      status: pending
+
+    - test_name: a_server_connected_to_none_keeps_the_old_shape
+      file: crates/ah-rest-server/tests/executor_summary_fleet_relay.rs
+      description: Without connected servers the response has no servers field.
+      status: pending
+
+    - test_name: the_local_scope_asks_no_connected_server
+      file: crates/ah-rest-server/tests/executor_summary_fleet_relay.rs
+      description: A ?scope=local request (what a daemon asks another server for) asks no connected server.
+      status: pending
+
+    - test_name: ExecutorSummaryVM server rows
+      file: webui/app/src/viewmodel/__tests__/executor-summary-vm.test.ts
+      description: The dropdown's server rows, with counts or "unreachable", and the badge text when only an unreachable server could have counted.
+      status: passing 2026-11-05 on m1 (48 tests in the file)
+
+** MAF-M4: The hub's inbox in the app (DAPP-AREQ3 item 3)
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [x] Owner agreed (2026-11-05): the inbox session (nixos-ci-bare-003:inbox@agent-upgrades) implements the hub merge in =crates/ah-rest-server/src/inbox.rs=: each merged item carries an optional =server=, the response a =degraded= marker per unreachable server, the order across servers per an Inbox-Prioritization.md amendment it drafts first.
+    - [ ] The daemon's =GET /api/v1/inbox= includes each connected hub's items (its =GET /api/v1/inbox= over the daemon's connection), tagged with the server, in one order, =degraded= with the server's name when it cannot be asked.
+    - [ ] An item of a hub session opens that session through the daemon (M15 routing).
+
+** MAF-M5: OS notifications for items awaiting input (DAPP-AREQ3 item 4)
+   :PROPERTIES:
+   :status: partially_completed
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [x] =electron-app/src/main/inbox-notifications.ts=: the main process polls the daemon's inbox every 15 s while the WebUI is ready and raises one OS notification per new item awaiting input (=blocked_question=, =permission_gate=, =login_request=, =ended_turn=; keyed on the item's =server= and =id=, as the inbox session advised); the items waiting at start are the baseline; clicking opens =/tasks/<session>=.
+    - [x] Unit tests over scripted inbox bodies (injected fetch and timers).
+    - [ ] Hub items notify once MAF-M4 adds them to the daemon's inbox (until then only local items do).
+
+*** Verification
+    - test_name: inbox notifications
+      file: electron-app/src/main/__tests__/inbox-notifications.test.ts
+      description: Which kinds notify; malformed bodies; the text (session and server, one line); the baseline; each new item once; no repeat after a failed poll, a daemon restart or an item that drops out and returns; the same id on another server is another item.
+      status: passing 2026-11-05 on m1 (7 tests)
+
+** MAF-M6: The fixed app on the operator's desktop
+   :PROPERTIES:
+   :status: planned
+   :depends_on: MAF-M1 MAF-M2 MAF-M3
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] The manager pins the pushed revision in dotfiles and re-installs the app on m1-mini through home-switch.
+    - [ ] The operator confirms: no black window, clicks work, Account limits opens, the badge counts the hub's executors.
