@@ -19,9 +19,9 @@
 //! (`ah_config_types::inbox::InboxConfig`), so a misspelled level reaches this
 //! resolver instead of silently dropping its whole file.
 
+use crate::layered_setting::LayeredSetting;
 use ah_domain_types::SessionPriority;
-use anyhow::{Result, bail};
-use config_core::Scope;
+use anyhow::Result;
 use config_core::provenance::Provenance;
 use std::path::{Path, PathBuf};
 
@@ -67,14 +67,12 @@ pub fn resolve_session_priority_with_source(
     flag: Option<SessionPriority>,
     provenance: &Provenance,
 ) -> Result<ResolvedPriority> {
-    let env = validated_layers(provenance, ENV_PRIORITY_KEY)?;
-    let files = validated_layers(provenance, DEFAULT_PRIORITY_KEY)?;
-    // `changes` lists layers in the order they were merged, lowest precedence
-    // first, so the last entry is the effective value of each key.
-    let chosen = flag
-        .map(|level| (level, FLAG_LABEL.to_string()))
-        .or_else(|| env.last().map(|(scope, level)| (*level, layer_label(*scope))))
-        .or_else(|| files.last().map(|(scope, level)| (*level, layer_label(*scope))));
+    // Resolved even under the flag, so an invalid layer is still reported.
+    let layered = PRIORITY_SETTING.effective::<SessionPriority>(provenance)?;
+    let chosen = match flag {
+        Some(level) => Some((level, FLAG_LABEL.to_string())),
+        None => layered.map(|(scope, level)| (level, PRIORITY_SETTING.layer_label(scope))),
+    };
     Ok(match chosen {
         Some((level, source)) => ResolvedPriority {
             level,
@@ -612,52 +610,15 @@ fn non_empty_env(name: &str) -> Option<String> {
 /// How `--priority` is named when it is the layer that chose the level.
 const FLAG_LABEL: &str = "--priority";
 
-/// Every level `key` was set to, lowest-precedence layer first, each
-/// validated, with an error naming the layer of the first invalid one.
-fn validated_layers(provenance: &Provenance, key: &str) -> Result<Vec<(Scope, SessionPriority)>> {
-    let Some(changes) = provenance.changes.get(key) else {
-        return Ok(Vec::new());
-    };
-    let mut levels = Vec::with_capacity(changes.len());
-    for (scope, value) in changes {
-        let parsed = value.as_str().map(str::parse::<SessionPriority>);
-        match parsed {
-            Some(Ok(level)) => levels.push((*scope, level)),
-            Some(Err(error)) => {
-                bail!(
-                    "invalid {} in {}: {error}",
-                    key_label(key),
-                    layer_label(*scope)
-                )
-            }
-            None => bail!(
-                "invalid {} in {}: expected a string, one of urgent, high, normal, low; got {value}",
-                key_label(key),
-                layer_label(*scope)
-            ),
-        }
-    }
-    Ok(levels)
-}
-
-/// How the setting is spelled where the user wrote it.
-fn key_label(key: &str) -> &'static str {
-    if key == ENV_PRIORITY_KEY {
-        "session priority"
-    } else {
-        "[inbox] default-priority"
-    }
-}
-
-/// The layer, as a user would look for it.
-fn layer_label(scope: Scope) -> String {
-    match scope {
-        Scope::Env => format!("the {PRIORITY_ENV_VAR} environment variable"),
-        Scope::Flags => "the command-line flags".to_string(),
-        Scope::CliConfig => "the --config file".to_string(),
-        other => format!("the {} configuration layer", other.policy_tag()),
-    }
-}
+/// `--priority`'s environment and file spellings (`crate::layered_setting`).
+const PRIORITY_SETTING: LayeredSetting = LayeredSetting {
+    env_var: PRIORITY_ENV_VAR,
+    env_key: ENV_PRIORITY_KEY,
+    env_label: "session priority",
+    file_key: DEFAULT_PRIORITY_KEY,
+    file_label: "[inbox] default-priority",
+    expected: "one of urgent, high, normal, low",
+};
 
 #[cfg(test)]
 mod tests {
@@ -822,6 +783,63 @@ mod tests {
             format!("{error:#}")
                 .starts_with("invalid [inbox] default-priority in the repo configuration layer: "),
             "{error:#}"
+        );
+    }
+
+    /// The `--config` file sits above `AH_PRIORITY`, as for every other key,
+    /// and a file that writes the environment's bare top-level `priority` is
+    /// not taken for the environment (both were once ranked by key, not by
+    /// layer).
+    ///
+    /// @tag inbox-prioritization
+    /// @spec specs/Configuration.md
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_priority_ranks_layers_by_scope() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = dir.path();
+        let write = |name: &str, body: &str| {
+            let path = dir.join(format!("{name}.toml"));
+            std::fs::write(&path, body).expect("write layer");
+            path
+        };
+        let load = |system: &str, user: &str, cli: Option<&str>, env: Option<&str>| {
+            let paths = config_core::paths::Paths {
+                system: write("system", system),
+                user: write("user", user),
+                repo: None,
+                repo_user: None,
+                cli_config: cli.map(|body| write("cli", body)),
+            };
+            match env {
+                Some(value) => unsafe { std::env::set_var(PRIORITY_ENV_VAR, value) },
+                None => unsafe { std::env::remove_var(PRIORITY_ENV_VAR) },
+            }
+            let resolved = config_core::load_all(&paths, None).expect("load layers");
+            resolve_session_priority(None, &resolved.provenance).expect("resolve")
+        };
+        let quiet = "ui = \"tui\"\n";
+
+        assert_eq!(
+            load(
+                quiet,
+                quiet,
+                Some("[inbox]\ndefault-priority = \"urgent\"\n"),
+                Some("low")
+            ),
+            SessionPriority::Urgent,
+            "the --config file beats AH_PRIORITY"
+        );
+        assert_eq!(
+            load(
+                "priority = \"urgent\"\n",
+                "[inbox]\ndefault-priority = \"low\"\n",
+                None,
+                None
+            ),
+            SessionPriority::Low,
+            "a top-level key in a file does not pose as the environment"
         );
     }
 

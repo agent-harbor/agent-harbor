@@ -287,3 +287,46 @@ fn test_inbox_settings_resolve_from_config() {
         );
     }
 }
+
+/// An item's title is the session's description, else its prompt's title;
+/// a placeholder prompt (the "Unknown task" a session without a task row
+/// reads back, or a launcher's "claude session") is no title at all, so the
+/// clients fall back to the agent, host and short id instead of showing it.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Inbox-Prioritization.md#navigation
+#[test]
+fn test_inbox_title_skips_placeholder_prompts() {
+    assert_eq!(
+        inbox_title(Some("Fix the parser"), "Unknown task", false).as_deref(),
+        Some("Fix the parser")
+    );
+    assert_eq!(
+        inbox_title(None, "Fix the flaky test in ah-tui", false).as_deref(),
+        Some("Fix the flaky test in ah-tui")
+    );
+    for placeholder in [
+        "Unknown task",
+        "",
+        "  ",
+        "claude session",
+        "ah codex: codex session",
+    ] {
+        assert_eq!(
+            inbox_title(None, placeholder, false),
+            None,
+            "{placeholder:?}"
+        );
+        assert_eq!(
+            inbox_title(Some(placeholder), "Unknown task", false),
+            None,
+            "{placeholder:?}"
+        );
+    }
+    assert_eq!(
+        inbox_title(None, "Fix the parser", true),
+        None,
+        "a withheld prompt is not shown"
+    );
+}

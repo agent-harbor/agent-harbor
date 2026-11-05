@@ -4318,6 +4318,15 @@
           "none"
         ]
       },
+      "AutoAnswerTiming": {
+        "type": "string",
+        "description": "When the Manager's decision for a waiting item is evaluated.",
+        "enum": [
+          "elapsed",
+          "cache-deadline",
+          "earliest"
+        ]
+      },
       "AutocompleteCommand": {
         "type": "object",
         "description": "Shell command match for the command palette (prefix-matched, case-sensitive).",
@@ -11048,6 +11057,10 @@
           "id": {
             "type": "string"
           },
+          "label": {
+            "type": "string",
+            "description": "How clients name the session, filled by the server from the fields\nabove ([`InboxSessionSummary::label`]), so every client shows the same\nwords. Absent from a server that predates it."
+          },
           "status": {
             "$ref": "#/components/schemas/SessionStatus"
           },
@@ -12699,6 +12712,17 @@
               "$ref": "#/components/schemas/AutoAnswerCategory"
             },
             "description": "The set of categories Agent Harbor may auto-answer for this task."
+          },
+          "autoAnswerTiming": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AutoAnswerTiming",
+                "description": "When the Manager evaluates a waiting item (`--auto-answer-timing`,\n`specs/Inbox-Prioritization.md` § \"Deadline-anchored timing\").\nOmitted means the default `elapsed`."
+              }
+            ]
           },
           "questionAutomation": {
             "oneOf": [

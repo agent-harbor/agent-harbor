@@ -595,7 +595,11 @@ the current autonomy bias:
   which `ConsentBoundary` always allows: steer the agent toward work that does not
   depend on the open question. That keeps the cache warm without deciding anything
   for the user. If there is no such work, the Manager does nothing and the cache
-  expires.
+  expires. A session held on its question (a blocking `request_permission` or
+  question RPC the agent is waiting on) has no such work: any message delivered
+  to it is taken as the reply, so a steer would answer the question. Such a
+  session receives nothing at the deadline evaluation unless the category is
+  permitted.
 
 The **fire margin** covers the Manager's own decision time and the request's
 latency: the larger of 60 seconds and 10% of the lifetime, plus the observed 90th

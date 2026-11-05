@@ -534,6 +534,16 @@ pub struct TaskCreateArgs {
     #[arg(long = "priority", value_enum, value_name = "LEVEL")]
     pub priority: Option<ah_domain_types::SessionPriority>,
 
+    /// When the Manager evaluates a waiting item: `elapsed` (the
+    /// elapsed-time schedule), `cache-deadline` (shortly before the
+    /// session's prompt cache expires, when that deadline is known) or
+    /// `earliest` (whichever comes first). Precedence-participating (no clap
+    /// default): `--auto-answer-timing` > `AH_AUTO_ANSWER_TIMING` >
+    /// `[manager] auto-answer-timing`; `elapsed` when none is set. See
+    /// `specs/Inbox-Prioritization.md`.
+    #[arg(long = "auto-answer-timing", value_enum, value_name = "MODE")]
+    pub auto_answer_timing: Option<ah_domain_types::AutoAnswerTiming>,
+
     /// Run task in a local sandbox
     #[arg(long = "sandbox", value_name = "TYPE", default_value = "none")]
     pub sandbox: String,
@@ -864,6 +874,7 @@ impl Default for TaskCreateArgs {
             remote: crate::remote::RemoteTaskArgs::default(),
             detach: crate::common_agent_flags::DetachFlags::default(),
             priority: None,
+            auto_answer_timing: None,
         }
     }
 }
@@ -1149,6 +1160,7 @@ impl TaskCreateArgs {
         agent_choices: &[AgentChoice],
         labels: &[(String, String)],
         priority: ah_domain_types::SessionPriority,
+        auto_answer_timing: ah_domain_types::AutoAnswerTiming,
     ) -> CreateTaskRequest {
         CreateTaskRequest {
             execution_profile: None,
@@ -1191,6 +1203,12 @@ impl TaskCreateArgs {
             manager: Some(ManagerRequest {
                 auto_answer: self.resolved_auto_answer(),
                 question_automation: None,
+                // When the Manager evaluates a waiting item (`--auto-answer-timing`).
+                // Omitted at the default: the contract reads an absent value as
+                // `elapsed`, as an execution profile without the key sends it.
+                auto_answer_timing: (auto_answer_timing
+                    != ah_domain_types::AutoAnswerTiming::default())
+                .then_some(auto_answer_timing),
             }),
             labels: labels.iter().cloned().collect(),
             webhooks: vec![],
@@ -1457,6 +1475,10 @@ impl TaskCreateArgs {
         // resolved now so an invalid level fails before any side effect.
         let session_priority = crate::session_priority::resolve_session_priority(
             self.priority,
+            &resolved_config.provenance,
+        )?;
+        let auto_answer_timing = crate::auto_answer_timing::resolve_auto_answer_timing(
+            self.auto_answer_timing,
             &resolved_config.provenance,
         )?;
 
@@ -1747,6 +1769,7 @@ impl TaskCreateArgs {
                     &agent_choices,
                     &label_vec,
                     session_priority,
+                    auto_answer_timing,
                 );
                 // `question_automation.mode` (written by `ah workspace init
                 // --template zero-human-*`): under `oracle-consensus` no
@@ -4638,6 +4661,7 @@ fi
             remote: crate::remote::RemoteTaskArgs::default(),
             detach: crate::common_agent_flags::DetachFlags::default(),
             priority: None,
+            auto_answer_timing: None,
         }
     }
 
@@ -5486,11 +5510,17 @@ kind = "fixture"
             &agents,
             &labels,
             ah_domain_types::SessionPriority::High,
+            ah_domain_types::AutoAnswerTiming::CacheDeadline,
         );
         assert_eq!(
             request.priority,
             Some(ah_domain_types::SessionPriority::High),
             "the resolved priority rides on the REST request"
+        );
+        assert_eq!(
+            request.manager.as_ref().and_then(|m| m.auto_answer_timing),
+            Some(ah_domain_types::AutoAnswerTiming::CacheDeadline),
+            "the resolved auto-answer timing rides on the REST request"
         );
 
         assert_eq!(
@@ -6369,6 +6399,7 @@ Ensure MFA is enforced
             remote: crate::remote::RemoteTaskArgs::default(),
             detach: crate::common_agent_flags::DetachFlags::default(),
             priority: None,
+            auto_answer_timing: None,
         };
 
         // This should not panic - the tilde expansion should work
@@ -6527,6 +6558,7 @@ Ensure MFA is enforced
             remote: crate::remote::RemoteTaskArgs::default(),
             detach: crate::common_agent_flags::DetachFlags::default(),
             priority: None,
+            auto_answer_timing: None,
         };
 
         // Verify the absolute path doesn't need expansion

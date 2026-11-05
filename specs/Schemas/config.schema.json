@@ -186,6 +186,11 @@
           "type": "array",
           "items": { "$ref": "#/$defs/AutoAnswerCategory" },
           "uniqueItems": true
+        },
+        "auto-answer-timing": {
+          "description": "When the Manager evaluates a waiting item: `elapsed` (the elapsed-time schedule), `cache-deadline` (the cache deadline minus the fire margin, when the deadline applies) or `earliest` (whichever comes first). ENV: AH_AUTO_ANSWER_TIMING; CLI: --auto-answer-timing; REST: manager.autoAnswerTiming. The default (elapsed) is applied after config merge. See specs/Inbox-Prioritization.md §Deadline-anchored timing.",
+          "type": "string",
+          "enum": ["elapsed", "cache-deadline", "earliest"]
         }
       }
     },

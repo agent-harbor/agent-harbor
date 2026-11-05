@@ -24,6 +24,7 @@ import {
   priorityChip,
   sortByInbox,
   warmthChip,
+  inboxSessionLabel,
 } from './inbox-vm.js';
 
 /** The server's clock is 5 s ahead of this one in every case. */
@@ -222,5 +223,32 @@ describe('sortByInbox', () => {
     const sessions = [{ id: 'x' }, { id: 'b' }, { id: 'y' }, { id: 'a' }];
     const sorted = sortByInbox(sessions, [item('a', 1), item('b', 2)]);
     expect(sorted.map(session => session.id)).toEqual(['a', 'b', 'x', 'y']);
+  });
+});
+
+describe('inboxSessionLabel', () => {
+  const session = (over: Partial<InboxItem['session']>): InboxItem['session'] => ({
+    id: '420a67fa-1c2d-4e5f-8a9b-0c1d2e3f4a5b',
+    agent: 'claude',
+    status: 'running',
+    ...over,
+  });
+
+  it("uses the server's label when it sends one", () => {
+    expect(
+      inboxSessionLabel(
+        session({ host: 'gpu-server-001', label: 'Claude Code on gpu-server-001 · 420a67fa' }),
+      ),
+    ).toBe('Claude Code on gpu-server-001 · 420a67fa');
+  });
+
+  it('falls back to the title, then the short id and host, never a bare full id', () => {
+    expect(inboxSessionLabel(session({ title: 'Fix the parser', host: 'gpu-server-001' }))).toBe(
+      'Fix the parser (gpu-server-001)',
+    );
+    expect(inboxSessionLabel(session({ host: 'gpu-server-001' }))).toBe(
+      '420a67fa on gpu-server-001',
+    );
+    expect(inboxSessionLabel(session({}))).toBe('420a67fa');
   });
 });

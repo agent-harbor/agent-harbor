@@ -26,6 +26,7 @@ pub mod ask_engine;
 pub mod attach_chrome;
 pub mod attach_screen;
 pub mod auto_answer;
+pub mod auto_answer_timing;
 pub mod autocomplete;
 pub mod branch;
 pub mod branch_context;
@@ -74,6 +75,7 @@ pub mod health;
 pub mod history_cmd;
 pub mod implement;
 pub mod inbox_cmd;
+pub mod layered_setting;
 /// The leak GC: periodic daemon pass and the read-only view `ah health` shows.
 pub mod leak_sweeper;
 /// The serving half shared by the capability endpoints handed into sandboxes.
