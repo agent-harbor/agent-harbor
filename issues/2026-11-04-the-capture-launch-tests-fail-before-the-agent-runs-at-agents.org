@@ -47,3 +47,13 @@
 * Related
 
   - =issues/2026-10-23-a-sandboxed-capture-launch-fails-under-a-nix-shell-tmpdir.org=
+
+* Update (account-limits AL52, 2026-11-05)
+
+  =crates/ah-cli/tests/account_limit_at_start_rollover.rs=
+  (=a_weekly_limit_met_at_start_moves_a_host_home_launch_to_the_next_account=),
+  which uses the same capture-wrapper launch harness, fails the same way at
+  b1488d5d7a2 with AL52's changes stashed and with them applied: "ah claude
+  exited exit status: 1; agent runs []; provider calls {}", stderr "Error:
+  Process exited with non-zero status: 1". It is likely the same cause; not
+  bisected.
