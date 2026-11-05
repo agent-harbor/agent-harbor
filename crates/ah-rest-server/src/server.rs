@@ -987,6 +987,12 @@ impl Server {
             // under `/tasks/:id`. See `handlers::sdk::ask`.
             .route("/ask", post(handlers::sdk::ask))
             // Task management
+            // Workspace Template catalog (Workspace-Templates M6): the one
+            // category of `GET /extensions` that exists today.
+            .route(
+                "/extensions",
+                get(handlers::workspace_templates::list_extensions),
+            )
             // Extras management (EX5) — list/info/add/remove/install/publish
             .route(
                 "/extras",

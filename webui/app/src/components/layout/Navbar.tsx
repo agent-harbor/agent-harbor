@@ -14,6 +14,7 @@ import { ExecutorSummary } from './ExecutorSummary';
 import { usePlatform } from '../../contexts/PlatformContext';
 import { getHomePinnedPortalNavItems, getHomePortalNavSections } from '../../lib/nav-registry';
 import { PortalMenu } from './PortalMenu';
+import type { WorkspaceSwitcherProps } from './WorkspaceSwitcher';
 
 /** Default workspace shown when no workspace data is loaded yet. */
 const defaultWorkspace: Workspace = {
@@ -36,6 +37,8 @@ export interface NavbarProps {
   onSwitchWorkspace?: (workspace: Workspace) => void;
   /** Called when the user clicks "Create Workspace". */
   onCreateWorkspace?: () => void;
+  /** The New Workspace template picker; see `WorkspaceSwitcherProps.templatePicker`. */
+  templatePicker?: WorkspaceSwitcherProps['templatePicker'];
   /** Number of unread notifications (0 hides badge). */
   unreadNotificationCount?: number;
   /** Called when the notification bell is clicked. */
@@ -53,7 +56,10 @@ export const Navbar = (props: NavbarProps) => {
   const workspaces = () => props.workspaces ?? [defaultWorkspace];
   const current = () => props.currentWorkspace ?? defaultWorkspace;
   const shouldShowWorkspaceSwitcher = () =>
-    workspaces().length > 1 || Boolean(props.onCreateWorkspace) || !current().isDefault;
+    workspaces().length > 1 ||
+    Boolean(props.onCreateWorkspace) ||
+    Boolean(props.templatePicker) ||
+    !current().isDefault;
 
   return (
     // `relative z-30`: the backdrop blur makes the header a stacking context,
@@ -79,6 +85,7 @@ export const Navbar = (props: NavbarProps) => {
             currentWorkspace={current()}
             {...(props.onSwitchWorkspace ? { onSwitch: props.onSwitchWorkspace } : {})}
             {...(props.onCreateWorkspace ? { onCreate: props.onCreateWorkspace } : {})}
+            {...(props.templatePicker ? { templatePicker: props.templatePicker } : {})}
           />
         </Show>
         <Breadcrumbs />
@@ -183,6 +190,26 @@ export const Navbar = (props: NavbarProps) => {
               <PortalMenu sections={homePortalSections()} isActive={isActive} />
             </Show>
           </div>
+          <A
+            href="/org-chart"
+            class={`
+              inline-flex items-center gap-1 rounded-lg px-2 py-2 font-mono text-sm font-medium
+              transition-all duration-200 sm:px-4
+              focus-visible:ring-2 focus-visible:ring-cyan-400
+              focus-visible:ring-offset-2 focus-visible:ring-offset-surface-page
+            `}
+            classList={{
+              'bg-surface-hover text-heading': isActive('/org-chart'),
+              'text-secondary hover:text-heading hover:bg-surface-hover/50':
+                !isActive('/org-chart'),
+            }}
+            aria-current={location.pathname === '/org-chart' ? 'page' : undefined}
+            aria-label="Org &amp; Heartbeat"
+            data-testid="nav-org-chart"
+          >
+            <span aria-hidden="true">🏢</span>
+            <span class="hidden md:inline">Org &amp; Heartbeat</span>
+          </A>
           <A
             href="/analytics"
             class={`
