@@ -59,6 +59,12 @@ struct SessionTerminal {
     /// PTY byte offset just past the last `PtyData` recorded.
     next_offset: Option<u64>,
     sender: broadcast::Sender<TaskManagerMessage>,
+    /// The grid the recorder last reported (`PtyResize`).
+    last_size: Option<(u16, u16)>,
+    /// The grid in effect where `frames` begin ([`ScreenSubscription::size`]):
+    /// the last size when the frames were cleared, then each resize the
+    /// backlog evicts.
+    start_size: Option<(u16, u16)>,
     recorder_attached: bool,
     /// When the stream ended (its `PtyExit`), or its recorder left.
     ended_at: Option<Instant>,
@@ -166,6 +172,8 @@ impl SessionTerminal {
             floor: None,
             next_offset: None,
             sender: broadcast::channel(HUB_BROADCAST_CAPACITY).0,
+            last_size: None,
+            start_size: None,
             recorder_attached: false,
             ended_at: None,
             last_frame_at: now,
@@ -178,6 +186,7 @@ impl SessionTerminal {
     /// Drop every retained frame; the floor moves up to the stream position.
     fn clear_frames(&mut self) {
         self.frames.clear();
+        self.start_size = self.last_size;
         self.total_bytes = 0;
         self.floor = self.next_offset;
     }
@@ -194,6 +203,9 @@ impl SessionTerminal {
             self.total_bytes = self.total_bytes.saturating_sub(len);
             if let (TaskManagerMessage::PtyData(bytes), Some(floor)) = (&frame, self.floor) {
                 self.floor = Some(floor + bytes.len() as u64);
+            }
+            if let TaskManagerMessage::PtyResize(size) = frame {
+                self.start_size = Some(size);
             }
             evicted += 1;
         }
@@ -245,6 +257,14 @@ pub struct ScreenSubscription {
     /// frames. Taken under the same lock as the snapshot, so the first live
     /// frame follows the snapshot exactly.
     pub raw: TerminalSubscription,
+    /// Without a snapshot: the PTY's grid where [`Self::raw`]'s retained
+    /// frames begin, when the recorder has reported one. The frames may no
+    /// longer hold that report (the backlog evicted it, or a gap in the stream
+    /// cleared it), so a follower painted from them alone is told the grid
+    /// first: without it the agent's cursor movements land on the follower's
+    /// default grid, and a 197×43 screen is drawn as garbage on 80×24. A later
+    /// resize the frames hold applies from where it stands.
+    pub size: Option<(u16, u16)>,
 }
 
 /// Drops the `PtyData` bytes at the front of a live stream that a snapshot
@@ -361,6 +381,7 @@ impl TaskSocketHub {
                 terminal.screen.model.process(&chunk.data);
             }
             TaskManagerMessage::PtyResize((cols, rows)) => {
+                terminal.last_size = Some((*cols, *rows));
                 terminal.screen.model.resize(*cols, *rows);
             }
             TaskManagerMessage::PtyExit(_) => {
@@ -424,9 +445,15 @@ impl TaskSocketHub {
                 offset: None,
                 skip: 0,
                 raw: terminal.raw_subscription(),
+                size: terminal.start_size,
             };
         }
         let mut frames = snapshot_frames(&terminal.screen.model);
+        if terminal.last_size.is_none() {
+            // No size was ever reported: the model's grid is its default, not
+            // the agent's, and the follower keeps its own.
+            frames.retain(|frame| !matches!(frame, TaskManagerMessage::PtyResize(_)));
+        }
         frames.extend(terminal.exit.clone());
         ScreenSubscription {
             snapshot: Some(frames),
@@ -438,6 +465,7 @@ impl TaskSocketHub {
                 backlog: Vec::new(),
                 receiver: terminal.sender.subscribe(),
             },
+            size: None,
         }
     }
 

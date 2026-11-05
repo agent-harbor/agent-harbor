@@ -183,10 +183,16 @@ async fn test_webui_terminal_readonly_observer_cannot_inject() {
     let url = harness.terminal_ws_url(&session_id, "mode=observer");
     let (mut ws, _resp) = connect_async(&url).await.expect("observer WS connects");
 
-    // Observer still receives output.
+    // Observer still receives output. The recorder reported no size, so no
+    // grid is claimed (the hub's model would only have its 80x24 default):
+    // the snapshot follows the hello directly.
     expect_hello(&mut ws, "ro").await;
-    let _grid = next_json(&mut ws).await;
     let data = next_json(&mut ws).await;
+    assert_eq!(
+        data.get("type").and_then(Value::as_str),
+        Some("pty"),
+        "{data}"
+    );
     assert!(paint(80, 24, &data).screen().contents().contains("visible"));
 
     // Observer attempts to inject — both encodings.
@@ -389,6 +395,68 @@ async fn test_webui_terminal_ws_rebuilds_a_gap_from_the_recorders_recording() {
     assert!(
         screen.screen().alternate_screen(),
         "the mode set before the gap"
+    );
+
+    harness.shutdown();
+}
+
+/// The PTY takes the smallest grid of the active viewers (tmux's rule,
+/// `specs/WebUI-Terminal-Size.md` TSIZE-AREQ4 to TSIZE-AREQ6): two browsers
+/// report different grids and the session is resized to the smaller; the
+/// smaller one's tab is hidden and the session grows back to the larger.
+/// Each change reaches the session once.
+#[tokio::test]
+async fn test_webui_terminal_viewers_size_the_pty_to_the_smallest_active() {
+    let controller = Arc::new(TestTaskController::new());
+    let harness = RestHarness::start(controller.clone()).await;
+    let session_id = harness.create_session().await;
+    controller.push(&session_id, TaskManagerMessage::BacklogFloor(0)).await;
+    controller.push(&session_id, TaskManagerMessage::PtyResize((80, 24))).await;
+
+    let url = harness.terminal_ws_url(&session_id, "mode=auto");
+    let (mut large, _) = connect_async(&url).await.expect("first viewer connects");
+    let (mut small, _) = connect_async(&url).await.expect("second viewer connects");
+    expect_hello(&mut large, "rw").await;
+    expect_hello(&mut small, "rw").await;
+    let viewer = |cols: u16, rows: u16, active: bool| {
+        WsMessage::Text(
+            json!({ "type": "viewer", "cols": cols, "rows": rows, "active": active }).to_string(),
+        )
+    };
+    large.send(viewer(200, 50, true)).await.expect("report");
+    small.send(viewer(120, 40, true)).await.expect("report");
+
+    let resizes = |frames: Vec<InjectedFrame>| {
+        frames
+            .into_iter()
+            .filter_map(|frame| match frame {
+                InjectedFrame::Resize(cols, rows) => Some((cols, rows)),
+                InjectedFrame::Bytes(_) => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut seen = Vec::new();
+    for _ in 0..100 {
+        seen = resizes(controller.injected_frames(&session_id).await);
+        if !seen.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(seen, vec![(120, 40)], "the smaller active grid, once");
+
+    small.send(viewer(120, 40, false)).await.expect("report");
+    for _ in 0..100 {
+        seen = resizes(controller.injected_frames(&session_id).await);
+        if seen.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        seen,
+        vec![(120, 40), (200, 50)],
+        "the hidden viewer no longer counts"
     );
 
     harness.shutdown();

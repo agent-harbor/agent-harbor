@@ -444,6 +444,42 @@ in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inb
   it. The response carries `nextChangeAt`, the next instant a boost ends or a cache
   changes state, so clients fetch again then instead of polling.
 
+### A fleet's inbox through the local daemon
+
+✓ Implemented (2026-11-05, Inbox Prioritization M11; the operator's expectation R30, DAPP-AREQ3 in
+[Agent-Harbor-GUI.md](Agent-Harbor-GUI.md): the desktop app shows the hub's
+inbox as its own; the details delegated by the operator through the
+agent-upgrades manager). A daemon connected to fleet servers (`[servers.<name>]`, the
+connections of [Self-Hosted-Fleet.md](Self-Hosted-Fleet.md)) serves one inbox
+on its `GET /api/v1/inbox`: its own items and every connected server's.
+
+- **Reading.** The daemon reads each server's `GET /api/v1/inbox` with the
+  credential it already uses for that server's sessions, and nothing else of
+  the server's: the merge is computed from the served items.
+- **Tagging.** An item from a server carries `server` (the `[servers.<name>]`
+  name); a local item has none. The pair (`server`, `id`) identifies the item,
+  since ids are unique only on their own server.
+- **Order.** The stake that ranks items within a level never leaves a server
+  (it is not part of the response), so the merged order cannot be recomputed
+  from scratch. It is a merge of the servers' lists, each already in its
+  server's order: repeatedly take the best of the lists' first items, by rules
+  1 to 4 and 6 of [Order](#order) as the items show them (`effectivePriority`,
+  `boost` and its `deadline`, `kind`: stopped before async feedback,
+  `enteredAt`), and on a tie the local item, then servers by name.
+  Comparing only the lists' first items keeps each server's order intact and
+  makes the merge well defined (a comparator that mixed "the server's order"
+  for two items of one server with "the older first" across servers could
+  loop). `position` is renumbered over the merged list, and `nextChangeAt` is
+  the earliest of the servers'.
+- **An unreachable server.** Its items are left out and the response lists it
+  in `degraded` (`{ "server": "<name>", "reason": "..." }`), so a client can
+  say that the inbox is incomplete instead of showing the items as answered.
+  The daemon's own items are served whatever the servers do.
+- **Acting on an item.** Opening it, answering it and changing its priority go
+  to its server, as for the server's sessions on the merged session list.
+  As implemented: opening works (the merged session list and the session page
+  serve fleet sessions); a priority change is not yet relayed to the server.
+
 ## Navigation: Prev and Next beside the Bell
 
 ☐ The Input Required Modal is retired. A modal shrinks the screen the operator
@@ -465,6 +501,31 @@ item on its page does not navigate on its own; the operator presses **Next** whe
 ready, so a page is never replaced while being read (the [Stability](#stability)
 rule). Keyboard: `]` for Next and `[` for Prev when no text field has focus. The TUI
 dashboard gets the same two actions.
+
+**Instant Next** (☐ [TDP-AREQ1](WebUI-Task-Details-Page.md#tdp-areq1-next-is-a-visibility-swap),
+stated by the operator on 2026-11-05: "The UI should perform some pre-loading
+and off-screen rendering, so when I click the Next button, this is an immediate
+change (just something in the DOM gets hidden and another thing gets
+unhidden)."; this section approved by the operator on 2026-11-05). The
+task-details page owns the warm pages (its `WarmItemCache`);
+the inbox owns which items they are:
+
+- The navigator answers, without moving, which item **Next** and **Prev** would
+  open now (`peek()`): Next's is the selector's top item excluding the one on
+  screen, Prev's the previous visited item. The cache warms exactly those and
+  re-warms when the answer changes; the inbox never orders the cache, and the
+  cache never orders the inbox.
+- **Next** and **Prev** do not load a page. They move the navigator, and the
+  page shows the entry the cache already holds for that session; the address
+  bar follows with `history.pushState`, so reload and the browser's Back still
+  open the same item. When the cache holds no entry for it (the order changed
+  in the same instant, or the item is a feedback request screen), the page
+  opens it as any link would.
+- Preloading changes when an item shows, never which item: `peek()` is what
+  Next would open under [Order](#order) and [Stability](#stability) (priority,
+  boosts, the top of the recomputed order excluding the item on screen, so an
+  item already visited is offered again when it is on top). The operator
+  confirmed on 2026-11-05 that Next follows this spec and no separate rule.
 
 **Auto-switch** (☐ FES-AREQ7, stated by the developer on 2026-11-04; off by
 default, a per-surface option). As soon as the item on screen leaves its
@@ -602,7 +663,11 @@ the current autonomy bias:
   which `ConsentBoundary` always allows: steer the agent toward work that does not
   depend on the open question. That keeps the cache warm without deciding anything
   for the user. If there is no such work, the Manager does nothing and the cache
-  expires.
+  expires. A session held on its question (a blocking `request_permission` or
+  question RPC the agent is waiting on) has no such work: any message delivered
+  to it is taken as the reply, so a steer would answer the question. Such a
+  session receives nothing at the deadline evaluation unless the category is
+  permitted.
 
 The **fire margin** covers the Manager's own decision time and the request's
 latency: the larger of 60 seconds and 10% of the lifetime, plus the observed 90th

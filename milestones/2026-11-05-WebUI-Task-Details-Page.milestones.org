@@ -46,10 +46,12 @@
    :END:
 
 *** Deliverables
-    - [ ] HamburgerMenu component and story, built from the nav registry
+    - [x] HamburgerMenu component, built from the nav registry (a story arrives with the page stories)
     - [ ] TaskDetailsHeader shared by the route and the Pages story, one header row
     - [ ] Global Navbar not rendered on the task route; one breadcrumb
-    - [ ] Portal and Account limits removed from the top bar of every route
+    - [x] Portal and Account limits removed from the top bar of every route
+    - [x] Task details header: main row and separate info row, one breadcrumb (no workspace crumb), global navbar not rendered on /tasks/<id>
+    - [ ] The header overlap check (Playwright, needs the page stories) and the story parity
 
 *** Verification
     - test_name: tdp_areq2_one_breadcrumb_one_header
@@ -60,13 +62,33 @@
       description: Pages story and live route expose the same ordered header slots
       status: pending
       file: webui/e2e-tests/tests/task-details/e2e_task_details_header.spec.ts
-    - test_name: tdp_areq6_no_portal_links_in_top_bar
-      description: Navbar and task header contain no Portal or Account limits element outside the opened menu
-      status: pending
+    - test_name: tdp_areq6_no_portal_or_account_limits_link_in_the_top_bar
+      description: The navbar contains no Portal, Account limits, Analytics or Settings link or button outside the opened menu
+      status: passing
       file: webui/app/src/components/layout/__tests__/HamburgerMenu.test.tsx
-    - test_name: tdp_areq8_hamburger_lists_every_registry_destination_and_keyboard_contract
-      description: Every nav registry destination is a menu link; Enter, arrows, Home/End, Escape work
-      status: pending
+    - test_name: tdp_areq6_portal_and_account_limits_are_not_controls_of_the_task_page_header
+      description: The task page header has no Portal, Account limits, Analytics or Settings link
+      status: passing
+      file: webui/app/src/routes/(app)/__tests__/task-details-terminal-switch.test.tsx
+    - test_name: tdp_areq2_no_global_navbar_on_the_task_details_route
+      description: The app layout renders no navbar for /tasks/<id> and keeps it everywhere else
+      status: passing
+      file: webui/app/src/routes/__tests__/app-layout-task-header.test.tsx
+    - test_name: tdp_areq2_header_is_one_control_row_plus_a_separate_info_row
+      description: Menu, priority light and the single breadcrumb in order in the main row; chips in a separate info row; no workspace crumb and no priority row
+      status: passing
+      file: webui/app/src/routes/(app)/__tests__/task-details-terminal-switch.test.tsx
+    - test_name: tdp_areq2_no_workspace_link_and_no_leading_separator_when_the_workspace_is_omitted
+      description: SessionBreadcrumbs without a workspace has no workspace link and no leading separator
+      status: passing
+      file: webui/app/src/components/task-details/__tests__/SessionBreadcrumbs.test.tsx
+    - test_name: tdp_areq8_hamburger_lists_every_registry_destination
+      description: Every app menu destination is a menu link, and every portal page the sidebar shows is reachable
+      status: passing
+      file: webui/app/src/components/layout/__tests__/HamburgerMenu.test.tsx
+    - test_name: tdp_areq8_keyboard_contract_open_move_wrap_escape
+      description: ArrowDown opens, links wrap, Escape closes and returns focus
+      status: passing
       file: webui/app/src/components/layout/__tests__/HamburgerMenu.test.tsx
     - test_name: tdp_areq9_header_children_do_not_overlap_at_four_widths
       description: Bounding boxes of header children and breadcrumb text are pairwise disjoint at 360, 768, 1280, 1920 on the story and the route; fails before the fix
@@ -84,17 +106,17 @@
    :END:
 
 *** Deliverables
-    - [ ] priorityLight view model function and PriorityLight component with story
-    - [ ] Priority chip removed from InboxItemStrip; light placed before the task title
+    - [x] priorityLight view model function and PriorityLight component (a story arrives with the page stories)
+    - [x] Priority chip and select removed from InboxItemStrip; the light is placed before the task title and takes the keys 1 to 4
 
 *** Verification
     - test_name: tdp_areq5_priority_light_levels
       description: Lit chevron count and tone per level; normal has none lit
-      status: pending
-      file: webui/shared/src/viewmodel/priority-light-vm.test.ts
-    - test_name: tdp_areq5_priority_menu_roles_keyboard_and_api
-      description: menuitemradio per level, current checked, keyboard, API call, revert on error
-      status: pending
+      status: passing
+      file: webui/app/src/viewmodel/__tests__/priority-light-vm.test.ts
+    - test_name: tdp_areq5_priority_menu_roles_keyboard_and_change
+      description: Menu and radio-item roles, the current level checked, arrows and Enter choose, Escape returns focus, a failed change keeps the old level
+      status: passing
       file: webui/app/src/components/task-details/__tests__/PriorityLight.test.tsx
     - test_name: tdp_areq5_priority_row_gone_and_change_persists
       description: Playwright: no priority row; a changed level survives reload
@@ -128,24 +150,38 @@
 *** Key Source Files
 *** Outstanding Tasks
 
-** M4: Self-explanatory session timeline (TDP-AREQ7)
+** M4: Discreet activity strip on the top bar (TDP-AREQ7)
    :PROPERTIES:
    :status: planned
    :depends_on: M1
    :END:
 
 *** Deliverables
-    - [ ] TimelineLegend, title, empty-state legend and per-mark tooltips; stories updated
+    - [ ] activity-strip-vm: idle spans, nearest event, event links; fixtures for mostly idle, mostly active, empty and running sessions
+    - [ ] ActivityStrip component with popup, stories first, replacing the body of SessionTimelineScrubber
+    - [ ] Strip drawn as the bottom edge of the task header; Create Branch and click-to-seek reachable from the popup
 
 *** Verification
-    - test_name: tdp_areq7_legend_strings_and_mark_tooltips
-      description: Legend text for all four kinds, click and fork meaning; a tooltip per mark kind; empty-state legend
+    - test_name: tdp_areq7_idle_spans_from_fixture_data
+      description: Idle spans come from feedback intervals and turn end to prompt gaps; server idleSpans take precedence; a Manager continuation is not idle
       status: pending
-      file: webui/app/src/components/task-details/__tests__/SessionTimelineScrubber.legend.test.tsx
-    - test_name: tdp_areq7_legend_opens_and_click_shows_read_only_banner
-      description: Playwright: open the legend by keyboard, click a mark, see the read-only banner
+      file: webui/shared/src/viewmodel/activity-strip-vm.test.ts
+    - test_name: tdp_areq7_nearest_event_lookup
+      description: Closest event wins, ties go to the earlier, nothing beyond 24 px of strip width, empty list gives none
       status: pending
-      file: webui/e2e-tests/tests/task-details/e2e_task_details_timeline_legend.spec.ts
+      file: webui/shared/src/viewmodel/activity-strip-vm.test.ts
+    - test_name: tdp_areq7_event_links_open_the_item
+      description: Commit links to its diff, moment to the seek, compaction to its summary, session and sub-agent to the session, question to its card
+      status: pending
+      file: webui/app/src/components/task-details/__tests__/ActivityStrip.test.tsx
+    - test_name: tdp_areq7_create_branch_only_on_snapshot_moments_and_keyboard_contract
+      description: The popup offers Create Branch for snapshot moments only; arrows step events, Enter opens the first link, Escape closes
+      status: pending
+      file: webui/app/src/components/task-details/__tests__/ActivityStrip.test.tsx
+    - test_name: tdp_areq7_hover_popup_and_link_on_the_live_page
+      description: Playwright: hover the strip on the live page, see the popup, follow a link
+      status: pending
+      file: webui/e2e-tests/tests/task-details/e2e_task_details_activity_strip.spec.ts
 
 *** Implementation Details
 *** Key Source Files
@@ -153,23 +189,32 @@
 
 ** M5: Instant Next through warm items (TDP-AREQ1)
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M1
    :END:
 
 *** Deliverables
-    - [ ] WarmItemCache view model and route integration, agreed with the inbox work
-    - [ ] Watch-only warm terminal follower; upgrade on show
+    - [x] WarmItemCache view model (viewmodel/warm-item-cache-vm.ts), the pages ViewModel and View (task-details-pages-vm.ts, TaskDetailsWarmPageView.tsx), the route reduced to wiring; the inbox context answers nextSessionId, prevSessionId and openingSessionId
+    - [x] A warm page binds no window shortcut and records no seen mark (page ViewModel `active` option; InboxItemStrip and TaskPriorityLight `active` prop)
+    - [x] Warm terminal follower: a warm page attaches its terminal, forwards no keystroke, takes no focus and reports no size; showing it enables input on the same terminal and socket (TerminalPanel inputEnabled)
 
 *** Verification
     - test_name: tdp_areq1_warm_cache_dom_and_eviction
-      description: One visible entry, others hidden and inert; re-rank evicts and closes the follower
-      status: pending
+      description: The cache holds the shown, next and previous ids and no more; a kept entry is not rebuilt when Next is pressed (the opening id keeps the target while the selector moves on); a re-rank evicts the entry that is no longer wanted
+      status: passing
       file: webui/app/src/viewmodel/__tests__/warm-item-cache-vm.test.ts
-    - test_name: tdp_areq1_warm_terminal_drops_keystrokes
-      description: Keystrokes to a hidden warm terminal are not forwarded; they are after it is shown
-      status: pending
-      file: webui/app/src/viewmodel/__tests__/warm-item-cache-vm.test.ts
+    - test_name: tdp_areq1_choosing_next_only_flips_visibility_and_builds_and_requests_nothing
+      description: Route over fake services: the next page is in the DOM hidden, inert and aria-hidden; choosing Next flips the same elements and makes no REST call; a warm page binds no window shortcut, records no seen mark and takes no focus or keystroke
+      status: passing
+      file: webui/app/src/pages/__tests__/task-details-warm-next.test.tsx
+    - test_name: tdp_areq1_warm_terminal_drops_keystrokes_takes_no_focus_and_is_upgraded_in_place
+      description: A warm terminal is attached (a socket exists) but forwards no keystroke and takes no focus; showing it enables both on the same terminal and socket (no second terminal, no second socket)
+      status: passing
+      file: webui/app/src/__tests__/terminal-warm-follower.test.tsx
+    - test_name: tdp_areq1_a_warm_page_has_its_terminal_attached_so_the_switch_finds_it_live
+      description: Route over fake services with the terminal as the remembered view: both pages mount their terminal, and showing the next page keeps the very same terminal element
+      status: passing
+      file: webui/app/src/pages/__tests__/task-details-warm-next.test.tsx
     - test_name: tdp_areq1_next_click_issues_no_request
       description: Playwright against an isolated hub: after warm-up Next shows the item in one frame with no request on the click path
       status: pending
@@ -181,13 +226,14 @@
 
 ** M6: Sidebars resize the terminal (TDP-AREQ10)
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M3
    :END:
 
 *** Deliverables
-    - [ ] The terminal pane takes the activity column's place and follows its width; no fixed or minimum width
-    - [ ] Re-fit on pane resize, agreed with the terminal sizing work (fixed font; grid is the minimum over viewers)
+    - [x] The terminal pane takes the activity column's place and follows its width; the inline minimum width is gone (min-w-0 flex-1)
+    - [x] The font is fixed (13 px; the browser never scales it, operator decision 2026-11-05). On every pane resize the panel counts the whole cells the pane holds (lib/terminal-layout.ts viewerGridForPane) and reports them as this viewer's size (TerminalPanel onViewerSize, page ViewModel terminalViewerSize); the pty is never resized from the page
+    - [x] The wire message that carries the viewer size to the terminal sizing work's minimum-of-active-viewers rule: the panel's `viewer` report on the terminal socket, from the same measurement (WebUI-Terminal-Size.md TSIZE-AREQ2); a warm page reports itself inactive
 
 *** Verification
     - test_name: tdp_areq10_sidebar_toggle_keeps_terminal_inside_column
@@ -195,9 +241,17 @@
       status: pending
       file: webui/e2e-tests/tests/task-details/e2e_task_details_terminal_sidebars.spec.ts
     - test_name: tdp_areq10_sidebar_toggle_does_not_resize_agent_pty
-      description: A sidebar toggle sends no resize frame to the agent
-      status: pending
-      file: webui/app/src/components/task-details/__tests__/TerminalPanel.sidebar.test.tsx
+      description: A pane resize sends only this viewer's `viewer` reports upstream, with the grid its pane holds, never a resize
+      status: passing
+      file: webui/app/src/__tests__/terminal-viewer-size-panel.test.tsx
+    - test_name: tdp_areq10_panel_reports_cols_and_rows_of_its_pane_and_keeps_the_font
+      description: The real panel over a mock xterm: a narrower pane lowers the reported columns, a wider one restores them, the font is never written, and a pane with no size reports nothing
+      status: passing
+      file: webui/app/src/__tests__/terminal-viewer-size-panel.test.tsx
+    - test_name: tdp_areq10_counts_whole_cells_that_fit_the_pane
+      description: viewerGridForPane is pure: whole cells at the fixed font, null for an unmeasured pane, never a font size
+      status: passing
+      file: webui/app/src/lib/__tests__/terminal-viewer-size.test.ts
 
 *** Implementation Details
 *** Key Source Files
@@ -222,6 +276,92 @@
       description: Playwright: zero new WebSockets and the same terminal DOM node across toggles
       status: pending
       file: webui/e2e-tests/tests/task-details/e2e_task_details_view_toggle.spec.ts
+
+*** Implementation Details
+*** Key Source Files
+*** Outstanding Tasks
+
+** M8: Sessions sidebar keeps its list and follows the focus (TDP-AREQ12, TDP-AREQ13)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - [ ] Session list state machine: last good list survives 401, 403, 429, step-up and network errors; stale notice with Retry
+    - [ ] One list read at a time, trailing coalescing; the focused session always present in the list
+    - [ ] Highlight derived from the route parameter; parallel selection signal removed
+
+*** Verification
+    - test_name: tdp_areq12_failed_list_read_keeps_last_good_items
+      description: Reproduces the empty-after-rapid-Next case first: a failing list read after a good one leaves items unchanged and sets stale; fails before the fix
+      status: pending
+      file: webui/app/src/viewmodel/__tests__/session-list-state-vm.test.ts
+    - test_name: tdp_areq12_stale_notice_and_retry_render
+      description: The stale notice names the reason (429 retry-after, step-up link) and Retry reads again
+      status: pending
+      file: webui/app/src/components/task-details/__tests__/SessionListStale.test.tsx
+    - test_name: tdp_areq13_highlight_follows_route_parameter
+      description: Changing the route moves the highlight with no other input; a stale selection signal cannot override it
+      status: pending
+      file: webui/app/src/routes/(app)/__tests__/task-details-sidebar-focus.test.tsx
+    - test_name: tdp_areq12_13_fifty_rapid_next_presses_list_never_empty_highlight_matches_url
+      description: Playwright: 50 rapid Next presses with the list endpoint failing intermittently; the list is never empty and the highlighted row always matches the URL; Back and Forward keep them equal
+      status: pending
+      file: webui/e2e-tests/tests/task-details/e2e_task_details_sidebar_rapid_next.spec.ts
+
+*** Implementation Details
+*** Key Source Files
+*** Outstanding Tasks
+
+** M9: Next is a client-side route change (TDP-AREQ14)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M8
+   :END:
+
+*** Deliverables
+    - [ ] Task-details page keyed on the route session id; sidebar and sessions-list store above the key
+    - [ ] InboxContext.go uses navigate in every case (the window.location.assign branch removed, agreed with the inbox owner)
+
+*** Verification
+    - test_name: tdp_areq14_navigating_between_two_sessions_shows_the_second_sessions_data
+      description: Reproduces the failure the full reload worked around: with one page instance and two sessions of unrelated data, navigation shows the second session's data and none of the first's; fails before the fix
+      status: pending
+      file: webui/app/src/routes/(app)/__tests__/task-details-route-rekey.test.tsx
+    - test_name: tdp_areq14_forty_next_presses_are_one_document_load
+      description: Playwright: 40 Next presses cause exactly one main-frame navigation, no navigation-aborted list read, and the full list in the sidebar on the first frame after each press
+      status: pending
+      file: webui/e2e-tests/tests/task-details/e2e_task_details_rapid_next_single_load.spec.ts
+
+*** Implementation Details
+*** Key Source Files
+*** Outstanding Tasks
+
+** M10: No infinite animation while the terminal is shown (TDP-AREQ15)
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: M3
+   :END:
+
+*** Deliverables
+    - [x] The page root carries data-center-view and one scoped rule stops animate-pulse, animate-ping and animate-bounce under the terminal view
+    - [ ] The terminal cursor blink made static or confined, by the terminal work (TerminalPanel cursorBlink)
+    - [ ] The bench runs in the terminal work's bench job with the 15 ms budget
+
+*** Verification
+    - test_name: r26_css_stops_the_infinite_animations_while_the_terminal_view_is_shown
+      description: The real CSS file has the scoped rule for pulse, ping and bounce
+      status: passing
+      file: webui/app/src/__tests__/task-details-terminal-animations.test.ts
+    - test_name: tdp_areq4_instructions_card_is_hidden_in_terminal_view_and_back_in_activity
+      description: The page root's data-center-view follows the shown view (terminal, then activity)
+      status: passing
+      file: webui/app/src/routes/(app)/__tests__/task-details-terminal-switch.test.tsx
+    - test_name: bench_webui_terminal_latency_hub
+      description: With TERMINAL_LATENCY_P95_BUDGET_MS=15 the keydown-to-DOM p95 on the hub topology stays under 15 ms; needs the cursor blink fixed as well
+      status: pending
+      file: webui/e2e-tests/webui-term/bench_webui_terminal_latency.spec.ts
 
 *** Implementation Details
 *** Key Source Files

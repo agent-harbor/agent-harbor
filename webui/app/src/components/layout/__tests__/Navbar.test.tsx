@@ -48,11 +48,12 @@ describe('Navbar', () => {
     cleanup();
   });
 
-  it('does not repeat the product name with an inert default workspace switcher', () => {
+  it('has no brand label and no inert default workspace switcher (TDP-AREQ8)', () => {
     renderNavbar();
 
-    expect(screen.getByRole('heading', { name: 'Agent Harbor' })).toBeTruthy();
-    expect(screen.getAllByText('Agent Harbor')).toHaveLength(1);
+    expect(screen.queryByRole('heading', { name: 'Agent Harbor' })).toBeNull();
+    expect(screen.queryAllByText('Agent Harbor')).toHaveLength(0);
+    expect(screen.getByRole('button', { name: 'Menu' })).toBeTruthy();
   });
 
   it('shows the workspace switcher when there is a real workspace choice', () => {
@@ -70,6 +71,6 @@ describe('Navbar', () => {
       currentWorkspace: workspace(),
     });
 
-    expect(screen.getAllByText('Agent Harbor')).toHaveLength(2);
+    expect(screen.getAllByText('Agent Harbor')).toHaveLength(1);
   });
 });

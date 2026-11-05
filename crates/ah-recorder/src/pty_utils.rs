@@ -70,8 +70,10 @@ use std::io;
 use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+use sysinfo::ProcessStatus;
 #[cfg(not(target_os = "linux"))]
-use sysinfo::{Pid as SysPid, ProcessStatus, System};
+use sysinfo::{Pid as SysPid, System};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tracing::{debug, trace};
 
@@ -314,6 +316,64 @@ fn linux_process_snapshot(pid: libc::pid_t) -> io::Result<LinuxProcessSnapshot> 
     })
 }
 
+/// What [`ResidualPtyProcessGroup`] needs to know of one Darwin process.
+#[cfg(target_os = "macos")]
+struct DarwinProcess {
+    /// Seconds since the epoch, as `sysinfo` reports it (`pbi_start_tvsec`),
+    /// so identities captured either way compare equal.
+    start_time: u64,
+    pgid: libc::pid_t,
+    zombie: bool,
+}
+
+/// One process's BSD info (`proc_pidinfo(PROC_PIDTBSDINFO)`, libproc.h): a
+/// single kernel call for one PID. `None` when the process is gone, or a
+/// zombie, which Darwin does not describe.
+#[cfg(target_os = "macos")]
+fn darwin_process(pid: libc::pid_t) -> Option<DarwinProcess> {
+    // SAFETY: proc_bsdinfo is plain data, and zeroed is a valid value of it.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: the buffer is a proc_bsdinfo of exactly `size` bytes.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            std::ptr::addr_of_mut!(info).cast(),
+            size,
+        )
+    };
+    (written == size).then(|| DarwinProcess {
+        start_time: info.pbi_start_tvsec,
+        pgid: info.pbi_pgid as libc::pid_t,
+        zombie: info.pbi_status == libc::SZOMB,
+    })
+}
+
+/// The PIDs of process group `pgid` (`proc_listpgrppids`, libproc.h), which
+/// answers the number of PIDs it wrote. The buffer grows while it comes back
+/// full, so a large group is listed whole.
+#[cfg(target_os = "macos")]
+fn darwin_process_group_members(pgid: libc::pid_t) -> Vec<libc::pid_t> {
+    let mut capacity = 64usize;
+    loop {
+        let mut pids: Vec<libc::pid_t> = vec![0; capacity];
+        let bytes = (capacity * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
+        // SAFETY: the buffer holds `capacity` PIDs, `bytes` bytes.
+        let count = unsafe { libc::proc_listpgrppids(pgid, pids.as_mut_ptr().cast(), bytes) };
+        let Ok(count) = usize::try_from(count) else {
+            return Vec::new();
+        };
+        if count < capacity || capacity >= 1 << 16 {
+            pids.truncate(count.min(capacity));
+            pids.retain(|&pid| pid > 0);
+            return pids;
+        }
+        capacity *= 2;
+    }
+}
+
 /// Stable identities for members observed while a PTY session leader still
 /// proves ownership of its process group.
 ///
@@ -326,6 +386,10 @@ pub(crate) struct ResidualPtyProcessGroup {
     pgid: libc::pid_t,
     leader: PtyProcessIdentity,
     members: Arc<Mutex<Vec<PtyProcessIdentity>>>,
+    /// How many times the group was refreshed; tests bound how often the
+    /// capture loop scans.
+    #[cfg(test)]
+    pub(crate) refreshes: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl ResidualPtyProcessGroup {
@@ -453,6 +517,8 @@ impl ResidualPtyProcessGroup {
             pgid,
             leader: leader.clone(),
             members: Arc::new(Mutex::new(vec![leader])),
+            #[cfg(test)]
+            refreshes: Arc::default(),
         };
         group.refresh();
         group
@@ -461,6 +527,9 @@ impl ResidualPtyProcessGroup {
     /// Add current group members only while the original leader identity is
     /// still present. This is the continuity proof that makes a group scan safe.
     pub(crate) fn refresh(&self) {
+        #[cfg(test)]
+        self.refreshes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
         #[cfg(target_os = "linux")]
         {
             let Ok(leader_snapshot) = linux_process_snapshot(self.leader.pid) else {
@@ -530,7 +599,36 @@ impl ResidualPtyProcessGroup {
             }
         }
 
-        #[cfg(not(target_os = "linux"))]
+        // Darwin: list this group's members only (`proc_listpgrppids`), never
+        // the whole process table. A full `sysinfo` snapshot here, taken on
+        // every turn of the capture loop, held recorders at one to two cores on
+        // an idle host.
+        #[cfg(target_os = "macos")]
+        {
+            if !self.identity_is_current(&self.leader, true)
+                && !pid_is_pinned_unreaped_child(self.leader.pid)
+            {
+                return;
+            }
+            let Ok(mut members) = self.members.lock() else {
+                return;
+            };
+            for pid in darwin_process_group_members(self.pgid) {
+                let Some(process) = darwin_process(pid) else {
+                    continue;
+                };
+                if process.pgid != self.pgid
+                    || members.iter().any(|member| {
+                        member.pid == pid && member.start_time == Some(process.start_time)
+                    })
+                {
+                    continue;
+                }
+                members.push(PtyProcessIdentity::capture(pid, Some(process.start_time)));
+            }
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let system = System::new_all();
             // The leader must provably still occupy its PID before a scan by
@@ -584,7 +682,18 @@ impl ResidualPtyProcessGroup {
             })
         }
 
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            // This one PID only (`proc_pidinfo`), not a whole-system snapshot.
+            // Darwin hides a zombie from it as it does from `sysinfo`.
+            darwin_process(identity.pid).is_some_and(|process| {
+                identity.start_time == Some(process.start_time)
+                    && process.pgid == self.pgid
+                    && (include_zombie || !process.zombie)
+            })
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let system = System::new_all();
             let Some(process) = system.process(SysPid::from_u32(identity.pid as u32)) else {

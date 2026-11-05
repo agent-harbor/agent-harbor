@@ -3462,6 +3462,33 @@ pub struct InboxSessionSummary {
     /// The agent software (`agent.agent.software`).
     pub agent: ah_domain_types::AgentSoftware,
     pub status: SessionStatus,
+    /// How clients name the session, filled by the server from the fields
+    /// above ([`InboxSessionSummary::label`]), so every client shows the same
+    /// words. Absent from a server that predates it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+}
+
+impl InboxSessionSummary {
+    /// How every client names the item's session: its title (with the host,
+    /// when known), else the agent, the host and the short id, so a session
+    /// the server knows no title for still says whose and where it is
+    /// (`Claude Code on gpu-server-001 · 420a67fa`). How long it has waited is
+    /// the item's `explanation`, shown beside the label.
+    pub fn label(&self) -> String {
+        let short = self.short_id();
+        match (&self.title, &self.host) {
+            (Some(title), Some(host)) => format!("{title} ({host})"),
+            (Some(title), None) => title.clone(),
+            (None, Some(host)) => format!("{} on {host} · {short}", self.agent.display_name()),
+            (None, None) => format!("{} · {short}", self.agent.display_name()),
+        }
+    }
+
+    /// The first segment of a UUID-shaped id, enough to tell sessions apart.
+    pub fn short_id(&self) -> &str {
+        self.id.split('-').next().filter(|first| first.len() >= 6).unwrap_or(&self.id)
+    }
 }
 
 /// One item of `GET /api/v1/inbox`, in the next-item selector's order
@@ -3497,6 +3524,11 @@ pub struct InboxItem {
     /// The session's warmth estimate, as on the session list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_warmth: Option<SessionCacheWarmth>,
+    /// The connected server the item lives on, on a daemon that merges its
+    /// fleet's inboxes into its own (the `[servers.<name>]` name); absent for
+    /// the daemon's own items. The pair (`server`, `id`) identifies an item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
 }
 
 /// `GET /api/v1/inbox`: every item waiting for the operator, in order.
@@ -3513,6 +3545,23 @@ pub struct InboxResponse {
     /// when to fetch again without polling. Absent when nothing is timed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_change_at: Option<DateTime<Utc>>,
+    /// The connected servers whose inbox could not be read, on a daemon that
+    /// merges its fleet's inboxes into its own: their items are left out,
+    /// not answered (`specs/Inbox-Prioritization.md` § "A fleet's inbox
+    /// through the local daemon"). Empty on a server with no fleet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded: Vec<InboxDegradedServer>,
+}
+
+/// A connected server missing from a merged inbox, and why.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxDegradedServer {
+    /// The `[servers.<name>]` name.
+    pub server: String,
+    /// Why its inbox could not be read, credential-free.
+    pub reason: String,
 }
 
 /// Body of `PATCH /api/v1/sessions/{id}`: the session fields a client may
@@ -8823,6 +8872,11 @@ pub struct ManagerRequest {
     /// question waits in the human Inbox. Omitted means the default `manager`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question_automation: Option<ah_domain_types::QuestionAutomationMode>,
+    /// When the Manager evaluates a waiting item (`--auto-answer-timing`,
+    /// `specs/Inbox-Prioritization.md` § "Deadline-anchored timing").
+    /// Omitted means the default `elapsed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_answer_timing: Option<ah_domain_types::AutoAnswerTiming>,
 }
 
 impl ManagerRequest {
@@ -16750,7 +16804,44 @@ mod tests {
         let empty = ManagerRequest {
             auto_answer: vec![],
             question_automation: Some(M::OracleConsensus),
+            auto_answer_timing: None,
         };
         assert!(empty.effective_auto_answer().is_empty());
+    }
+
+    /// An inbox item's label: the title (with the host), else the agent, the
+    /// host and the short id, never a bare full id.
+    #[test]
+    fn test_inbox_session_label_falls_back_to_agent_host_and_short_id() {
+        let summary = |title: Option<&str>, host: Option<&str>| InboxSessionSummary {
+            id: "420a67fa-1c2d-4e5f-8a9b-0c1d2e3f4a5b".to_string(),
+            title: title.map(str::to_string),
+            host: host.map(str::to_string),
+            agent: ah_domain_types::AgentSoftware::Claude,
+            status: SessionStatus::Running,
+            label: String::new(),
+        };
+        assert_eq!(
+            summary(None, Some("gpu-server-001")).label(),
+            "Claude Code on gpu-server-001 · 420a67fa"
+        );
+        assert_eq!(summary(None, None).label(), "Claude Code · 420a67fa");
+        assert_eq!(
+            summary(Some("Fix the parser"), Some("gpu-server-001")).label(),
+            "Fix the parser (gpu-server-001)"
+        );
+        assert_eq!(
+            summary(Some("Fix the parser"), None).label(),
+            "Fix the parser"
+        );
+        let odd = InboxSessionSummary {
+            id: "abc".to_string(),
+            ..summary(None, None)
+        };
+        assert_eq!(
+            odd.short_id(),
+            "abc",
+            "an id that is not UUID-shaped is kept whole"
+        );
     }
 }

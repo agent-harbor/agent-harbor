@@ -534,6 +534,16 @@ pub struct TaskCreateArgs {
     #[arg(long = "priority", value_enum, value_name = "LEVEL")]
     pub priority: Option<ah_domain_types::SessionPriority>,
 
+    /// When the Manager evaluates a waiting item: `elapsed` (the
+    /// elapsed-time schedule), `cache-deadline` (shortly before the
+    /// session's prompt cache expires, when that deadline is known) or
+    /// `earliest` (whichever comes first). Precedence-participating (no clap
+    /// default): `--auto-answer-timing` > `AH_AUTO_ANSWER_TIMING` >
+    /// `[manager] auto-answer-timing`; `elapsed` when none is set. See
+    /// `specs/Inbox-Prioritization.md`.
+    #[arg(long = "auto-answer-timing", value_enum, value_name = "MODE")]
+    pub auto_answer_timing: Option<ah_domain_types::AutoAnswerTiming>,
+
     /// Run task in a local sandbox
     #[arg(long = "sandbox", value_name = "TYPE", default_value = "none")]
     pub sandbox: String,
@@ -663,6 +673,17 @@ pub struct TaskCreateArgs {
     /// Servers from this file are merged with --mcp-server flags
     #[arg(long = "mcp-config", value_name = "PATH")]
     pub mcp_config: Option<PathBuf>,
+
+    /// Add an Extension to this task's effective set, as
+    /// `name[@version][:key=value[,key=value…]]`. Repeatable. Selecting a SaaS
+    /// connector (`stripe-finance`) or a department preset (`finance-suite`)
+    /// also enables its transitive `depends_on` Extensions (the preset's whole
+    /// connector stack); an unknown name is refused, listing the known ones.
+    /// The same semantics as `ah <agent> --with` and `ah workspace init --with`
+    /// (`specs/Department-SaaS-Connectors.md`). A task run on a server is
+    /// resolved by that server.
+    #[arg(long = "with", value_name = "EXTRA")]
+    pub with_extras: Vec<String>,
 
     /// Starting point mode for workspace provisioning.
     ///
@@ -846,6 +867,7 @@ impl Default for TaskCreateArgs {
             notifications: "yes".to_string(),
             follow: false,
             mcp_config: None,
+            with_extras: Vec::new(),
             starting_point: None,
             from_snapshot: None,
             with_desktop: None,
@@ -864,6 +886,7 @@ impl Default for TaskCreateArgs {
             remote: crate::remote::RemoteTaskArgs::default(),
             detach: crate::common_agent_flags::DetachFlags::default(),
             priority: None,
+            auto_answer_timing: None,
         }
     }
 }
@@ -1127,6 +1150,77 @@ impl TaskCreateArgs {
         }
     }
 
+    /// The REST `extras` request this invocation expresses: its `--with`
+    /// entries as structured selectors (`name`, pinned `version`, per-task
+    /// `options`). `None` without `--with`, so a task with no Extension
+    /// request sends exactly what it sent before. The server expands a
+    /// connector or preset and fails closed on an unknown name
+    /// ([`crate::extras_resolve::expand_with_references`] semantics).
+    ///
+    /// An entry that does not parse is passed through verbatim for the server
+    /// to refuse rather than dropped; [`Self::validate_with_extras`] has
+    /// already refused it before any side effect on every real run.
+    fn rest_extras_request(&self) -> Option<ah_rest_api_contract::ExtrasRequest> {
+        if self.with_extras.is_empty() {
+            return None;
+        }
+        let with = self
+            .with_extras
+            .iter()
+            .map(|entry| match ah_extras::parse_with_selector(entry) {
+                Ok(selector) => {
+                    let mut parsed =
+                        ah_rest_api_contract::ExtrasWithEntry::from(selector.reference);
+                    if !selector.options.is_empty() {
+                        parsed.options = Some(selector.options);
+                    }
+                    parsed
+                }
+                Err(_) => ah_rest_api_contract::ExtrasWithEntry::from(entry.as_str()),
+            })
+            .collect();
+        Some(ah_rest_api_contract::ExtrasRequest {
+            with,
+            ..Default::default()
+        })
+    }
+
+    /// Refuse a bad `--with` before the task creates a branch, workspace or
+    /// record. Every route checks the selector grammar. A task executed by
+    /// this process (the local route) also resolves the names through the
+    /// layered Extension store and expands connectors and presets, so an
+    /// unknown name or a missing dependency fails here, listing the known
+    /// Extensions, instead of in a pane that has already opened. A task sent
+    /// to a server is resolved by that server's own store and is not checked
+    /// against this machine's.
+    fn validate_with_extras(
+        &self,
+        resolved_json: &serde_json::Value,
+        provenance: &config_core::provenance::Provenance,
+        route: &TaskExecutionRoute,
+    ) -> Result<()> {
+        if self.with_extras.is_empty() {
+            return Ok(());
+        }
+        match route {
+            TaskExecutionRoute::Server { .. } => {
+                for entry in &self.with_extras {
+                    ah_extras::parse_with_selector(entry)
+                        .map_err(|message| anyhow::anyhow!(message))?;
+                }
+            }
+            TaskExecutionRoute::Local => {
+                let store = crate::extras_resolve::resolution_store_in(
+                    resolved_json,
+                    provenance,
+                    ah_extras::store::extensions_store_roots(),
+                );
+                crate::extras_resolve::expand_with_flags(&self.with_extras, &store)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The fleet requirement this invocation expresses, if any.
     ///
     /// `None` when no executor was named, so a task with no placement
@@ -1149,6 +1243,7 @@ impl TaskCreateArgs {
         agent_choices: &[AgentChoice],
         labels: &[(String, String)],
         priority: ah_domain_types::SessionPriority,
+        auto_answer_timing: ah_domain_types::AutoAnswerTiming,
     ) -> CreateTaskRequest {
         CreateTaskRequest {
             execution_profile: None,
@@ -1181,7 +1276,7 @@ impl TaskCreateArgs {
             delivery: None,
             output: self.rest_output_config(),
             task_executor: Some(TaskExecutorRequest::agent_harbor()),
-            extras: None,
+            extras: self.rest_extras_request(),
             // Manager consent boundary for this task: carry the resolved
             // `--auto-answer` categories to the server so the loop driver's
             // Manager knows which blocked questions / async feedback / product
@@ -1191,6 +1286,12 @@ impl TaskCreateArgs {
             manager: Some(ManagerRequest {
                 auto_answer: self.resolved_auto_answer(),
                 question_automation: None,
+                // When the Manager evaluates a waiting item (`--auto-answer-timing`).
+                // Omitted at the default: the contract reads an absent value as
+                // `elapsed`, as an execution profile without the key sends it.
+                auto_answer_timing: (auto_answer_timing
+                    != ah_domain_types::AutoAnswerTiming::default())
+                .then_some(auto_answer_timing),
             }),
             labels: labels.iter().cloned().collect(),
             webhooks: vec![],
@@ -1459,6 +1560,10 @@ impl TaskCreateArgs {
             self.priority,
             &resolved_config.provenance,
         )?;
+        let auto_answer_timing = crate::auto_answer_timing::resolve_auto_answer_timing(
+            self.auto_answer_timing,
+            &resolved_config.provenance,
+        )?;
 
         // Validate remote starting-point selector boundaries before branch or
         // workspace side effects. `ah ssh`, `ah winrm`, and `ah task --remote`
@@ -1482,6 +1587,15 @@ impl TaskCreateArgs {
         // even been read at this point, which is the property this milestone
         // exists to guarantee.
         let execution_route = self.resolve_execution_route(&resolved_config.json)?;
+
+        // `--with`: refuse an unresolvable Extension before any side effect
+        // (including a `--dry-run` that would otherwise print a plan that
+        // cannot run).
+        self.validate_with_extras(
+            &resolved_config.json,
+            &resolved_config.provenance,
+            &execution_route,
+        )?;
 
         // Dry-run: print the resolved execution plan and exit before any mutations.
         if self.dry_run {
@@ -1651,6 +1765,12 @@ impl TaskCreateArgs {
             if let Some(target_branch) = &self.target_branch {
                 launch_params = launch_params.target_branch(target_branch.clone());
             }
+            if !self.with_extras.is_empty() {
+                // Validated and expanded before any side effect
+                // (`validate_with_extras`); the launched agent resolves the same
+                // selections again in its own configuration.
+                launch_params = launch_params.with_extensions(self.with_extras.clone());
+            }
             if let Some(fleet) = &self.fleet {
                 launch_params = launch_params.fleet(fleet.clone());
             }
@@ -1747,6 +1867,7 @@ impl TaskCreateArgs {
                     &agent_choices,
                     &label_vec,
                     session_priority,
+                    auto_answer_timing,
                 );
                 // `question_automation.mode` (written by `ah workspace init
                 // --template zero-human-*`): under `oracle-consensus` no
@@ -3527,6 +3648,9 @@ impl TaskCreateArgs {
         if let Some(ref mcp) = self.mcp_config {
             println!("- **MCP config:** {}", mcp.display());
         }
+        if !self.with_extras.is_empty() {
+            println!("- **Extensions (--with):** {}", self.with_extras.join(", "));
+        }
         if let Some(ref desktop) = self.with_desktop {
             println!("- **Desktop session:** {}", desktop);
         }
@@ -4620,6 +4744,7 @@ fi
             notifications: "yes".to_string(),
             follow: false,
             mcp_config: None,
+            with_extras: Vec::new(),
             starting_point: None,
             from_snapshot: None,
             with_desktop: None,
@@ -4638,6 +4763,7 @@ fi
             remote: crate::remote::RemoteTaskArgs::default(),
             detach: crate::common_agent_flags::DetachFlags::default(),
             priority: None,
+            auto_answer_timing: None,
         }
     }
 
@@ -5325,6 +5451,131 @@ kind = "fixture"
         );
     }
 
+    /// `ah task create --with` (Department-SaaS-Connectors M1): the flag is
+    /// repeatable and parses with its per-task option suffix; the REST request
+    /// carries the structured selectors (and nothing when `--with` is absent);
+    /// a local task refuses an unresolvable name (listing the known
+    /// Extensions) and expands a department preset through a real on-disk
+    /// store, while a malformed selector is refused on every route.
+    #[test]
+    #[serial_test::serial(env)]
+    fn task_create_with_flag_builds_the_rest_request_and_validates_locally() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: TaskCreateArgs,
+        }
+        let parsed = Wrapper::parse_from([
+            "ah-task",
+            "--with",
+            "finance-suite",
+            "--with",
+            "stripe-finance:access_mode=read-only",
+            "--with",
+            "legal-suite@1.0.0",
+        ]);
+        let args = parsed.args;
+        assert_eq!(
+            args.with_extras,
+            [
+                "finance-suite",
+                "stripe-finance:access_mode=read-only",
+                "legal-suite@1.0.0"
+            ]
+        );
+
+        // REST request: bare names stay bare, a pin becomes a version, an
+        // option suffix becomes the per-task option map.
+        let request = args.rest_extras_request().expect("--with yields an extras request");
+        assert_eq!(request.with.len(), 3);
+        assert_eq!(
+            request.with[0],
+            ah_rest_api_contract::ExtrasWithEntry::name("finance-suite")
+        );
+        assert_eq!(request.with[1].name, "stripe-finance");
+        assert_eq!(
+            request.with[1]
+                .options
+                .as_ref()
+                .and_then(|o| o.get("access_mode"))
+                .map(String::as_str),
+            Some("read-only")
+        );
+        assert_eq!(request.with[2].reference(), "legal-suite@1.0.0");
+        assert!(
+            base_task_args().rest_extras_request().is_none(),
+            "no --with, no extras request"
+        );
+
+        // Local validation over a real tempdir store (AH_HOME).
+        let _env = crate::test_env::EnvSnapshot::take();
+        let home = tempfile::tempdir().unwrap();
+        let _home = EnvVarGuard::set("AH_HOME", home.path());
+        let store = home.path().join("extensions");
+        for (name, body) in [
+            (
+                "stripe-finance",
+                "categories = [\"saas-connector\"]\n[connector_policy]\ndepartment = \"finance\"\n\
+                 allowed_egress_hosts = [\"api.stripe.com\"]\nread_only_tools = [\"stripe.balance.get\"]\n",
+            ),
+            (
+                "finance-suite",
+                "categories = [\"department-preset\"]\ndepends_on = [\"stripe-finance\"]\n",
+            ),
+        ] {
+            let dir = store.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("extension.toml"),
+                format!("name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"{name}\"\n{body}"),
+            )
+            .unwrap();
+        }
+        let json = serde_json::json!({});
+        let provenance = config_core::provenance::Provenance::default();
+        let mut ok = base_task_args();
+        ok.with_extras = vec![
+            "finance-suite".into(),
+            "stripe-finance:access_mode=read-only".into(),
+        ];
+        ok.validate_with_extras(&json, &provenance, &TaskExecutionRoute::Local)
+            .expect("an installed preset and connector resolve");
+
+        let mut unknown = base_task_args();
+        unknown.with_extras = vec!["finance-suit".into()];
+        let error = unknown
+            .validate_with_extras(&json, &provenance, &TaskExecutionRoute::Local)
+            .expect_err("an unknown name fails closed")
+            .to_string();
+        assert!(error.contains("--with finance-suit"), "{error}");
+        assert!(
+            error.contains("finance-suite") && error.contains("stripe-finance"),
+            "{error}"
+        );
+        // The server route resolves names on the server, so only the grammar is checked here.
+        unknown
+            .validate_with_extras(
+                &json,
+                &provenance,
+                &TaskExecutionRoute::Server { base_url: None },
+            )
+            .expect("the server resolves its own names");
+
+        let mut malformed = base_task_args();
+        malformed.with_extras = vec!["stripe-finance:oops".into()];
+        for route in [
+            TaskExecutionRoute::Local,
+            TaskExecutionRoute::Server { base_url: None },
+        ] {
+            let error = malformed
+                .validate_with_extras(&json, &provenance, &route)
+                .expect_err("malformed");
+            assert!(error.to_string().contains("expected key=value"), "{error}");
+        }
+    }
+
     /// M29: no server named anywhere means the documented default — local.
     #[test]
     #[serial_test::serial(env)]
@@ -5486,11 +5737,17 @@ kind = "fixture"
             &agents,
             &labels,
             ah_domain_types::SessionPriority::High,
+            ah_domain_types::AutoAnswerTiming::CacheDeadline,
         );
         assert_eq!(
             request.priority,
             Some(ah_domain_types::SessionPriority::High),
             "the resolved priority rides on the REST request"
+        );
+        assert_eq!(
+            request.manager.as_ref().and_then(|m| m.auto_answer_timing),
+            Some(ah_domain_types::AutoAnswerTiming::CacheDeadline),
+            "the resolved auto-answer timing rides on the REST request"
         );
 
         assert_eq!(
@@ -6347,6 +6604,7 @@ Ensure MFA is enforced
             notifications: "no".to_string(),
             follow: false,
             mcp_config: Some(PathBuf::from("~/test_mcp_config_task_tilde.json")),
+            with_extras: Vec::new(),
             starting_point: None,
             from_snapshot: None,
             with_desktop: None,
@@ -6369,6 +6627,7 @@ Ensure MFA is enforced
             remote: crate::remote::RemoteTaskArgs::default(),
             detach: crate::common_agent_flags::DetachFlags::default(),
             priority: None,
+            auto_answer_timing: None,
         };
 
         // This should not panic - the tilde expansion should work
@@ -6505,6 +6764,7 @@ Ensure MFA is enforced
             notifications: "no".to_string(),
             follow: false,
             mcp_config: Some(config_path.clone()),
+            with_extras: Vec::new(),
             starting_point: None,
             from_snapshot: None,
             with_desktop: None,
@@ -6527,6 +6787,7 @@ Ensure MFA is enforced
             remote: crate::remote::RemoteTaskArgs::default(),
             detach: crate::common_agent_flags::DetachFlags::default(),
             priority: None,
+            auto_answer_timing: None,
         };
 
         // Verify the absolute path doesn't need expansion

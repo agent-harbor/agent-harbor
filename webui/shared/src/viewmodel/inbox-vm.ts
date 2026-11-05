@@ -129,6 +129,21 @@ export function warmthChip(
 }
 
 /**
+ * How an inbox item names its session: the server's `label` (the title with
+ * its host, else the agent, host and short id, computed once on the server
+ * for every client). An older server sends none; then the title, else the
+ * short id with the host, so a row never shows a bare full session id.
+ */
+export function inboxSessionLabel(session: InboxItem['session']): string {
+  if (session.label) return session.label;
+  const host = session.host;
+  if (session.title) return host ? `${session.title} (${host})` : session.title;
+  const first = session.id.split('-')[0] ?? '';
+  const short = first.length >= 6 ? first : session.id;
+  return host ? `${short} on ${host}` : short;
+}
+
+/**
  * The item's explanation with its countdown brought to `serverNowMs`: the
  * server wrote "cache warm, 4:40 left" when it ordered the inbox, and the
  * line must not stand still while it is shown.
@@ -214,6 +229,13 @@ export class InboxNavigator {
   /** The item Next would open: the top of the order but the one on screen. */
   peekNext(): InboxItem | null {
     return this.order.find(item => item.session.id !== this.currentSession) ?? null;
+  }
+
+  /** The item Prev would open: the one visited last. */
+  peekPrev(): InboxItem | null {
+    const back = this.visited[this.visited.length - 1];
+    if (back === undefined) return null;
+    return this.order.find(item => item.session.id === back) ?? this.known.get(back) ?? null;
   }
 
   canPrev(): boolean {

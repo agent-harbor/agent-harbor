@@ -6,7 +6,7 @@
 
 The operator uses the hub WebUI on the real fleet and judged the task details
 page "very user-unfriendly". This spec turns their feedback into numbered
-requirements (`TDP-AREQ1` to `TDP-AREQ11`), each with a design and an observable
+requirements (`TDP-AREQ1` to `TDP-AREQ15`), each with a design and an observable
 check, so a reviewer can tell from a test whether it holds. The quoted words
 are the operator's, verbatim. The Storybook design the operator made in April
 2026 (`Pages.stories.tsx` `TaskDetailsPage` at `c82ebc612f1`, plus the
@@ -18,24 +18,30 @@ terminal sizing rule belong to the terminal work. The inbox selector and the
 Prev/Next strip belong to the inbox work. This spec states only what it needs
 from them (TDP-AREQ1).
 
-## Header model (shared by TDP-AREQ2, 5, 6, 8)
+## Header model (shared by TDP-AREQ2, 5, 6, 8, 9)
 
-One header row, left to right:
+The header has two rows: one row of controls and, under it, a separate wrapping
+row for secondary chips and actions. The row of controls, left to right:
 
-| Slot | Content                                                          | Source                           |
-| ---- | ---------------------------------------------------------------- | -------------------------------- |
-| 1    | Left sidebar toggle                                              | `TaskDetailsSidebarToggleButton` |
-| 2    | Hamburger menu (`HamburgerMenu`)                                 | nav registry                     |
-| 3    | Priority light (`PriorityLight`)                                 | `task.priority`                  |
-| 4    | `SessionBreadcrumbs`: task title, fork name, progress, live pill | existing                         |
-| 5    | Status chips (prevented halts, recorded changes)                 | existing `TaskHealthChips`       |
-| 6    | Inbox indicator, search                                          | existing                         |
-| 7    | Right sidebar toggle                                             | `TaskDetailsSidebarToggleButton` |
+| Slot | Content                                                          | Source                            |
+| ---- | ---------------------------------------------------------------- | --------------------------------- |
+| 1    | Left sidebar toggle                                              | `TaskDetailsSidebarToggleButton`  |
+| 2    | Hamburger menu (`HamburgerMenu`)                                 | nav registry                      |
+| 3    | Priority light (`TaskPriorityLight`)                             | inbox context, `task.priority`    |
+| 4    | `SessionBreadcrumbs`: task title, fork name, progress, live pill | existing, with no workspace crumb |
+| 5    | Inbox controls (Prev, bell, Next), semantic search               | `InboxNavigation`, existing       |
+| 6    | Right sidebar toggle                                             | `TaskDetailsSidebarToggleButton`  |
+
+The info row (`task-details-header-info`) holds the agent badge, the health
+chips, the pending-feedback badge, the starting-point, maintenance and image
+cleanup chips, the session and branch selectors, Share, Open in IDE, export
+and the LLM traffic link. It is a separate wrapping row, so a chip can never be
+painted over the breadcrumb, whatever the width.
 
 The app layout (`routes/(app).tsx`) renders the global `Navbar` on every route
-except the task details route, which supplies the row above. The row is a
+except `/tasks/<id>`, which supplies the header above. The row of controls is a
 single flex line: slot 4 is the only `flex-1 min-w-0` element and truncates
-first; slots 5 to 7 keep their natural width and never paint over slot 4.
+first; the other slots keep their natural width and never paint over slot 4.
 
 ### TDP-AREQ1: Next is a visibility swap
 
@@ -59,6 +65,17 @@ only changes which item is visible.
   mark. When the selector re-ranks, the entry that is no longer next is
   evicted and its follower closed; the new next warms. An entry attaches its
   terminal without sending a resize (the terminal sizing rule stands).
+  Two details the first slice settled. The inbox moves its own answers on
+  before the route reaches the item Next opens (the item is neither next nor
+  previous for a moment), so the inbox also names the item it is opening and the
+  cache keeps that entry until the route arrives; otherwise the warm page would
+  be dropped just before it is needed. The page of the item on screen is
+  `active`: a warm page binds no window shortcut (Ctrl+M, Esc, the priority
+  keys), makes no inbox "seen" mark and neither reads nor writes the URL's
+  query. A warm page whose view is the terminal keeps its terminal attached as a
+  follower (it draws what the agent prints, forwards no keystroke, takes no
+  focus and reports no size), so switching to it is instant; showing it enables
+  input on the same terminal and socket.
 - _Observed:_ a component test drives the cache with a fake selector and
   asserts the DOM (one visible, the others `hidden`+`inert`), that keystrokes
   to a warm terminal are dropped and that eviction closes the follower. A
@@ -134,8 +151,9 @@ level and opens a menu to change it.
   on it brings a menu to set the priority. This can be just in front of the
   task name in the top bar."
 - _Design:_ `PriorityLight` takes `priority` (`low | normal | high | urgent`)
-  and `onChange`. A pure function `priorityLight(level)` returns lit chevron
-  count (`normal` 0 lit with a dim base mark, `low` 1 dim, `high` 2, `urgent` 3) and the tone, reusing the inbox chip tones. The button has
+  and `onChange`. A pure function `priorityLight(level)` returns the lit chevron
+  count (three chevrons are always drawn; `urgent` lights three, `high` two,
+  `normal` one, `low` none) and a tone with a glow. The button has
   `aria-haspopup="menu"`, `aria-label="Priority: <level>"`; the menu has one
   `menuitemradio` per level, the current one `aria-checked`. Choosing calls the
   existing priority API and updates optimistically, reverting on error with the
@@ -159,35 +177,69 @@ Neither link is in the top bar.
 - _Observed:_ a component test renders `Navbar` and the task header and asserts
   no element named "Portal" or "Account limits" outside the opened menu.
 
-### TDP-AREQ7: The session timeline explains itself
+### TDP-AREQ7: The session timeline is a discreet activity strip on the top bar
 
 ☐ Planned.
 
-A person who has never used the scrubber can learn from the page what it shows,
-what a click does and what "fork from here" means.
+The session timeline is a thin strip forming the bottom edge of the top bar. It
+shows, first, when the task was active and when it was idle; hovering it names
+the nearest event and links to the thing it is about.
 
-- _Rationale:_ the operator: it is "an interesting control, but I don't fully
-  get it. What does it show exactly?"
-- _Design:_ `SessionTimelineScrubber` gets (a) a visible title "Session
-  moments" with an info button opening `TimelineLegend`, (b) the legend inline
-  while the timeline has no moments, and (c) a tooltip on every mark.
-  Legend text, fixed by this spec so tests can assert it:
-  - _What this is:_ "The moments recorded in this session, oldest on the left."
-  - _prompt:_ "You or a manager instructed the agent."
-  - _turn end:_ "The agent finished a turn and is waiting."
-  - _question:_ "The agent asked for input."
-  - _snapshot:_ "A copy of the project files was saved here."
-  - _Click:_ "Shows the agent's screen and the files as they were at that
-    moment. Read-only; use Back to live to return."
-  - _Create branch_ (the fork action; the timeline button is labelled
-    "Create branch (fork from here)"): "Starts a new session from that moment's files and
-    conversation, with a new instruction. The original session is untouched."
-    Mark tooltips read "<kind> at <time>. Click to see the agent's screen then."
-    Marks stay keyboard focusable; the legend is reachable by keyboard and
-    closes on Escape.
-- _Observed:_ a component test asserts the legend strings, a tooltip per mark
-  kind and the empty-state legend; a Playwright test opens the legend, clicks a
-  mark and sees the read-only banner.
+- _Rationale:_ the operator, first: "an interesting control, but I don't fully
+  get it. What does it show exactly?", then, replacing the legend idea: "I
+  think the timeline is interesting, but I think we can make it much more
+  discreet by drawing it as the bottom layer of the top bar. The primary value
+  for me is the fact that it can quickly show the moments this task was idle.
+  Placing the mouse over the timeline can show a tooltip-like popup with the
+  nearest event (where events are things like started sessions, compactions,
+  commits, etc). These events can have clickable information that allows you to
+  examine the respective item of interest."
+- _Idle and active:_ the model is the one of
+  [Session-Analytics.md § Session Activity Model](Session-Analytics.md#session-activity-model-idle-non-idle-turn):
+  a session is idle when it waits for the user (a question, or a turn that
+  ended), and a Manager continuation is never idle. The recorded stream has no
+  explicit idle events yet, so until the server sends `idleSpans` with the
+  timeline, the view model derives spans from what exists: an open feedback
+  request until it is answered, and the gap from a turn end to the next prompt.
+  Derived spans are marked "approximate" in the popup. When the server sends
+  `idleSpans` they win and the mark goes away.
+- _Design:_ `ActivityStrip` (replacing the body of `SessionTimelineScrubber`;
+  the pure logic is `viewmodel/activity-strip-vm.ts`) is a 6 px strip along the
+  bottom border of the header row, 16 px tall on hover for hit-testing. The
+  strip is one bar over the session's span (start to end, or to now while
+  running): active time is a solid cyan fill, idle time a hatched dim fill, a
+  span outside any session a gap. Events are small ticks above the bar, only
+  where they fit; the strip never carries text. The strip is hidden for a
+  session with no recorded moments and no span, so a new task shows no empty
+  bar. The 1-px structure of the old timeline (title row, 56 px tall bar)
+  goes away; the viewing position stays as a bright marker.
+- _Nearest event:_ `nearestEvent(events, tMs)` returns the event whose time is
+  closest to the pointer's time, ties to the earlier, and none when the pointer
+  is further than 24 px of strip width from every event. Events:
+  `session_started`, `session_ended`, `compaction`, `commit`, `question`,
+  `sub_agent_started`, `turn_end`, `moment` (a recorded point). Each has a
+  time, a label and zero or more **links**.
+- _Popup:_ hovering or keyboard-focusing the strip opens a popup anchored at
+  the pointer with the event's label, time and relative time, the
+  active/idle state at that instant ("Idle for 12 min: waiting for your
+  answer") and its links: a commit links to its diff in the files panel, a
+  recorded moment links to the agent's screen then (**click-to-seek**, read-only,
+  with the "Read-only snapshot" banner), a compaction to its summary, a session
+  or sub-agent to that session, a question to its card. A moment with a
+  filesystem snapshot also offers **Create Branch** in the popup (the action
+  that starts a new session from that moment's files and conversation with a
+  new instruction; the popup says so in one line). Left and Right arrow keys
+  step between events when the strip is focused; Enter opens the first link;
+  Escape closes the popup. The popup stays open while the pointer moves into
+  it.
+- _Observed:_ unit tests of `activity-strip-vm` for idle spans from fixture
+  data (feedback interval, turn end to prompt, `idleSpans` precedence,
+  Manager continuation not idle), `nearestEvent` (ties, outside reach, empty),
+  and link building per event kind; a component test for the popup's links,
+  Create Branch on snapshot moments only, and the keyboard contract; Storybook
+  stories for a mostly idle, a mostly active, an empty and a running session; a
+  Playwright test that hovers the strip on the live page, sees the popup and
+  follows a link.
 
 ### TDP-AREQ8: The brand label is a hamburger menu of every destination
 
@@ -203,7 +255,7 @@ lists every navigation destination.
   of `getHomePortalNavSections()`, which already follows the deployment's
   capabilities), with Account limits among the pinned items
   (`getHomePinnedPortalNavItems()`); Analytics; Org & Heartbeat; Settings.
-  Items are links (`role="menuitem"`), the active route is marked
+  Items are ordinary links in a disclosure navigation (the `PortalMenu` pattern, so a browser can open one in a new tab), the active route is marked
   `aria-current="page"`. Enter/Space/ArrowDown open it, arrows move, Home/End
   jump, Escape closes and returns focus to the button, a click outside closes
   it. A destination added to the nav registry appears with no change to the
@@ -222,10 +274,10 @@ from 360 px up.
 
 - _Rationale:_ the operator reported that in the Storybook Pages task-details
   story "the top bar's status chips overlap the breadcrumb text."
-- _Design:_ the header is one flex row (Header model). Slot 4 has `min-w-0`
-  and truncates; the status chips (slot 5) are `flex-none` and collapse to
-  icon-only below `lg`, and wrap under the breadcrumb below `sm`. No absolute
-  positioning in the row.
+- _Design:_ the header has a row of controls and a separate info row (Header
+  model). Slot 4 of the first row has `min-w-0` and truncates; every chip lives
+  in the info row, which wraps, so none can overlap the breadcrumb. No absolute
+  positioning in either row.
 - _Observed:_ a Playwright test opens both the Pages story and the live route
   at widths 360, 768, 1280 and 1920, collects `getBoundingClientRect` of every
   direct header child and the breadcrumb text node, and asserts pairwise
@@ -251,7 +303,21 @@ terminal grid is clipped, covered or scrolled out of view.
   it; that rule (fixed monospace font, grid is the minimum over the active
   viewers) decides the grid, and this requirement only demands that the pane
   never be larger than its column and the grid never be larger than the pane.
-  The agent's PTY is not resized by a sidebar toggle. The terminal work owns
+  The font is fixed at 13 px and the browser never scales it (operator,
+  2026-11-05: "the browser should not scale the font. The browser should
+  compute effective size by keeping the fonts at a fixed size, like a real
+  terminal"). On every resize of the pane the panel counts the whole cells the
+  pane's content box holds (`viewerGridForPane` in `lib/terminal-layout.ts`) and
+  reports them as this viewer's size through `onViewerSize`, which the page
+  ViewModel exposes as `terminalViewerSize`. A pane with no size (hidden, a warm
+  page) reports nothing. The terminal work's rule sizes the agent's PTY as the
+  minimum over the active viewers; this page never sends a resize for a sidebar
+  toggle. The same grid goes to the server as this viewer's report on the
+  terminal socket (`{"type":"viewer","cols","rows","active"}`,
+  [WebUI-Terminal-Size.md](WebUI-Terminal-Size.md) TSIZE-AREQ2); a warm page's
+  terminal reports itself inactive, so it never sizes the PTY. The pane declares no minimum width: the old minimum, the grid's
+  natural width, pushed the pane past its column when a sidebar opened and hid
+  its right part. The agent's PTY is not resized by a sidebar toggle. The terminal work owns
   the grid computation; this spec owns the pane contract.
 - _Observed:_ a Playwright test attaches a terminal to an isolated session
   with a known screen, toggles each sidebar and asserts after each toggle that
@@ -284,6 +350,157 @@ one and hides the other.
   object and the same timeline element survive, with one socket created in
   total. A Playwright test records WebSocket creations and DOM node identity
   of the terminal across toggles (zero new sockets, same node).
+
+### TDP-AREQ12: The sessions sidebar never silently empties
+
+☐ Planned.
+
+The sidebar that lists the sessions keeps the last good list when a refresh
+fails, and says the list is stale.
+
+- _Rationale:_ the operator: "After I clicked many times on the Next button,
+  eventually the sidebar that lists the active sessions got empty (it displayed
+  the single current session perhaps)... It did recover now, which is a bit
+  weird too."
+- _Design:_ the list is read through one resource whose state is `{ items,
+status }`, where `status` is `fresh`, `refreshing` or `stale(reason)`. A
+  response that is not a success (401, 403, 429, a step-up challenge such as
+  "Confirm it is you to keep reading your history", a network error or a
+  timeout) never replaces `items`: the previous list stays, `status` becomes
+  `stale` with the reason, and the sidebar shows a one-line notice with a Retry
+  button (for a 429, the retry-after time; for a step-up challenge, a link that
+  starts the confirmation). A successful response replaces the items. Only a
+  successful response with no sessions renders the empty state. Rapid Next
+  presses never start more than one list read at a time; later requests
+  coalesce into one trailing read. The currently focused session is always
+  shown in the list even when it is missing from the response (it is added, and
+  marked "not in list yet"), so the list is never empty while a session is
+  open.
+- _Observed:_ a unit test of the list state machine over the response kinds
+  (success, empty success, 401, 403, 429 with retry-after, step-up, network
+  error) asserting `items` survives every failure; a component test that the
+  stale notice and Retry render; a Playwright test that presses Next 50 times
+  rapidly, with the list endpoint failing intermittently, and asserts the list
+  is never empty and never shorter than the last good list.
+
+### TDP-AREQ13: The highlighted session is the focused session
+
+☐ Planned.
+
+The sidebar's highlight, the header and the URL always name the same session,
+through Next, Prev, back and forward and direct links.
+
+- _Rationale:_ the operator: the sidebar "was not accurately tracking the
+  focused session."
+- _Design:_ the focused session id has one source, the route parameter. The
+  sidebar highlight, the breadcrumb and the warm-item cache (TDP-AREQ1) derive
+  from it; Next and Prev navigate (changing the URL), they do not set a
+  parallel selection. A selection kept elsewhere (`selectedSessionId`) is
+  removed or becomes a function of the route. When the focused session is not
+  in the list, the list scrolls to the highlighted row once it appears, and
+  until then the pinned row of TDP-AREQ12 carries the highlight.
+- _Observed:_ a component test that changing the route parameter moves the
+  highlight with no other input and that a stale selection signal cannot
+  override it; a Playwright test that after each of 50 rapid Next presses the
+  highlighted row's session id equals the URL's, and that browser Back and
+  Forward keep them equal.
+
+### TDP-AREQ14: Next is a client-side route change
+
+☐ Planned.
+
+Moving from one task page to another (Next, Prev, a sidebar click, a link) is a
+router navigation. It never reloads the document, and it keeps the app-level
+stores, above all the sessions list, alive.
+
+- _Rationale:_ a read-only repro on the real hub (2026-11-05) of the
+  operator's "sidebar empties after many Next": 40 presses caused 58 main-frame
+  page loads; every press re-fetched the whole bootstrap and restarted the
+  sidebar from one item; 34 of 58 list reads were aborted by the next
+  navigation, so the list filled only when the presses stopped. The cause is
+  `InboxContext.go`, which calls `window.location.assign` between two task
+  pages because the task-details page, reused across two sessions, kept the
+  first session's resources through the router's transition. That is a defect
+  of the page, and the reload is a workaround for it.
+- _Design:_ the task-details page is keyed on the route's session id: the
+  per-session subtree (resources, terminal, timeline, drafts) is created anew
+  for each id, and the sidebar and the sessions-list store sit above that key
+  so they survive. With that, `InboxContext.go` uses `navigate(path)` in every
+  case and the `window.location.assign` branch is removed. A navigation
+  cancels only the per-session requests of the page it leaves. The sessions
+  list is a single app-level store (TDP-AREQ12) seeded from memory, so the
+  sidebar paints the full list on the first frame of the new page.
+  Coordination: the Prev/Next strip and `InboxContext` belong to the inbox
+  work; the change there is the removal of that one branch, agreed with its
+  owner and landed after this page change.
+- _Observed:_ a component test mounts the page under a router, navigates
+  between two sessions with unrelated data and asserts the second session's
+  data is shown and the first's is gone (the failure the reload worked around);
+  a Playwright test presses Next 40 times and asserts exactly one main-frame
+  navigation in total, no aborted list read caused by navigation, and the full
+  list in the sidebar on the first frame after each press.
+
+### TDP-AREQ15: No infinite animation runs while the terminal is shown
+
+☐ Planned (the page's own animations are stopped; the terminal cursor is the
+terminal panel's).
+
+While the Terminal view is shown, nothing on the task page runs an infinite CSS
+animation, so a typed key is echoed in the DOM without waiting for the next
+60 Hz frame.
+
+- _Rationale:_ operator request R26: "I can feel a slight lag when interacting
+  with the terminal in the WebUI." The profile in
+  [the latency issue](../issues/2026-11-05-webui-terminal-keystroke-to-echo-latency.org)
+  shows the server path takes under 1 ms and the page adds about 25 to 30 ms:
+  while any infinite CSS animation runs, Chromium delivers the WebSocket
+  message and runs xterm's render on the next frame. Keydown to DOM is 26.4 ms
+  at p50 with the animations and 2.1 ms with them off. Three animations
+  matter, and only all three removed fixes it: the active-status dot
+  (`animate-pulse`), the cyan ring beside it (`animate-ping`), and the xterm
+  cursor blink (`xterm-cursor-blink`).
+- _Design:_ the page root carries `data-center-view` (`activity` or
+  `terminal`). One rule in `app.css` sets `animation: none` for
+  `.animate-pulse`, `.animate-ping` and `.animate-bounce` under
+  `[data-center-view='terminal']`, so every such animation in the page,
+  including those of components added later, stops with no per-component code;
+  the Activity view keeps them. The cursor blink belongs to the terminal panel
+  (`cursorBlink` in `TerminalPanel.tsx`): it must be static, or confined so it
+  does not share the terminal's paint, and that change is the terminal work's.
+  A new infinite animation anywhere in the task page needs the same scoping.
+  The rule moves with the page into the shared View (WTA-AREQ8) and applies to
+  the Storybook story too.
+- _Observed:_ a unit test reads the real stylesheet for the scoped rule and a
+  route test checks the attribute follows the view. The latency itself is
+  measured by `bench_webui_terminal_latency_hub` in
+  `webui/e2e-tests/webui-term/bench_webui_terminal_latency.spec.ts` with
+  `TERMINAL_LATENCY_P95_BUDGET_MS=15`: the keydown-to-DOM p95 must stay under
+  15 ms. The bench needs a built `ah`, Chromium and a hub, so it runs in the
+  terminal work's bench job, not in the unit suite.
+
+## Re-evaluation against the story design (2026-11-05)
+
+The operator prefers the Storybook page designs and asked that the page View
+and ViewModel be shared by production and Storybook
+([WebUI-Testing-Architecture.md § Page Views and ViewModels](WebUI-Testing-Architecture.md#page-views-and-viewmodels),
+WTA-AREQ3 to WTA-AREQ9). What the `Pages/TaskDetailsPage` story already shows,
+checked in `stories/Pages.stories.tsx` on 2026-11-05:
+
+| Requirement                            | In the story today                                                          | Status after adoption                                                            |
+| -------------------------------------- | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| TDP-AREQ2 one top bar                  | One header row: toggle, account menu, one breadcrumb, inbox, search, toggle | Closed by adopting the story header in the shared View                           |
+| TDP-AREQ3 story is reference           | It is the reference                                                         | Closed by WTA-AREQ8 (the story becomes the production View)                      |
+| TDP-AREQ6, 8 menu                      | No hamburger; the account menu holds account items                          | Open: the hamburger menu (built) joins the shared header                         |
+| TDP-AREQ9 chip overlap                 | The overlap is in the story itself (the operator saw it)                    | Open: the fix lands once, in the shared header; its test runs on the story too   |
+| TDP-AREQ5 priority light               | No priority control at all                                                  | Open                                                                             |
+| TDP-AREQ7 activity strip               | No timeline scrubber in the page story                                      | Open                                                                             |
+| TDP-AREQ4, 10, 11 terminal             | No terminal in the page story                                               | Open: built in the live page (AREQ4 and AREQ11 done), moved into the shared View |
+| TDP-AREQ1, 12, 13, 14 Next and sidebar | No inbox strip, Next or live session list                                   | Open: live behaviour, built in the shared View's ViewModel                       |
+
+So adoption closes the header composition (`AREQ2`, `AREQ3`) and removes the
+second implementation that let the designs drift; everything the story does not
+show is built once, in the shared View, and appears in the story with the mock
+services.
 
 ## Visual evidence
 

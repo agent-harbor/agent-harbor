@@ -345,6 +345,54 @@ describe('DraftCard ViewModel Tests', () => {
   });
 
   // ---------------------------------------------------------------------------
+  // Validation messages: shown only after interaction or a submit attempt
+  // ---------------------------------------------------------------------------
+  describe('Validation Messages', () => {
+    const emptyForm = {
+      prompt: '',
+      agentSelections: [],
+      selectedRepository: null,
+      canSubmit: false,
+    } satisfies Partial<DraftCardVMConfig>;
+
+    it('test_vm_untouched_form_shows_no_validation_errors', () => {
+      const vm = new DraftCardVM(createTestConfig(emptyForm));
+      expect(vm.validationErrors).toEqual([]);
+      expect(vm.viewProps.validationErrors).toEqual([]);
+    });
+
+    it('test_vm_submit_attempt_shows_every_unmet_requirement', () => {
+      const vm = new DraftCardVM(
+        createTestConfig({ ...emptyForm, interaction: { submitAttempted: true } }),
+      );
+      expect(vm.validationErrors).toEqual([
+        'Prompt is required',
+        'Select at least one model',
+        'Select a repository',
+      ]);
+    });
+
+    it('test_vm_edit_reveals_every_unmet_requirement', () => {
+      // Once the user has edited the form (typed a prompt, picked models, chose
+      // a repository), every requirement still unmet is explained, so a
+      // disabled Go button is never left without a reason.
+      const vm = new DraftCardVM(
+        createTestConfig({
+          ...emptyForm,
+          prompt: 'Fix the flaky test',
+          interaction: { edited: true },
+        }),
+      );
+      expect(vm.validationErrors).toEqual(['Select at least one model', 'Select a repository']);
+    });
+
+    it('test_vm_satisfied_requirements_show_no_error_after_submit_attempt', () => {
+      const vm = new DraftCardVM(createTestConfig({ interaction: { submitAttempted: true } }));
+      expect(vm.validationErrors).toEqual([]);
+    });
+  });
+
+  // ---------------------------------------------------------------------------
   // Focus / Selection state
   // ---------------------------------------------------------------------------
   describe('Focus and Selection State', () => {

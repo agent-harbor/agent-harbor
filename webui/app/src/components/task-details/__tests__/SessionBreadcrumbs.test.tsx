@@ -903,4 +903,42 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
       expect(unselected.getAttribute('data-selected')).toBe('false');
     });
   });
+
+  // TDP-AREQ2 (specs/WebUI-Task-Details-Page.md): the task page has one
+  // breadcrumb and no separate workspace crumb; the hamburger menu's Dashboard
+  // entry is the way back. Omitting the workspace removes its link and the
+  // separator that would lead the task title.
+  describe('without a workspace crumb (TDP-AREQ2)', () => {
+    it('tdp_areq2_no_workspace_link_and_no_leading_separator_when_the_workspace_is_omitted', () => {
+      render(() => (
+        <SessionBreadcrumbs
+          sessionPath={[{ id: 's1', name: 'Fix the login bug', isActive: true }]}
+          onNavigate={() => {}}
+        />
+      ));
+      expect(screen.queryByTestId('workspace-link')).toBeNull();
+      const nav = screen.getByTestId('session-breadcrumbs');
+      // The task title is the first thing in the trail: nothing precedes it.
+      expect(
+        nav.firstElementChild?.querySelector('[data-testid="breadcrumb-dropdown-s1"]'),
+      ).not.toBeNull();
+      expect(nav.textContent).toContain('Fix the login bug');
+    });
+
+    it('tdp_areq2_a_deeper_path_keeps_its_separators_between_sessions', () => {
+      render(() => (
+        <SessionBreadcrumbs
+          sessionPath={[
+            { id: 'root', name: 'Manager', isActive: false },
+            { id: 'leaf', name: 'Implementation', isActive: true },
+          ]}
+          onNavigate={() => {}}
+        />
+      ));
+      expect(screen.queryByTestId('workspace-link')).toBeNull();
+      expect(screen.getByTestId('breadcrumb-root')).toBeTruthy();
+      expect(screen.getByTestId('breadcrumb-dropdown-leaf')).toBeTruthy();
+      expect(screen.getAllByTestId('breadcrumb-separator')).toHaveLength(1);
+    });
+  });
 });

@@ -1515,6 +1515,25 @@ The `manager.auto-answer` knob is the **hard capability gate**; the Manager's au
 (the timing bias in [Manager-Agent.md](Manager-Agent.md#autonomy-bias)) is an orthogonal
 refinement that may still defer an enabled category early.
 
+`manager.auto-answer-timing` chooses **when** the Manager evaluates a waiting item, where
+`auto-answer` chooses whether it may answer:
+
+```toml
+[manager]
+auto-answer-timing = "cache-deadline"   # elapsed (default) | cache-deadline | earliest
+```
+
+- **Flag**: `--auto-answer-timing <MODE>` on `ah task`. Declared as an `Option` with no clap
+  default.
+- **ENV**: `AH_AUTO_ANSWER_TIMING`.
+- **REST**: `manager.autoAnswerTiming` on `CreateTaskRequest`.
+
+**Precedence**: the standard chain, as for `auto-answer`. The default, `elapsed`, is applied
+after the layers merge. An invalid value in any layer is an error naming that layer, even when a
+higher layer overrides it. The modes, the fire margin and what the Manager may do at the
+deadline are specified in
+[Inbox-Prioritization.md → Deadline-anchored timing](Inbox-Prioritization.md#deadline-anchored-timing).
+
 ☐ Proposed: the answering timeline adds four keys beside `auto-answer`, specified in
 [Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline):
 
@@ -1525,6 +1544,37 @@ time-to-prepare-draft = "1m"       # when the draft is prepared, from the item e
 time-to-answer = "10m"             # when an auto-answer category is answered for the operator
 drafter = "campaign-manager"       # campaign-manager | fresh-agent
 ```
+
+### `[voice.desktop]` Section: the Manager's name
+
+☐ Planned (approved 2026-11-03 by Zahary Karadjov, Manager naming decisions
+MN-Q1, MN-Q8 and MN-Q10;
+[Voice-Channel.md → Configuration](Voice-Channel.md#manager-name-configuration)).
+This section defines the value names only. Like every other setting, each can
+be stored in any writable scope, and the scope is the user's choice: the user
+scope names the Manager of every workspace that does not set its own, and the
+repo scope (shared with the repository's other users) or the repo-user scope
+(personal) of a workspace root names that workspace's Manager.
+
+```toml
+[voice.desktop]
+# leader = "Vega"       # example only: set when the user names the Manager; no default
+leader_suffix = ""      # optional word required after the name; default empty
+```
+
+- `voice.desktop.leader`: string, no default — the Manager's name, the word
+  that opens an always-on utterance (for example, a user who named the Manager
+  Vega says `Vega, run the tests`). Unset, the Manager has no name and
+  always-on listening does not run for that workspace.
+  No built-in value takes its place: `Harbor` is not a default. Two workspaces
+  may not resolve to the same name
+  ([Voice-Channel.md → How the listener learns every name](Voice-Channel.md#how-the-listener-learns-every-name)).
+- `voice.desktop.leader_suffix`: string, default empty — a word the listener
+  requires after the name (`please` makes the phrase `Vega, please …`).
+- `background.always-on-voice`: boolean, default `false` — always-on listening.
+  It is a resident mode: onboarding, the tray item and Settings switch it with
+  `set_mode(ResidentMode::AlwaysOnVoice, …)`
+  ([User-Onboarding.md → Data Structures](User-Onboarding.md#data-structures)).
 
 ### `[inbox]` Section
 
@@ -1812,6 +1862,17 @@ auth-failure-min-count = 2
 # Hard cap on the live sessions one account serves under SelectionStrategy::Auto.
 # The remote LLM proxy host applies it across every device's capture sessions.
 max-concurrent-per-account = 2
+
+[credentials.interventions]
+# Where the proxies may change an agent's credential or identity (ACS-AREQ1).
+# The first three keys are read by the remote LLM proxy host; an unset key keeps
+# today's behaviour.
+substitution = "unrestricted"    # unrestricted | recorded (only versions with a study or blessing)
+borrowed-logins = true           # OpenCode and Goose on held Codex and grok logins
+answer-auth = true               # answer the agent's own auth requests for held/served logins
+# The device (planned, ACS-M2): the local base-URL proxy's cloaking, off by default.
+cloaking = "off"                 # off | on
+cloaking-risk-acknowledged = false
 ```
 
 - **Types.** `ah_config_types::repo::RepoLlmPolicyConfig` (`[repo.llm-policy]`, also the
@@ -1851,6 +1912,15 @@ RoutingRuleMatch, DefaultUnmatchedPolicy}` (`[credentials.routing]`, carried by
   (`ah_cli::agent::wait_out::resolve_wait_out_threshold`); a malformed flag or variable
   fails the launch naming its origin. The resolved value reaches the LLM API proxy's
   automated credential switcher in `/prepare-session` (`RAR5`).
+- **`[credentials.interventions]`** (`ah_config_types::llm_policy::CredentialInterventionsConfig`)
+  is specified in
+  [3rd-Party-Agents/Credential-Switching.md § Configuration flags (ACS-M2)](3rd-Party-Agents/Credential-Switching.md#configuration-flags-acs-m2).
+  The remote LLM proxy reads `substitution`, `borrowed-logins` and `answer-auth` from
+  the file given to `serve-remote --credentials-config`, at every capture session and
+  request, so an edit applies to open tunnels without a restart. A file it cannot
+  read or parse, or a table that does not parse (an unknown key, a misspelt value), is
+  read as the strictest setting: `recorded`, no borrowed logins, no auth answers.
+  `cloaking` and `cloaking-risk-acknowledged` are read by no component yet.
 - **`auth-failure-persists-for`** and **`auth-failure-min-count`**
   (`[credentials.switching]`) are read by the remote LLM proxy host only, from the
   configuration file given to `serve-remote --credentials-config`, like the cap and the

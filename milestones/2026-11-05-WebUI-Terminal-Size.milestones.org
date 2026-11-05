@@ -1,0 +1,162 @@
+#+TITLE: WebUI Terminal Size: Fixed Fonts, Viewer Grids and the Shared PTY Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: M4's browser test; M3b (the recorder decides, terminal clients report); M5's page animations with webui-taskpage.
+  :last_updated: 2026-11-05
+  :current_milestone: M3b
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Operator requests R2 (tmux-like sizing at fixed fonts), R20 (the session's grid on attach) and R26 (keystroke latency), 2026-11-05
+  :related_specs: [[file:../specs/WebUI-Terminal-Size.md][WebUI-Terminal-Size.md]], [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]], [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md]] §6.3, [[file:../specs/CLI/session.md][CLI/session.md]]
+  :related_issues: [[file:../issues/2026-11-05-webui-terminal-grid-ignores-the-session-size.org][grid ignores the session size]], [[file:../issues/2026-11-05-webui-terminal-keystroke-to-echo-latency.org][keystroke-to-echo latency]]
+  :END:
+
+  Each milestone cites the requirement it delivers (TSIZE-AREQn in
+  specs/WebUI-Terminal-Size.md). Order of work per milestone: failing test,
+  change, separate review, push to agents.
+
+* Milestones
+
+** M0: Spec and requirements
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [X] The operator's decisions, quoted, and TSIZE-AREQ1 to TSIZE-AREQ8 in WebUI-Terminal-Size.md
+    - [X] WebUI-PRD's fit-scaling, "never automatic" and Fit agent to window bullets superseded
+
+*** Verification
+    - test_name: just lint-specs
+      description: Markdown, spelling and prose lint of the specs passes
+      status: pending
+
+** M1: The grid on attach (TSIZE-AREQ7)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [X] A follower painted from retained frames alone is told the grid they begin with
+    - [X] A direct session's host finds the recording where its recorder wrote it
+
+*** Verification
+    - test_name: terminal_snapshot::tests::retained_frames_alone_are_sent_after_the_grid
+      description: A follower painted from retained frames alone gets a resize before them
+      status: passed
+      file: crates/ah-rest-server/src/terminal_snapshot.rs
+    - test_name: terminal_snapshot::tests::the_grid_sent_first_is_the_one_the_retained_frames_begin_with
+      description: The first grid is the one in effect where the retained frames begin
+      status: passed
+      file: crates/ah-rest-server/src/terminal_snapshot.rs
+
+** M2: The effective-grid rule (TSIZE-AREQ4, TSIZE-AREQ5)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [X] A pure function from the reported viewers to the effective grid, and its debounce state machine
+
+*** Verification
+    - test_name: viewer_grid::tests::the_smallest_active_read_write_viewer_wins
+      description: Columns and rows are each the minimum over the active writers
+      status: passed
+      file: crates/ah-recorder/src/viewer_grid.rs
+    - test_name: viewer_grid::tests::an_inactive_or_leaving_viewer_lets_the_grid_grow_back
+      description: An inactive or departed viewer stops counting at once
+      status: passed
+      file: crates/ah-recorder/src/viewer_grid.rs
+    - test_name: viewer_grid::tests::read_only_viewers_count_only_without_an_active_writer
+      description: Read-only viewers size the grid only when no writer is active
+      status: passed
+      file: crates/ah-recorder/src/viewer_grid.rs
+    - test_name: viewer_grid::tests::no_active_viewer_keeps_the_grid
+      description: With no active viewer the grid stays as it is
+      status: passed
+      file: crates/ah-recorder/src/viewer_grid.rs
+    - test_name: viewer_grid::tests::a_burst_of_reports_resizes_once
+      description: A burst of reports within the settle time applies one grid
+      status: passed
+      file: crates/ah-recorder/src/viewer_grid.rs
+
+** M3: Viewer reports, sized per server (TSIZE-AREQ2, TSIZE-AREQ6 first step)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M2
+   :END:
+
+*** Deliverables
+    - [X] WebSocket `viewer` frame; a per-session viewer registry on every server; the resize through a read-write viewer's connection (local, remote, direct and fleet relays)
+
+*** Verification
+    - test_name: terminal_ws::test_webui_terminal_viewers_size_the_pty_to_the_smallest_active
+      description: Two WebSocket viewers at 200x50 and 120x40 resize the PTY once to 120x40; the small one going inactive grows it back
+      status: passed
+      file: crates/ah-rest-server/tests/terminal_ws.rs
+    - test_name: terminal_viewers::tests
+      description: The registry sends the smallest active grid through a writer, never through a read-only connection, and never a grid the PTY already has
+      status: passed
+      file: crates/ah-rest-server/src/terminal_viewers.rs
+    - test_name: terminal_viewer_frame_tests
+      description: The viewer frame parser rejects missing activity and grids outside the bounds; only small frames are decoded for their grid
+      status: passed
+      file: crates/ah-rest-server/src/handlers/sessions.rs
+
+** M3b: The recorder decides; terminal clients report (TSIZE-AREQ6)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :END:
+
+*** Deliverables
+    - [ ] Servers report their viewers to the recorder (ViewerGrids over the control link); the recorder applies the rule over all of them
+    - [ ] `ah session attach` and the launching terminal report as terminal viewers
+
+*** Verification
+    - test_name: recorder_control_link::tests::viewer_grids_reach_the_recorder
+      description: A server's viewer summary reaches the recorder, which applies the rule over every server's viewers
+      status: pending
+      file: crates/ah-tui/src/recorder_control_link.rs
+
+** M4: The panel at a fixed font (TSIZE-AREQ1, TSIZE-AREQ3)
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: M3
+   :END:
+
+*** Deliverables
+    - [X] The panel's grid from its pixels at a fixed font; no fit-scaling; Fit agent to window removed; visibility and focus/input activity reported
+    - [X] The terminal column no longer widens to the session's grid
+
+*** Verification
+    - test_name: terminal-viewer grid from pixels at a fixed font, activity from visibility and input
+      description: Reports on connect and on change only, inactive when hidden, idle or unmeasurable, a burst of resizes once
+      status: passed
+      file: webui/shared/src/lib/__tests__/terminal-viewer.test.ts
+    - test_name: test_webui_terminal_sizes_to_the_smallest_active_viewer
+      description: two pages of different sizes on one real session; hiding the smaller one grows the PTY back
+      status: pending
+      file: webui/e2e-tests/webui-term/test_webui_terminal_sizes_to_the_smallest_active_viewer.spec.ts
+
+** M5: Keystroke latency (TSIZE-AREQ8)
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [X] No blinking cursor in the terminal panel
+    - [ ] No CSS animation on the task page while the terminal is shown (webui-taskpage's header)
+
+*** Verification
+    - test_name: bench_webui_terminal_latency_hub
+      description: TERMINAL_LATENCY_P95_BUDGET_MS=15, keydown to DOM p95 under 15 ms
+      status: pending
+      file: webui/e2e-tests/webui-term/bench_webui_terminal_latency.spec.ts

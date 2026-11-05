@@ -155,8 +155,15 @@ nix() {
     # unrooted store path, and `self.rev`/`self.dirtyRev` stay intact so the
     # release derivations still refuse a dirty or revisionless superproject.
     # --no-update-lock-file makes Nix fail rather than silently re-lock.
-    local release_lock status=0
-    release_lock="$(mktemp "${TMPDIR:-/tmp}/ah-platform-release-lock.XXXXXX")" || {
+    local release_lock_dir release_lock status=0
+    # Nix refuses a --reference-lock-file path with a symlink in it (`error: path
+    # '/tmp' is a symlink`), and on macOS /tmp and /var are symlinks, so canonicalize
+    # the directory as ah_platform_source_ref does for the platform checkout.
+    release_lock_dir="$(cd "${TMPDIR:-/tmp}" && pwd -P)" || {
+      ah_platform_source_error 'cannot resolve release reference lock directory'
+      return 66
+    }
+    release_lock="$(mktemp "${release_lock_dir}/ah-platform-release-lock.XXXXXX")" || {
       ah_platform_source_error 'cannot create release reference lock file'
       return 66
     }

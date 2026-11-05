@@ -37,6 +37,7 @@ mod probe;
 mod record;
 mod snapshot;
 mod state;
+mod subagent;
 mod tracker;
 
 pub use capture::{
@@ -60,6 +61,7 @@ pub use snapshot::{
     snapshot_json,
 };
 pub use state::{SessionState, has_self_resuming_work, session_state};
+pub use subagent::{AGENT_TOOL, tool_use_id_for_agent};
 pub use tracker::{
     ActivityTracker, BACKGROUND_PRESUMED_ENDED_AFTER_MS, Observability, ParkKind,
     QUEUED_INPUT_TAKEN_AFTER_STOP_MS, Signal,

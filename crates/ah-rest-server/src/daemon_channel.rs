@@ -187,6 +187,15 @@ struct Inner {
     pending: HashMap<String, Pending>,
 }
 
+/// This hub process's id, sent first on every reverse stream
+/// ([`ah_rest_api_contract::DaemonChannelHello`]). Random, made once per
+/// process: a daemon only compares the ids its own streams see, so it need not
+/// outlive a restart, and it reveals nothing about the host.
+pub fn hub_instance_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| uuid::Uuid::new_v4().simple().to_string())
+}
+
 /// The registry of live reverse streams and of the requests awaiting answers.
 #[derive(Default)]
 pub struct DaemonChannels {

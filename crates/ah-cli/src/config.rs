@@ -195,11 +195,18 @@ pub struct Config {
 
     /// Manager Agent autonomy surface (`[manager]` section).
     ///
-    /// Today the only knob is `auto-answer`, the user-facing surface over the
-    /// Manager's internal `ConsentBoundary`. See
+    /// `auto-answer`, the user-facing surface over the Manager's internal
+    /// `ConsentBoundary`, and `auto-answer-timing`, when it evaluates. See
     /// `specs/Configuration.md` §"[manager] Section" and
     /// `specs/Agent-Question-Automation.md` §"Answering Policy".
     pub manager: Option<ManagerConfig>,
+
+    /// Three-part context and campaign Manager settings.
+    #[serde(default)]
+    pub manager_agent: Option<ah_config_types::llm_policy::ManagerAgentConfig>,
+    /// Server-started fleet Manager settings.
+    #[serde(default)]
+    pub fleet_manager: Option<ah_config_types::manager::FleetManagerConfig>,
 
     /// Named bundle declarations (`[bundles.<name>]` sections).
     ///
@@ -250,6 +257,16 @@ pub struct ManagerConfig {
     /// TOML: `[manager] auto-answer = ["questions", "permissions"]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_answer: Option<Vec<ah_domain_types::AutoAnswerCategory>>,
+
+    /// When the Manager evaluates a waiting item (`elapsed`,
+    /// `cache-deadline` or `earliest`).
+    ///
+    /// TOML: `[manager] auto-answer-timing = "cache-deadline"`. A plain
+    /// string, so a misspelled mode reaches
+    /// [`crate::auto_answer_timing::resolve_auto_answer_timing`], which names
+    /// the layer, instead of failing the whole document's deserialization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_answer_timing: Option<String>,
 }
 
 /// Default remote-session configuration for `ah task --remote`.
@@ -912,6 +929,16 @@ impl Config {
         self.manager.as_ref()
     }
 
+    /// Three-part context and persistent campaign Manager settings.
+    pub fn manager_agent(&self) -> Option<&ah_config_types::llm_policy::ManagerAgentConfig> {
+        self.manager_agent.as_ref()
+    }
+
+    /// Server-started fleet Manager settings.
+    pub fn fleet_manager(&self) -> Option<&ah_config_types::manager::FleetManagerConfig> {
+        self.fleet_manager.as_ref()
+    }
+
     /// The `manager.auto-answer` set from the merged config, if any layer set
     /// it. This is the config-file/env value that feeds the CLI-flag override
     /// in [`crate::auto_answer::resolve_auto_answer`].
@@ -1223,6 +1250,8 @@ mod tests {
             ah_lib_config: None,
             remote: None,
             manager: None,
+            manager_agent: None,
+            fleet_manager: None,
             bundles: None,
             extensions: None,
             branch: None,

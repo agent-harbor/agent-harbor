@@ -172,6 +172,8 @@ export default defineConfig({
         '**/fixed-height-cards.spec.ts',
         '**/mock-api-example.spec.ts',
         '**/model-selection-task-payload.spec.ts',
+        // New Task form: no validation messages until an edit or a launch attempt.
+        '**/draft-validation-after-interaction.spec.ts',
         '**/complete-rest-m1-task-details.spec.ts',
         '**/history-sidebar-filters.spec.ts',
         '**/complete-rest-m5-conversation-export-downloads.spec.ts',
@@ -338,6 +340,21 @@ export default defineConfig({
       //     platform/crates/ah-platform-api/tests/admin_plane_boundary.rs)
       // All four live under tests/admin/ and are matched by the glob below.
       testMatch: ['**/admin/**/*.spec.ts'],
+    },
+    {
+      name: 'task-details-tests',
+      fullyParallel: false,
+      use: {
+        browserName: desktopBrowserName,
+        ...desktopDevice,
+        baseURL: process.env.BASE_URL || 'http://localhost:3002',
+        ...nixBrowserLaunchOptions,
+      },
+      // The task details page redesign (specs/WebUI-Task-Details-Page.md): the
+      // header overlap check against the served Storybook (`STORYBOOK_URL`) and,
+      // as they land, the instant Next, terminal-and-sidebars and sidebar-list
+      // checks against an isolated hub.
+      testMatch: ['**/task-details/**/*.spec.ts'],
     },
     {
       name: 'portal-tests',

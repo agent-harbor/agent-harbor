@@ -78,6 +78,22 @@ function sessionIds(task: TaskResponse): string[] {
   return state.sessionIds.filter((value): value is string => typeof value === 'string');
 }
 
+/**
+ * The sessions the listed tasks show: each task's `sessionIds` (the server
+ * fills them in every task response, filtered to what the caller may see)
+ * and its active session. The dashboard lists every other session beside
+ * the tasks (`specs/WebUI-PRD.md`, "Sessions beside tasks").
+ */
+export function taskSessionIds(tasks: readonly TaskResponse[]): Set<string> {
+  const ids = new Set<string>();
+  for (const task of tasks) {
+    for (const id of sessionIds(task)) ids.add(id);
+    const active = asLoopStateRecord(task.loop_state).activeSessionId;
+    if (typeof active === 'string') ids.add(active);
+  }
+  return ids;
+}
+
 function shortId(id: string | undefined): string {
   if (!id) return 'none';
   return id.length <= 8 ? id : id.slice(0, 8);

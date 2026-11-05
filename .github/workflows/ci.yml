@@ -185,6 +185,12 @@ jobs:
       - name: Verify CI collects Nix garbage only when short of space
         run: just test-ci-reclaim-nix-store
 
+      - name: Verify Electron release builds carry every preload and renderer
+        run: just test-electron-build-outputs --contract-only
+
+      - name: Verify release builds hold a GC root until their outputs are copied
+        run: just test-nix-gc-roots
+
       - name: Verify Windows builds compile ggml for a portable CPU
         run: just test-windows-ggml-portable
 
@@ -199,6 +205,9 @@ jobs:
 
       - name: Verify release builds check release-ref ancestry
         run: just test-release-channel-ancestry-contract
+
+      - name: Verify the arm64 release Yarn diagnostic is failure-only
+        run: just test-arm64-yarn-failure-diagnostics-contract
 
       - name: Verify the migration promotion gate
         run: just test-migration-promotion-gate-contract
@@ -2318,10 +2327,28 @@ jobs:
       #     passing test. One recorded skip is worth incomparably more than a
       #     shard that dies in setup, which is what this step has produced on
       #     every run so far.
+      # 45 was chosen to be above four of the ten observed durations, so a
+      # merely-slow fetch would still populate the cache above. Two runs that
+      # reached this step (41980483455, 42014450537) then timed out at exactly
+      # 45.1 min, leaving the browsers absent and `e2e_migration` recording its
+      # tracked skip -- so those 45 minutes bought no coverage at all, twice.
+      #
+      # They are not free: the job cap is 240 min and the rest of it goes
+      # 45.6 setup + 27.9 JS deps + a cold `Build test binaries`, which is the
+      # step that has to fit. Spending 45 min on a fetch that has never once
+      # finished is spending the budget the tests need.
+      #
+      # 12 is enough for the cache above to RESTORE and this to confirm the
+      # browsers are present (then it exits in seconds), and short enough that
+      # a cold miss costs a quarter of what it did. It does not fix the
+      # bootstrap -- a cold fetch still cannot finish, so the cache stays empty
+      # and the skip stays recorded -- and the issue file states the question
+      # that does: whether Windows should have browser coverage at all, in a
+      # job with the budget to fetch a browser set once and save it.
       - name: Install Playwright browsers
         id: playwright-install
         shell: bash
-        timeout-minutes: 45
+        timeout-minutes: 12
         continue-on-error: true
         run: dev-exec node ./node_modules/playwright/cli.js install chromium firefox
 

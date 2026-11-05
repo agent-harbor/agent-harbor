@@ -9,11 +9,13 @@
 //! presence.
 
 use super::types::{
-    BrowserMigrationResult, DetectedAgent, DetectedBrowserProfile, DetectedMultiplexer,
-    ServiceCookieStatus,
+    BrowserMigrationResult, CredentialSource, DetectedAgent, DetectedBrowserProfile,
+    DetectedMultiplexer, ServiceCookieStatus,
 };
+use ah_domain_types::AgentSoftware;
 use std::collections::HashMap;
-use tracing::debug;
+use std::path::{Path, PathBuf};
+use tracing::{debug, warn};
 
 // ---------------------------------------------------------------------------
 // Multiplexer detection
@@ -116,7 +118,9 @@ fn display_name_for_multiplexer(id: &str) -> String {
 /// Detect all supported agents and their availability/auth status.
 ///
 /// Checks for agent binaries in PATH and attempts to determine authentication
-/// status. This is a simplified version suitable for onboarding - full health
+/// status. The Agent Harbor credential registry is consulted before the raw
+/// system files, so an agent Agent Harbor already holds is reported as
+/// satisfied and onboarding does not offer to import it again. Full health
 /// checks remain in ah-cli.
 pub async fn detect_agents() -> Vec<DetectedAgent> {
     debug!("Detecting installed agents for onboarding");
@@ -131,17 +135,30 @@ pub async fn detect_agents() -> Vec<DetectedAgent> {
         ("opencode", vec!["opencode"], "OpenCode"),
     ];
 
+    // Read the registry and the sync ledger once for all agents, not per agent.
+    let stored = stored_credentials().await;
+
     let mut detected = Vec::new();
 
     for (id, binaries, display_name) in agent_defs {
         let available = binaries.iter().any(|bin| which::which(bin).is_ok());
 
-        // Simplified auth check - for onboarding we just check if credentials exist
-        let authenticated = if available {
-            check_agent_authenticated(id).await
+        // Credential provenance, strongest first: a credential the vault sync
+        // ledger records as synced, then a registry account, then a raw system
+        // file (importable, not yet held).
+        let (authenticated, credential_source) = if !available {
+            (false, CredentialSource::None)
+        } else if let Some(source) = stored.source_for(id) {
+            (true, source)
+        } else if check_agent_authenticated(id).await {
+            (true, CredentialSource::SystemImportable)
         } else {
-            false
+            (false, CredentialSource::None)
         };
+        let already_synced = matches!(
+            credential_source,
+            CredentialSource::VaultSynced | CredentialSource::LocalRegistry
+        );
 
         // Get version if available
         let version = if available {
@@ -156,11 +173,98 @@ pub async fn detect_agents() -> Vec<DetectedAgent> {
             version,
             available,
             authenticated,
+            already_synced,
+            credential_source,
         });
     }
 
     debug!(count = detected.len(), "Agent detection completed");
     detected
+}
+
+/// The software kind of an onboarding agent id, or `None` for an id Agent
+/// Harbor has no software kind for.
+fn software_for(agent_id: &str) -> Option<AgentSoftware> {
+    match agent_id {
+        "claude-code" => Some(AgentSoftware::Claude),
+        "codex" => Some(AgentSoftware::Codex),
+        "copilot" => Some(AgentSoftware::Copilot),
+        "gemini" => Some(AgentSoftware::Gemini),
+        "amp" => Some(AgentSoftware::Amp),
+        "opencode" => Some(AgentSoftware::Opencode),
+        _ => None,
+    }
+}
+
+/// What Agent Harbor already holds: the credential registry's accounts and the
+/// vault objects that `vault/sync-state.toml` lists as synced.
+struct StoredCredentials {
+    /// `(software, account name)` for every account in the registry.
+    accounts: Vec<(AgentSoftware, String)>,
+    /// Object ids recorded in the vault sync-state ledger.
+    synced_objects: std::collections::BTreeSet<String>,
+}
+
+impl StoredCredentials {
+    /// The source of the agent's credential, when Agent Harbor holds one.
+    ///
+    /// `VaultSynced` needs both halves of the spec's rule: the account's object
+    /// id is in the sync ledger, and the account is in the registry. An account
+    /// the ledger does not list is `LocalRegistry`.
+    fn source_for(&self, agent_id: &str) -> Option<CredentialSource> {
+        let software = software_for(agent_id)?;
+        let mut in_registry = false;
+        for (account_software, name) in &self.accounts {
+            if *account_software != software {
+                continue;
+            }
+            if self.synced_objects.contains(&ah_vault::object_id(name, software.cli_arg())) {
+                return Some(CredentialSource::VaultSynced);
+            }
+            in_registry = true;
+        }
+        in_registry.then_some(CredentialSource::LocalRegistry)
+    }
+}
+
+/// Read the credential registry and the vault sync ledger, for every agent at
+/// once. Each store that cannot be read is logged and treated as empty, so an
+/// unreadable store claims no credential; the agents then fall back to system
+/// files, which only offer an import.
+async fn stored_credentials() -> StoredCredentials {
+    let config = ah_credentials::CredentialsConfig::default();
+
+    let accounts = match ah_credentials::storage::load_registry(&config).await {
+        Ok(registry) => registry
+            .accounts
+            .iter()
+            .map(|account| (account.agent, account.name.clone()))
+            .collect(),
+        Err(err) => {
+            warn!(error = %err, "credential registry unreadable; no agent is treated as stored");
+            Vec::new()
+        }
+    };
+
+    // The ledger is read, never written, here: detection only reports state.
+    let synced_objects = match config.storage_dir() {
+        Ok(dir) => match ah_vault::Vault::open(dir).read_sync_state() {
+            Ok(state) => state.objects.into_keys().collect(),
+            Err(err) => {
+                warn!(error = %err, "vault sync ledger unreadable; no agent is treated as vault-synced");
+                Default::default()
+            }
+        },
+        Err(err) => {
+            warn!(error = %err, "credentials directory unknown; no agent is treated as vault-synced");
+            Default::default()
+        }
+    };
+
+    StoredCredentials {
+        accounts,
+        synced_objects,
+    }
 }
 
 /// Check if an agent is authenticated.
@@ -254,16 +358,53 @@ const AI_SERVICE_DOMAINS: &[(&str, &[&str])] = &[
     ("Grok", &[".x.com", ".twitter.com", ".grok.com"]),
 ];
 
+/// Agent Harbor's managed Chromium profile: where vault-synced browser cookies
+/// are materialized, and where migrated cookies are written.
+fn managed_chromium_profile_dir() -> anyhow::Result<PathBuf> {
+    Ok(agent_browser_profiles::resolve_profile_dir(None)?
+        .join("browsers")
+        .join("chromium")
+        .join("Default"))
+}
+
+/// The AI services whose session cookies the managed profile at `managed_dir`
+/// already holds. Empty when there is no managed profile, or it cannot be read,
+/// so nothing is claimed as synced without evidence.
+fn services_in_managed_profile(managed_dir: Option<&Path>) -> Vec<&'static str> {
+    use browser_credentials_migration::{CookieReader, chromium::ChromiumCookieStore};
+
+    let Some(dir) = managed_dir else {
+        return Vec::new();
+    };
+    let store = ChromiumCookieStore::new(dir);
+    AI_SERVICE_DOMAINS
+        .iter()
+        .filter(|(_, domains)| store.read_cookies(domains).map(|c| !c.is_empty()).unwrap_or(false))
+        .map(|(service_name, _)| *service_name)
+        .collect()
+}
+
 /// Discover installed browsers and check each profile for AI service cookies.
 ///
 /// Returns a list of browser profiles that have at least one active AI service
-/// session, suitable for offering cookie migration during onboarding.
+/// session, suitable for offering cookie migration during onboarding. Each
+/// service also records whether the managed agent browser profile already
+/// holds its cookies (`already_synced`), so migration can skip it.
 pub fn detect_browser_profiles() -> Vec<DetectedBrowserProfile> {
     use browser_credentials_migration::{
         CookieReader, chromium::ChromiumCookieStore, firefox::FirefoxCookieStore,
     };
 
     debug!("Detecting browser profiles with AI service cookies for onboarding");
+
+    let managed_dir = match managed_chromium_profile_dir() {
+        Ok(dir) => Some(dir),
+        Err(err) => {
+            warn!(error = %err, "managed agent browser profile unresolvable; no service is treated as synced");
+            None
+        }
+    };
+    let synced_services = services_in_managed_profile(managed_dir.as_deref());
 
     let installations = browser_credentials_migration::discover_browsers();
     let mut profiles = Vec::new();
@@ -290,6 +431,7 @@ pub fn detect_browser_profiles() -> Vec<DetectedBrowserProfile> {
                     ServiceCookieStatus {
                         service: service_name.to_string(),
                         has_cookies,
+                        already_synced: synced_services.contains(service_name),
                     }
                 })
                 .collect();
@@ -333,31 +475,28 @@ pub fn migrate_browser_cookies(
     let source_family = detect_browser_family(source_profile_path);
 
     // Resolve the agent browser profile target directory
-    let agent_profile_dir = agent_browser_profiles::resolve_profile_dir(None)?;
-    let target_cookie_dir = agent_profile_dir.join("browsers").join("chromium").join("Default");
+    let target_cookie_dir = managed_chromium_profile_dir()?;
     std::fs::create_dir_all(&target_cookie_dir)?;
 
-    // Domains to migrate (covers all AI services)
-    let domains: &[&str] = &[
-        ".chatgpt.com",
-        ".openai.com",
-        ".claude.ai",
-        ".google.com",
-        ".x.com",
-        ".twitter.com",
-        ".grok.com",
-    ];
+    // Domains to migrate: every AI service the managed profile does not
+    // already hold. A synced session is neither re-written nor re-imported.
+    let synced_services = services_in_managed_profile(Some(&target_cookie_dir));
+    let domains: Vec<&str> = AI_SERVICE_DOMAINS
+        .iter()
+        .filter(|(service, _)| !synced_services.contains(service))
+        .flat_map(|(_, domains)| domains.iter().copied())
+        .collect();
 
     let target = ChromiumCookieStore::new(&target_cookie_dir);
 
     let report = match source_family {
         BrowserFamily::Chromium => {
             let reader = ChromiumCookieStore::new(source_profile_path);
-            migrate_cookies(&reader, &target, domains)?
+            migrate_cookies(&reader, &target, &domains)?
         }
         BrowserFamily::Firefox => {
             let reader = FirefoxCookieStore::new(source_profile_path);
-            migrate_cookies(&reader, &target, domains)?
+            migrate_cookies(&reader, &target, &domains)?
         }
         BrowserFamily::Safari => {
             anyhow::bail!("Safari cookie migration is not yet supported");
@@ -492,5 +631,226 @@ mod tests {
             Some("2.0.1".to_string())
         );
         assert_eq!(extract_version_from_output("no version here"), None);
+    }
+
+    // The browser-profile test below uses real Chromium cookie databases in
+    // temp directories, found through a temp `HOME`, and the real managed
+    // profile resolved through `AGENT_BROWSER_PROFILES_DIR`. No mocks or fakes.
+    // It sets process environment variables, so it is serialised with the
+    // other `env` tests and restores the variables it changes.
+
+    /// Restores the environment variables a test changed, whatever it asserts.
+    struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    impl EnvGuard {
+        fn set(pairs: &[(&'static str, &std::path::Path)]) -> Self {
+            let saved = pairs.iter().map(|(key, _)| (*key, std::env::var_os(key))).collect();
+            for (key, value) in pairs {
+                std::env::set_var(key, value);
+            }
+            EnvGuard(saved)
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, value) in &self.0 {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    /// A persistent session cookie for `domain`, valid far into the future.
+    fn session_cookie(domain: &str, name: &str) -> browser_credentials_migration::Cookie {
+        use browser_credentials_migration::{Cookie, CookieExpiry, CookieValue, SameSite};
+        Cookie {
+            domain: domain.to_string(),
+            name: name.to_string(),
+            path: "/".to_string(),
+            value: CookieValue::Plaintext("session-token".to_string()),
+            expires: CookieExpiry::AtUnixSeconds(4_102_444_800),
+            secure: true,
+            http_only: true,
+            same_site: SameSite::Unspecified,
+            created: 1,
+            last_accessed: 1,
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_detect_browser_profiles_marks_services_already_in_managed_profile() {
+        use browser_credentials_migration::{
+            CookieReader, CookieWriter, chromium::ChromiumCookieStore,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let xdg_config = home.join(".config");
+        let managed_base = root.path().join("agent-profiles");
+        let _env = EnvGuard::set(&[
+            ("HOME", home.as_path()),
+            ("XDG_CONFIG_HOME", xdg_config.as_path()),
+            ("AGENT_BROWSER_PROFILES_DIR", managed_base.as_path()),
+        ]);
+
+        // A local Chrome profile with ChatGPT, Claude and Gemini sessions.
+        let source_dir = xdg_config.join("google-chrome").join("Default");
+        ChromiumCookieStore::new(&source_dir)
+            .write_cookies(&[
+                session_cookie(".chatgpt.com", "__Secure-next-auth.session-token"),
+                session_cookie(".claude.ai", "sessionKey"),
+                session_cookie(".google.com", "SID"),
+            ])
+            .unwrap();
+
+        // The managed profile already holds ChatGPT and Claude, as a vault
+        // sync leaves it. Gemini is not there yet.
+        let managed_dir = managed_chromium_profile_dir().unwrap();
+        ChromiumCookieStore::new(&managed_dir)
+            .write_cookies(&[
+                session_cookie(".chatgpt.com", "__Secure-next-auth.session-token"),
+                session_cookie(".claude.ai", "sessionKey"),
+            ])
+            .unwrap();
+
+        let profiles = detect_browser_profiles();
+        let chrome = profiles
+            .iter()
+            .find(|p| p.browser_name == "Google Chrome" && p.profile_name == "Default")
+            .expect("the seeded Chrome profile is detected");
+        let status = |service: &str| {
+            chrome
+                .services
+                .iter()
+                .find(|s| s.service == service)
+                .unwrap_or_else(|| panic!("{service} is reported"))
+        };
+
+        let chatgpt = status("ChatGPT");
+        assert!(chatgpt.has_cookies && chatgpt.already_synced);
+        let claude = status("Claude");
+        assert!(claude.has_cookies && claude.already_synced);
+        let gemini = status("Gemini");
+        assert!(gemini.has_cookies && !gemini.already_synced);
+        let grok = status("Grok");
+        assert!(!grok.has_cookies && !grok.already_synced);
+        assert!(
+            chrome.has_unsynced_services(),
+            "Gemini still has to be migrated"
+        );
+
+        // Migration writes only the unsynced Gemini cookie. Had ChatGPT or
+        // Claude been migrated too, the count would be three.
+        let result = migrate_browser_cookies(&source_dir).unwrap();
+        assert_eq!(
+            result.cookies_written, 1,
+            "only the Gemini cookie is migrated"
+        );
+        let managed = ChromiumCookieStore::new(&managed_dir);
+        assert_eq!(managed.read_cookies(&[".chatgpt.com"]).unwrap().len(), 1);
+        assert_eq!(managed.read_cookies(&[".claude.ai"]).unwrap().len(), 1);
+        assert_eq!(managed.read_cookies(&[".google.com"]).unwrap().len(), 1);
+    }
+
+    /// An executable that answers `--version`, which is all detection asks of
+    /// an installed agent.
+    #[cfg(unix)]
+    fn write_agent_shim(path: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, "#!/bin/sh\necho 'shim 1.0.0'\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // Real files throughout: an `accounts.toml` written by the registry's own
+    // writer, a `vault/sync-state.toml` written by the vault's own serializer,
+    // a home directory with one raw credential file, and shim binaries on PATH.
+    // Nothing is mocked.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_detect_agents_identifies_vault_synced_and_local_registry_credentials() {
+        use ah_credentials::CredentialsConfig;
+        use ah_credentials::storage::save_registry;
+        use ah_credentials::types::{Account, AccountRegistry};
+        use ah_vault::Vault;
+        use ah_vault::object::{ObjectState, SyncState};
+
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let bin = root.path().join("bin");
+        let ah_home = root.path().join("ah-home");
+        for dir in [&home, &bin, &ah_home] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        // claude-code, codex and amp are installed; copilot, gemini and opencode are not.
+        for name in ["claude-code", "codex", "amp"] {
+            write_agent_shim(&bin.join(name));
+        }
+        // Amp has only a raw credential file on disk, nothing in the registry.
+        std::fs::create_dir_all(home.join(".amp")).unwrap();
+        std::fs::write(home.join(".amp").join("config.json"), "{}").unwrap();
+
+        // PATH is the shim directory alone, so no real agent is found.
+        let _env = EnvGuard::set(&[
+            ("HOME", home.as_path()),
+            ("AH_HOME", ah_home.as_path()),
+            ("PATH", bin.as_path()),
+        ]);
+
+        // The registry holds a Claude account and a Codex account.
+        let config = CredentialsConfig::default();
+        let mut registry = AccountRegistry::new();
+        registry.accounts.push(Account::new("work".into(), AgentSoftware::Claude));
+        registry.accounts.push(Account::new("personal".into(), AgentSoftware::Codex));
+        save_registry(&config, &registry).await.unwrap();
+
+        // The sync ledger lists the Claude account as synced. It also lists a
+        // Codex account the registry does not hold, which must not count.
+        let storage = config.storage_dir().unwrap();
+        let mut ledger = SyncState::default();
+        for (name, agent) in [
+            ("work", AgentSoftware::Claude),
+            ("old", AgentSoftware::Codex),
+        ] {
+            ledger.objects.insert(
+                ah_vault::object_id(name, agent.cli_arg()),
+                ObjectState {
+                    version: 1,
+                    epoch: 1,
+                },
+            );
+        }
+        Vault::open(&storage).write_sync_state_public(&ledger).unwrap();
+        assert!(storage.join("vault").join("sync-state.toml").is_file());
+
+        let agents = detect_agents().await;
+        let agent = |id: &str| {
+            agents.iter().find(|a| a.id == id).unwrap_or_else(|| panic!("{id} is reported"))
+        };
+
+        // In the registry and listed by the ledger: vault-synced.
+        let claude = agent("claude-code");
+        assert_eq!(claude.credential_source, CredentialSource::VaultSynced);
+        assert!(claude.authenticated && claude.already_synced);
+
+        // In the registry, not listed by the ledger: local registry.
+        let codex = agent("codex");
+        assert_eq!(codex.credential_source, CredentialSource::LocalRegistry);
+        assert!(codex.authenticated && codex.already_synced);
+
+        // Only a raw file on disk: importable, not already held.
+        let amp = agent("amp");
+        assert_eq!(amp.credential_source, CredentialSource::SystemImportable);
+        assert!(amp.authenticated && !amp.already_synced);
+
+        // Not installed, so no credential source at all.
+        let copilot = agent("copilot");
+        assert!(!copilot.available);
+        assert_eq!(copilot.credential_source, CredentialSource::None);
+        assert!(!copilot.already_synced);
     }
 }
