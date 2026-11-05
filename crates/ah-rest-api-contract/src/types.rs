@@ -3388,6 +3388,124 @@ pub struct SessionCacheWarmthEvent {
 /// The SSE event type of a [`SessionCacheWarmthEvent`] frame.
 pub const CACHE_WARMTH_SSE_EVENT: &str = "cache_warmth";
 
+/// What an inbox item waits on (`specs/Inbox-Prioritization.md`
+/// § "Inbox Items"). The spelling of `ah inbox list --kind`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum InboxItemKind {
+    /// The agent asked a question (or showed a menu or permission prompt)
+    /// and waits on the answer.
+    BlockedQuestion,
+    /// The agent's turn ended and it waits for instructions.
+    EndedTurn,
+    /// The agent waits on a permission decision.
+    PermissionGate,
+    /// The agent waits on a login.
+    LoginRequest,
+    /// The agent asked for feedback and keeps working.
+    AsyncFeedback,
+}
+
+/// Why an inbox item is boosted one priority level
+/// (`specs/Inbox-Prioritization.md` § "Order").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum InboxBoostReason {
+    /// The prompt cache is warm and expiring would make the next turn
+    /// expensive.
+    CacheWarm,
+    /// The agent stopped within the recency window.
+    Recent,
+}
+
+/// An item's boost: every reason that applies and when the boost ends.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxBoost {
+    /// The reason whose end is [`Self::deadline`] (the later one, when both
+    /// apply).
+    pub reason: InboxBoostReason,
+    /// Every reason that applies, cache first.
+    pub reasons: Vec<InboxBoostReason>,
+    /// When the boost ends: the cache deadline minus the reach margin, or
+    /// the stop time plus the recency window, whichever is later. Absent for
+    /// a cache boost on local inference, which has no deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<DateTime<Utc>>,
+}
+
+/// The session an inbox item belongs to, as much of it as a client needs to
+/// label the item and open the session's page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxSessionSummary {
+    pub id: String,
+    /// The task's title (its prompt's first line), when the server knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The host the session runs on (`workspace.host`), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// The agent software (`agent.agent.software`).
+    pub agent: ah_domain_types::AgentSoftware,
+    pub status: SessionStatus,
+}
+
+/// One item of `GET /api/v1/inbox`, in the next-item selector's order
+/// (`specs/Inbox-Prioritization.md` § "Next-Item Selector"). Carries no
+/// stake: the ranking weight is internal and never leaves the server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxItem {
+    /// The item's id, stable while it waits.
+    pub id: String,
+    pub kind: InboxItemKind,
+    pub session: InboxSessionSummary,
+    /// The session's user-set level.
+    pub priority: ah_domain_types::SessionPriority,
+    /// The level the item is ordered at: its priority, raised one step while
+    /// boosted, never to `urgent`.
+    pub effective_priority: ah_domain_types::SessionPriority,
+    /// Present while the item is boosted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boost: Option<InboxBoost>,
+    /// 1-based position in the order.
+    pub position: u32,
+    /// Why the item is where it is, in one line ("High priority · cache
+    /// warm, 3:12 left"). Never mentions money.
+    pub explanation: String,
+    /// When the item entered the inbox: when its agent stopped, or when the
+    /// feedback was requested.
+    pub entered_at: DateTime<Utc>,
+    /// The question's text, for a blocked question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
+    /// The session's warmth estimate, as on the session list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_warmth: Option<SessionCacheWarmth>,
+}
+
+/// `GET /api/v1/inbox`: every item waiting for the operator, in order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxResponse {
+    pub items: Vec<InboxItem>,
+    /// The server time the order was computed at; clients count down from
+    /// each deadline relative to it.
+    pub generated_at: DateTime<Utc>,
+    /// The next instant the order or an explanation changes on its own (a
+    /// boost ends, a cache starts expiring or goes cold), so a client knows
+    /// when to fetch again without polling. Absent when nothing is timed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_change_at: Option<DateTime<Utc>>,
+}
+
 /// Body of `PATCH /api/v1/sessions/{id}`: the session fields a client may
 /// change. Today that is only the priority.
 ///

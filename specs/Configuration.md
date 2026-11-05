@@ -1527,15 +1527,30 @@ drafter = "campaign-manager"       # campaign-manager | fresh-agent
 
 ### `[inbox]` Section
 
-How the inbox orders the items waiting for the user. The key defined today is
-`default-priority`, the level of a session created without one. The behavior is
-specified in [Inbox-Prioritization.md](Inbox-Prioritization.md#session-priority);
-the inbox ordering keys listed there arrive with the next-item selector.
+How the inbox orders the items waiting for the user. `default-priority` is the
+level of a session created without one; the other keys tune the next-item
+selector that orders `GET /api/v1/inbox`. The behavior is specified in
+[Inbox-Prioritization.md](Inbox-Prioritization.md#next-item-selector).
 
 ```toml
 [inbox]
-default-priority = "normal"   # urgent | high | normal | low
+default-priority = "normal"     # urgent | high | normal | low
+cache-boost = true              # apply the cache-warm boost
+boost-threshold = 25000         # minimum stake (token equivalents) for it
+local-boost-threshold = "10s"   # minimum prefill time for it on local inference
+recency-window = "10m"          # a duration, or "off"
+reach-margin = "auto"           # "auto" (60 s / 3 min), or a duration
+notify-before = "off"           # a duration, or "off"
 ```
+
+- `inbox.cache-boost`, `inbox.boost-threshold`, `inbox.local-boost-threshold`,
+  `inbox.recency-window`, `inbox.reach-margin`, `inbox.notify-before`: read by
+  the server that orders the inbox (the local daemon, `ah server`), at its
+  start. Durations use the duration syntax of `[notifications]` (`45s`, `30m`,
+  `2h`). A value the server cannot use is logged, naming the key, and the
+  section's defaults apply; the server still starts. The defaults and meanings
+  are in [Inbox-Prioritization.md § Configuration](Inbox-Prioritization.md#configuration).
+  No CLI flag or environment variable maps to them.
 
 - `inbox.default-priority`: one of `urgent`, `high`, `normal`, `low`. A session
   started without an explicit level gets this one; a fork or a child session

@@ -53,8 +53,8 @@ use super::handover::{HandoverPhase, SuccessorHandover, duration_secs_from_env};
 use super::serve::pin_daemon_runtime_root_if_configured;
 use super::serve::should_reconcile_stale_recordings_on_startup;
 use super::serve::{
-    bind_rest_listener, handle_acp_connection, load_daemon_rendezvous_url,
-    resolve_active_threshold, resolve_webui_shim_path,
+    bind_rest_listener, configured_inbox_settings, handle_acp_connection,
+    load_daemon_rendezvous_url, resolve_active_threshold, resolve_webui_shim_path,
 };
 use super::shutdown::{OwnedEndpoints, ShutdownWatchdog, StallPoint};
 use super::startup_progress::StartupProgress;
@@ -1407,6 +1407,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             recording_upload_tokens,
             chat_history_key_storage: crate::chat_history_cmd::configured_history_key_storage(),
             data_access_policy: crate::data_access_cmd::configured_data_access_policy(),
+            inbox: configured_inbox_settings(),
             step_up_factors_path: Some(step_up_factors_path),
             // Self-Hosted-Fleet §3.9: the WebUI password hash, beside the same
             // database (`ah server set-password` writes the same file).

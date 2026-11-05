@@ -333,6 +333,29 @@ fn runtime_root_from_env(legacy_fallback: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// The `[inbox]` options the daemon's server orders the inbox with
+/// (`specs/Inbox-Prioritization.md` § "Configuration"). A section or value
+/// that cannot be used is reported, naming the key, and the defaults apply:
+/// a typo in an ordering preference must not keep the daemon from starting.
+pub(super) fn configured_inbox_settings() -> ah_rest_server::inbox::InboxSettings {
+    let resolved = match crate::config::load_config(None, None, None) {
+        Ok(config) => config.resolved_json,
+        Err(err) => {
+            warn!(error = %format!("{err:#}"), "could not load configuration; [inbox] ordering uses its defaults");
+            return ah_rest_server::inbox::InboxSettings::default();
+        }
+    };
+    let settings =
+        ah_config_types::inbox::InboxConfig::from_resolved(&resolved).and_then(|section| {
+            ah_rest_server::inbox::InboxSettings::from_config(&section)
+                .map_err(|error| error.to_string())
+        });
+    settings.unwrap_or_else(|error| {
+        warn!(%error, "[inbox] ordering uses its defaults");
+        ah_rest_server::inbox::InboxSettings::default()
+    })
+}
+
 pub(super) fn load_daemon_rendezvous_url() -> Option<String> {
     let paths = config_core::paths::discover_paths(None);
     match config_core::load_all(&paths, None) {

@@ -2689,6 +2689,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-inbox"
+version = "0.6.16"
+dependencies = [
+ "ah-domain-types",
+ "ah-llm-cost",
+ "chrono",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ah-ipc"
 version = "0.6.16"
 dependencies = [
@@ -3682,6 +3693,7 @@ dependencies = [
  "ah-fs-snapshots-daemon",
  "ah-fs-snapshots-traits",
  "ah-history-adapters",
+ "ah-inbox",
  "ah-ipc",
  "ah-lib-loader",
  "ah-llm-cost",

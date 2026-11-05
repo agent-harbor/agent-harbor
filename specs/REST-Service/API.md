@@ -1729,6 +1729,64 @@ The frame has no `id`: the estimate is derived state, not a timeline event, so
 it is not replayed after a reconnect (read the session for the current one), and
 a client that decodes only `session` frames skips it.
 
+#### Inbox
+
+- `GET /api/v1/inbox`
+
+Every item waiting for the operator, in the next-item selector's order
+([Inbox-Prioritization.md](../Inbox-Prioritization.md#next-item-selector)), so
+the WebUI, the TUI and the CLI render one order instead of computing their own.
+The sessions are scoped as on `GET /api/v1/sessions`, including its `org_id`
+and `project_id` query filters.
+
+```json
+{
+  "items": [
+    {
+      "id": "01HVZ6K9T1N8S6M3V3Q3F0X5B7@1793826000000",
+      "kind": "ended_turn",
+      "session": {
+        "id": "01HVZ6K9T1N8S6M3V3Q3F0X5B7",
+        "title": "Rework the vault unsealing",
+        "host": "nixos-ci-bare-002",
+        "agent": "Claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "high",
+      "boost": {
+        "reason": "recent",
+        "reasons": ["cache_warm", "recent"],
+        "deadline": "2026-11-04T21:10:00Z"
+      },
+      "position": 1,
+      "explanation": "Normal priority, raised · cache warm, 4:40 left · stopped just now",
+      "enteredAt": "2026-11-04T21:00:00Z",
+      "cacheWarmth": { "state": "warm", "deadline": "2026-11-04T21:04:40Z", "...": "..." }
+    }
+  ],
+  "generatedAt": "2026-11-04T21:00:15Z",
+  "nextChangeAt": "2026-11-04T21:03:40Z"
+}
+```
+
+- `kind` is `blocked_question`, `ended_turn`, `permission_gate`,
+  `login_request` or `async_feedback`. A blocked question carries its text as
+  `question`.
+- `id` is the session and the start of its wait: it stays the same while the
+  item waits and differs for the session's next wait.
+- `boost` is present only while the item is boosted. `reasons` lists every
+  reason that applies (`cache_warm`, `recent`). `deadline` is when the boost
+  ends, the later end when both apply, and `reason` is the reason it belongs
+  to. A cache boost on local inference has no deadline.
+- `enteredAt` is when the agent stopped, or when the feedback was requested.
+- `cacheWarmth` is the session's estimate as on the session list; the stake
+  that ranks the items is never part of the response.
+- `nextChangeAt` is the next instant the order or an explanation changes on
+  its own: a boost ends, or a cache starts expiring or goes cold. A client
+  fetches again then (and the WebUI when its session list changes) instead of
+  polling.
+
 #### Send Prompt to Existing Session
 
 - `POST /api/v1/sessions/{id}/prompt`

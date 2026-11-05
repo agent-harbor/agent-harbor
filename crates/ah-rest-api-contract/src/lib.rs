@@ -213,6 +213,12 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             CacheWarmthSource,
             SessionCacheWarmth,
             SessionCacheWarmthEvent,
+            InboxItemKind,
+            InboxBoostReason,
+            InboxBoost,
+            InboxSessionSummary,
+            InboxItem,
+            InboxResponse,
             SessionEvent,
             // M4 click-to-open source map + resolve-path fallback
             LinkTarget,

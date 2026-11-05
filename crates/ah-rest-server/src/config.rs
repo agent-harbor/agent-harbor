@@ -1103,6 +1103,11 @@ pub struct ServerConfig {
     #[doc(hidden)]
     pub feedback_respond_probe:
         Option<std::sync::Arc<dyn crate::handlers::feedback::FeedbackRespondProbe>>,
+
+    /// The `[inbox]` options the next-item selector orders with
+    /// (`specs/Inbox-Prioritization.md` § "Configuration"); the embedding
+    /// daemon resolves them from its configuration layers.
+    pub inbox: crate::inbox::InboxSettings,
 }
 
 impl ServerConfig {
@@ -1368,6 +1373,7 @@ impl Default for ServerConfig {
             workflow_run_probe: None,
             #[cfg(feature = "test-support")]
             feedback_respond_probe: None,
+            inbox: crate::inbox::InboxSettings::default(),
         }
     }
 }

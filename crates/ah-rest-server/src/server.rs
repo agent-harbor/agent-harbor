@@ -105,6 +105,7 @@ mod task_names {
     pub(super) const HISTORY_RETENTION: &str = "account limits history retention";
     pub(super) const BRANCH_MAINTENANCE: &str = "branch maintenance worker";
     pub(super) const FEEDBACK_DELIVERY_RECOVERY: &str = "feedback delivery recovery";
+    pub(super) const INBOX_CACHE_EXPIRY_NOTIFIER: &str = "inbox cache-expiry notifier";
 }
 
 /// Prefix used when announcing the server's listening port.
@@ -358,6 +359,16 @@ impl Server {
         // boot verifies (`validate_real_hosted_task_operations_posture`).
         let sweeper = crate::handlers::operations::spawn_orphan_sweeper(state.clone());
         dependency_tasks.push(task_names::OPERATION_ORPHAN_SWEEPER, sweeper.abort_handle());
+
+        // Inbox Prioritization M4: `SessionCacheExpiring` before a boosted
+        // cache deadline. Started only when `inbox.notify-before` is set and
+        // a notification store is wired.
+        if let Some(notifier) = crate::inbox::start_cache_expiry_notifier(&state) {
+            dependency_tasks.push(
+                task_names::INBOX_CACHE_EXPIRY_NOTIFIER,
+                notifier.abort_handle(),
+            );
+        }
 
         // Enabled-Practices EP17: the workspace feed's commit sweep. A startup
         // pass, then one per `workspace_feed_sweep_interval`: the tracked
@@ -1512,6 +1523,9 @@ impl Server {
             .route("/sessions", post(handlers::sessions::create_session))
             // GET /sessions - list sessions
             .route("/sessions", get(handlers::sessions::list_sessions))
+            // GET /inbox - the waiting items in the next-item selector's order
+            // (specs/Inbox-Prioritization.md § "Next-Item Selector")
+            .route("/inbox", get(handlers::inbox::get_inbox))
             // Federated-Remote-Daemon M2: the coarse lifecycle feed a local
             // daemon follows for its index of this server's sessions.
             .route(
