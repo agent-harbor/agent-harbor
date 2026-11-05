@@ -196,7 +196,7 @@
 *** Deliverables
     - [x] WarmItemCache view model (viewmodel/warm-item-cache-vm.ts), the pages ViewModel and View (task-details-pages-vm.ts, TaskDetailsWarmPageView.tsx), the route reduced to wiring; the inbox context answers nextSessionId, prevSessionId and openingSessionId
     - [x] A warm page binds no window shortcut and records no seen mark (page ViewModel `active` option; InboxItemStrip and TaskPriorityLight `active` prop)
-    - [ ] Watch-only warm terminal follower; upgrade on show
+    - [x] Warm terminal follower: a warm page attaches its terminal, forwards no keystroke, takes no focus and reports no size; showing it enables input on the same terminal and socket (TerminalPanel inputEnabled)
 
 *** Verification
     - test_name: tdp_areq1_warm_cache_dom_and_eviction
@@ -204,13 +204,17 @@
       status: passing
       file: webui/app/src/viewmodel/__tests__/warm-item-cache-vm.test.ts
     - test_name: tdp_areq1_choosing_next_only_flips_visibility_and_builds_and_requests_nothing
-      description: Route over fake services: the next page is in the DOM hidden, inert and aria-hidden; choosing Next flips the same elements and makes no REST call; a warm page binds no window shortcut, records no seen mark and attaches no terminal until it is shown
+      description: Route over fake services: the next page is in the DOM hidden, inert and aria-hidden; choosing Next flips the same elements and makes no REST call; a warm page binds no window shortcut, records no seen mark and takes no focus or keystroke
       status: passing
       file: webui/app/src/pages/__tests__/task-details-warm-next.test.tsx
-    - test_name: tdp_areq1_warm_terminal_drops_keystrokes
-      description: Keystrokes to a hidden warm terminal are not forwarded; they are after it is shown
-      status: pending
-      file: webui/app/src/viewmodel/__tests__/warm-item-cache-vm.test.ts
+    - test_name: tdp_areq1_warm_terminal_drops_keystrokes_takes_no_focus_and_is_upgraded_in_place
+      description: A warm terminal is attached (a socket exists) but forwards no keystroke and takes no focus; showing it enables both on the same terminal and socket (no second terminal, no second socket)
+      status: passing
+      file: webui/app/src/__tests__/terminal-warm-follower.test.tsx
+    - test_name: tdp_areq1_a_warm_page_has_its_terminal_attached_so_the_switch_finds_it_live
+      description: Route over fake services with the terminal as the remembered view: both pages mount their terminal, and showing the next page keeps the very same terminal element
+      status: passing
+      file: webui/app/src/pages/__tests__/task-details-warm-next.test.tsx
     - test_name: tdp_areq1_next_click_issues_no_request
       description: Playwright against an isolated hub: after warm-up Next shows the item in one frame with no request on the click path
       status: pending
@@ -228,8 +232,8 @@
 
 *** Deliverables
     - [x] The terminal pane takes the activity column's place and follows its width; the inline minimum width is gone (min-w-0 flex-1)
-    - [x] The panel re-fits its font on every pane resize (ResizeObserver, lib/terminal-layout.ts fitFontSizePx) so the agent's fixed grid is always inside the pane; the pty is never resized
-    - [ ] Agreed with the terminal sizing work (webui-term): their grid-is-the-minimum-over-viewers rule, when it lands, replaces the font fit as the source of the viewer's grid
+    - [x] The font is fixed (13 px; the browser never scales it, operator decision 2026-11-05). On every pane resize the panel counts the whole cells the pane holds (lib/terminal-layout.ts viewerGridForPane) and reports them as this viewer's size (TerminalPanel onViewerSize, page ViewModel terminalViewerSize); the pty is never resized from the page
+    - [ ] The wire message that carries the viewer size to the terminal sizing work's minimum-of-active-viewers rule (webui-term could not be reached; the contract is theirs to define)
 
 *** Verification
     - test_name: tdp_areq10_sidebar_toggle_keeps_terminal_inside_column
@@ -239,15 +243,15 @@
     - test_name: tdp_areq10_sidebar_toggle_does_not_resize_agent_pty
       description: A pane resize sends nothing upstream
       status: passing
-      file: webui/app/src/__tests__/terminal-fits-pane.test.tsx
-    - test_name: tdp_areq10_panel_refits_its_font_when_the_pane_resizes
-      description: The real panel over a mock xterm: a narrower pane lowers the font until every column and row is inside it, a wider pane restores it
+      file: webui/app/src/__tests__/terminal-viewer-size-panel.test.tsx
+    - test_name: tdp_areq10_panel_reports_cols_and_rows_of_its_pane_and_keeps_the_font
+      description: The real panel over a mock xterm: a narrower pane lowers the reported columns, a wider one restores them, the font is never written, and a pane with no size reports nothing
       status: passing
-      file: webui/app/src/__tests__/terminal-fits-pane.test.tsx
-    - test_name: tdp_areq10_keeps_the_normal_font_when_the_grid_fits
-      description: fitFontSizePx is pure: it picks the largest font at which the grid fits, never below the legible minimum
+      file: webui/app/src/__tests__/terminal-viewer-size-panel.test.tsx
+    - test_name: tdp_areq10_counts_whole_cells_that_fit_the_pane
+      description: viewerGridForPane is pure: whole cells at the fixed font, null for an unmeasured pane, never a font size
       status: passing
-      file: webui/app/src/lib/__tests__/terminal-fit-font.test.ts
+      file: webui/app/src/lib/__tests__/terminal-viewer-size.test.ts
 
 *** Implementation Details
 *** Key Source Files

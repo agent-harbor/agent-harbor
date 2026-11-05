@@ -72,9 +72,10 @@ only changes which item is visible.
   be dropped just before it is needed. The page of the item on screen is
   `active`: a warm page binds no window shortcut (Ctrl+M, Esc, the priority
   keys), makes no inbox "seen" mark and neither reads nor writes the URL's
-  query. The terminal follower is not part of the first slice: until it lands, a
-  warm page leaves its terminal view unattached, so only the Activity view is
-  an instant swap.
+  query. A warm page whose view is the terminal keeps its terminal attached as a
+  follower (it draws what the agent prints, forwards no keystroke, takes no
+  focus and reports no size), so switching to it is instant; showing it enables
+  input on the same terminal and socket.
 - _Observed:_ a component test drives the cache with a fake selector and
   asserts the DOM (one visible, the others `hidden`+`inert`), that keystrokes
   to a warm terminal are dropped and that eviction closes the follower. A
@@ -302,14 +303,19 @@ terminal grid is clipped, covered or scrolled out of view.
   it; that rule (fixed monospace font, grid is the minimum over the active
   viewers) decides the grid, and this requirement only demands that the pane
   never be larger than its column and the grid never be larger than the pane.
-  Until the terminal work's viewer-grid rule lands, the panel keeps the grid
-  inside the pane by fitting the font: on every resize of the pane it picks the
-  largest font (at most 13 px, at least 6 px, in half pixels) at which every
-  column and row is inside the pane's content box (`fitFontSizePx` in
-  `lib/terminal-layout.ts`). The pane declares no minimum width: the old
-  minimum, the grid's natural width, pushed the pane past its column when a
-  sidebar opened and hid its right part. Below 6 px the pane scrolls rather
-  than shrink further. The agent's PTY is not resized by a sidebar toggle. The terminal work owns
+  The font is fixed at 13 px and the browser never scales it (operator,
+  2026-11-05: "the browser should not scale the font. The browser should
+  compute effective size by keeping the fonts at a fixed size, like a real
+  terminal"). On every resize of the pane the panel counts the whole cells the
+  pane's content box holds (`viewerGridForPane` in `lib/terminal-layout.ts`) and
+  reports them as this viewer's size through `onViewerSize`, which the page
+  ViewModel exposes as `terminalViewerSize`. A pane with no size (hidden, a warm
+  page) reports nothing. The terminal work's rule sizes the agent's PTY as the
+  minimum over the active viewers; this page never sends a resize for a sidebar
+  toggle. The wire message that carries the report is the terminal work's to
+  define (open). The pane declares no minimum width: the old minimum, the grid's
+  natural width, pushed the pane past its column when a sidebar opened and hid
+  its right part. The agent's PTY is not resized by a sidebar toggle. The terminal work owns
   the grid computation; this spec owns the pane contract.
 - _Observed:_ a Playwright test attaches a terminal to an isolated session
   with a known screen, toggles each sidebar and asserts after each toggle that
