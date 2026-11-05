@@ -1032,6 +1032,12 @@ export interface Session {
   priority?: SessionPriority | undefined;
   /** The prompt-cache warmth estimate, once the server has anything to estimate from. */
   cacheWarmth?: SessionCacheWarmth | undefined;
+  /**
+   * The session is `running`, but the daemon restarted and its recorder has
+   * not reconnected yet (specs/Live-Upgrades.md OD-5). Shown as
+   * `reconnecting`, never as `stopped`. Absent otherwise.
+   */
+  reconnecting?: boolean | undefined;
 }
 
 /** A session's user-set priority, most urgent first. */

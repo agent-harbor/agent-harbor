@@ -16264,6 +16264,10 @@
             "items": {},
             "description": "Last three public events, oldest first, for initial activity rendering."
           },
+          "reconnecting": {
+            "type": "boolean",
+            "description": "The session is `running`, but the daemon that answered restarted and\nhas not heard from the session's recorder since: the recorder still\nruns and is expected to reconnect (`specs/Live-Upgrades.md` § Display,\nOD-5). Clients show it as `reconnecting`, never as `stopped`. It is a\nfield beside the status rather than a `SessionStatus`, because older\nclients and servers reject a status they do not know. Absent (false)\notherwise, and from servers that predate it."
+          },
           "reported_outcome": {
             "type": [
               "string",

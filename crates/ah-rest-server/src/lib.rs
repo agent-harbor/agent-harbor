@@ -115,6 +115,8 @@ pub mod pty_stream;
 pub mod quic_recording_ingest;
 /// RAR5: wakes sessions parked until their account's rate-limit reset.
 pub mod rate_limit_wake;
+/// Live-Upgrades OD-5: the sessions a restarted daemon has not heard from yet.
+pub mod reconnect_window;
 pub mod recording_upload_auth;
 pub mod registry_credentials_provider;
 pub mod request_activity;
