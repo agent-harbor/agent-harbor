@@ -96,6 +96,7 @@ function jsxTagNames(file: ts.SourceFile): Set<string> {
 const ROUTE_WRAPPERS = new Set([
   'PageServicesProvider',
   'Suspense',
+  'For',
   'ErrorBoundary',
   'Show',
   'Navigate',

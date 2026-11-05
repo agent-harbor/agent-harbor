@@ -84,7 +84,9 @@
 
 *** Deliverables
     - [x] E1: the route component split mechanically into task-details-page-vm.ts (createTaskDetailsPageVM) and TaskDetailsPageView.tsx; the route is a keyed wrapper; all route tests unchanged in meaning
-    - [ ] E2: TaskDetailsServices (live and mock) injected into the ViewModel; the moved violations leave the allowlist
+    - [x] E2: TaskDetailsServices injected into the ViewModel (live implementation, context provider); the route, View and ViewModel leave the allowlist
+    - [ ] E2b: the eight ambient hooks (useModifiedFiles, useContextFiles, useTokenUsage, useManagerFollowup, useSudoApprovals, useDomainApprovals, useSuggestions, useLoginRequests) and ActivityTimeline still import the API client and SSE manager directly; they take their services from TaskDetailsServices
+    - [ ] A fake TaskDetailsServices over fixtures (mock-services.ts) for stories and the parity test
     - [ ] Adopt the Pages.stories.tsx TaskDetailsPage composition in the View (header, sidebar, files panel)
     - [ ] Header, sidebar, center and files sub-ViewModels; the route reduced to wiring
     - [ ] Task details stories rebuilt on the View with mock services; story-local task details layouts deleted

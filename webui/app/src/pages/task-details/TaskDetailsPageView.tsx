@@ -19,7 +19,6 @@ import {
   sessionFsSnapshotsToProviderStatus,
   agentHarborFsBranchesToBrowserBranches,
 } from '@agent-harbor/webui-shared/viewmodel/snapshot-vm';
-import { apiClient } from '../../lib/api.js';
 import { staleMessage } from '../../viewmodel/session-list-state-vm';
 import { OpenedFileReadonly } from '../../components/task-details/OpenedFileReadonly';
 import { ModifiedFiles } from '../../components/task-details/ModifiedFiles';
@@ -59,7 +58,8 @@ import { promptDisplayTitle } from '../../viewmodel/session-card-vm';
 import { Markdown } from '../../components/markdown/Markdown';
 import { CitationChips } from '../../components/markdown/CitationChips';
 import { buildTaskDetailsSessionOptionLabel } from '../../viewmodel/task-details-route-breadcrumbs-vm';
-import type { ChatHistorySessionDetailDto, TaskDetailsPageVM } from './task-details-page-vm';
+import type { ChatHistorySessionDetailDto } from './history-types';
+import type { TaskDetailsPageVM } from './task-details-page-vm';
 
 /**
  * Whether a session is in a terminal state (Session-Sharing M7: a completed
@@ -124,7 +124,7 @@ function ExportButton(props: {
   );
 }
 
-export function TaskDetailsLoadingState(props: { taskId?: string | undefined }): JSX.Element {
+export function TaskDetailsLoadingPageView(props: { taskId?: string | undefined }): JSX.Element {
   return (
     <div
       class="flex h-full min-h-screen min-w-0 flex-col bg-surface-page"
@@ -316,6 +316,8 @@ function hiddenWhen(hidden: () => boolean): (element: HTMLElement) => void {
 }
 export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
   const {
+    api,
+    answerQuestion,
     activeChatSession,
     branchOptions,
     capabilities,
@@ -442,7 +444,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
       fallback={
         <Show
           when={!taskDetailsResolving()}
-          fallback={<TaskDetailsLoadingState taskId={taskId()} />}
+          fallback={<TaskDetailsLoadingPageView taskId={taskId()} />}
         >
           <TaskDetailsNotFoundState />
         </Show>
@@ -630,7 +632,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 sessionId={focusedSessionId()!}
                 sessionCompleted={isSessionCompleted(task()?.status)}
                 policy={sharingPolicy()}
-                client={apiClient}
+                client={api}
                 branchShare={{
                   ...(focusedTaskSession()?.agentharborfsBranchId
                     ? { branchId: focusedTaskSession()!.agentharborfsBranchId }
@@ -1089,8 +1091,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                             // (Agent-Question-Automation, inbox-on-stop).
                             () =>
                               focusedSessionIsTerminal() && focusedSessionStatus() !== 'stopped',
-                            (session, request, answer) =>
-                              apiClient.answerQuestion(session, request, answer),
+                            answerQuestion,
                           )}
                           onHeroStop={handleStopFocusedSession}
                           onSessionTerminal={() =>

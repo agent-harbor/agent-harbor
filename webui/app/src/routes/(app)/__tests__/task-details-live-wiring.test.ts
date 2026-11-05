@@ -62,8 +62,8 @@ describe('Task details live wiring', () => {
         `declares_taskSessionGraph=${source.includes('const taskSessionGraph = createMemo')}`,
         `declares_modifiedFilesResult=${source.includes('const modifiedFilesResult = useModifiedFiles')}`,
         `declares_startingPointSummary=${source.includes('const startingPointSummary = createMemo(() => buildTaskDetailsStartingPointSummary(task()))')}`,
-        `fetches_branchMaintenance=${source.includes('apiClient.getStartingPointBranchMaintenanceStatus()')}`,
-        `fetches_imageGc=${source.includes('apiClient.getStartingPointImageGcStatus()')}`,
+        `fetches_branchMaintenance=${source.includes('services.api.getStartingPointBranchMaintenanceStatus()')}`,
+        `fetches_imageGc=${source.includes('services.api.getStartingPointImageGcStatus()')}`,
         `branchMaintenance_quiet_errors=${source.includes('catch {\n      return null;\n    }')}`,
         `declares_startingPointMaintenanceStatus=${source.includes('const startingPointMaintenanceStatus = createMemo(() =>')}`,
         `declares_startingPointImageGcStatus=${source.includes('const startingPointImageGcStatus = createMemo(() =>')}`,
@@ -99,15 +99,15 @@ describe('Task details live wiring', () => {
       '../../viewmodel/task-details-starting-point-image-gc-vm',
     );
     expect(source, `log: ${logPath}`).toContain('const taskSessionGraph = createMemo');
-    expect(source, `log: ${logPath}`).toContain('apiClient.listSessions({ perPage: 200 })');
+    expect(source, `log: ${logPath}`).toContain('services.api.listSessions({ perPage: 200 })');
     expect(source, `log: ${logPath}`).toContain('const modifiedFilesResult = useModifiedFiles');
     expect(source, `log: ${logPath}`).toContain(
       'const startingPointSummary = createMemo(() => buildTaskDetailsStartingPointSummary(task()))',
     );
     expect(source, `log: ${logPath}`).toContain(
-      'apiClient.getStartingPointBranchMaintenanceStatus()',
+      'services.api.getStartingPointBranchMaintenanceStatus()',
     );
-    expect(source, `log: ${logPath}`).toContain('apiClient.getStartingPointImageGcStatus()');
+    expect(source, `log: ${logPath}`).toContain('services.api.getStartingPointImageGcStatus()');
     expect(source, `log: ${logPath}`).toContain('catch {\n      return null;\n    }');
     expect(source, `log: ${logPath}`).toContain(
       'const startingPointMaintenanceStatus = createMemo(() =>',
