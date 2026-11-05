@@ -406,10 +406,14 @@ export function createTaskDetailsPageVM(
   // visibility swap and the xterm instance and its socket survive.
   const [terminalOpened, setTerminalOpened] = createSignal(false);
   createEffect(() => {
-    // A warm page (TDP-AREQ1) opens no socket until it is on screen.
-    if (centerView() === 'terminal' && active()) setTerminalOpened(true);
+    // A warm page (TDP-AREQ1) opens its terminal too, as a follower (the View keeps
+    // its input off until the page is shown), so switching to it is instant.
+    if (centerView() === 'terminal') setTerminalOpened(true);
   });
   const [terminalGrid, setTerminalGrid] = createSignal<TerminalGridSize>({ cols: 80, rows: 24 });
+  // This viewer's size (the whole cells its terminal pane holds at the fixed font),
+  // reported to the terminal sizing work (TDP-AREQ10). Null until a pane is measured.
+  const [terminalViewerSize, setTerminalViewerSize] = createSignal<TerminalGridSize | null>(null);
   let filesVisibleBeforeTerminal = true;
 
   // Legible monospace cell metrics used to size the center column to the grid.
@@ -2145,6 +2149,8 @@ export function createTaskDetailsPageVM(
     terminalLinkSpans,
     terminalOpened,
     terminalReadOnly,
+    terminalViewerSize,
+    setTerminalViewerSize,
     terminalRecordingUrl,
     terminalViewLayout,
     terminalWatchOnly,

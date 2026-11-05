@@ -200,19 +200,18 @@ describe('task details: the next item is warm', () => {
     await waitFor(() => expect(shows).toHaveLength(2));
   });
 
-  it('tdp_areq1_a_warm_page_attaches_no_terminal_until_it_is_shown', async () => {
+  it('tdp_areq1_a_warm_page_has_its_terminal_attached_so_the_switch_finds_it_live', async () => {
     // The viewer's remembered view is the terminal, so every page opens on it.
     fixture = { ...baseFixture, centerView: 'terminal' };
     const { history, pressNext } = await renderRoute();
-    const terminals = () => screen.queryAllByTestId('center-view-terminal');
-    // Only the page on screen mounted its terminal (and so opened its socket).
-    expect(terminals()).toHaveLength(1);
-    expect(item(SHOWN).contains(terminals()[0]!)).toBe(true);
+    // Both pages mounted their terminal: the warm one is already following.
+    await waitFor(() => expect(screen.queryAllByTestId('center-view-terminal')).toHaveLength(2));
+    const warmTerminal = item(NEXT).querySelector('[data-testid="center-view-terminal"]')!;
     pressNext();
     history.set({ value: `/tasks/${NEXT}` });
-    await waitFor(() =>
-      expect(item(NEXT).querySelector('[data-testid="center-view-terminal"]')).not.toBeNull(),
-    );
+    await waitFor(() => expect(item(NEXT).hasAttribute('hidden')).toBe(false));
+    // Showing it kept the very same terminal element: nothing was rebuilt.
+    expect(item(NEXT).querySelector('[data-testid="center-view-terminal"]')).toBe(warmTerminal);
   });
 
   it('tdp_areq1_a_page_far_from_the_inbox_is_not_kept_after_the_operator_leaves_it', async () => {

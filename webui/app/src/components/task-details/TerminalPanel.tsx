@@ -36,7 +36,17 @@
  * interactive.
  */
 
-import { Show, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
+import {
+  Show,
+  createEffect,
+  createSignal,
+  getOwner,
+  on,
+  onCleanup,
+  onMount,
+  runWithOwner,
+  type JSX,
+} from 'solid-js';
 import { isServer } from 'solid-js/web';
 
 import type { LinkSpan, LinkTarget } from '@agent-harbor/webui-shared/lib/hit-test';
@@ -46,7 +56,7 @@ import {
   terminalGridLinksForBufferLine,
 } from '@agent-harbor/webui-shared/lib/terminal-links';
 
-import { TERMINAL_FONT_PX, fitFontSizePx } from '../../lib/terminal-layout';
+import { TERMINAL_FONT_PX, viewerGridForPane } from '../../lib/terminal-layout';
 import {
   describeTerminalLink,
   type ResolvedTerminalLink,
@@ -106,8 +116,6 @@ interface TerminalInstance {
   rows?: number;
   /** Visible columns; present on real xterm. */
   cols?: number;
-  /** Live options; the font size is changed to fit the pane (TDP-AREQ10). */
-  options?: { fontSize?: number };
 }
 
 /** Minimal `EventSource` surface for the recorded-terminal playback. */
@@ -145,6 +153,19 @@ export interface TerminalPanelProps {
   initialRows?: number;
   /** Reports the agent's fixed grid so the column layout can adapt. */
   onGrid?: (grid: TerminalGridSize) => void;
+  /**
+   * Reports this viewer's size: the whole cells the pane holds at the fixed font.
+   * The terminal sizing work sizes the agent's pty as the minimum over the active
+   * viewers; the panel never resizes the pty itself (TDP-AREQ10).
+   */
+  onViewerSize?: (size: TerminalGridSize) => void;
+  /**
+   * Whether the terminal takes input (default true). A warm page (TDP-AREQ1) keeps
+   * its terminal attached so switching to it shows a live screen at once, but the
+   * terminal only follows: no keystroke is forwarded and it takes no focus. Turning
+   * this on enables input on the same terminal and socket.
+   */
+  inputEnabled?: boolean;
   class?: string;
   /** Test seam: build the socket (defaults to a real `WebSocket`). */
   createSocket?: (url: string) => TerminalSocket;
@@ -418,6 +439,8 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
   };
 
   onMount(() => {
+    // The async setup below runs after the owner is gone; effects it creates run under this one.
+    const owner = getOwner();
     if (isServer || container === undefined) return;
 
     // Capture phase: the chord is seen before xterm.js's input element.
@@ -464,7 +487,7 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
         disableStdin: props.readOnly === true,
         fontFamily:
           'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace',
-        fontSize: 13,
+        fontSize: TERMINAL_FONT_PX,
         theme: { background: '#0b0f14' },
       });
       let fitAddon: FitAddonInstance | undefined;
@@ -479,37 +502,39 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
       term.open(host);
 
       // TDP-AREQ10: the pane takes the place of the activity column, so a sidebar
-      // opening or closing changes its width. The agent's grid is fixed (its pty is
-      // never resized to fit the browser), so the font is fitted: the largest at
-      // which every column and row is inside the pane. Nothing is clipped, covered
-      // or scrolled out of view.
-      const refitFont = () => {
-        const options = term.options;
+      // opening or closing changes its width. The font stays fixed (the browser does
+      // not scale it, like a real terminal); the panel counts the whole cells its
+      // pane holds and reports that as this viewer's size. The agent's pty is sized
+      // by the terminal sizing work (the minimum over the active viewers), never
+      // from here. A pane with no size (hidden, a warm page) reports nothing.
+      let lastViewerSize = '';
+      const reportViewerSize = () => {
         const gridCols = term.cols;
         const gridRows = term.rows;
         const screenEl = host.querySelector<HTMLElement>('.xterm-screen');
-        if (!options || !gridCols || !gridRows || !screenEl) return;
-        const fontSize = options.fontSize ?? TERMINAL_FONT_PX;
+        if (!props.onViewerSize || !gridCols || !gridRows || !screenEl) return;
         if (!(screenEl.offsetWidth > 0) || !(screenEl.offsetHeight > 0)) return;
         const style = getComputedStyle(host);
         const padding = (a: string, b: string) => (parseFloat(a) || 0) + (parseFloat(b) || 0);
-        const next = fitFontSizePx({
-          cols: gridCols,
-          rows: gridRows,
+        const size = viewerGridForPane({
           widthPx: host.clientWidth - padding(style.paddingLeft, style.paddingRight),
           heightPx: host.clientHeight - padding(style.paddingTop, style.paddingBottom),
-          cellWidthPerFontPx: screenEl.offsetWidth / (gridCols * fontSize),
-          lineHeightPerFontPx: screenEl.offsetHeight / (gridRows * fontSize),
+          cellWidthPx: screenEl.offsetWidth / gridCols,
+          cellHeightPx: screenEl.offsetHeight / gridRows,
         });
-        if (next !== fontSize) options.fontSize = next;
+        if (!size) return;
+        const key = `${size.cols}x${size.rows}`;
+        if (key === lastViewerSize) return;
+        lastViewerSize = key;
+        props.onViewerSize(size);
       };
       let fitObserver: ResizeObserver | undefined;
       if (typeof ResizeObserver !== 'undefined') {
-        fitObserver = new ResizeObserver(() => requestAnimationFrame(refitFont));
+        fitObserver = new ResizeObserver(() => requestAnimationFrame(reportViewerSize));
         fitObserver.observe(host);
       }
       // An interactive terminal is ready to type into as soon as it shows.
-      if (props.readOnly !== true) term.focus?.();
+      if (props.readOnly !== true && props.inputEnabled !== false) term.focus?.();
 
       // FM4: track the correspondence between PTY byte offsets (`anchor_byte`)
       // and xterm absolute buffer lines from the same byte stream xterm renders,
@@ -597,6 +622,18 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
 
       // The keyboard list of the links on screen (TLINK-AREQ5).
       focusTerminal = () => term.focus?.();
+      // Shown after being warm: the same terminal starts taking focus.
+      runWithOwner(owner, () =>
+        createEffect(
+          on(
+            () => props.inputEnabled !== false,
+            enabled => {
+              if (enabled && props.readOnly !== true) term.focus?.();
+            },
+            { defer: true },
+          ),
+        ),
+      );
       setOpenLinkList(() => async () => {
         const top = term.buffer?.active.viewportY ?? term.buffer?.active.baseY ?? 0;
         const rows = term.rows ?? DEFAULT_ROWS;
@@ -636,6 +673,7 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
       if (props.readOnly !== true) {
         term.onData((data: string) => {
           if (grantedReadOnly() !== null) return;
+          if (props.inputEnabled === false) return;
           try {
             socket?.send(
               JSON.stringify({ type: 'input', encoding: 'base64', data: stringToBase64(data) }),

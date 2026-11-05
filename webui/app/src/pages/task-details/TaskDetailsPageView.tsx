@@ -435,6 +435,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     terminalGrid,
     terminalLinkSpans,
     terminalOpened,
+    setTerminalViewerSize,
     terminalReadOnly,
     terminalRecordingUrl,
     terminalViewLayout,
@@ -1171,6 +1172,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                           initialCols={terminalGrid().cols}
                           initialRows={terminalGrid().rows}
                           onGrid={grid => setTerminalGrid(grid)}
+                          onViewerSize={setTerminalViewerSize}
+                          inputEnabled={active()}
                           spans={terminalLinkSpans()}
                           onOpenFileLink={handleOpenTerminalFileLink}
                           linkResolver={terminalLinkResolver}
