@@ -34,6 +34,9 @@ export interface ViewerReporterOptions {
   send: (frame: ViewerFrame) => void;
   /** Whether the page is visible now. */
   visible: () => boolean;
+  /** Whether the panel holds keyboard focus now: a focused panel stays
+   * active however long its user only watches. */
+  focused?: () => boolean;
   idleMs?: number;
   settleMs?: number;
   now?: () => number;
@@ -44,6 +47,8 @@ export interface ViewerReporterOptions {
 export interface ViewerReporter {
   /** The panel's socket opened: report from scratch. */
   connected(): void;
+  /** The panel's socket closed: nothing is sent until it opens again. */
+  disconnected(): void;
   /** The panel had focus or input. */
   activity(): void;
   /** The page's visibility changed. */
@@ -69,7 +74,8 @@ export function createViewerReporter(options: ViewerReporterOptions): ViewerRepo
   let resizeTimer: unknown;
   let idleTimer: unknown;
 
-  const isActive = () => options.visible() && now() - lastActivity < idleMs;
+  const focused = options.focused ?? (() => false);
+  const isActive = () => options.visible() && (focused() || now() - lastActivity < idleMs);
 
   const report = (force: boolean) => {
     if (!connected) return;
@@ -114,9 +120,15 @@ export function createViewerReporter(options: ViewerReporterOptions): ViewerRepo
       connected = true;
       report(true);
     },
+    disconnected() {
+      connected = false;
+    },
     activity() {
       lastActivity = now();
       armIdle();
+      // Typing into an active panel changes nothing to report, and measuring
+      // the pane on every keystroke costs a layout read (TSIZE-AREQ8).
+      if (last?.active) return;
       report(false);
     },
     visibilityChanged() {

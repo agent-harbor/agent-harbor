@@ -4,8 +4,9 @@
  *
  * The terminal bridge, at the panel (specs/WebUI-PRD.md, "Terminal bridge
  * decisions"): the server's `hello` decides whether the panel may type, the
- * terminal takes focus when it opens interactive, "Fit agent to window" sends
- * exactly one resize, and a recording without terminal output says so.
+ * terminal takes focus when it opens interactive, it reports its grid as one
+ * of the session's viewers (specs/WebUI-Terminal-Size.md) and offers no "Fit
+ * agent to window", and a recording without terminal output says so.
  *
  * Mocks, justified: xterm.js needs a canvas/DOM measurement jsdom does not
  * provide, so a recording stand-in replaces it; the socket and event source

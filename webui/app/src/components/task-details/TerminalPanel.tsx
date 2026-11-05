@@ -682,12 +682,15 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
         visible: () =>
           props.inputEnabled !== false &&
           (typeof document === 'undefined' || document.visibilityState !== 'hidden'),
+        focused: () => typeof document !== 'undefined' && host.contains(document.activeElement),
       });
       const onActivity = () => reporter.activity();
       const onVisibility = () => reporter.visibilityChanged();
       host.addEventListener('focusin', onActivity);
       host.addEventListener('pointerdown', onActivity);
       host.addEventListener('keydown', onActivity);
+      // Losing focus starts the idle window: the panel had focus until now.
+      host.addEventListener('focusout', onActivity);
       if (typeof document !== 'undefined') {
         document.addEventListener('visibilitychange', onVisibility);
       }
@@ -760,7 +763,10 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
           // Every connection is a new viewer: report from scratch.
           reporter.connected();
         });
-        next?.addEventListener('close', () => scheduleReconnect());
+        next?.addEventListener('close', () => {
+          reporter.disconnected();
+          scheduleReconnect();
+        });
         next?.addEventListener('message', onMessage);
         return next;
       };
@@ -832,6 +838,7 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
         host.removeEventListener('focusin', onActivity);
         host.removeEventListener('pointerdown', onActivity);
         host.removeEventListener('keydown', onActivity);
+        host.removeEventListener('focusout', onActivity);
         if (typeof document !== 'undefined') {
           document.removeEventListener('visibilitychange', onVisibility);
         }

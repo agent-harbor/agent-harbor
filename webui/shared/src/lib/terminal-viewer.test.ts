@@ -44,11 +44,15 @@ function fakeTime() {
 function setup(grid = { cols: 120, rows: 40 }) {
   const time = fakeTime();
   const sent: ViewerFrame[] = [];
-  const state = { grid, visible: true };
+  const state = { grid, visible: true, focused: false, measured: 0 };
   const reporter = createViewerReporter({
-    measure: () => state.grid,
+    measure: () => {
+      state.measured += 1;
+      return state.grid;
+    },
     send: frame => sent.push(frame),
     visible: () => state.visible,
+    focused: () => state.focused,
     idleMs: 60_000,
     settleMs: 150,
     now: time.now,
@@ -86,6 +90,35 @@ describe('terminal viewer reports', () => {
     expect(sent.at(-1)).toMatchObject({ active: false });
     reporter.activity();
     expect(sent.at(-1)).toMatchObject({ active: true });
+  });
+
+  it('a focused panel stays active past the idle window', () => {
+    const { time, sent, state, reporter } = setup();
+    state.focused = true;
+    reporter.connected();
+    time.advance(120_000);
+    expect(sent.map(frame => frame.active)).toEqual([true]);
+  });
+
+  it('typing into an active panel does not measure it again', () => {
+    const { sent, state, reporter } = setup();
+    reporter.connected();
+    const measured = state.measured;
+    for (let i = 0; i < 10; i += 1) reporter.activity();
+    expect(state.measured).toBe(measured);
+    expect(sent).toHaveLength(1);
+  });
+
+  it('sends nothing while disconnected, and reports afresh on reconnect', () => {
+    const { time, sent, state, reporter } = setup();
+    reporter.connected();
+    reporter.disconnected();
+    state.grid = { cols: 90, rows: 30 };
+    reporter.resized();
+    time.advance(150);
+    expect(sent).toHaveLength(1);
+    reporter.connected();
+    expect(sent.at(-1)).toEqual({ type: 'viewer', cols: 90, rows: 30, active: true });
   });
 
   it('reports a burst of size changes once, after it settles', () => {
