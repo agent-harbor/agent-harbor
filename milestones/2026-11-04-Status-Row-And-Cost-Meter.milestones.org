@@ -138,7 +138,7 @@
     - [ ] Per-request pricing with every multiplier Claude Code's pricer applies (1h vs 5m writes, long-prompt tier, inference_geo us, fast mode, web search); provider-reported dollars used verbatim.
     - [ ] Session total and lineage total across /clear, restarts and resumes; never decreasing; `$` or `~$` segment; Claude Code's own total shown as a cross-check.
     - [ ] Cost popup (Session-Viewer-Status-Bar.md § Cost popup): breakdown by model, role, token kind and account; the "Show real cost" checkbox switching the row's figure, persisted as tui.status-bar.cost and offered in the palette; the other figure always shown. Until M6 lands, "real" equals API-equivalent for API-key accounts and shows `~$` for subscription accounts.
-    - [ ] Spending rate (LLM-Request-Capture.md LRC-AREQ2 "Spending rate"; SVSB-AREQ10): trailing-30-minute rate in both figures, 5-minute history buckets, the `cost-rate` widget beside `cost` in every default template, and the cost popup's rate sparkline.
+    - [ ] Spending rate (LLM-Request-Capture.md LRC-AREQ2 "Spending rate"; SVSB-AREQ10): trailing-window rate (at most 5 minutes, default 5, settable to 1; each request spread over its streaming time) in both figures, 1-minute history buckets, the `cost-rate` widget beside `cost` in every default template, and the cost popup's rate sparkline.
 
 *** Verification
     - test_name: just test-rust-package ah-llm-cost ah-tui

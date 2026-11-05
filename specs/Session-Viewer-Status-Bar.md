@@ -348,7 +348,7 @@ Serves: SVSB-AREQ6.
 - The agent's own total (Claude Code's `total_cost_usd`) as a cross-check,
   when known.
 - The spending rate in both figures, with the session's rate over its life
-  as a sparkline of 5-minute buckets (SVSB-AREQ10).
+  as a sparkline of 1-minute buckets (SVSB-AREQ10).
 - **Show real cost** `[x]`: checked, the row's cost and spending rate show
   the real figures; unchecked, the API-equivalent ones. It writes
   `tui.status-bar.cost = "real" | "api-equivalent"` (default `"real"`,
@@ -396,6 +396,8 @@ template-activity = "..."
 drop-order = ["repo-stats.ci", "cost-rate", "runway", "shared", "changes", "halts", "cost", "context"]
 # Which figure `cost` and `cost-rate` show (the cost popup's checkbox writes it).
 cost = "real"   # or "api-equivalent"
+# The spending rate's trailing window, 1 to 5 minutes (LLM-Request-Capture.md LRC-AREQ2).
+cost-rate-window = "5m"
 ```
 
 The keys live in the user configuration and follow the
