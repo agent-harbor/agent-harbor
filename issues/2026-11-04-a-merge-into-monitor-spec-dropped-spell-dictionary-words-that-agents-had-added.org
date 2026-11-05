@@ -2,9 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: resolved
+  :status: open
   :recorded: 2026-11-04
-  :resolved: 2026-11-04
   :observed_in: agents @ 386c96d4a4 (home-pc), =prek run --files specs/Packaging.md= during the BPP-M2h review
   :area: =.cspell.json= (=words=); =scripts/merge-spell-dicts.py= (the =spell-dict= merge driver)
   :owner: whoever owns the spell-dictionary merge driver; found and restored by the BPP-M2h review
@@ -43,9 +42,16 @@
   exists for that), and a file that passed cspell keeps passing until it
   changes.
 
-* Resolved
+* Mitigation
 
   The BPP-M2h change restores the thirteen words still in use, each at its
   former sorted position. Why 74cb8820b8 lost them (the driver, or a
   conflict resolved toward one side) is not established; nothing here
   changes the driver.
+
+  bcaa61b897 (PMON-M1) restored the same words on agents independently, and
+  its list in turn lacks seven words agents had meanwhile added (fmon,
+  sysexits, tempfail, ghjk, glab, kbwe, vwxy), the same symptom again. The
+  merge of agents into bg-packaging (4ced07aa1f) went through the spell-dict
+  driver and kept every word from both sides, so agents has all of them
+  once BPP-M2h lands. The cause is still open.
