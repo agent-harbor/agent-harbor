@@ -4443,10 +4443,10 @@ webui-check:
 electron-install:
     yarn workspace agent-harbor-gui install
 
-# Generate Electron app icons from source assets
+# Generate every app-icon asset (Electron, Linux sizes, favicons) from the
+# master in scripts/app_icon/master.json (BSG-AREQ1 in Brand-Style-Guide.md).
 electron-generate-icons:
-    @echo "Generating Electron app icons..."
-    nix-shell -p imagemagick librsvg --run "./scripts/generate-electron-icons.sh"
+    cd "{{root-dir}}" && python3 -m scripts.app_icon.generate
 
 # Build Node.js mock server for Electron integration tests
 # The electron test fixture spawns this server for mock mode testing
