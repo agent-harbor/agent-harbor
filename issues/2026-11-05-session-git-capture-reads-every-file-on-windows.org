@@ -1,0 +1,37 @@
+#+TITLE: Session Git capture still reads every file on Windows
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-05
+  :observed_in: agent-harbor @ 01ac7c310
+  :area: crates/ah-rest-server/src/session_git.rs
+  :END:
+
+* Observed
+
+  Fix 01ac7c310 makes a launch reuse index entries and makes later captures
+  reuse host fingerprints, but both depend on code that exists only under
+  =cfg(unix)=. On other platforms =fingerprint= returns =None=, =index_matches=
+  returns =false= and =index_written= returns =None=, so a Windows launch still
+  reads every file of every repository before the agent starts, and records no
+  fingerprints for the end capture. Found by reading the code; it has not been
+  run or measured on Windows.
+
+* Expected
+
+  Not specified. specs/CLI/session.md § "Capture cost" bounds the launch at about
+  the cost of =git status=, and records this platform as the exception, pointing
+  here.
+
+  A Windows fingerprint would need a substitute for the Unix ctime, which is what
+  catches a write followed by restoring the mtime. Whether NTFS change time
+  (=FILE_BASIC_INFO.ChangeTime=) gives the same guarantee, and whether an agent
+  can set it with =SetFileInformationByHandle=, has to be settled first: unlike
+  ctime it may be writable, and an agent that can restore it can hide a change.
+
+* Related
+
+  - The closed issue
+    2026-11-04-an-in-place-launchs-git-baseline-rehashes-every-file-of-every-repository.org
+    (observed on Linux).
