@@ -5122,6 +5122,24 @@ The endpoints require a `StartingPointProvider` to be configured on the server; 
 
   Response `400 Bad Request` if the id is not found. Response `501 Not Implemented` without a provider.
 
+- `GET /api/v1/starting-points/branch-maintenance/status` — in-flight and
+  last-result status of [tracked branch maintenance](../Session-Starting-Points.md#tracked-branch-maintenance).
+
+  Response `200 OK`:
+
+  ```json
+  { "configuredTrackedRefs": [], "statuses": [], "count": 0 }
+  ```
+
+  `configuredTrackedRefs` are the server's `starting-point.tracked-refs`;
+  `statuses` holds one entry per maintained `(project, ref, environment)` that
+  has been refreshed. A server that tracks no refs, or runs no maintenance
+  service, is in the ordinary unconfigured state and answers `200` with all
+  three empty, never an error: the WebUI reads this on every task-details load
+  and shows no maintenance badge for it. The refresh triggers
+  (`POST .../branch-maintenance/refresh` and `.../webhook`) are different: they
+  ask for work, and on a server with no tracked refs they answer `400`.
+
 #### Workspaces
 
 The workspace catalog ([Workspace Repositories → Identity](../Workspace-Repositories.md#identity)). Each workspace has a `ws_<ULID>` identity (`id`), a name unique within its owning team, exactly one owning team (`teamId`; absent for an organization-level workspace, which is what every workspace of a local, single-user server is), and an enrollment (`state`: `none` | `provisional` | `enrolled` | `unenrolled`, the accepted `source` and `revision`, who enrolled and revoked it, and when). The caller's team is its active team, re-verified against live membership; a request without one addresses organization-level workspaces and needs an organization owner or operator. Another team's workspace answers `404`.

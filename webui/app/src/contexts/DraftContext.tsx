@@ -37,7 +37,7 @@ import type {
   LaunchOptions,
 } from '../components/task-feed/draft/LaunchOptionsModal';
 import { SpecSuggestionsVM } from '~/viewmodel/spec-suggestions-vm';
-import type { SpecSuggestionsProps } from '~/viewmodel/draft-card-vm';
+import type { DraftCardInteraction, SpecSuggestionsProps } from '~/viewmodel/draft-card-vm';
 import {
   agentToAgentSelection,
   buildBranchUpdate,
@@ -446,6 +446,8 @@ export type DraftCardState = {
   changeAgentSelections: (selections: AgentSelection[]) => void;
   canSubmit: () => boolean;
   isSubmitting: () => boolean;
+  /** Whether the user edited this form or tried to launch it; gates validation messages. */
+  interaction: () => DraftCardInteraction;
   submit: () => Promise<void>;
   removeDraft: () => Promise<void>;
   /** Session-affecting Extras offered as per-task toggles in the launch dialog. */
@@ -479,6 +481,18 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
 
   const [isSubmitting, setIsSubmitting] = createSignal(false);
   const [AgentSelections, setAgentSelections] = createSignal<AgentSelection[]>([]);
+  // Validation messages wait for the user: an untouched form is not in error.
+  // Only user-driven handlers below record interaction, never the programmatic
+  // syncs (draft hydration, the default-branch fill).
+  const [interaction, setInteraction] = createSignal<DraftCardInteraction>({});
+  const markEdited = () => {
+    if (!interaction().edited) setInteraction(prev => ({ ...prev, edited: true }));
+  };
+  const markSubmitAttempted = () => {
+    if (!interaction().submitAttempted) {
+      setInteraction(prev => ({ ...prev, submitAttempted: true }));
+    }
+  };
   // The per-task Extras request assembled by the launch dialog (EX13/EX17),
   // stashed by applyLaunchOptions so submit() threads it onto CreateTaskRequest.
   const [pendingLaunchExtras, setPendingLaunchExtras] = createSignal<ExtrasRequest | undefined>(
@@ -529,6 +543,7 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
   };
 
   const changeAgentSelections = (selections: AgentSelection[]) => {
+    markEdited();
     setAgentSelections(selections);
     updateDraftAgentCount(draft().id, countAgents(selections));
     void updateDraft(draft().id, { agents: selectionsToAgents(selections) });
@@ -547,6 +562,7 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
     if (!repository) {
       return;
     }
+    markEdited();
     void updateDraft(draft().id, {
       repo: buildRepositoryUpdate(draft(), repository),
     });
@@ -570,7 +586,11 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
   );
 
   const submit = async () => {
-    if (!canSubmit() || isSubmitting()) return;
+    if (isSubmitting()) return;
+    if (!canSubmit()) {
+      markSubmitAttempted();
+      return;
+    }
 
     setIsSubmitting(true);
     try {
@@ -647,10 +667,10 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
 
   const handlePromptKeyDown = (event: KeyboardEvent) => {
     if (event.key === 'Enter' && !event.shiftKey) {
-      if (canSubmit()) {
-        event.preventDefault();
-        void submit();
-      }
+      // Enter launches (PRD "Task Launch Keyboard Shortcuts"); on a form that
+      // cannot launch yet it is a submit attempt that reveals what is missing.
+      event.preventDefault();
+      void submit();
     }
   };
 
@@ -777,7 +797,10 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
     prompt: autoSave.prompt,
     saveStatus: autoSave.saveStatus,
     registerPromptTextarea,
-    schedulePromptSave: autoSave.scheduleAutoSave,
+    schedulePromptSave: (value: string) => {
+      markEdited();
+      autoSave.scheduleAutoSave(value);
+    },
     onPromptKeyDown: handlePromptKeyDown,
     onPromptFocus: handlePromptFocus,
     selectedRepository,
@@ -788,6 +811,7 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
     changeAgentSelections,
     canSubmit,
     isSubmitting,
+    interaction,
     submit,
     removeDraft: remove,
     launchExtras: availableExtras,
