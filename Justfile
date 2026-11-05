@@ -513,7 +513,8 @@ prek-watched *args:
 # Match the lint job in .github/workflows/ci.yml
 ci-lint:
     yarn install
-    {{PRECOMMIT_CMD}} {{PRECOMMIT_CONFIG}} run --all-files
+    SKIP=clippy {{PRECOMMIT_CMD}} {{PRECOMMIT_CONFIG}} run --all-files
+    {{PRECOMMIT_CMD}} {{PRECOMMIT_CONFIG}} run --all-files --hook-stage pre-push clippy-workspace
     # Note: Test catalog linting requires nightly Rust for rustdoc JSON generation.
     # Run `just ci-lint-test-catalog` separately if you have nightly toolchain available.
     # This is intentionally not integrated into the main ci-lint to avoid CI failures
