@@ -26,6 +26,9 @@
   in enough scans and is old enough, the reconciler destroys it with a plain
   =hdiutil detach /dev/disk13=, and that fails (the message is cut off in the
   report; the error is =Error::snapshot_cleanup("fskit destroy … failed: <hdiutil stderr>")=).
+  The full message, read on m3 on 2026-11-05:
+  =hdiutil: couldn't eject "disk13" - Resource busy=, so the disk is in use,
+  most likely by a mounted volume (first candidate below).
 
   The reconciler propagates the failure with =?= out of the provider's whole
   pass (=reconciler.rs=, the =QuarantineDecision::Destroy= arm). So:
