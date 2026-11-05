@@ -413,6 +413,63 @@ The migration path:
 4. In tests, the ViewModel can be tested with fake time for async operations
 5. E2E tests exercise the full stack with real services
 
+### Operator-Reviewable Storybook
+
+`[status:proposed]`: drafted from the operator's request of 2026-11-05 (see
+the operator requests ledger, R13 and R21). Not approved: a human must approve
+it before the milestone's implementation starts.
+
+The operator designs and reviews pages in Storybook. A Storybook that only
+runs on a developer's workstation cannot be reviewed from the operator's Mac,
+and a story that renders but draws overlapping text passes the existing
+render-and-no-console-error check. This section adds two requirements.
+
+#### WTA-AREQ1: The operator can open the current Storybook from their Mac
+
+A static build of the Storybook of the `agents` tip is served, read-only,
+at an address the operator's Mac reaches without a VPN or a login (the home
+LAN, or NetBird for hosts that carry it). Observed: a GET of
+`/index.json` from the operator's Mac returns 200, and a GET of
+`/served-from.json` names the commit the build came from. That file lets the
+operator and an agent tell whether the page they look at is stale. The server
+accepts only `GET` and `HEAD`. Deep links of the form `/?path=/story/<id>`
+open a story directly.
+
+Design:
+
+- `scripts/storybook-serve` has two verbs. `build <out-dir>` runs
+  `storybook build` for the `webui/app` project and writes
+  `<out-dir>/served-from.json` with the commit hash and the build time.
+  `serve <out-dir> --bind <addr> --port <n>` serves the directory with a
+  static server that refuses methods other than `GET` and `HEAD`.
+- The serving host is chosen for reachability, not convenience. A build host
+  whose firewall passes only SSH cannot serve the operator; the build is then
+  copied to a host that can (on 2026-11-05 this was the operator's own Mac,
+  `m1-mini`, port 6007).
+- The served build is refreshed from `agents` by running both verbs again;
+  nothing refreshes it silently, and `served-from.json` is the check.
+- The server is a convenience for review, not part of the product: it holds
+  no secrets and reads no session data, because stories use fixtures only.
+
+#### WTA-AREQ2: A story whose text-bearing elements overlap fails its render test
+
+The Storybook test runner (`app/.storybook/test-runner.ts`) gains a
+`postVisit` check. After a story has rendered and settled, it collects the
+bounding boxes of elements that directly contain visible text and fails the
+story when two boxes that are not in an ancestor relationship intersect by
+more than 2 px in both axes, naming both elements and their text. A story
+opts out with the tag `allow-overlap` and a comment giving the reason (for
+example a deliberate tooltip). Observed: the Pages task details story fails
+today, because the top bar's status chips overlap the breadcrumb text, and
+passes once the header is fixed (TDP-AREQ9 in WebUI-Task-Details-Page.md owns
+the page change; this requirement owns the generic check that finds it).
+
+Design: the check runs in the page through `page.evaluate`, so it needs no
+screenshots and no baselines. Elements with `overflow: hidden` ancestors are
+clipped to the ancestor's box before comparison, and zero-size and
+`visibility: hidden` elements are ignored. The result is deterministic at a
+fixed viewport (1280x800, set by the runner).
+
 ## Programmable Mock Server
 
 ### Overview
