@@ -1,0 +1,228 @@
+#+TITLE: WebUI Task Details Page: Operator Design Requirements
+
+* Document
+  :PROPERTIES:
+  :next_steps: M1 stories and failing tests, then M2 to M6 page changes. All verification entries are pending until their tests exist and fail first.
+  :last_updated: 2026-11-05
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make the task details page match the operator's reference design and feedback of 2026-11-05: instant Next, one top bar, no Instructions Card under the terminal, a priority light, a hamburger menu of destinations, a self-explanatory session timeline, and no overlapping header controls.
+  :related_specs: [[file:../specs/WebUI-Task-Details-Page.md][WebUI-Task-Details-Page.md]], [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]], [[file:../specs/Inbox-Prioritization.md][Inbox-Prioritization.md]]
+  :END:
+
+  Each milestone cites the requirement it delivers (TDP-AREQn in
+  specs/WebUI-Task-Details-Page.md). Order of work per milestone: spec
+  (done in M0), stories, failing tests, page change, adversarial review, push
+  to agents. Tests are named so they can be found with grep.
+
+* Milestones
+
+** M0: Spec and requirements
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [x] Operator decisions written into WebUI-PRD.md with verbatim quotes and the departures table
+    - [x] TDP-AREQ1 to TDP-AREQ9 with design and observable checks in WebUI-Task-Details-Page.md
+
+*** Verification
+    - test_name: just lint-specs
+      description: Markdown, spelling and prose lint of the specs passes
+      status: pending
+
+*** Implementation Details
+*** Key Source Files
+*** Outstanding Tasks
+
+** M1: Header (TDP-AREQ2, TDP-AREQ3, TDP-AREQ6, TDP-AREQ8, TDP-AREQ9)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [ ] HamburgerMenu component and story, built from the nav registry
+    - [ ] TaskDetailsHeader shared by the route and the Pages story, one header row
+    - [ ] Global Navbar not rendered on the task route; one breadcrumb
+    - [ ] Portal and Account limits removed from the top bar of every route
+
+*** Verification
+    - test_name: tdp_areq2_one_breadcrumb_one_header
+      description: Playwright on the task route counts one breadcrumb nav, one header, no product label
+      status: pending
+      file: webui/e2e-tests/tests/task-details/e2e_task_details_header.spec.ts
+    - test_name: tdp_areq3_story_and_route_share_header_slots
+      description: Pages story and live route expose the same ordered header slots
+      status: pending
+      file: webui/e2e-tests/tests/task-details/e2e_task_details_header.spec.ts
+    - test_name: tdp_areq6_no_portal_links_in_top_bar
+      description: Navbar and task header contain no Portal or Account limits element outside the opened menu
+      status: pending
+      file: webui/app/src/components/layout/__tests__/HamburgerMenu.test.tsx
+    - test_name: tdp_areq8_hamburger_lists_every_registry_destination_and_keyboard_contract
+      description: Every nav registry destination is a menu link; Enter, arrows, Home/End, Escape work
+      status: pending
+      file: webui/app/src/components/layout/__tests__/HamburgerMenu.test.tsx
+    - test_name: tdp_areq9_header_children_do_not_overlap_at_four_widths
+      description: Bounding boxes of header children and breadcrumb text are pairwise disjoint at 360, 768, 1280, 1920 on the story and the route; fails before the fix
+      status: pending
+      file: webui/e2e-tests/tests/task-details/e2e_task_details_header_overlap.spec.ts
+
+*** Implementation Details
+*** Key Source Files
+*** Outstanding Tasks
+
+** M2: Priority light (TDP-AREQ5)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - [ ] priorityLight view model function and PriorityLight component with story
+    - [ ] Priority chip removed from InboxItemStrip; light placed before the task title
+
+*** Verification
+    - test_name: tdp_areq5_priority_light_levels
+      description: Lit chevron count and tone per level; normal has none lit
+      status: pending
+      file: webui/shared/src/viewmodel/priority-light-vm.test.ts
+    - test_name: tdp_areq5_priority_menu_roles_keyboard_and_api
+      description: menuitemradio per level, current checked, keyboard, API call, revert on error
+      status: pending
+      file: webui/app/src/components/task-details/__tests__/PriorityLight.test.tsx
+    - test_name: tdp_areq5_priority_row_gone_and_change_persists
+      description: Playwright: no priority row; a changed level survives reload
+      status: pending
+      file: webui/e2e-tests/tests/task-details/e2e_task_details_priority.spec.ts
+
+*** Implementation Details
+*** Key Source Files
+*** Outstanding Tasks
+
+** M3: Terminal view without Instructions Card (TDP-AREQ4)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - [ ] Instructions Card hidden in Terminal view, draft preserved across tab switches
+
+*** Verification
+    - test_name: tdp_areq4_card_absent_in_terminal_and_draft_kept
+      description: Switching to Terminal removes the card; switching back restores it with the same draft
+      status: pending
+      file: webui/app/src/routes/(app)/__tests__/task-details-terminal-switch.test.tsx
+    - test_name: tdp_areq4_terminal_fills_to_footer
+      description: Playwright: the terminal bottom edge reaches the footer edge
+      status: pending
+      file: webui/e2e-tests/tests/task-details/e2e_task_details_terminal_card.spec.ts
+
+*** Implementation Details
+*** Key Source Files
+*** Outstanding Tasks
+
+** M4: Self-explanatory session timeline (TDP-AREQ7)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - [ ] TimelineLegend, title, empty-state legend and per-mark tooltips; stories updated
+
+*** Verification
+    - test_name: tdp_areq7_legend_strings_and_mark_tooltips
+      description: Legend text for all four kinds, click and fork meaning; a tooltip per mark kind; empty-state legend
+      status: pending
+      file: webui/app/src/components/task-details/__tests__/SessionTimelineScrubber.legend.test.tsx
+    - test_name: tdp_areq7_legend_opens_and_click_shows_read_only_banner
+      description: Playwright: open the legend by keyboard, click a mark, see the read-only banner
+      status: pending
+      file: webui/e2e-tests/tests/task-details/e2e_task_details_timeline_legend.spec.ts
+
+*** Implementation Details
+*** Key Source Files
+*** Outstanding Tasks
+
+** M5: Instant Next through warm items (TDP-AREQ1)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - [ ] WarmItemCache view model and route integration, agreed with the inbox work
+    - [ ] Watch-only warm terminal follower; upgrade on show
+
+*** Verification
+    - test_name: tdp_areq1_warm_cache_dom_and_eviction
+      description: One visible entry, others hidden and inert; re-rank evicts and closes the follower
+      status: pending
+      file: webui/app/src/viewmodel/__tests__/warm-item-cache-vm.test.ts
+    - test_name: tdp_areq1_warm_terminal_drops_keystrokes
+      description: Keystrokes to a hidden warm terminal are not forwarded; they are after it is shown
+      status: pending
+      file: webui/app/src/viewmodel/__tests__/warm-item-cache-vm.test.ts
+    - test_name: tdp_areq1_next_click_issues_no_request
+      description: Playwright against an isolated hub: after warm-up Next shows the item in one frame with no request on the click path
+      status: pending
+      file: webui/e2e-tests/tests/task-details/e2e_task_details_instant_next.spec.ts
+
+*** Implementation Details
+*** Key Source Files
+*** Outstanding Tasks
+
+** M6: Sidebars resize the terminal (TDP-AREQ10)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :END:
+
+*** Deliverables
+    - [ ] The terminal pane takes the activity column's place and follows its width; no fixed or minimum width
+    - [ ] Re-fit on pane resize, agreed with the terminal sizing work (fixed font; grid is the minimum over viewers)
+
+*** Verification
+    - test_name: tdp_areq10_sidebar_toggle_keeps_terminal_inside_column
+      description: Playwright: after each sidebar toggle the terminal box lies inside the activity column, has no horizontal overflow, and the first and last rows and columns are readable
+      status: pending
+      file: webui/e2e-tests/tests/task-details/e2e_task_details_terminal_sidebars.spec.ts
+    - test_name: tdp_areq10_sidebar_toggle_does_not_resize_agent_pty
+      description: A sidebar toggle sends no resize frame to the agent
+      status: pending
+      file: webui/app/src/components/task-details/__tests__/TerminalPanel.sidebar.test.tsx
+
+*** Implementation Details
+*** Key Source Files
+*** Outstanding Tasks
+
+** M7: Activity and Terminal switch by visibility (TDP-AREQ11)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :END:
+
+*** Deliverables
+    - [ ] Both views stay mounted; the inactive one is hidden, inert and aria-hidden
+    - [ ] Terminal keeps its xterm instance and WebSocket; activity feed keeps its stream and scroll position
+
+*** Verification
+    - test_name: tdp_areq11_toggle_keeps_xterm_and_socket
+      description: Three toggles keep the same xterm instance, the same socket and the same timeline element; exactly one socket is created
+      status: pending
+      file: webui/app/src/routes/(app)/__tests__/task-details-terminal-switch.test.tsx
+    - test_name: tdp_areq11_toggle_creates_no_websocket_and_keeps_node
+      description: Playwright: zero new WebSockets and the same terminal DOM node across toggles
+      status: pending
+      file: webui/e2e-tests/tests/task-details/e2e_task_details_view_toggle.spec.ts
+
+*** Implementation Details
+*** Key Source Files
+*** Outstanding Tasks
