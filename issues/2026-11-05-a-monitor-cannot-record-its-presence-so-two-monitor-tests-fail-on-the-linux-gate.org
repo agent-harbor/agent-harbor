@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open -- twice in CI; passes in a filtered run on macOS, which does not settle it
+  :status: open -- intermittent: failed runs 41947949632 and 41980483455, PASSED run 42014450537
   :recorded: 2026-11-05
   :observed_in: CI =Rust tests | x86_64-linux=, runs 41947949632 and 41980483455 (=gpu-server-001-agent-harbor-002= and =gpu-server-002-agent-harbor-001=)
   :area: crates/ah-cli/src/agent/monitor.rs, crates/ah-cli/src/notification_drain.rs
@@ -185,3 +185,20 @@
 
   The clean experiment stands unchanged and is now cheaper to interpret: run
   the two alone on an x86_64-linux host, then inside the full shard.
+
+* Softened (run 42014450537): it did not recur, so it is intermittent
+
+  Both tests *passed* in run 42014450537 on =gpu-server-001-agent-harbor-001=:
+  =21525 tests run: 21524 passed, 1 failed=, and the single failure was the
+  anti-halting progress test, not either of these.
+
+  So "reproducible" was too strong: two failures in three Linux runs is
+  intermittent. The =0 warnings, 0 quiet retries= evidence still rules out a
+  starved-monitor reading -- that number is not what load produces -- and the
+  two log lines still name a real precondition failure when it happens. But
+  whatever makes the session not-recording is itself intermittent, which fits
+  a race or a neighbour's interference better than a plain Linux-path defect.
+
+  The clean experiment is unchanged and now wants repeating: alone on Linux,
+  then inside the full shard, several times each, since one pass no longer
+  distinguishes anything.
