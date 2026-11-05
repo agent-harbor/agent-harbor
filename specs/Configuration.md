@@ -1565,7 +1565,13 @@ leader_suffix = ""      # optional word required after the name; default empty
 - `voice.desktop.leader`: string, no default — the Manager's name, the word
   that opens an always-on utterance (for example, a user who named the Manager
   Vega says `Vega, run the tests`). Unset, the Manager has no name and
-  always-on listening does not run for that workspace.
+  always-on listening does not run for that workspace; while no workspace has
+  a name, switching `background.always-on-voice` on is refused with
+  `NoManagerName` (MN-Q14, decided 2026-11-04 by Zahary Karadjov). It is written
+  by the onboarding step, by Settings → Voice, by hand, or, in the user scope,
+  by `ah onboard --manager-name <NAME>` for a script (MN-Q15, decided
+  2026-11-04 by Zahary Karadjov; that it writes the user scope awaits the
+  operator's review).
   No built-in value takes its place: `Harbor` is not a default. Two workspaces
   may not resolve to the same name
   ([Voice-Channel.md → How the listener learns every name](Voice-Channel.md#how-the-listener-learns-every-name)).
