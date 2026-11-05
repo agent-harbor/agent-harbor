@@ -2246,15 +2246,15 @@ same meaning in each. `--launched-by` and `--executor` are defined once, in the
 `awaiting_input` stays and equals `attention.state == input`.
 
 ```text
-ah session complete <SESSION_ID>...
+ah session complete [--undo] <SESSION_ID>...
 ah session prompt <SESSION_ID> --answer <OPTION_ID> [--text <TEXT>]
 ah session prompt <SESSION_ID> --keys <KEY>... --question <QUESTION_ID>
 ```
 
 `complete` marks an `ended` session complete (the `session.complete` grant for a human; for
-an agent, the consent-boundary flag `allow_session_complete`, default launcher chain only):
+an agent, the consent-boundary flag `allow_session_complete`, default launcher chain only): on a running session it first stops it with the semantics of `ah agent kill` and marks it once it has ended (a refused or failed stop marks nothing);
 its attention ends, it leaves the standard views at once, and the reaper is told the session's
-work is finished. It destroys nothing, and no verb clears the mark: `ah session resume --agent` registers a
+work is finished. It destroys nothing. `ah session complete --undo` clears the mark (same permission; it restores the ending's attention and, within `view_clear_after`, the standard views, and is refused with exit 3 once the reaper has cleaned up the session's resources, or when the session is not marked). `ah session resume --agent` registers a
 continuation (a new session, `continuesFrom`; its launcher and incognito flag are copied from
 the original and the caller is recorded as `resumed_by`, but only when the caller is the
 principal the original ran as; for anyone else the continuation is registered with no
