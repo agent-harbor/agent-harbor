@@ -43,13 +43,23 @@ export interface DashboardFixture {
   pluginInbox?: NonNullable<DashboardServices['pluginInbox']>;
 }
 
+/** A session of the fixture: `extra` is what makes it differ from the base record (events, awaiting input). */
 function session(
   id: string,
   prompt: string,
   status: Session['status'],
   createdAt: string,
+  extra: Record<string, unknown> = {},
 ): Session {
-  return { ...mockSession, id, prompt, status, createdAt, updatedAt: createdAt };
+  return {
+    ...mockSession,
+    id,
+    prompt,
+    status,
+    createdAt,
+    updatedAt: createdAt,
+    ...extra,
+  } as Session;
 }
 
 function draft(id: string, prompt: string): DraftTask {
@@ -78,16 +88,54 @@ export function defaultDashboardFixture(): DashboardFixture {
         'Add unit tests for the authentication module',
         'running',
         '2026-01-26T10:22:00Z',
+        {
+          recent_events: [
+            { type: 'thinking', thought: 'Analyzing test coverage of the token store' },
+            { type: 'tool_execution', tool_name: 'grep', tool_output: 'refreshToken' },
+            {
+              type: 'file_edit',
+              file_path: 'tests/auth.test.ts',
+              lines_added: 50,
+              lines_removed: 0,
+            },
+          ],
+        },
       ),
       session(
         'session-2',
-        'Fix TypeScript compilation errors in dashboard component',
+        'Refactor database queries for better performance',
+        'running',
+        '2026-01-26T10:05:00Z',
+        {
+          recent_events: [
+            { type: 'thinking', thought: 'Identifying the slow queries' },
+            { type: 'tool_execution', tool_name: 'explain analyze', tool_output: 'Seq Scan' },
+          ],
+        },
+      ),
+      session(
+        'session-3',
+        'Migrate the user table schema and update the API endpoints',
+        'paused',
+        '2026-01-26T09:45:00Z',
+        {
+          awaiting_input: true,
+          awaiting_input_source: 'request',
+          recent_events: [
+            { type: 'thinking', thought: 'Waiting for confirmation on the destructive migration' },
+            { type: 'tool_execution', tool_name: 'read', tool_output: '002_alter_users.sql' },
+          ],
+        },
+      ),
+      session(
+        'session-4',
+        'Fix TypeScript compilation errors in the dashboard component',
         'completed',
         '2026-01-26T09:30:00Z',
       ),
       session(
-        'session-3',
-        'Refactor database queries for better performance',
+        'session-5',
+        'Deploy the application to the staging environment',
         'failed',
         '2026-01-26T08:00:00Z',
       ),

@@ -667,10 +667,10 @@ the stories.
     repository catalog) and the route only wires; (2) the services (the reads,
     and what the session cards reach: their event subscription and diff
     read) and a fake over a fixture, with the story unchanged so that the
-    design under review does not regress; (3) the View adopts the
-    `DashboardContent` composition and the story renders the View; (4) the parity test and the allowlist
-    entries (`index.tsx`, `index.csr.tsx`, `index.ssr.tsx` and the dashboard
-    story) removed.
+    design under review does not regress; (3) the dashboard adopts the story's design through its components
+    (the compact filters, the `TaskCard` look and grid for sessions, the compact
+    draft box) and the story renders the View; (4) the requirements that name the dashboard are re-evaluated. The routes left the allowlist with
+    slice 1; `Pages.stories.tsx` stays on it for the pages it still hand-composes.
   - Design adoption (slice 3), decided 2026-11-05 on the manager's
     instruction: "adopt the story's compact filters and the TaskCard grid for
     sessions, and keep the production draft card's repository and branch
