@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Await operator approval of the proposed requirements (M0), then start M1 (xps-nixos) and M2 (home-pc) in parallel.
+  :next_steps: nixos-ci-bare-003 runs M1..M7 and M9 in order; M8 waits for m1; M10 (leader key) waits for the operator's decision.
   :last_updated: 2026-11-05
-  :current_milestone: M0
+  :current_milestone: M1
   :executive_summary: Proposed: clean up the live recorder's status row (snapshot-aware changes segment, no scroll position, true and clickable N% ctx, no switch affordance, agent-matched gutter, a shift-free leader), feed per-request provider usage to the live view in every proxy mode, and add a session cost meter aggregated across resets, a subscription plan-cost oracle, a context breakdown, and an account runway with rotate-now.
   :END:
 
@@ -16,11 +16,16 @@
 
 ** Executor table
 
-   | Host      | Queue, in order | Why                                                        |
-   |-----------+-----------------+------------------------------------------------------------|
-   | xps-nixos | M1, M3, M5, M9  | platform-neutral TUI and view-model work                   |
-   | home-pc   | M2, M4, M6, M7  | proxy, hub and daemon work; runs the remote-proxy test rig |
-   | m1        | M8              | macOS terminal checks (iTerm2, Terminal.app, Ghostty)      |
+   | Host              | Queue, in order                    | Why                                                                         |
+   |-------------------+------------------------------------+-----------------------------------------------------------------------------|
+   | nixos-ci-bare-003 | M1, M2, M3, M4, M5, M6, M7, M9     | all platform-neutral work, in dependency order                              |
+   | m1                | M8                                 | the macOS terminal check, once m1's main workspace can cut a campaign again |
+
+   Assigned 2026-11-05 by fleet load: xps-nixos, home-pc, arch, high-mem-server and
+   nixos-ci-bare-001/002/004 were full, and m1's `repro branch` failed (its main
+   workspace's `nixpkgs` and `third-party/*` clones reference a missing legacy object
+   cache), so its proxy and daemon queue moved to nixos-ci-bare-003. M10 has no host
+   until the operator decides.
 
 ** External steps (approved before the campaign starts)
 
@@ -34,28 +39,29 @@
 
 ** M0: Spec approved
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :END:
 
 *** Deliverables
-    - [ ] The operator approves the proposed requirements across these specs, and each `[status:proposed]` marker is removed or kept as decided:
-      - Session-Viewer-Status-Bar.md: SVSB-AREQ1..7 and its design sections (new spec; it absorbs ah-agent-record.md § Status Bar Indicators and Agent-Activity-TUI-PRD.md § Footer).
-      - ah-agent-record.md §6.0.5: LRK-AREQ2 (leader 0x1E named Ctrl+6, every spelling matched), LRK-AREQ5 and LRK-AREQ6 as amended.
+    - [X] The operator approved the requirements below on 2026-11-05 ("please build the campaign, we'll figure out the leader later"); their `[status:proposed]` markers are removed. LRK-AREQ2 (the leader key) stays proposed and moves to M10:
+      - Session-Viewer-Status-Bar.md: SVSB-AREQ1..10 and its design sections (new spec; it absorbs ah-agent-record.md § Status Bar Indicators and Agent-Activity-TUI-PRD.md § Footer).
+      - ah-agent-record.md §6.0.5: LRK-AREQ5 and LRK-AREQ6 as amended (LRK-AREQ2 deferred to M10).
       - LLM-Request-Capture.md: LRC-AREQ1..4, What can be trusted, Pricing parity.
       - Credentials-Management.md § Plan cost (mas-plan-cost) and crates/ah-llm-cost/data/plan-capacity-priors.toml; the note on question 12.
       - Account-Limits-Dashboard.md: AL-AREQ12 (plan worth), AL-AREQ13 (runway) and their design paragraphs.
       - Remote-LLM-Proxy-Account-Selection.md § Operator-initiated switch; REST-Service/API.md § Switch Session Account.
       - Agent-Activity-TUI-PRD.md § Context Sidebar (breakdown).
+      - LLM-Request-Capture.md "Spending rate"; Plugin-Framework.md `slot` location session-viewer.status-bar.
 
 *** Verification
     - test_name: prek run --files specs/Session-Viewer-Status-Bar.md specs/ah-agent-record.md specs/Agent-Activity-TUI-PRD.md specs/LLM-Request-Capture.md specs/Credentials-Management.md specs/Account-Limits-Dashboard.md specs/Remote-LLM-Proxy-Account-Selection.md specs/REST-Service/API.md milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org
       description: The specs and plan pass the documentation hooks.
-      status: pending
+      status: passing (commits 9e60e0a53, f21bcfad0, 797e4d046; the milestone linter ran as the installed `ah lint` because m4 had no disk space to build it)
       vacuity_guard: The hook set includes markdownlint and ah lint for these files.
       negative_control: A milestone without :status: fails ah lint.
 
-** M1: Status-bar cleanup and leader (SVSB-AREQ1, 2, 4, 5; LRK-AREQ2)
+** M1: Status-bar cleanup (SVSB-AREQ1, 2, 4, 5)
    :PROPERTIES:
    :status: planned
    :depends_on: M0
@@ -66,7 +72,7 @@
     - [ ] The scroll-position indicator is removed from the status row and from SpinePlan's degradation steps.
     - [ ] The native live recorder shows no switch affordance; leader F4 and the palette still switch.
     - [ ] A per-agent status-row inset table (Claude Code 2, default 1) drives both gutters.
-    - [ ] LRK-AREQ2: the keymap matches the leader in every spelling (raw 0x1E, Char('6')/Char('^') with Control ± Shift, CSI-u, CSI 27;5;54~ and 27;6;54~ decoded by the recorder), presses only; the caption names Ctrl+6 or Ctrl+Shift+6 per host.
+    - [ ] The leader key and its caption stay as they are (LRK-AREQ2 is deferred to M10).
     - [ ] Layout, segment order and drop order of Session-Viewer-Status-Bar.md § Layout and § When the row is too narrow; code comments that cite ah-agent-record.md § Status Bar Indicators or Agent-Activity-TUI-PRD.md § Footer cite the new spec.
 
 *** Verification
@@ -186,19 +192,19 @@
 ** M8: macOS terminal check
    :PROPERTIES:
    :status: planned
-   :depends_on: M1
+   :depends_on: M1 M3 M5 M7 M9
    :requires: macos
    :END:
 
 *** Deliverables
-    - [ ] The leader, its follower keys and the status-row click targets work in iTerm2, Terminal.app and Ghostty, directly and inside tmux.
+    - [ ] The status row's gutters, widgets and click targets (context, cost, spending rate, runway and their popups) work in iTerm2, Terminal.app and Ghostty, directly and inside tmux.
 
 *** Verification
     - test_name: manual check on m1 recorded in this file
-      description: Each terminal delivers the leader without Shift and the status row's clicks land.
+      description: In each terminal the row lines up with Claude Code's own rows and every click target opens its popup.
       status: pending
-      vacuity_guard: The record names the terminal versions and the byte sequence each delivered.
-      negative_control: Ctrl+Shift+6 is also accepted where a terminal reports it differently.
+      vacuity_guard: The record names the terminal versions and the column of the row's first glyph.
+      negative_control: With the agent tracking the mouse, a click on the row still reaches the recorder.
 
 ** M9: Configurable template and contributed widgets (SVSB-AREQ8, SVSB-AREQ9)
    :PROPERTIES:
@@ -222,3 +228,25 @@
       status: pending
       vacuity_guard: The fixture's forms differ in width so shortening is observable.
       negative_control: Killing the plugin process makes the widget take no space without disturbing the row.
+
+** M10: Leader key (LRK-AREQ2)
+   :PROPERTIES:
+   :status: blocked
+   :depends_on: M1
+   :END:
+
+   Blocked on the operator's decision (2026-11-05: "we'll figure out the leader later").
+   The research is in ah-agent-record.md §6.0.5 LRK-AREQ2 (still proposed): 0x1E is the
+   only shift-free control byte no agent, terminal or multiplexer claims; Super+H, Alt+H,
+   Ctrl+H and a Ctrl+A prefix were considered and rejected; mnemonic followers after the
+   leader (h for the palette, letters for the popups) were offered.
+
+*** Deliverables
+    - [ ] The leader the operator chooses, matched in every spelling a terminal delivers, presses only, with the caption naming the form the operator types.
+
+*** Verification
+    - test_name: just test-rust-package ah-tui
+      description: Key-decoding tests for every spelling of the chosen leader, and the caption per host.
+      status: pending
+      vacuity_guard: One test per spelling, including the recorder-decoded CSI 27 forms.
+      negative_control: A release event of the leader does not enter leader mode.

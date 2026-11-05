@@ -1264,6 +1264,15 @@ CLI / env / TOML / REST surfaces, its precedence, and the engine-derived default
 The **autonomy curve** above is the orthogonal timing refinement: `--auto-answer` decides
 _whether_ a category may be auto-answered; the curve may still defer an enabled category early.
 
+A fifth flag outside the four decision cases, `allow_session_complete`, bounds an agent caller of
+`ah session complete` ([Fleet-Monitoring.md](Fleet-Monitoring.md) § Completing a session). Its value is
+`launched` (the default: the agent may complete only sessions it launched, transitively), `none`, or
+`any`. It is set with `--allow-session-complete <launched|none|any>` / `AH_ALLOW_SESSION_COMPLETE`
+and takes part in configuration precedence like the `--auto-answer` knob, but it is not part of that
+knob and not of `all`. The effective permission is the intersection of the flag and the grants of
+the person the agent acts for (`session.complete`,
+[Organizational-Context.md](Organizational-Context.md)).
+
 When an [organizational context](Organizational-Context.md) is configured, a third input joins
 the intersection: instructions arriving from a specific person are honored only for the request
 categories that person's role grants. An under-granted instruction is recorded as a suggestion
