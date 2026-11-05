@@ -1,7 +1,7 @@
 ---
 title: Public Telemetry Badges
 status: Draft
-last_updated: 2026-11-03
+last_updated: 2026-11-05
 ---
 
 # Public Telemetry Badges
@@ -167,7 +167,7 @@ When an Agent Harbor session executes on an enrolled executor, local daemon, or 
      - `repo_fingerprint`: 64-hex-char digest
      - `tracked_code_loc`: `u64` (total tracked non-blank, non-vendored lines of code in the workspace repository at session end)
      - `tracked_doc_loc`: `u64` (total tracked documentation lines in `docs/`, `specs/`, `milestones/`, `*.md`, `*.org`)
-     - `tracked_test_count`: `u64` (discovered test count from `cargo-test-catalog` or session test runner metadata; until one of those reports a count, the lines declaring a test in code paths: Rust `#[test]` / `#[tokio::test]` / `#[rstest]`, Python `def test_…`, Go `func Test…`, JavaScript/TypeScript `it(` / `test(` with a string name)
+     - `tracked_test_count`: optional `u64`: the test count `cargo-test-catalog` or the session's test runner reported. When neither reported one the count is **unknown**, which is not 0: the field is absent from the JSON payload (`Option<u64>`, omitted when `None`) and SSZ carries it as `Union[None, uint64]`, so a reported 0 and an unknown count stay distinct. No count is inferred from the source text (for example from lines that look like test declarations). Today no producer reports one, so every sample's count is unknown.
      - `timestamp`: Unix seconds of the sample
 
      Line counts are of non-blank lines (`git grep -I`, binary files skipped) in the session's
@@ -301,7 +301,11 @@ rolling time windows (`7d`, `30d`, `90d`) anchored at the rollup evaluation time
 - **Tracked Code & Tests**:
   Sum of the latest `tracked_code_loc`, `tracked_doc_loc`, and `tracked_test_count` sample per
   distinct `repo_fingerprint` touched by the user's Agent Harbor sessions within the retention
-  window.
+  window. `GitThroughputDerivation` writes a `field=tests` sample only for a sample that carries
+  a count, so a repository whose count was never reported has no `tests` sample, while a
+  reported 0 is a sample of 0, and a later sample with no count leaves an earlier reported count
+  in place. When no repository has a `tests` sample the test total is unknown, not 0. When some
+  repositories have one and others do not, the test total sums only those that have one.
 
 ---
 
@@ -351,10 +355,21 @@ Stored in `user_telemetry_badge_configs` (`ah-local-db`) and configurable via RE
 3. **Zero Sensitive Metadata in SVG or JSON**:
    Neither the SVG endpoint nor `/api/v1/users/:handle/telemetry-badge.json` ever includes:
    - Repository names, URLs, or `repo_fingerprint` hashes
-   - Project names or workspace paths
+   - Project names, workspace paths, or `project_fingerprint` hashes
    - Commit SHAs, commit messages, or branch names
    - Prompt text, model responses, or session IDs
    - Subscription account names, email addresses, or dollar costs
+4. **Fingerprints Are Not Anonymous** (operator constraint, 2026-11-04):
+   `project_fingerprint` and `repo_fingerprint` are unsalted SHA-256 digests of names an
+   attacker can guess (a canonical remote such as `github.com/org/repo`), so hashing candidate
+   names recovers a private repository's or project's name from its fingerprint. They are
+   private data. Neither may appear in any public output or public endpoint: the badge SVG,
+   `telemetry-badge.json`, response headers, error bodies, or the inputs of the `ETag` (which
+   is derived only from the aggregate values and settings listed in § "HTTP Endpoints &
+   Caching Contract", never from a fingerprint, so an `ETag` cannot confirm a guessed name).
+   They serve only as deduplication and counting keys inside the authenticated analytics
+   store and the per-user ledger (§2). A plan or implementation that would expose one publicly
+   is out of scope until this rule is changed.
 
 ---
 
@@ -435,7 +450,9 @@ and `ui-monospace, SFMono-Regular, monospace`) with zero external asset fetches:
    - **Card 7 (`GIT THROUGHPUT (90 DAYS)`)**: `<C> commits` created by Agent Harbor sessions and
      sub-label `~<avg> commits/day sustained`.
    - **Card 8 (`TRACKED CODE & TESTS`)**: `<code_loc>+ LOC` across Agent Harbor-managed
-     repositories and sub-label `<doc_loc> doc LOC · <tests> tests`.
+     repositories and sub-label `<doc_loc> doc LOC · <tests> tests`. When the test total is
+     unknown (§ "Tracked Code & Tests") the sub-label omits the test part (`<doc_loc> doc LOC`)
+     and `telemetry-badge.json` carries no test total; neither shows `0 tests`.
 
 ---
 

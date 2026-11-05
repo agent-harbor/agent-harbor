@@ -2931,6 +2931,12 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             )
             .with_prompt_subscriber_controller(prompt_subscriber_controller.clone())
             .with_direct_upstream(direct_upstream);
+        // The sessions this start awaits, shown `reconnecting` over REST until
+        // their recorder registers (`specs/Live-Upgrades.md` OD-5).
+        let aggregator = match direct_upstream_state.as_ref() {
+            Some(state) => aggregator.with_reconnect_window(state.reconnect_window.clone()),
+            None => aggregator,
+        };
         shutdown_aggregator = Some(AggregatorShutdownOnDrop(aggregator.clone()));
         if reconcile_stale_sessions_on_startup {
             // Once the grace period has told live sessions from the ones a

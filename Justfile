@@ -4741,8 +4741,13 @@ test-reap-orphan-test-binaries:
 # default that spares exactly what a just-finished run wrote, and the
 # `-working` session a killed rustc leaves behind to shield its crate dir
 # forever. Asserts in the same breath that a live build is never disturbed.
+# Then the LRU eviction of whole target dirs: least-recently-used first until
+# the cap and free-space floor hold, never a dir a live process holds (cwd, fd,
+# mmap, exe, argv, CARGO_TARGET_DIR, flock) or the current shell's, and the
+# detached, rate-limited, locked launch the dev shell performs.
 test-sweep-cargo-target:
     @bash "{{root-dir}}/tests/sweep-cargo-target-test"
+    @bash "{{root-dir}}/tests/sweep-cargo-target-lru-test"
 
 # Validate current executable flake outputs and fail-closed installer evaluation.
 test-nix-flake-output-contract:
@@ -9123,6 +9128,19 @@ free-disk-space:
 [doc('Reclaim disk space in the relocated Cargo target root (see --help)')]
 sweep-cargo-target *args:
     "{{root-dir}}/scripts/sweep-cargo-target.sh" {{args}}
+
+# Keep the shared Cargo target root under its size cap and /home above its
+# free-space floor by evicting whole per-workspace target dirs, least recently
+# built first. Never touches a dir a live process holds (cwd, exe, fd, mmap,
+# argv, CARGO_TARGET_DIR, or a flock on `.cargo-lock`) or this shell's own.
+# The dev shell already runs it detached on entry, at most hourly; this recipe
+# runs it in the foreground. Start with `--dry-run`, which writes nothing.
+# Defaults: cap 40% of the volume, floor 100 GiB, 6h minimum idle above the
+# floor. See scripts/sweep-cargo-target-lru.sh --help and
+# docs/contributors/Cargo-Target-Disk-Policy.md § 6.
+[doc('Evict least-recently-built whole target dirs to keep the cargo-target root under its cap (see --help)')]
+sweep-cargo-target-lru *args:
+    "{{root-dir}}/scripts/sweep-cargo-target-lru.sh" {{args}}
 
 # Evict stale `deps/` artifacts from the shared Cargo target root.
 #

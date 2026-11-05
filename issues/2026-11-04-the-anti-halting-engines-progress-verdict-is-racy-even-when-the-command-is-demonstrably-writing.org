@@ -171,3 +171,87 @@
    judgement about what counts as progress, not a defect, and it belongs with
    the engine's owner. The test above will keep the truncation from returning
    whatever is decided.
+
+* The rest of the answer (2026-11-05): the I/O signal is storage I/O, not work
+
+  The truncation fix above is real but it was never going to be the whole
+  story, and the file said so. Here is the rest, from reading the sampler.
+
+** What each of the five signals contributes for a process writing a file
+
+   | signal        | weight | what it reads                                   | value for the fixture |
+   |---------------+--------+-------------------------------------------------+-----------------------|
+   | io_bytes      |   0.25 | =/proc/<pid>/io= =read_bytes= + =write_bytes=   | *0* -- see below      |
+   | file_changes  |   0.40 | changed-file count                              | ~0.057 at best        |
+   | output_bytes  |   0.10 | the command's stdout counter                    | 0 (it writes a file)  |
+   | cpu_syscall   |   0.05 | CPU x a syscall-change proxy, geometric mean    | small and racy        |
+   | network_bytes |   0.20 | sockets                                         | 0                     |
+
+   Against =progress_threshold= 0.1, that sums to under the bar for a command
+   doing exactly what the feature exists to protect.
+
+** The I/O signal is the one that should have carried this, and it reads zero
+
+   =progress/linux/io.rs= documents the distinction and then takes the wrong
+   side for this question:
+
+   #+begin_quote
+   rchar: <bytes>           - Total bytes read (including from page cache)
+   wchar: <bytes>           - Total bytes written (including buffered)
+   read_bytes: <bytes>      - Actual bytes read from storage
+   write_bytes: <bytes>     - Actual bytes written to storage
+
+   We use =read_bytes= and =write_bytes= as they represent actual storage I/O,
+   #+end_quote
+
+   =write_bytes= counts bytes that have *reached storage*. A process writing
+   4 KiB every 50 ms to an ordinary file without =fsync= leaves them in the
+   page cache, so =write_bytes= stays at 0 until the kernel's writeback runs
+   -- on the order of =dirty_expire_centisecs=, 30 s by default -- while
+   =wchar= rises immediately, write by write.
+
+   So the engine asks "has this command's output hit the disk yet?" when the
+   question it means to ask is "is this command doing work?". Those come apart
+   for exactly the ordinary case: buffered writes to a file. "Actual storage
+   I/O" is the right metric for disk *load* and the wrong one for *liveness*.
+
+   =real_sampler.rs= has the same shape: it lists =rchar=, =wchar=, =syscr=
+   and =syscw= in a comment above its parser and then parses only
+   =read_bytes= and =write_bytes=.
+
+** And the syscall signal is a sampled proxy, not a count
+
+   =track_syscall_changes= does not read =syscr=/=syscw=. It reads
+   =/proc/<pid>/syscall= for the syscall the process is in *at that instant*
+   and counts changes between samples. A process alternating =write()= and
+   =nanosleep()= can be observed in the same syscall twice and register no
+   change at all. With weight 0.05 inside a geometric mean that needs CPU
+   time as well, it cannot rescue the verdict either.
+
+** The fix, and why it is not applied here
+
+   Count =rchar= + =wchar= for the progress question -- bytes the process
+   read and wrote, buffered included -- and keep =read_bytes=/=write_bytes=
+   for anything that genuinely wants storage I/O. Optionally add
+   =syscr= + =syscw= as a real syscall count beside the instantaneous proxy.
+   The direction is fail-safe, like the truncation fix: it can only recognise
+   more progress, never less.
+
+   It is not applied because =progress/linux= is =#[cfg(target_os = "linux")]=
+   and this workspace is aarch64-darwin: the code cannot be compiled, let
+   alone tested, from here. Shipping a blind change to the module that decides
+   when to kill a command is not a trade worth making, and it is the same call
+   made for =repro.nim='s browser path and for the contract's GC root.
+
+** The deciding question
+
+   Is "progress", for an anti-halting monitor, work the process *performed*
+   (=wchar=) or work that *reached the device* (=write_bytes=)?
+
+   The feature's purpose answers it -- a command is not hung because its
+   writes are still in the page cache -- but the choice is recorded in the
+   sampler's own doc comment as deliberate, so whoever made it should be the
+   one to change it. If they agree, the test
+   =test_a_progressing_command_gets_its_deadline_extended= becomes
+   deterministic rather than merely likelier to pass, which is what the
+   truncation fix alone buys.

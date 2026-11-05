@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: open -- items 1 and 3 of the suggested direction implemented (LRU sweep, 2026-11-05); 4 and 5 remain
   :recorded: 2026-10-17
   :observed_in: `agents` @ eddac6358 (source); hosts running dev-shell builds from many checkouts, host reaper `agent-harbor-0.6.7` on nixos-ci-bare-004
   :area: `nix/devshell.nix` (`_ah_ws_id`), `scripts/sweep-cargo-target.sh`, `scripts/sweep-cargo-deps.sh`, `crates/ah-agents/src/claude.rs` (snapshot hook), `ah agent fs snapshot`, `ah gc zfs-snapshots`
@@ -209,6 +209,49 @@
   Per AGENTS.md, the fixes should ship with tests: an =.ah-owner=-based orphan
   test in =tests/sweep-cargo-target-test=, and a =claude.rs= test that rejects a
   hook path under the target dir.
+
+* Recurrence, 2026-11-05: nixos-ci-bare-002
+
+  =~/.cache/ah/cargo-target= reached 2.5 TB of the 2.9 TB =/home=
+  (=zfs_root/root/home=), in 74 directories. Most were 16-hex workspace ids;
+  others were free-form names that agent sessions create by setting
+  =CARGO_TARGET_DIR= by hand: =c9bdec4388f1b650-g17=, =-g2=, =-g2-base=,
+  =-push=, =-rev15-clippy=, =-shimlog=, =-g25=, and =uxh-rev23-prek=. Session
+  transcripts show the origin, for example
+  =CARGO_TARGET_DIR=$HOME/.cache/ah/cargo-target/c9bdec4388f1b650-g17=. The dev
+  shell keeps such a pre-set value (=nix/devshell.nix=).
+
+  Free space was 73 GB and falling about 70 GB in 20 minutes. The operator
+  deleted the 58 directories that had nothing modified in 12 h and no process
+  holding them. The list is in =~/.cache/cargo-target-gc.list= on that host.
+
+  Afterwards (08:56 EET) the root held 1070.6 GiB in 18 directories and the
+  volume had 1.46 TiB free.
+
+* Resolution so far
+
+  Implemented on 2026-11-05 as the operator's decision in
+  [[file:2026-10-20-neither-cargo-target-sweep-reclaims-the-space-the-fleet-loses.org][2026-10-20]]:
+  =scripts/sweep-cargo-target-lru.sh=. It evicts whole directories, least
+  recently built first, until the root is within a cap (default 40 % of the
+  volume) and the volume has 100 GiB free. A directory that any live process
+  holds is never evicted. Held means cwd, exe, an fd, an mmap, argv,
+  =CARGO_TARGET_DIR=, or a flock on =.cargo-lock=. The dev shell's own
+  directory is never evicted either. The dev shell launches the sweep detached
+  on entry, at most hourly. Policy:
+  =docs/contributors/Cargo-Target-Disk-Policy.md= § 6.
+
+  This covers items 1 and 3 of the suggested direction. Item 3 asked that a dir
+  be skipped when "a hook points into" it: the hook's running process holds the
+  dir through its argv. The first dry run kept =959fa8e115d0dd28= because
+  =ah-fs-snapshots= named it. Item 2 (=.ah-owner=) is no longer needed for
+  eviction, because the sweep never asks who owns a directory. Items 4
+  (snapshots pin freed space on ZFS) and 5 (hooks that run a binary from the
+  cache) stay open. Until item 4 is fixed, a host that snapshots are holding
+  below the floor gains nothing from evicting. The sweep notices when a
+  below-floor eviction did not raise free space, falls back to the cap and the
+  idle gate, and retries the floor at most hourly; see § 6, "Below the floor,
+  when deleting frees nothing".
 
 * Evidence
 

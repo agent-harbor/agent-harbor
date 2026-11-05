@@ -1,0 +1,47 @@
+#+TITLE: A runner reference left by a crash blocks every later daemon hand-over on the host
+
+* Issue
+  :PROPERTIES:
+  :status: fixed
+  :recorded: 2026-11-05
+  :observed_in: pin-7 rollout (dotfiles 2a168a6, agent-harbor de50a4a0), nixos-ci-bare-002, reported by the fleet manager
+  :area: crates/ah-cli/src/daemon/upgrade.rs (=validate_upgrade_before_drain=), crates/ah-cli/src/daemon/serve.rs (=should_reconcile_stale_recordings_on_startup=), crates/ah-tui/src/record.rs (the runner's live reference)
+  :specs: [[file:../specs/Live-Upgrades.md][Live-Upgrades.md]] § Defects, "Stale runner references"; [[file:../specs/Daemon-Hot-Upgrade-Integration-Test-Design.md][Daemon-Hot-Upgrade-Integration-Test-Design.md]] § M6
+  :END:
+
+* Observed
+
+  =home-switch= on nixos-ci-bare-002:
+
+  #+begin_example
+  Error: successor daemon pid 2153574 exited with status exit status: 1 before taking over
+  ~/.local/state/agent-harbor/server.pid (last phase failed-before-commit (live runner
+  reference runner-491e2854-461d-493f-ba63-1bbaf3cc75e8-563153 points at dead pid 563153));
+  the predecessor was never signalled ...; the activation pointer was not changed
+  #+end_example
+
+  The predecessor (pin 6) kept serving, so the failure was safe. Pid 563153
+  was a recorder that most likely died in the host's 01:32Z OOM crash, which
+  also killed its user systemd. A recorder removes its =Runner= live
+  reference when it exits normally (=RuntimeRootLiveReferenceGuard=); one
+  killed outright leaves it. The successor's pre-drain validation refused a
+  reference to a dead pid, so the leftover blocked every later hand-over on
+  that host. The same leftover made every daemon start skip its stale-session
+  reconciliation, which counted runner references with =pid.is_none_or(is_pid_alive)=
+  and so treated a reused pid as a live runner.
+
+* Expected
+
+  A reference whose runner process is gone (pid dead, or reused by another
+  process) is removed without signalling anything and does not block the
+  hand-over or the reconciliation. A live runner's reference is validated as
+  before.
+
+* Fix
+
+  =runner_reference_process_gone= decides it from the pid and the start time
+  the reference records (=process_start_ticks=, which recorders now write); a
+  live pid whose start time cannot be compared counts as the runner. The
+  successor removes such references once the live ones pass validation and
+  goes on; the start's reconciliation check ignores them. Test: =e2e_public_activation_reaps_runner_references_whose_process_is_gone=
+  (=crates/ah-cli/tests/daemon_hot_upgrade_m3.rs=), red before the fix.

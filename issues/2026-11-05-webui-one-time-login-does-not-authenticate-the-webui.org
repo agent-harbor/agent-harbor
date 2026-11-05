@@ -1,0 +1,42 @@
+#+TITLE: The one-time WebUI login link leaves every general API call at 401, and names 0.0.0.0
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-05
+  :observed_in: fleet hub on macbook-2012, agent-harbor pin8 (f0c31f91), WebUI
+  :area: =GET /api/v1/auth/ui-login=; =ah webui --login-url=; WebUI signed-out state
+  :owner: webui-term
+  :END:
+
+* Observed
+
+  1. The redeemed link answers 303 to =/= and sets =ah_ui_session=
+     (HttpOnly; SameSite=Strict; Path=/; 12 h). The cookie is accepted on data
+     endpoints only (Sensitive-Data-Sources.md § credentials table); a hub
+     with REST authentication answers =/api/v1/sessions=, =/tasks=, =/drafts=,
+     =/executors/summary=, =/fleet/servers=, =/agents=, =/repos= with 401
+     "Missing or invalid Authorization header". The dashboard then shows
+     "Something went wrong HTTP 401" and AppErrorBoundary logs an
+     unhandled error. (The operator later signed in by another route:
+     password set in the hub's own AH home.)
+  2. =ah webui --login-url= prints =http://0.0.0.0:39030/...=, not openable
+     from another machine.
+  3. Signed out, =/= shows "Something went wrong HTTP 401" and =/login= is
+     "Page not found"; the operator decided every page must redirect to a
+     login screen and return to the requested page afterwards.
+
+* Expected
+
+  A redeemed login authenticates the whole WebUI (or the link is retired in
+  favour of the password login); the printed URL names the hub's reachable
+  address; signed-out requests redirect to a designed login page with a
+  return-to path. Not covered by a check id: the script uses the API key.
+  Reproduce with =curl= and the =Set-Cookie= value from the 303: any
+  =/api/v1/sessions= request carrying only that cookie returns 401.
+
+* Reproduction
+
+  =2026-11-05-webui-fleet-qa-repro.mjs= (this folder) drives the real hub in
+  headless Chromium, read-only; it exits non-zero while the finding
+  reproduces. Check ids are named below.

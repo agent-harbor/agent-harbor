@@ -420,26 +420,19 @@ pub struct Inventory {
     pub code_loc: u64,
     /// Non-blank documentation lines (outside vendored paths).
     pub doc_loc: u64,
-    /// Test definitions found by [`TEST_MARKER_PATTERN`] in code paths.
-    pub test_count: u64,
+    /// The repository's test count, when a test catalog or the session's
+    /// test runner reported one. [`inventory`] never fills it: a count read
+    /// off the source text (lines that look like test declarations) would be
+    /// a guess presented as a measurement, so until one of those producers
+    /// reports a real count it is unknown (`None`), which is not zero
+    /// (`specs/Public-Telemetry-Badges.md` § "Recorded `.ahr` Event
+    /// Payloads").
+    pub test_count: Option<u64>,
 }
 
-/// One extended regular expression (POSIX ERE, as `git grep -E` takes it)
-/// matching the line that declares one test in the languages most sessions
-/// touch: Rust `#[test]` / `#[tokio::test]` / `#[rstest]`, Python
-/// `def test_…`, Go `func Test…`, and JavaScript/TypeScript `it(`/`test(`.
-/// This is the discovered test count when no test runner reported one
-/// (`specs/Public-Telemetry-Badges.md` § "Recorded `.ahr` Event Payloads").
-pub const TEST_MARKER_PATTERN: &str = concat!(
-    r"^[[:space:]]*#\[(tokio::|async_std::)?test([^[:alnum:]_]|$)|",
-    r"^[[:space:]]*#\[rstest([^[:alnum:]_]|$)|",
-    r"^[[:space:]]*(async[[:space:]]+)?def[[:space:]]+test_|",
-    r"^func[[:space:]]+Test[A-Z_0-9]|",
-    r#"^[[:space:]]*(it|test)\([[:space:]]*['"`]"#
-);
-
 /// Measure the tree `tree` of `repo`: non-blank tracked lines in code and in
-/// documentation, and test definitions. Binary files are skipped (`-I`).
+/// documentation. Binary files are skipped (`-I`). The test count is left
+/// unknown ([`Inventory::test_count`]).
 pub fn inventory(repo: &Path, tree: &str) -> Result<Inventory, GitError> {
     if !is_object_id(tree) {
         return Err(GitError::Parse {
@@ -457,7 +450,7 @@ pub fn inventory(repo: &Path, tree: &str) -> Result<Inventory, GitError> {
     Ok(Inventory {
         code_loc: grep_count(repo, tree, non_blank, &code_specs)?,
         doc_loc: grep_count(repo, tree, non_blank, &doc_specs)?,
-        test_count: grep_count(repo, tree, TEST_MARKER_PATTERN, &code_specs)?,
+        test_count: None,
     })
 }
 

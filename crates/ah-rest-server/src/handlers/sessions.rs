@@ -1451,8 +1451,10 @@ fn event_label(event: &SessionEvent) -> String {
             event.state.as_str()
         ),
         SessionEvent::SessionRepoInventorySample(event) => format!(
-            "Repository inventory: {} code lines, {} doc lines, {} tests",
-            event.tracked_code_loc, event.tracked_doc_loc, event.tracked_test_count
+            "Repository inventory: {} code lines, {} doc lines, {}",
+            event.tracked_code_loc,
+            event.tracked_doc_loc,
+            event.test_count_label()
         ),
         SessionEvent::SessionDeepResearchCompleted(event) => {
             format!("Deep research brief completed: {}", event.provider.as_str())
@@ -4281,6 +4283,9 @@ pub async fn list_sessions(
             async move { load_session_events_with_ahr(state, &session_id).await.events }
         })
         .await;
+    // The `running` sessions whose recorder has not reconnected since this
+    // daemon started (`specs/Live-Upgrades.md` OD-5).
+    state.reconnect_window.attach(&mut filtered_sessions);
 
     let response_total = session_list_response_total(total)?;
     Ok(Json(SessionListResponse {
@@ -4715,6 +4720,11 @@ pub async fn get_session(
             load_session_events_with_ahr(&state, &session_id).await.events
         })
         .await;
+    // Whether its recorder has not reconnected since this daemon started
+    // (`specs/Live-Upgrades.md` OD-5).
+    state
+        .reconnect_window
+        .attach(std::slice::from_mut(&mut internal_session.session));
     // Expose the authoritative Live/Dormant/Resuming liveness alongside the
     // session (Session-Lifecycle M0). A dormant session resolved here is fully
     // addressable; clients deserializing a bare `Session` ignore the extra

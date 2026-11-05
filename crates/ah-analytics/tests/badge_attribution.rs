@@ -21,6 +21,10 @@
 //! second time (command trace + finalization), commits attributed to another
 //! session, a frame with a raw repository name where a fingerprint belongs,
 //! an `updated` request, and a repeated research brief.
+//!
+//! `unknown_test_count_is_not_zero_from_payload_to_metric` follows an
+//! inventory sample the same way and proves an unreported test count stays
+//! unknown, distinct from a reported 0, from the payload to the metric.
 
 use ah_analytics::{
     AnalyticsStore, DeepResearchDerivation, GitThroughputDerivation, Metric, MetricProcessor,
@@ -337,7 +341,7 @@ fn inventory_samples_keep_the_latest_value_per_repository() {
             &ah_badge_attribution::Inventory {
                 code_loc: code,
                 doc_loc: 10,
-                test_count: 3,
+                test_count: Some(3),
             },
             timestamp,
         )
@@ -357,4 +361,96 @@ fn inventory_samples_keep_the_latest_value_per_repository() {
         .collect();
     assert_eq!(code, vec![250.0]);
     assert_eq!(store.samples().count(), 3, "one sample per field");
+}
+
+/// Decision 3 of 2026-11-04 (`specs/Public-Telemetry-Badges.md` § "Recorded
+/// `.ahr` Event Payloads"): a test count nobody reported is unknown, and
+/// unknown is not zero anywhere on the path from the producer to the metric.
+///
+/// A real repository whose tree declares tests is sampled by the real
+/// producer (`git::inventory`), which no longer guesses a count from the
+/// source text; a second repository's sample carries a count a test runner
+/// reported as 0. Both travel the durable JSON round trip and the real
+/// derivation: the unknown count leaves no `field=tests` point, the reported
+/// 0 leaves a point whose value is 0.
+#[test]
+fn unknown_test_count_is_not_zero_from_payload_to_metric() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("unknown_test_count_is_not_zero_from_payload_to_metric.log");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("mkdir");
+    git_at(&log, &repo, 0, &["init", "-q"]);
+    commit(
+        &log,
+        &repo,
+        1_700_100_100,
+        "lib.rs",
+        "#[test]\nfn a() {}\n#[tokio::test]\nasync fn b() {}\n",
+    );
+    let tree = git_at(&log, &repo, 0, &["rev-parse", "HEAD^{tree}"]);
+    let measured = git::inventory(&repo, &tree).expect("inventory");
+    assert_eq!(measured.code_loc, 4, "log: {}", log.display());
+    assert_eq!(
+        measured.test_count, None,
+        "no catalog or runner reported a count, so the producer reports none"
+    );
+
+    let unknown_repo = "a".repeat(64);
+    let zero_repo = "b".repeat(64);
+    let stream = vec![
+        ah_badge_attribution::inventory_event(SESSION, &unknown_repo, &measured, 1_700_100_300),
+        ah_badge_attribution::inventory_event(
+            SESSION,
+            &zero_repo,
+            &ah_badge_attribution::Inventory {
+                code_loc: 7,
+                doc_loc: 1,
+                test_count: Some(0),
+            },
+            1_700_100_300,
+        ),
+    ];
+
+    // The durable payloads: unknown is absent, a reported 0 is the number 0.
+    let payloads: Vec<serde_json::Value> = stream
+        .iter()
+        .map(|event| {
+            let (_, payload) = durable_session_event(event).expect("durable form");
+            serde_json::from_str(&payload).expect("payload json")
+        })
+        .collect();
+    let field = |payload: &serde_json::Value| payload.get("tracked_test_count").cloned();
+    assert_eq!(field(&payloads[0]), None, "unknown: {}", payloads[0]);
+    assert_eq!(
+        field(&payloads[1]),
+        Some(serde_json::json!(0)),
+        "reported zero: {}",
+        payloads[1]
+    );
+
+    let events = recorded(&stream);
+    assert_eq!(events, stream, "the distinction survives the round trip");
+
+    let mut processor = MetricProcessor::empty();
+    processor.register(Box::new(GitThroughputDerivation::new()));
+    let mut store = AnalyticsStore::new();
+    processor.process(&SessionContext::new(SESSION), &events, &mut store);
+    let point = |repo: &str, field: &str| -> Option<f64> {
+        let bucket = format!("repo_fingerprint={repo};field={field}");
+        store
+            .samples()
+            .find(|s| s.metric == Metric::WorkspaceInventory && s.bucket == bucket)
+            .map(|s| s.value)
+    };
+    assert_eq!(point(&unknown_repo, "code_loc"), Some(4.0));
+    assert_eq!(
+        point(&unknown_repo, "tests"),
+        None,
+        "unknown writes no point"
+    );
+    assert_eq!(
+        point(&zero_repo, "tests"),
+        Some(0.0),
+        "a reported 0 is a point"
+    );
 }
