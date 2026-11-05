@@ -12440,6 +12440,23 @@ impl TerminalWsQuery {
         }
     }
 
+    /// Whether a follower in `binary_framing` is painted from a screen
+    /// snapshot. The JSON framing is by default ([`Self::wants_screen_snapshot`]).
+    /// The binary framing is only when it names `backlog=screen`: its default
+    /// stays the retained frames, which `ah session attach` writes to the
+    /// user's own terminal, until Live-Upgrades LU-M3 settles how that
+    /// terminal is repainted. A follower that draws into a terminal model of
+    /// its own (`ah session view`) asks for the snapshot; given the retained
+    /// frames instead, it starts drawing mid-stream, from a byte tail that
+    /// assumes a screen, a cursor and modes it never saw.
+    fn paints_from_screen_snapshot(&self, binary_framing: bool) -> bool {
+        if binary_framing {
+            self.backlog.as_deref().map(str::trim) == Some("screen")
+        } else {
+            self.wants_screen_snapshot()
+        }
+    }
+
     fn wants_no_backlog(&self) -> bool {
         self.backlog.as_deref().map(str::trim) == Some("none")
     }
@@ -12678,13 +12695,12 @@ pub async fn stream_session_terminal(
 
     // The backlog. The JSON framing (the browser panel) is painted from a
     // screen snapshot unless it asked for none or for a byte count (which
-    // only the remote path slices). The binary framing (`ah session attach`)
-    // keeps the retained frames: its viewer repaints the user's own
-    // terminal, and how it does so is Live-Upgrades LU-M3's (a snapshot
-    // starts with a full terminal reset).
+    // only the remote path slices). The binary framing keeps the retained
+    // frames unless it asks for `backlog=screen`
+    // (`TerminalWsQuery::paints_from_screen_snapshot`).
     let not_available =
         |_| ServerError::NotImplemented("terminal streaming not available for this session".into());
-    let resync = if query.wants_screen_snapshot() && !binary_framing {
+    let resync = if query.paints_from_screen_snapshot(binary_framing) {
         Some(ScreenResync {
             recording: session_recording_path(&state, &session_id)?,
         })
@@ -12734,15 +12750,8 @@ pub async fn stream_session_terminal(
             return;
         }
         if binary_framing {
-            relay_terminal_ws_binary(
-                socket,
-                controller,
-                session_id,
-                start.backlog,
-                start.receiver,
-                can_inject,
-            )
-            .await;
+            relay_terminal_ws_binary(socket, controller, session_id, start, can_inject, resync)
+                .await;
         } else {
             relay_terminal_ws(socket, controller, session_id, start, can_inject, resync).await;
         }
@@ -12757,10 +12766,32 @@ fn session_recording_path(state: &AppState, session_id: &str) -> ServerResult<Op
     crate::handlers::recording_rpc::session_recording_on(state, session_id)
 }
 
-/// How a JSON follower that fell behind the live stream is brought back: a
-/// fresh screen snapshot, painted over what it shows, instead of a gap.
+/// How a follower painted from a screen snapshot that fell behind the live
+/// stream is brought back: a fresh screen snapshot, painted over what it
+/// shows, instead of a gap.
 struct ScreenResync {
     recording: Option<PathBuf>,
+}
+
+/// Send a binary follower the frames it starts (or starts over) from. A
+/// snapshot standing at a known PTY offset is preceded by a `BacklogFloor`
+/// at that offset: the follower's terminal holds no output from before it,
+/// so a viewer scrubbing to an older moment fetches it (`recording/seek`)
+/// instead of looking for it in its own buffer. Returns `false` when the
+/// client is gone.
+async fn send_binary_start(
+    ws_tx: &mut futures::stream::SplitSink<WebSocket, WsMessage>,
+    backlog: Vec<TaskManagerMessage>,
+    painted: bool,
+    offset: Option<u64>,
+) -> bool {
+    let floor = offset.filter(|_| painted).map(TaskManagerMessage::BacklogFloor);
+    for msg in floor.into_iter().chain(backlog) {
+        if ws_tx.send(WsMessage::Binary(framed_bytes(&msg))).await.is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 /// Serialize a PTY frame to the text JSON envelope the xterm.js client consumes.
@@ -12800,35 +12831,84 @@ pub(crate) fn pty_to_ws_message(msg: &TaskManagerMessage) -> Option<WsMessage> {
 /// That distinction is the whole point of this path. A future frame type must
 /// reach a client that understands it without a server change, and a frame
 /// this build has never heard of must arrive unaltered rather than vanish.
+///
+/// The one exception is the start of a follower that asked for
+/// `backlog=screen` (`resync` is `Some`): it is painted from a screen
+/// snapshot, preceded by a `BacklogFloor` at the PTY offset the snapshot
+/// stands at when known, and output the snapshot already holds is not sent
+/// again. Such a follower is repainted from a fresh snapshot, as the JSON one
+/// is, when it lags or the recorder's stream moves, instead of drawing on
+/// from a screen it never received.
 async fn relay_terminal_ws_binary(
     socket: WebSocket,
     controller: Arc<dyn crate::dependencies::TaskController>,
     session_id: String,
-    backlog: Vec<TaskManagerMessage>,
-    mut receiver: tokio::sync::broadcast::Receiver<TaskManagerMessage>,
+    start: crate::terminal_snapshot::ScreenBacklog,
     can_inject: bool,
+    resync: Option<ScreenResync>,
 ) {
     let (mut ws_tx, mut ws_rx) = socket.split();
 
+    let outbound_session = session_id.clone();
+    let outbound_controller = Arc::clone(&controller);
     let outbound = async move {
+        let crate::terminal_snapshot::ScreenBacklog {
+            backlog,
+            painted,
+            offset,
+            skip,
+            mut receiver,
+        } = start;
         // Backlog first, so the attaching terminal paints the current screen
         // rather than starting blank — as ordinary frames, not a special kind.
-        for msg in backlog {
-            if ws_tx.send(WsMessage::Binary(framed_bytes(&msg))).await.is_err() {
-                return;
-            }
+        if !send_binary_start(&mut ws_tx, backlog, painted, offset).await {
+            return;
         }
+        let mut resent = crate::task_socket::ResentFilter::new(skip);
         loop {
-            match receiver.recv().await {
+            let repaint_reason = match receiver.recv().await {
+                Ok(TaskManagerMessage::BacklogFloor(_)) if resync.is_some() => "the stream moved",
                 Ok(msg) => {
+                    let Some(msg) = resent.admit(msg) else {
+                        continue;
+                    };
                     if ws_tx.send(WsMessage::Binary(framed_bytes(&msg))).await.is_err() {
                         return;
                     }
+                    continue;
                 }
-                // A lagging client misses frames rather than stalling the
-                // broadcast for everyone else; it keeps following from here.
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                // Without a snapshot to repaint from, a lagging client misses
+                // frames rather than stalling the broadcast for everyone else;
+                // it keeps following from here.
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) if resync.is_none() => {
+                    continue;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => "the follower lagged",
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            };
+            let Some(resync) = resync.as_ref() else {
+                continue;
+            };
+            let Ok(painted) = crate::terminal_snapshot::subscribe_screen(
+                outbound_controller.as_ref(),
+                &outbound_session,
+                resync.recording.clone(),
+            )
+            .await
+            else {
+                return;
+            };
+            tracing::debug!(
+                session_id = %outbound_session,
+                reason = repaint_reason,
+                "repainting a binary terminal follower from a snapshot"
+            );
+            receiver = painted.receiver;
+            resent = crate::task_socket::ResentFilter::new(painted.skip);
+            if !send_binary_start(&mut ws_tx, painted.backlog, painted.painted, painted.offset)
+                .await
+            {
+                return;
             }
         }
     };
