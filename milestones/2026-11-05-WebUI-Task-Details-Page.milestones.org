@@ -189,19 +189,24 @@
 
 ** M5: Instant Next through warm items (TDP-AREQ1)
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M1
    :END:
 
 *** Deliverables
-    - [ ] WarmItemCache view model and route integration, agreed with the inbox work
+    - [x] WarmItemCache view model (viewmodel/warm-item-cache-vm.ts), the pages ViewModel and View (task-details-pages-vm.ts, TaskDetailsWarmPageView.tsx), the route reduced to wiring; the inbox context answers nextSessionId, prevSessionId and openingSessionId
+    - [x] A warm page binds no window shortcut and records no seen mark (page ViewModel `active` option; InboxItemStrip and TaskPriorityLight `active` prop)
     - [ ] Watch-only warm terminal follower; upgrade on show
 
 *** Verification
     - test_name: tdp_areq1_warm_cache_dom_and_eviction
-      description: One visible entry, others hidden and inert; re-rank evicts and closes the follower
-      status: pending
+      description: The cache holds the shown, next and previous ids and no more; a kept entry is not rebuilt when Next is pressed (the opening id keeps the target while the selector moves on); a re-rank evicts the entry that is no longer wanted
+      status: passing
       file: webui/app/src/viewmodel/__tests__/warm-item-cache-vm.test.ts
+    - test_name: tdp_areq1_choosing_next_only_flips_visibility_and_builds_and_requests_nothing
+      description: Route over fake services: the next page is in the DOM hidden, inert and aria-hidden; choosing Next flips the same elements and makes no REST call; a warm page binds no window shortcut, records no seen mark and attaches no terminal until it is shown
+      status: passing
+      file: webui/app/src/pages/__tests__/task-details-warm-next.test.tsx
     - test_name: tdp_areq1_warm_terminal_drops_keystrokes
       description: Keystrokes to a hidden warm terminal are not forwarded; they are after it is shown
       status: pending

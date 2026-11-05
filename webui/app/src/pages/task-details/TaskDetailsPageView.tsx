@@ -361,6 +361,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     handleScrubberMomentClick,
     handleSessionSelection,
     handleStopFocusedSession,
+    active,
     handleSubmitPrompt,
     handleTimelineBranch,
     healthChips,
@@ -481,7 +482,11 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             <HamburgerMenu sections={menuSections()} isActive={() => false} />
             <Show when={focusedSessionId()}>
               {sessionId => (
-                <TaskPriorityLight sessionId={sessionId()} priority={task()?.priority} />
+                <TaskPriorityLight
+                  sessionId={sessionId()}
+                  priority={task()?.priority}
+                  active={active()}
+                />
               )}
             </Show>
             <div class="min-w-0 flex-1">
@@ -753,7 +758,13 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
         {/* Inbox Prioritization M5: the focused session's priority and
             warmth, and its inbox explanation while it waits. */}
         <Show when={focusedSessionId()} keyed>
-          {sessionId => <InboxItemStrip sessionId={sessionId} cacheWarmth={task()?.cacheWarmth} />}
+          {sessionId => (
+            <InboxItemStrip
+              sessionId={sessionId}
+              cacheWarmth={task()?.cacheWarmth}
+              active={active()}
+            />
+          )}
         </Show>
 
         {/* Semantic search panel overlay */}
