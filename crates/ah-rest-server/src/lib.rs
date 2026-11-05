@@ -121,6 +121,7 @@ pub mod recording_upload_auth;
 pub mod registry_credentials_provider;
 pub mod request_activity;
 pub mod resume_machinery;
+pub mod review_record;
 pub mod safety_fallback;
 pub mod sandbox_defaults;
 pub mod sandbox_jobs;
