@@ -271,6 +271,14 @@ pub struct ExecutorConfig {
     /// behaviour); a non-empty set is forwarded verbatim as `--auto-answer`.
     pub auto_answer: Vec<ah_domain_types::AutoAnswerCategory>,
 
+    /// When the Manager evaluates a waiting item
+    /// (`CreateTaskRequest.manager.auto_answer_timing`; the schedule is
+    /// `ah_manager_agent::decision::timing`). Carried so the Manager's
+    /// evaluation scheduler can read it; the loop driver has no such
+    /// scheduler yet, so it is not forwarded as a flag (agent-harbor
+    /// `issues/2026-11-05-manager-has-no-evaluation-scheduler.org`).
+    pub auto_answer_timing: ah_domain_types::AutoAnswerTiming,
+
     /// Additional environment variables to pass to the executor.
     pub env_vars: Vec<(String, String)>,
 }
@@ -301,6 +309,7 @@ pub struct ExecutorConfigBuilder {
     acp_agent_cmd: Option<String>,
     parent_session_id: Option<String>,
     auto_answer: Vec<ah_domain_types::AutoAnswerCategory>,
+    auto_answer_timing: ah_domain_types::AutoAnswerTiming,
     env_vars: Vec<(String, String)>,
 }
 
@@ -408,6 +417,12 @@ impl ExecutorConfigBuilder {
         self
     }
 
+    /// Set when the Manager evaluates a waiting item (`--auto-answer-timing`).
+    pub fn auto_answer_timing(mut self, timing: ah_domain_types::AutoAnswerTiming) -> Self {
+        self.auto_answer_timing = timing;
+        self
+    }
+
     /// Add an environment variable.
     pub fn env_var(mut self, key: String, value: String) -> Self {
         self.env_vars.push((key, value));
@@ -453,6 +468,7 @@ impl ExecutorConfigBuilder {
             acp_agent_cmd: self.acp_agent_cmd,
             parent_session_id: self.parent_session_id,
             auto_answer: self.auto_answer,
+            auto_answer_timing: self.auto_answer_timing,
             env_vars: self.env_vars,
         })
     }

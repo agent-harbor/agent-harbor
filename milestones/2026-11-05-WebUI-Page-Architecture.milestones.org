@@ -78,12 +78,14 @@
 
 ** M2: Task details page View and ViewModel
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M1
    :END:
 
 *** Deliverables
-    - [ ] TaskDetailsPageView adopting the Pages.stories.tsx TaskDetailsPage composition, with TaskDetailsServices (live and mock)
+    - [x] E1: the route component split mechanically into task-details-page-vm.ts (createTaskDetailsPageVM) and TaskDetailsPageView.tsx; the route is a keyed wrapper; all route tests unchanged in meaning
+    - [ ] E2: TaskDetailsServices (live and mock) injected into the ViewModel; the moved violations leave the allowlist
+    - [ ] Adopt the Pages.stories.tsx TaskDetailsPage composition in the View (header, sidebar, files panel)
     - [ ] Header, sidebar, center and files sub-ViewModels; the route reduced to wiring
     - [ ] Task details stories rebuilt on the View with mock services; story-local task details layouts deleted
 

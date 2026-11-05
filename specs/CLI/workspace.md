@@ -183,7 +183,11 @@ OPTIONS
                              report the vault credentials it still needs
                              (`ah credentials add --service <svc>
                              --credential <cred> --kind <kind>`); never fails
-                             on a missing credential. Repeatable; needs
+                             on a missing credential. A department preset
+                             (`finance-suite`, `marketing-suite`,
+                             `legal-suite`) or connector also enables its
+                             transitive `depends_on` Extensions, as on
+                             `ah <agent> --with`. Repeatable; needs
                              --template.
   --name <NAME>              Name for a newly created .ah-workspace (an
                              existing one is kept as is)
