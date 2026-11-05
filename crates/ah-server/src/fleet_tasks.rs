@@ -16,7 +16,7 @@
 use ah_rest_api_contract::Session;
 use ah_rest_api_contract::{
     CreateTaskRequest, CreateTaskResponse, ExecutorInventory, ExecutorSummaryResponse, FleetServer,
-    ProblemDetails, SessionOrigin,
+    InboxResponse, ProblemDetails, SessionOrigin,
 };
 use ah_rest_client::{RestClient, RestClientError};
 use ah_rest_server::fleet_upstream::{
@@ -131,6 +131,12 @@ impl UpstreamBroker {
             .map_err(|error| upstream_error(server, error))
     }
 
+    /// `server`'s inbox (its `GET /api/v1/inbox`).
+    pub async fn fleet_inbox(&self, server: &str) -> Result<InboxResponse, FleetUpstreamError> {
+        let client = self.fleet_client(server)?;
+        client.get_inbox().await.map_err(|error| upstream_error(server, error))
+    }
+
     /// Create `request` on `server` (its `POST /api/v1/tasks`).
     pub async fn create_fleet_task(
         &self,
@@ -224,6 +230,10 @@ impl FleetUpstream for UpstreamBroker {
         request: &CreateTaskRequest,
     ) -> Result<CreateTaskResponse, FleetUpstreamError> {
         self.create_fleet_task(server, request).await
+    }
+
+    async fn inbox(&self, server: &str) -> Result<InboxResponse, FleetUpstreamError> {
+        self.fleet_inbox(server).await
     }
 
     fn sessions(&self) -> Vec<FleetSession> {

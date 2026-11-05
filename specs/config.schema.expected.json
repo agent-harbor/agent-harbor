@@ -722,6 +722,64 @@
       },
       "type": "array"
     },
+    "fleet_manager": {
+      "additionalProperties": false,
+      "default": null,
+      "description": "Server-started fleet Manager and the workspaces it oversees.",
+      "properties": {
+        "agent": {
+          "default": "claude",
+          "type": "string"
+        },
+        "context-token-budget": {
+          "default": 200000,
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "conversation-stickiness-secs": {
+          "default": 1800,
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "manager-journal-dir": {
+          "default": null,
+          "description": "Absent means use `manager_agent.context.manager-journal-dir`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "manager-journal-window-tokens": {
+          "default": 40000,
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "model": {
+          "default": "opus",
+          "type": "string"
+        },
+        "workspaces": {
+          "default": [
+            "*"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "history": {
       "additionalProperties": false,
       "description": "Minimal history section for schema generation (mirrors `ah_config_types::history::HistoryConfig`).",
@@ -1211,6 +1269,191 @@
     "log-level": {
       "type": [
         "string",
+        "null"
+      ]
+    },
+    "manager_agent": {
+      "default": null,
+      "description": "`[manager_agent]` as far as this crate types it.\n\nContext, autonomy, campaign, distillation and `llm-policy` are typed. Other keys (`enabled`, `heartbeat_interval_secs`, `[manager_agent.heartbeat]`, …) belong to the Manager Agent loop driver (`specs/Manager-Agent.md` §\"Configuration\"), so the table deliberately does **not** deny unknown fields.",
+      "properties": {
+        "autonomy": {
+          "additionalProperties": false,
+          "default": {
+            "autonomy-doc-path": ".ah/autonomy.md",
+            "track-concurrent-sessions": true,
+            "track-operator-response-latency": true
+          },
+          "description": "Operator autonomy document and tracking signals.",
+          "properties": {
+            "autonomy-doc-path": {
+              "default": ".ah/autonomy.md",
+              "type": "string"
+            },
+            "track-concurrent-sessions": {
+              "default": true,
+              "type": "boolean"
+            },
+            "track-operator-response-latency": {
+              "default": true,
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "campaign": {
+          "additionalProperties": false,
+          "default": {
+            "context-token-budget": 150000,
+            "conversation-stickiness-secs": 1800,
+            "manager-journal-window-tokens": 30000
+          },
+          "description": "Persistent campaign Manager session settings.",
+          "properties": {
+            "context-token-budget": {
+              "default": 150000,
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "conversation-stickiness-secs": {
+              "default": 1800,
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "manager-journal-window-tokens": {
+              "default": 30000,
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        },
+        "context": {
+          "additionalProperties": false,
+          "default": {
+            "manager-behavior-paths": [
+              "AGENTS.md",
+              ".ah/manager"
+            ],
+            "manager-journal-dir": ".ah/manager-journal",
+            "workspace-index-path": ".ah/workspace-index.md"
+          },
+          "description": "Three-part Manager context paths.",
+          "properties": {
+            "manager-behavior-paths": {
+              "default": [
+                "AGENTS.md",
+                ".ah/manager"
+              ],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "manager-journal-dir": {
+              "default": ".ah/manager-journal",
+              "type": "string"
+            },
+            "workspace-index-path": {
+              "default": ".ah/workspace-index.md",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "distillation": {
+          "additionalProperties": false,
+          "default": {
+            "approval": "post-hoc-review",
+            "mode": "both"
+          },
+          "description": "Operator-message distillation policy.",
+          "properties": {
+            "approval": {
+              "default": "post-hoc-review",
+              "description": "Whether distilled edits are reviewed before or after application.",
+              "enum": [
+                "post-hoc-review",
+                "require-approval"
+              ],
+              "type": "string"
+            },
+            "mode": {
+              "default": "both",
+              "description": "How operator statements are distilled into durable workspace knowledge.",
+              "enum": [
+                "fork",
+                "inline",
+                "both",
+                "off"
+              ],
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "llm-policy": {
+          "additionalProperties": false,
+          "description": "`[manager_agent.llm-policy]`.",
+          "properties": {
+            "allowed-accounts": {
+              "description": "Accounts the Manager may use while triaging from the manifest.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "allowed-providers": {
+              "description": "Providers the Manager may use while triaging from the manifest.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "triage-mode": {
+              "anyOf": [
+                {
+                  "description": "`[manager_agent.llm-policy] triage-mode`.",
+                  "oneOf": [
+                    {
+                      "description": "The Manager uses the full workspace's intersection like any session.",
+                      "enum": [
+                        "intersection"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "When the full workspace's intersection is empty the Manager triages from the manifest only, with member worktrees parked, under this section's own provider/account policy (`RAR-AREQ5`).",
+                      "enum": [
+                        "manifest-only"
+                      ],
+                      "type": "string"
+                    }
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "`intersection` (default) or `manifest-only`."
+            }
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      },
+      "type": [
+        "object",
         "null"
       ]
     },

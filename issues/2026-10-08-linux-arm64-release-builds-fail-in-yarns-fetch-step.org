@@ -397,3 +397,19 @@
   - The jobs pass: the step does not run. The failure needs the overloaded
     host; record that here and keep the diagnostic for the next run.
 
+* 2026-11-05: release dry run 41948982353 met the same failures
+
+  The run was at =c26d46d7a=, which predates the BPP-M2j diagnostic (=6a830d671=), so
+  it does not answer what kills the inner Yarn. The failures the 2026-11-04 disposition
+  covers came back on the same pools.
+
+  | Job (ID)                                       | Runner             | What happened                                                        |
+  |------------------------------------------------+--------------------+----------------------------------------------------------------------|
+  | Build Electron Linux (arm64) (126999942168)    | =garm-dr64yz8mvvhd= | Yarn's fetch step exited about 14 s after it started (02:19:06 to 02:19:20) |
+  | Build Docker image (arm64) (126999941912)      | =garm-jcacwbpkoucs= | Died in the same fetch step of =build-webui-csr-embed=                 |
+  | Build portable Linux binaries (aarch64) (126999942013) | =garm-e8lhyv0ni0bc= | Died in the same fetch step of =build-webui-csr-embed=         |
+  | Build Windows installers (arm64) (126999942079) | =garm-eyihifs6edt1= | Runner lost communication; its log returns =BlobNotFound= (HTTP 404)  |
+  | Build Docker image (amd64) (126999941860)      | =garm-bkuegsbn9ncj= | Runner shutdown signal; =nix build= killed, exit 137                  |
+
+  The substituter preflight timed out against =cache.metacraft-labs.com= on the
+  arm64 jobs.

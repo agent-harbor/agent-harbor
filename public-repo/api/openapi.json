@@ -10973,6 +10973,24 @@
           "recent"
         ]
       },
+      "InboxDegradedServer": {
+        "type": "object",
+        "description": "A connected server missing from a merged inbox, and why.",
+        "required": [
+          "server",
+          "reason"
+        ],
+        "properties": {
+          "reason": {
+            "type": "string",
+            "description": "Why its inbox could not be read, credential-free."
+          },
+          "server": {
+            "type": "string",
+            "description": "The `[servers.<name>]` name."
+          }
+        }
+      },
       "InboxItem": {
         "type": "object",
         "description": "One item of `GET /api/v1/inbox`, in the next-item selector's order\n(`specs/Inbox-Prioritization.md` § \"Next-Item Selector\"). Carries no\nstake: the ranking weight is internal and never leaves the server.",
@@ -11046,6 +11064,13 @@
             ],
             "description": "The question's text, for a blocked question."
           },
+          "server": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The connected server the item lives on, on a daemon that merges its\nfleet's inboxes into its own (the `[servers.<name>]` name); absent for\nthe daemon's own items. The pair (`server`, `id`) identifies an item."
+          },
           "session": {
             "$ref": "#/components/schemas/InboxSessionSummary"
           }
@@ -11070,6 +11095,13 @@
           "generatedAt"
         ],
         "properties": {
+          "degraded": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InboxDegradedServer"
+            },
+            "description": "The connected servers whose inbox could not be read, on a daemon that\nmerges its fleet's inboxes into its own: their items are left out,\nnot answered (`specs/Inbox-Prioritization.md` § \"A fleet's inbox\nthrough the local daemon\"). Empty on a server with no fleet."
+          },
           "generatedAt": {
             "type": "string",
             "format": "date-time",

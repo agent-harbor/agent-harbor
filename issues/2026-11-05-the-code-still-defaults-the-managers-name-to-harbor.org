@@ -63,9 +63,11 @@
     listener does not run."
 
   How switching always-on on is refused while there is no name, and what the
-  tray item shows then, are open (MN-Q14 in Voice-Channel.md § "Open
-  questions"), so a fix of the refusal's API shape waits for that answer. The
-  default itself does not: no value may stand in for the user's choice.
+  tray item shows then, were decided 2026-11-04 by Zahary Karadjov (MN-Q14,
+  Voice-Channel.md § "Before a name is chosen"): =AlwaysOnVoice= reports
+  =ModeUnavailable::NoManagerName=, rendered "Name your Manager first", and the
+  tray item reads "Listen for your Manager's name", disabled, and opens the
+  naming step when clicked. No value may stand in for the user's choice.
 
 * Evidence
 
@@ -84,7 +86,7 @@
   and remove =LeaderPhraseConfig='s =Default= (tests construct the phrase they
   test explicitly); let the suffix be empty, and format the phrase without a
   separator when it is. With no leader resolved, do not start the always-on
-  thread and report the switch unavailable, in the form MN-Q14 settles. Update
+  thread and report the switch unavailable with =NoManagerName= (MN-Q14). Update
   the =--help= text and docs/research/Linux-Desktop-Audio-Entry.md. Reading the
   saved =voice.desktop.leader= per workspace is the other half, recorded in the
   related issue below.

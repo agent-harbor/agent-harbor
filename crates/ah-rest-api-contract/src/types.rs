@@ -3524,6 +3524,11 @@ pub struct InboxItem {
     /// The session's warmth estimate, as on the session list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_warmth: Option<SessionCacheWarmth>,
+    /// The connected server the item lives on, on a daemon that merges its
+    /// fleet's inboxes into its own (the `[servers.<name>]` name); absent for
+    /// the daemon's own items. The pair (`server`, `id`) identifies an item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
 }
 
 /// `GET /api/v1/inbox`: every item waiting for the operator, in order.
@@ -3540,6 +3545,23 @@ pub struct InboxResponse {
     /// when to fetch again without polling. Absent when nothing is timed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_change_at: Option<DateTime<Utc>>,
+    /// The connected servers whose inbox could not be read, on a daemon that
+    /// merges its fleet's inboxes into its own: their items are left out,
+    /// not answered (`specs/Inbox-Prioritization.md` § "A fleet's inbox
+    /// through the local daemon"). Empty on a server with no fleet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded: Vec<InboxDegradedServer>,
+}
+
+/// A connected server missing from a merged inbox, and why.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxDegradedServer {
+    /// The `[servers.<name>]` name.
+    pub server: String,
+    /// Why its inbox could not be read, credential-free.
+    pub reason: String,
 }
 
 /// Body of `PATCH /api/v1/sessions/{id}`: the session fields a client may

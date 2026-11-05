@@ -23,6 +23,7 @@ import {
   createContext,
   createEffect,
   createSignal,
+  on,
   onCleanup,
   onMount,
   useContext,
@@ -199,17 +200,26 @@ export function InboxProvider(props: { children: JSX.Element }) {
   // Off the task-details pages nothing is on screen. On them the page
   // reports the session it focuses ([`InboxContextValue.show`]): a task
   // route names a task, whose focused session the page resolves.
-  createEffect(() => {
-    // The operator went somewhere other than the page Prev / Next opened.
-    if (opening() !== null && !location.pathname.includes(encodeURIComponent(opening()!))) {
-      setOpening(null);
-    }
-    if (!location.pathname.startsWith('/tasks/') && navigator.currentSessionId() !== null) {
-      navigator.leave();
-      setNavigated(null);
-      changed();
-    }
-  });
+  // Only a change of the URL runs this (not a change of `opening`): pressing Next
+  // sets `opening` while the URL still names the old item, and clearing it then
+  // would drop the very page about to be shown (TDP-AREQ1).
+  createEffect(
+    on(
+      () => location.pathname,
+      pathname => {
+        const target = opening();
+        // The operator went somewhere other than the page Prev / Next opened.
+        if (target !== null && !pathname.includes(encodeURIComponent(target))) {
+          setOpening(null);
+        }
+        if (!pathname.startsWith('/tasks/') && navigator.currentSessionId() !== null) {
+          navigator.leave();
+          setNavigated(null);
+          changed();
+        }
+      },
+    ),
+  );
 
   const show = (sessionId: string) => {
     // While Prev / Next opens a page, the page being left may still report

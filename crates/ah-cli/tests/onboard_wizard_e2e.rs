@@ -313,6 +313,39 @@ async fn e2e_onboard_skip_sign_in_stays_local() -> Result<()> {
     Ok(())
 }
 
+/// `ah onboard` opens the wizard when agents are installed but none is signed
+/// in yet. Signing in and vault sync happen inside the wizard, so refusing to
+/// start here would lock out the very steps that authenticate an agent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_onboard_starts_when_installed_agents_are_not_yet_authenticated() -> Result<()> {
+    let machine = ScopedMachine::new()?;
+    // Codex stays installed (its shim is still on PATH) but is signed out.
+    std::fs::remove_file(machine.home.join(".codex").join("auth.json"))?;
+    let mut runner = machine.start_wizard().await?;
+
+    // The wizard opens. It does not bail with "No authenticated coding agent".
+    expect_step(&mut runner, "Step 1/", "the multiplexer step").await?;
+    runner.send(ENTER).await?;
+    expect_step(&mut runner, "Step 2/", "the agent step").await?;
+    // The installed agent is listed as not authenticated, so it cannot be picked yet.
+    expect_step(
+        &mut runner,
+        "not authenticated",
+        "the unauthenticated codex row",
+    )
+    .await?;
+    let screen = runner.screen_text();
+    assert!(
+        screen.contains("Codex"),
+        "the installed agent is listed:\n{screen}"
+    );
+
+    // Cancel the wizard so the run ends; the outcome of the run is not under test here.
+    runner.send("\x03").await?;
+    let _ = finish(runner).await;
+    Ok(())
+}
+
 /// Declining both run-modes leaves every local feature working.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_onboard_both_modes_off_still_works() -> Result<()> {

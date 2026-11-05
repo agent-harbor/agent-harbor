@@ -435,6 +435,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     terminalGrid,
     terminalLinkSpans,
     terminalOpened,
+    setTerminalViewerSize,
+    setPageRoot,
     terminalReadOnly,
     terminalRecordingUrl,
     terminalViewLayout,
@@ -460,6 +462,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     >
       <div
         class="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-surface-page"
+        ref={element => setPageRoot(element)}
         data-testid="task-details"
         data-center-view={centerView()}
         data-session-status={focusedSessionStatus() ?? ''}
@@ -1133,7 +1136,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   </div>
                   <Show when={terminalOpened()}>
                     <div
-                      class="min-h-0 flex-1 overflow-auto"
+                      class="min-h-0 min-w-0 flex-1 overflow-auto"
                       classList={{ hidden: centerView() !== 'terminal' }}
                       ref={hiddenWhen(() => centerView() !== 'terminal')}
                       aria-hidden={centerView() !== 'terminal' ? 'true' : undefined}
@@ -1142,9 +1145,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                       data-terminal-grid-rows={terminalGrid().rows}
                       data-terminal-scroll={terminalViewLayout().scroll ? 'true' : 'false'}
                       data-terminal-letterbox={terminalViewLayout().letterbox ? 'true' : 'false'}
-                      style={{
-                        'min-width': `${terminalViewLayout().desiredCenterWidthPx}px`,
-                      }}
                     >
                       {/* Remounted when the session ends while it is shown (the
                         live socket is replaced by the recording playback) and
@@ -1174,6 +1174,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                           initialCols={terminalGrid().cols}
                           initialRows={terminalGrid().rows}
                           onGrid={grid => setTerminalGrid(grid)}
+                          onViewerSize={setTerminalViewerSize}
+                          inputEnabled={active()}
                           spans={terminalLinkSpans()}
                           onOpenFileLink={handleOpenTerminalFileLink}
                           linkResolver={terminalLinkResolver}

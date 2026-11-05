@@ -24,6 +24,12 @@ mod schema_gate;
 #[path = "../ah-config-types/src/plugin_host.rs"]
 mod plugin_host;
 
+// Share the complete Manager types, including LLM policy, so build-time and
+// runtime validation have the same defaults and closed nested tables.
+#[allow(dead_code)]
+#[path = "../ah-config-types/src/manager.rs"]
+mod manager;
+
 // Include minimal schema types directly in the build script
 // (We can't depend on other crates in build scripts, so we duplicate the essentials)
 mod schema {
@@ -818,12 +824,17 @@ mod schema {
 
     /// The root configuration schema
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-    #[serde(rename_all = "kebab-case")]
-    #[serde(deny_unknown_fields)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
     pub struct SchemaRoot {
         #[serde(flatten)]
         pub ui: UiRoot,
         pub repo: Option<RepoSection>,
+        #[serde(default, rename = "manager_agent")]
+        #[schemars(schema_with = "super::manager::optional_manager_agent_schema")]
+        pub manager_agent: Option<super::manager::ManagerAgentConfig>,
+        #[serde(default, rename = "fleet_manager")]
+        #[schemars(schema_with = "super::manager::optional_fleet_manager_schema")]
+        pub fleet_manager: Option<super::manager::FleetManagerConfig>,
         #[serde(default)]
         pub server: Vec<Server>,
         #[serde(default)]
@@ -915,6 +926,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/schema.rs");
     println!("cargo:rerun-if-changed=src/schema_gate.rs");
     println!("cargo:rerun-if-changed=../ah-config-types/src/plugin_host.rs");
+    println!("cargo:rerun-if-changed=../ah-config-types/src/manager.rs");
     println!("cargo:rerun-if-changed={}", expected_path.display());
     // Without this, toggling the variable would not re-run the build script and
     // `just regen-config-schema` would be a silent no-op on an up-to-date build.

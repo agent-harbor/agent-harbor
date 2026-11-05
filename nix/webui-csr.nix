@@ -67,11 +67,17 @@ let
       ++ map (m: "${m}/package.json\n${builtins.readFile (../. + "/${m}/package.json")}") localMembers
     )
   );
-  # Moved for the macOS app preload fix (issues/2026-11-05-the-packaged-macos-
-  # app-has-no-preload-scripts.org), which edited one `scripts` entry in
-  # electron-app/package.json: `build:dev` runs `vite build` instead of
-  # `(vite build || true)`, so a failed main/preload build fails the build
-  # instead of shipping an app without preloads.
+  # Moved for the Electron build fix that added a `build:electron` script and
+  # dropped `|| true` from `build:dev` in electron-app/package.json. Another
+  # `scripts`-only edit: the dependency SET and yarn.lock are unchanged, so the
+  # fixed-output hash below did not move, for the reason given next.
+  #
+  # Moved before that for db609145a3 (`feat(electron): add the Health window with per-issue
+  # fix actions`), which edited two `scripts` entries in
+  # electron-app/package.json -- `build` and `build:dev` swap
+  # `electron-builder` for a second `vite build --config
+  # vite.onboarding.config` -- without a repin, and so broke evaluation on
+  # `agents`.
   #
   # The review this assertion exists to force, and its answer this time: the
   # dependency SET is UNCHANGED. The fingerprint above hashes each manifest in
@@ -89,7 +95,7 @@ let
   # commit time, and the `webui-deps-pin` pre-push hook evaluates it for the
   # pushed commit, so the next such change is refused there; both name
   # `just repin-webui-deps`, which moves every pin in one step.
-  expectedDependencyManifestFingerprint = "1478e9016ea303077190aa568719dcdae87b3ca8eedf7a7de0ab63a2458678b6";
+  expectedDependencyManifestFingerprint = "e692022cea9b947cd57e759238fe3b33f417b6ae154fddda1d196f3d4b7b765e";
 
   # cp commands that place each workspace member's package.json into a staging
   # dir, used to build the deps-only source for the cache FOD.

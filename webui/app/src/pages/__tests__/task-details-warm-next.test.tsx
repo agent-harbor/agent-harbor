@@ -20,7 +20,7 @@
 
 import { cleanup, render, screen, waitFor } from '@solidjs/testing-library';
 import { MemoryRouter, Route, createMemoryHistory, useParams } from '@solidjs/router';
-import { createSignal } from 'solid-js';
+import { Suspense, createSignal } from 'solid-js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { InboxContext, type InboxContextValue } from '../../contexts/InboxContext';
@@ -200,19 +200,18 @@ describe('task details: the next item is warm', () => {
     await waitFor(() => expect(shows).toHaveLength(2));
   });
 
-  it('tdp_areq1_a_warm_page_attaches_no_terminal_until_it_is_shown', async () => {
+  it('tdp_areq1_a_warm_page_has_its_terminal_attached_so_the_switch_finds_it_live', async () => {
     // The viewer's remembered view is the terminal, so every page opens on it.
     fixture = { ...baseFixture, centerView: 'terminal' };
     const { history, pressNext } = await renderRoute();
-    const terminals = () => screen.queryAllByTestId('center-view-terminal');
-    // Only the page on screen mounted its terminal (and so opened its socket).
-    expect(terminals()).toHaveLength(1);
-    expect(item(SHOWN).contains(terminals()[0]!)).toBe(true);
+    // Both pages mounted their terminal: the warm one is already following.
+    await waitFor(() => expect(screen.queryAllByTestId('center-view-terminal')).toHaveLength(2));
+    const warmTerminal = item(NEXT).querySelector('[data-testid="center-view-terminal"]')!;
     pressNext();
     history.set({ value: `/tasks/${NEXT}` });
-    await waitFor(() =>
-      expect(item(NEXT).querySelector('[data-testid="center-view-terminal"]')).not.toBeNull(),
-    );
+    await waitFor(() => expect(item(NEXT).hasAttribute('hidden')).toBe(false));
+    // Showing it kept the very same terminal element: nothing was rebuilt.
+    expect(item(NEXT).querySelector('[data-testid="center-view-terminal"]')).toBe(warmTerminal);
   });
 
   it('tdp_areq1_a_page_far_from_the_inbox_is_not_kept_after_the_operator_leaves_it', async () => {
@@ -224,5 +223,61 @@ describe('task details: the next item is warm', () => {
     expect(ids).toContain('elsewhere');
     expect(ids).toContain(NEXT);
     vi.restoreAllMocks();
+  });
+});
+
+describe('task details: a page that is still loading never blanks the app', () => {
+  it('tdp_areq1_a_loading_page_suspends_its_own_boundary_not_the_apps_root', async () => {
+    // The app root is `<Suspense>{children}</Suspense>` with no fallback (app.tsx):
+    // a resource that registers with it removes the whole app from the screen
+    // until it settles. Each page's resources must register with that page's own
+    // boundary instead, so a page that is loading shows its own loading view and
+    // every other page stays on screen. Found by the real-browser check of Next:
+    // the whole body was empty for a moment after the click.
+    const base = createMockTaskDetailsServices(fixture);
+    const api = new Proxy(base.api, {
+      get(target, property, receiver) {
+        if (property === 'getSession') {
+          // A read that has not answered yet: the page is loading.
+          return () => new Promise(() => undefined);
+        }
+        return Reflect.get(target, property, receiver);
+      },
+    });
+    const history = createMemoryHistory();
+    history.set({ value: `/tasks/${SHOWN}` });
+    render(() => (
+      <StorybookProviders>
+        <Suspense fallback={<div data-testid="root-fallback" />}>
+          <TaskDetailsServicesProvider services={{ ...base, api }}>
+            <MemoryRouter history={history}>
+              <Route
+                path="/tasks/:id"
+                component={() => {
+                  const params = useParams();
+                  return (
+                    <TaskDetailsServicesProvider
+                      services={{
+                        ...base,
+                        api,
+                        router: { ...base.router, routeId: () => params['id'] },
+                      }}
+                    >
+                      <TaskDetailsRoute />
+                    </TaskDetailsServicesProvider>
+                  );
+                }}
+              />
+            </MemoryRouter>
+          </TaskDetailsServicesProvider>
+        </Suspense>
+      </StorybookProviders>
+    ));
+    await new Promise(resolve => setTimeout(resolve, 400));
+    expect(screen.queryByTestId('root-fallback'), 'the app root did not suspend').toBeNull();
+    expect(
+      screen.queryByTestId('task-details-loading'),
+      "the page's own loading view",
+    ).not.toBeNull();
   });
 });

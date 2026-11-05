@@ -2555,12 +2555,28 @@ Publishing is handled by `.github/workflows/nix-ci.yml`:
 
 ---
 
+## Electron Build Outputs
+
+Every Electron release target (macOS, Windows x64 and arm64, Linux x64 and arm64)
+builds with `yarn build:dev` in `electron-app/`: the shared libraries, the main
+process, one self-contained bundle per preload, and the onboarding and Health
+renderers. A failed step fails the release; no build step may ignore a failure.
+`electron-app/scripts/check-build-outputs.mjs` lists the outputs the windows load.
+It runs at the end of the build and again in electron-builder's `beforePack` hook, so
+a package cannot ship without them, whichever recipe produced it.
+
+A Nix output that a release recipe copies stays rooted until the copy has finished
+(`scripts/lib/nix-gc-roots.sh`). Any Nix command on the host can start an automatic
+garbage collection, and an output with no root does not survive one.
+
 ## Key Source Files
 
 | File                                                          | Purpose                                                                      |
 | ------------------------------------------------------------- | ---------------------------------------------------------------------------- |
 | `electron-app/electron-builder.yml`                           | Electron packaging config (macOS, Linux, Windows targets)                    |
 | `electron-app/build-resources/afterPack.cjs`                  | electron-builder hook: signs FSKit extension & embeds provisioning profiles  |
+| `electron-app/build-resources/beforePack.cjs`                 | electron-builder hook: refuses a build missing a preload or renderer         |
+| `electron-app/scripts/check-build-outputs.mjs`                | The list of run-time outputs the windows load, and the check of it           |
 | `electron-app/build-resources/entitlements.mac.plist`         | macOS host app entitlements (Electron + FSKit + system-extension)            |
 | `electron-app/build-resources/entitlements.mac.inherit.plist` | Electron helper entitlements (JIT + unsigned-memory only)                    |
 | `electron-app/src/main/ah-webui-subprocess.ts`                | Runtime `ah` binary resolution                                               |

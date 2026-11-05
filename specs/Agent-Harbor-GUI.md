@@ -1471,7 +1471,7 @@ Integration tests require a mock server that simulates the `ah webui` backend wi
 [pretest]
     |
     v
-Build Electron app (vite build, copy native addon)
+Build Electron app (yarn build:dev: libraries, main, preloads, renderers, output check)
     |
     v
 [test:electron]

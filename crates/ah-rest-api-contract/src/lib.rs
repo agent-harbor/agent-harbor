@@ -220,6 +220,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             InboxSessionSummary,
             InboxItem,
             InboxResponse,
+            InboxDegradedServer,
             SessionEvent,
             // M4 click-to-open source map + resolve-path fallback
             LinkTarget,
