@@ -384,9 +384,11 @@
       =ah session list= as a column after the status and by =ah session show=
       as a =Recorder:= line; local to the daemon, not uploaded to the hub
       (§ Display). The WebUI badge comes with the =UPGRADE= state below.
-    - [ ] =ah upgrade status=, =ah upgrade apply= and =ah upgrade <agent>…
-      [--asap | --now] [--no-probe]= (OD-13); the =UPGRADE= column; WebUI and
-      hub fields.
+    - [X] =ah upgrade status [--json]=: the installed version, the daemon's
+      build and each running session's runner build and agent version
+      (§ Display). The policy and the agent upgrade state follow LU-M6.
+    - [ ] =ah upgrade apply= and =ah upgrade <agent>… [--asap | --now]
+      [--no-probe]= (OD-13); the =UPGRADE= column; WebUI and hub fields.
     - [ ] dotfiles: the per-user activation on =home-switch= (once the pin has
       LU-M1 and LU-M2), then =ah upgrade apply=.
     - [ ] The fleet procedure in dotfiles =docs/agent-harbor-deployment.md=.

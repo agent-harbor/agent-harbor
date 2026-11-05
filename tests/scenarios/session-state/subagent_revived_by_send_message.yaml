@@ -1,0 +1,30 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+# Session-state scenario (specs/Scenario-Format.md § Session-state scenarios).
+name: subagent_revived_by_send_message
+agent: claude-code
+description: >-
+  A message to a background sub-agent that has finished runs it again
+  (SendMessage reports resumedAgentId), and it notifies again when it stops.
+  The session waits on it until that second notification.
+steps:
+  - hook: UserPromptSubmit
+    expect: { state: working }
+  - transcript: { asyncAgentLaunched: { agentId: a1, description: Implement } }
+    expect: { state: working, subAgents: 1 }
+  - hook: Stop
+    expect: { state: waiting_on_background, needsInput: false, subAgents: 1 }
+  - transcript: { taskNotification: { taskId: a1, status: completed } }
+    expect: { state: waiting_on_background, subAgents: 0, queuedInput: 1 }
+  - transcript: { dequeue: { reason: delivered_to_agent } }
+    expect: { state: working, subAgents: 0, queuedInput: 0 }
+  - transcript: { sendMessageResumed: { agentId: a1 } }
+    expect: { state: working, subAgents: 1 }
+  - hook: Stop
+    expect: { state: waiting_on_background, needsInput: false, checkpoint: false, subAgents: 1 }
+  - transcript: { taskNotification: { taskId: a1, status: completed } }
+    expect: { state: waiting_on_background, subAgents: 0, queuedInput: 1 }
+  - transcript: { dequeue: {} }
+    expect: { state: working }
+  - hook: Stop
+    expect: { state: waiting_on_operator, needsInput: true, checkpoint: true }

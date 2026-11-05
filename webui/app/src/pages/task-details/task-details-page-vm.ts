@@ -8,8 +8,7 @@
  * mechanically from the route component so behaviour is unchanged.
  */
 
-import { isSignInRequired } from '../../lib/chat-history-access';
-import { type StepUpRequirement, stepUpRequirement } from '../../lib/data-access';
+import type { StepUpRequirement } from '../../lib/data-access';
 import { sortByLastActivity } from '../../lib/chat-history-time';
 import {
   createSignal,
@@ -21,29 +20,28 @@ import {
   onCleanup,
   onMount,
 } from 'solid-js';
-import { useNavigate, useParams, useSearchParams } from '@solidjs/router';
 import {
   historyQueryToRestParams,
   parseHistoryQuery,
 } from '@agent-harbor/webui-shared/lib/history-query';
 import {
   emptyHistoryFacets,
-  normalizeHistoryFacets,
   type HistoryFacets,
 } from '@agent-harbor/webui-shared/lib/history-completion';
 import { historyQueryAdmitsLocalCodingSession } from '@agent-harbor/webui-shared/lib/history-query-edit';
 import { isServer } from 'solid-js/web';
 import { isTerminalStatus } from '@agent-harbor/sse-client';
-import { isLinkSpansEvent } from '@agent-harbor/rest-client';
 import { normalizeLinkSpans } from '@agent-harbor/webui-shared/lib/linkify';
-import { SPAN_TERMINAL, type LinkSpan } from '@agent-harbor/webui-shared/lib/hit-test';
-import { subscribeToSession } from '../../lib/sse-manager.js';
-import { useBreadcrumbs } from '../../contexts/BreadcrumbContext';
-import { usePlatform } from '../../contexts/PlatformContext';
-import { apiClient, ApiClientError } from '../../lib/api.js';
-import { createSessionListStore, type ListReadResult } from '../../state/session-list-store';
+import {
+  SPAN_TERMINAL,
+  type LinkSpan,
+  type LinkTarget,
+} from '@agent-harbor/webui-shared/lib/hit-test';
+import { ApiClientError, isLinkSpansEvent } from '@agent-harbor/rest-client';
 import type { ModifiedFile } from '../../components/task-details/file-types';
 import { createFileLinkOpener, type OpenedReadonlyFile } from '../../lib/file-link-opener';
+import { terminalLinkLookups } from '../../lib/terminal-link-rest';
+import { TerminalLinkResolver } from '../../lib/terminal-smart-links';
 import {
   sessionPtyUrlFromEventsUrl,
   type TerminalGridSize,
@@ -70,13 +68,7 @@ import { useSuggestions } from '../../hooks/useSuggestions';
 import { useLoginRequests } from '../../hooks/useLoginRequests';
 import type { StatusFilter } from '../../viewmodel/modified-files-vm';
 import { TaskDetailsLayoutVM } from '../../viewmodel/task-details-layout-vm';
-import {
-  centerViewFor,
-  readCenterViewPreference,
-  sessionHasTerminal,
-  writeCenterViewPreference,
-  type CenterView,
-} from '../../viewmodel/center-view-vm';
+import { centerViewFor, sessionHasTerminal, type CenterView } from '../../viewmodel/center-view-vm';
 import type { DiffSummaryStats } from '../../viewmodel/task-diff-summary-vm';
 import { MilestoneProgressVM } from '../../viewmodel/milestone-progress-vm';
 import type { SessionTimeline as ScrubberTimeline } from '../../viewmodel/timeline-vm';
@@ -112,7 +104,6 @@ import {
   resolveTaskScopedRouteId,
 } from '../../viewmodel/task-details-task-scope-vm';
 import { getRepoName, promptDisplayTitle } from '../../viewmodel/session-card-vm';
-import { buildTaskDetailsRouteBreadcrumbLabels } from '../../viewmodel/task-details-route-breadcrumbs-vm';
 
 type SnapshotBackedDiffResponse =
   | SnapshotDiffResponse
@@ -284,7 +275,7 @@ const clientOnlyResourceOptions = {};
  * this wrapper provides.
  *
  * Without it the whole app blanked — navbar, footer and this route's own
- * `TaskDetailsLoadingState` alike — while `GET /sessions/{id}` was pending.
+ * `TaskDetailsLoadingPageView` alike — while `GET /sessions/{id}` was pending.
  * Measured from a Playwright trace: with that request held for 9.2s the page
  * stayed completely blank for the entire window (screencast frames stop and
  * only resume after the response lands) and neither `task-details-loading`
@@ -293,140 +284,6 @@ const clientOnlyResourceOptions = {};
  * Spec: `specs/WebUI-PRD.md` expects a loading state while the task
  * resolves, not a blank page.
  */
-export interface ChatHistorySessionItemDto {
-  id: string;
-  sessionKind: 'coding' | 'chat';
-  provider: string;
-  accountEmail?: string | null;
-  profileName?: string | null;
-  externalId: string;
-  title: string;
-  model?: string | null;
-  createdAt: string;
-  updatedAt: string;
-  turnCount: number;
-  sourceUrl?: string | null;
-  recordingPath?: string | null;
-  encryptedAtRest: boolean;
-  snippet?: string | null;
-  score?: number | null;
-}
-
-export interface ChatHistorySessionsResponseDto {
-  items: ChatHistorySessionItemDto[];
-  total: number;
-}
-
-export interface ChatHistoryTurnDto {
-  turnIndex: number;
-  role: string;
-  content: string;
-  timestamp?: string | null;
-  model?: string | null;
-  /**
-   * Structured sources the turn cites (url, title, cited span / marker).
-   * Untrusted and loosely typed on purpose: `CitationChips` validates it.
-   */
-  citations?: unknown;
-}
-
-export interface ChatHistorySessionDetailDto {
-  id: string;
-  sessionKind: 'coding' | 'chat';
-  provider: string;
-  accountEmail?: string | null;
-  profileName?: string | null;
-  externalId: string;
-  title: string;
-  model?: string | null;
-  createdAt: string;
-  updatedAt: string;
-  turnCount: number;
-  sourceUrl?: string | null;
-  recordingPath?: string | null;
-  encryptedAtRest: boolean;
-  turns: ChatHistoryTurnDto[];
-}
-
-/**
- * Lists sidebar sessions. `params` are the structured parameters of
- * `GET /api/v1/chat-history/sessions` (§7.1 of
- * `specs/Encrypted-Chat-History-Database.md`), as `historyQueryToRestParams`
- * maps them from the search box's query; no `kind` means both kinds.
- *
- * `signInRequired` is set when the daemon refused the request because this
- * WebUI has not signed in (SDS5), so the sidebar can say so instead of
- * showing an empty history. `stepUp` is set when the daemon asks for a
- * step-up before it serves more history (SDS6), so the page can prompt.
- */
-/**
- * A history read the daemon refused. It is a failed read (TDP-AREQ12), never an
- * empty list: the sidebar keeps the last good list and shows why it is stale.
- */
-class HistoryReadRefused extends ApiClientError {
-  constructor(
-    status: number,
-    readonly signInRequired: boolean,
-    readonly stepUp: StepUpRequirement | null,
-  ) {
-    super('The history read was refused', status);
-  }
-}
-
-/**
- * The result of one history read for the sidebar's list store. Success carries
- * the items (an empty list is a real answer); a refusal or a transport error
- * carries the failure, so the store keeps the last good list.
- */
-async function readChatHistorySessions(
-  params: Record<string, string>,
-): Promise<ListReadResult<ChatHistorySessionItemDto>> {
-  if (typeof window === 'undefined' || typeof window.fetch !== 'function') {
-    return { ok: true, items: [] };
-  }
-  try {
-    const search = new URLSearchParams(params);
-    const response = await window.fetch(`/api/v1/chat-history/sessions?${search.toString()}`);
-    if (!response) return { ok: false, error: new TypeError('No response') };
-    if (!response.ok) {
-      return {
-        ok: false,
-        error: new HistoryReadRefused(
-          response.status,
-          await isSignInRequired(response),
-          await stepUpRequirement(response),
-        ),
-      };
-    }
-    const data = (await response.json()) as ChatHistorySessionsResponseDto;
-    return { ok: true, items: Array.isArray(data?.items) ? data.items : [] };
-  } catch (error) {
-    return { ok: false, error };
-  }
-}
-
-/**
- * The sidebar's list, held for the whole app rather than per page (TDP-AREQ12,
- * TDP-AREQ14): a page that mounts finds the last list already here and paints
- * it on its first frame, instead of starting from empty and waiting for a read
- * that the next navigation may abort.
- */
-const sidebarSessionList = createSessionListStore(readChatHistorySessions);
-
-/** Completion and advanced-search values (`GET /api/v1/chat-history/facets`). */
-async function fetchChatHistoryFacets(): Promise<HistoryFacets> {
-  if (typeof window === 'undefined' || typeof window.fetch !== 'function') {
-    return emptyHistoryFacets();
-  }
-  try {
-    const response = await window.fetch('/api/v1/chat-history/facets');
-    if (!response || !response.ok) return emptyHistoryFacets();
-    return normalizeHistoryFacets(await response.json());
-  } catch {
-    return emptyHistoryFacets();
-  }
-}
-
 /** How long the sidebar waits after the last keystroke before it queries. */
 const SIDEBAR_QUERY_DEBOUNCE_MS = 200;
 
@@ -438,35 +295,51 @@ function decodeRouteSegment(segment: string): string {
     return segment;
   }
 }
+import { getAppMenuSections } from '../../lib/nav-registry';
+import { scrollToAnchor } from '../../lib/scroll-to-anchor';
+import { HistoryReadRefused } from './history-types';
+import type { ChatHistorySessionDetailDto, ChatHistorySessionItemDto } from './history-types';
+import type { TaskDetailsServices } from './services';
+
+/** Where the page starts; a story or a test opens it collapsed, a viewer toggles it later. */
+export interface TaskDetailsPageOptions {
+  taskListVisible?: boolean;
+  filesVisible?: boolean;
+  /**
+   * Whether this is the page on screen (TDP-AREQ1). A warm page, kept mounted
+   * off-screen so that Next is a visibility swap, answers no window shortcut
+   * and leaves the shared state (the inbox "seen" mark, the URL query) alone.
+   * Default: always active.
+   */
+  active?: () => boolean;
+}
 
 /**
- * The transcript of `sessionId`, or `null`; `stepUp` is set when the daemon
- * asks for a step-up before it serves it (SDS6).
+ * The list a memo holds, or none when the memo has not run yet. Solid defers the
+ * first run of a memo created while a transition is pending (a client-side
+ * route change, which is how Next opens a page, TDP-AREQ14), and a memo read
+ * before it ran is `undefined` whatever its type says. A memo that reads another
+ * memo's list goes through here, so a page opened by a route change builds
+ * instead of failing on `.length` of nothing.
  */
-async function fetchChatHistorySessionDetail(
-  sessionId: string,
-): Promise<{ detail: ChatHistorySessionDetailDto | null; stepUp: StepUpRequirement | null }> {
-  const none = { detail: null, stepUp: null };
-  if (typeof window === 'undefined' || typeof window.fetch !== 'function') {
-    return none;
-  }
-  try {
-    const response = await window.fetch(
-      `/api/v1/chat-history/sessions/${encodeURIComponent(sessionId)}`,
-    );
-    if (!response) return none;
-    if (!response.ok) return { detail: null, stepUp: await stepUpRequirement(response) };
-    const data = (await response.json()) as ChatHistorySessionDetailDto;
-    return { detail: data && typeof data.id === 'string' ? data : null, stepUp: null };
-  } catch {
-    return none;
-  }
+function settledList<T>(read: () => T[]): T[] {
+  return (read() as T[] | undefined) ?? [];
 }
-export function createTaskDetailsPageVM() {
-  const params = useParams();
-  const navigate = useNavigate();
-  const { setBreadcrumbs } = useBreadcrumbs();
-  const { capabilities } = usePlatform();
+
+export function createTaskDetailsPageVM(
+  services: TaskDetailsServices,
+  options: TaskDetailsPageOptions = {},
+) {
+  const active = options.active ?? (() => true);
+  const params = {
+    get id() {
+      return services.router.routeId();
+    },
+  } as Record<string, string | undefined>;
+  const navigate = services.router.navigate;
+  const { capabilities } = services.platform;
+  // Every navigation destination, for the hamburger menu (TDP-AREQ8).
+  const menuSections = createMemo(() => getAppMenuSections(capabilities()));
 
   // Session-Sharing WS9: the Share control's scope policy is server-driven,
   // sourced from the platform capabilities `sharing` object (mirroring the
@@ -481,8 +354,8 @@ export function createTaskDetailsPageVM() {
   const [statusFilter, setStatusFilter] = createSignal<string>('all');
   const [showFeedbackPanel, setShowFeedbackPanel] = createSignal(true);
   const [showSemanticSearch, setShowSemanticSearch] = createSignal(false);
-  const [isTaskListVisible, setTaskListVisible] = createSignal(true);
-  const [isFilesVisible, setFilesVisible] = createSignal(true);
+  const [isTaskListVisible, setTaskListVisible] = createSignal(options.taskListVisible ?? true);
+  const [isFilesVisible, setFilesVisible] = createSignal(options.filesVisible ?? true);
   const [promptSubmissionState, setPromptSubmissionState] = createSignal<
     'idle' | 'submitting' | 'unconfirmed' | 'confirmed'
   >('idle');
@@ -535,7 +408,7 @@ export function createTaskDetailsPageVM() {
   // that has one, unless the viewer chose Activity, whose choice is kept per
   // browser. The effect that applies it is below, where `task` is known.
   const [centerViewChoice, setCenterViewChoice] = createSignal<CenterView | null>(
-    readCenterViewPreference(),
+    services.preferences.readCenterView(),
   );
   // Set when an ended session's recording played back without a byte of
   // terminal output: it has nothing to show in the Terminal view.
@@ -546,9 +419,16 @@ export function createTaskDetailsPageVM() {
   // visibility swap and the xterm instance and its socket survive.
   const [terminalOpened, setTerminalOpened] = createSignal(false);
   createEffect(() => {
+    // A warm page (TDP-AREQ1) opens its terminal too, as a follower (the View keeps
+    // its input off until the page is shown), so switching to it is instant.
     if (centerView() === 'terminal') setTerminalOpened(true);
   });
   const [terminalGrid, setTerminalGrid] = createSignal<TerminalGridSize>({ cols: 80, rows: 24 });
+  // This viewer's size (the whole cells its terminal pane holds at the fixed font),
+  // reported to the terminal sizing work (TDP-AREQ10). Null until a pane is measured.
+  // This page's root element, set by the View: anchors are looked up inside it.
+  const [pageRoot, setPageRoot] = createSignal<HTMLElement | undefined>(undefined);
+  const [terminalViewerSize, setTerminalViewerSize] = createSignal<TerminalGridSize | null>(null);
   let filesVisibleBeforeTerminal = true;
 
   // Legible monospace cell metrics used to size the center column to the grid.
@@ -594,7 +474,7 @@ export function createTaskDetailsPageVM() {
         return null;
       }
       try {
-        return await apiClient.getTaskSessions(id);
+        return await services.api.getTaskSessions(id);
       } catch {
         return null;
       } finally {
@@ -619,7 +499,7 @@ export function createTaskDetailsPageVM() {
     standaloneSessionGraphSource,
     async (id): Promise<TaskSessionsResponse | null> => {
       try {
-        const response = await apiClient.listSessions({ perPage: 200 });
+        const response = await services.api.listSessions({ perPage: 200 });
         const sessions = buildStandaloneSessionDagFromSessionList({
           routeSessionId: id,
           sessions: response.items,
@@ -667,7 +547,7 @@ export function createTaskDetailsPageVM() {
     async id => {
       if (!id) return null;
       try {
-        return await apiClient.getSession(id);
+        return await services.api.getSession(id);
       } catch {
         return null;
       }
@@ -709,7 +589,7 @@ export function createTaskDetailsPageVM() {
       if (standaloneSession?.id === id) return standaloneSession;
 
       try {
-        return await apiClient.getSession(id);
+        return await services.api.getSession(id);
       } catch (error) {
         console.error('Failed to load task details:', error);
         return null;
@@ -766,7 +646,7 @@ export function createTaskDetailsPageVM() {
   /** A tab click: the viewer's choice, remembered for every session page. */
   const switchCenterView = (next: CenterView) => {
     setCenterViewChoice(next);
-    writeCenterViewPreference(next);
+    services.preferences.writeCenterView(next);
   };
   const terminalWsUrl = createMemo(() => {
     // Only build the WS URL when the Terminal view is active — avoids opening a
@@ -775,7 +655,7 @@ export function createTaskDetailsPageVM() {
     if (!terminalOpened()) return '';
     const sessionId = focusedSessionId();
     if (!sessionId) return '';
-    const build = apiClient.getSessionTerminalWsUrl?.bind(apiClient);
+    const build = services.api.getSessionTerminalWsUrl?.bind(services.api);
     return build ? build(sessionId, { observer: terminalReadOnly() }) : '';
   });
 
@@ -804,7 +684,7 @@ export function createTaskDetailsPageVM() {
     if (!terminalOpened()) return '';
     const sessionId = focusedSessionId();
     if (!sessionId || !focusedSessionIsTerminal()) return '';
-    return sessionPtyUrlFromEventsUrl(apiClient.getSessionEventsUrl(sessionId));
+    return sessionPtyUrlFromEventsUrl(services.api.getSessionEventsUrl(sessionId));
   });
 
   // Do not create any live-session consumer until REST has resolved status.
@@ -830,7 +710,7 @@ export function createTaskDetailsPageVM() {
     const sessionId = liveFocusedSessionId();
     setTerminalLinkSpans([]);
     if (!sessionId) return;
-    const unsubscribe = subscribeToSession(sessionId, event => {
+    const unsubscribe = services.events(sessionId, event => {
       if (!isLinkSpansEvent(event) || event.source !== SPAN_TERMINAL) return;
       const spans = normalizeLinkSpans(event.spans);
       if (spans.length === 0) return;
@@ -877,7 +757,7 @@ export function createTaskDetailsPageVM() {
     async sessionId => {
       if (!sessionId) return null;
       try {
-        return await apiClient.listAgentHarborFsBranches({ sessionId });
+        return await services.api.listAgentHarborFsBranches({ sessionId });
       } catch {
         return null;
       }
@@ -894,7 +774,7 @@ export function createTaskDetailsPageVM() {
     async sessionId => {
       if (!sessionId) return null;
       try {
-        return await apiClient.getSessionTimeline(sessionId);
+        return await services.api.getSessionTimeline(sessionId);
       } catch {
         return null;
       }
@@ -910,7 +790,7 @@ export function createTaskDetailsPageVM() {
     async sessionId => {
       if (!sessionId) return null;
       try {
-        return await apiClient.listSessionFsSnapshots(sessionId);
+        return await services.api.listSessionFsSnapshots(sessionId);
       } catch {
         return null;
       }
@@ -947,7 +827,7 @@ export function createTaskDetailsPageVM() {
     async id => {
       if (!id) return null;
       try {
-        return await apiClient.getTaskMilestones(id);
+        return await services.api.getTaskMilestones(id);
       } catch {
         return null;
       }
@@ -963,7 +843,7 @@ export function createTaskDetailsPageVM() {
     async id => {
       if (!id) return null;
       try {
-        return await apiClient.listFeedback(id, { status: 'pending' });
+        return await services.api.listFeedback(id, { status: 'pending' });
       } catch {
         return null;
       }
@@ -990,7 +870,11 @@ export function createTaskDetailsPageVM() {
   // search in the history sidebar"). It is mirrored in the URL as `?q=`, so a
   // filtered view survives a reload and can be bookmarked; the default (no
   // query) lists every session, coding and chat.
-  const [searchParams, setSearchParams] = useSearchParams();
+  // The URL's query parameters, read on demand so the sidebar query follows the address bar.
+  const searchParams = new Proxy({} as Record<string, string | string[] | undefined>, {
+    get: (_target, key) => services.router.searchParams()[key as string],
+  });
+  const setSearchParams = services.router.setSearchParams;
   // `?at=<ms>`: the LLM traffic page's "Show in session timeline" moment,
   // which the activity timeline focuses (specs/LLM-Traffic-Visualizer.md).
   const timelineFocusMoment = () => {
@@ -1034,9 +918,9 @@ export function createTaskDetailsPageVM() {
   const [historyFacets, setHistoryFacets] = createSignal<HistoryFacets>(emptyHistoryFacets());
   // The sidebar's list lives in the app-wide store (TDP-AREQ12, TDP-AREQ14): a
   // refused or failed read leaves the last good list in place.
-  const unifiedSidebarSessions = () => sidebarSessionList.state().items;
+  const unifiedSidebarSessions = () => services.sessionList.state().items;
   const sidebarListStale = createMemo(() => {
-    const status = sidebarSessionList.state().status;
+    const status = services.sessionList.state().status;
     return status.kind === 'stale' ? status : null;
   });
   // SDS5: the daemon refused the history because this WebUI has not signed in.
@@ -1059,7 +943,7 @@ export function createTaskDetailsPageVM() {
     on(unifiedSidebarSessions, () => {
       if (!clientMounted()) return;
       let cancelled = false;
-      void fetchChatHistoryFacets().then(facets => {
+      void services.history.facets().then(facets => {
         if (!cancelled) setHistoryFacets(facets);
       });
       onCleanup(() => {
@@ -1075,7 +959,7 @@ export function createTaskDetailsPageVM() {
     const params = historyQueryToRestParams(parsedSidebarQuery(), { limit: 100 });
     historyReadGeneration();
     let cancelled = false;
-    void sidebarSessionList.refresh(params).then(() => {
+    void services.sessionList.refresh(params).then(() => {
       if (cancelled) return;
       const error = sidebarListStale()?.error;
       if (error instanceof HistoryReadRefused && error.stepUp) setHistoryStepUp(error.stepUp);
@@ -1103,7 +987,7 @@ export function createTaskDetailsPageVM() {
     }
     historyReadGeneration();
     let cancelled = false;
-    void fetchChatHistorySessionDetail(targetId).then(({ detail, stepUp }) => {
+    void services.history.detail(targetId).then(({ detail, stepUp }) => {
       if (!cancelled) {
         if (stepUp) setHistoryStepUp(stepUp);
         if (detail && (detail.sessionKind === 'chat' || explicitChatId != null)) {
@@ -1250,7 +1134,7 @@ export function createTaskDetailsPageVM() {
         if (!id) return null;
 
         if (kind === 'branch') {
-          return await apiClient.diffAgentHarborFsBranch(id);
+          return await services.api.diffAgentHarborFsBranch(id);
         }
         return null;
       } catch (error) {
@@ -1277,7 +1161,7 @@ export function createTaskDetailsPageVM() {
       if (!target) return null;
       setSessionFilesError(null);
       try {
-        return await apiClient.listSessionFiles(target.sessionId, {
+        return await services.api.listSessionFiles(target.sessionId, {
           page: 1,
           perPage: 100,
           ...(target.snapshotId ? { snapshotId: target.snapshotId } : {}),
@@ -1311,7 +1195,7 @@ export function createTaskDetailsPageVM() {
   const [branchMaintenanceStatusData] = createResource(browserTaskId, async id => {
     if (!id) return null;
     try {
-      return await apiClient.getStartingPointBranchMaintenanceStatus();
+      return await services.api.getStartingPointBranchMaintenanceStatus();
     } catch {
       return null;
     }
@@ -1325,7 +1209,7 @@ export function createTaskDetailsPageVM() {
   const [startingPointImageGcStatusData] = createResource(browserTaskId, async id => {
     if (!id) return null;
     try {
-      return await apiClient.getStartingPointImageGcStatus();
+      return await services.api.getStartingPointImageGcStatus();
     } catch {
       return null;
     }
@@ -1338,7 +1222,7 @@ export function createTaskDetailsPageVM() {
   createEffect(() => {
     const wp = workspacePath();
     if (!wp) return;
-    apiClient
+    services.api
       .getSemanticSearchStatus(wp)
       .then(s => setSemanticIndexStatus(s))
       .catch(() => setSemanticIndexStatus(null));
@@ -1523,7 +1407,7 @@ export function createTaskDetailsPageVM() {
     }));
 
     const snapshotId = timelineSeek()?.snapshotId;
-    void apiClient
+    void services.api
       .diffSessionFile(sessionId, path, snapshotId ? { snapshotId } : undefined)
       .then(response => {
         if (sessionFileDiffCacheScope() !== scope) return;
@@ -1569,7 +1453,7 @@ export function createTaskDetailsPageVM() {
     return data.items.filter(item => item.status === 'pending');
   });
 
-  const pendingFeedbackCount = createMemo(() => pendingFeedbackItems().length);
+  const pendingFeedbackCount = createMemo(() => settledList(pendingFeedbackItems).length);
 
   const recentSessionEvents = createMemo((): SessionEvent[] => {
     const currentTask = task();
@@ -1666,14 +1550,14 @@ export function createTaskDetailsPageVM() {
     if (!sessionId) {
       throw new Error('No focused session for reclaim');
     }
-    return apiClient.reclaimSessionFsSnapshots(sessionId, { snapshotIds });
+    return services.api.reclaimSessionFsSnapshots(sessionId, { snapshotIds });
   };
 
   const handleFeedbackRespond = async (feedbackId: string, response: unknown) => {
     const id = taskScopedId();
     if (!id) return;
     try {
-      await apiClient.respondToFeedback(id, feedbackId, { response });
+      await services.api.respondToFeedback(id, feedbackId, { response });
       refetchFeedback();
     } catch (error) {
       console.error('Failed to respond to feedback:', error);
@@ -1688,7 +1572,7 @@ export function createTaskDetailsPageVM() {
     try {
       const branchPoint = pendingBranchPoint();
       if (branchPoint) {
-        const response = await apiClient.branchSessionFromMoment(sessionId, {
+        const response = await services.api.branchSessionFromMoment(sessionId, {
           momentId: branchPoint.momentId,
           name: `branch-${branchPoint.position}`,
           injectedMessage: text,
@@ -1703,7 +1587,7 @@ export function createTaskDetailsPageVM() {
         return;
       }
 
-      const response = await apiClient.promptSession(sessionId, text);
+      const response = await services.api.promptSession(sessionId, text);
       setPromptSubmissionState(response.accepted ? 'confirmed' : 'idle');
       window.setTimeout(() => setPromptSubmissionState('idle'), 1200);
     } catch (error) {
@@ -1724,7 +1608,7 @@ export function createTaskDetailsPageVM() {
     if (!sessionId || timelineBusyMoment()) return;
     setTimelineBusyMoment(momentId);
     try {
-      const response = await apiClient.seekSession(sessionId, {
+      const response = await services.api.seekSession(sessionId, {
         momentId,
         pausePlayer: true,
         mountReadonly: true,
@@ -1758,7 +1642,7 @@ export function createTaskDetailsPageVM() {
     if (!sessionId || focusedSessionIsTerminal()) return;
 
     try {
-      await apiClient.stopSession(sessionId);
+      await services.api.stopSession(sessionId);
     } catch (error) {
       console.error('Failed to stop session:', error);
     }
@@ -1783,12 +1667,12 @@ export function createTaskDetailsPageVM() {
     updateFilePreview(file.path, { loading: true });
     try {
       const snapshotId = timelineSeek()?.snapshotId;
-      const metadata = await apiClient.getSessionFileMetadata(
+      const metadata = await services.api.getSessionFileMetadata(
         sessionId,
         file.path,
         snapshotId ? { snapshotId } : undefined,
       );
-      const document = await apiClient.readSessionFile(sessionId, file.path, {
+      const document = await services.api.readSessionFile(sessionId, file.path, {
         range: 'bytes=0-4095',
         ...(snapshotId ? { snapshotId } : {}),
       });
@@ -1844,7 +1728,7 @@ export function createTaskDetailsPageVM() {
     setExportingFormat(format);
     setExportError(null);
     try {
-      const document = await apiClient.exportConversationDocument(sessionId, format);
+      const document = await services.api.exportConversationDocument(sessionId, format);
       triggerConversationDownload(document.blob, document.filename);
     } catch (error) {
       setExportError(error instanceof Error ? error.message : 'Export failed');
@@ -1857,21 +1741,25 @@ export function createTaskDetailsPageVM() {
   // activity subscription, so the route must not mount a second timeline VM.
   const modifiedFilesResult = useModifiedFiles(liveFocusedSessionId, {
     autoSubscribe: true,
+    subscribe: services.events,
   });
 
   // Manager-follow-up: live agents row + chevron + popup at the breadcrumb tail.
-  const managerFollowup = useManagerFollowup({ taskId: taskScopedId });
+  const managerFollowup = useManagerFollowup({ taskId: taskScopedId, api: services.api });
 
   // Sudo-broker approval (M5 auto-mount): polls the focused session's pending
   // privileged-command requests and surfaces the `SudoApprovalCard` whenever one
   // is live, removing it once every request is resolved.
-  const sudoApprovals = useSudoApprovals({ sessionId: liveFocusedSessionId });
+  const sudoApprovals = useSudoApprovals({ sessionId: liveFocusedSessionId, api: services.api });
 
   // Egress (domain) broker approval (EG1 auto-mount): polls the focused
   // session's pending network-access requests and surfaces the
   // `DomainApprovalCard` whenever one is live, removing it once every request is
   // resolved. The analog of the sudo auto-mount above.
-  const domainApprovals = useDomainApprovals({ sessionId: liveFocusedSessionId });
+  const domainApprovals = useDomainApprovals({
+    sessionId: liveFocusedSessionId,
+    api: services.api,
+  });
 
   // Moderated-driving suggestions (Session-Sharing M9 auto-mount): polls the
   // focused session's pending suggest-and-approve queue and surfaces the
@@ -1879,14 +1767,14 @@ export function createTaskDetailsPageVM() {
   // dismiss) whenever a suggest-mode participant proposes a message, removing it
   // once every proposal is resolved. `suggestions.pendingCount()` feeds the
   // pending-proposal count indicator.
-  const suggestions = useSuggestions({ sessionId: liveFocusedSessionId });
+  const suggestions = useSuggestions({ sessionId: liveFocusedSessionId, api: services.api });
 
   // Interactive login request (M3 auto-mount): polls the durable login-request
   // stream and surfaces the blocked-bucket `LoginRequiredCard` — sorted ahead of
   // async feedback — whenever a `LoginRequest` for this task is pending, keeping
   // a just-completed request visible long enough to render its ✓ success state
   // in place. Cancelling withdraws the request (tearing down the surface).
-  const loginRequests = useLoginRequests({ taskId: taskScopedId });
+  const loginRequests = useLoginRequests({ taskId: taskScopedId, api: services.api });
 
   const sessionInfos = createMemo((): SessionInfo[] => {
     const resp = taskSessionGraph();
@@ -1929,6 +1817,7 @@ export function createTaskDetailsPageVM() {
   onMount(() => {
     if (typeof window === 'undefined') return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (!active()) return;
       if ((e.ctrlKey || e.metaKey) && (e.key === 'm' || e.key === 'M')) {
         // Don't hijack Ctrl+M when the user is typing in a text field; the
         // browser already uses it for "add bookmark" / nothing meaningful in
@@ -1966,12 +1855,12 @@ export function createTaskDetailsPageVM() {
   // M5: Token usage accumulation from TurnComplete SSE events.
   // Subscribes to the same focused leaf session's SSE stream (deduplicated by SSE manager)
   // and publishes token snapshots to the TokenUsageContext for the Footer.
-  useTokenUsage(liveFocusedSessionId);
+  useTokenUsage(liveFocusedSessionId, { subscribe: services.events });
 
   // Context files tracking from ContextFiles SSE events.
   // Subscribes to the same focused leaf session's SSE stream (deduplicated by SSE manager)
   // and maintains a ContextFilesVM for the sidebar panel.
-  const contextFilesResult = useContextFiles(liveFocusedSessionId);
+  const contextFilesResult = useContextFiles(liveFocusedSessionId, { subscribe: services.events });
   const contextFilesGrouped = createMemo(() => {
     contextFilesResult.updateTrigger();
     return contextFilesResult.contextFiles().grouped;
@@ -1981,35 +1870,9 @@ export function createTaskDetailsPageVM() {
     return contextFilesResult.contextFiles().totalCount;
   });
 
-  // Breadcrumb management
-  createEffect(() => {
-    const currentTask = task();
-    const currentTaskId = taskId();
-
-    if (currentTaskId && currentTask) {
-      setBreadcrumbs(
-        buildTaskDetailsRouteBreadcrumbLabels({
-          taskId: currentTaskId,
-          workspaceName: workspaceName(),
-        }).map(crumb =>
-          crumb.kind === 'workspace'
-            ? {
-                label: crumb.label,
-                onClick: () => navigate('/'),
-              }
-            : {
-                label: crumb.label,
-              },
-        ),
-      );
-    } else {
-      setBreadcrumbs([]);
-    }
-  });
-
-  onCleanup(() => {
-    setBreadcrumbs([]);
-  });
+  // The page has one breadcrumb, the one its header renders (TDP-AREQ2). The
+  // global navbar and its `workspace / task` trail are not shown on this route,
+  // so nothing is written to the shared breadcrumb context.
 
   // Synchronize the search query and status filter with the ModifiedFilesVM.
   // The VM handles filtering/sorting internally, so we push filter state
@@ -2061,7 +1924,7 @@ export function createTaskDetailsPageVM() {
   });
 
   const fileInspectionError = createMemo((): string | null => {
-    if (hasLiveFiles() || filteredModifiedFiles().length > 0) return null;
+    if (hasLiveFiles() || settledList(filteredModifiedFiles).length > 0) return null;
     return sessionFilesError() ?? diffError();
   });
 
@@ -2084,11 +1947,8 @@ export function createTaskDetailsPageVM() {
     }
 
     const anchorId = filePath.replace(/[^a-zA-Z0-9]/g, '-').toLowerCase();
-    const element = document.getElementById(anchorId);
-
-    if (element) {
-      element.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }
+    // Inside this page only: warm pages (TDP-AREQ1) can show the same file.
+    scrollToAnchor(pageRoot(), anchorId);
   };
 
   /**
@@ -2109,8 +1969,42 @@ export function createTaskDetailsPageVM() {
     openDiff: path => handleFileClick(path),
     setReadonly: setOpenedReadonlyFile,
     describeError: describeApiError,
-    api: apiClient,
+    api: services.api,
   });
+
+  // Smart links in the terminal (specs/WebUI-Terminal-Links.md). One resolver
+  // per page (the page is keyed on the route's id, TDP-AREQ14), so its cache of
+  // answers lives as long as the page. Paths resolve in the focused session's
+  // workspace; `resolve-path` is skipped for a session whose machine withholds
+  // its workspace (issues/2026-11-05-resolve-path-indexes-the-hub-for-a-direct-session).
+  const terminalLinkResolver = new TerminalLinkResolver({
+    viewedSessionId: () => focusedSessionId(),
+    // Only the focused session's own data says whether its workspace is
+    // withheld; while it is loading, `task()` may still be the previous one.
+    canResolvePaths: () => {
+      const session = task();
+      return (
+        session != null &&
+        session.id === focusedSessionId() &&
+        !(session.withheld ?? []).includes('workspace')
+      );
+    },
+    snapshotId: () => timelineSeek()?.snapshotId,
+    directory: () => services.terminalLinkDirectory.current(),
+    refreshDirectory: () => services.terminalLinkDirectory.refresh(),
+    ...terminalLinkLookups(services.api),
+  });
+  // A file followed from the terminal shows the files sidebar, which the
+  // Terminal view hides to make room for the grid (TLINK-AREQ3, TDP-AREQ10).
+  const handleOpenTerminalFileLink = (target: LinkTarget) => {
+    setFilesVisible(true);
+    handleOpenFileLink(target);
+  };
+  // A session followed from the terminal switches the page by a client-side
+  // route change (TLINK-AREQ3, TDP-AREQ14). Warming it on hover is the
+  // TDP-AREQ1 warm-item cache's job once it exists.
+  const handleOpenTerminalSession = (id: string) =>
+    navigate(withSidebarQuery(`/tasks/${encodeURIComponent(id)}`));
 
   const handleNavigateToFile = (direction: 'prev' | 'next', currentIndex: number) => {
     const files = filteredModifiedFiles();
@@ -2129,6 +2023,7 @@ export function createTaskDetailsPageVM() {
     if (typeof window === 'undefined') return;
 
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (!active()) return;
       // An Esc already handled (a popup closing) is not a request to leave.
       if (event.key === 'Escape' && !event.defaultPrevented) {
         event.preventDefault();
@@ -2139,7 +2034,18 @@ export function createTaskDetailsPageVM() {
     window.addEventListener('keydown', handleKeyDown);
     onCleanup(() => window.removeEventListener('keydown', handleKeyDown));
   });
+  /** Answers an agent question (the View passes it to the activity timeline). */
+  const answerQuestion = (
+    session: string,
+    request: string,
+    answer: Parameters<typeof services.api.answerQuestion>[2],
+  ) => services.api.answerQuestion(session, request, answer);
+
   return {
+    answerQuestion,
+    menuSections,
+    api: services.api,
+    events: services.events,
     activeChatSession,
     branchOptions,
     capabilities,
@@ -2170,11 +2076,15 @@ export function createTaskDetailsPageVM() {
     handleLoadFullFile,
     handleNavigateToFile,
     handleOpenFileLink,
+    handleOpenTerminalFileLink,
+    handleOpenTerminalSession,
+    terminalLinkResolver,
     handleReclaimSnapshots,
     handleScrubberBranch,
     handleScrubberMomentClick,
     handleSessionSelection,
     handleStopFocusedSession,
+    active,
     handleSubmitPrompt,
     handleTimelineBranch,
     healthChips,
@@ -2251,6 +2161,9 @@ export function createTaskDetailsPageVM() {
     terminalLinkSpans,
     terminalOpened,
     terminalReadOnly,
+    terminalViewerSize,
+    setTerminalViewerSize,
+    setPageRoot,
     terminalRecordingUrl,
     terminalViewLayout,
     terminalWatchOnly,

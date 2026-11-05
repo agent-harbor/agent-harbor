@@ -220,6 +220,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             InboxSessionSummary,
             InboxItem,
             InboxResponse,
+            InboxDegradedServer,
             SessionEvent,
             // M4 click-to-open source map + resolve-path fallback
             LinkTarget,
@@ -477,6 +478,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             FleetAvailabilityCheckResponse,
             // Executor summary types (M12)
             ExecutorSummaryResponse,
+            FleetServerExecutorSummary,
             OsExecutorCount,
             // Milestone progress types (M13)
             MilestoneProgressResponse,

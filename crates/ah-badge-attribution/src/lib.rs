@@ -44,7 +44,9 @@ use ah_rest_api_contract::{
 use std::path::Path;
 
 pub use git::{CommitStats, GitError, Inventory};
-pub use identity::{RepoIdentity, canonicalize_remote, is_fingerprint, is_object_id};
+pub use identity::{
+    RepoIdentity, canonicalize_remote, is_fingerprint, is_object_id, patch_id_digest,
+};
 
 /// The blinded identities one repository's events carry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,6 +101,7 @@ pub fn commit_event(
         repo_fingerprint: fingerprints.repo.as_bytes().to_vec(),
         project_fingerprint: fingerprints.project.as_bytes().to_vec(),
         commit_sha: commit.sha.as_bytes().to_vec(),
+        patch_id_sha256: commit.patch_id_sha256.clone().unwrap_or_default().into_bytes(),
         parent_shas: commit.parents.iter().map(|p| p.as_bytes().to_vec()).collect(),
         authored_at: commit.authored_at.as_bytes().to_vec(),
         lines_added: commit.lines_added,

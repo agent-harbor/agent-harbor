@@ -18,16 +18,17 @@ none of them has to re-derive what needs attention or in which order. Every comm
 reads the order the server's [next-item selector](../Inbox-Prioritization.md#next-item-selector)
 computes; none computes its own.
 
-All commands accept `--server <NAME|URL>` and resolve and authenticate it as
+All commands accept `--hub <NAME>` and resolve and authenticate it as
 `ah session` does ([session.md](session.md#ah-session-list)). In Connected Servers
-Mode the local daemon federates the inbox across connected servers, and each item
-names its server.
+Mode the local daemon federates the inbox across connected hubs, and each item
+names its hub.
 
-> **Pending rename.** [Fleet-Observability.md](../Fleet-Observability.md)
-> FOBS-AREQ16 (operator decision, 2026-11-04) calls the central side a **hub** and
-> replaces `--server <NAME|URL>` with `--hub <NAME>` in every command. This page
-> keeps `--server` until that rename is made here;
-> [Fleet-Monitoring.md](../Fleet-Monitoring.md) (draft) already writes `--hub` for
+> **Renamed.** [Fleet-Observability.md](../Fleet-Observability.md) FOBS-AREQ16 (operator
+> decision, 2026-11-04) calls the central side a **hub** and replaces
+> `--server <NAME|URL>` with `--hub <NAME>` in every command; this page now uses
+> `--hub`. The code still implements `--server` and the `server` field of the item
+> object until the rename lands there.
+> [Fleet-Monitoring.md](../Fleet-Monitoring.md) (draft) writes `--hub` for
 > `ah agent monitor` and relies on the three commands taking the same option.
 
 ## ah inbox list
@@ -44,7 +45,7 @@ OPTIONS
   --status <STATUS>          Only items of sessions in that lifecycle status
   --kind <KIND>              Only items of this kind (repeatable)
   --json                     A JSON array of the item objects (shape below)
-  --server <NAME|URL>        Target server
+  --hub <NAME>                Target hub
 
   NOT IMPLEMENTED: `--executor <NAME|ID>` (only items of sessions running on
   that executor, globs on names, repeatable) and `--launched-by <ALIAS|ID>`
@@ -77,7 +78,7 @@ OPTIONS
   --executor <NAME|ID>       Only items of sessions running on that executor (globs on names; repeatable)
   --status <STATUS>          Only items of sessions in that lifecycle status
   --launched-by <ALIAS|ID>   Only items of sessions that session launched
-  --server <NAME|URL>        Target server
+  --hub <NAME>                Target hub
 ```
 
 `--executor`, `--status` and `--launched-by` mean the same here as on `ah session list`
@@ -148,7 +149,7 @@ OPTIONS
                              split mode (Agent-Activity-TUI-PRD.md, "Inbox and
                              progress in the status line")
   --json                     Print the item object
-  --server <NAME|URL>        Target server
+  --hub <NAME>                Target hub
 ```
 
 The cursor is server state, so the WebUI's buttons, the session TUI's status line and

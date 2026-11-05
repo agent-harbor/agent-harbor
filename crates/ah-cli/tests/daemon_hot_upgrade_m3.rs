@@ -413,7 +413,8 @@ fn spawn_daemon_with_fault(
         cmd.env("AH_DAEMON_UPGRADE_REBIND_DELAY_MS", "750");
         cmd.arg("--upgrade-from").arg(path);
     }
-    let log_stem = format!("daemon-{version}");
+    // A payload identity may name an executable path (`…|bin:/…`).
+    let log_stem = format!("daemon-{}", version.replace(['/', '|', ':'], "_"));
     cmd.stdout(std::fs::File::create(
         env.evidence_dir.join(format!("{log_stem}.stdout.log")),
     )?);
@@ -1980,5 +1981,192 @@ async fn e2e_public_activation_reaps_runner_references_whose_process_is_gone() -
     runner.request_stop()?;
     drop(runner);
     let _ = unsafe { libc::kill(successor.pid as libc::pid_t, libc::SIGTERM) };
+    Ok(())
+}
+
+/// `ah upgrade status` (`specs/Live-Upgrades.md` § Display) against a real
+/// daemon and real runners: the installed version is the governing store's
+/// current root, the daemon is `behind` because its identity names an
+/// executable outside that root, and each running session's runner build is
+/// the root its own live reference records, `current` or `runner behind`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn upgrade_status_reports_the_daemon_and_each_runner_against_the_installed_version()
+-> Result<()> {
+    let test_name =
+        "upgrade_status_reports_the_daemon_and_each_runner_against_the_installed_version";
+    let env = M3Env::new(test_name)?;
+    std::fs::write(env.evidence_dir.join("test-name.txt"), test_name)?;
+
+    // Two installed builds: the older one the daemon and one runner run, and
+    // the current one the store names for this daemon.
+    let old_root = env.root.join("build-old");
+    let new_root = env.root.join("build-new");
+    for root in [&old_root, &new_root] {
+        std::fs::create_dir_all(root.join("bin"))?;
+    }
+    let old_root = old_root.canonicalize()?;
+    let new_root = new_root.canonicalize()?;
+    let store = ActivationStore::open(&env.activation_store)?;
+    store.activate_immutable_package_root(
+        "package",
+        &new_root,
+        BTreeMap::from([(
+            ah_server::current_build::PID_FILE_METADATA_KEY.to_string(),
+            env.pid_file.display().to_string(),
+        )]),
+    )?;
+
+    // With no daemon running it says so and starts none (the namespace's
+    // commands may autostart one: `env.command()` leaves autospawn on).
+    let mut cmd = env.command();
+    cmd.args(["upgrade", "status"]).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let idle = cmd.output().await.context("running ah upgrade status with no daemon")?;
+    let idle_stdout = String::from_utf8_lossy(&idle.stdout).into_owned();
+    std::fs::write(
+        env.evidence_dir.join("upgrade-status-idle.stdout.log"),
+        &idle_stdout,
+    )?;
+    assert!(idle.status.success(), "{idle_stdout}");
+    assert_eq!(
+        idle_stdout,
+        format!("installed\t{}\ndaemon\tnot running\n", new_root.display())
+    );
+    assert!(!env.pid_file.exists(), "ah upgrade status started a daemon");
+
+    let daemon_identity = format!("old|bin:{}:1:2:3:4:5", old_root.join("bin/ah").display());
+    let daemon = spawn_daemon(&env, &daemon_identity, None, None, None)?;
+    let daemon_pid = wait_for_pid(&env, &daemon_identity, None).await?.pid;
+
+    let behind = spawn_runner_with_options(&env, "lu-status-behind", "old", None, Some(&old_root))?;
+    let current =
+        spawn_runner_with_options(&env, "lu-status-current", "new", None, Some(&new_root))?;
+    wait_for_events(&env, "lu-status-behind", 1).await?;
+    wait_for_events(&env, "lu-status-current", 1).await?;
+
+    let run_status = |args: &'static [&'static str], label: &'static str| {
+        let mut cmd = env.command();
+        cmd.arg("upgrade").args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let evidence_dir = env.evidence_dir.clone();
+        async move {
+            let output = cmd.output().await.context("running ah upgrade status")?;
+            std::fs::write(
+                evidence_dir.join(format!("{label}.stdout.log")),
+                &output.stdout,
+            )?;
+            std::fs::write(
+                evidence_dir.join(format!("{label}.stderr.log")),
+                &output.stderr,
+            )?;
+            anyhow::Ok(output)
+        }
+    };
+    // The daemon lists a session once its recorder has registered.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        let output = run_status(&["status", "--json"], "upgrade-status-json").await?;
+        let parsed: Option<Value> = serde_json::from_slice(&output.stdout).ok();
+        let listed = parsed
+            .as_ref()
+            .and_then(|value| value["sessions"].as_array())
+            .map_or(0, |sessions| sessions.len());
+        if output.status.success() && listed >= 2 {
+            break parsed.expect("parsed above");
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "ah upgrade status never listed both sessions (exit {:?}); stdout: {}; stderr: {}; evidence: {}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+                env.evidence_dir.display()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+
+    assert_eq!(status["installed"]["root"], json!(new_root), "{status:#}");
+    assert_eq!(status["daemon"]["pid"], json!(daemon_pid), "{status:#}");
+    assert_eq!(
+        status["daemon"]["executable"],
+        json!(old_root.join("bin/ah")),
+        "{status:#}"
+    );
+    assert_eq!(status["daemon"]["build"], json!("behind"), "{status:#}");
+    let session = |id: &str| {
+        status["sessions"]
+            .as_array()
+            .and_then(|sessions| sessions.iter().find(|session| session["session_id"] == json!(id)))
+            .cloned()
+            .unwrap_or_else(|| panic!("{id} is listed: {status:#}"))
+    };
+    let behind_row = session("lu-status-behind");
+    assert_eq!(
+        behind_row["runner"]["root"],
+        json!(old_root),
+        "{behind_row:#}"
+    );
+    assert_eq!(
+        behind_row["runner"]["pid"],
+        json!(behind.pid),
+        "{behind_row:#}"
+    );
+    assert_eq!(
+        behind_row["runner_build"],
+        json!("behind"),
+        "{behind_row:#}"
+    );
+    let current_row = session("lu-status-current");
+    assert_eq!(
+        current_row["runner"]["root"],
+        json!(new_root),
+        "{current_row:#}"
+    );
+    assert_eq!(
+        current_row["runner_build"],
+        json!("current"),
+        "{current_row:#}"
+    );
+
+    let text = run_status(&["status"], "upgrade-status").await?;
+    let stdout = String::from_utf8_lossy(&text.stdout).into_owned();
+    assert!(text.status.success(), "{stdout}");
+    let has_line = |prefix: &str, contains: &str, suffix: &str| {
+        stdout.lines().any(|line| {
+            line.starts_with(prefix) && line.contains(contains) && line.ends_with(suffix)
+        })
+    };
+    assert_eq!(
+        stdout.lines().next(),
+        Some(format!("installed\t{}", new_root.display()).as_str()),
+        "{stdout}"
+    );
+    assert!(
+        has_line("daemon\t", &daemon_pid.to_string(), "\tbehind"),
+        "{stdout}"
+    );
+    assert!(
+        has_line(
+            "lu-status-behind\t",
+            &old_root.display().to_string(),
+            "\trunner behind"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        has_line(
+            "lu-status-current\t",
+            &new_root.display().to_string(),
+            "\tcurrent"
+        ),
+        "{stdout}"
+    );
+
+    // Not asserting the runners' exits (issue
+    // 2026-11-05-hot-upgrade-m3-runners-do-not-exit-after-their-stop-file);
+    // the drop guards signal them and the daemon.
+    drop(behind);
+    drop(current);
+    daemon.stop().await;
     Ok(())
 }

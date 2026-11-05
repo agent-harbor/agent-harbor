@@ -395,6 +395,13 @@ interface AnswerPromptVars {
   operatorResponseLatency?: string;
   concurrentUserSessions?: number;
   elapsedSinceRequest: string;
+  /**
+   * The prompt-cache deadline that scheduled this evaluation
+   * (`--auto-answer-timing`), rendered as the Rust Manager renders it
+   * (`DeadlineEvaluation::render`). Omitted on the elapsed-time schedule, which
+   * is the only one this loop runs today.
+   */
+  cacheDeadline?: string;
   recommendation: string;
   specRoot: string;
   managerJournalDir?: string;
@@ -414,6 +421,10 @@ export function renderAnswerQuestionPrompt(template: string, vars: AnswerPromptV
     .replace('{{OPERATOR_RESPONSE_LATENCY}}', vars.operatorResponseLatency ?? '(not measured)')
     .replace('{{CONCURRENT_USER_SESSIONS}}', String(vars.concurrentUserSessions ?? 1))
     .replace('{{ELAPSED_SINCE_REQUEST}}', vars.elapsedSinceRequest)
+    .replace(
+      '{{CACHE_DEADLINE}}',
+      vars.cacheDeadline ?? '(none: this evaluation is on the elapsed-time schedule)',
+    )
     .replace('{{RECOMMENDATION}}', vars.recommendation || '(none)')
     .replace('{{SPEC_ROOT}}', vars.specRoot)
     .replace('{{MANAGER_JOURNAL_DIR}}', vars.managerJournalDir ?? '.ah/manager-journal')

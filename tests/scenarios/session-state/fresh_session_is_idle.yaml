@@ -1,0 +1,17 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+# Session-state scenario (specs/Scenario-Format.md § Session-state scenarios).
+name: fresh_session_is_idle
+agent: claude-code
+description: >-
+  A session at its prompt that has had no turn yet asks nothing of the
+  operator: it is idle, not an inbox item.
+steps:
+  - screen: idle_prompt
+    expect: { state: idle, needsInput: false }
+  - advance: 10m
+    expect: { state: idle, needsInput: false }
+  - hook: UserPromptSubmit
+    expect: { state: working, needsInput: false }
+  - hook: Stop
+    expect: { state: waiting_on_operator, needsInput: true, checkpoint: true }

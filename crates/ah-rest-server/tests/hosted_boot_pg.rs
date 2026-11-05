@@ -12170,8 +12170,23 @@ async fn hosted_byo_task_engines_run_on_the_orgs_executor_or_are_refused() {
             && !env("AH_SDK_BASE_URL").contains("127.0.0.1"),
         "the executor must reach the hosted API through the front door, not this host's loopback"
     );
-    // The delivered credential is a working, task-scoped SDK token.
+    // The delivered credential is a working, task-scoped SDK token, minted for
+    // this session's launch: its signed session claim names the placed
+    // manager-harness session (`specs/Task-Orchestration-SDK.md`, "The session
+    // claim"), so a deep-research ask the harness makes is attributed to it.
     let token = env("AH_SDK_TOKEN");
+    let claims = cell
+        .server()
+        .sdk_tokens
+        .validate(&token)
+        .expect("the delivered SDK token verifies");
+    assert_eq!(claims.task_id, task_id);
+    assert_eq!(claims.org_id.as_deref(), Some(cell.a.org_id.as_str()));
+    assert_eq!(
+        claims.session_id.as_deref(),
+        Some(session_id.as_str()),
+        "the placed manager harness's SDK token must claim its own session"
+    );
     let (status, budget) = cell
         .get(
             &format!("/api/v1/tasks/{task_id}/budget"),

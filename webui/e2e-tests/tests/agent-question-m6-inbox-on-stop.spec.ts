@@ -106,26 +106,26 @@ test.describe('AQA M6 — inbox-on-stop', () => {
     await page.waitForFunction(() => document.body.dataset['hydrated'] === 'true');
 
     // The bell counts the blocked (agent-stopped) session.
-    const indicator = page.getByTestId('input-required-indicator');
+    const indicator = page.locator('[data-testid="input-required-indicator"]:visible');
     await expect(indicator).toBeVisible();
-    await expect(page.getByTestId('input-required-trigger')).toContainText('1');
+    await expect(page.locator('[data-testid="input-required-trigger"]:visible')).toContainText('1');
 
     // Next opens the item on its own page; no modal exists any more.
     // The access gate may re-render the shell once after hydration, so the
     // first click is retried until it lands on the settled header.
     await expect(async () => {
-      await page.getByTestId('inbox-next').click();
+      await page.locator('[data-testid="inbox-next"]:visible').click();
       await expect(page).toHaveURL(new RegExp(`/tasks/${SESSION_ID}`), { timeout: 2000 });
     }).toPass();
-    await expect(page.getByTestId('input-required-modal')).toHaveCount(0);
-    const strip = page.getByTestId('inbox-item-strip');
+    await expect(page.locator('[data-testid="input-required-modal"]:visible')).toHaveCount(0);
+    const strip = page.locator('[data-testid="inbox-item-strip"]:visible');
     await expect(strip).toContainText('1 of 1');
 
     // A coding session opens on its native terminal (the WebUI terminal
     // bridge); the inline card is on the Activity tab.
     await page.getByRole('tab', { name: 'Activity' }).click();
     // Answer the single-choice question on its inline card.
-    const card = page.getByTestId('agent-question-card').first();
+    const card = page.locator('[data-testid="agent-question-card"]:visible').first();
     await expect(card).toContainText('Which database should the module use?');
     await card.getByRole('radio', { name: 'SQLite' }).click();
     await card.getByTestId('agent-question-submit').click();

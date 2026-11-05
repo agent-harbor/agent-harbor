@@ -21,6 +21,11 @@ import { DomainApprovalVM } from '~/viewmodel/domain-approval-vm';
 import type { DomainApproval, ResolveDomainApprovalRequest } from '@agent-harbor/rest-client';
 
 export interface UseDomainApprovalsOptions {
+  /**
+   * The REST client. Defaults to the app's; the task details page passes its
+   * services' client (WTA-AREQ4) so a story or a test can supply a fake.
+   */
+  api?: typeof apiClient;
   /** The session whose broker pending-approval stream we surface. */
   sessionId: Accessor<string | undefined>;
   /**
@@ -65,12 +70,13 @@ export interface UseDomainApprovalsResult {
 const DEFAULT_POLL_MS = 2_000;
 
 export function useDomainApprovals(opts: UseDomainApprovalsOptions): UseDomainApprovalsResult {
+  const api = opts.api ?? apiClient;
   const pollMs = opts.pollMs ?? DEFAULT_POLL_MS;
 
   const fetcher =
     opts.fetcher ??
     (async (sessionId: string): Promise<DomainApproval[]> => {
-      const resp = await apiClient.listDomainApprovals(sessionId);
+      const resp = await api.listDomainApprovals(sessionId);
       return resp.items;
     });
 
@@ -81,7 +87,7 @@ export function useDomainApprovals(opts: UseDomainApprovalsOptions): UseDomainAp
       requestId: number,
       request: ResolveDomainApprovalRequest,
     ): Promise<boolean> => {
-      const resp = await apiClient.resolveDomainApproval(sessionId, requestId, request);
+      const resp = await api.resolveDomainApproval(sessionId, requestId, request);
       return resp.resolved;
     });
 

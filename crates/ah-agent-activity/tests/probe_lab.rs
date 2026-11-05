@@ -7,9 +7,10 @@
 
 use ah_agent_activity::{ProbeObservation, ProbeOutcome, declaration_for, evaluate};
 
-/// The observation the lab wrote through `ah claude` on 2026-11-04 (every
-/// check measured, none assumed).
-const LAB_OBSERVATION: &str = r#"{"version_answers": true, "turn_end_fired": true, "tool_is_relay_child": true, "sub_agent_reported": null, "background_seen": true, "watcher_seen": true, "quit_exits": true, "resume_restores_history": true}"#;
+/// The observation the lab wrote through `ah claude` on 2026-11-04, with the
+/// sub-agent check measured on 2026-11-05 by `probe-subagent.sh` (a SubagentStop
+/// after the Agent call's PreToolUse, on 2.1.312). Every check measured, none assumed.
+const LAB_OBSERVATION: &str = r#"{"version_answers": true, "turn_end_fired": true, "tool_is_relay_child": true, "sub_agent_reported": true, "background_seen": true, "watcher_seen": true, "quit_exits": true, "resume_restores_history": true}"#;
 
 #[test]
 fn lab_observation_evaluates_tested_for_claude_2_1_312() {

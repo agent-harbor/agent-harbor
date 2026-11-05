@@ -196,6 +196,39 @@ describe('M7: Session Card Component Tests', () => {
       expect(badge.textContent).toContain('exec-a');
     });
 
+    it('titles a direct session by its agent and host, and shows the host', () => {
+      // A session another machine registered with the hub (`ai --ah-lite`):
+      // the hub learns its agent, host, times and status, never its prompt.
+      const session = createSession({
+        id: 'direct-1',
+        prompt: '',
+        vcs: {} as Session['vcs'],
+        agent: { type: 'Claude', version: '2.1.312' },
+        workspace: { snapshotProvider: '', mountPath: '', host: 'nixos-ci-bare-002' },
+      });
+      setupMocks({ sessions: [session] });
+
+      render(() => <SessionCard session={session} />);
+
+      expect(screen.getByTestId('task-title-link').textContent).toBe('Claude on nixos-ci-bare-002');
+      expect(screen.getByTestId('session-host').textContent).toContain('nixos-ci-bare-002');
+    });
+
+    it("titles a direct session by the operator's description when it has one", () => {
+      const session = createSession({
+        id: 'direct-2',
+        prompt: '',
+        description: 'fleet upgrade',
+        agent: { type: 'Claude', version: '2.1.312' },
+        workspace: { snapshotProvider: '', mountPath: '', host: 'm4' },
+      });
+      setupMocks({ sessions: [session] });
+
+      render(() => <SessionCard session={session} />);
+
+      expect(screen.getByTestId('task-title-link').textContent).toBe('fleet upgrade');
+    });
+
     it('shows no origin badge for a session of this machine', () => {
       const session = createSession();
       setupMocks({ sessions: [session] });
@@ -303,8 +336,8 @@ describe('M7: Session Card Component Tests', () => {
 
       const card = screen.getByTestId('task-card');
 
-      // Should show activity rows container for running sessions (space-y-1.5 in dark theme)
-      const activityContainer = card.querySelector('.space-y-1\\.5');
+      // Should show the activity rows container for running sessions
+      const activityContainer = card.querySelector('[data-testid="session-activity-rows"]');
       expect(activityContainer).toBeTruthy();
     });
 
@@ -319,7 +352,7 @@ describe('M7: Session Card Component Tests', () => {
       render(() => <SessionCard session={session} />);
 
       const card = screen.getByTestId('task-card');
-      const activityContainer = card.querySelector('.space-y-1\\.5');
+      const activityContainer = card.querySelector('[data-testid="session-activity-rows"]');
       expect(activityContainer).toBeTruthy();
 
       // useSessionLiveActivity returns 3 lines (left-padded with ''), and the view renders
@@ -353,7 +386,7 @@ describe('M7: Session Card Component Tests', () => {
         render(() => <SessionCard session={session} />);
 
         const card = screen.getByTestId('task-card');
-        const activityContainer = card.querySelector('.space-y-1\\.5');
+        const activityContainer = card.querySelector('[data-testid="session-activity-rows"]');
         expect(activityContainer).toBeTruthy();
 
         const rows = card.querySelectorAll('[data-testid="session-activity-row"]');
@@ -420,7 +453,7 @@ describe('M7: Session Card Component Tests', () => {
         render(() => <SessionCard session={session} />);
 
         const card = screen.getByTestId('task-card');
-        const container = card.querySelector('.space-y-1\\.5');
+        const container = card.querySelector('[data-testid="session-activity-rows"]');
         expect(container).toBeTruthy();
 
         // Sort so the comparison is over the SET of classes, not their authoring order.
@@ -478,53 +511,29 @@ describe('M7: Session Card Component Tests', () => {
     });
 
     it('test_session_card_layout_classes_per_status', () => {
-      // Verifies the card root's layout classes for each status: the shared shell
-      // (rounded-xl, border, bg-surface-card) is identical for active and completed
-      // cards, and the padding differs by design — active cards use the full layout's
-      // p-4, completed cards the compact layout's p-3.
+      // Verifies the card root's layout classes for each status: the shared shell of
+      // the TaskCard look (rounded-lg, border, the same padding) is identical for
+      // active and completed cards. The card's height differs only because an active
+      // card has activity rows and a completed one does not, which the three-rows
+      // tests pin; its padding does not change with the status.
       //
-      // NOTE: this test does NOT measure height. It was previously named
-      // test_session_card_fixed_height_never_changes, which its assertions never
-      // supported: it compares two DIFFERENT cards across two renders and asserts they
-      // have DIFFERENT padding. The height-invariance property that name claimed is
-      // guarded by test_session_card_activity_row_classes_invariant and
-      // test_session_card_active_always_three_rows instead.
+      // NOTE: this test does NOT measure height. The height-invariance of the
+      // activity rows is guarded by test_session_card_activity_row_classes_invariant
+      // and test_session_card_active_always_three_rows.
       const activeSession = createSession({ status: 'running', recent_events: [] });
       const completedSession = createSession({ status: 'completed', id: 'session-2' });
 
       setupMocks({ sessions: [activeSession] });
       render(() => <SessionCard session={activeSession} />);
-
-      // Get active card from screen
       const activeCard = screen.getByTestId('task-card');
-      expect(activeCard).toBeTruthy();
-
-      // Check active card has core dark theme layout classes
-      expect(activeCard.classList.contains('rounded-xl')).toBe(true);
-      expect(activeCard.classList.contains('border')).toBe(true);
-      expect(activeCard.classList.contains('bg-surface-card')).toBe(true);
-      expect(activeCard.classList.contains('p-4')).toBe(true);
-
+      const shell = ['rounded-lg', 'border', 'px-4', 'py-3'];
+      for (const name of shell) expect(activeCard.classList.contains(name), name).toBe(true);
       cleanup();
 
-      // Render completed session
       setupMocks({ sessions: [completedSession] });
       render(() => <SessionCard session={completedSession} />);
-
       const completedCard = screen.getByTestId('task-card');
-      expect(completedCard).toBeTruthy();
-
-      // Same shared shell (rounded-xl, border, bg-surface-card); compact padding p-3
-      // instead of the active card's p-4.
-      expect(completedCard.classList.contains('rounded-xl')).toBe(true);
-      expect(completedCard.classList.contains('border')).toBe(true);
-      expect(completedCard.classList.contains('bg-surface-card')).toBe(true);
-      expect(completedCard.classList.contains('p-3')).toBe(true);
-
-      // The two paddings are mutually exclusive: an active card is never compact and a
-      // completed card never carries the full layout's padding.
-      expect(activeCard.classList.contains('p-3')).toBe(false);
-      expect(completedCard.classList.contains('p-4')).toBe(false);
+      for (const name of shell) expect(completedCard.classList.contains(name), name).toBe(true);
     });
   });
 
@@ -545,7 +554,7 @@ describe('M7: Session Card Component Tests', () => {
     });
 
     it('test_session_card_status_icon_active', () => {
-      // Verifies active/running status shows a pulsing indicator dot (dark theme)
+      // Verifies active/running status shows a pulsing indicator dot (the TaskCard look)
       const session = createSession({ status: 'running' });
       setupMocks({ sessions: [session] });
 
@@ -557,7 +566,7 @@ describe('M7: Session Card Component Tests', () => {
       const statusIndicator = card.querySelector('[aria-label*="Status"]');
       expect(statusIndicator).toBeTruthy();
       expect(statusIndicator!.classList.contains('animate-pulse')).toBe(true);
-      expect(statusIndicator!.classList.contains('bg-orange-500')).toBe(true);
+      expect(statusIndicator!.classList.contains('bg-emerald-400')).toBe(true);
     });
 
     it('test_session_card_status_icon_paused', () => {
@@ -615,13 +624,16 @@ describe('M7: Session Card Component Tests', () => {
       render(() => <SessionCard session={session} />);
 
       const card = screen.getByTestId('task-card');
-      // Semantic token: text-muted for the metadata container
-      const metadataLine = card.querySelector('.text-xs.text-muted');
+      // The TaskCard look: the status pill and the agent on one line, the repository,
+      // the branch and the time on the next (WebUI-PRD.md, "Active Task Card Layout").
+      const statusLine = card.querySelector('[data-testid="session-card-status-line"]');
+      expect(statusLine).toBeTruthy();
+      expect(statusLine!.textContent).toContain('claude-opus-4-5');
+      const metadataLine = card.querySelector('[data-testid="session-card-meta"]');
 
       expect(metadataLine).toBeTruthy();
       expect(metadataLine!.textContent).toContain('my-repo');
       expect(metadataLine!.textContent).toContain('feature-branch');
-      expect(metadataLine!.textContent).toContain('claude-opus-4-5');
       // Should contain formatted date/time
       expect(metadataLine!.textContent).toMatch(/\d{2}\/\d{2}\/\d{4}/);
     });

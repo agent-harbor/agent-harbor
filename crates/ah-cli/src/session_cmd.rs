@@ -3128,18 +3128,33 @@ async fn handle_session_view_usual(config: &Config, args: SessionViewArgs) -> Re
     // frames, so the local `all_snapshots()` is empty). Best-effort: a session
     // whose recording is not held by the server (M15 delegation) 404s here and
     // the viewer degrades to the (empty) local moment source without failing.
-    let recording_moment_index = match client.get_recording_moments(&args.session_id).await {
-        Ok(index) => {
-            tracing::debug!(
-                moments = index.moments.len(),
-                "session view(M14): sourced follower moment index from RPC"
-            );
-            Some(index)
-        }
-        Err(e) => {
-            tracing::debug!(error = %e, "session view(M14): no follower moment index (leader / not-held recording); scrubbing uses local moments");
-            None
-        }
+    //
+    // Fetched beside the terminal, not before it: the server builds the
+    // index from the whole recording, which for a long session took seconds
+    // (2026-11-05), and the viewer showed only its footer until it returned.
+    // The index reaches the running viewer as a `FollowerUpdate`.
+    let (updates_tx, updates_rx) =
+        crossbeam_channel::unbounded::<ah_tui::follower_updates::FollowerUpdate>();
+    let moment_index_fetch = {
+        let client = Arc::clone(&client);
+        let session_id = args.session_id.clone();
+        let updates_tx = updates_tx.clone();
+        tokio::spawn(async move {
+            match client.get_recording_moments(&session_id).await {
+                Ok(index) => {
+                    tracing::debug!(
+                        moments = index.moments.len(),
+                        "session view(M14): sourced follower moment index from RPC"
+                    );
+                    let _ = updates_tx.send(ah_tui::follower_updates::FollowerUpdate::MomentIndex(
+                        Box::new(index),
+                    ));
+                }
+                Err(e) => {
+                    tracing::debug!(error = %e, "session view(M14): no follower moment index (leader / not-held recording); scrubbing uses local moments");
+                }
+            }
+        })
     };
     // The seek RPC seam backs pre-backlog scrubbing (Session-Sharing M14). The
     // follower's buffered-window floor (`earliest_buffered_byte`) is no longer
@@ -3176,6 +3191,7 @@ async fn handle_session_view_usual(config: &Config, args: SessionViewArgs) -> Re
     // Self-Hosted-Fleet M5: the terminal WebSocket presents the same credential
     // (stored session or catalog API key) as the REST target.
     let terminal_client = Some(target.rest_client().clone());
+    let follower_updates_tx = updates_tx;
     // The follower reports whether it reached the session BEFORE the viewer
     // starts. Otherwise a failure was only a log line and the viewer opened
     // over a terminal that would never receive a byte — indistinguishable from
@@ -3222,9 +3238,12 @@ async fn handle_session_view_usual(config: &Config, args: SessionViewArgs) -> Re
                     transport,
                     prediction_mode,
                     prediction_threshold,
-                    pty_tx,
-                    keystroke_rx,
-                    backlog_floor_tx,
+                    SessionViewChannels {
+                        pty_tx,
+                        keystroke_rx,
+                        backlog_floor_tx,
+                        updates_tx: Some(follower_updates_tx),
+                    },
                 )
                 .await
                 {
@@ -3271,15 +3290,18 @@ async fn handle_session_view_usual(config: &Config, args: SessionViewArgs) -> Re
         args.session_id.clone(),
         pty_rx,
         keystroke_tx,
-        recording_moment_index,
+        // Arrives later, as a `FollowerUpdate` (`moment_index_fetch`).
+        None,
         recording_seek_rpc,
         backlog_floor_rx,
     );
     deps.agent_display_name = agent_display_name;
     deps.live_session_event_rx = Some(event_rx);
+    deps.follower_updates_rx = Some(updates_rx);
     let result = ah_tui::agent_session_loop::run_session_viewer(deps).await;
     // The event stream follows a live session indefinitely; the viewer is gone.
     event_feed.abort();
+    moment_index_fetch.abort();
     // The follower thread exits when its stdio pipes close (viewer dropped) or the
     // remote session ends; join best-effort so we don't leak it.
     join_bridge(bridge).await;
@@ -3371,9 +3393,12 @@ pub async fn run_session_view_follower(
         transport,
         prediction_mode,
         prediction_threshold,
-        pty_tx,
-        keystroke_rx,
-        backlog_floor_tx,
+        SessionViewChannels {
+            pty_tx,
+            keystroke_rx,
+            backlog_floor_tx,
+            updates_tx: None,
+        },
     )
     .await
 }
@@ -3516,7 +3541,14 @@ pub async fn resolve_session_view_stream_authorized(
         server: server.clone(),
         session_id: session_id.to_string(),
         read_only: false,
-        backlog: None,
+        // The viewer draws into a terminal model of its own, so it is painted
+        // from a screen snapshot: the agent's grid, then one frame that draws
+        // the current screen, cursor and modes. The binary framing's default,
+        // the retained frames, starts mid-stream — a byte tail that assumes a
+        // screen it never drew, which scrambled the view (2026-11-05), and
+        // nothing at all for a session that has been quiet since the server
+        // restarted.
+        backlog: Some("screen".to_string()),
         cols,
         rows,
         client: terminal_client,
@@ -3540,25 +3572,57 @@ pub async fn resolve_session_view_stream_authorized(
     ))
 }
 
+/// The viewer's ends of an in-process follower's channels
+/// ([`follow_session_view_stream`]).
+pub struct SessionViewChannels {
+    /// The follower's output, one chunk per write.
+    pub pty_tx: crossbeam_channel::Sender<Vec<u8>>,
+    /// Keys typed in the viewer, forwarded to the session.
+    pub keystroke_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    /// The recorder-advertised backlog floor (Session-Sharing M14).
+    pub backlog_floor_tx: crossbeam_channel::Sender<u64>,
+    /// The agent's terminal sizes, in order with the output; `None` for a
+    /// caller that keeps a grid of its own size.
+    pub updates_tx: Option<crossbeam_channel::Sender<ah_tui::follower_updates::FollowerUpdate>>,
+}
+
 /// Drive the in-process follower over `stream`, bridging its PTY output onto
 /// `pty_tx` and its keystroke input from `keystroke_rx`.
+///
+/// Each write of the follower's output is one chunk on `pty_tx`, and each
+/// size the agent's terminal takes is reported on `updates_tx` with the
+/// number of chunks sent before it
+/// ([`ah_tui::follower_updates::AgentGridResize`]), so the viewer sizes its
+/// grid at that exact place in the output. `updates_tx` is `None` for callers
+/// that keep a grid of their own size.
 pub async fn follow_session_view_stream(
     stream: ah_core::task_manager_ipc::BoxedIpcStream,
     transport: crate::show_execution::PredictionTransport,
     prediction_mode: crate::show_execution::PredictionMode,
     prediction_threshold: std::time::Duration,
-    pty_tx: crossbeam_channel::Sender<Vec<u8>>,
-    mut keystroke_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
-    backlog_floor_tx: crossbeam_channel::Sender<u64>,
+    channels: SessionViewChannels,
 ) -> Result<()> {
-    use crate::show_execution::{FollowerOptions, FollowerStdio, run_follower_with_options};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let SessionViewChannels {
+        pty_tx,
+        mut keystroke_rx,
+        backlog_floor_tx,
+        updates_tx,
+    } = channels;
+    use crate::show_execution::{
+        FollowerOptions, FollowerStdio, ResizeSink, run_follower_with_options,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::io::AsyncWriteExt;
 
-    // Two in-memory pipes stand in for process stdio: the follower reads its
-    // "stdin" from `follower_stdin` (fed by keystrokes) and writes its "stdout"
-    // to `follower_stdout` (drained onto `pty_tx`).
+    // The follower reads its "stdin" from an in-memory pipe fed by keystrokes,
+    // and writes its "stdout" straight onto `pty_tx`, counting the chunks.
     let (follower_stdin, mut stdin_writer) = tokio::io::duplex(8192);
-    let (follower_stdout, mut stdout_reader) = tokio::io::duplex(64 * 1024);
+    let chunks_sent = Arc::new(AtomicU64::new(0));
+    let follower_stdout = ChunkChannelWriter {
+        tx: pty_tx,
+        sent: Arc::clone(&chunks_sent),
+    };
 
     // Keystroke pump: crossbeam-free tokio mpsc → follower stdin.
     let keystroke_pump = tokio::spawn(async move {
@@ -3570,20 +3634,19 @@ pub async fn follow_session_view_stream(
         }
     });
 
-    // PTY pump: follower stdout → crossbeam channel the TUI selects on.
-    let pty_pump = tokio::spawn(async move {
-        let mut buf = vec![0u8; 8192];
-        loop {
-            match stdout_reader.read(&mut buf).await {
-                Ok(0) => break,
-                Ok(n) => {
-                    if pty_tx.send(buf[..n].to_vec()).is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
+    // The follower reports a size after it wrote the output before it, so
+    // `chunks_sent` is where in the output the size applies.
+    let resize_sink = updates_tx.map(|updates| {
+        ResizeSink::new(move |cols, rows| {
+            let resize = ah_tui::follower_updates::AgentGridResize {
+                cols,
+                rows,
+                before_chunk: chunks_sent.load(Ordering::SeqCst),
+            };
+            let _ = updates.send(ah_tui::follower_updates::FollowerUpdate::AgentGridResize(
+                resize,
+            ));
+        })
     });
 
     let stdio = FollowerStdio {
@@ -3598,13 +3661,56 @@ pub async fn follow_session_view_stream(
             prediction_transport: transport,
             prediction_threshold,
             backlog_floor_tx: Some(backlog_floor_tx),
+            resize_sink,
             ..FollowerOptions::default()
         },
     )
     .await;
     keystroke_pump.abort();
-    pty_pump.abort();
     result
+}
+
+/// The in-process follower's stdout: each write is sent whole as one chunk
+/// on the viewer's PTY channel, and counted. A viewer that is gone (the
+/// channel closed) is a broken pipe, which ends the follower's output.
+struct ChunkChannelWriter {
+    tx: crossbeam_channel::Sender<Vec<u8>>,
+    sent: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl tokio::io::AsyncWrite for ChunkChannelWriter {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if buf.is_empty() {
+            return std::task::Poll::Ready(Ok(0));
+        }
+        match self.tx.send(buf.to_vec()) {
+            Ok(()) => {
+                self.sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::task::Poll::Ready(Ok(buf.len()))
+            }
+            Err(_) => {
+                std::task::Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)))
+            }
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
 }
 
 /// Discover the recorder session socket for `session_id` under the runtime
@@ -5803,7 +5909,7 @@ mod watch_server_slot_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     //! Unit tests for the human-readable session formatters.
     //!
     //! These tests pin the bug fix for Issue B (`ah session show / logs /
@@ -6325,7 +6431,7 @@ mod tests {
         );
     }
 
-    fn sample_session() -> Session {
+    pub(crate) fn sample_session() -> Session {
         Session {
             id: "demo-repo/feature".to_string(),
             org_id: Some("tenant-alpha".to_string()),

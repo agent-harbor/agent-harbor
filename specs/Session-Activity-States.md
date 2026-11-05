@@ -1,0 +1,452 @@
+# Session Activity States
+
+> **Status:** ☐ Proposed, 2026-11-05 (operator request R15). Serves
+> [NI-AREQ1 and NI-AREQ2](WebUI-PRD.md#needs-input-authoritative-requirements)
+> and the safe checkpoint of
+> [LU-AREQ8](Live-Upgrades.md#lu-areq8-a-safe-checkpoint-is-the-end-of-a-turn).
+> Open decisions: [NI-OD1 to NI-OD4](#open-decisions). Plan:
+> [`milestones/2026-11-05-Needs-Input-Classifier.milestones.org`](../milestones/2026-11-05-Needs-Input-Classifier.milestones.org).
+
+## Overview
+
+Agent Harbor tells the operator which sessions need them: the "Needs your
+input" card state, the Input-Required inbox and its Prev / Next buttons
+([Inbox-Prioritization.md](Inbox-Prioritization.md)), `ah session list`, the
+notification channel and the Manager's decisions all read one fact,
+`awaiting_input`. Until this document, that fact was set by the agent's
+turn-end signal alone. Claude Code's `Stop` hook fires at **every** end of
+the main agent's turn, also while background sub-agents ("Waiting for N
+background agents to finish"), background shells or Monitors run, whose
+completion resumes the agent without the operator. Such a session was
+listed as needing input although it was working.
+
+Live Upgrades has the same question in another form: its safe checkpoint
+is a turn end "with no sub-agents running and no pending tool executions"
+(LU-AREQ8), computed from the activity record of
+[Live-Upgrades.md § The activity model](Live-Upgrades.md#the-activity-model).
+
+This document defines the **session activity state** that both read, the
+signals that feed it for each agent, how it travels from the recorder to the
+REST server (the hub) and the inbox, and the scenario files that prove it.
+
+## States
+
+A session is in exactly one state at a time. The first row that holds wins.
+
+| State                   | Holds when                                                                                                                                                     | Needs input |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
+| `ended`                 | the agent process has exited (a final session status is applied by the REST server, which keeps the status beside the state)                                   | no          |
+| `waiting_on_operator`   | (a) a question, permission prompt, menu or login request is open, **whatever else runs**; or (b) the turn has ended and the record holds no self-resuming work | **yes**     |
+| `waiting_on_background` | the turn has ended and self-resuming work runs: sub-agents, tool executions, background commands, watchers, pending schedules                                  | no          |
+| `working`               | a turn is running                                                                                                                                              | no          |
+| `idle`                  | the agent sits at its prompt and no turn has run since it started: a session launched without a task, or not yet given one                                     | no          |
+
+**Self-resuming work** is work whose completion, event or deadline starts a
+new turn of the agent by itself. It is read from the activity record:
+
+```text
+self_resuming = sub_agents ∪ tool_executions ∪ background ∪ watchers ∪ schedules_pending ∪ queued_input
+needs_input   ⇔ state = waiting_on_operator
+checkpoint    ⇔ turn = ended ∧ sub_agents = ∅ ∧ tool_executions = ∅ ∧ ui = idle prompt   (LU-AREQ8)
+```
+
+The two predicates read the **same record**, kept by the same tracker in the
+runner; they differ only in which classes they count, and how they read a
+class no signal observes:
+
+| Class                             | Blocks `needs_input`                      | Blocks `checkpoint`                    |
+| --------------------------------- | ----------------------------------------- | -------------------------------------- |
+| `sub_agents`, `tool_executions`   | yes                                       | yes                                    |
+| `background`                      | yes                                       | no (captured and re-armed, LU-AREQ9)   |
+| `watchers`                        | yes ([NI-OD1](#ni-od1-monitors))          | no (LU-AREQ8)                          |
+| `schedules` (pending)             | yes ([NI-OD2](#ni-od2-scheduled-wakeups)) | no                                     |
+| `queued_input` (T9)               | yes                                       | no                                     |
+| a class this agent cannot observe | **no**: read as empty                     | **yes**: read as not empty (OD-19 (c)) |
+
+The asymmetry on unobservable classes is deliberate. A wrong `checkpoint`
+restarts an agent mid-work, so it errs toward waiting. A wrong
+`waiting_on_background` hides a session from the operator for as long as it
+lasts, so `needs_input` errs toward showing it: for an agent that reports no
+sub-agents (Codex today), "needs input" stays what its turn-end signal says.
+The state still carries which classes were unobservable, so a surface can
+say "may still be working".
+
+### Why "idle" is separate
+
+A session that has never had a turn (launched with no prompt, or resumed
+and not yet prompted) asks nothing of the operator. It is `idle`, not
+`waiting_on_operator`, so it does not become an inbox item by being opened.
+A session resumed after a restart keeps the state it had before the restart:
+the restart capture (LU-AREQ9) carries it.
+
+## Signals
+
+Each state change is driven by a signal the runner (the session's recorder)
+already receives or can read. The generic ones are those of
+[Live-Upgrades.md § Generic signals](Live-Upgrades.md#generic-signals); this
+section adds what each agent reports about sub-agents and background work.
+
+### Claude Code
+
+Measured on Claude Code 2.1.312, the version this fleet runs, from the
+transcripts of 185 sessions on one host (§ Evidence).
+
+| Signal                                                                                                          | Feeds                                                                       |
+| --------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
+| `UserPromptSubmit` hook                                                                                         | `turn = running`                                                            |
+| `Stop` hook                                                                                                     | `turn = ended`                                                              |
+| the AskUserQuestion / permission screen (native question pipe)                                                  | `ui = question` (`waiting_on_operator`)                                     |
+| the main transcript `<native id>.jsonl` and every sub-agent transcript `<native id>/subagents/agent-<id>.jsonl` | `sub_agents`, `background`, `watchers`, `schedules` (the task ledger below) |
+| a user entry's `origin.kind` (`human`, `task-notification`, `peer`, `coordinator`, `auto-continuation`)         | that a turn started, and who started it (§ Turn starts)                     |
+| the agent process exiting                                                                                       | every task of that process ends (rule T6)                                   |
+
+`SubagentStop` fires when a sub-agent finishes, but no hook announces that
+a background task or Monitor started or ended, and none carries the task's
+id, so the hooks alone cannot keep the ledger. The transcript can.
+
+#### The task ledger (rules)
+
+The runner follows the session's transcript files (the native session-file
+watcher of [Unified-Capture-Path.md](Unified-Capture-Path.md) already tails
+the main one) and keeps one ledger of tasks, keyed by task id:
+
+- **T1. Sub-agent start.** A `tool_result` whose `toolUseResult` has
+  `status: "async_launched"` starts sub-agent `agentId`. A `SendMessage`
+  result with `resumedAgentId` or `revivedAgentId` starts that sub-agent
+  again: a finished sub-agent that is messaged runs again and notifies
+  again (39% of the corpus's async sub-agents notified `completed` two to
+  seven times). A foreground sub-agent (no `async_launched`) is a tool
+  execution of the parent until its `tool_result`. Every main-transcript
+  `tool_use` is a tool execution until its `tool_result`.
+- **T2. Background command and watcher start.** A `toolUseResult` with
+  `backgroundTaskId` starts a background command; the result of a `Monitor`
+  tool call (`taskId`, `timeoutMs`, `persistent`) starts a watcher. An
+  auto-backgrounded command (the 2-minute limit) has the same shape.
+- **T3. Schedule.** The result of `ScheduleWakeup` (`scheduledFor`, epoch
+  ms) is pending until it fires (a `system` line of subtype
+  `scheduled_task_fire`, which takes the oldest pending wakeup) or until
+  that time. A `ScheduleWakeup` result with `stopped: true` (and
+  `cancelledWakeups`) ends the wakeup loop and cancels every pending
+  wakeup. Crons are not tracked: no `CronCreate` result has been measured,
+  so a session's crons read as none, which errs toward showing it.
+- **T4. Ends.** A `<task-notification>` with `<task-id>` and a `<status>`
+  (`completed`, `failed`, `killed`, `stopped`) ends that task. It appears as
+  a `queue-operation` `enqueue` in the main transcript, and as an
+  `attachment` of type `queued_command` in the transcript of the sub-agent
+  that started the task. A notification without `<status>` (a Monitor
+  event) ends nothing. A `TaskStop` / `KillShell` call ends its task.
+- **T5. Nesting.** Sub-agent transcripts are read like the main one, so
+  tasks a sub-agent starts, including its own sub-agents, enter the same
+  ledger. They do **not** end with the sub-agent that started them: on this
+  corpus such tasks notify the main agent after their parent finished, and
+  ending them with it lowered precision (§ Evidence, rule R3 rejected).
+- **T6. Process end.** Claude Code's background tasks and Monitors do not
+  survive its process (verified in Live-Upgrades.md § Per-agent
+  declarations), so when the agent process exits every task in the ledger
+  ends.
+- **T7. Deadlines.** A non-persistent Monitor ends at its start plus
+  `timeoutMs` at the latest; it then sends a single notice and stops.
+- **T8. Unobservable ends.** A background command whose end no rule above
+  observes can stay in the ledger after it has ended (on this corpus,
+  mostly commands started by sub-agents that never sent a notification).
+  The ledger presumes it ended after the bound of
+  [NI-OD3](#ni-od3-a-bound-on-unobservable-background-work), counted from
+  the launch line's own timestamp. The relay keepers (Live-Upgrades.md
+  § Generic signals) see the same commands under a process id, not the
+  task id, so a keeper's exit cannot end a task until NI-M3 links the two
+  (by the command line and its output file); until then the recorder
+  counts a Claude Code command once, from the ledger, and does not add the
+  keeper's copy.
+- **T9. The queue.** Claude Code records its input queue in the main
+  transcript: an `enqueue` (a task notification, a Monitor event, a prompt
+  typed while the agent works) is queued input, which starts a turn by
+  itself, so a session whose last task has notified is still
+  `waiting_on_background` until the agent takes the notification. A
+  `remove` (`delivered_to_agent`, `absorbed_mid_turn`) takes the item whose
+  `content` it carries (more than half of the corpus's removes were not
+  of the oldest item); a `dequeue` carries no content and directly follows
+  the `enqueue` it takes (97% of the corpus's dequeues), so it takes the
+  newest. Either one starts the turn, if one is not running. An agent that
+  ends a turn with input queued starts the next turn at once, so an item
+  still queued 60 s after a `Stop` was taken without a record naming it, and
+  counts as taken: a lost record cannot hide a session.
+
+#### Turn starts
+
+Besides the `UserPromptSubmit` hook, the transcript shows a turn starting
+or continuing; this matters because `UserPromptSubmit` does not fire for
+every turn, and a `Stop` hook's feedback continues a turn after its `Stop`:
+
+- a main-transcript `user` line with an `origin` (`human`,
+  `task-notification`, and the meta lines of `peer`, `coordinator` and
+  `auto-continuation`), a plain prompt that is not meta, and the meta line
+  `Stop hook feedback: …`;
+- a `dequeue` or `remove` of the queue (T9), and a `scheduled_task_fire`;
+- the agent's own output (any main-transcript `assistant` line).
+
+Not turn starts: Claude Code's records of local commands (`<command-name>`,
+`<local-command-stdout>`, `<local-command-caveat>` and their kin, written
+for `/exit`, `/model`, `/rate-limit-options`), a compaction's summary
+(`isCompactSummary`, `isVisibleInTranscriptOnly`), and other meta lines.
+
+Turn ends without a `Stop`: an interrupt (`[Request interrupted by user`,
+as a prompt or inside a pending tool call's result) ends the turn and its
+pending tool executions, and a `<synthetic>` assistant message (an API
+error such as a rate limit, `isApiErrorMessage`) ends the turn.
+
+Every time is the line's own `timestamp`, never the time the runner read
+it, so a transcript read again after a restart gives the same deadlines.
+Evidence starts a turn only when it is newer than the last turn end, and
+every turn end carries its own time (`ParkedAt`): the `Stop` hook's
+arrival, or the time of the line that ended the turn. The runner reads the
+transcripts after the hook, and the turn's own last lines, written before
+the `Stop`, must not undo it.
+
+### Other agents
+
+| Agent       | Turn end                                                | Sub-agents and background work                                                 | Classes observed |
+| ----------- | ------------------------------------------------------- | ------------------------------------------------------------------------------ | ---------------- |
+| Codex       | `notify` `agent-turn-complete`, rollout `task_complete` | none reported; background terminals live in the app-server daemon (assumption) | tool executions  |
+| Grok        | `Stop` / `StopFailure` / `StopCancelled` hooks          | none                                                                           | tool executions  |
+| OpenCode    | root `session.status` idle (AH plugin)                  | child sessions in the plugin's events (assumption, unmeasured)                 | tool executions  |
+| AntiGravity | `Stop` hook                                             | none                                                                           | none             |
+| Amp         | none                                                    | none                                                                           | none             |
+
+For these agents `needs_input` keeps today's meaning (the turn-end signal),
+because every self-resuming class is unobservable and reads as empty. Each
+agent's `## Live-upgrade declaration` names the signals; a declaration that
+gains a sub-agent report moves that agent onto the full rule.
+
+## Where the state is computed and how it travels
+
+**Serves:** NI-AREQ1, LU-AREQ8.
+
+- **The runner decides.** The recorder that owns the agent's PTY holds the
+  session's `ActivityTracker` (`crates/ah-agent-activity`), feeds it the hook
+  events, the task ledger and the screen, and derives the state with one
+  function, `session_state(tracker)`, over the tracker's record and the two
+  facts it keeps beside it (whether a turn has run, whether the agent
+  exited). Nothing downstream re-derives
+  it from raw events.
+- **The park is emitted only for `waiting_on_operator`.** On a `Stop` with
+  self-resuming work, the recorder does **not** emit `SessionAwaitingInput`.
+  It emits it once the state has been `waiting_on_operator` for the quiet
+  period of 5 s (the one OD-19 (a) sets for the checkpoint), however it got
+  there: a `Stop` with nothing running, or the last task ending while the
+  turn is ended. A turn that continues within the quiet period (a `Stop`
+  hook's feedback, a queued notification taken at once) is therefore never
+  a wait. A question opens the wait at once: it cannot resolve by itself.
+  Every consumer of the
+  park (the inbox, `ah session list`, the notification channel, analytics,
+  the Manager) is right without a change, including a REST server older
+  than this change.
+- **Every state change is published.** The recorder emits
+  `SessionActivityObservation { name: "session.activity.state", payload }`,
+  an existing union variant (no wire change), with the JSON payload:
+
+  ```json
+  {
+    "state": "waiting_on_background",
+    "since": 1793570580000,
+    "counts": {
+      "sub_agents": 2,
+      "tool_executions": 0,
+      "background": 1,
+      "watchers": 1,
+      "schedules": 0
+    },
+    "unobservable": [],
+    "next_deadline": 1793572380000
+  }
+  ```
+
+  `next_deadline` is the earliest T3, T7 or T8 deadline, so a reader can
+  say when the state can next change by itself.
+
+- **The REST server keeps it, and tools read it.** The session list and
+  detail responses of the REST server and of the hub, and `ah session list
+--json` / `ah session show --json`, carry these optional fields of
+  `activity` beside `awaiting_input` (a client that predates them ignores
+  them), so fleet managers and other tools read the state instead of
+  scraping panes:
+
+  | Field                         | Value                                                                                                                                                                                                                         |
+  | ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+  | `activity.state`              | `idle`, `working`, `waiting_on_background`, `waiting_on_operator` or `ended` (§ States)                                                                                                                                       |
+  | `activity.state_source`       | what decided it: `claude-task-ledger` (hooks and the transcript ledger), `turn-end-hook` (an agent with no sub-agent report), `native-question`, `legacy-park` (a recorder that predates the state; read from its park alone) |
+  | `activity.state_since`        | when the session entered the state (epoch ms)                                                                                                                                                                                 |
+  | `activity.state_counts`       | `{ sub_agents, tool_executions, background, watchers, schedules, queued_input }`                                                                                                                                              |
+  | `activity.state_unobservable` | the classes this agent's signals cannot observe                                                                                                                                                                               |
+
+  `awaiting_input` remains the `needs_input` predicate (`state =
+waiting_on_operator`); a consumer keys on `activity.state` and falls back
+  to `awaiting_input` where it is absent. The inbox fold (`crates/ah-rest-server/src/inbox.rs`)
+  releases a wait when a `session.activity.state` other than
+  `waiting_on_operator` arrives after the park, which keeps a recorder that
+  predates this change (a park with no state) as before.
+
+- **Hub registration.** A session registered with the hub carries its last
+  `activity.state` (coordinated with the hub-session-identity work), so a
+  hub that has not replayed the session's events still classifies it.
+- **Live Upgrades.** The checkpoint reads the same tracker. The Claude Code
+  declaration's `sub_agent_report` becomes "the task ledger (transcript)"
+  once a real-agent lab run has measured it (NI-M5; until then the version
+  probe would rightly fail an unmeasured report), and its `sub_agents` class
+  is observable only through the ledger; until the ledger runs, the class is
+  unobservable and blocks the checkpoint, as OD-19 (c) requires.
+
+## Scenario Files
+
+**Serves:** NI-AREQ2.
+
+Session-state scenarios live in `tests/scenarios/session-state/` and are
+specified in [Scenario-Format.md § Session-state scenarios](Scenario-Format.md#session-state-scenarios).
+Each is a list of steps; a step is something the agent does (fire a hook,
+append a transcript line to the main or a sub-agent transcript, show a
+question, exit) or the clock advancing, and carries the state expected
+after it:
+
+```yaml
+name: background_subagent_outlives_the_turn
+agent: claude-code
+steps:
+  - hook: UserPromptSubmit
+    expect: { state: working, needsInput: false }
+  - transcript: { asyncAgentLaunched: { agentId: a1, description: 'Review' } }
+    expect: { state: working, subAgents: 1 }
+  - hook: Stop
+    expect: { state: waiting_on_background, needsInput: false, checkpoint: false, subAgents: 1 }
+  - transcript: { taskNotification: { taskId: a1, status: completed } }
+    expect: { state: waiting_on_background, subAgents: 0 } # the notification resumes the agent
+  - hook: UserPromptSubmit
+    origin: task-notification
+    expect: { state: working }
+  - hook: Stop
+    expect: { state: waiting_on_operator, needsInput: true, checkpoint: true }
+```
+
+The same files are played at two levels:
+
+1. **The detector.** The steps are turned into tracker signals and every
+   `expect` is checked against `session_state` and the checkpoint predicate
+   (`crates/ah-agent-activity`, fast, no processes).
+2. **End to end.** A stand-in `claude` executable plays the steps under the
+   real recorder, daemon and REST server: it runs the hook commands the
+   launcher installed, writes the transcript files where Claude Code writes
+   them, and pauses after each step until the test has compared
+   `ah session show --json`, the inbox (`GET /api/v1/inbox`) and the
+   recorded `session.activity.state` with the step's `expect`.
+
+The stand-in replaces Claude Code only: it emits the hook payloads and
+transcript lines measured from Claude Code 2.1.312 (§ Signals), so the
+recorder, the task ledger, the daemon and the REST server under test are
+the shipped ones. A separate lab test (NI-M5) runs real Claude Code against
+the scenario mock to confirm the shapes on each new Claude Code version.
+
+The required scenarios:
+
+| Scenario file                                  | What it proves                                                                                                                  |
+| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `background_subagent_outlives_the_turn.yaml`   | one background sub-agent outlives the main turn; then resumes it and the session needs input                                    |
+| `two_background_subagents.yaml`                | two sub-agents; the session needs input only after the second ends and the agent stops                                          |
+| `nested_subagents.yaml`                        | a sub-agent starts its own sub-agent and a background command; both stay in the ledger after their parent finishes (T5)         |
+| `background_shell.yaml`                        | a background command (explicit and auto-backgrounded) keeps the session `waiting_on_background`                                 |
+| `monitor.yaml`                                 | a Monitor keeps the session out of the inbox but is a safe checkpoint; it ends at its deadline (T7)                             |
+| `subagent_finishes_and_resumes.yaml`           | a sub-agent's notification resumes the main agent with no operator input                                                        |
+| `question_while_subagents_run.yaml`            | a question asked while sub-agents run needs input at once, and stops needing it when answered                                   |
+| `turn_end_with_nothing_running.yaml`           | a plain turn end needs input and is a checkpoint                                                                                |
+| `scheduled_wakeup.yaml`                        | a pending wakeup keeps the session out of the inbox until it fires                                                              |
+| `agent_exit_ends_its_tasks.yaml`               | the agent process exits with tasks in the ledger: they end and the session is `ended` (T6)                                      |
+| `unobservable_background_end.yaml`             | a background command that never notifies stops hiding the session after the NI-OD3 bound (T8)                                   |
+| `stop_hook_feedback_continues_the_turn.yaml`   | a `Stop` hook's feedback, and peer and auto-continuation messages, continue the turn: not a wait                                |
+| `late_transcript_line_after_stop.yaml`         | a line written before the `Stop` and read after it does not restart the turn                                                    |
+| `local_command_and_interrupt.yaml`             | a local command is not a turn; an interrupt ends the turn and its pending tool calls                                            |
+| `subagent_revived_by_send_message.yaml`        | a finished sub-agent messaged again runs again, and the session waits on it until it notifies again                             |
+| `compaction_api_error_and_tool_interrupt.yaml` | a compaction is not a turn; an API error, and an interrupt inside a tool result, end the turn                                   |
+| `queued_notifications.yaml`                    | a `dequeue` takes the newest item and a `remove` the one it names; an item no record takes stops blocking 60 s after the `Stop` |
+| `fresh_session_is_idle.yaml`                   | a session with no turn yet is `idle`, not an inbox item                                                                         |
+
+## Evidence
+
+Measured on 2026-11-05 by replaying every Claude Code transcript on one
+fleet host through the shipped detector (`ClaudeTaskLedger` and the
+`ActivityTracker`, every rule of § Signals): 189 sessions and 3,351
+main-agent `Stop`s (each `stop_hook_summary` line, where Claude Code records
+that its `Stop` hooks ran), Claude Code 2.1.312, main and sub-agent
+transcripts merged by timestamp. Each `Stop` is judged at the end of the
+5 s quiet period, as the inbox sees it (§ Where the state is computed). The
+**ground truth** of a `Stop` is what started the next main turn: an
+operator prompt (`origin.kind: human`, or a plain prompt with no origin) or
+the session's end means it waited on the operator (295 `Stop`s); anything
+else (a task notification, a peer message, a further `Stop` with no prompt
+between) means it resumed by itself.
+
+| Classifier                                                  | Flagged | Precision | Recall |
+| ----------------------------------------------------------- | ------: | --------: | -----: |
+| Today: every `Stop` needs input                             |   3,351 |     0.088 |  1.000 |
+| Today, after the quiet period (the shipped fold's releases) |   3,143 |     0.092 |  0.983 |
+| `waiting_on_operator`, with the NI-OD3 bound of 2 h         |     286 |     0.556 |  0.539 |
+| Same, without the bound                                     |     255 |     0.553 |  0.478 |
+| With the bound, Monitors not blocking (NI-OD1 alternative)  |     527 |     0.345 |  0.617 |
+
+Today about nine in ten turn ends put in front of the operator were
+sessions that went on by themselves; the detector cuts the flagged turn
+ends by 91% and makes a flagged one six times more likely to be a real wait.
+
+Both figures of the detector are lower bounds of what an operator sees,
+because the ground truth is coarse:
+
+- **Recall.** Every operator prompt counts as a wait on the operator, also
+  one typed while the agent still worked. Of the 122 operator-resumed
+  `Stop`s the detector called `waiting_on_background`, 89 held an item
+  that sent its status notification after the `Stop` (it was still
+  running), 6 held only queued input, and 27 held an item that never
+  notified (T8's case, mostly commands started by sub-agents).
+- **Precision.** Of the 127 `Stop`s the detector flagged that resumed by
+  themselves, 75 were followed by another `Stop` with no prompt between
+  (a continuation later than the quiet period: a `Stop` hook's delayed
+  feedback, a meta wakeup prompt), 42 by a task notification the ledger did
+  not attribute to a running task, and 10 by a peer message, which no
+  detector can predict. NI-M2's follow-up attributes the first two.
+
+NI-M6 measures the same on the live hub, against the sessions' screens.
+The replay is `cargo run -p ah-agent-activity --example replay_transcripts
+-- [PROJECTS_DIR] [--no-bound]`; it prints counts only.
+
+## Open decisions
+
+These are proposals with the default this design uses until the operator
+decides.
+
+### NI-OD1: Monitors
+
+A Monitor's events resume the agent, and a non-persistent one ends by its
+deadline. **Proposed:** a running Monitor keeps a session out of the inbox
+(`waiting_on_background`), but does not block a checkpoint (LU-AREQ8
+unchanged). Alternative: a session whose only running work is Monitors
+needs input. On the corpus, the proposal has precision 0.56 against 0.35,
+at recall 0.54 against 0.62 (§ Evidence).
+
+### NI-OD2: Scheduled wakeups
+
+**Proposed:** a pending `ScheduleWakeup` keeps the session
+`waiting_on_background` until it fires (its delay is at most an hour), and
+the card says when. Alternative: a wakeup does not hide the session.
+
+### NI-OD3: A bound on unobservable background work
+
+A background command whose end Agent Harbor cannot observe would hide its
+session forever. **Proposed:** the ledger presumes such a command ended 2 hours after it started
+(`inbox.background-presumed-ended-after`, default `"2h"`), and the session's
+card shows "background work presumed ended". Sub-agents are not bounded:
+their end is always observed. On the corpus the bound raises recall from
+0.478 to 0.539 at the same precision (0.553, 0.556), and it is what keeps a
+session whose command never notifies from staying hidden.
+Alternative: no bound, relying on T6 and the keeper link alone.
+
+### NI-OD4: A question while sub-agents run
+
+The operator's request names sub-agents but not questions. NI-AREQ1's last
+clause is this design's reading, to be confirmed: a question, permission or
+login prompt needs input at once, even while sub-agents run, because
+nothing but the operator answers it.

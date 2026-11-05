@@ -1473,18 +1473,25 @@ snapshot**, not a byte tail, wherever the serving side keeps a terminal model
 of the session (the server's `TaskSocketHub` for sessions it relays — local
 and direct sessions — and, after Live-Upgrades LU-M3, the recorder's session
 socket of a placed session). The binary framing of a local session keeps the
-retained frames until LU-M3 settles how `ah session attach` repaints the
-user's own terminal. A snapshot is
+retained frames by default until LU-M3 settles how `ah session attach`
+repaints the user's own terminal; it is painted from a snapshot when it names
+`backlog=screen`, as `ah session view` does (it draws into a terminal model
+of its own, which the retained frames would start mid-stream). A binary
+snapshot is preceded by a `BacklogFloor` at the PTY offset it stands at, when
+known, and a binary follower painted from one is repainted from a fresh one,
+as the JSON one is, when it lags or the stream moves. A snapshot is
 a `PtyResize` to the agent's grid, then one `PtyData` that resets the terminal
 (`ESC c`) and repaints up to 500 lines of scrollback, the visible screen, the
 alternate screen, the cursor (position and visibility), the drawing
 attributes and the input modes (application cursor and keypad, bracketed
 paste, mouse protocol and encoding, focus reporting). The model is fed from
 PTY offset 0; when the server joined the stream late (it restarted, or the
-recorder skipped bytes) it is rebuilt for the attach from `recording.ahr` up
-to the in-memory backlog's floor, then the backlog. When neither is possible
-the retained frames are sent, as before, and the server logs a warning when
-they start mid-stream. The builder is
+recorder skipped bytes), or its recorder never announced the agent's
+terminal size (a recorder older than that announcement, whose model would
+lay the output out on a default 80x24 grid), it is rebuilt for the attach
+from `recording.ahr` up to the in-memory backlog's floor, then the backlog.
+When neither is possible the retained frames are sent, as before, and the
+server logs a warning when they start mid-stream. The builder is
 `ah_recorder::screen_snapshot`, shared by every serving side; what it does not
 restore is listed in WebUI-PRD.md ("Snapshot on attach"). A snapshot's JSON
 `pty` frame carries `"snapshot": true` and, when known, the PTY `offset` it
@@ -1561,6 +1568,16 @@ the machine and its last-seen time).
 
 - `POST /api/v1/sessions/{id}/pause`
 - `POST /api/v1/sessions/{id}/resume`
+
+#### Switch Session Account
+
+Approved 2026-11-05 (operator).
+
+- `POST /api/v1/sessions/{id}/account-switch` with `{ "target_account"?: string }`
+  → `200 { "previous_account", "account" }`. Switches the session's LLM
+  account now; `409 { "reason": "pinned" | "no_alternate" | "target_not_permitted" }`.
+  Semantics in
+  [Remote-LLM-Proxy-Account-Selection.md § Operator-initiated switch](../Remote-LLM-Proxy-Account-Selection.md#operator-initiated-switch).
 
 #### Update Session
 
@@ -1756,7 +1773,8 @@ and `project_id` query filters.
         "title": "Rework the vault unsealing",
         "host": "nixos-ci-bare-002",
         "agent": "Claude",
-        "status": "running"
+        "status": "running",
+        "label": "Rework the vault unsealing (nixos-ci-bare-002)"
       },
       "priority": "normal",
       "effectivePriority": "high",
@@ -1779,6 +1797,12 @@ and `project_id` query filters.
 - `kind` is `blocked_question`, `ended_turn`, `permission_gate`,
   `login_request` or `async_feedback`. A blocked question carries its text as
   `question`.
+- `session.label` is how every client names the session: its `title` (the
+  description, else the first line of the prompt, never a placeholder such as
+  "Unknown task") with the `host`, or, when the server knows no title, the
+  agent, the host and the first segment of the id
+  (`Claude Code on gpu-server-001 · 420a67fa`). How long the item has waited
+  is its `explanation`.
 - `id` is the session and the start of its wait: it stays the same while the
   item waits and differs for the session's next wait.
 - `boost` is present only while the item is boosted. `reasons` lists every
@@ -2234,7 +2258,7 @@ them identically:
 
 - `GET /api/v1/daemon-channel`
 
-  The reverse stream of a local daemon (Auto-Daemonization.md § Daemon as local proxy, item 6). The daemon holds it open on its connection to this server, with the catalog entry's credential and `X-AH-Device-Id`, so the server can reach the direct sessions of that machine without any inbound connection to it. `text/event-stream`; each event is named `request` and its data is one JSON object with an `id` the server chose and a `kind`:
+  The reverse stream of a local daemon (Auto-Daemonization.md § Daemon as local proxy, item 6). The daemon holds it open on its connection to this server, with the catalog entry's credential and `X-AH-Device-Id`, so the server can reach the direct sessions of that machine without any inbound connection to it. `text/event-stream`. The first event is named `hello`, with data `{"hubId", "generation"}`: `hubId` names this server process (random, the same on every stream it serves while it runs) and `generation` is the stream's generation for the machine. The server keeps one stream per machine and ends the older when a newer opens, so a daemon whose catalog reaches this server by two addresses holds the stream through one entry, recognised by `hubId`, and opens none through the other ([Fleet-Observability.md](../Fleet-Observability.md) § 3.2). A daemon that does not read `hello` ignores it as an event it does not know. After it, each event is named `request` and its data is one JSON object with an `id` the server chose and a `kind`:
   - `attach`: `{"id", "kind": "attach", "sessionId", "attach": <AttachSessionTerminal>}` — the same request the enrollment channel carries ([Executor-Enrollment.md §6.3](../Executor-Enrollment.md), `AttachSessionTerminal`): mode, backlog and viewport. The daemon answers on `POST /api/v1/daemon-channel/{id}` below.
   - `attachInput`: `{"id", "kind": "attachInput", "data": <base64>}` — follower-protocol bytes from the attached client (length-prefixed `InjectInput` / `PtyResize` frames), for the attachment `id`.
   - `attachClose`: `{"id", "kind": "attachClose"}` — the attached client went away.
@@ -5104,6 +5128,24 @@ The endpoints require a `StartingPointProvider` to be configured on the server; 
   ```
 
   Response `400 Bad Request` if the id is not found. Response `501 Not Implemented` without a provider.
+
+- `GET /api/v1/starting-points/branch-maintenance/status` — in-flight and
+  last-result status of [tracked branch maintenance](../Session-Starting-Points.md#tracked-branch-maintenance).
+
+  Response `200 OK`:
+
+  ```json
+  { "configuredTrackedRefs": [], "statuses": [], "count": 0 }
+  ```
+
+  `configuredTrackedRefs` are the server's `starting-point.tracked-refs`;
+  `statuses` holds one entry per maintained `(project, ref, environment)` that
+  has been refreshed. A server that tracks no refs, or runs no maintenance
+  service, is in the ordinary unconfigured state and answers `200` with all
+  three empty, never an error: the WebUI reads this on every task-details load
+  and shows no maintenance badge for it. The refresh triggers
+  (`POST .../branch-maintenance/refresh` and `.../webhook`) are different: they
+  ask for work, and on a server with no tracked refs they answer `400`.
 
 #### Workspaces
 

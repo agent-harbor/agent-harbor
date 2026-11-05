@@ -159,6 +159,8 @@ export type {
   LinkSpansEvent,
   LinkSpanWire,
   LinkTargetWire,
+  ResolvePathRequest,
+  ResolvePathResponse,
   SessionAgentQuestionKind,
   SessionAgentQuestionOption,
   AgentQuestionAnswer,
@@ -246,6 +248,7 @@ export type {
   ProvisionExecutorRequest,
   // Executor types (M12)
   OsExecutorCount,
+  FleetServerExecutorSummary,
   ExecutorSummaryResponse,
   // Fleet availability types (M12.3)
   OsAvailability,

@@ -167,9 +167,9 @@ test.describe('Inbox Prioritization M5', () => {
 
     // The bell counts the three waiting items and lists them in the server's
     // order, each with its explanation.
-    await expect(page.getByTestId('input-required-trigger')).toContainText('3');
-    await page.getByTestId('input-required-trigger').click();
-    const rows = page.getByTestId('inbox-list-item');
+    await expect(page.locator('[data-testid="input-required-trigger"]:visible')).toContainText('3');
+    await page.locator('[data-testid="input-required-trigger"]:visible').click();
+    const rows = page.locator('[data-testid="inbox-list-item"]:visible');
     await expect(rows).toHaveCount(3);
     expect(
       await rows.evaluateAll(els => els.map(el => el.getAttribute('data-session-id'))),
@@ -177,16 +177,16 @@ test.describe('Inbox Prioritization M5', () => {
     await expect(rows.nth(1)).toContainText('High priority · waiting 2 hours');
     await expect(rows.nth(2)).toContainText('Should the low-priority job retry?');
     await page.keyboard.press('Escape');
-    await expect(page.getByTestId('inbox-list')).toHaveCount(0);
+    await expect(page.locator('[data-testid="inbox-list"]:visible')).toHaveCount(0);
 
     // Next walks the server's order onto each item's page, with its place.
     // The access gate may re-render the shell once after hydration, so the
     // first click is retried until it lands on the settled header.
     await expect(async () => {
-      await page.getByTestId('inbox-next').click();
+      await page.locator('[data-testid="inbox-next"]:visible').click();
       await expect(page).toHaveURL(new RegExp(`/tasks/${WARM}`), { timeout: 2000 });
     }).toPass();
-    const strip = page.getByTestId('inbox-item-strip');
+    const strip = page.locator('[data-testid="inbox-item-strip"]:visible');
     await expect(strip.getByTestId('inbox-position')).toHaveText('1 of 3');
     // The 5-minute cache was written 20 s before seeding; how much is left
     // depends on how long the run took to get here.
@@ -200,21 +200,26 @@ test.describe('Inbox Prioritization M5', () => {
     const first = secondsLeft(await chip.innerText());
     await expect.poll(async () => secondsLeft(await chip.innerText())).toBeLessThan(first);
 
-    await step(page, () => page.getByTestId('inbox-next').click(), HIGH);
+    await step(page, () => page.locator('[data-testid="inbox-next"]:visible').click(), HIGH);
     await expect(strip.getByTestId('inbox-position')).toHaveText('2 of 3');
     await expect(strip.getByTestId('inbox-explanation')).toHaveText(
       'High priority · waiting 2 hours',
     );
-    await expect(strip.getByTestId('priority-chip')).toHaveText('High');
+    // The priority is the light before the task name, not a chip in the strip (TDP-AREQ5).
+    await expect(page.locator('[data-testid="priority-light"]:visible')).toHaveAttribute(
+      'data-priority',
+      'high',
+    );
+    await expect(strip.getByTestId('priority-chip')).toHaveCount(0);
 
     // Prev walks the visited items back, not the order.
-    await step(page, () => page.getByTestId('inbox-prev').click(), WARM);
+    await step(page, () => page.locator('[data-testid="inbox-prev"]:visible').click(), WARM);
 
     // An item opened from the bell's list is on screen too: LOW, last.
     await step(
       page,
       async () => {
-        await page.getByTestId('input-required-trigger').click();
+        await page.locator('[data-testid="input-required-trigger"]:visible').click();
         await page.locator(`[data-testid="inbox-list-item"][data-session-id="${LOW}"]`).click();
       },
       LOW,
@@ -222,7 +227,7 @@ test.describe('Inbox Prioritization M5', () => {
     await expect(strip.getByTestId('inbox-position')).toHaveText('3 of 3');
     // Next is the top of the order without the item on screen, so it still
     // leads somewhere: back to WARM, which nobody answered.
-    await expect(page.getByTestId('inbox-next')).toBeEnabled();
+    await expect(page.locator('[data-testid="inbox-next"]:visible')).toBeEnabled();
 
     // `]` and `[` walk the inbox outside text fields. A task page opens on
     // the session's terminal, whose keys are the session's, so they are
@@ -231,11 +236,14 @@ test.describe('Inbox Prioritization M5', () => {
     // pass, so the way back to the dashboard is in the app.
     await open(page, context);
     await step(page, () => page.locator('body').press(']'), WARM);
-    await page.getByRole('button', { name: 'Go to workspace' }).click();
+    // The way back to the dashboard is the top bar's menu (TDP-AREQ8): the task
+    // page has no global navbar (TDP-AREQ2).
+    await page.locator('[data-testid="nav-hamburger-menu"]:visible').click();
+    await page.locator('[data-testid="nav-menu-dashboard"]:visible').click();
     await expect(page).not.toHaveURL(/\/tasks\//);
     await step(page, () => page.locator('body').press('['), WARM);
     // No modal exists, and no money is shown anywhere.
-    await expect(page.getByTestId('input-required-modal')).toHaveCount(0);
+    await expect(page.locator('[data-testid="input-required-modal"]:visible')).toHaveCount(0);
     const text = await page.locator('body').innerText();
     expect(text).not.toMatch(/[$€£¥]/);
 
@@ -258,7 +266,7 @@ test.describe('Inbox Prioritization M5', () => {
       return [...new Set(ids.filter(id => id === WARM || id === HIGH || id === LOW))];
     };
     await expect.poll(seededOrder).toEqual([LOW, HIGH, WARM]);
-    await page.getByTestId('sort-order').selectOption('inbox');
+    await page.locator('[data-testid="sort-order"]:visible').selectOption('inbox');
     await expect.poll(seededOrder).toEqual([WARM, HIGH, LOW]);
   });
 
@@ -268,8 +276,10 @@ test.describe('Inbox Prioritization M5', () => {
     const context = mockServer.createTestContext('inbox-m5-keys');
     await seed([context]);
     await open(page, context, `/tasks/${LOW}`);
-    const strip = page.getByTestId('inbox-item-strip');
-    await expect(strip.getByTestId('priority-control')).toHaveValue('low');
+    await expect(page.locator('[data-testid="priority-light"]:visible')).toHaveAttribute(
+      'data-priority',
+      'low',
+    );
 
     // The inline question card is on the Activity tab (a coding session
     // opens on its native terminal).
@@ -283,18 +293,27 @@ test.describe('Inbox Prioritization M5', () => {
         patches.push(request.url());
       }
     });
-    const answer = page.getByTestId('agent-question-card').first().locator('textarea').first();
+    const answer = page
+      .locator('[data-testid="agent-question-card"]:visible')
+      .first()
+      .locator('textarea')
+      .first();
     await answer.click();
     await answer.pressSequentially('12');
     await expect(answer).toHaveValue('12');
-    await expect(strip.getByTestId('priority-control')).toHaveValue('low');
+    await expect(page.locator('[data-testid="priority-light"]:visible')).toHaveAttribute(
+      'data-priority',
+      'low',
+    );
     expect(patches).toEqual([]);
 
     // `2` outside a text field sets high, and the chip follows.
     await answer.blur();
     await page.locator('body').press('2');
-    await expect(strip.getByTestId('priority-control')).toHaveValue('high');
-    await expect(strip.getByTestId('priority-chip')).toHaveText('High');
+    await expect(page.locator('[data-testid="priority-light"]:visible')).toHaveAttribute(
+      'data-priority',
+      'high',
+    );
     // Vacuity: the control did not move on its own; one PATCH carried it.
     expect(patches).toHaveLength(1);
 

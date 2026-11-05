@@ -1,0 +1,354 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Public telemetry badge shared types (`specs/Public-Telemetry-Badges.md`).
+//!
+//! Three groups of types live here because three crates that do not depend on
+//! each other all speak them: `ah-local-db` stores them, `ah-analytics`
+//! derives and rolls them up, and `ah-rest-server` serves them.
+//!
+//! - [`TelemetryBadgeConfig`] and [`TelemetryBadgeVisibility`]: a user's
+//!   badge settings (§ "Configuration Schema"). Everything defaults to off:
+//!   the badge is disabled and every category is hidden until the user opts
+//!   in (§ "Privacy & Opt-In Controls").
+//! - [`BadgeCommitObservation`] and [`BadgePullRequestObservation`]: one
+//!   session's record of a commit or request it attributed, as validated by
+//!   `ah-analytics` from the session's events and fed to the per-user ledger.
+//! - [`BadgeLedgerCommit`] and [`BadgeLedgerPullRequest`]: the deduplicated
+//!   per-user ledger rows (§ "Server-Side Verification & Deduplication").
+//!
+//! **Privacy.** The observation and ledger types carry `repo_fingerprint` and
+//! `project_fingerprint`. Those are unsalted hashes of guessable names
+//! (§ "Privacy & Redaction Rules", item 4) and are private data: they exist
+//! here only as deduplication and counting keys and must never be copied into
+//! any public output.
+
+use serde::{Deserialize, Serialize};
+
+/// Seconds in a day, the unit of the badge's rolling windows.
+pub const SECONDS_PER_DAY: u64 = 86_400;
+
+/// One of the badge's rolling windows (§ "Rolling Windows").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum BadgeWindow {
+    /// `[now - 7 days, now]`.
+    #[serde(rename = "7d")]
+    Days7,
+    /// `[now - 30 days, now]`.
+    #[serde(rename = "30d")]
+    Days30,
+    /// `[now - 90 days, now]`.
+    #[serde(rename = "90d")]
+    Days90,
+}
+
+impl BadgeWindow {
+    /// Every window, shortest first.
+    pub const ALL: [BadgeWindow; 3] = [Self::Days7, Self::Days30, Self::Days90];
+
+    /// The stable label (`7d`, `30d`, `90d`), the query-parameter and JSON
+    /// spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Days7 => "7d",
+            Self::Days30 => "30d",
+            Self::Days90 => "90d",
+        }
+    }
+
+    /// Parse a label written by [`Self::as_str`].
+    pub fn parse(label: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|window| window.as_str() == label)
+    }
+
+    /// The window's length in seconds.
+    pub fn seconds(self) -> u64 {
+        let days = match self {
+            Self::Days7 => 7,
+            Self::Days30 => 30,
+            Self::Days90 => 90,
+        };
+        days * SECONDS_PER_DAY
+    }
+
+    /// Whether `timestamp` (Unix seconds) lies in this window anchored at
+    /// `anchor`: `[anchor - length, anchor]`, both ends inclusive.
+    pub fn contains(self, anchor: u64, timestamp: u64) -> bool {
+        timestamp <= anchor && timestamp >= anchor.saturating_sub(self.seconds())
+    }
+}
+
+/// The badge's colour scheme (§ "Query Parameters").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BadgeTheme {
+    /// The `#0B0F19` slate palette.
+    Dark,
+    /// The `#F8FAFC` paper palette.
+    Light,
+}
+
+impl BadgeTheme {
+    /// The stable label (`dark`, `light`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+
+    /// Parse a label written by [`Self::as_str`].
+    pub fn parse(label: &str) -> Option<Self> {
+        [Self::Dark, Self::Light].into_iter().find(|theme| theme.as_str() == label)
+    }
+}
+
+/// Which metric categories a user's public badge shows (§ "Configuration
+/// Schema", `visibility`). Every flag defaults to `false`: a category the user
+/// has not opted into is hidden, never shown by default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TelemetryBadgeVisibility {
+    /// The distinct active project and repository counts (header subtitle).
+    pub expose_project_and_repo_counts: bool,
+    /// LLM token totals (Cards 1 and 2).
+    pub expose_token_counts: bool,
+    /// The cached / input / output split of the token totals (Card 1).
+    pub expose_token_breakdown: bool,
+    /// The agent families used (Card 2).
+    pub expose_agent_families: bool,
+    /// Autonomous session runs (Card 3).
+    pub expose_autonomous_sessions: bool,
+    /// Anti-halting recoveries (Card 3 sub-label).
+    pub expose_prevented_halts: bool,
+    /// Deep-research briefs and their providers (Card 4).
+    pub expose_deep_research: bool,
+    /// Commits, requests and line deltas (Cards 5 to 7).
+    pub expose_git_throughput: bool,
+    /// Tracked code, documentation and test totals (Card 8).
+    pub expose_codebase_totals: bool,
+}
+
+/// A user's public badge configuration (§ "Configuration Schema
+/// (`TelemetryBadgeConfig`)"), stored in `user_telemetry_badge_configs`.
+///
+/// [`Default`] is the configuration of every user who never saved one:
+/// disabled, with no handle and every category hidden.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TelemetryBadgeConfig {
+    /// Whether the public badge is served at all. `false` by default.
+    pub enabled: bool,
+    /// The public handle the badge URL names; `None` until the user picks one.
+    pub handle: Option<String>,
+    /// The window the badge highlights when the URL names none.
+    pub default_window: BadgeWindow,
+    /// The theme the badge uses when the URL names none.
+    pub default_theme: BadgeTheme,
+    /// Restrict the request counter to forge-confirmed merged requests
+    /// (badge milestone M3). Stored here; applied once forge confirmation
+    /// exists.
+    pub require_forge_verified_commits: bool,
+    /// The per-category opt-ins.
+    pub visibility: TelemetryBadgeVisibility,
+}
+
+impl Default for TelemetryBadgeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            handle: None,
+            default_window: BadgeWindow::Days7,
+            default_theme: BadgeTheme::Dark,
+            require_forge_verified_commits: false,
+            visibility: TelemetryBadgeVisibility::default(),
+        }
+    }
+}
+
+/// What a session did to a pull/merge request, as the ledger records it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BadgePullRequestAction {
+    /// The session opened the request.
+    Opened,
+    /// The session pushed to or edited a request.
+    Updated,
+    /// The session merged the request.
+    Merged,
+}
+
+impl BadgePullRequestAction {
+    /// The stable lowercase label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Opened => "opened",
+            Self::Updated => "updated",
+            Self::Merged => "merged",
+        }
+    }
+}
+
+/// One session's attribution of one commit, validated and ready for the
+/// per-user ledger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BadgeCommitObservation {
+    /// The session that attributed the commit.
+    pub session_id: String,
+    /// 64 lowercase hex characters. Private (module documentation).
+    pub repo_fingerprint: String,
+    /// 64 lowercase hex characters. Private (module documentation).
+    pub project_fingerprint: String,
+    /// The commit id (40 or 64 lowercase hex characters).
+    pub commit_sha: String,
+    /// The commit's blinded patch id (64 lowercase hex characters), `None`
+    /// for a commit without one (a merge, an empty commit).
+    pub patch_id_sha256: Option<String>,
+    /// Added lines.
+    pub lines_added: u64,
+    /// Removed lines.
+    pub lines_removed: u64,
+    /// Net documentation line delta.
+    pub doc_lines_delta: i64,
+    /// When the session observed the commit, Unix seconds.
+    pub observed_at: u64,
+}
+
+/// One session's attribution of an action on a pull/merge request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BadgePullRequestObservation {
+    /// The session that acted on the request.
+    pub session_id: String,
+    /// 64 lowercase hex characters. Private (module documentation).
+    pub repo_fingerprint: String,
+    /// The forge (`github`, `gitlab`, `gitea`, `other`).
+    pub forge_kind: String,
+    /// The request's number (never 0).
+    pub pr_number: u64,
+    /// The head commit the session saw, when known.
+    pub head_sha: Option<String>,
+    /// What the session did.
+    pub action: BadgePullRequestAction,
+    /// When the session acted, Unix seconds.
+    pub observed_at: u64,
+}
+
+/// A deduplicated commit of one user's ledger (`badge_attributed_commits`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BadgeLedgerCommit {
+    /// 64 lowercase hex characters. Private (module documentation).
+    pub repo_fingerprint: String,
+    /// 64 lowercase hex characters. Private (module documentation).
+    pub project_fingerprint: String,
+    /// The commit id of the most recently observed form of the commit (a
+    /// rebase moves it to the rebased commit).
+    pub commit_sha: String,
+    /// The blinded patch id, when the commit has one.
+    pub patch_id_sha256: Option<String>,
+    /// The session that first attributed the commit.
+    pub first_session_id: String,
+    /// When any session first observed the commit (any of its forms), Unix
+    /// seconds. The windows count a commit at this time.
+    pub first_observed_at: u64,
+    /// When a session last observed the commit, Unix seconds.
+    pub last_observed_at: u64,
+    /// Added lines, as first observed.
+    pub lines_added: u64,
+    /// Removed lines, as first observed.
+    pub lines_removed: u64,
+    /// Net documentation line delta, as first observed.
+    pub doc_lines_delta: i64,
+}
+
+/// The ledger state of a request (`opened` | `merged`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BadgePullRequestStatus {
+    /// Opened by a session and not (yet) seen merged.
+    Opened,
+    /// Merged by a session, or confirmed merged by the forge (M3).
+    Merged,
+}
+
+impl BadgePullRequestStatus {
+    /// The stable lowercase label, the `status` column's value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Opened => "opened",
+            Self::Merged => "merged",
+        }
+    }
+
+    /// Parse a label written by [`Self::as_str`].
+    pub fn parse(label: &str) -> Option<Self> {
+        match label {
+            "opened" => Some(Self::Opened),
+            "merged" => Some(Self::Merged),
+            _ => None,
+        }
+    }
+}
+
+/// A deduplicated request of one user's ledger (`badge_attributed_prs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BadgeLedgerPullRequest {
+    /// 64 lowercase hex characters. Private (module documentation).
+    pub repo_fingerprint: String,
+    /// The forge (`github`, `gitlab`, `gitea`, `other`).
+    pub forge_kind: String,
+    /// The request's number.
+    pub pr_number: u64,
+    /// The session that first opened or merged the request.
+    pub first_session_id: String,
+    /// The most recently observed head commit, when one was seen.
+    pub latest_head_sha: Option<String>,
+    /// The request's ledger state.
+    pub status: BadgePullRequestStatus,
+    /// Whether a forge webhook confirmed the merge (M3); `false` until then.
+    pub forge_verified: bool,
+    /// When a session first opened it, Unix seconds.
+    pub opened_at: Option<u64>,
+    /// When a session first merged it, Unix seconds.
+    pub merged_at: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_defaults_off_with_every_category_hidden() {
+        let config = TelemetryBadgeConfig::default();
+        assert!(!config.enabled);
+        assert_eq!(config.handle, None);
+        assert_eq!(config.visibility, TelemetryBadgeVisibility::default());
+        let json = serde_json::to_value(config.visibility).expect("json");
+        let flags = json.as_object().expect("object");
+        assert_eq!(flags.len(), 9, "the spec's nine categories");
+        assert!(flags.values().all(|flag| flag == false));
+        // A partial document (an older client) leaves the rest off.
+        let parsed: TelemetryBadgeConfig =
+            serde_json::from_str(r#"{"enabled":true,"visibility":{"expose_deep_research":true}}"#)
+                .expect("parse");
+        assert!(parsed.enabled);
+        assert!(parsed.visibility.expose_deep_research);
+        assert!(!parsed.visibility.expose_git_throughput);
+    }
+
+    #[test]
+    fn windows_are_inclusive_and_round_trip() {
+        let anchor = 100 * SECONDS_PER_DAY;
+        let week = BadgeWindow::Days7;
+        assert!(week.contains(anchor, anchor));
+        assert!(week.contains(anchor, anchor - 7 * SECONDS_PER_DAY));
+        assert!(!week.contains(anchor, anchor - 7 * SECONDS_PER_DAY - 1));
+        assert!(!week.contains(anchor, anchor + 1), "the future is outside");
+        for window in BadgeWindow::ALL {
+            assert_eq!(BadgeWindow::parse(window.as_str()), Some(window));
+            let json = serde_json::to_string(&window).expect("json");
+            assert_eq!(json, format!("\"{}\"", window.as_str()));
+        }
+        assert_eq!(BadgeTheme::parse("light"), Some(BadgeTheme::Light));
+        assert_eq!(BadgeTheme::parse("sepia"), None);
+    }
+}

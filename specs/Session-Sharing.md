@@ -255,16 +255,17 @@ caps under-authorized grantees at `suggest`/`view`
 ### TUI — the Share affordance
 
 The [Agent Activity TUI](Agent-Activity-TUI-PRD.md) — the per-session live view —
-carries a **Share** affordance bound to `keys:share-session` (default `Ctrl+Alt+S`)
-and shown in the footer shortcut hints whenever the viewed session is shareable by
-the current user. Activating it opens a **Share popup** that mirrors the WebUI menu:
+carries a **Share** affordance bound to `keys:share-session` (default `Ctrl+Alt+S`),
+listed in the `?` help (and, in the live recorder, the command palette) whenever the
+viewed session is shareable by the current user. Activating it opens a **Share popup** that mirrors the WebUI menu:
 a mode segment (**View only / Can suggest / Can drive**, collapsed to view-only for a
 completed session), a policy-gated scope choice, a TTL selector, and **Copy link**,
 which mints via `POST /api/v1/sessions/{id}/shares` and yanks the permalink into the
 kill ring / system clipboard. A **Manage** page in the same popup lists active links
 and the live roster with per-link revoke and per-participant remove/downgrade,
-mirroring the WebUI Manage panel. The footer badge shows a viewer count while any
-share is active, matching the WebUI badge. All of this drives the same endpoints and
+mirroring the WebUI Manage panel. The status bar's shared badge
+([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md#segments)) shows a viewer
+count while any share is active, matching the WebUI badge. All of this drives the same endpoints and
 origin resolution as the CLI and WebUI; only the presentation differs.
 
 ## Permalink and Token Model
@@ -596,6 +597,14 @@ top.
   the behavior [Organizational-Context §Manager Agent](Organizational-Context.md#manager-agent)
   already specifies for an under-granted instruction). An identity that does not
   resolve to a bound person is **untrusted** and may, at most, suggest.
+- **Observation is a weaker grant than Drive.** Seeing a session in the fleet
+  monitoring stream, in `list` or in `show` requires `session.observe`
+  ([Organizational-Context.md](Organizational-Context.md)) for every project and every
+  sensitive data source the session touches, on top of team membership at `viewer` or above
+  ([Fleet-Monitoring.md](Fleet-Monitoring.md) § Session visibility). `task.steer` still
+  gates Drive and does not imply `session.observe`. A session that touches no resource
+  is visible to every team member unless it is marked incognito. A hub with no
+  `session.observe` grant configured admits every team member as an observer.
 - **Drive is always authenticated.** A drive grant requires the grantee to sign in
   (so every steering message is attributable to a real identity in the record).
   _Anyone with the link_ applies to **view** (and, under policy, **suggest**) only.

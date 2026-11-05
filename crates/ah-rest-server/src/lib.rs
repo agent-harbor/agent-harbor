@@ -121,6 +121,7 @@ pub mod recording_upload_auth;
 pub mod registry_credentials_provider;
 pub mod request_activity;
 pub mod resume_machinery;
+pub mod review_record;
 pub mod safety_fallback;
 pub mod sandbox_defaults;
 pub mod sandbox_jobs;
@@ -167,9 +168,14 @@ pub mod task_graph;
 /// shared by program mode and graph execution.
 pub mod task_operations;
 pub mod task_socket;
+/// Public telemetry badges (badge M2): materializing a user's badge rollup
+/// per 5-minute bucket over the per-user deduplicated ledger, its default-off
+/// gate, and the settings save that invalidates it.
+pub mod telemetry_badges;
 pub mod terminal_logs;
 /// The screen snapshot an attaching terminal follower is painted from.
 pub mod terminal_snapshot;
+pub mod terminal_viewers;
 /// Test-only: which unit tests may change the process environment
 /// (`serial(env)`) and which run beside each other (`parallel(env)`).
 #[cfg(test)]

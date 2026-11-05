@@ -4,9 +4,6 @@
     "routes/(app)/analytics/sessions/[id].tsx",
     "routes/(app)/arena.tsx",
     "routes/(app)/audit/data-sources.tsx",
-    "routes/(app)/index.csr.tsx",
-    "routes/(app)/index.ssr.tsx",
-    "routes/(app)/index.tsx",
     "routes/(app)/leaderboard.tsx",
     "routes/(app)/marketplace.tsx",
     "routes/(app)/org-chart.tsx",
@@ -15,7 +12,6 @@
     "routes/(app)/scheduled-tasks/index.tsx",
     "routes/(app)/settings.tsx",
     "routes/(app)/shared/[id].tsx",
-    "routes/(app)/tasks/[id].tsx",
     "routes/(app)/traffic/[id].tsx",
     "routes/admin/audit.tsx",
     "routes/admin/customers/[orgId].tsx",
@@ -56,8 +52,8 @@
     "routes/portal/team.tsx",
     "routes/portal/usage.tsx"
   ],
-  "view": ["pages/task-details/TaskDetailsPageView.tsx"],
-  "vm": ["pages/task-details/task-details-page-vm.ts"],
+  "view": [],
+  "vm": [],
   "story": [
     "routes/(app)/arena.stories.tsx",
     "routes/(app)/leaderboard.stories.tsx",

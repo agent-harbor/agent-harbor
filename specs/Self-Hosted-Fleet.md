@@ -807,8 +807,10 @@ As implemented (M15): fleet sessions in the local WebUI.
   session id two catalog entries both list is listed once.
 - **Origin badges.** The WebUI session card shows a fleet session's server and
   executor (and titles a session listed without a prompt by its server); the
-  dashboard's task view, which lists this machine's work as tasks, lists the
-  fleet's sessions below them.
+  dashboard's task view lists, below the tasks, every session none of them
+  shows: the fleet's sessions, and on a hub the direct sessions its hosts
+  registered (WebUI-PRD.md, "Sessions beside tasks", operator decision of
+  2026-11-05).
 - **The terminal panel.** A fleet session's terminal WebSocket on the daemon
   is bridged to the session's terminal on the hub, opened by the daemon's
   terminal opener (the transport `ah session attach` uses through the daemon,
