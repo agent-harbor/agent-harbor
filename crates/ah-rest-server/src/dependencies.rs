@@ -522,10 +522,9 @@ pub trait TaskController: Send + Sync {
         anyhow::bail!("no terminal transport is available for session {session_id}")
     }
 
-    /// Forward an explicit terminal resize (cols, rows) to the running agent's
-    /// PTY. This is the opt-in "resize agent to fit" path used by the WebUI live
-    /// terminal — it is never invoked automatically (see the M8 layout rule that
-    /// the browser adapts to the agent's fixed grid rather than resizing it).
+    /// Resize the running agent's PTY to (cols, rows): an explicit resize from
+    /// a client, or the grid this server's terminal viewers settled on
+    /// (`crate::terminal_viewers`, specs/WebUI-Terminal-Size.md).
     /// The default errors for backends that do not expose PTY resize.
     async fn inject_resize(&self, session_id: &str, _cols: u16, _rows: u16) -> anyhow::Result<()> {
         anyhow::bail!("no terminal transport is available for session {session_id}")

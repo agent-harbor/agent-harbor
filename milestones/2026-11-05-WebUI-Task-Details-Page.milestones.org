@@ -233,7 +233,7 @@
 *** Deliverables
     - [x] The terminal pane takes the activity column's place and follows its width; the inline minimum width is gone (min-w-0 flex-1)
     - [x] The font is fixed (13 px; the browser never scales it, operator decision 2026-11-05). On every pane resize the panel counts the whole cells the pane holds (lib/terminal-layout.ts viewerGridForPane) and reports them as this viewer's size (TerminalPanel onViewerSize, page ViewModel terminalViewerSize); the pty is never resized from the page
-    - [ ] The wire message that carries the viewer size to the terminal sizing work's minimum-of-active-viewers rule (webui-term could not be reached; the contract is theirs to define)
+    - [x] The wire message that carries the viewer size to the terminal sizing work's minimum-of-active-viewers rule: the panel's `viewer` report on the terminal socket, from the same measurement (WebUI-Terminal-Size.md TSIZE-AREQ2); a warm page reports itself inactive
 
 *** Verification
     - test_name: tdp_areq10_sidebar_toggle_keeps_terminal_inside_column
@@ -241,7 +241,7 @@
       status: pending
       file: webui/e2e-tests/tests/task-details/e2e_task_details_terminal_sidebars.spec.ts
     - test_name: tdp_areq10_sidebar_toggle_does_not_resize_agent_pty
-      description: A pane resize sends nothing upstream
+      description: A pane resize sends only this viewer's `viewer` reports upstream, with the grid its pane holds, never a resize
       status: passing
       file: webui/app/src/__tests__/terminal-viewer-size-panel.test.tsx
     - test_name: tdp_areq10_panel_reports_cols_and_rows_of_its_pane_and_keeps_the_font
