@@ -128,6 +128,13 @@ projects = ["reprobuild", "reproos"]   # scope of the grants
 id = "contributor"
 grants = ["task.create", "task.steer", "feedback.answer"]
 
+[[org.roles]]
+id = "reviewer"
+description = "May watch sessions of two projects and one data source, not steer them."
+grants = ["session.observe"]
+projects = ["reprobuild", "reproos"]   # scope of the grants, for repositories
+data_sources = ["team-mail"]            # scope of the grants, for sensitive data sources
+
 [[org.people]]
 id = "zahary"
 name = "Zahary Karadjov"
@@ -180,17 +187,34 @@ Categories are the vocabulary shared between org policy and the
 Manager Agent's consent machinery
 ([Manager-Agent.md §Consent boundary](Manager-Agent.md)):
 
-| Category              | Meaning                                                                       |
-| --------------------- | ----------------------------------------------------------------------------- |
-| `task.create`         | Start new agent work in the workspace                                         |
-| `task.steer`          | Send follow-up instructions to running sessions                               |
-| `feedback.answer`     | Answer an agent's open feedback request on the developer's behalf             |
-| `product.decision`    | Decide open product questions (changes `[status:proposed]` items)             |
-| `requirements.change` | Modify authoritative requirements / `:origin: developer` content              |
-| `publication.approve` | Approve outward-facing actions (posts, releases, emails, PRs to public repos) |
-| `spend.approve`       | Approve agent-initiated spending, within the person's envelope                |
-| `legal.approve`       | Approve legal sign-off actions: contracts, MSAs/DPAs and compliance filings   |
-| `org.change`          | Modify `.ah/org/` itself                                                      |
+| Category              | Meaning                                                                              |
+| --------------------- | ------------------------------------------------------------------------------------ |
+| `task.create`         | Start new agent work in the workspace                                                |
+| `task.steer`          | Send follow-up instructions to running sessions                                      |
+| `session.observe`     | Watch sessions without acting on them: the fleet monitoring stream, `list`, `show`   |
+| `session.complete`    | Mark an ended session complete (stopping it first if it still runs) or undo the mark |
+| `feedback.answer`     | Answer an agent's open feedback request on the developer's behalf                    |
+| `product.decision`    | Decide open product questions (changes `[status:proposed]` items)                    |
+| `requirements.change` | Modify authoritative requirements / `:origin: developer` content                     |
+| `publication.approve` | Approve outward-facing actions (posts, releases, emails, PRs to public repos)        |
+| `spend.approve`       | Approve agent-initiated spending, within the person's envelope                       |
+| `legal.approve`       | Approve legal sign-off actions: contracts, MSAs/DPAs and compliance filings          |
+| `org.change`          | Modify `.ah/org/` itself                                                             |
+
+`session.observe` and `session.complete` come from [Fleet-Monitoring.md](Fleet-Monitoring.md)
+(§ Session visibility, § Completing a session). `session.observe` is weaker than `task.steer`
+and is **not** implied by it: a role that may steer must also hold `session.observe` to see the
+session. A role's `session.observe` applies to a session only when the role covers **every**
+project the session touches (`projects`) and every sensitive data source it touches
+(`data_sources`, below).
+
+The `data_sources = [...]` scope key on a role is a list of globs over the full name of a
+sensitive data source, the name that follows `data-sources.` in
+[Sensitive-Data-Sources.md](Sensitive-Data-Sources.md) (for example `directory:finance`). A pattern
+is literal except `*`, which matches any run of characters, colons included, and must match the
+whole name; `kind:*` grants a whole kind. A role with no `data_sources` key covers no data source
+for `session.observe`. The key is spelled `data_sources`; Sensitive-Data-Sources.md writes the grant and its table
+as `data-sources`.
 
 Grants compose with project scope (`projects = [...]` on a role) and
 with the workspace's `--auto-answer` configuration: the effective
@@ -209,6 +233,8 @@ has no flag for most categories. How each category relates to it:
 | `feedback.answer`                                                                            | Auto-answerable by the Manager only when `allow_async_feedback` / `allow_answer_blocking` is set (`--auto-answer feedback`, `questions`, `permissions`)                                                                                                                                    |
 | `product.decision`                                                                           | Auto-answerable by the Manager only when `allow_product_decision` is set (`--auto-answer product-decisions`)                                                                                                                                                                               |
 | `requirements.change`, `publication.approve`, `spend.approve`, `legal.approve`, `org.change` | No boundary flag: the Manager never exercises these on its own authority. An instruction or proposal in the category is honored only when the requesting person (or suggester) holds the grant, and otherwise is recorded as a suggestion and routed along the category's escalation chain |
+| `session.observe`                                                                            | Read-only, so **not** boundary-gated: an agent observes what its principal's grants and its launcher chain already admit, and no `allow_*` flag bounds it                                                                                                                                  |
+| `session.complete`                                                                           | Bounded for agent callers by `allow_session_complete` (`launched`, the default: only sessions the agent launched, transitively; `none`; `any`), intersected with the grants of the person it acts for. A human needs the grant                                                             |
 | `task.create`, `task.steer`                                                                  | Not Manager decisions: governed only by the requesting person's grants (the intersection rule above)                                                                                                                                                                                       |
 
 `legal.approve` is in the last group and is deliberately **not** auto-answerable under
