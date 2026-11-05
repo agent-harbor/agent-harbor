@@ -255,3 +255,58 @@
    =test_a_progressing_command_gets_its_deadline_extended= becomes
    deterministic rather than merely likelier to pass, which is what the
    truncation fix alone buys.
+
+* 2026-11-05, run 42014450537: the prediction held, and macOS is the reference
+
+  The truncation fix landed and this test failed again, with the same message:
+
+  #+begin_example
+  a progressing command's deadline is extended, not concluded
+  (last action Some(Kill))
+  #+end_example
+
+  That is what this file said would happen -- "necessary, not provably
+  sufficient" -- so the EWMA repair stands and the I/O signal is the rest of
+  it. Worth noting the shard's numbers: =21525 tests run: 21524 passed, 1
+  failed=. This was the only failure.
+
+** macOS already does the right thing, and has a passing test for it
+
+   =progress/macos/mod.rs= documents its own mapping:
+
+   | =io_bytes=           | =proc_pid_rusage(RUSAGE_INFO_V4)= =ri_diskio_bytesread + ri_logical_writes= |
+   | =file_changes_count= | not sampled per process; file output shows up in =io_bytes=                  |
+
+   *=ri_logical_writes=* -- logical, not physical. It is the macOS counterpart
+   of =wchar=, and the second row says the design depends on it: macOS does not
+   sample file changes at all, because buffered file output already lands in
+   =io_bytes=. =test_io_delta= writes a file and asserts
+   =delta.io_bytes >= 256 * 1024=, and it passes.
+
+   Linux reads =write_bytes=, which is physical storage I/O. So:
+
+   | platform | I/O signal                                | a buffered file write |
+   |----------+-------------------------------------------+-----------------------|
+   | macOS    | =ri_diskio_bytesread + ri_logical_writes= | *registers at once*   |
+   | Linux    | =read_bytes + write_bytes=                | *invisible until writeback* |
+
+   The two platforms disagree about what I/O progress means, and macOS is the
+   one that matches the feature's purpose -- with a test to prove it. That
+   makes the Linux change a mirror of working code in the same crate rather
+   than a new idea: keep =read_bytes=, and count =wchar= where =write_bytes= is
+   counted now.
+
+** Why it is still not applied here
+
+   Not merely that =progress/linux= is =#[cfg(target_os = "linux")]= and this
+   workspace is aarch64-darwin. The sharper reason is that I cannot
+   *compile-check* it from here either -- =cargo clippy= and the commit hooks
+   see only this host's cfg -- so a type or syntax slip in a two-line change
+   would land unnoticed and break every Linux job in the workspace, which is a
+   far worse outcome than the intermittent failure it would be fixing.
+
+   For whoever is on Linux: the change is in =parse_io_content= and
+   =sample_linux= (=progress/linux/io.rs=, =progress/real_sampler.rs=), both of
+   which already list =rchar= and =wchar= in a comment above the parser and
+   then read neither. =test_io_delta='s macOS assertion is the shape the Linux
+   test should take.

@@ -185,6 +185,22 @@ export const SessionCardView = (props: SessionCardViewProps) => {
                 </>
               )}
             </Show>
+            {/* Host badge: the machine a session another machine registered
+                runs on (a direct session; a fleet session shows its origin). */}
+            <Show when={!props.origin && props.host}>
+              {host => (
+                <>
+                  <span
+                    data-testid="session-host"
+                    class="rounded border border-default px-1 text-secondary truncate"
+                    title={`Runs on ${host()}`}
+                  >
+                    {host()}
+                  </span>
+                  <span class="text-muted mx-1">·</span>
+                </>
+              )}
+            </Show>
             {/* Repo badge */}
             <span class="text-secondary truncate">{props.repoName}</span>
             <span class="text-muted mx-1">·</span>

@@ -60,6 +60,7 @@ const mockSessionValue = {
   sortOrder,
   setSortOrder,
   requestSessionsRefresh: () => {},
+  loadMoreSessions: () => {},
   stopSession: async () => {},
   cancelSession: () => {},
 };
