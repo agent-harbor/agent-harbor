@@ -468,10 +468,13 @@ describe('M8 center-panel Activity ⇄ Terminal switch', () => {
     const host = () => screen.getByTestId('instructions-card-host');
     expect(host().hasAttribute('inert')).toBe(true);
     expect(host().getAttribute('aria-hidden')).toBe('true');
+    // R26: the page root says which view is shown, so infinite animations can stop.
+    expect(screen.getByTestId('task-details').getAttribute('data-center-view')).toBe('terminal');
 
     fireEvent.click(screen.getByTestId('center-view-tab-activity'));
     await waitFor(() => expect(screen.queryByTestId('activity-timeline')).not.toBeNull());
     expect(host().hasAttribute('inert')).toBe(false);
+    expect(screen.getByTestId('task-details').getAttribute('data-center-view')).toBe('activity');
     expect(host().getAttribute('aria-hidden')).toBeNull();
     // The same card instance is still there: nothing was recreated.
     expect(within(host()).getByTestId('instructions-card')).toBeTruthy();
