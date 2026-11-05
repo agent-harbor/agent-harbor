@@ -1197,6 +1197,41 @@
     - webui/app/src/components/common/InboxNavigation.tsx - the Next and Prev buttons and the full page load they do today
     - specs/WebUI-Task-Details-Page.md, TDP-AREQ1 - the warm cache's design
 
+** M11: A fleet's inbox through the local daemon
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M4
+   :complexity: small
+   :END:
+
+   Operator expectation R30 (2026-11-05): the desktop app shows the
+   configured hub's inbox as its own (DAPP-AREQ3 in specs/Agent-Harbor-GUI.md,
+   macos-app on m1). Details delegated by the operator through the
+   agent-upgrades manager. Split agreed with macos-app: this milestone is the
+   daemon's merged GET /api/v1/inbox; macos-app relays the executor summary
+   and raises the OS notifications, keyed on (item.server, item.id).
+
+*** Deliverables
+    - [x] specs/Inbox-Prioritization.md § A fleet's inbox through the local daemon.
+    - [x] FleetUpstream::inbox, read by the daemon's connection pool (UpstreamBroker::fleet_inbox) with the catalog entry's credential.
+    - [x] The merge: each server's items tagged item.server, the servers' ordered lists merged by the rules the items show, positions renumbered, the earliest nextChangeAt; an unreachable server (an error, or no answer within 5 s) in degraded; a filtered read is the daemon's own.
+    - [x] ah inbox list names an item's server; the TS client types carry server and degraded.
+
+*** Verification
+    - test_name: test_fleet_inbox_merge_order
+      file: crates/ah-rest-server/src/inbox_tests.rs
+      description: Unit. Rules 1-4 across servers, each server's order kept where a mixed comparator could loop, ties to the local item then servers by name, renumbered positions, the earliest next change, and an unreachable server degraded.
+      status: passing 2026-11-05
+      falsifying_mutation: Merging by concatenation (local first, then servers) instead of taking the best first item fails it (applied 2026-11-05: red; reverted)
+    - test_name: e2e_daemon_inbox_merges_the_hub_inbox
+      file: crates/ah-rest-server/tests/inbox_fleet_merge_rest.rs
+      description: Higher layer. A real hub server with waiting sessions and a real daemon server with one; the daemon reads the hub over HTTP with the real RestClient. Its inbox serves its own item and the hub's tagged, in the merged order; a filtered read is its own; with the hub shut down, its own item and the hub as degraded.
+      status: passing 2026-11-05 (red under the same mutation)
+      allowed_mocks: the daemon's connection pool is a FleetUpstream holding a RestClient for the hub (justified in the file header); fleet_webui_m15 covers the pool against a real hub process
+
+*** Outstanding Tasks
+    - A priority change on a relayed item is not relayed to its server (PATCH /api/v1/sessions/{id} on the daemon does not forward fleet sessions).
+
 * References
   - docs/research/Prompt-Cache-Lifetimes/README.md - evidence index
   - docs/contributors/Designing-Automated-Tests.md - test layering and mocking rules

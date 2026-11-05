@@ -29,8 +29,8 @@
 use std::sync::{Arc, RwLock};
 
 use ah_rest_api_contract::{
-    CreateTaskRequest, CreateTaskResponse, ExecutorInventory, FleetServer, ProblemDetails, Session,
-    SessionStatus,
+    CreateTaskRequest, CreateTaskResponse, ExecutorInventory, FleetServer, InboxResponse,
+    ProblemDetails, Session, SessionStatus,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -196,6 +196,14 @@ pub trait FleetUpstream: Send + Sync {
     /// read over the daemon's connection.
     async fn session(&self, server: &str, session_id: &str) -> Result<Session, FleetUpstreamError> {
         let _ = session_id;
+        Err(FleetUpstreamError::UnknownServer(server.to_string()))
+    }
+
+    /// `server`'s inbox (its `GET /api/v1/inbox`), read over the daemon's
+    /// connection with the catalog entry's credential, for the merged inbox
+    /// (`specs/Inbox-Prioritization.md` § "A fleet's inbox through the local
+    /// daemon").
+    async fn inbox(&self, server: &str) -> Result<InboxResponse, FleetUpstreamError> {
         Err(FleetUpstreamError::UnknownServer(server.to_string()))
     }
 
