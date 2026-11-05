@@ -56,7 +56,8 @@
     "routes/portal/team.tsx",
     "routes/portal/usage.tsx"
   ],
-  "view": [],
+  "view": ["pages/task-details/TaskDetailsPageView.tsx"],
+  "vm": ["pages/task-details/task-details-page-vm.ts"],
   "story": [
     "routes/(app)/arena.stories.tsx",
     "routes/(app)/leaderboard.stories.tsx",
