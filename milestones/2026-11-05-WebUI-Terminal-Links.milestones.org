@@ -1,4 +1,4 @@
-#+TITLE: WebUI Terminal Links: Session Ids, Session Names, File Paths and URLs
+#+TITLE: WebUI Terminal Links Milestones
 
 * Document
   :PROPERTIES:
@@ -142,7 +142,7 @@
 
 ** M4: Browser test against a real daemon (TLINK-AREQ3, TLINK-AREQ7)
    :PROPERTIES:
-   :status: blocked
+   :status: completed
    :depends_on: M3
    :END:
 
@@ -152,11 +152,11 @@
 *** Verification
     - test_name: tlink_areq3_click_path_opens_sidebar_and_session_id_navigates
       description: Clicking a changed file's path opens its diff in the sidebar; the wrapped path's second row opens it too; near-misses are not links; clicking the short id changes the route with no document load and lands on the other session's page
-      status: failing
+      status: passing
       file: webui/e2e-tests/webui-term/test_webui_terminal_smart_links.spec.ts
 
 *** Outstanding Tasks
-    - Every step passes except the last: the other session's page crashes after the switch (issues/2026-11-05-task-page-crashes-after-client-side-switch-between-live-sessions.org, owner webui-taskpage).
+    - Passed on the merged tree (13.5 s). An earlier run failed at the switch on a page crash, resolved upstream by the page split (issues/2026-11-05-task-page-crashes-after-client-side-switch-between-live-sessions.org).
     - The test follows changed files: an unchanged file cannot open read-only (issues/2026-11-05-session-file-content-refuses-unchanged-files.org).
     - webui-qa re-tests on the real hub after the push.
 

@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-05
   :observed_in: agent-harbor agents (merge f8a418565c) plus the terminal links change, real workstation daemon, headless Chromium (test_webui_terminal_smart_links.spec.ts)
   :area: WebUI task details page, keyed per route id (TDP-AREQ14)
@@ -43,3 +43,12 @@
   document); the last assertion — the other session's terminal panel — fails
   on this crash. Trace: the test's =trace.zip=, console message from
   =AppErrorBoundary=.
+
+* Resolution
+
+  Resolved upstream before this issue was acted on: the task page's split
+  into a page View and ViewModel (4f84c9fd68, "split the task details route
+  into a page View and ViewModel") keys the page with =For= over a
+  one-element array instead of a keyed =Show=, which "tracks the page's own
+  reads and rebuilds it in a loop". With it merged, the reproduction test
+  =test_webui_terminal_smart_links.spec.ts= passes, the switch included.
