@@ -133,3 +133,34 @@ export function computeTerminalViewLayout(input: TerminalViewLayoutInput): Termi
     scroll,
   };
 }
+
+/** The font the terminal normally uses, and the smallest it is still legible at. */
+export const TERMINAL_FONT_PX = 13;
+export const TERMINAL_MIN_FONT_PX = 6;
+
+export interface FitFontInput {
+  /** The agent's grid; the pty is never resized to fit the browser. */
+  cols: number;
+  rows: number;
+  /** The space the terminal may use (the pane's content box). */
+  widthPx: number;
+  heightPx: number;
+  /** Measured at any font size: a cell's width and height per pixel of font size. */
+  cellWidthPerFontPx: number;
+  lineHeightPerFontPx: number;
+}
+
+/**
+ * The largest font (in half pixels, at most the normal one) at which the whole
+ * grid is inside the pane (TDP-AREQ10: no column or row is clipped, covered or
+ * scrolled out of view). An unmeasured pane keeps the normal font; below the
+ * minimum legible font the pane scrolls instead.
+ */
+export function fitFontSizePx(input: FitFontInput): number {
+  if (!(input.widthPx > 0) || !(input.heightPx > 0)) return TERMINAL_FONT_PX;
+  if (!(input.cellWidthPerFontPx > 0) || !(input.lineHeightPerFontPx > 0)) return TERMINAL_FONT_PX;
+  const byWidth = input.widthPx / (Math.max(1, input.cols) * input.cellWidthPerFontPx);
+  const byHeight = input.heightPx / (Math.max(1, input.rows) * input.lineHeightPerFontPx);
+  const fitted = Math.floor(Math.min(byWidth, byHeight) * 2) / 2;
+  return Math.max(TERMINAL_MIN_FONT_PX, Math.min(TERMINAL_FONT_PX, fitted));
+}

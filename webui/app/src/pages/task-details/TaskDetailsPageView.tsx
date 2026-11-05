@@ -1133,7 +1133,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   </div>
                   <Show when={terminalOpened()}>
                     <div
-                      class="min-h-0 flex-1 overflow-auto"
+                      class="min-h-0 min-w-0 flex-1 overflow-auto"
                       classList={{ hidden: centerView() !== 'terminal' }}
                       ref={hiddenWhen(() => centerView() !== 'terminal')}
                       aria-hidden={centerView() !== 'terminal' ? 'true' : undefined}
@@ -1142,9 +1142,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                       data-terminal-grid-rows={terminalGrid().rows}
                       data-terminal-scroll={terminalViewLayout().scroll ? 'true' : 'false'}
                       data-terminal-letterbox={terminalViewLayout().letterbox ? 'true' : 'false'}
-                      style={{
-                        'min-width': `${terminalViewLayout().desiredCenterWidthPx}px`,
-                      }}
                     >
                       {/* Remounted when the session ends while it is shown (the
                         live socket is replaced by the recording playback) and
