@@ -37,3 +37,66 @@
   =2026-11-05-webui-fleet-qa-repro.mjs= (this folder) drives the real hub in
   headless Chromium, read-only; it exits non-zero while the finding
   reproduces. Check ids are named below.
+
+* Findings (2026-11-05)
+
+** F6: premature validation
+
+   =DraftCardVM.validationErrors= listed every unmet requirement
+   unconditionally, so an empty draft card rendered them on first paint. The
+   card now records whether the user edited it (prompt input, model or
+   repository change) or tried to launch it (Enter while it cannot launch);
+   until then it shows no message, afterwards every unmet requirement.
+   Rule added to =specs/WebUI-PRD.md= "Task Entry Card".
+
+   Found while reviewing, not fixed here: Shift+Enter in the prompt does not
+   insert a newline, contrary to the PRD ("Shift+Enter creates a new line in
+   the text area"). The task list's =onKeyDown= (=TaskFeed.tsx=) passes every
+   key bubbling up from the draft card to =handleKeyboardNavigation=
+   (=FocusContext.tsx=), which calls =preventDefault= on any Enter, ArrowUp
+   or ArrowDown, so Shift+Enter inserts nothing and the arrow keys cannot
+   move the caret between lines of a multi-line prompt. The same handler is
+   why Enter on a card that cannot launch never inserted a newline either.
+   The fix is to skip list navigation for events from editable targets.
+
+** F5: branch-maintenance status 400
+
+   =GET /api/v1/starting-points/branch-maintenance/status= shared the
+   refresh triggers' "no configured tracked refs" check and answered 400 (and
+   501 without a maintenance service). The status read now answers 200 with
+   =configuredTrackedRefs=, =statuses= and =count= empty in both cases; the
+   refresh triggers keep their errors. The response shape is unchanged (the
+   type is handler-local, not in the OpenAPI contract). The WebUI already
+   treated an empty status as "no badge"; a VM test now pins that. Endpoint
+   documented in =specs/REST-Service/API.md= "Starting Points".
+
+** F7: what each side counts (no fix taken)
+
+   - Header (=ExecutorSummary=, =GET /api/v1/executors/summary=,
+     =handlers::executors::get_executor_summary=): =available/total=. =total=
+     is every host-registry entry visible to the caller, unavailable ones
+     included, plus every live gateway lease (BYO enrolled executor) not
+     already in the registry; =available= is the registry entries marked
+     available plus every such lease. Entitlement is not consulted. The
+     WebUI fetches it once per page load and per team switch; it never
+     refreshes while the page stays open.
+   - =ah executor list= (=GET /api/v1/executors=,
+     =handlers::capabilities::list_executors_legacy=): the *available*
+     registry entries plus the same live gateway leases (de-duplicated by
+     id), each row marked =usable= when =capabilities.entitled= (not usable
+     when it is another principal's self-enrolled machine, or another org's).
+     Scope: =--team= / =AH_TEAM= when given, else org-level; without
+     =--server= it reads the local daemon, not the hub.
+   - Hence, for the same server, caller scope and moment:
+     header =available= = number of listed executors >= number =usable=. A
+     header of 11 against 12 usable cannot come from one reading of one
+     server; it means the two readings differed in moment (a lease that
+     lapsed or appeared between them; the header is never refreshed), in
+     target (CLI without =--server= reads the local daemon) or, on a hosted
+     deployment, in team scope (the WebUI sends its active team; the CLI is
+     org-level by default). On the single-user hub the team does not apply.
+   - Open product questions, not decided here: should the badge count
+     executors the viewer may *use* (as the CLI's "usable") or every
+     connected one (as now); should its label say so ("11 connected", vs the
+     ambiguous "11/11"); should it refresh while the dashboard is open, and
+     how (poll interval or an executor-presence SSE event).

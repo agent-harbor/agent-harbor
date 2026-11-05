@@ -391,6 +391,14 @@ An empty task card is always visible at the top of the task feed for immediate t
   - "Agent(s)" is plural if multiple agents are selected
   - Enter key launches the task (calls Go button action)
   - Shift+Enter creates a new line in the text area
+- **Validation messages wait for the user**: an untouched card is incomplete,
+  not in error, and shows no validation message ("Prompt is required",
+  "Select at least one model", "Select a repository"). They appear once the
+  user edits the card (types in the prompt, changes the models or the
+  repository) or tries to launch it (Enter in the text area while the card
+  cannot launch); from then on every requirement still unmet is listed, so a
+  disabled Go button always has its reason beside it. Focusing a control,
+  hydrating a saved draft and filling a default branch are not edits.
 
 ##### Task Description Text Area
 
