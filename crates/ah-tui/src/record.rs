@@ -14266,6 +14266,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             recording_seek_rpc: None,
             earliest_buffered_byte: 0,
             backlog_floor_rx: None,
+            follower_updates_rx: None,
             // Post-record playback is not a joined shared session.
             live_session_event_rx: None,
             shared_view_banner: None,
@@ -17895,6 +17896,8 @@ mod daemon_session_client_migration_tests {
             acp_sock: None,
             task_manager_sock: Some(task_manager_sock.clone()),
             build: None,
+            commit: None,
+            log_file: None,
         };
         write_pid_file_atomic(&pid_file, &pid_contents)?;
 

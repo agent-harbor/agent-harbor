@@ -50,6 +50,7 @@ import {
 import { isServer } from 'solid-js/web';
 
 import type { LinkSpan, LinkTarget } from '@agent-harbor/webui-shared/lib/hit-test';
+import { createViewerReporter } from '@agent-harbor/webui-shared/lib/terminal-viewer';
 import type { BufferLike, CellRange } from '@agent-harbor/webui-shared/lib/terminal-buffer-text';
 import {
   TerminalAnchorTracker,
@@ -64,9 +65,9 @@ import {
 } from '../../lib/terminal-smart-links';
 import { TerminalLinksMenu, type TerminalLinksMenuItem } from './TerminalLinksMenu';
 
-// NOTE: `@xterm/xterm` and `@xterm/addon-fit` are CommonJS packages and must
-// never be evaluated during SSR (a top-level named import breaks the SSR module
-// runner). They are imported dynamically inside `onMount` (client-only) below,
+// NOTE: `@xterm/xterm` is a CommonJS package and must never be evaluated
+// during SSR (a top-level named import breaks the SSR module runner). It is
+// imported dynamically inside `onMount` (client-only) below,
 // so this module is SSR-safe and the route it lives in renders on the server.
 
 export interface TerminalGridSize {
@@ -100,7 +101,6 @@ interface TerminalInstance {
   write(data: string | Uint8Array, callback?: () => void): void;
   resize(cols: number, rows: number): void;
   onData(handler: (data: string) => void): void;
-  loadAddon(addon: unknown): void;
   /** Give the terminal keyboard focus; present on real xterm. */
   focus?(): void;
   open(container: HTMLElement): void;
@@ -231,11 +231,6 @@ function compareRanges(a: CellRange, b: CellRange): number {
   return a.start.y - b.start.y || a.start.x - b.start.x;
 }
 
-/** The fit addon's sizing, used by "Fit agent to window". */
-interface FitAddonInstance {
-  proposeDimensions?(): { cols: number; rows: number } | undefined;
-}
-
 /**
  * The `hello` frame the server opens the JSON framing with: the granted mode
  * and, when read-only, why. `null` for any other frame.
@@ -360,10 +355,8 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
   const readOnly = () => props.readOnly === true || grantedReadOnly() !== null;
   const readOnlyReason = () =>
     props.readOnly === true ? props.readOnlyReason : grantedReadOnly()?.reason;
-  // Set once the socket is wired: sends "Fit agent to window".
   // This viewer's size as `COLSxROWS`, on the pane for anything that watches it.
   const [viewerSizeAttr, setViewerSizeAttr] = createSignal<string | undefined>(undefined);
-  const [fitAgent, setFitAgent] = createSignal<(() => void) | null>(null);
 
   // Terminal links (specs/WebUI-Terminal-Links.md): the hovered link's
   // tooltip, the open menu (the keyboard list, or the files a path matches),
@@ -463,10 +456,7 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
       // Dynamic (client-only) imports keep this SSR-safe (xterm is CJS). The
       // interop handles both `{ Terminal }` (bundled ESM) and `{ default }`
       // (raw CJS namespace) shapes.
-      const [xtermMod, fitMod] = await Promise.all([
-        import('@xterm/xterm'),
-        import('@xterm/addon-fit'),
-      ]);
+      const xtermMod = await import('@xterm/xterm');
       // Client-only CSS side-effect (mocked out under vitest).
       await import('@xterm/xterm/css/xterm.css').catch(() => undefined);
       const host = container;
@@ -476,31 +466,21 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
       const TerminalCtor = (anyXterm.Terminal ??
         (anyXterm.default as { Terminal?: unknown } | undefined)?.Terminal ??
         anyXterm.default) as new (options: Record<string, unknown>) => TerminalInstance;
-      const anyFit = fitMod as unknown as { FitAddon?: unknown; default?: unknown };
-      const FitAddonCtor = (anyFit.FitAddon ??
-        (anyFit.default as { FitAddon?: unknown } | undefined)?.FitAddon ??
-        anyFit.default) as (new () => unknown) | undefined;
 
       const term = new TerminalCtor({
         cols,
         rows,
         convertEol: false,
-        cursorBlink: !props.readOnly,
+        // No blinking cursor: while any CSS animation runs, Chromium defers the
+        // socket's message and xterm's render to the next frame, adding about
+        // 25 ms to every echo (specs/WebUI-Terminal-Size.md, TSIZE-AREQ8).
+        cursorBlink: false,
         disableStdin: props.readOnly === true,
         fontFamily:
           'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace',
         fontSize: TERMINAL_FONT_PX,
         theme: { background: '#0b0f14' },
       });
-      let fitAddon: FitAddonInstance | undefined;
-      if (FitAddonCtor) {
-        try {
-          fitAddon = new FitAddonCtor() as FitAddonInstance;
-          term.loadAddon(fitAddon);
-        } catch {
-          // Fit addon is best-effort; the grid is authoritative from the agent.
-        }
-      }
       term.open(host);
 
       // TDP-AREQ10: the pane takes the place of the activity column, so a sidebar
@@ -509,21 +489,28 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
       // pane holds and reports that as this viewer's size. The agent's pty is sized
       // by the terminal sizing work (the minimum over the active viewers), never
       // from here. A pane with no size (hidden, a warm page) reports nothing.
-      let lastViewerSize = '';
-      const reportViewerSize = () => {
+      // The one measurement of this viewer's grid: what the pane and the
+      // session's viewer report (below) both use.
+      const measurePane = () => {
         const gridCols = term.cols;
         const gridRows = term.rows;
         const screenEl = host.querySelector<HTMLElement>('.xterm-screen');
-        if (!gridCols || !gridRows || !screenEl) return;
-        if (!(screenEl.offsetWidth > 0) || !(screenEl.offsetHeight > 0)) return;
+        if (!gridCols || !gridRows || !screenEl) return null;
+        if (!(screenEl.offsetWidth > 0) || !(screenEl.offsetHeight > 0)) return null;
         const style = getComputedStyle(host);
         const padding = (a: string, b: string) => (parseFloat(a) || 0) + (parseFloat(b) || 0);
-        const size = viewerGridForPane({
+        return viewerGridForPane({
           widthPx: host.clientWidth - padding(style.paddingLeft, style.paddingRight),
           heightPx: host.clientHeight - padding(style.paddingTop, style.paddingBottom),
           cellWidthPx: screenEl.offsetWidth / gridCols,
           cellHeightPx: screenEl.offsetHeight / gridRows,
         });
+      };
+      // Set once the live socket's viewer report exists (a recording has none).
+      let paneResized = () => {};
+      let lastViewerSize = '';
+      const reportViewerSize = () => {
+        const size = measurePane();
         if (!size) return;
         const key = `${size.cols}x${size.rows}`;
         if (key === lastViewerSize) return;
@@ -533,7 +520,12 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
       };
       let fitObserver: ResizeObserver | undefined;
       if (typeof ResizeObserver !== 'undefined') {
-        fitObserver = new ResizeObserver(() => requestAnimationFrame(reportViewerSize));
+        fitObserver = new ResizeObserver(() =>
+          requestAnimationFrame(() => {
+            reportViewerSize();
+            paneResized();
+          }),
+        );
         fitObserver.observe(host);
       }
       // An interactive terminal is ready to type into as soon as it shows.
@@ -673,8 +665,49 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
       // Forward keystrokes to the agent unless read-only — as asked, or as
       // the server granted. A paste arrives here as one string, already
       // wrapped in bracketed-paste markers when the agent enabled the mode.
+      // This panel is one of the session's viewers: it reports the grid its
+      // area holds at its fixed font and whether it is active; the server
+      // sizes the PTY to the smallest active viewer's grid
+      // (specs/WebUI-Terminal-Size.md).
+      const reporter = createViewerReporter({
+        measure: () => measurePane() ?? undefined,
+        send: frame => {
+          try {
+            socket?.send(JSON.stringify(frame));
+          } catch {
+            /* socket not ready */
+          }
+        },
+        // A warm page's terminal follows without being shown: not active.
+        visible: () =>
+          props.inputEnabled !== false &&
+          (typeof document === 'undefined' || document.visibilityState !== 'hidden'),
+        focused: () => typeof document !== 'undefined' && host.contains(document.activeElement),
+      });
+      const onActivity = () => reporter.activity();
+      const onVisibility = () => reporter.visibilityChanged();
+      host.addEventListener('focusin', onActivity);
+      host.addEventListener('pointerdown', onActivity);
+      host.addEventListener('keydown', onActivity);
+      // Losing focus starts the idle window: the panel had focus until now.
+      host.addEventListener('focusout', onActivity);
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', onVisibility);
+      }
+      paneResized = () => reporter.resized();
+      runWithOwner(owner, () =>
+        createEffect(
+          on(
+            () => props.inputEnabled !== false,
+            () => reporter.visibilityChanged(),
+            { defer: true },
+          ),
+        ),
+      );
+
       if (props.readOnly !== true) {
         term.onData((data: string) => {
+          reporter.activity();
           if (grantedReadOnly() !== null) return;
           if (props.inputEnabled === false) return;
           try {
@@ -727,8 +760,13 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
           // A successful connection resets the backoff, so a link that flaps
           // repeatedly recovers quickly each time rather than compounding.
           reconnectAttempts = 0;
+          // Every connection is a new viewer: report from scratch.
+          reporter.connected();
         });
-        next?.addEventListener('close', () => scheduleReconnect());
+        next?.addEventListener('close', () => {
+          reporter.disconnected();
+          scheduleReconnect();
+        });
         next?.addEventListener('message', onMessage);
         return next;
       };
@@ -793,28 +831,17 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
 
       socket = wire(openSocket());
 
-      // "Fit agent to window": one explicit resize to the grid that fits the
-      // panel. It resizes the agent for every viewer, so it is never sent
-      // automatically (specs/WebUI-PRD.md, "Terminal size & column layout").
-      setFitAgent(() => () => {
-        const proposed = fitAddon?.proposeDimensions?.();
-        if (!proposed || !(proposed.cols > 0) || !(proposed.rows > 0)) return;
-        try {
-          socket?.send(
-            JSON.stringify({
-              type: 'resize',
-              cols: Math.floor(proposed.cols),
-              rows: Math.floor(proposed.rows),
-            }),
-          );
-        } catch {
-          /* socket not ready */
-        }
-      });
-
       cleanup = () => {
         closedForGood = true;
         fitObserver?.disconnect();
+        reporter.dispose();
+        host.removeEventListener('focusin', onActivity);
+        host.removeEventListener('pointerdown', onActivity);
+        host.removeEventListener('keydown', onActivity);
+        host.removeEventListener('focusout', onActivity);
+        if (typeof document !== 'undefined') {
+          document.removeEventListener('visibilitychange', onVisibility);
+        }
         if (reconnectTimer !== undefined) clearTimeout(reconnectTimer);
         try {
           socket?.close();
@@ -851,21 +878,6 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
         >
           {readOnlyReason()}
         </div>
-      </Show>
-      <Show when={!readOnly() && !props.recordingUrl && fitAgent()}>
-        {fit => (
-          <div class="flex shrink-0 justify-end border-b border-bdr bg-surface-card px-2 py-0.5">
-            <button
-              type="button"
-              data-testid="terminal-fit-agent"
-              title="Resize the agent's terminal to this window. Every viewer sees the new size."
-              onClick={() => fit()()}
-              class="rounded px-2 py-0.5 text-xs text-secondary transition-colors hover:text-primary"
-            >
-              Fit agent to window
-            </button>
-          </div>
-        )}
       </Show>
       <div
         ref={container}

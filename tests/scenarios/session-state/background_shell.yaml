@@ -1,0 +1,26 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+# Session-state scenario (specs/Scenario-Format.md § Session-state scenarios).
+name: background_shell
+agent: claude-code
+description: >-
+  An explicit and an auto-backgrounded command keep the session waiting on
+  background work. Background commands do not block a safe checkpoint
+  (LU-AREQ8). TaskStop ends one.
+steps:
+  - hook: UserPromptSubmit
+    expect: { state: working }
+  - transcript: { backgroundCommand: { taskId: b1, command: just test-rust-package ah-core } }
+    expect: { state: working, background: 1 }
+  - transcript: { backgroundCommand: { taskId: b2, command: cargo build, auto: true } }
+    expect: { state: working, background: 2 }
+  - hook: Stop
+    expect: { state: waiting_on_background, needsInput: false, checkpoint: true, background: 2 }
+  - transcript: { taskNotification: { taskId: b1, status: completed } }
+    expect: { state: waiting_on_background, background: 1, queuedInput: 1 }
+  - transcript: { dequeue: {} }
+    expect: { state: working, background: 1 }
+  - transcript: { taskStop: { taskId: b2 } }
+    expect: { state: working, background: 0 }
+  - hook: Stop
+    expect: { state: waiting_on_operator, needsInput: true, checkpoint: true, background: 0 }

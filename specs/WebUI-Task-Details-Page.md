@@ -312,8 +312,10 @@ terminal grid is clipped, covered or scrolled out of view.
   ViewModel exposes as `terminalViewerSize`. A pane with no size (hidden, a warm
   page) reports nothing. The terminal work's rule sizes the agent's PTY as the
   minimum over the active viewers; this page never sends a resize for a sidebar
-  toggle. The wire message that carries the report is the terminal work's to
-  define (open). The pane declares no minimum width: the old minimum, the grid's
+  toggle. The same grid goes to the server as this viewer's report on the
+  terminal socket (`{"type":"viewer","cols","rows","active"}`,
+  [WebUI-Terminal-Size.md](WebUI-Terminal-Size.md) TSIZE-AREQ2); a warm page's
+  terminal reports itself inactive, so it never sizes the PTY. The pane declares no minimum width: the old minimum, the grid's
   natural width, pushed the pane past its column when a sidebar opened and hid
   its right part. The agent's PTY is not resized by a sidebar toggle. The terminal work owns
   the grid computation; this spec owns the pane contract.

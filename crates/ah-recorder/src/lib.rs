@@ -63,6 +63,7 @@ pub mod snapshot_payload;
 pub mod snapshots;
 pub mod terminal_size;
 pub mod terminal_state;
+pub mod viewer_grid;
 pub mod writer;
 
 // Re-export key types for convenience

@@ -215,6 +215,14 @@ registration, its last accepted upload, and its origin's reverse stream being
 connected now. The hub keeps the last upload time and acknowledged sequence
 of each direct session for this.
 
+- "Last heard" is kept **per origin device** (the daemon instance that registers and
+  uploads), not per session, so one answer serves every session of that device. It is
+  also the source from which a direct daemon's `executor.unreachable` and
+  `executor.recovered` transitions are derived by the fleet monitor
+  ([Fleet-Monitoring.md](Fleet-Monitoring.md) § Events, D16): the transition is the
+  moment the "last heard" of that device crosses the threshold below, in either
+  direction. The threshold is a hub setting this requirement leaves to be fixed
+  (no value is chosen here); the fleet monitor adds none of its own where this one exists.
 - _Rationale:_ a healthy quiet session re-registers rarely, so its last
   registration alone looks stale.
 - _Observed:_ a session that uploads but does not re-register shows a
@@ -229,6 +237,11 @@ holds for each executor (`available`, `degraded`, `offline`, …), and
 `healthy=true` matches `available` only. Each executor also carries
 `lastHeartbeatAt` and `connectedAt`.
 
+- The transition into and out of `offline` is the source of the fleet monitor's
+  `executor.unreachable` and `executor.recovered` for an enrolled executor
+  ([Fleet-Monitoring.md](Fleet-Monitoring.md) § Events, D16), so the two notions of an
+  executor being gone cannot disagree. The heartbeat age at which an executor reads
+  `offline` is the same threshold as in FOBS-AREQ10 and is not set here.
 - _Rationale:_ every executor reads `healthy` today, so the filter filters
   nothing.
 - _Observed:_ an executor whose heartbeats stopped reads `offline`.
@@ -475,7 +488,9 @@ Serves [FOBS-AREQ6](#fobs-areq6-sessions-are-listed-by-ah-sessions-connections-b
 [FOBS-AREQ8](#fobs-areq8-a-daemons-log-reaches-the-service-manager-and-one-command).
 
 - **`ah daemon status`** prints the daemon's `version`, `commit` and
-  `log_file` beside its pid, sockets and uptime.
+  `log_file` beside its pid, sockets and uptime. ✓ (from the PID file; `not reported` for
+  what it lacks: the commit of a build given no `GIT_SHA`, such as a local or
+  packaged build, and both fields of an older daemon's file)
 - **`ah daemon logs [--follow] [--since <duration>]`** reads the daemon's
   log: its log file for the on-demand daemon, its stderr through the service
   manager (the journal, or launchd's log) for a service-managed one.
@@ -652,25 +667,25 @@ Each decision was put to the operator with its options on 2026-11-03 and
 decided on 2026-11-04. The requirement it became is in
 [§2](#2-authoritative-requirements).
 
-| Decision | Question                                   | Decided                                                                                                                                                                            | Requirement                                                       |
-| -------- | ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
-| D1       | Where daemon introspection lives           | Session surfaces under `ah sessions` (renamed, singular removed), listing local and upstream sessions with filters; `ah servers` for connections only.                             | FOBS-AREQ6                                                        |
-| D2       | Where hub introspection lives              | Extend the existing resources; separate admin surfaces for anything privileged.                                                                                                    | FOBS-AREQ9                                                        |
-| D3       | How metrics are read                       | A configurable knob, with surfaces for the typical observability setups.                                                                                                           | FOBS-AREQ3                                                        |
-| D4       | Where logs go; `ah daemon` vs `ah server`  | Comply with stderr logging; `ah daemon logs`; `ah daemon` for this machine's daemon, `ah server` only for a hub.                                                                   | FOBS-AREQ7, FOBS-AREQ8                                            |
-| D5       | A per-request LLM proxy log at INFO        | DEBUG by default.                                                                                                                                                                  | FOBS-AREQ13                                                       |
-| D6       | The daemon in a registration               | Version and commit (a), and the instance (i); `isolated` confirmed. Fleet builds bump the build number.                                                                            | FOBS-AREQ5                                                        |
-| D7       | A recent-events ring                       | No ring.                                                                                                                                                                           | FOBS-AREQ15                                                       |
-| D8       | Scrubbing remote error text                | Every remote error text, in all four processes, passes `redact_secrets`; the text is kept.                                                                                         | FOBS-AREQ4                                                        |
-| D9       | A bounded QUIC handshake                   | Configurable, 15 s by default.                                                                                                                                                     | FOBS-AREQ12                                                       |
-| D10      | A fleet-wide view through the hub          | Relay through the reverse streams, admin only.                                                                                                                                     | FOBS-AREQ9                                                        |
-| D11      | What "last heard" means                    | The latest of last registration, last accepted upload and reverse stream connected now.                                                                                            | FOBS-AREQ10                                                       |
-| D12      | What executor health means                 | `health` becomes the real presence state.                                                                                                                                          | FOBS-AREQ11                                                       |
-| D13      | Naming a refused LLM proxy client          | The device id when known, and an 8-character digest prefix for an unknown credential.                                                                                              | FOBS-AREQ13                                                       |
-| D14      | Reading the LLM proxy's state              | A new `ah proxy status`.                                                                                                                                                           | FOBS-AREQ13                                                       |
-| D15      | Smaller choices                            | The 10-minute offline repeat; version, commit and log file in `ah daemon status`; the recorder's relay state in `ah sessions show --json`. `ah enroll` is retired into `ah login`. | FOBS-AREQ14, FOBS-AREQ8, FOBS-AREQ6, [CLI/login.md](CLI/login.md) |
-| D16      | Sessions that ended before a server joined | Superseded: a session goes to the server of the workspace it belongs to, chosen by a routing agent when there are several, not to every connected server.                          | [Session-Routing.md](Session-Routing.md)                          |
-| D17      | The name of the central side               | "Hub" everywhere: `ah hub`, `ah hubs`, `[hubs.<name>]`, `--hub`; old `[servers.*]` entries migrated on load.                                                                       | FOBS-AREQ16                                                       |
+| Decision | Question                                   | Decided                                                                                                                                                                                                       | Requirement                                                       |
+| -------- | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| D1       | Where daemon introspection lives           | Session surfaces under `ah sessions` (renamed, singular removed), listing local and upstream sessions with filters; `ah hubs` for connections only (named `ah servers` when decided; renamed by FOBS-AREQ16). | FOBS-AREQ6                                                        |
+| D2       | Where hub introspection lives              | Extend the existing resources; separate admin surfaces for anything privileged.                                                                                                                               | FOBS-AREQ9                                                        |
+| D3       | How metrics are read                       | A configurable knob, with surfaces for the typical observability setups.                                                                                                                                      | FOBS-AREQ3                                                        |
+| D4       | Where logs go; `ah daemon` vs `ah server`  | Comply with stderr logging; `ah daemon logs`; `ah daemon` for this machine's daemon, `ah server` only for a hub.                                                                                              | FOBS-AREQ7, FOBS-AREQ8                                            |
+| D5       | A per-request LLM proxy log at INFO        | DEBUG by default.                                                                                                                                                                                             | FOBS-AREQ13                                                       |
+| D6       | The daemon in a registration               | Version and commit (a), and the instance (i); `isolated` confirmed. Fleet builds bump the build number.                                                                                                       | FOBS-AREQ5                                                        |
+| D7       | A recent-events ring                       | No ring.                                                                                                                                                                                                      | FOBS-AREQ15                                                       |
+| D8       | Scrubbing remote error text                | Every remote error text, in all four processes, passes `redact_secrets`; the text is kept.                                                                                                                    | FOBS-AREQ4                                                        |
+| D9       | A bounded QUIC handshake                   | Configurable, 15 s by default.                                                                                                                                                                                | FOBS-AREQ12                                                       |
+| D10      | A fleet-wide view through the hub          | Relay through the reverse streams, admin only.                                                                                                                                                                | FOBS-AREQ9                                                        |
+| D11      | What "last heard" means                    | The latest of last registration, last accepted upload and reverse stream connected now.                                                                                                                       | FOBS-AREQ10                                                       |
+| D12      | What executor health means                 | `health` becomes the real presence state.                                                                                                                                                                     | FOBS-AREQ11                                                       |
+| D13      | Naming a refused LLM proxy client          | The device id when known, and an 8-character digest prefix for an unknown credential.                                                                                                                         | FOBS-AREQ13                                                       |
+| D14      | Reading the LLM proxy's state              | A new `ah proxy status`.                                                                                                                                                                                      | FOBS-AREQ13                                                       |
+| D15      | Smaller choices                            | The 10-minute offline repeat; version, commit and log file in `ah daemon status`; the recorder's relay state in `ah sessions show --json`. `ah enroll` is retired into `ah login`.                            | FOBS-AREQ14, FOBS-AREQ8, FOBS-AREQ6, [CLI/login.md](CLI/login.md) |
+| D16      | Sessions that ended before a server joined | Superseded: a session goes to the server of the workspace it belongs to, chosen by a routing agent when there are several, not to every connected server.                                                     | [Session-Routing.md](Session-Routing.md)                          |
+| D17      | The name of the central side               | "Hub" everywhere: `ah hub`, `ah hubs`, `[hubs.<name>]`, `--hub`; old `[servers.*]` entries migrated on load.                                                                                                  | FOBS-AREQ16                                                       |
 
 Two decisions about the stale worktree daemon were taken in its issue: the
 installed `ah` uses the primary daemon even from a shell that loaded an

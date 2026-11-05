@@ -30,6 +30,7 @@ pub mod desktop_cadence;
 pub mod desktop_protocol;
 pub mod desktop_requests;
 pub mod desktop_session;
+pub mod egress_host;
 pub mod executor_features;
 pub mod experimental_features;
 pub mod extra_capability;

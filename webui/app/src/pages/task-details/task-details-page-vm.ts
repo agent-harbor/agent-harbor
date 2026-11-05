@@ -296,6 +296,7 @@ function decodeRouteSegment(segment: string): string {
   }
 }
 import { getAppMenuSections } from '../../lib/nav-registry';
+import { scrollToAnchor } from '../../lib/scroll-to-anchor';
 import { HistoryReadRefused } from './history-types';
 import type { ChatHistorySessionDetailDto, ChatHistorySessionItemDto } from './history-types';
 import type { TaskDetailsServices } from './services';
@@ -311,6 +312,18 @@ export interface TaskDetailsPageOptions {
    * Default: always active.
    */
   active?: () => boolean;
+}
+
+/**
+ * The list a memo holds, or none when the memo has not run yet. Solid defers the
+ * first run of a memo created while a transition is pending (a client-side
+ * route change, which is how Next opens a page, TDP-AREQ14), and a memo read
+ * before it ran is `undefined` whatever its type says. A memo that reads another
+ * memo's list goes through here, so a page opened by a route change builds
+ * instead of failing on `.length` of nothing.
+ */
+function settledList<T>(read: () => T[]): T[] {
+  return (read() as T[] | undefined) ?? [];
 }
 
 export function createTaskDetailsPageVM(
@@ -413,6 +426,8 @@ export function createTaskDetailsPageVM(
   const [terminalGrid, setTerminalGrid] = createSignal<TerminalGridSize>({ cols: 80, rows: 24 });
   // This viewer's size (the whole cells its terminal pane holds at the fixed font),
   // reported to the terminal sizing work (TDP-AREQ10). Null until a pane is measured.
+  // This page's root element, set by the View: anchors are looked up inside it.
+  const [pageRoot, setPageRoot] = createSignal<HTMLElement | undefined>(undefined);
   const [terminalViewerSize, setTerminalViewerSize] = createSignal<TerminalGridSize | null>(null);
   let filesVisibleBeforeTerminal = true;
 
@@ -1438,7 +1453,7 @@ export function createTaskDetailsPageVM(
     return data.items.filter(item => item.status === 'pending');
   });
 
-  const pendingFeedbackCount = createMemo(() => pendingFeedbackItems().length);
+  const pendingFeedbackCount = createMemo(() => settledList(pendingFeedbackItems).length);
 
   const recentSessionEvents = createMemo((): SessionEvent[] => {
     const currentTask = task();
@@ -1909,7 +1924,7 @@ export function createTaskDetailsPageVM(
   });
 
   const fileInspectionError = createMemo((): string | null => {
-    if (hasLiveFiles() || filteredModifiedFiles().length > 0) return null;
+    if (hasLiveFiles() || settledList(filteredModifiedFiles).length > 0) return null;
     return sessionFilesError() ?? diffError();
   });
 
@@ -1932,11 +1947,8 @@ export function createTaskDetailsPageVM(
     }
 
     const anchorId = filePath.replace(/[^a-zA-Z0-9]/g, '-').toLowerCase();
-    const element = document.getElementById(anchorId);
-
-    if (element) {
-      element.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }
+    // Inside this page only: warm pages (TDP-AREQ1) can show the same file.
+    scrollToAnchor(pageRoot(), anchorId);
   };
 
   /**
@@ -2151,6 +2163,7 @@ export function createTaskDetailsPageVM(
     terminalReadOnly,
     terminalViewerSize,
     setTerminalViewerSize,
+    setPageRoot,
     terminalRecordingUrl,
     terminalViewLayout,
     terminalWatchOnly,

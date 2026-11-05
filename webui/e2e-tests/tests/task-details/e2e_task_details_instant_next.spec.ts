@@ -104,7 +104,7 @@ test.describe('TDP-AREQ1 instant Next', () => {
     // Open the first item through the inbox (the first Next press is a normal
     // navigation: nothing is warm before an item is on screen).
     await expect(async () => {
-      await page.getByTestId('inbox-next').click();
+      await page.locator('[data-testid="inbox-next"]:visible').click();
       await expect(page).toHaveURL(new RegExp(`/tasks/${FIRST}`), { timeout: 2000 });
     }).toPass();
 
@@ -121,6 +121,11 @@ test.describe('TDP-AREQ1 instant Next', () => {
     await page.waitForTimeout(1500);
     await page.evaluate(() => {
       (window as unknown as { __marker?: number }).__marker = 42;
+      // Tag every mounted page: the element that is shown after Next must carry the
+      // tag of the one that was hidden before it, or the page was rebuilt.
+      for (const el of document.querySelectorAll<HTMLElement>('[data-testid="warm-item"]')) {
+        el.dataset['tag'] = `before-${el.dataset['sessionId']}`;
+      }
     });
 
     const result = await page.evaluate(
@@ -128,6 +133,7 @@ test.describe('TDP-AREQ1 instant Next', () => {
         new Promise<{
           requests: string[];
           shown: string[];
+          shownTags: string[];
           marker: number | undefined;
           url: string;
         }>(resolve => {
@@ -135,14 +141,15 @@ test.describe('TDP-AREQ1 instant Next', () => {
           const before = w.__requests.length;
           (document.querySelector('[data-testid="inbox-next"]') as HTMLButtonElement).click();
           requestAnimationFrame(() => {
-            const shown = Array.from(
+            const shownEls = Array.from(
               document.querySelectorAll<HTMLElement>('[data-testid="warm-item"]'),
-            )
-              .filter(el => !el.hasAttribute('hidden') && !el.hasAttribute('inert'))
-              .map(el => el.dataset['sessionId'] ?? '');
+            ).filter(el => !el.hasAttribute('hidden') && !el.hasAttribute('inert'));
+            const ids = shownEls.map(el => el.dataset['sessionId'] ?? '');
+            const tags = shownEls.map(el => el.dataset['tag'] ?? 'untagged (a new element)');
             resolve({
               requests: w.__requests.slice(before),
-              shown,
+              shown: ids,
+              shownTags: tags,
               marker: w.__marker,
               url: location.pathname,
             });
@@ -151,6 +158,9 @@ test.describe('TDP-AREQ1 instant Next', () => {
     );
 
     expect(result.shown, 'exactly the neighbour is visible after one frame').toEqual([SECOND]);
+    expect(result.shownTags, 'the very element that was hidden is now shown').toEqual([
+      `before-${SECOND}`,
+    ]);
     expect(result.url, 'the address bar names the neighbour').toContain(`/tasks/${SECOND}`);
     expect(result.requests, 'no request was started on the click path').toEqual([]);
     expect(result.marker, 'the document was not reloaded').toBe(42);

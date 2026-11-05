@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Run one command with the voice PoC's sealed Gemini API key in its
+# environment (GEMINI_API_KEY, which talkers.py's GeminiTalker reads):
+#
+#   PoC/voice-mode/keys/with-gemini-key [--] <command> [args...]
+#
+# e.g. `keys/with-gemini-key latency/run.sh ...` or
+# `keys/with-gemini-key conductor/run.sh pytest tests/test_live_cloud.py`.
+# The key comes from the macOS Keychain item `just voice-gemini-key-setup`
+# sealed (gemini-key.sh), reaches the command only through its environment,
+# and is never printed or written to a file. An already set GEMINI_API_KEY
+# or GOOGLE_API_KEY is kept.
+set -euo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=gemini-key.sh
+source "$HERE/gemini-key.sh"
+
+if [[ "${1:-}" == -- ]]; then
+  shift
+fi
+if [[ $# -eq 0 || "${1:-}" == -h || "${1:-}" == --help ]]; then
+  echo "usage: $(basename "$0") [--] <command> [args...]" >&2
+  exit 2
+fi
+
+voice_gemini_key_export || exit 1
+exec "$@"

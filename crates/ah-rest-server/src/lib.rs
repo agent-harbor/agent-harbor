@@ -175,6 +175,7 @@ pub mod telemetry_badges;
 pub mod terminal_logs;
 /// The screen snapshot an attaching terminal follower is painted from.
 pub mod terminal_snapshot;
+pub mod terminal_viewers;
 /// Test-only: which unit tests may change the process environment
 /// (`serial(env)`) and which run beside each other (`parallel(env)`).
 #[cfg(test)]

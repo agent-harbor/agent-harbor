@@ -840,6 +840,7 @@ dependencies = [
 name = "ah-active-proxy"
 version = "0.6.16"
 dependencies = [
+ "ah-config-types",
  "ah-domain-types",
  "ah-llm-cost",
  "anthropic-ai-sdk",
@@ -848,11 +849,13 @@ dependencies = [
  "bytes",
  "h2 0.4.14",
  "http 1.4.2",
+ "rand_core 0.6.4",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
  "tokio",
  "tungstenite 0.24.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -871,6 +874,7 @@ name = "ah-agent-activity"
 version = "0.6.16"
 dependencies = [
  "ah-credentials",
+ "ah-scenario-format",
  "regex",
  "serde",
  "serde_json",
@@ -1336,6 +1340,7 @@ dependencies = [
  "ah-connectivity",
  "ah-core",
  "ah-cred-test-server",
+ "ah-credential-broker",
  "ah-credentials",
  "ah-credentials-tests",
  "ah-desktop-guiassert",
@@ -1944,6 +1949,7 @@ dependencies = [
 name = "ah-credential-broker"
 version = "0.6.16"
 dependencies = [
+ "ah-active-proxy",
  "ah-config-types",
  "ah-domain-types",
  "ci-skip-tracker",
@@ -1951,6 +1957,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "toml 0.8.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -3583,6 +3590,7 @@ dependencies = [
  "ci-skip-tracker",
  "thiserror 1.0.69",
  "tracing",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]

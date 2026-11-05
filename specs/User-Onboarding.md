@@ -324,6 +324,12 @@ pub enum ModeUnavailable {
     /// `AlwaysOnVoice` only: this computer has no background process to host
     /// the microphone listener. Rendered "Needs the Agent Harbor desktop app".
     ListenerNotInstalled,
+    /// `AlwaysOnVoice` only: no workspace has a Manager name yet
+    /// (`voice.desktop.leader` resolves to nothing), so there is no name to
+    /// listen for. Rendered "Name your Manager first". Choosing the disabled
+    /// control opens the Manager name step instead of switching the mode
+    /// (MN-Q14, decided 2026-11-04 by Zahary Karadjov).
+    NoManagerName,
 }
 
 pub struct DetectedBrowserProfile {
@@ -1908,7 +1914,11 @@ VMP-M9 of
 [2026-11-02-Voice-Mode-Prototypes](../milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org)).
 The scope choice in step 1 and the large set of suggestions were written on
 2026-11-04 to carry out the answers to MN-Q8, MN-Q10 and the suggestion pool;
-that wording awaits the operator's review.
+that wording awaits the operator's review, except that suggesting all 20
+admitted names now was decided 2026-11-04 by Zahary Karadjov (MN-Q17). The
+questions raised while writing it (MN-Q14 to MN-Q17) were decided 2026-11-04 by
+Zahary Karadjov; [Onboarding without a person to answer](#manager-name-non-interactive)
+carries out MN-Q15.
 
 This step asks the user to name their Manager and to set up voice. The rules
 it applies are in
@@ -2040,14 +2050,62 @@ reaches it through the onboarding REST API
   ([CLI/onboard.md](CLI/onboard.md)) runs this step alone in the terminal, and
   **Settings → Voice** in the desktop app runs it in the GUI. Run inside a
   workspace, either one offers "this workspace" as the place to save the name.
-- **Offered once to earlier users** (MN-Q11). A user who completed onboarding
-  before this step existed (`[onboarding].completed = true` with no
-  `[onboarding].voice`) is offered the step once, at the next automatic
+- **Offered once to earlier users** (MN-Q11). A user whose onboarding
+  completed without this step (`[onboarding].completed = true` with no
+  `[onboarding].voice`), because it ran before the step existed or ran
+  [without a person to answer](#manager-name-non-interactive) and without a
+  name (MN-Q15), is offered the step once, at the next automatic
   onboarding check, alone and not as the whole wizard. Declining that offer
   is recorded (`[onboarding].voice = "offered"`) and is not asked again;
   the user can still reach the step directly. Until the user names the
   Manager, always-on listening does not run
   ([Voice-Channel.md → Before a name is chosen](Voice-Channel.md#before-a-name-is-chosen)).
+
+<a id="manager-name-non-interactive"></a>
+
+### Onboarding without a person to answer
+
+_Decided 2026-11-04 by Zahary Karadjov (MN-Q15): a run without a person to
+answer finishes every other step and leaves naming to the next interactive run
+(the MN-Q11 offer), a script that knows a name passes `--manager-name <NAME>`,
+and always-on voice stays unavailable until a name is chosen. The rest of this
+section was written 2026-11-05 to carry out that answer and awaits the
+operator's review: that the option is accepted only with `--non-interactive`
+or `--defaults`, the user scope it saves to, the warning on stderr, the exit
+codes, the pinned value, the `[onboarding].voice` record, and that a scripted
+name counts as a skipped say-it check._
+
+`ah onboard --non-interactive` and `ah onboard --defaults` have nobody to
+choose a name, and the step has no default, so they never write one:
+
+- **Without `--manager-name`**, the run finishes every other step and leaves
+  this one undone. It writes `[onboarding].completed` as usual but not
+  `[onboarding].voice`, so the next interactive run makes the one-time offer of
+  [Redoing it and reaching it directly](#manager-name-redoing-it) (MN-Q11). The
+  run's summary says that the Manager has no name yet and names
+  `ah onboard --step manager-name`. It exits `0`: an unnamed Manager is the
+  specified state, not a failure.
+- **With `--manager-name <NAME>`** ([CLI/onboard.md](CLI/onboard.md)), for a
+  script that knows the name, the name is the script's choice, taken as a name
+  the user typed. The option is accepted only with `--non-interactive` or
+  `--defaults`; an interactive run asks for the name. It is checked against
+  vetting rules 1 to 5; a rule it fails is printed as the same warning the
+  interactive step shows, on stderr, and the name is accepted (MN-Q4). It is not ranked on synthetic voices (MN-Q16). It
+  is written in the user scope, the "every workspace" choice of step 1; a
+  workspace's own name is set by running the step in that workspace. A name
+  another workspace already uses is refused as in step 1: the run fails
+  (exit `1`) before any step runs, and nothing is written. A pinned
+  `voice.desktop.leader` is not overwritten and is reported like any other
+  pinned value. The step's record is written as
+  `[onboarding].voice = "completed"`.
+- **The voice parts are not run.** The say-it check and voice enrollment need
+  the user's voice, so neither runs, and always-on is not switched on. Without
+  a name `AlwaysOnVoice` reports `NoManagerName`, so always-on voice stays
+  unavailable until a name is chosen
+  ([Voice-Channel.md → Before a name is chosen](Voice-Channel.md#before-a-name-is-chosen)).
+  With a scripted name the say-it check counts as skipped, so always-on is not
+  enabled until the user runs the check through
+  `ah onboard --step manager-name` or Settings → Voice (MN-Q5).
 
 ### Per-workspace Manager names
 
@@ -2108,13 +2166,15 @@ Each is edited in place; the earlier wording is quoted here.
 
 The same `Data Structures` block gains the `ModeUnavailable` variant
 `ListenerNotInstalled`, for a computer without the listener's background
-process.
+process, and, by MN-Q14 (decided 2026-11-04 by Zahary Karadjov), the variant
+`NoManagerName`, for a computer where no workspace has a Manager name.
 
 <a id="manager-name-onboarding-decisions"></a>
 
 ### Decisions for this step
 
-Each answer was approved 2026-11-03 by Zahary Karadjov.
+MN-Q10, MN-Q11 and MN-Q13 were approved 2026-11-03 by Zahary Karadjov, and
+MN-Q15 was decided 2026-11-04 by Zahary Karadjov.
 
 - **MN-Q10:** naming the Manager is not skippable. There is no skip path and no
   fallback to "Harbor"; "Harbor" is never suggested and never a default.
@@ -2124,9 +2184,15 @@ Each answer was approved 2026-11-03 by Zahary Karadjov.
 - **MN-Q13:** onboarding offers always-on voice. The three approved statements
   listed in [Changes to approved text](#manager-name-changes-to-approved-text)
   are changed, and the `ListenerNotInstalled` unavailable reason is added.
+- **MN-Q15:** onboarding without a person to answer finishes every other step
+  and leaves naming to the next interactive run (the MN-Q11 offer). A script
+  that knows a name passes `ah onboard --manager-name <NAME>`. Always-on voice
+  stays unavailable until a name is chosen
+  ([Onboarding without a person to answer](#manager-name-non-interactive)).
 
-The questions raised while carrying these out (MN-Q14 to MN-Q17) are in
-[Voice-Channel.md → Open questions](Voice-Channel.md#manager-name-open-questions).
+The other questions raised while carrying these out, MN-Q14, MN-Q16 and
+MN-Q17 (decided 2026-11-04 by Zahary Karadjov), are recorded in
+[Voice-Channel.md → Decisions](Voice-Channel.md#manager-name-decisions).
 
 ---
 
@@ -2552,8 +2618,6 @@ Same backend logic, different presentation:
 - Should wizard offer to install missing agents? (e.g., `brew install codex`)
 - Should daemon installation be mandatory or optional?
 - Should wizard support offline mode (no REST API calls)?
-- The Manager name and voice setup step's remaining open questions (MN-Q14 to MN-Q17) are in
-  [Voice-Channel.md → Open questions](Voice-Channel.md#manager-name-open-questions).
 
 ---
 

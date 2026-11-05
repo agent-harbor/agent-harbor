@@ -832,7 +832,7 @@ The host defines four kinds. They share the frame/compositing model and differ i
 - **`slot`** is a tiny box in a host-managed inline location. The host
   registers each location and the content it accepts; a manifest names the
   location of each slot it contributes (`"slots": [{ "id": "ci", "location":
-"session-viewer.status-bar" }]`). `[status:proposed]` The first location is
+"session-viewer.status-bar" }]`). The first location is
   `session-viewer.status-bar`: a widget the user names in the status bar's
   template as `<plugin-id>.<id>`. It takes typed content through `slot/upsert`
   (its forms widest first, each a short text with an optional theme role, whether

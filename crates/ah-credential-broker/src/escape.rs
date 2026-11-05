@@ -382,3 +382,222 @@ mod tests {
         assert!(DEFAULT_SENTINEL.len() >= 24);
     }
 }
+
+#[cfg(test)]
+mod department_data_tests {
+    //! The department-data stage: financial and CRM PII in a tool output must
+    //! not reach the LLM provider (Department SaaS Connectors M2).
+    //!
+    //! This module's [`contains_sentinel`] is the **leak oracle**. It looks for a
+    //! value in raw, UTF-16, hex and base64 form, which is the set of shapes a
+    //! value survives into an outbound body as; using it here, rather than a
+    //! `str::contains`, means a tokenizer that merely re-encoded a value would
+    //! still fail the test.
+    //!
+    //! # What is not mocked
+    //!
+    //! The detectors, the tokenizer and the trust-class witnesses are the real
+    //! `ah-active-proxy::shield` and `ah-config-types::session_trust` code. The
+    //! only constructed thing is the tool output, a JSON document shaped like a
+    //! connector's result, with obviously-dummy values that are nonetheless
+    //! *structurally valid* (a real IBAN checksum, a real ABA checksum, a valid
+    //! EIN prefix), because a detector that validates cannot be exercised with
+    //! arbitrary digits.
+
+    use ah_active_proxy::shield::{ShieldPattern, ShieldSession, TokenKey, resolve_patterns};
+    use ah_config_types::session_trust::{SessionTrustClass, ThirdPartyGrantPresence};
+    use serde_json::json;
+
+    use super::contains_sentinel;
+
+    const IBAN: &str = "DE89370400440532013000";
+    const IBAN_PRINT: &str = "GB82 WEST 1234 5698 7654 32";
+    const ROUTING: &str = "021000021";
+    const EIN: &str = "12-3456789";
+    const SSN: &str = "123-45-6789";
+    const CRM_EMAIL: &str = "jane.doe@acme-customer.example.com";
+    const CRM_PHONE: &str = "+1 (415) 555-0132";
+    const SIGNATORY: &str = "Maria Garcia Lopez";
+
+    /// What the connector manifest names, as strings: resolved here, so an
+    /// unknown name fails the test the way it would fail a launch.
+    const MANIFEST_PATTERNS: &[&str] = &[
+        "iban",
+        "routing_number",
+        "tax_id_ein_ssn",
+        "stripe_live_key",
+        "crm_contact_pii",
+        "contract_signatory_pii",
+    ];
+
+    fn tool_output() -> serde_json::Value {
+        json!({
+            "vendor": {
+                "company": "Acme Supplies GmbH",
+                "stage": "negotiation",
+                "ytd_spend_usd": 48210,
+                "bank": { "iban": IBAN, "alt_iban_print": IBAN_PRINT, "routing": ROUTING },
+                "tax": format!("Vendor EIN {EIN}; owner SSN {SSN}"),
+                "contact": { "email": CRM_EMAIL, "phone": CRM_PHONE },
+            },
+            "memo": format!("Wire to {IBAN} (routing {ROUTING}) and cc {CRM_EMAIL}."),
+            "signature_block": format!("By: /s/ {SIGNATORY}\nTitle: Managing Director\nDate: 2026-01-02"),
+            // Look-alikes that must NOT be tokenized: a bad IBAN checksum, a
+            // nine-digit order id with no tax-id label and a bad ABA checksum,
+            // and an email-shaped build tag with no valid domain.
+            "lookalikes": "DE89370400440532013001 order 123456789 build@7",
+        })
+    }
+
+    fn session(trust_patterns: &[&str]) -> ShieldSession {
+        ShieldSession::new(
+            resolve_patterns(trust_patterns).expect("the manifest names registered patterns"),
+            TokenKey::from_bytes([0x5a; 32]),
+        )
+    }
+
+    /// The plan's verification test: IBANs, US routing and EIN numbers and CRM
+    /// contact emails in tool outputs are reversibly tokenized before the
+    /// outbound LLM request is built, and cleartext rehydration is blocked in a
+    /// `third_party_no_store` session.
+    #[test]
+    fn test_department_shield_patterns_tokenize_iban_ein_and_crm_pii() {
+        let secrets = [
+            IBAN, IBAN_PRINT, ROUTING, EIN, SSN, CRM_EMAIL, CRM_PHONE, SIGNATORY,
+        ];
+
+        // The outbound LLM request, as the proxy sees it before shielding.
+        let unshielded = json!({
+            "model": "any-model",
+            "messages": [{ "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "t1", "content": tool_output().to_string() }
+            ]}],
+        });
+        // Calibrate the oracle: it MUST find every value in the unshielded body,
+        // or "found none after shielding" would be satisfied by a broken oracle.
+        // (The body is JSON text inside JSON, so values are searched in the form
+        // the model would receive them.)
+        let unshielded_bytes = serde_json::to_vec(&unshielded).unwrap();
+        for secret in secrets {
+            assert!(
+                contains_sentinel(&unshielded_bytes, secret),
+                "oracle must find {secret:?} in the unshielded body"
+            );
+        }
+
+        // Shield the tool output exactly where the connector's output enters the
+        // conversation, then build the request from the shielded output.
+        let mut shield = session(MANIFEST_PATTERNS);
+        let mut output = tool_output();
+        let report = shield.tokenize_json(&mut output).expect("within the scan bound");
+        let outbound = json!({
+            "model": "any-model",
+            "messages": [{ "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "t1", "content": output.to_string() }
+            ]}],
+        });
+        let outbound_bytes = serde_json::to_vec(&outbound).unwrap();
+
+        // 1. No value survives in any encoding the oracle knows.
+        for secret in secrets {
+            assert!(
+                !contains_sentinel(&outbound_bytes, secret),
+                "{secret:?} reached the outbound LLM request"
+            );
+        }
+        // 2. Each class was actually detected (not merely removed by accident).
+        assert_eq!(
+            report.count(ShieldPattern::Iban),
+            3,
+            "bank.iban, the print form, and the memo"
+        );
+        assert_eq!(
+            report.count(ShieldPattern::RoutingNumber),
+            2,
+            "bank.routing and the memo"
+        );
+        assert_eq!(
+            report.count(ShieldPattern::TaxIdEinSsn),
+            2,
+            "one EIN and one SSN"
+        );
+        assert_eq!(
+            report.count(ShieldPattern::CrmContactPii),
+            3,
+            "contact.email and contact.phone by field, and the memo email by pattern"
+        );
+        assert_eq!(report.count(ShieldPattern::ContractSignatoryPii), 1);
+        // 3. What the model needs to reason survives: company, stage, aggregates.
+        let rendered = String::from_utf8(outbound_bytes).unwrap();
+        for kept in [
+            "Acme Supplies GmbH",
+            "negotiation",
+            "48210",
+            "Managing Director",
+        ] {
+            assert!(rendered.contains(kept), "{kept:?} must survive shielding");
+        }
+        // 4. Look-alikes are not over-tokenized (precision control).
+        for lookalike in ["DE89370400440532013001", "123456789", "build@7"] {
+            assert!(
+                rendered.contains(lookalike),
+                "{lookalike:?} is not PII and must be left alone"
+            );
+        }
+        // 5. Placeholders are the neutral engine token, stable per value: the
+        //    IBAN in `bank.iban` and in `memo` is one token.
+        assert_eq!(rendered.matches("[AH_TKN_").count(), report.total());
+        assert!(
+            shield.distinct_values() < report.total(),
+            "repeated values share a token"
+        );
+
+        // Reversible in a trusted-local session: the response path restores the
+        // original value.
+        let trusted = SessionTrustClass::for_session(ThirdPartyGrantPresence::Absent);
+        let model_reply = format!(
+            "Please wire to {}.",
+            output["vendor"]["bank"]["iban"].as_str().unwrap()
+        );
+        let restored =
+            shield.rehydrate_for(&trusted, &model_reply).expect("trusted-local rehydrates");
+        assert_eq!(restored.text.as_str(), format!("Please wire to {IBAN}."));
+        assert_eq!((restored.restored, restored.unrestored), (1, 0));
+
+        // Blocked in third_party_no_store: every token of the output refuses, and
+        // the refusal carries no value.
+        let no_store = SessionTrustClass::for_session(ThirdPartyGrantPresence::Present);
+        for token in rendered.match_indices("[AH_TKN_").map(|(at, _)| &rendered[at..at + 21]) {
+            let refusal = shield
+                .rehydrate_for(&no_store, token)
+                .expect_err("a third_party_no_store session never gets cleartext");
+            assert!(!refusal.to_string().contains(IBAN));
+        }
+        // And no rendering of the session leaks a value either.
+        let debug = format!("{shield:?}");
+        for secret in secrets {
+            assert!(!debug.contains(secret), "{secret:?} leaked through Debug");
+        }
+    }
+
+    /// A connector enables only the patterns it names. The Stripe example in the
+    /// spec shields keys, IBANs and routing numbers, not CRM contact data.
+    #[test]
+    fn a_pattern_a_connector_did_not_name_is_not_applied() {
+        let mut shield = session(&["stripe_live_key", "iban", "routing_number"]);
+        let (shielded, report) =
+            shield.tokenize_text(&format!("{IBAN} {ROUTING} {CRM_EMAIL} {EIN}")).unwrap();
+        assert_eq!(report.count(ShieldPattern::Iban), 1);
+        assert_eq!(report.count(ShieldPattern::RoutingNumber), 1);
+        assert_eq!(report.count(ShieldPattern::CrmContactPii), 0);
+        assert!(shielded.contains(CRM_EMAIL) && shielded.contains(EIN));
+    }
+
+    /// An unregistered name is a launch-time error, not a silent no-op.
+    #[test]
+    fn an_unregistered_pattern_name_fails_closed() {
+        for unknown in ["customer_email", "card_last4_context", "IBAN"] {
+            assert!(resolve_patterns(["iban", unknown]).is_err(), "{unknown}");
+        }
+    }
+}
