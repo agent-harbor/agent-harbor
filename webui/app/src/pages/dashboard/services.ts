@@ -20,6 +20,10 @@
 import type { DraftTask, apiClient } from '../../lib/api.js';
 import type { SessionsResponse, TasksResponse } from '../../lib/server-data.js';
 import type { RepositoryCatalog } from '../../state/repository-catalog';
+import type {
+  SessionDiffRead,
+  SessionEventsSubscribe,
+} from '../../contexts/SessionCardServicesContext';
 
 /** The agents the server offers: `GET /api/v1/agents`. */
 export type AgentsResponse = Awaited<ReturnType<typeof apiClient.listAgents>>;
@@ -65,6 +69,10 @@ export interface DashboardServices {
   pluginInbox?: DashboardPluginInbox;
   /** For the draft cards' repository and branch selectors; absent on the server. */
   repositoryCatalog?: RepositoryCatalog;
+  /** The live session event subscription the session cards follow their sessions through. */
+  events?: SessionEventsSubscribe;
+  /** A finished session card's change summary read. */
+  diffSession?: SessionDiffRead;
 }
 
 /** Builds a route's services. Called once, in the route's component body. */

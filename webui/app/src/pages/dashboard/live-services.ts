@@ -21,6 +21,7 @@ import { apiClient } from '~/lib/api.js';
 import { createRepositoryCatalog } from '~/state/repository-catalog';
 
 import { dashboardLogger as logger } from './logger';
+import { subscribeToSession } from '~/lib/sse-manager.js';
 import { getDraftsData, getSessionsData, getTasksData, getTeamsData } from './ssr-data';
 import type { DashboardServices } from './services';
 
@@ -141,6 +142,8 @@ export function createDefaultDashboardServices(): DashboardServices {
 
   return {
     data: { tasks, sessions, drafts, agents },
+    events: subscribeToSession,
+    diffSession: id => apiClient.diffSession(id),
     ...(repositoryCatalog ? { repositoryCatalog } : {}),
     // Gate the EXPERIMENTAL plugin inbox surface on `experimental.plugins`. Off by
     // default in every deployment: with the flag off no plugin inbox runtime is
@@ -221,6 +224,8 @@ export function createCsrDashboardServices(): DashboardServices {
 
   return {
     data: { tasks, sessions, drafts, agents },
+    events: subscribeToSession,
+    diffSession: id => apiClient.diffSession(id),
     ...(repositoryCatalog ? { repositoryCatalog } : {}),
     teams: {
       allowAll: false,
@@ -265,6 +270,8 @@ export function createSsrDashboardServices(): DashboardServices {
 
   return {
     data: { tasks, sessions, drafts },
+    events: subscribeToSession,
+    diffSession: id => apiClient.diffSession(id),
     teams: {
       allowAll: true,
       options: () => (teams() ?? []).map(team => ({ id: team.teamId ?? '', label: team.label })),

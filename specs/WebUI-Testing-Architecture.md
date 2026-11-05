@@ -664,9 +664,11 @@ the stories.
     the View.
   - Slices, each pushed on its own so it can be pinned: (1) the ViewModel owns
     what the route owns today (the reads, the scope, the plugin flags, the
-    repository catalog) and the route only wires; (2) the services and their
-    fake, with the story rendering the View; (3) the View adopts the
-    `DashboardContent` composition; (4) the parity test and the allowlist
+    repository catalog) and the route only wires; (2) the services (the reads,
+    and what the session cards reach: their event subscription and diff
+    read) and a fake over a fixture, with the story unchanged so that the
+    design under review does not regress; (3) the View adopts the
+    `DashboardContent` composition and the story renders the View; (4) the parity test and the allowlist
     entries (`index.tsx`, `index.csr.tsx`, `index.ssr.tsx` and the dashboard
     story) removed.
 - _Observed:_ the parity test for the dashboard and the allowlist shrinking.

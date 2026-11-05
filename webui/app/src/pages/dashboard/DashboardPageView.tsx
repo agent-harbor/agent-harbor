@@ -8,10 +8,11 @@
  */
 
 import { Meta, Title } from '@solidjs/meta';
-import { For, Show } from 'solid-js';
+import { For, Show, type JSX } from 'solid-js';
 
 import { DashboardLoading } from '../../components/dashboard/DashboardLoading';
 import LivePluginInbox from '../../components/plugins/LivePluginInbox';
+import { SessionCardServicesProvider } from '../../contexts/SessionCardServicesContext';
 import { TaskFeed } from '../../components/task-feed/TaskFeed';
 import type { DashboardPageVM } from './dashboard-page-vm';
 
@@ -66,15 +67,31 @@ export function DashboardPageView(props: { vm: DashboardPageVM }) {
         )}
       </Show>
       <Show when={vm.ready()} fallback={<DashboardLoading />}>
-        <TaskFeed
-          initialTasks={vm.tasks()!}
-          initialSessions={vm.sessions()!}
-          initialDrafts={vm.drafts()!}
-          {...(vm.availableModels() ? { availableModels: vm.availableModels()! } : {})}
-          {...(vm.repositoryCatalog ? { repositoryCatalog: vm.repositoryCatalog } : {})}
-          onDraftTaskCreated={vm.onDraftTaskCreated}
-        />
+        <SessionCardServices vm={vm}>
+          <TaskFeed
+            initialTasks={vm.tasks()!}
+            initialSessions={vm.sessions()!}
+            initialDrafts={vm.drafts()!}
+            {...(vm.availableModels() ? { availableModels: vm.availableModels()! } : {})}
+            {...(vm.repositoryCatalog ? { repositoryCatalog: vm.repositoryCatalog } : {})}
+            onDraftTaskCreated={vm.onDraftTaskCreated}
+          />
+        </SessionCardServices>
       </Show>
     </>
+  );
+}
+
+/** Provides the services' event subscription and diff read to the session cards, for those the services name. */
+function SessionCardServices(props: { vm: DashboardPageVM; children: JSX.Element }) {
+  return (
+    <SessionCardServicesProvider
+      services={{
+        ...(props.vm.events ? { subscribe: props.vm.events } : {}),
+        ...(props.vm.diffSession ? { diffSession: props.vm.diffSession } : {}),
+      }}
+    >
+      {props.children}
+    </SessionCardServicesProvider>
   );
 }
