@@ -18,6 +18,10 @@ fn task_help_snapshot() {
         "--delivery",
         "--follow",
         "--notifications",
+        // `--with <EXTENSION>` enables Extensions, a SaaS connector or
+        // department preset among them, for this one task
+        // (specs/Department-SaaS-Connectors.md).
+        "--with",
         // `--executor` names the machine a task must run on, reaching
         // `CreateTaskRequest.fleet.required_hosts`. Asserted here because the
         // REST contract has always accepted it and the CLI silently sent
