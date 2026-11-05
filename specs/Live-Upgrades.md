@@ -410,7 +410,7 @@ person expects the pane to behave as if the agent ran in it:
   becomes a resize frame. `SIGHUP` (pane closed) ends only the viewer: the
   session keeps running detached, and `ah session attach --running` reopens
   a window for it ([OD-1](#od-1-what-closing-the-pane-of-a-foreground-launch-means); today it ends the session).
-- **Closing the session.** The live viewer's close command (the `Ctrl+^`
+- **Closing the session.** The live viewer's close command (the `Ctrl+6`
   leader, then `F10`) stops the session: the agent is asked to exit, then
   signalled.
 - **The same commands.** The attach viewer offers everything the in-process
@@ -1166,6 +1166,37 @@ Serves: LU-AREQ3, LU-AREQ6.
 - `ah upgrade status` prints the installed version, the daemon's version,
   and one line per running session with its runner build, agent version,
   policy and upgrade state.
+  - The installed version is the runtime root the activation store's current
+    pointer names, for the daemon that store governs (§ Daemon replacement:
+    the one its activation recorded). An environment that names no store, or
+    a store that governs another daemon (an isolated `AH_HOME`), has none,
+    and then no build is `behind`.
+  - The daemon's version is the executable its PID file's payload identity
+    names: `current` when it lies under the installed root, `behind` when it
+    does not, `unknown` when there is no installed version or the identity
+    names no executable.
+  - A session's runner build is the runtime root of the runner live reference
+    that names the session (the reference the recorder writes in the
+    activation store, `session_id` in its metadata) and whose process still
+    runs: `current` under the installed root, `runner behind` otherwise, and
+    `unknown` when no such reference exists (a runner whose environment pins
+    no root). Should two live references name one session (a leftover whose
+    death cannot be told, § Stale runner references), the newer one counts.
+    Sessions that are not `running` are not listed, and neither is a
+    reference that names no listed session.
+  - Builds are judged by path, as the daemon replacement rule judges them:
+    one installed version reached through a root outside the current one (a
+    profile wrapper's store path, while the current pointer names a version
+    directory) reads `behind`.
+  - The agent version is the one the recorder reported, blank when it
+    reported none.
+  - It never starts a daemon: it reads the PID file, and with no daemon
+    running it says so and lists no sessions. It reads the store without
+    opening it, so it neither creates nor locks anything there. A source it
+    cannot read (the current pointer, the daemon's session list, a reference
+    file) is reported on its own line, and the rest is still printed.
+  - The policy and the agent upgrade state come with LU-M6 (§ Agent
+    Upgrades); until then the line carries the runner build only.
 - The WebUI's session list and session page show the same state as a badge;
   during `upgrading` the terminal panel shows the placeholder the viewers
   show.

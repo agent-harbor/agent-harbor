@@ -205,7 +205,9 @@ test.describe('Inbox Prioritization M5', () => {
     await expect(strip.getByTestId('inbox-explanation')).toHaveText(
       'High priority · waiting 2 hours',
     );
-    await expect(strip.getByTestId('priority-chip')).toHaveText('High');
+    // The priority is the light before the task name, not a chip in the strip (TDP-AREQ5).
+    await expect(page.getByTestId('priority-light')).toHaveAttribute('data-priority', 'high');
+    await expect(strip.getByTestId('priority-chip')).toHaveCount(0);
 
     // Prev walks the visited items back, not the order.
     await step(page, () => page.getByTestId('inbox-prev').click(), WARM);
@@ -268,8 +270,7 @@ test.describe('Inbox Prioritization M5', () => {
     const context = mockServer.createTestContext('inbox-m5-keys');
     await seed([context]);
     await open(page, context, `/tasks/${LOW}`);
-    const strip = page.getByTestId('inbox-item-strip');
-    await expect(strip.getByTestId('priority-control')).toHaveValue('low');
+    await expect(page.getByTestId('priority-light')).toHaveAttribute('data-priority', 'low');
 
     // The inline question card is on the Activity tab (a coding session
     // opens on its native terminal).
@@ -287,14 +288,13 @@ test.describe('Inbox Prioritization M5', () => {
     await answer.click();
     await answer.pressSequentially('12');
     await expect(answer).toHaveValue('12');
-    await expect(strip.getByTestId('priority-control')).toHaveValue('low');
+    await expect(page.getByTestId('priority-light')).toHaveAttribute('data-priority', 'low');
     expect(patches).toEqual([]);
 
     // `2` outside a text field sets high, and the chip follows.
     await answer.blur();
     await page.locator('body').press('2');
-    await expect(strip.getByTestId('priority-control')).toHaveValue('high');
-    await expect(strip.getByTestId('priority-chip')).toHaveText('High');
+    await expect(page.getByTestId('priority-light')).toHaveAttribute('data-priority', 'high');
     // Vacuity: the control did not move on its own; one PATCH carried it.
     expect(patches).toHaveLength(1);
 

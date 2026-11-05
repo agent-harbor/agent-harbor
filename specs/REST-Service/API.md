@@ -1562,6 +1562,16 @@ the machine and its last-seen time).
 - `POST /api/v1/sessions/{id}/pause`
 - `POST /api/v1/sessions/{id}/resume`
 
+#### Switch Session Account
+
+`[status:proposed]` (2026-11-04).
+
+- `POST /api/v1/sessions/{id}/account-switch` with `{ "target_account"?: string }`
+  → `200 { "previous_account", "account" }`. Switches the session's LLM
+  account now; `409 { "reason": "pinned" | "no_alternate" | "target_not_permitted" }`.
+  Semantics in
+  [Remote-LLM-Proxy-Account-Selection.md § Operator-initiated switch](../Remote-LLM-Proxy-Account-Selection.md#operator-initiated-switch).
+
 #### Update Session
 
 - `PATCH /api/v1/sessions/{id}` with `UpdateSessionRequest` → the updated session (`200`, the same shape as `GET /api/v1/sessions/{id}`). `PUT` on the same path is accepted as an alias.
@@ -1756,7 +1766,8 @@ and `project_id` query filters.
         "title": "Rework the vault unsealing",
         "host": "nixos-ci-bare-002",
         "agent": "Claude",
-        "status": "running"
+        "status": "running",
+        "label": "Rework the vault unsealing (nixos-ci-bare-002)"
       },
       "priority": "normal",
       "effectivePriority": "high",
@@ -1779,6 +1790,12 @@ and `project_id` query filters.
 - `kind` is `blocked_question`, `ended_turn`, `permission_gate`,
   `login_request` or `async_feedback`. A blocked question carries its text as
   `question`.
+- `session.label` is how every client names the session: its `title` (the
+  description, else the first line of the prompt, never a placeholder such as
+  "Unknown task") with the `host`, or, when the server knows no title, the
+  agent, the host and the first segment of the id
+  (`Claude Code on gpu-server-001 · 420a67fa`). How long the item has waited
+  is its `explanation`.
 - `id` is the session and the start of its wait: it stays the same while the
   item waits and differs for the session's next wait.
 - `boost` is present only while the item is boosted. `reasons` lists every
@@ -5104,6 +5121,24 @@ The endpoints require a `StartingPointProvider` to be configured on the server; 
   ```
 
   Response `400 Bad Request` if the id is not found. Response `501 Not Implemented` without a provider.
+
+- `GET /api/v1/starting-points/branch-maintenance/status` — in-flight and
+  last-result status of [tracked branch maintenance](../Session-Starting-Points.md#tracked-branch-maintenance).
+
+  Response `200 OK`:
+
+  ```json
+  { "configuredTrackedRefs": [], "statuses": [], "count": 0 }
+  ```
+
+  `configuredTrackedRefs` are the server's `starting-point.tracked-refs`;
+  `statuses` holds one entry per maintained `(project, ref, environment)` that
+  has been refreshed. A server that tracks no refs, or runs no maintenance
+  service, is in the ordinary unconfigured state and answers `200` with all
+  three empty, never an error: the WebUI reads this on every task-details load
+  and shows no maintenance badge for it. The refresh triggers
+  (`POST .../branch-maintenance/refresh` and `.../webhook`) are different: they
+  ask for work, and on a server with no tracked refs they answer `400`.
 
 #### Workspaces
 

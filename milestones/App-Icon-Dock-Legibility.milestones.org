@@ -1,0 +1,220 @@
+#+TITLE: App Icon Dock Legibility Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Done. The next pinned build's app bundle carries the brand-cyan-on-navy icon. Open: the operator may raise BSG-AREQ2's proposed 4.5:1 threshold.
+  :last_updated: 2026-11-05
+  :current_milestone: M6
+  :executive_summary: Operator request R29 (2026-11-05): the app icon's colours are barely legible in the macOS Dock, and the tray icon looks better. The shipped icon is pastel dots (#40C6FF to #D9D9FE) on a transparent canvas: 1.36:1 against a light Dock at 32 px, and 1.41:1 inside the grey tile macOS 26 gives an icon that does not fill Apple's grid. Three rounds of candidate colourings, all keeping the 12-dot shape, were served for review, and the operator picked brand cyan on navy. The pick is BSG-AREQ1 in Brand-Style-Guide.md; BSG-AREQ2 sets the minimum contrast at Dock size (4.5:1 at 32 px, proposed). Every icon asset is generated from one master (scripts/app_icon/), and a test fails any colouring below the threshold: the new icon measures 14.0:1 on both Docks.
+  :related_specs: [[file:../specs/Brand-Style-Guide.md][Brand-Style-Guide.md]], [[file:../specs/Agent-Harbor-GUI.md][Agent-Harbor-GUI.md § Animated Tray Icon]]
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: The app icon is legible at every Dock size on light and dark Docks, matches the tray icon the operator prefers, and is generated reproducibly from one source.
+  :related_specs: [[file:../specs/Brand-Style-Guide.md][Brand-Style-Guide.md]], [[file:../specs/Agent-Harbor-GUI.md][Agent-Harbor-GUI.md § Animated Tray Icon]]
+  :END:
+
+  Inventory of the icon assets on =agents= at 2db9f3aade. Every
+  asset below is a copy or raster of the same 12-dot mark:
+
+  | Asset                                         | Consumer                                                      |
+  |-----------------------------------------------+---------------------------------------------------------------|
+  | =electron-app/assets/icon.svg=                | the de facto master; written by =scripts/generate-electron-icons.sh= from an SVG embedded in it |
+  | =electron-app/assets/icon.icns=               | electron-builder mac, =nix/macos-app.nix= app bundle, the =background-app= recipe (ah-background bundle) |
+  | =electron-app/assets/icon.ico=                | electron-builder Windows, NSIS installer and uninstaller      |
+  | =electron-app/assets/icon.png=, =icons/*.png= | electron-builder Linux (AppImage, deb, rpm, .desktop)         |
+  | =assets/icon.{png,icns,ico}=                  | unreferenced; all three were one 588x261 PNG, not icons       |
+  | =assets/favicon.ico=                          | unreferenced copy of the WebUI favicon                        |
+  | =webui/app/src/assets/agent-harbor-icon.png=  | unreferenced 246 px PNG                                       |
+  | =webui/app/public/favicon.ico=                | WebUI favicon                                                 |
+  | =apps/agent-harbor.com/app/favicon.ico=, =apps/docs.agent-harbor.com/app/favicon.ico= | website and docs favicons |
+  | =packaging/nfpm/desktop/agent-harbor.desktop= | names the hicolor icon; no pixels of its own                  |
+
+  The tray icon is drawn at run time by =electron-app/src/main/tray-activity.ts=
+  (=renderTrayActivitySvg=): on macOS, black dots in light appearance and
+  white in dark; elsewhere the state colours (#22c55e, #3b82f6, …). Its
+  badge is white on slate-900 (#0f172a).
+
+  Wordmark logos (=assets/agent-harbor-logo.*=, =webui/app/public/brand.svg=,
+  the site's =logo.png=) are not app icons and are out of scope.
+
+* Milestones
+
+** M1: Diagnosis and candidate rounds
+   :PROPERTIES:
+   :status: done
+   :END:
+
+   Diagnosis: the shipped icon has pale colours (relative luminance 0.5 to
+   0.65, against 0.78 for a light Dock), no background of its own, and a
+   mark of twelve loose dots with no solid silhouette. On a dark Dock it
+   reads (8.4:1). On a light Dock, or in macOS 26's light grey tile, it
+   does not.
+
+   Render the shipped icon at Dock sizes on light and dark Docks and inside
+   the macOS 26 grey tile, and measure the contrast. Produce candidate
+   colourings and refine them over at least two rounds, each round with a
+   contact sheet that places the icons beside real neighbouring app icons.
+
+*** Deliverables
+    - [X] =scripts/app_icon/= (=just app-icon-contact-sheet=): the 12-dot
+      geometry as data, each colouring rendered to SVG and, with Pillow
+      alone, to pixels; WCAG contrast measured on the 32 px render (dot
+      centres against the empty field inside the mark) and the tile edge
+      against the Dock
+    - [X] Candidate files for every round in =scripts/app_icon/candidates/=
+    - [X] Round 1: six directions (A tray monochrome, B brand cyan on navy,
+      C tray blue, D light tile, E tray state colours, F cyan tile)
+    - [X] Round 2: D, E and C dropped; A, B and F refined; A2 and C′ added
+    - [X] Final round: A, A2, B, C′, F, served at http://m1-mini.local:6008
+
+*** Verification
+    - test_name: test_contact_sheet_renders_every_candidate
+      description: The renderer writes a sheet, the SVGs, every size and a metrics entry for every candidate in the JSON file.
+      status: passing
+
+    - test_name: test_shipped_icon_measures_below_threshold
+      description: The pre-R29 icon measures below 2:1 on a light Dock (1.36:1) and in the macOS 26 grey tile, anchoring the metric to the reported problem.
+      status: passing
+
+    - test_name: test_final_candidates_meet_aa_at_dock_size
+      description: Every final-round candidate measures at least 4.5:1 at 32 px on both Docks.
+      status: passing
+
+    Run with =just test-app-icon=.
+
+** M2: Operator picks a colouring
+   :PROPERTIES:
+   :status: done
+   :END:
+
+   The operator chooses one candidate from the review page. The agent
+   recommends but does not choose.
+
+   *Decision, 2026-11-05* (relayed by the manager =agent-upgrades=,
+   verbatim): "Let's go for the brand cyan on navy icon." That is
+   candidate B. The agent had recommended A2. The manager asked for a final
+   check of B's cyan-to-blue gradient against solid Brand Primary dots on
+   the same navy, and for the solid version unless it lost legibility. It
+   gained: 14.0:1 against 11.2:1 at 32 px, with the same outline
+   (=scripts/app_icon/candidates/r29-final-check.json=). The operator stated
+   no contrast minimum. 4.5:1 at 32 px is used and marked as proposed in the
+   spec.
+
+*** Deliverables
+    - [X] The pick, with the date, in this file
+    - [X] Final check of gradient against solid dots
+
+*** Verification
+    - test_name: test_final_check_solid_beats_gradient
+      description: Solid Brand Primary dots measure higher than B's cyan-to-blue gradient on both Docks, and the master is that solid variant.
+      status: passing
+
+** M3: Brand-Style-Guide requirement
+   :PROPERTIES:
+   :status: done
+   :depends_on: M2
+   :related_spec: [[file:../specs/Brand-Style-Guide.md][Brand-Style-Guide.md]]
+   :END:
+
+   Record the chosen palette and the legibility rule in
+   =specs/Brand-Style-Guide.md=. The spec's rules make specific colours a
+   means, so the palette is a non-negotiable constraint, =BSG-AREQ1: The app
+   icon is brand cyan on navy=, recorded as the operator's decision with the
+   date. Legibility is an outcome, =BSG-AREQ2: The app icon is legible at
+   Dock size=, with the threshold marked as proposed. The design subsection
+   names the master that every asset is generated from.
+
+*** Deliverables
+    - [X] =BSG-AREQ1= and =BSG-AREQ2= under a new Authoritative Requirements
+      section of =specs/Brand-Style-Guide.md=
+    - [X] An "App Icon" subsection under Logo Variants, linking the master
+      and generator
+
+*** Verification
+    - test_name: test_master_matches_brand_style_guide
+      description: Parses the palette table of BSG-AREQ1 and checks the master uses exactly those colors and mark size, so spec and master cannot drift.
+      status: passing
+
+** M4: Regenerate every asset from the master
+   :PROPERTIES:
+   :status: done
+   :depends_on: M3
+   :END:
+
+   One master (the 12-dot geometry plus the chosen colouring, as JSON) and
+   one generator replace the SVG embedded in
+   =scripts/generate-electron-icons.sh=. The generator writes every asset in
+   the inventory: the SVG, the PNG sizes 16 to 1024, the =.icns=, the =.ico=
+   files and the favicons. The =.icns= is written directly, one PNG block
+   per representation: Pillow's writer omits the 16 and 32 px 1x blocks
+   (=icp4=, =icp5=), and the old script needed =iconutil=. Apple's
+   =iconutil= on m1-mini decodes all ten blocks. Favicons crop to the tile,
+   because Apple's inset wastes a fifth of a 16 px image.
+
+*** Deliverables
+    - [X] =scripts/app_icon/master.json= and =generate.py=;
+      =scripts/generate-electron-icons.sh= and =just electron-generate-icons=
+      delegate to it
+    - [X] Every inventoried asset regenerated and committed
+    - [X] =electron-app/assets/icons/README.md= points at the generator
+    - [X] The =verify-app-icon= pre-commit hook also runs on changes to the
+      assets and the spec
+
+*** Verification
+    - test_name: test_committed_icon_assets_match_master
+      description: Regenerates into a temporary tree and compares the pixels of every committed asset; fails on a hand-edited bitmap or an unregenerated master change.
+      status: passing
+
+    - test_name: test_icns_has_every_dock_representation
+      description: Every .icns holds the ten blocks icp4, ic11, icp5, ic12, ic07, ic13, ic08, ic14, ic09 and ic10 at their exact sizes.
+      status: passing
+
+    - test_name: test_ico_has_every_windows_size
+      description: Each .ico holds 16, 24, 32, 48, 64, 128 and 256 px frames (favicons also 72 and 96).
+      status: passing
+
+** M5: Dock-size contrast test
+   :PROPERTIES:
+   :status: done
+   :depends_on: M3
+   :END:
+
+   A test renders the master at 32 px, the smallest Dock size at 1x, on the
+   light and dark Dock backdrops. It fails when the contrast between the
+   dots and the field is below the =BSG-AREQ2= threshold, which it reads
+   from the spec. It also checks the committed 32x32 PNG, the 32 px =.ico=
+   frame and the 32 px 1x block of the =.icns=: the pixels the Dock shows.
+
+*** Deliverables
+    - [X] =DockLegibilityTest= in =scripts/app_icon/test_app_icon.py=
+
+*** Verification
+    - test_name: test_app_icon_contrast_at_dock_size
+      description: The master and the shipped 32 px rasters meet BSG-AREQ2's threshold on light and dark Docks (14.0:1 measured).
+      status: passing
+
+    - test_name: test_contrast_check_rejects_the_previous_icon
+      description: The same check fails the pre-R29 icon on a light Dock (1.36:1), proving it catches the reported problem.
+      status: passing
+
+** M6: Land on =agents=
+   :PROPERTIES:
+   :status: done
+   :depends_on: M4, M5
+   :END:
+
+   Push to =agents=, so the next pinned build's app bundle carries the
+   new icon.
+
+*** Deliverables
+    - [X] Tests from M1, M3, M4 and M5 pass locally (=agents= has no CI):
+      =just test-app-icon=, 16 tests
+    - [X] Pushed to =agents=; the operator sees the new icon in the Dock
+      after the next pin
+
+*** Verification
+    - test_name: test_app_bundles_use_the_generated_icns
+      description: electron-builder, nix/macos-app.nix and the background-app recipe all take the generated electron-app/assets/icon.icns, so the next pin's bundle carries it.
+      status: passing

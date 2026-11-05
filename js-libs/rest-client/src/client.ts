@@ -32,6 +32,8 @@
 import { ApiClientError } from './errors.js';
 import type {
   InboxResponse,
+  ResolvePathRequest,
+  ResolvePathResponse,
   SessionPriority,
   AdminCustomer,
   AdminCustomerDetail,
@@ -4251,6 +4253,20 @@ export class ApiClient {
     return this.request(
       `/sessions/${encodeURIComponent(id)}/files/${encodeBranchFilePath(path)}${suffix ? `?${suffix}` : ''}`,
     );
+  }
+
+  /**
+   * Resolves one path token against the session's workspace
+   * (`POST /api/v1/sessions/{id}/resolve-path`, specs/Click-To-Open-File.md
+   * § Transport). The server runs the executor's resolver on the workspace it
+   * holds or reaches; the candidates are ranked, and none means the token names
+   * nothing there.
+   */
+  async resolveSessionPath(id: string, request: ResolvePathRequest): Promise<ResolvePathResponse> {
+    return this.request<ResolvePathResponse>(`/sessions/${encodeURIComponent(id)}/resolve-path`, {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
   }
 
   /**

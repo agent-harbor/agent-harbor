@@ -42,6 +42,10 @@ function writeTestLog(name: string, body: string): string {
 }
 
 vi.mock('@solidjs/router', () => ({
+  A: (props: { href: string; children: unknown }) => (
+    <a href={props.href}>{props.children as never}</a>
+  ),
+  useLocation: () => ({ pathname: '/tasks/x' }),
   useNavigate: () => navigateMock,
   useParams: () => ({ id: 'task-loop-1' }),
   // The sidebar's history query lives in `?q=`; these tests start without one.

@@ -145,12 +145,201 @@ pub unsafe fn canonical_symbol<T>(symbol: &'static str, local: *mut T) -> *mut T
 /// # Safety
 ///
 /// Resolves the original (uninterposed) symbol.
+///
+/// `dlsym(RTLD_NEXT)` finds the next definition after the calling library.
+/// When a second copy of a stackable-hooks library is loaded (a shim
+/// preloaded on top of another copy of itself, or of another version), that
+/// definition is the other copy's exported hook. Its body calls
+/// `__stackable_dispatch_<symbol>`, which the dynamic linker binds to the
+/// first copy's dispatcher by ordinary interposition, and that dispatcher
+/// calls this resolved pointer again: the process recurses until its stack
+/// overflows. Every copy shares one registry (`canonical_symbol`), so the
+/// real function is the first definition loaded after the **last** copy
+/// ([`skip_stackable_copies`]).
+///
+/// With one copy loaded (the usual case) this is `dlsym(RTLD_NEXT)` alone:
+/// whether others are loaded is decided once ([`other_copies_loaded`]), so
+/// a hooked call in a signal handler or a `vfork` child does no more than
+/// before.
 pub unsafe fn resolve_original(
     symbol: &'static str,
     _mach_symbol: &'static str,
     _dispatch: *const c_void,
 ) -> *const c_void {
-    dlsym_next(symbol) as *const c_void
+    let next = dlsym_next(symbol) as *const c_void;
+    if !other_copies_loaded() {
+        return next;
+    }
+    let real = skip_stackable_copies(symbol, next);
+    if real.is_null() {
+        panic!(
+            "stackable-hooks: unable to find underlying function for {}",
+            symbol
+        );
+    }
+    real
+}
+
+/// The propagation registry every stackable-hooks library exports, by which
+/// a loaded copy is counted (every version since 0.6.16 has it).
+const COPY_MARKER: &[u8] = b"__STACKABLE_PROPAGATION_REGISTRY\0";
+
+/// The prefix of the per-symbol registry every stackable-hooks library
+/// exports (`__STACKABLE_SHARED_<symbol>`), by which a copy hooking a given
+/// symbol is recognised.
+const SHARED_PREFIX: &[u8] = b"__STACKABLE_SHARED_";
+
+/// [`other_copies_loaded`]'s answer: 0 not decided, 1 this copy alone, 2
+/// several.
+static COPIES: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// Whether another stackable-hooks library is loaded beside this one.
+/// Decided once, by this library's constructor (outside any hooked call),
+/// or by a resolution that runs before it (a hooked call from an earlier
+/// constructor). A copy loaded later by `dlopen` is not seen.
+fn other_copies_loaded() -> bool {
+    match COPIES.load(Ordering::Acquire) {
+        1 => false,
+        2 => true,
+        _ => {
+            let several = unsafe { count_copies() } > 1;
+            COPIES.store(if several { 2 } else { 1 }, Ordering::Release);
+            several
+        }
+    }
+}
+
+#[ctor::ctor]
+fn decide_other_copies() {
+    let _ = other_copies_loaded();
+}
+
+/// How many loaded objects are stackable-hooks libraries.
+unsafe fn count_copies() -> usize {
+    let mut object = object_of(count_copies as *const c_void);
+    if object.is_null() {
+        return 1;
+    }
+    while !(*object).l_prev.is_null() {
+        object = (*object).l_prev;
+    }
+    let mut copies = 0;
+    while !object.is_null() {
+        if !defined_in(object, COPY_MARKER.as_ptr() as *const c_char).is_null() {
+            copies += 1;
+        }
+        object = (*object).l_next;
+    }
+    copies
+}
+
+/// The leading fields of glibc's `struct link_map` (`<link.h>`), which are
+/// public and stable; the rest of the structure is private to glibc.
+#[allow(dead_code)] // `l_next` and `l_prev` are read; the others fix the layout.
+#[repr(C)]
+struct LinkMapPrefix {
+    l_addr: usize,
+    l_name: *const c_char,
+    l_ld: *const c_void,
+    l_next: *const LinkMapPrefix,
+    l_prev: *const LinkMapPrefix,
+}
+
+const RTLD_DL_LINKMAP: libc::c_int = 2;
+
+#[link(name = "dl")]
+extern "C" {
+    fn dladdr1(
+        addr: *const c_void,
+        info: *mut libc::Dl_info,
+        extra_info: *mut *mut c_void,
+        flags: libc::c_int,
+    ) -> libc::c_int;
+}
+
+/// The loaded object that contains `addr`, as its `link_map`.
+unsafe fn object_of(addr: *const c_void) -> *const LinkMapPrefix {
+    let mut info: libc::Dl_info = core::mem::zeroed();
+    let mut map: *mut c_void = core::ptr::null_mut();
+    if dladdr1(addr, &mut info, &mut map, RTLD_DL_LINKMAP) == 0 {
+        return core::ptr::null();
+    }
+    map as *const LinkMapPrefix
+}
+
+/// `symbol` (NUL-terminated) as defined by `object` itself, not by one of
+/// its dependencies.
+///
+/// The lookup needs a `dlopen` handle: glibc fills an object's own search
+/// list only for the main program and for objects opened with `dlopen`, so a
+/// `link_map` of a preloaded library is not a usable `dlsym` handle (a first
+/// version of this fix used one and found nothing). `RTLD_NOLOAD` returns the
+/// handle of the already loaded object without loading anything; the result
+/// is checked to lie in `object`, because the handle's search list continues
+/// into its dependencies.
+unsafe fn defined_in(object: *const LinkMapPrefix, symbol: *const c_char) -> *const c_void {
+    let name = (*object).l_name;
+    if name.is_null() || *name == 0 {
+        // The main program and the vDSO, which come before every preloaded
+        // library and define nothing the copies need.
+        return core::ptr::null();
+    }
+    let handle = libc::dlopen(name, libc::RTLD_NOLOAD | libc::RTLD_LAZY);
+    if handle.is_null() {
+        return core::ptr::null();
+    }
+    let found = dlsym(handle, symbol);
+    libc::dlclose(handle);
+    if !found.is_null() && object_of(found) == object {
+        found
+    } else {
+        core::ptr::null()
+    }
+}
+
+/// Whether `object` is a copy of a stackable-hooks library hooking
+/// `symbol`: it defines that symbol's registry.
+unsafe fn is_stackable_copy(object: *const LinkMapPrefix, symbol: &str) -> bool {
+    let name = symbol.trim_end_matches('\0').as_bytes();
+    // A fixed buffer, NUL-terminated by its zeroes.
+    let mut marker = [0u8; 160];
+    let length = SHARED_PREFIX.len() + name.len();
+    if length + 1 > marker.len() {
+        return false;
+    }
+    marker[..SHARED_PREFIX.len()].copy_from_slice(SHARED_PREFIX);
+    marker[SHARED_PREFIX.len()..length].copy_from_slice(name);
+    !defined_in(object, marker.as_ptr() as *const c_char).is_null()
+}
+
+/// `next` (the result of `dlsym(RTLD_NEXT)`), or, when it lies in another
+/// stackable-hooks copy, the first definition of `symbol` loaded after the
+/// last such copy, in link-map (load) order. An unrelated library that
+/// interposes `symbol` between two copies is skipped with them: its hook is
+/// not called, which is better than the recursion it would close.
+unsafe fn skip_stackable_copies(symbol: &'static str, next: *const c_void) -> *const c_void {
+    let first = object_of(next);
+    if first.is_null() || !is_stackable_copy(first, symbol) {
+        return next;
+    }
+    let mut last = first;
+    let mut object = (*first).l_next;
+    while !object.is_null() {
+        if is_stackable_copy(object, symbol) {
+            last = object;
+        }
+        object = (*object).l_next;
+    }
+    let symbol_ptr = symbol.as_ptr() as *const c_char;
+    let mut object = (*last).l_next;
+    while !object.is_null() {
+        let found = defined_in(object, symbol_ptr);
+        if !found.is_null() {
+            return found;
+        }
+        object = (*object).l_next;
+    }
+    core::ptr::null()
 }
 
 #[macro_export]

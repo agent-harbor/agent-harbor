@@ -27,7 +27,9 @@ the resolution **on the executor** — the process that drives the session and o
 the workspace — which **eagerly** matches path tokens against its workspace file
 index as content is produced and ships the results as a **sidecar source map**
 alongside the content. The client only consumes that map to render links and
-hit-test the mouse; it never scans for paths or resolves them.
+hit-test the mouse; it never scans for paths or resolves them, except the
+WebUI terminal panel (see the amendment under
+[WebUI (Task Details page)](#webui-task-details-page)).
 
 ## User-facing behavior
 
@@ -69,6 +71,16 @@ Keyboard parity: a focused path token can be opened with
 > [WebUI-PRD.md](WebUI-PRD.md)); the open target is the diff sidebar, not a new
 > terminal pane. The xterm.js buffer is linkified from the same server source map,
 > using the same map-driven hit-testing as the terminal SessionViewer.
+>
+> **Amendment (2026-11-05, operator request R24):** the WebUI terminal panel
+> also recognizes path-shaped tokens in its own buffer, and resolves each one
+> before it shows a link: an executor span covering the token first, then
+> `POST /sessions/{id}/resolve-path` (on hover, cached per token), then a
+> file-metadata check of a workspace-relative token where the server cannot
+> run `resolve-path` for the session. A token that resolves to nothing is
+> still never a link. This is the one client that scans text for paths; the
+> activity timeline and the TUI keep the rule below. Requirements:
+> [WebUI-Terminal-Links.md](WebUI-Terminal-Links.md) TLINK-AREQ2.
 
 ## Architecture: executor-side eager resolution + sidecar source map
 

@@ -241,6 +241,16 @@ COMMON OPTIONS
                           option value, layered over the resolved scope options
                           for this one task and validated against the manifest's
                           `[[options]]` schema.
+                          Naming a SaaS connector (`category = "saas-connector"`,
+                          e.g. `stripe-finance`) or a department preset
+                          (`category = "department-preset"`, e.g. `finance-suite`,
+                          `marketing-suite`, `legal-suite`) also enables its
+                          transitive `depends_on` Extensions, in a stable order
+                          and without duplicates; an unknown name or a missing
+                          dependency is refused before anything is materialized,
+                          listing the known Extensions
+                          (Department-SaaS-Connectors.md). Also accepted by
+                          `ah agent start` and `ah task create`.
   --without <EXTENSION>   Remove a named Extension for this launch (repeatable);
                           removals always win. Also accepted by `ah agent start`.
   --role-with <ROLE>:<EXTENSION>[:KEY=VALUE]
@@ -292,6 +302,9 @@ EXAMPLES
 
   # Set a per-task option value on an Extension for this launch
   ah claude --with repo-stats:window=90d "Summarize this quarter's throughput"
+
+  # Enable a whole department stack (the preset and its connectors)
+  ah claude --with finance-suite "Reconcile October Stripe payouts"
 
   # Give the reviewer role its own Extension for this launch
   ah claude --role-with reviewer:spec-review "Implement and review the change"
@@ -431,9 +444,10 @@ Amp by `host_home_launch_composition_matrix`
 
 A recorded launch with a terminal, and without `--non-interactive` or
 `--no-viewer`, shows the agent's own TUI inside the session viewer, with
-Agent Harbor's status row at the bottom. The status row names the leader
-key that reaches Agent Harbor's commands at its right edge
-(" Ctrl+^ to execute AH commands "). With
+Agent Harbor's status bar at the bottom
+([Session-Viewer-Status-Bar.md](../Session-Viewer-Status-Bar.md)), which names
+the leader key that reaches Agent Harbor's commands
+(`Ctrl+6 to execute AH commands`). With
 `--no-viewer`, or with no terminal, the session is recorded headless and the
 agent's TUI draws on the terminal directly.
 
@@ -441,12 +455,12 @@ The viewer is the agent's terminal first
 ([ah-agent-record.md § Keys in the live recorder](../ah-agent-record.md)):
 
 - **Every key goes to the agent unless it follows the leader**
-  (`keys:ah-leader`, default `Ctrl+^`;
+  (`keys:ah-leader`, default `Ctrl+6`;
   [ah-agent-record.md §6.0.5](../ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder)),
   among them `Enter` (it confirms the agent's dialogs and submits its prompt),
   the arrows, `Tab`, `Ctrl+C`, `?`, the function keys and pasted text. The
   leader followed by `?` opens a command palette listing every Agent Harbor
-  command; the leader twice writes one `Ctrl+^` to the agent.
+  command; the leader twice writes one leader (0x1E) to the agent.
 - **`Esc` is always the agent's** while the agent runs, every press, so the
   agent's own `Esc` behaviour applies: interrupt a turn, close a dialog or a
   startup review, and Claude Code's and Codex's own double-`Esc` gestures.

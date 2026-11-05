@@ -2129,7 +2129,10 @@ fn reconcile_internal_session_with_events(
     internal
 }
 
-fn placeholder_session_prompt(prompt: &str) -> bool {
+/// Whether `prompt` is a placeholder rather than the task's words: empty, the
+/// "Unknown task" a session without a task row reads back, or a launcher's
+/// `<agent> session`. Shared with the inbox's item titles.
+pub(crate) fn placeholder_session_prompt(prompt: &str) -> bool {
     prompt.trim().is_empty()
         || prompt == "Unknown task"
         || [

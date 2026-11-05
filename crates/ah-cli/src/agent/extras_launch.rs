@@ -334,6 +334,18 @@ pub fn resolve_launch_enablement(
                 .unwrap_or_else(|_| entry.clone())
         })
         .collect();
+    // 3b. Expand a requested SaaS connector or department preset into its
+    //     transitive `depends_on` set (`specs/Department-SaaS-Connectors.md`
+    //     "CLI"), failing closed on an unknown name before any vault access.
+    //     The expansion feeds the same resolver, final step and origin
+    //     descriptions as a `--with` per dependency would.
+    let with_refs =
+        crate::extras_resolve::expand_with_references(&with_refs, store).map_err(|error| {
+            anyhow!(
+                "refusing to launch: {error} (fail-closed, nothing materialized, no credentials \
+             injected)"
+            )
+        })?;
 
     // 4. Classify an Extra by loading its manifest from the store (an
     //    unresolvable name is treated conservatively as session-affecting with no

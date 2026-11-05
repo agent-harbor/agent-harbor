@@ -46,10 +46,12 @@
    :END:
 
 *** Deliverables
-    - [ ] HamburgerMenu component and story, built from the nav registry
+    - [x] HamburgerMenu component, built from the nav registry (a story arrives with the page stories)
     - [ ] TaskDetailsHeader shared by the route and the Pages story, one header row
     - [ ] Global Navbar not rendered on the task route; one breadcrumb
-    - [ ] Portal and Account limits removed from the top bar of every route
+    - [x] Portal and Account limits removed from the top bar of every route
+    - [x] Task details header: main row and separate info row, one breadcrumb (no workspace crumb), global navbar not rendered on /tasks/<id>
+    - [ ] The header overlap check (Playwright, needs the page stories) and the story parity
 
 *** Verification
     - test_name: tdp_areq2_one_breadcrumb_one_header
@@ -60,13 +62,33 @@
       description: Pages story and live route expose the same ordered header slots
       status: pending
       file: webui/e2e-tests/tests/task-details/e2e_task_details_header.spec.ts
-    - test_name: tdp_areq6_no_portal_links_in_top_bar
-      description: Navbar and task header contain no Portal or Account limits element outside the opened menu
-      status: pending
+    - test_name: tdp_areq6_no_portal_or_account_limits_link_in_the_top_bar
+      description: The navbar contains no Portal, Account limits, Analytics or Settings link or button outside the opened menu
+      status: passing
       file: webui/app/src/components/layout/__tests__/HamburgerMenu.test.tsx
-    - test_name: tdp_areq8_hamburger_lists_every_registry_destination_and_keyboard_contract
-      description: Every nav registry destination is a menu link; Enter, arrows, Home/End, Escape work
-      status: pending
+    - test_name: tdp_areq6_portal_and_account_limits_are_not_controls_of_the_task_page_header
+      description: The task page header has no Portal, Account limits, Analytics or Settings link
+      status: passing
+      file: webui/app/src/routes/(app)/__tests__/task-details-terminal-switch.test.tsx
+    - test_name: tdp_areq2_no_global_navbar_on_the_task_details_route
+      description: The app layout renders no navbar for /tasks/<id> and keeps it everywhere else
+      status: passing
+      file: webui/app/src/routes/__tests__/app-layout-task-header.test.tsx
+    - test_name: tdp_areq2_header_is_one_control_row_plus_a_separate_info_row
+      description: Menu, priority light and the single breadcrumb in order in the main row; chips in a separate info row; no workspace crumb and no priority row
+      status: passing
+      file: webui/app/src/routes/(app)/__tests__/task-details-terminal-switch.test.tsx
+    - test_name: tdp_areq2_no_workspace_link_and_no_leading_separator_when_the_workspace_is_omitted
+      description: SessionBreadcrumbs without a workspace has no workspace link and no leading separator
+      status: passing
+      file: webui/app/src/components/task-details/__tests__/SessionBreadcrumbs.test.tsx
+    - test_name: tdp_areq8_hamburger_lists_every_registry_destination
+      description: Every app menu destination is a menu link, and every portal page the sidebar shows is reachable
+      status: passing
+      file: webui/app/src/components/layout/__tests__/HamburgerMenu.test.tsx
+    - test_name: tdp_areq8_keyboard_contract_open_move_wrap_escape
+      description: ArrowDown opens, links wrap, Escape closes and returns focus
+      status: passing
       file: webui/app/src/components/layout/__tests__/HamburgerMenu.test.tsx
     - test_name: tdp_areq9_header_children_do_not_overlap_at_four_widths
       description: Bounding boxes of header children and breadcrumb text are pairwise disjoint at 360, 768, 1280, 1920 on the story and the route; fails before the fix
@@ -84,17 +106,17 @@
    :END:
 
 *** Deliverables
-    - [ ] priorityLight view model function and PriorityLight component with story
-    - [ ] Priority chip removed from InboxItemStrip; light placed before the task title
+    - [x] priorityLight view model function and PriorityLight component (a story arrives with the page stories)
+    - [x] Priority chip and select removed from InboxItemStrip; the light is placed before the task title and takes the keys 1 to 4
 
 *** Verification
     - test_name: tdp_areq5_priority_light_levels
       description: Lit chevron count and tone per level; normal has none lit
-      status: pending
-      file: webui/shared/src/viewmodel/priority-light-vm.test.ts
-    - test_name: tdp_areq5_priority_menu_roles_keyboard_and_api
-      description: a radio menu item per level, current checked, keyboard, API call, revert on error
-      status: pending
+      status: passing
+      file: webui/app/src/viewmodel/__tests__/priority-light-vm.test.ts
+    - test_name: tdp_areq5_priority_menu_roles_keyboard_and_change
+      description: Menu and radio-item roles, the current level checked, arrows and Enter choose, Escape returns focus, a failed change keeps the old level
+      status: passing
       file: webui/app/src/components/task-details/__tests__/PriorityLight.test.tsx
     - test_name: tdp_areq5_priority_row_gone_and_change_persists
       description: Playwright: no priority row; a changed level survives reload
@@ -293,6 +315,35 @@
       description: Playwright: 40 Next presses cause exactly one main-frame navigation, no navigation-aborted list read, and the full list in the sidebar on the first frame after each press
       status: pending
       file: webui/e2e-tests/tests/task-details/e2e_task_details_rapid_next_single_load.spec.ts
+
+*** Implementation Details
+*** Key Source Files
+*** Outstanding Tasks
+
+** M10: No infinite animation while the terminal is shown (TDP-AREQ15)
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: M3
+   :END:
+
+*** Deliverables
+    - [x] The page root carries data-center-view and one scoped rule stops animate-pulse, animate-ping and animate-bounce under the terminal view
+    - [ ] The terminal cursor blink made static or confined, by the terminal work (TerminalPanel cursorBlink)
+    - [ ] The bench runs in the terminal work's bench job with the 15 ms budget
+
+*** Verification
+    - test_name: r26_css_stops_the_infinite_animations_while_the_terminal_view_is_shown
+      description: The real CSS file has the scoped rule for pulse, ping and bounce
+      status: passing
+      file: webui/app/src/__tests__/task-details-terminal-animations.test.ts
+    - test_name: tdp_areq4_instructions_card_is_hidden_in_terminal_view_and_back_in_activity
+      description: The page root's data-center-view follows the shown view (terminal, then activity)
+      status: passing
+      file: webui/app/src/routes/(app)/__tests__/task-details-terminal-switch.test.tsx
+    - test_name: bench_webui_terminal_latency_hub
+      description: With TERMINAL_LATENCY_P95_BUDGET_MS=15 the keydown-to-DOM p95 on the hub topology stays under 15 ms; needs the cursor blink fixed as well
+      status: pending
+      file: webui/e2e-tests/webui-term/bench_webui_terminal_latency.spec.ts
 
 *** Implementation Details
 *** Key Source Files

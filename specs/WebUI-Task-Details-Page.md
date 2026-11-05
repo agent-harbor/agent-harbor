@@ -6,7 +6,7 @@
 
 The operator uses the hub WebUI on the real fleet and judged the task details
 page "very user-unfriendly". This spec turns their feedback into numbered
-requirements (`TDP-AREQ1` to `TDP-AREQ14`), each with a design and an observable
+requirements (`TDP-AREQ1` to `TDP-AREQ15`), each with a design and an observable
 check, so a reviewer can tell from a test whether it holds. The quoted words
 are the operator's, verbatim. The Storybook design the operator made in April
 2026 (`Pages.stories.tsx` `TaskDetailsPage` at `c82ebc612f1`, plus the
@@ -18,24 +18,30 @@ terminal sizing rule belong to the terminal work. The inbox selector and the
 Prev/Next strip belong to the inbox work. This spec states only what it needs
 from them (TDP-AREQ1).
 
-## Header model (shared by TDP-AREQ2, 5, 6, 8)
+## Header model (shared by TDP-AREQ2, 5, 6, 8, 9)
 
-One header row, left to right:
+The header has two rows: one row of controls and, under it, a separate wrapping
+row for secondary chips and actions. The row of controls, left to right:
 
-| Slot | Content                                                          | Source                           |
-| ---- | ---------------------------------------------------------------- | -------------------------------- |
-| 1    | Left sidebar toggle                                              | `TaskDetailsSidebarToggleButton` |
-| 2    | Hamburger menu (`HamburgerMenu`)                                 | nav registry                     |
-| 3    | Priority light (`PriorityLight`)                                 | `task.priority`                  |
-| 4    | `SessionBreadcrumbs`: task title, fork name, progress, live pill | existing                         |
-| 5    | Status chips (prevented halts, recorded changes)                 | existing `TaskHealthChips`       |
-| 6    | Inbox indicator, search                                          | existing                         |
-| 7    | Right sidebar toggle                                             | `TaskDetailsSidebarToggleButton` |
+| Slot | Content                                                          | Source                            |
+| ---- | ---------------------------------------------------------------- | --------------------------------- |
+| 1    | Left sidebar toggle                                              | `TaskDetailsSidebarToggleButton`  |
+| 2    | Hamburger menu (`HamburgerMenu`)                                 | nav registry                      |
+| 3    | Priority light (`TaskPriorityLight`)                             | inbox context, `task.priority`    |
+| 4    | `SessionBreadcrumbs`: task title, fork name, progress, live pill | existing, with no workspace crumb |
+| 5    | Inbox controls (Prev, bell, Next), semantic search               | `InboxNavigation`, existing       |
+| 6    | Right sidebar toggle                                             | `TaskDetailsSidebarToggleButton`  |
+
+The info row (`task-details-header-info`) holds the agent badge, the health
+chips, the pending-feedback badge, the starting-point, maintenance and image
+cleanup chips, the session and branch selectors, Share, Open in IDE, export
+and the LLM traffic link. It is a separate wrapping row, so a chip can never be
+painted over the breadcrumb, whatever the width.
 
 The app layout (`routes/(app).tsx`) renders the global `Navbar` on every route
-except the task details route, which supplies the row above. The row is a
+except `/tasks/<id>`, which supplies the header above. The row of controls is a
 single flex line: slot 4 is the only `flex-1 min-w-0` element and truncates
-first; slots 5 to 7 keep their natural width and never paint over slot 4.
+first; the other slots keep their natural width and never paint over slot 4.
 
 ### TDP-AREQ1: Next is a visibility swap
 
@@ -134,8 +140,9 @@ level and opens a menu to change it.
   on it brings a menu to set the priority. This can be just in front of the
   task name in the top bar."
 - _Design:_ `PriorityLight` takes `priority` (`low | normal | high | urgent`)
-  and `onChange`. A pure function `priorityLight(level)` returns lit chevron
-  count (`normal` 0 lit with a dim base mark, `low` 1 dim, `high` 2, `urgent` 3) and the tone, reusing the inbox chip tones. The button has
+  and `onChange`. A pure function `priorityLight(level)` returns the lit chevron
+  count (three chevrons are always drawn; `urgent` lights three, `high` two,
+  `normal` one, `low` none) and a tone with a glow. The button has
   `aria-haspopup="menu"`, `aria-label="Priority: <level>"`; the menu has one
   `menuitemradio` per level, the current one `aria-checked`. Choosing calls the
   existing priority API and updates optimistically, reverting on error with the
@@ -256,10 +263,10 @@ from 360 px up.
 
 - _Rationale:_ the operator reported that in the Storybook Pages task-details
   story "the top bar's status chips overlap the breadcrumb text."
-- _Design:_ the header is one flex row (Header model). Slot 4 has `min-w-0`
-  and truncates; the status chips (slot 5) are `flex-none` and collapse to
-  icon-only below `lg`, and wrap under the breadcrumb below `sm`. No absolute
-  positioning in the row.
+- _Design:_ the header has a row of controls and a separate info row (Header
+  model). Slot 4 of the first row has `min-w-0` and truncates; every chip lives
+  in the info row, which wraps, so none can overlap the breadcrumb. No absolute
+  positioning in either row.
 - _Observed:_ a Playwright test opens both the Pages story and the live route
   at widths 360, 768, 1280 and 1920, collects `getBoundingClientRect` of every
   direct header child and the breadcrumb text node, and asserts pairwise
@@ -407,6 +414,68 @@ stores, above all the sessions list, alive.
   a Playwright test presses Next 40 times and asserts exactly one main-frame
   navigation in total, no aborted list read caused by navigation, and the full
   list in the sidebar on the first frame after each press.
+
+### TDP-AREQ15: No infinite animation runs while the terminal is shown
+
+☐ Planned (the page's own animations are stopped; the terminal cursor is the
+terminal panel's).
+
+While the Terminal view is shown, nothing on the task page runs an infinite CSS
+animation, so a typed key is echoed in the DOM without waiting for the next
+60 Hz frame.
+
+- _Rationale:_ operator request R26: "I can feel a slight lag when interacting
+  with the terminal in the WebUI." The profile in
+  [the latency issue](../issues/2026-11-05-webui-terminal-keystroke-to-echo-latency.org)
+  shows the server path takes under 1 ms and the page adds about 25 to 30 ms:
+  while any infinite CSS animation runs, Chromium delivers the WebSocket
+  message and runs xterm's render on the next frame. Keydown to DOM is 26.4 ms
+  at p50 with the animations and 2.1 ms with them off. Three animations
+  matter, and only all three removed fixes it: the active-status dot
+  (`animate-pulse`), the cyan ring beside it (`animate-ping`), and the xterm
+  cursor blink (`xterm-cursor-blink`).
+- _Design:_ the page root carries `data-center-view` (`activity` or
+  `terminal`). One rule in `app.css` sets `animation: none` for
+  `.animate-pulse`, `.animate-ping` and `.animate-bounce` under
+  `[data-center-view='terminal']`, so every such animation in the page,
+  including those of components added later, stops with no per-component code;
+  the Activity view keeps them. The cursor blink belongs to the terminal panel
+  (`cursorBlink` in `TerminalPanel.tsx`): it must be static, or confined so it
+  does not share the terminal's paint, and that change is the terminal work's.
+  A new infinite animation anywhere in the task page needs the same scoping.
+  The rule moves with the page into the shared View (WTA-AREQ8) and applies to
+  the Storybook story too.
+- _Observed:_ a unit test reads the real stylesheet for the scoped rule and a
+  route test checks the attribute follows the view. The latency itself is
+  measured by `bench_webui_terminal_latency_hub` in
+  `webui/e2e-tests/webui-term/bench_webui_terminal_latency.spec.ts` with
+  `TERMINAL_LATENCY_P95_BUDGET_MS=15`: the keydown-to-DOM p95 must stay under
+  15 ms. The bench needs a built `ah`, Chromium and a hub, so it runs in the
+  terminal work's bench job, not in the unit suite.
+
+## Re-evaluation against the story design (2026-11-05)
+
+The operator prefers the Storybook page designs and asked that the page View
+and ViewModel be shared by production and Storybook
+([WebUI-Testing-Architecture.md § Page Views and ViewModels](WebUI-Testing-Architecture.md#page-views-and-viewmodels),
+WTA-AREQ3 to WTA-AREQ9). What the `Pages/TaskDetailsPage` story already shows,
+checked in `stories/Pages.stories.tsx` on 2026-11-05:
+
+| Requirement                            | In the story today                                                          | Status after adoption                                                            |
+| -------------------------------------- | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| TDP-AREQ2 one top bar                  | One header row: toggle, account menu, one breadcrumb, inbox, search, toggle | Closed by adopting the story header in the shared View                           |
+| TDP-AREQ3 story is reference           | It is the reference                                                         | Closed by WTA-AREQ8 (the story becomes the production View)                      |
+| TDP-AREQ6, 8 menu                      | No hamburger; the account menu holds account items                          | Open: the hamburger menu (built) joins the shared header                         |
+| TDP-AREQ9 chip overlap                 | The overlap is in the story itself (the operator saw it)                    | Open: the fix lands once, in the shared header; its test runs on the story too   |
+| TDP-AREQ5 priority light               | No priority control at all                                                  | Open                                                                             |
+| TDP-AREQ7 activity strip               | No timeline scrubber in the page story                                      | Open                                                                             |
+| TDP-AREQ4, 10, 11 terminal             | No terminal in the page story                                               | Open: built in the live page (AREQ4 and AREQ11 done), moved into the shared View |
+| TDP-AREQ1, 12, 13, 14 Next and sidebar | No inbox strip, Next or live session list                                   | Open: live behaviour, built in the shared View's ViewModel                       |
+
+So adoption closes the header composition (`AREQ2`, `AREQ3`) and removes the
+second implementation that let the designs drift; everything the story does not
+show is built once, in the shared View, and appears in the story with the mock
+services.
 
 ## Visual evidence
 

@@ -115,6 +115,42 @@ pub struct StrategyRow {
     pub credential_status: Option<u16>,
     /// The agent spec section the row comes from.
     pub spec: String,
+    /// The record that allows the proxy to intervene on this range's auth
+    /// headers (ACS-AREQ1 rules 2 and 3); `None`: no study or blessing is
+    /// recorded (`[credentials.interventions] substitution = "recorded"`
+    /// then substitutes nothing for the range).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intervention: Option<Intervention>,
+}
+
+/// A recorded permission for the proxy to intervene on an agent version's
+/// auth headers (`specs/3rd-Party-Agents/Credential-Switching.md`,
+/// ACS-AREQ1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Intervention {
+    /// Which rule allows it: a source study (open-source agents, rule 2) or
+    /// a blessing (closed-source agents, rule 3).
+    pub kind: InterventionKind,
+    /// The repository path of the study, or of the captured requests and
+    /// their independent review (decision Q5).
+    pub record: String,
+}
+
+/// [`Intervention::kind`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InterventionKind {
+    /// ACS-AREQ1 rule 2.
+    SourceStudy,
+    /// ACS-AREQ1 rule 3.
+    Blessing,
+}
+
+/// Whether the agent the probe names `agent` is open source: its
+/// interventions are source studies, a closed-source agent's are blessings.
+pub fn is_open_source_agent(agent: &str) -> bool {
+    matches!(agent, "codex" | "gemini" | "opencode" | "goose")
 }
 
 impl StrategyRow {
@@ -200,6 +236,20 @@ pub enum StrategyTableError {
         agent: String,
         /// The row's credential status.
         status: Option<u16>,
+    },
+    /// A row's intervention is of the other kind than the agent's licence
+    /// allows (a blessing for an open-source agent, a source study for a
+    /// closed-source one), or names no record.
+    #[error(
+        "the credential-switching strategy row of {agent} records a {kind:?} intervention; \
+         an open-source agent's is a source-study and a closed-source agent's a blessing, \
+         each with a record"
+    )]
+    Intervention {
+        /// The row's agent.
+        agent: String,
+        /// The recorded kind.
+        kind: InterventionKind,
     },
 }
 
@@ -451,6 +501,19 @@ impl StrategyTable {
                     status: row.credential_status,
                 });
             }
+            if let Some(intervention) = &row.intervention {
+                let expected = if is_open_source_agent(&row.agent) {
+                    InterventionKind::SourceStudy
+                } else {
+                    InterventionKind::Blessing
+                };
+                if intervention.kind != expected || intervention.record.trim().is_empty() {
+                    return Err(StrategyTableError::Intervention {
+                        agent: row.agent.clone(),
+                        kind: intervention.kind,
+                    });
+                }
+            }
             if ranges.iter().any(|(agent, other_first, other_last)| {
                 *agent == row.agent && first <= *other_last && *other_first <= last
             }) {
@@ -485,6 +548,22 @@ impl StrategyTable {
             .iter()
             .filter(|row| row.agent == name)
             .any(|row| plan_for_row(row).writes_native_login())
+    }
+
+    /// The recorded intervention for `agent` at `version` (the version its
+    /// credential shim reported; `None` when unknown, which records none).
+    pub fn intervention(
+        &self,
+        agent: AgentSoftware,
+        version: Option<&str>,
+    ) -> Option<&Intervention> {
+        let name = probe_agent_name(agent)?;
+        let version = version.and_then(AgentVersion::parse)?;
+        self.rows
+            .iter()
+            .find(|row| row.agent == name && row.covers(&version))?
+            .intervention
+            .as_ref()
     }
 
     /// [`StrategyTable::lookup`] for a launch that hands the agent its login
@@ -974,6 +1053,72 @@ mod tests {
         ))
         .expect("adjacent rows");
         assert_eq!(ok.rows().len(), 2);
+    }
+
+    /// ACS-AREQ1 rules 2 and 3: an open-source agent's row may record a
+    /// source study, a closed-source agent's a blessing, each with its
+    /// record; the other kind, or an empty record, is refused. The lookup
+    /// finds a range's intervention only for a known version inside it.
+    #[test]
+    fn an_intervention_is_a_source_study_for_open_source_agents_and_a_blessing_otherwise() {
+        let head = format!("schema = \"{STRATEGY_SCHEMA}\"\nmeasured = \"2026-11-03\"\n");
+        let row = |agent: &str, kind: &str, record: &str| {
+            format!(
+                "[[row]]\nagent = \"{agent}\"\nfirst = \"1.0.0\"\nlast = \"1.5.0\"\n\
+                 pending_turn = \"M6\"\nnext_turn = \"M6\"\nretryable_status = 503\nspec = \"x\"\n\
+                 intervention = {{ kind = \"{kind}\", record = \"{record}\" }}\n"
+            )
+        };
+        let table = StrategyTable::parse(&format!(
+            "{head}{}{}",
+            row(
+                "goose",
+                "source-study",
+                "agent-credential-switching/studies/goose-1.md"
+            ),
+            row(
+                "amp",
+                "blessing",
+                "agent-credential-switching/blessings/amp-1.md"
+            )
+        ))
+        .expect("matching kinds parse");
+        assert_eq!(
+            table.intervention(AgentSoftware::Goose, Some("1.2.0")).map(|i| i.kind),
+            Some(InterventionKind::SourceStudy)
+        );
+        assert_eq!(
+            table.intervention(AgentSoftware::Amp, Some("1.5.0")).map(|i| i.kind),
+            Some(InterventionKind::Blessing)
+        );
+        assert_eq!(
+            table.intervention(AgentSoftware::Goose, Some("1.6.0")),
+            None,
+            "outside"
+        );
+        assert_eq!(
+            table.intervention(AgentSoftware::Goose, None),
+            None,
+            "unknown version"
+        );
+        assert_eq!(
+            table.intervention(AgentSoftware::Codex, Some("1.2.0")),
+            None,
+            "no row"
+        );
+        for (agent, kind, record) in [
+            ("goose", "blessing", "x.md"),
+            ("amp", "source-study", "x.md"),
+            ("amp", "blessing", " "),
+        ] {
+            assert!(
+                matches!(
+                    StrategyTable::parse(&format!("{head}{}", row(agent, kind, record))),
+                    Err(StrategyTableError::Intervention { .. })
+                ),
+                "{agent} {kind} {record:?}"
+            );
+        }
     }
 
     /// A `401` is allowed only as an M1′ row's credential status, never as a
