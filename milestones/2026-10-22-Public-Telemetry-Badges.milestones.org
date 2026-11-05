@@ -62,12 +62,12 @@
     - spec: specs/Public-Telemetry-Badges.md
       sections: Session-Level Git & PR Attribution in .ahr Recordings (item 4, SessionRepoInventorySample); Analytics Store & Rollup Extensions (Tracked Code & Tests); Privacy & Redaction Rules (items 3–4); SVG Visual Layout Specification (Card 8)
       summary: Operator decisions of 2026-11-04. tracked_test_count becomes optional — only a count cargo-test-catalog or the session's test runner reported, never one inferred from source lines; unknown is not 0 (absent in JSON, Union[None, uint64] in SSZ, no field=tests sample; when no repository has a reported count the test total is unknown and the card and telemetry-badge.json omit it rather than show 0). project_fingerprint and repo_fingerprint are unsalted hashes of guessable names and never appear in any public output or endpoint, including ETag inputs.
-      commits: uncommitted
+      commits: db2a7960b
       approval: approved 2026-11-04 by operator (relayed by fm-mgr)
     - spec: specs/Public-Telemetry-Badges.md
       sections: Analytics Store & Rollup Extensions (Tracked Code & Tests)
       summary: Implementer's rule, not an operator decision. When some repositories have a reported test count and others do not, the test total sums only those that have one (rather than becoming unknown, or being flagged as partial); a later sample with no count leaves an earlier reported count in place. Not exercised until a producer reports counts and M2's rollup sums them.
-      commits: uncommitted
+      commits: db2a7960b
       approval: pending
 
 *** Verification
