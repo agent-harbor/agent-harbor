@@ -31,6 +31,8 @@
 
 import { ApiClientError } from './errors.js';
 import type {
+  InboxResponse,
+  SessionPriority,
   AdminCustomer,
   AdminCustomerDetail,
   AdminExecutorFleetItem,
@@ -1349,6 +1351,41 @@ export class ApiClient {
    */
   async getSession(id: string): Promise<Session> {
     const response = await this.request<unknown>(`/sessions/${id}`);
+    return normalizeSession(response);
+  }
+
+  /**
+   * The items waiting for the operator, in the server's next-item selector
+   * order (`GET /api/v1/inbox`, specs/Inbox-Prioritization.md).
+   */
+  async getInbox(params?: { tenantId?: string; projectId?: string }): Promise<InboxResponse> {
+    // The session list's scope, in its spellings.
+    const searchParams = new URLSearchParams();
+    if (params?.tenantId) searchParams.set('org_id', params.tenantId);
+    if (params?.projectId) searchParams.set('project_id', params.projectId);
+    const query = searchParams.toString();
+    return this.request<InboxResponse>(`/inbox${query ? `?${query}` : ''}`);
+  }
+
+  /**
+   * Changes a session's priority (`PATCH /api/v1/sessions/{id}`). The server
+   * records a `priority_changed` event and broadcasts it over SSE.
+   */
+  async updateSessionPriority(
+    id: string,
+    priority: SessionPriority,
+    params?: { tenantId?: string; projectId?: string },
+  ): Promise<Session> {
+    // The session list's scope, in its spellings (as `getInbox`).
+    const searchParams = new URLSearchParams();
+    if (params?.tenantId) searchParams.set('org_id', params.tenantId);
+    if (params?.projectId) searchParams.set('project_id', params.projectId);
+    const query = searchParams.toString();
+    const path = `/sessions/${encodeURIComponent(id)}${query ? `?${query}` : ''}`;
+    const response = await this.request<unknown>(path, {
+      method: 'PATCH',
+      body: JSON.stringify({ priority }),
+    });
     return normalizeSession(response);
   }
 

@@ -1442,7 +1442,11 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
         <ActivityTimelineView
           sessionId={props.sessionId}
           timeline={timeline()}
-          questionsResolved={isTerminalStatus(props.sessionStatus ?? '')}
+          // A stopped (dormant) session's question stays answerable: answering
+          // resumes it (Agent-Question-Automation, inbox-on-stop).
+          questionsResolved={
+            isTerminalStatus(props.sessionStatus ?? '') && props.sessionStatus !== 'stopped'
+          }
           updateTrigger={updateTrigger()}
           isLoading={isLoading()}
           connectionState={connectionState()}
