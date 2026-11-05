@@ -141,9 +141,10 @@ in
       wantedBy = [ "default.target" ];
       restartIfChanged = false;
 
-      # Bound Restart=on-failure: with RestartSec=2 systemd's default limit is
-      # never reached, so a start that fails every time would be retried
-      # forever. Same values as the CLI's unit.
+      # Bound Restart=on-failure explicitly instead of relying on systemd's
+      # defaults (5 starts in 10 s, which the host may change), so a start
+      # that fails every time stops after a known number of tries. Same
+      # values as the CLI's unit.
       unitConfig = {
         StartLimitIntervalSec = 300;
         StartLimitBurst = 5;
