@@ -20,6 +20,7 @@ pub mod inline_prompt;
 pub mod live_keys;
 pub mod live_mouse;
 pub mod live_relay;
+pub mod llm_traffic;
 pub mod msg;
 pub mod native_tui_question_pipe;
 pub mod notification_inject;

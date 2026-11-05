@@ -204,15 +204,41 @@ jobs:
           echo "=== Disk space after reclamation ==="
           df -h / /nix 2>/dev/null || df -h . || true
 
-      # Build + git-add the WebUI CSR bundle BEFORE any package build. Every `ah`
-      # that ships in a Linux package (lightweight nfpm cli/unified, the Nix
-      # bundler deb/rpm/AppImage, the portable + musl tarballs, and the Homebrew
-      # tarball that reuses the portable build) embeds webui/app/dist/client/ at
-      # compile time via rust-embed. The Nix flake only includes that directory
-      # when it exists and is git-tracked (nix/packages.nix webuiCsrExists), so
-      # without this step every Linux artifact ships an `ah` that serves the
-      # "WebUI not available" page. The step self-verifies the bundle, so a
-      # missing/partial CSR build fails here rather than shipping silently.
+      # The unified agent-harbor package bundles the Electron GUI (browser-use /
+      # computer-use / desktop capabilities), so the Electron app must be built
+      # before any of the agent-harbor deb/rpm/apk/archlinux bundle steps below.
+      # build-lightweight-packages.sh only *references* electron-app/release; it
+      # does not build it. x64-only here (the CI build host has no aarch64 Rust std).
+      #
+      # It must also run BEFORE the WebUI embed below (BPP-M2h). The recipe
+      # stages the release-channel portable CLI (`just
+      # stage-electron-linux-portable-cli-x64`, `*-portable-release`), and those
+      # Nix outputs refuse a dirty tree. The embed `git add --force`s its
+      # build output, which dirties the tree for the rest of the job: in dry run
+      # 41732659870 this step, then placed after the embed, was refused. On the
+      # clean tree the staged `ah` still embeds the WebUI: without a git-tracked
+      # webui/app/dist/client/ the flake builds the bundle itself
+      # (nix/packages.nix webuiClientDir), as in the dedicated
+      # build-electron-linux-x64 job. Pinned by
+      # tests/electron_linux_release_channels.py.
+      #
+      # The electron build (electron-build-webui) needs node_modules populated, so
+      # run yarn install first — same as the dedicated build-electron-linux-x64 job.
+      - name: Install JS dependencies for the Electron build
+        run: yarn install
+      - name: Build Electron Linux app (x64) for the unified agent-harbor package
+        run: just build-electron-linux-x64
+
+      # Build + git-add the WebUI CSR bundle before every other package build.
+      # Every `ah` that ships in a Linux package (lightweight nfpm cli/unified,
+      # the Nix bundler deb/rpm/AppImage, the portable + musl tarballs, and the
+      # Homebrew tarball that reuses the portable build) embeds
+      # webui/app/dist/client/ at compile time via rust-embed. These dev-channel
+      # Nix builds use that directory when it exists and is git-tracked
+      # (nix/packages.nix webuiCsrExists); the step self-verifies the bundle, so
+      # a missing/partial CSR build fails here rather than shipping silently.
+      # Only the Electron x64 build above precedes it, because the
+      # release-channel outputs it stages refuse the tree this step dirties.
       - name: Build WebUI CSR assets for embedding
         run: just build-webui-csr-embed
 
@@ -240,19 +266,6 @@ jobs:
 
       - name: Build lightweight agent-harbor-ai-tools .rpm package
         run: just bundle-ai-tools-rpm
-
-      # The unified agent-harbor package bundles the Electron GUI (browser-use /
-      # computer-use / desktop capabilities), so the Electron app must be built
-      # before any of the agent-harbor deb/rpm/apk/archlinux bundle steps below.
-      # build-lightweight-packages.sh only *references* electron-app/release; it
-      # does not build it. x64-only here (the CI build host has no aarch64 Rust std).
-      #
-      # The electron build (electron-build-webui) needs node_modules populated, so
-      # run yarn install first — same as the dedicated build-electron-linux-x64 job.
-      - name: Install JS dependencies for the Electron build
-        run: yarn install
-      - name: Build Electron Linux app (x64) for the unified agent-harbor package
-        run: just build-electron-linux-x64
 
       - name: Build lightweight agent-harbor .deb package
         run: just bundle-deb

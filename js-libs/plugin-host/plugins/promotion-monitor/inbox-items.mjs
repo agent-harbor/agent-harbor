@@ -1,0 +1,226 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+/**
+ * The inbox items the promotion monitor raises for what needs someone
+ * (PMON-M3's conditions), as typed item data for `ctx.upsertInbox`:
+ *
+ *   anomaly-several-open        more than one unlanded branch: report it (Step 1)
+ *   step5-owed                  dev has commits agents lacks: merge back (Step 5)
+ *   pr-closed-unmerged          the pull request was closed: retire or reopen
+ *   pr-red                      checks red AND no push for `redQuietHours`
+ *   stale-stabilising           no owning session is working on it
+ *   awaiting-input              the owning session waits for input (one item per session)
+ *
+ * The host owns the card (LivePluginInbox renders title, urgency and actions;
+ * `InboxModel` in `src/inbox.ts` sanitizes and orders them), so the plugin
+ * supplies data only. The host HTML-escapes titles and the card shows them as
+ * text, so titles avoid `&`, `<`, `>`, quotes and apostrophes, which would show
+ * as entities; the host also cuts titles at 120 characters, so the essential
+ * words come first.
+ *
+ * Each item id is stable for its condition and subject (`<condition>:<repo>`,
+ * `awaiting-input:<session id>`), so re-raising upserts the same item and a
+ * cleared condition is a retraction by that id (PMON-M3 wires both).
+ *
+ * Pure: `inboxItems(state, options)` returns data and reads nothing else.
+ */
+
+import {
+  formatAge,
+  githubUrls,
+  httpsUrl,
+  sessionHref,
+  stabilisationAgeHours,
+} from './panel-state.mjs';
+
+/** @typedef {import('./panel-state.mjs').PanelState} PanelState */
+/** @typedef {import('./panel-state.mjs').Row} Row */
+/**
+ * @typedef {{
+ *   id: string,
+ *   kind: string,
+ *   title: string,
+ *   body: string,
+ *   urgency: 'critical' | 'high' | 'normal' | 'low',
+ *   actions: { id: string, label: string, kind: 'open', href: string }[],
+ * }} PromotionInboxItem
+ */
+
+/** The inbox `contribution` id suffix the items are upserted under. */
+export const INBOX_CONTRIBUTION = 'promotion-needs';
+
+/** Default quiet time after which a red pull request raises an item (hours). */
+export const DEFAULT_RED_QUIET_HOURS = 6;
+
+/** The conditions, in the order the items are listed. */
+export const CONDITIONS = Object.freeze([
+  'awaiting-input',
+  'anomaly-several-open',
+  'pr-red',
+  'pr-closed-unmerged',
+  'step5-owed',
+  'stale-stabilising',
+]);
+
+/**
+ * @param {string} label
+ * @param {string} href
+ */
+function openAction(label, href) {
+  return { id: 'open', label, kind: /** @type {const} */ ('open'), href };
+}
+
+/**
+ * The "Open pull request" action, or none when the pull request's address is
+ * not an https URL (see `httpsUrl`): the item still says what needs doing.
+ *
+ * @param {{ url: string }} pr
+ */
+function prActions(pr) {
+  const href = httpsUrl(pr.url);
+  return href ? [openAction('Open pull request', href)] : [];
+}
+
+/**
+ * @param {number} n
+ * @param {string} one
+ * @param {string} many
+ */
+function plural(n, one, many) {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
+/**
+ * The item a repository row raises, if any. Rows without a phase raise none:
+ * their trouble is the read, which the panel reports.
+ *
+ * @param {Row} row
+ * @param {PanelState} state
+ * @param {number} redQuietHours
+ * @returns {PromotionInboxItem | null}
+ */
+function rowItem(row, state, redQuietHours) {
+  const urls = githubUrls(row.repo);
+  const repo = row.repo;
+  switch (row.phase) {
+    case 'anomaly-several-open': {
+      const open = (row.branches ?? []).filter(b => !b.landed);
+      return {
+        id: `anomaly-several-open:${repo}`,
+        kind: 'promotion.anomaly-several-open',
+        title: `${repo}: ${plural(open.length, 'unlanded promotion branch', 'unlanded promotion branches')}; report them (Step 1)`,
+        body: `Unlanded: ${open.map(b => b.name).join(', ')}. The procedure allows one stabilisation branch at a time.`,
+        urgency: 'high',
+        actions: urls ? [openAction('Open branches', urls.stabilisationBranches)] : [],
+      };
+    }
+    case 'pr-red': {
+      if (!row.pr) return null;
+      const quiet = stabilisationAgeHours(row);
+      // Red checks right after a push are someone at work; only a red pull
+      // request nobody has pushed to for a while needs attention.
+      if (quiet === null || quiet < redQuietHours) return null;
+      return {
+        id: `pr-red:${repo}`,
+        kind: 'promotion.pr-red',
+        title: `${repo}: PR #${row.pr.number} checks are red, no push for ${formatAge(quiet)}`,
+        body: `Branch ${row.stabilisation ?? ''} into dev.`,
+        urgency: 'high',
+        actions: prActions(row.pr),
+      };
+    }
+    case 'pr-closed-unmerged': {
+      if (!row.pr) return null;
+      return {
+        id: `pr-closed-unmerged:${repo}`,
+        kind: 'promotion.pr-closed-unmerged',
+        title: `${repo}: PR #${row.pr.number} was closed unmerged; retire the branch or reopen the PR`,
+        body: `Branch ${row.stabilisation ?? ''} is still unlanded.`,
+        urgency: 'high',
+        actions: prActions(row.pr),
+      };
+    }
+    case 'step5-owed': {
+      const n = row.devAhead ?? 0;
+      return {
+        id: `step5-owed:${repo}`,
+        kind: 'promotion.step5-owed',
+        title: `${repo}: dev has ${plural(n, 'commit', 'commits')} agents lacks; merge dev back into agents (Step 5)`,
+        body: 'A promotion landed without its Step 5 merge back into agents.',
+        urgency: 'normal',
+        actions: urls ? [openAction('Compare dev with agents', urls.devNotInAgents)] : [],
+      };
+    }
+    case 'stale-stabilising': {
+      // Without the hub the owner is unknown, not absent: raise nothing.
+      if (state.hub === 'unreachable' || row.session?.id) return null;
+      const age = stabilisationAgeHours(row);
+      return {
+        id: `stale-stabilising:${repo}`,
+        kind: 'promotion.stale-stabilising',
+        title: `${repo}: ${row.stabilisation ?? 'stabilisation branch'} idle ${formatAge(age)}, no session owns it; retire or resume`,
+        body: row.session
+          ? `The campaign names ${row.session.window}, which is not running on the hub.`
+          : 'No campaign session is assigned to this repository.',
+        urgency: 'normal',
+        actions:
+          urls && row.stabilisation ? [openAction('Open branch', urls.branch(row.stabilisation))] : [],
+      };
+    }
+    default:
+      return null;
+  }
+}
+
+/**
+ * One item per owning session that awaits input, listing the repositories it
+ * holds.
+ *
+ * @param {PanelState} state
+ * @returns {PromotionInboxItem[]}
+ */
+function awaitingItems(state) {
+  /** @type {Map<string, { session: NonNullable<Row['session']>, repos: string[] }>} */
+  const bySession = new Map();
+  for (const row of state.rows) {
+    const s = row.session;
+    if (!s?.id || !s.awaitingInput) continue;
+    const entry = bySession.get(s.id) ?? { session: s, repos: [] };
+    entry.repos.push(row.repo);
+    bySession.set(s.id, entry);
+  }
+  return [...bySession.values()].map(({ session: s, repos }) => ({
+    id: `awaiting-input:${s.id}`,
+    kind: 'promotion.awaiting-input',
+    title:
+      `Session ${s.window}${s.host ? ` on ${s.host}` : ''} awaits input` +
+      (typeof s.idleHours === 'number' ? ` (idle ${formatAge(s.idleHours)})` : ''),
+    body: `It owns ${repos.join(', ')}.`,
+    urgency: 'critical',
+    actions: [openAction('Open session', sessionHref(/** @type {string} */ (s.id)))],
+  }));
+}
+
+/**
+ * Every item the state raises, ordered by condition (see {@link CONDITIONS})
+ * and then by the rows' urgency order. A state that is not `ready` raises
+ * none: its rows are stale or absent.
+ *
+ * @param {PanelState} state
+ * @param {{ redQuietHours?: number }} [options]
+ * @returns {PromotionInboxItem[]}
+ */
+export function inboxItems(state, options = {}) {
+  if (state.status !== 'ready') return [];
+  const redQuietHours = options.redQuietHours ?? DEFAULT_RED_QUIET_HOURS;
+  const items = [...awaitingItems(state)];
+  for (const row of state.rows) {
+    const item = rowItem(row, state, redQuietHours);
+    if (item) items.push(item);
+  }
+  const rank = (/** @type {PromotionInboxItem} */ i) =>
+    CONDITIONS.indexOf(i.kind.replace(/^promotion\./, ''));
+  // Array.prototype.sort is stable, so rows keep their urgency order within a condition.
+  return items.sort((a, b) => rank(a) - rank(b));
+}

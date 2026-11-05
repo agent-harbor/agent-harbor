@@ -79,6 +79,7 @@ pub mod repositories;
 pub mod session_continuation;
 pub mod session_import;
 pub mod session_lifecycle;
+pub mod session_llm_traffic;
 pub mod session_search;
 // SC32 — RemoteRunningAgent REST endpoints (input/model/permissions).
 // `/sessions/{id}/stop` already exists; this module only adds the new ones.

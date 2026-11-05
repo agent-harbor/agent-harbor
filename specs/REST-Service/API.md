@@ -1419,7 +1419,12 @@ while it relays the session, and the session's `recording.ahr`. They are
 joined by PTY byte offset: whatever lies in front of the in-memory backlog (all
 of it after a server restart, or what the in-memory cap evicted) is replayed
 from the recording, and every byte is sent once, in order, whichever source it
-came from. The recording is read incrementally, never loaded whole.
+came from. The recording is read incrementally, never loaded whole. The
+server looks for `<id>/recording.ahr` in its own recordings directory
+(`--recordings-dir`: its sessions' `events.ahr` and executors' uploads) and
+then where the sessions it launches write it (`AH_HOME/recordings`, else the
+platform state directory). The two are resolved separately and differ by
+default on a daemon without `AH_HOME` (Linux and Windows).
 
 For an ended session the recording is the whole stream, and the stream closes
 after it instead of waiting for live output that cannot come. A live stream
@@ -1478,7 +1483,8 @@ paste, mouse protocol and encoding, focus reporting). The model is fed from
 PTY offset 0; when the server joined the stream late (it restarted, or the
 recorder skipped bytes) it is rebuilt for the attach from `recording.ahr` up
 to the in-memory backlog's floor, then the backlog. When neither is possible
-the retained frames are sent, as before. The builder is
+the retained frames are sent, as before, and the server logs a warning when
+they start mid-stream. The builder is
 `ah_recorder::screen_snapshot`, shared by every serving side; what it does not
 restore is listed in WebUI-PRD.md ("Snapshot on attach"). A snapshot's JSON
 `pty` frame carries `"snapshot": true` and, when known, the PTY `offset` it
@@ -2493,6 +2499,48 @@ Content (all formats share the same logical structure; presentation differs):
 - File edit sections (`## File Edit: {path}` / `<section data-role="file-edit">`) with line counts and (in HTML/PDF) a syntax-highlighted unified-diff block.
 - Plan sections with entry status.
 - Error sections.
+
+#### LLM Traffic
+
+A session's LLM traffic: every request and response the agent exchanged with
+its provider, assembled from the session's `LlmRequest` and `LlmTraffic`
+events. Each exchange is parsed per provider API and placed on a conversation
+thread. The data model, the thread and lane rules and the surfaces are in
+[LLM-Traffic-Visualizer.md](../LLM-Traffic-Visualizer.md).
+
+- `GET /api/v1/sessions/{id}/llm-traffic`: `{ sessionId, captured,
+capReached?, exchanges: [ExchangeSummary], threads: [TrafficThread], links:
+{ web?, timeline? } }`. It takes these query parameters:
+  - `q`: a case-insensitive search of the summaries and the redacted bodies;
+  - `model`, `thread`, `state`, `tool`;
+  - `inference` (default `true`, which hides non-inference traffic);
+  - `errors`.
+
+  Exchanges are listed in time order.
+
+- `GET /api/v1/sessions/{id}/llm-traffic/exchanges/{exchangeId}`: one
+  exchange's summary, its headers and raw bodies, its request parsed into a
+  conversation, and its response parsed into content blocks. An unknown
+  exchange is `404`.
+- `GET /api/v1/sessions/{id}/llm-traffic/stream`: SSE. It opens with one
+  `snapshot` event: the list with no filter. After that it sends:
+  - `exchange`, a new or updated summary;
+  - `threads`, the full thread list;
+  - `cap_reached`;
+  - `end`, once the session has ended. Nothing follows it.
+
+  Events carry no id, so a reconnecting client gets a new snapshot. While the
+  session runs, the stream also follows its AHR recording, which is where the
+  recorder writes captured traffic.
+
+- `GET /api/v1/sessions/{id}/llm-traffic/export?format=har|jsonl`: a
+  download, either HAR 1.2 or claude-trace-shaped JSONL. It takes the list's
+  filter, and an unknown format is `400`.
+
+The routes take the ordinary session ownership rule. Every body and header
+value is redacted again (`ah_credentials::traffic_redaction`) before it is
+served. A shared-viewer scope (`?view=shared` or `?st=`) is refused with
+`403 {"code": "llm_traffic_owner_only", "detail": …}`.
 
 #### Feedback
 

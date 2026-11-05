@@ -1190,6 +1190,7 @@ impl TaskCreateArgs {
             // the user narrows it (see `resolved_auto_answer`).
             manager: Some(ManagerRequest {
                 auto_answer: self.resolved_auto_answer(),
+                question_automation: None,
             }),
             labels: labels.iter().cloned().collect(),
             webhooks: vec![],
@@ -1747,6 +1748,27 @@ impl TaskCreateArgs {
                     &label_vec,
                     session_priority,
                 );
+                // `question_automation.mode` (written by `ah workspace init
+                // --template zero-human-*`): under `oracle-consensus` no
+                // clarifying question may wait in the human Inbox, so the mode
+                // travels with the request and widens the answerable set to
+                // cover `questions` (the server applies the same rule).
+                let question_automation =
+                    crate::auto_answer::question_automation_mode_from_config(&resolved_config.json)
+                        .map_err(|e| anyhow::anyhow!("invalid configuration: {e}"))?;
+                if question_automation != ah_domain_types::QuestionAutomationMode::default() {
+                    // Replacing an explicit `--auto-answer` choice must be loud.
+                    if let Some(notice) = crate::auto_answer::question_mode_override_notice(
+                        self.auto_answer.as_deref(),
+                        question_automation,
+                    ) {
+                        tracing::warn!("{notice}");
+                    }
+                    if let Some(manager) = request.manager.as_mut() {
+                        manager.auto_answer = question_automation.apply_to(std::mem::take(&mut manager.auto_answer));
+                        manager.question_automation = Some(question_automation);
+                    }
+                }
                 // The task names the enrolled workspace it runs in, so its
                 // sessions record it and resolve its DB workspace layer
                 // (WA5). The local daemon's catalog holds this machine's

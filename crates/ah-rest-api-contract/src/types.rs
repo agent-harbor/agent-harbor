@@ -4956,6 +4956,19 @@ pub struct LlmTrafficHead {
     /// The body was not text and was not stored; `body` says what it was.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub body_omitted: bool,
+    /// When the proxy opened the exchange (Unix milliseconds). The chunk
+    /// timestamps have whole-second resolution, too coarse to show which
+    /// calls overlapped (`specs/LLM-Traffic-Visualizer.md` § "Timing").
+    /// Absent on recordings made before it was added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
+    /// When the response head arrived (Unix milliseconds); absent when no
+    /// response came.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responded_at_ms: Option<u64>,
+    /// When the exchange finished or broke off (Unix milliseconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at_ms: Option<u64>,
 }
 
 /// The session's LLM traffic reached `monitoring.llm-traffic-max-bytes`: the
@@ -8777,6 +8790,30 @@ pub struct ManagerRequest {
     /// The set of categories Agent Harbor may auto-answer for this task.
     #[serde(default)]
     pub auto_answer: Vec<ah_domain_types::AutoAnswerCategory>,
+    /// Who answers a blocking question when its category is auto-answerable
+    /// (`question_automation.mode`). `oracle-consensus` (the zero-human mode)
+    /// forces `questions` into the answerable set server-side so no clarifying
+    /// question waits in the human Inbox. Omitted means the default `manager`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_automation: Option<ah_domain_types::QuestionAutomationMode>,
+}
+
+impl ManagerRequest {
+    /// The auto-answer set the server hands the Manager: [`auto_answer`]
+    /// compiled through [`question_automation`].
+    ///
+    /// An empty set means "no explicit set on this surface" and stays empty
+    /// whatever the mode, so the engine-derived default applies; that default
+    /// is `all` for the orchestrated engines, which already covers `questions`.
+    ///
+    /// [`auto_answer`]: Self::auto_answer
+    /// [`question_automation`]: Self::question_automation
+    pub fn effective_auto_answer(&self) -> Vec<ah_domain_types::AutoAnswerCategory> {
+        if self.auto_answer.is_empty() {
+            return Vec::new();
+        }
+        self.question_automation.unwrap_or_default().apply_to(self.auto_answer.clone())
+    }
 }
 
 /// Per-task Extra overrides — the REST surface of the `--with` / `--without`
@@ -16649,5 +16686,36 @@ mod tests {
             database: None,
         };
         assert_eq!(bare.launcher_env().len(), 2);
+    }
+
+    /// `manager.questionAutomation` round-trips as camelCase JSON, is omitted
+    /// when unset (older clients see an unchanged payload), and compiles into
+    /// the effective auto-answer set the server hands the Manager.
+    #[test]
+    fn manager_request_question_automation_wire_shape_and_effective_set() {
+        use ah_domain_types::{AutoAnswerCategory as C, QuestionAutomationMode as M};
+
+        let plain: ManagerRequest =
+            serde_json::from_value(serde_json::json!({ "autoAnswer": ["none"] })).unwrap();
+        assert_eq!(plain.question_automation, None);
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            serde_json::json!({ "autoAnswer": ["none"] })
+        );
+        assert_eq!(plain.effective_auto_answer(), vec![C::None]);
+
+        let oracle: ManagerRequest = serde_json::from_value(serde_json::json!({
+            "autoAnswer": ["none"], "questionAutomation": "oracle-consensus"
+        }))
+        .unwrap();
+        assert_eq!(oracle.question_automation, Some(M::OracleConsensus));
+        assert_eq!(oracle.effective_auto_answer(), vec![C::Questions]);
+
+        // No explicit set stays empty so the engine default (`all`) applies.
+        let empty = ManagerRequest {
+            auto_answer: vec![],
+            question_automation: Some(M::OracleConsensus),
+        };
+        assert!(empty.effective_auto_answer().is_empty());
     }
 }

@@ -1296,6 +1296,13 @@ function TaskDetailsPageInner() {
   // filtered view survives a reload and can be bookmarked; the default (no
   // query) lists every session, coding and chat.
   const [searchParams, setSearchParams] = useSearchParams();
+  // `?at=<ms>`: the LLM traffic page's "Show in session timeline" moment,
+  // which the activity timeline focuses (specs/LLM-Traffic-Visualizer.md).
+  const timelineFocusMoment = () => {
+    const at = searchParams['at'];
+    const moment = typeof at === 'string' ? Number(at) : NaN;
+    return Number.isFinite(moment) && moment > 0 ? moment : undefined;
+  };
   const urlHistoryQuery = () => {
     const q = searchParams['q'];
     return typeof q === 'string' ? q : '';
@@ -2675,6 +2682,19 @@ function TaskDetailsPageInner() {
               </Show>
             </div>
 
+            {/* The session's LLM traffic (specs/LLM-Traffic-Visualizer.md). */}
+            <Show when={focusedSessionId()}>
+              {sessionId => (
+                <a
+                  class="hidden flex-shrink-0 rounded px-2 py-1 text-xs text-secondary hover:bg-surface-hover sm:inline"
+                  href={`/traffic/${encodeURIComponent(sessionId())}`}
+                  data-testid="llm-traffic-link"
+                >
+                  LLM traffic
+                </a>
+              )}
+            </Show>
+
             <Show when={exportError()}>
               <span class="text-xs text-status-error" data-testid="conversation-export-error">
                 {exportError()}
@@ -3058,6 +3078,9 @@ function TaskDetailsPageInner() {
                             }
                             onBranch={handleTimelineBranch}
                             onOpenFileLink={handleOpenFileLink}
+                            {...(timelineFocusMoment() !== undefined
+                              ? { focusTimestampMs: timelineFocusMoment()! }
+                              : {})}
                           />
                         )}
                       </Show>

@@ -1,0 +1,138 @@
+{
+  "derivedFrom": {
+    "batch": "batch-10.json",
+    "alias": "r1",
+    "repo": "nim-libvterm"
+  },
+  "capturedAt": "2026-11-04T13:07:04Z",
+  "edit": "state of PR #12 (agents-to-dev-2026-11-04) changed OPEN -> CLOSED",
+  "repo": "nim-libvterm",
+  "expected": {
+    "phase": "pr-closed-unmerged",
+    "stabilisation": "agents-to-dev-2026-11-04",
+    "pr": 12
+  },
+  "response": {
+    "data": {
+      "r0": {
+        "dev": {
+          "compare": {
+            "aheadBy": 53,
+            "behindBy": 0
+          }
+        },
+        "agents": {
+          "target": {
+            "oid": "a64b261f93d349a1496198f2f86eb9aeb4415ee0"
+          }
+        },
+        "a2d": {
+          "nodes": [
+            {
+              "name": "agents-to-dev-2026-11-04",
+              "target": {
+                "oid": "a64b261f93d349a1496198f2f86eb9aeb4415ee0",
+                "committedDate": "2026-11-04T04:32:44Z"
+              },
+              "toDev": {
+                "behindBy": 53
+              }
+            }
+          ]
+        },
+        "prs": {
+          "nodes": [
+            {
+              "number": 12,
+              "headRefName": "agents-to-dev-2026-11-04",
+              "state": "CLOSED",
+              "mergedAt": null,
+              "url": "https://github.com/metacraft-labs/nim-libvterm/pull/12",
+              "commits": {
+                "nodes": [
+                  {
+                    "commit": {
+                      "statusCheckRollup": {
+                        "state": "FAILURE"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "number": 11,
+              "headRefName": "agents-to-dev-2026-10-03",
+              "state": "CLOSED",
+              "mergedAt": null,
+              "url": "https://github.com/metacraft-labs/nim-libvterm/pull/11",
+              "commits": {
+                "nodes": [
+                  {
+                    "commit": {
+                      "statusCheckRollup": {
+                        "state": "FAILURE"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "number": 10,
+              "headRefName": "ci/remove-agents-branch-ci",
+              "state": "MERGED",
+              "mergedAt": "2026-09-29T01:26:20Z",
+              "url": "https://github.com/metacraft-labs/nim-libvterm/pull/10",
+              "commits": {
+                "nodes": [
+                  {
+                    "commit": {
+                      "statusCheckRollup": null
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "number": 9,
+              "headRefName": "build/nimcache-per-checkout",
+              "state": "MERGED",
+              "mergedAt": "2026-09-26T11:10:59Z",
+              "url": "https://github.com/metacraft-labs/nim-libvterm/pull/9",
+              "commits": {
+                "nodes": [
+                  {
+                    "commit": {
+                      "statusCheckRollup": {
+                        "state": "FAILURE"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "number": 8,
+              "headRefName": "chore/devops-modules-rename",
+              "state": "MERGED",
+              "mergedAt": "2026-09-14T07:09:51Z",
+              "url": "https://github.com/metacraft-labs/nim-libvterm/pull/8",
+              "commits": {
+                "nodes": [
+                  {
+                    "commit": {
+                      "statusCheckRollup": {
+                        "state": "FAILURE"
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

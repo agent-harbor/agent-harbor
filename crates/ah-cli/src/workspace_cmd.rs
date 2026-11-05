@@ -2428,6 +2428,85 @@ mod tests {
         );
     }
 
+    /// The file `ah workspace init` writes is what the zero-human consumers
+    /// read: the governance resolves from it (`OrgContext`), and a blocking
+    /// question in that workspace routes to oracle consensus whatever
+    /// `--auto-answer` resolved to. No mocks: the real materializer output
+    /// feeds the real `ah-org-context` and `auto_answer` code.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_workspace_init_output_drives_governance_and_question_routing() {
+        use crate::auto_answer::{
+            QuestionRoute, question_automation_mode_from_config, route_blocking_question,
+        };
+        use ah_domain_types::{AutoAnswerCategory, QuestionAutomationMode};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let args = init_args("zero-human-company", |a| {
+            a.set = vec![
+                "min_review_vendors=4".into(),
+                "daily_spend_cap_usd=75".into(),
+            ];
+        });
+        init(&args, dir.path()).expect("init");
+        let toml_config = read_toml(&dir.path().join(".agents/workspace.toml"));
+        let config: serde_json::Value =
+            serde_json::to_value(&toml_config).expect("toml converts to json");
+        let org: ah_config_types::org::OrgConfig =
+            toml_config["org"].clone().try_into().expect("org section parses");
+
+        let ctx = ah_org_context::OrgContext::from_config(Some(&org))
+            .and_then(|c| c.with_governance_from_config(&config))
+            .expect("the written file governs");
+        assert_eq!(ctx.autonomy_mode(), ah_org_context::AutonomyMode::ZeroHuman);
+        let policy = ctx.circuit_breaker_policy().expect("policy");
+        assert_eq!(policy.min_consensus_vendors, 4);
+        assert_eq!(policy.daily_ceiling_usd, Some(75.0));
+        assert_eq!(policy.monthly_ceiling_usd, Some(2500.0));
+        assert_eq!(
+            policy.escalation_target_role.as_deref(),
+            Some("human_trustee")
+        );
+
+        let mode = question_automation_mode_from_config(&config).expect("mode parses");
+        assert_eq!(mode, QuestionAutomationMode::OracleConsensus);
+        assert_eq!(mode, ctx.question_automation_mode());
+        for set in [
+            vec![AutoAnswerCategory::None],
+            vec![AutoAnswerCategory::All],
+        ] {
+            assert_eq!(
+                route_blocking_question(&set, mode, policy.min_consensus_vendors),
+                QuestionRoute::OracleConsensus {
+                    oracles: ["@spec-index", "@coordinator"],
+                    min_vendors: 4
+                },
+                "{set:?}"
+            );
+        }
+
+        // Negative control: a department-owner workspace writes no mode, so the
+        // default routing applies and `--auto-answer none` reaches the human.
+        let other = tempfile::tempdir().unwrap();
+        init(&init_args("engineering-department", |_| {}), other.path()).unwrap();
+        let other_config: serde_json::Value =
+            serde_json::to_value(read_toml(&other.path().join(".agents/workspace.toml"))).unwrap();
+        let other_mode = question_automation_mode_from_config(&other_config).unwrap();
+        assert_eq!(other_mode, QuestionAutomationMode::Manager);
+        assert_eq!(
+            route_blocking_question(&[AutoAnswerCategory::None], other_mode, 1),
+            QuestionRoute::HumanInbox
+        );
+        assert_eq!(
+            route_blocking_question(&[AutoAnswerCategory::Questions], other_mode, 1),
+            QuestionRoute::Manager
+        );
+
+        // An unrecognised mode is an error, never a silent human-Inbox route.
+        let bad = serde_json::json!({ "question_automation": { "mode": "telepathy" } });
+        assert!(question_automation_mode_from_config(&bad).is_err());
+    }
+
     /// A practice whose Extension is installed is enabled and gets its options
     /// (typed by the practice's own schema); a `--set <practice>.<option>` is
     /// validated against that schema.

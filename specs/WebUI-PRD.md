@@ -1388,6 +1388,21 @@ What a user sees:
 > the form is reached by its address. Its copy says how to set a password
 > (`ah server set-password`) when the hub has none.
 
+**Addresses that name no page** (amended 2026-11-04 by the agent fixing
+agent-harbor#664 at the operator's direction; reported to the operator, not
+separately approved). The WebUI is served at the root of the daemon's or hub's
+address (`http://<hub>:<port>/`); there is no `/webui/` prefix. A path outside
+the reserved prefixes that names no WebUI file is answered with the
+application (missing build assets, such as files under `assets/` and the
+manifest and icon files, are a `404` instead), so a path that names no page (a
+guessed `/webui/`, a stale bookmark) reaches the client router. The router
+shows a "Page not found" page with a link to the dashboard (`/`) and, once the
+server has reported its capabilities, a link to sign-in: `/auth/login` where
+hosted sign-in is on, otherwise the password form `/auth/password`. It is
+never an empty page. The page shows no internal data, so it needs no session.
+This does not decide the proposed sign-in gate above: a `401` on an internal
+page still does not redirect.
+
 ### Health Page (Electron only) `(proposed)`
 
 ☐ Proposed, pending the operator. The Electron app gets a Health page that mirrors
@@ -2043,9 +2058,13 @@ and it is unrelated to `/portal/usage` (Agent Harbor's own billing usage).
   the server's clock, re-based on every list and SSE event. The bar is colored by
   status (ok, warning, limited, unknown) and the percentage is always written
   beside it. A **held** window reads "limited until 14:05 (in 22m)". A
-  **rolled-over** window shows "reset 14:05 — not observed since" with a dashed,
-  empty bar and "0% (presumed)"; the page applies that transition itself when a
-  reset passes while it is open. A **credits** window shows its balance
+  **rolled-over** window (its reset passed since it was last read) shows its
+  reset only: the dense table's cell reads "reset at 14:05" (named "5h limit
+  reset at 14:05; not read since"), with no bar, marker, share or ETA, and the
+  row detail "reset 14:05 — not observed since" with no share and no meter
+  (Account-Limits-Dashboard.md § Staleness and presumed resets, AL51); the page
+  applies that transition itself when a reset passes while it is open. The
+  account's availability and the orders still read the window as freshly reset. A **credits** window shows its balance
   (`50.00 credits`, `12.50 USD`, `unlimited`), never a percentage.
 - **Availability badge.** "Available now", "Available now (stale)",
   "Available in 22m", or "Unknown (signed out / no observations yet / …)".

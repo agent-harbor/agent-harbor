@@ -837,7 +837,28 @@ reconnect, so it decides in this order:
    before the mark existed reads as ended by its `stopped`.
 
 The disconnect marker is owed when the session's _last_ recorder
-connection closes, whichever of the two registered last.
+connection closes, whichever of the two registered last. A daemon whose
+shutdown has begun owes none, unless the session's agent exit is recorded.
+A session with a recorded exit has ended, so its marker is still written:
+a hot-upgrade successor runs no startup reconciliation and would leave it
+`running`. Any other recorder that loses its connection then loses it
+because the daemon goes away, not because its session ended.
+
+The next daemon decides about such a session. A daemon starting outside a
+hand-over decides by steps 1 to 3, which mark its stop so the returning
+recorder adopts it. A hot-upgrade successor leaves it `running` until its
+recorder registers again or a later daemon start reconciles it.
+
+The daemon flags its aggregator when the shutdown sequence starts, and
+also when an embedding process drops the daemon without running the
+sequence. A marker scheduled before that point and due after it follows
+the same rule.
+
+_Amended 2026-11-05 (issue
+`2026-11-04-a-returning-recorder-no-longer-gets-its-session-adopted-back-to-running`):
+a daemon whose shutdown ran longer than the 2 s marker grace stopped its
+own live sessions on the way out, and the successor then could not adopt
+them._
 
 ### Event writer lifetime
 

@@ -35,7 +35,9 @@ use ah_account_limits::WindowKind;
 use ah_account_limits_hub::dense::{self, BarCell, DenseOrder};
 use ah_rest_api_contract::{AccountLimits, AccountLimitsList};
 
-use super::status::{LimitsSort, NO_DATA_CELL, awaits_first_observation, local_clock};
+use super::status::{
+    LimitsSort, NO_DATA_CELL, awaits_first_observation, friendly_local_clock, local_clock,
+};
 
 pub use ah_account_limits_hub::dense::{data_cell, pace_phrase, resets_in_cell};
 
@@ -72,18 +74,19 @@ pub fn sort_accounts(list: &mut AccountLimitsList, sort: LimitsSort, now_ms: i64
 
 /// A 5H or WEEKLY cell: the used share and how it compares with the
 /// ideal-burn marker, in words. `—` no data yet, `-` a window the account
-/// does not have, `0% (reset, not observed since)` once it rolled over.
+/// does not have, and `reset at 14:05` (its reset time only, in the local
+/// zone) once it rolled over (milestone AL51).
 pub fn bar_cell(account: &AccountLimits, kind: WindowKind, now_ms: i64) -> String {
     let bar = match dense::bar_of(account, kind, now_ms) {
         BarCell::Absent => return "-".to_string(),
         BarCell::NoData => return NO_DATA_CELL.to_string(),
         // Milestone AL48: a verified account with no 5-hour limit.
         BarCell::NoFiveHourCap => return dense::NO_FIVE_HOUR_CAP.to_string(),
+        BarCell::RolledOver { reset_at_ms } => {
+            return dense::rolled_over_cell(reset_at_ms, now_ms, &friendly_local_clock);
+        }
         BarCell::Bar(bar) => bar,
     };
-    if bar.rolled_over {
-        return "0% (reset, not observed since)".to_string();
-    }
     let Some(used) = bar.used_percent else {
         return if bar.depleted {
             "full".to_string()
@@ -422,9 +425,10 @@ mod tests {
         let mut rolled = window("rolling_5h", Some(80.0), "ok", Some(NOW - HOUR));
         rolled.observed_at_ms = NOW - 2 * HOUR;
         let rolled = account("claude:a", "anthropic", vec![rolled]);
+        // Milestone AL51: the reset time only, no presumed share.
         assert_eq!(
             bar_cell(&rolled, WindowKind::Rolling5h, NOW),
-            "0% (reset, not observed since)"
+            format!("reset at {}", friendly_local_clock(NOW - HOUR, NOW))
         );
         assert_eq!(data_cell(&rolled, NOW, true), "reset since · 2h · api");
         let amp = AccountLimits {

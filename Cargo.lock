@@ -1361,6 +1361,7 @@ dependencies = [
  "ah-key-custody",
  "ah-lib-loader",
  "ah-llm-cost",
+ "ah-llm-traffic",
  "ah-local-db",
  "ah-logging",
  "ah-m15-substrate",
@@ -1531,6 +1532,7 @@ dependencies = [
  "unicode-width 0.2.0",
  "ureq 2.12.1",
  "url",
+ "urlencoding",
  "uuid",
  "vt100",
  "wait-timeout",
@@ -2766,6 +2768,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-llm-traffic"
+version = "0.6.16"
+dependencies = [
+ "ah-credentials",
+ "ah-rest-api-contract",
+ "chrono",
+ "serde",
+ "serde_json",
+ "utoipa",
+]
+
+[[package]]
 name = "ah-local-db"
 version = "0.6.16"
 dependencies = [
@@ -3151,8 +3165,12 @@ name = "ah-org-context"
 version = "0.6.16"
 dependencies = [
  "ah-config-types",
+ "ah-domain-types",
+ "ah-extensions",
+ "ah-lib-loader",
  "ah-rest-api-contract",
  "serde",
+ "serde_json",
  "thiserror 1.0.69",
  "toml 0.8.2",
 ]
@@ -3697,6 +3715,7 @@ dependencies = [
  "ah-ipc",
  "ah-lib-loader",
  "ah-llm-cost",
+ "ah-llm-traffic",
  "ah-local-db",
  "ah-logging",
  "ah-manager-agent",
@@ -4370,6 +4389,7 @@ dependencies = [
  "ah-hang-diag",
  "ah-ipc",
  "ah-llm-cost",
+ "ah-llm-traffic",
  "ah-local-db",
  "ah-logging",
  "ah-mux",
@@ -4447,6 +4467,7 @@ dependencies = [
  "unicode-segmentation",
  "unicode-width 0.2.0",
  "url",
+ "urlencoding",
  "uuid",
  "vt100",
  "which 7.0.3",
