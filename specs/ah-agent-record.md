@@ -1233,6 +1233,30 @@ cap the oldest frame lines are discarded first. They count among the lines
 that have dropped off the top, so only the oldest lines are ever discarded and
 no held line's absolute index shifts.
 
+A full reset (RIS, `ESC c`) clears the screen the agent sees, as it does on a
+terminal, but not what the recording holds. The lines above the screen and the
+screen's rows at the moment of the reset stay held at their absolute indices,
+the lines that had already dropped off the top stay counted, and the first line
+after the reset is numbered after the last line before it, so the absolute
+numbering keeps growing across any number of resets. The kept lines join the
+frame scrollback: the reset leaves the scrollback empty, so they are older than
+every line that follows, and they count toward the cap like any held line, the
+oldest discarded first. A moment recorded before a reset therefore finds its
+own line, or once the cap has discarded that line is reported as no longer
+held, as for any line past the cap. The screen's rows are kept as they stand,
+blank ones included, without the compaction a full-screen redraw's frame gets.
+A reset is recognised exactly where the terminal parser performs one: `ESC c`
+cut between two PTY reads is a reset, and so is `ESC c` after an `ESC` that
+ended a sequence or a string, while a `c` inside an OSC, DCS or APC string,
+ending another sequence (`CSI c`, `ESC # c`), or after `CAN`, `SUB` or an
+8-bit CSI is not. A frame the agent draws after a reset is captured as usual,
+whether or not it shares a PTY read with the reset. A reset also returns the
+terminal to its main screen, so a later leave of the alternate screen does not
+redraw the main screen saved before the reset. The modes the terminal parser
+tracks (the mouse tracking mode, bracketed paste, application cursor keys) are
+reset with it; the ones the recorder tracks itself (the mouse encodings, focus
+reporting, the cursor shape) keep their last setting.
+
 The SessionViewer works in the absolute numbering end to end: its scroll
 position, the window it renders, the moment it lands on, the click-to-open line
 map and the scroll indicator (§6) are all absolute, and only `TerminalState`
