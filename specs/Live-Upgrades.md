@@ -1290,7 +1290,13 @@ LU-M2 closes that gap in two ways ([OD-18](#od-18-the-path-part-of-the-daemon-id
 
 - on Linux the successor inherits the predecessor daemon's `PATH` (read
   from `/proc/<pid>/environ`), so a hand-over never changes the fingerprint
-  by itself. Elsewhere it does not; the next rule covers those hosts;
+  by itself. macOS has no `/proc`: there the Home Manager module's
+  activation runs the hand-over command, and only that command, with the
+  user's ordinary `PATH`. That is the Nix profile directories, then
+  `/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`, then Homebrew's
+  `/opt/homebrew/bin:/opt/homebrew/sbin`, instead of the minimal activation
+  `PATH` that every session the successor launches would otherwise inherit.
+  The next rule covers the fingerprint difference that may remain;
 - a strict client never replaces a daemon of the current build (§ Daemon
   replacement), whatever its host tools, and logs the difference instead.
 
@@ -1472,6 +1478,43 @@ cannot be ordered. "Current" is a separate fact, implemented in LU-M2
   The activation's result and exit status are those of the primary's
   hand-over; this step only reports. _Decided 2026-11-05 by the fleet
   manager (option A of three), applying the operator's decision 2b._
+
+- **Which binary a supervisor starts on macOS.** The fleet's Macs run the
+  Nix-pinned `ah`, as Linux hosts do. One pin (the `agent-harbor` flake
+  input) supplies the CLI, the daemon and the hub
+  (`docs/agent-harbor-deployment.md` in dotfiles).
+  - The Home Manager module installs no LaunchAgent. Its daemon is started
+    by `ah` and, at a rollout, by the activation's hand-over. The successor
+    is a child of the activation, not of launchd, so nothing restarts it
+    when it exits. The next client that reads the activation store
+    (`AH_ACTIVATION_STORE`, which the module exports to the user's shells)
+    starts the current build ("Daemons are started from the current
+    build"). A client without it, such as a GUI or LaunchAgent process,
+    starts its own build.
+  - A `com.agent-harbor.daemon` LaunchAgent that `ah server autostart`
+    registered starts, at login only, the executable its plist names: the
+    path the registering `ah` wrote. Its `KeepAlive` is false, so launchd
+    never restarts it when it exits.
+  - That executable is the current build's only after a daemon of that
+    build has rewritten the plist. A daemon does so at its start when all
+    of these hold:
+    - `daemon.autostart` is on;
+    - a registration exists and is stale;
+    - the registration names this daemon's own profile: the same home and
+      XDG roots and PID-file, socket, database and REST overrides, with only
+      `AH_BIN` allowed to differ.
+
+    The rewrite does not reload launchd, so it takes effect at the next
+    login. Otherwise the plist names the build that registered it, possibly
+    a store path since collected; nothing then starts at login until a
+    client starts the daemon.
+
+  - The Agent Harbor app bundle's own LaunchAgent (users without Nix) runs
+    the bundled CLI. It is the product path and outside the fleet's module.
+
+  _Recorded 2026-11-05 at the operator's request, after the pin6 rollout
+  left every Mac on its old daemon (the module's activation was
+  Linux-only)._
 
 - **Daemons are started from the current build.** Every spawn of a governed
   daemon runs the current root's `bin/ah`, whatever the spawning process

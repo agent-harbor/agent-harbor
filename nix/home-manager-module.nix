@@ -3,10 +3,11 @@
 
 # Home Manager integration for Nix-managed Agent Harbor installs.
 #
-# This module is intentionally Linux-focused for daemon management because the
-# service contract uses systemd user units. Darwin users may still install the
-# package through `home.packages`; LaunchAgent/socket activation needs a
-# separate module before it can claim interruption-free daemon handoff.
+# On every platform it installs the package and, on each switch, hands the
+# user's daemon over to it (`ah server activate-installed-version`, run as the
+# user, which is what reaches a per-user daemon). Only the optional systemd
+# user unit (`enableDaemon`) is Linux-only: on macOS the daemon is started by
+# `ah` itself or by its own LaunchAgent (`ah server autostart`).
 
 {
   config,
@@ -80,30 +81,44 @@ in
       AH_BIN = "${cfg.package}/bin/ah";
     };
 
+    # Every platform: on 2026-11-05 a pin rollout handed over on every Linux
+    # host and on no Mac, because this step was Linux-only
+    # (tests/nix-home-manager-module/activation-hands-over-on-every-platform.sh).
     home.activation.agentHarborActivateInstalledVersion = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
-      if [ "${if pkgs.stdenv.hostPlatform.isLinux then "1" else "0"}" = "1" ]; then
-        mkdir -p ${lib.escapeShellArg activationStore} ${lib.escapeShellArg gcRootsDir}
-        rm -f ${lib.escapeShellArg daemonGcRoot}
-        ${lib.escapeShellArg nixStoreBin} --add-root ${lib.escapeShellArg daemonGcRoot} --indirect --realise ${lib.escapeShellArg "${cfg.package}"}
-        export AH_ACTIVATION_STORE=${lib.escapeShellArg activationStore}
-        export AH_RUNTIME_ROOT=${lib.escapeShellArg "${cfg.package}"}
-        export AH_RUNTIME_ROOT_CHANNEL=nix
-        export AH_RUNTIME_GC_ROOT=${lib.escapeShellArg daemonGcRoot}
-        export AH_NIX_GC_ROOTS_DIR=${lib.escapeShellArg gcRootsDir}
-        export AH_NIX_STORE_BIN=${lib.escapeShellArg nixStoreBin}
-        export AH_BIN=${lib.escapeShellArg "${cfg.package}/bin/ah"}
-        # A failed hand-over rolls back and leaves the previous daemon serving
-        # (specs/Daemon-Hot-Upgrades.md), so it is reported, not allowed to
-        # abort the rest of the switch: the new package is installed either
-        # way, and the next activation retries.
-        if ! ${lib.escapeShellArg "${cfg.package}/bin/ah"} server activate-installed-version \
-          --installed-version-dir ${lib.escapeShellArg "${cfg.package}"} \
-          --storage-mode external-immutable \
-          --runtime-channel nix \
-          --activation-store ${lib.escapeShellArg activationStore} \
-          --runtime-pin ${lib.escapeShellArg daemonGcRoot}; then
-          echo "agent-harbor: handing the per-user daemon over to ${cfg.package} failed; the previous daemon keeps serving" >&2
-        fi
+      mkdir -p ${lib.escapeShellArg activationStore} ${lib.escapeShellArg gcRootsDir}
+      rm -f ${lib.escapeShellArg daemonGcRoot}
+      ${lib.escapeShellArg nixStoreBin} --add-root ${lib.escapeShellArg daemonGcRoot} --indirect --realise ${lib.escapeShellArg "${cfg.package}"}
+      export AH_ACTIVATION_STORE=${lib.escapeShellArg activationStore}
+      export AH_RUNTIME_ROOT=${lib.escapeShellArg "${cfg.package}"}
+      export AH_RUNTIME_ROOT_CHANNEL=nix
+      export AH_RUNTIME_GC_ROOT=${lib.escapeShellArg daemonGcRoot}
+      export AH_NIX_GC_ROOTS_DIR=${lib.escapeShellArg gcRootsDir}
+      export AH_NIX_STORE_BIN=${lib.escapeShellArg nixStoreBin}
+      export AH_BIN=${lib.escapeShellArg "${cfg.package}/bin/ah"}
+      # A failed hand-over rolls back and leaves the previous daemon serving
+      # (specs/Daemon-Hot-Upgrades.md), so it is reported, not allowed to
+      # abort the rest of the switch: the new package is installed either
+      # way, and the next activation retries.
+      ${
+        if pkgs.stdenv.hostPlatform.isDarwin then
+          # The successor daemon starts from this command, and every session
+          # it launches inherits its PATH. On Linux it takes its predecessor's
+          # instead (/proc/<pid>/environ); macOS has no /proc, and Home
+          # Manager's activation PATH is a minimal tool set without /usr/bin.
+          # So the command alone gets the user's ordinary PATH, Homebrew's
+          # casks included (codex, agy); the rest of the activation keeps
+          # Home Manager's (specs/Live-Upgrades.md OD-18).
+          ''ah_path="$HOME/.nix-profile/bin:/etc/profiles/per-user/$USER/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/opt/homebrew/sbin''${PATH:+:$PATH}"''
+        else
+          ''ah_path="$PATH"''
+      }
+      if ! PATH="$ah_path" ${lib.escapeShellArg "${cfg.package}/bin/ah"} server activate-installed-version \
+        --installed-version-dir ${lib.escapeShellArg "${cfg.package}"} \
+        --storage-mode external-immutable \
+        --runtime-channel nix \
+        --activation-store ${lib.escapeShellArg activationStore} \
+        --runtime-pin ${lib.escapeShellArg daemonGcRoot}; then
+        echo "agent-harbor: handing the per-user daemon over to ${cfg.package} failed; the previous daemon keeps serving" >&2
       fi
     '';
 
