@@ -571,11 +571,12 @@ own page or layout components.
   imports a `*PageView` from `pages/` and declares no module-level function or
   arrow component that returns JSX, except a `render` that only wraps the page
   View in providers. The three rules ship with an allowlist of the files that
-  violate them today (`routes/(app)/tasks/[id].tsx`, `routes/(app)/index.tsx`,
-  `stories/Pages.stories.tsx`); a second test fails when the allowlist grows
-  or names a file that no longer violates, so it only shrinks, and the final
-  milestone empties it. A deliberately violating fixture file proves each rule
-  can fail.
+  violate them today (55 page routes and 8 page stories on 2026-11-05, the
+  task details page and the dashboard among them); a second test fails when the allowlist grows
+  or names a file that no longer violates, so it only shrinks. Each page's
+  extraction removes its own entry; pages outside the task details page and the
+  dashboard migrate under their owners. A deliberately violating fixture proves
+  each rule can fail.
 - _Observed:_ the test itself, including one failing fixture per rule.
 
 #### WTA-AREQ7: A parity test renders the same View from the route and from the story
