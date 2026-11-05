@@ -302,6 +302,924 @@ pub fn brokered_request_from_relay(
     })
 }
 
+// ===========================================================================
+// SaaS connector credentials: placeholder substitution and token refresh
+// (Department SaaS Connectors M2)
+// ===========================================================================
+//
+// `specs/Department-SaaS-Connectors.md` § "Out-of-Process Refresh &
+// Destination-Locked Injection": the agent sandbox receives a synthetic
+// placeholder, `ah_broker_ref:<svc>:<cred>`, never the secret. This relay —
+// which runs in the broker process, at the broker's uid — substitutes the real
+// bearer/API token **only** on a request whose TLS SNI and HTTP `Host` both
+// match the connector's `allowed_egress_hosts`, refreshing an expired OAuth2
+// access token itself, and never hands the refresh token to anything.
+//
+// # The order is the whole design
+//
+//   1. find every placeholder (anywhere a sandbox could put one);
+//   2. refuse a placeholder in a position that is not a header value;
+//   3. refuse a placeholder naming no binding;
+//   4. validate the destination for **every** binding named;
+//   5. only then refresh (a network call that carries the refresh token) and
+//      read the secret.
+//
+// Steps 1-4 touch no secret; the lend and refresh counters are asserted zero on
+// every refusal, so a relay that read the credential and then refused would not
+// pass. The refresh in step 5 is why the destination check comes first: the
+// refresh token is sent to the issuer, and a sandbox that could trigger a
+// refresh by sending a placeholder anywhere would have a request-amplification
+// and timing oracle on a credential it must not be able to touch.
+
+use std::collections::HashMap;
+use std::ops::Range;
+
+use zeroize::Zeroizing;
+
+use crate::destination::{
+    ConnectorDestination, ConnectorEgressPolicy, ConnectorRefusal, MAX_HEADERS, ObservedEgress,
+    is_valid_ref_component, url_authority, validate_connector_destination,
+};
+use crate::vault::REDACTED;
+
+/// The prefix of a broker placeholder. The only text the sandbox ever holds in
+/// place of a connector secret.
+pub const BROKER_REF_PREFIX: &str = "ah_broker_ref:";
+
+/// The most placeholders one request may carry. Each distinct one can trigger a
+/// refresh, and the request comes from the sandbox.
+pub const MAX_PLACEHOLDERS_PER_REQUEST: usize = 16;
+
+/// Refresh an access token this many seconds *before* it expires, so a request
+/// is never sent with a token that expires in flight.
+pub const REFRESH_SKEW_SECS: u64 = 60;
+
+/// After a failed refresh, do not call the issuer again for this many seconds.
+/// Without it every sandbox request would be one token-endpoint call, which
+/// is both an amplification primitive and a good way to get an OAuth client
+/// rate-limited or revoked.
+pub const REFRESH_COOLDOWN_SECS: u64 = 5;
+
+/// The lifetime assumed when the issuer's answer carries no `expires_in`. RFC
+/// 6749 §5.1 makes the field RECOMMENDED, and assuming "never" would let an
+/// expired token be used forever; one hour is the common issuer default.
+pub const DEFAULT_EXPIRES_IN_SECS: u64 = 3600;
+
+/// A parsed placeholder: which service, which credential of it.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct BrokerRef {
+    service: String,
+    credential: String,
+}
+
+impl BrokerRef {
+    /// A reference, validating both components against
+    /// [`is_valid_ref_component`].
+    pub fn new(service: &str, credential: &str) -> Option<Self> {
+        (is_valid_ref_component(service) && is_valid_ref_component(credential)).then(|| Self {
+            service: service.to_string(),
+            credential: credential.to_string(),
+        })
+    }
+
+    /// The service (`quickbooks`, `stripe`).
+    pub fn service(&self) -> &str {
+        &self.service
+    }
+
+    /// The credential name (`qbo-oauth`, `stripe-restricted-key`).
+    pub fn credential(&self) -> &str {
+        &self.credential
+    }
+
+    /// The placeholder text: `ah_broker_ref:<svc>:<cred>`. Safe to put in the
+    /// sandbox's environment, files and prompts; it names a binding and carries
+    /// no secret.
+    pub fn placeholder(&self) -> String {
+        format!("{BROKER_REF_PREFIX}{}:{}", self.service, self.credential)
+    }
+}
+
+impl std::fmt::Display for BrokerRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.service, self.credential)
+    }
+}
+
+/// Every placeholder in `text`, as byte ranges.
+///
+/// Detection is case-insensitive and **conservative**: `AH_BROKER_REF:` is
+/// recognised so that the relay can refuse it, but it is never substituted, so
+/// a case variant cannot slip past the "placeholder on a non-allowlisted host"
+/// refusal by not looking like one. A prefix not followed by a well-formed
+/// `<svc>:<cred>` is [`SubstitutionRefusal::MalformedPlaceholder`], never
+/// ignored.
+pub fn find_broker_refs(text: &str) -> Result<Vec<(Range<usize>, BrokerRef)>, SubstitutionRefusal> {
+    let lowered = text.to_ascii_lowercase();
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(at) = lowered[from..].find(BROKER_REF_PREFIX) {
+        let start = from + at;
+        let after = start + BROKER_REF_PREFIX.len();
+        if &text[start..after] != BROKER_REF_PREFIX {
+            return Err(SubstitutionRefusal::MalformedPlaceholder);
+        }
+        let component_len = |s: &str| {
+            s.bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+                .count()
+        };
+        let svc_len = component_len(&text[after..]);
+        let colon = after + svc_len;
+        if svc_len == 0 || text.as_bytes().get(colon) != Some(&b':') {
+            return Err(SubstitutionRefusal::MalformedPlaceholder);
+        }
+        let cred_start = colon + 1;
+        let cred_len = component_len(&text[cred_start..]);
+        let end = cred_start + cred_len;
+        let reference = BrokerRef::new(&text[after..colon], &text[cred_start..end])
+            .ok_or(SubstitutionRefusal::MalformedPlaceholder)?;
+        found.push((start..end, reference));
+        if found.len() > MAX_PLACEHOLDERS_PER_REQUEST {
+            return Err(SubstitutionRefusal::TooManyPlaceholders);
+        }
+        from = end;
+    }
+    Ok(found)
+}
+
+/// Whether `bytes` contain the placeholder prefix in any ASCII case.
+fn contains_ref_prefix(bytes: &[u8]) -> bool {
+    let needle = BROKER_REF_PREFIX.as_bytes();
+    bytes.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// Why the relay refused to substitute. No payload carries a secret.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SubstitutionRefusal {
+    /// The placeholder prefix with no well-formed `<svc>:<cred>` after it, or
+    /// in a case the relay does not substitute.
+    MalformedPlaceholder,
+    /// More than [`MAX_PLACEHOLDERS_PER_REQUEST`], or more than [`MAX_HEADERS`]
+    /// headers.
+    TooManyPlaceholders,
+    /// More than [`MAX_HEADERS`] headers.
+    TooManyHeaders {
+        /// How many there were.
+        count: usize,
+    },
+    /// A placeholder somewhere other than a header value. Substituting into a
+    /// URL would put the secret in every access log between here and the API;
+    /// into a body, in whatever the API echoes back.
+    PlaceholderOutsideHeaderValues {
+        /// `target`, `header_name` or `body`.
+        location: &'static str,
+    },
+    /// A well-formed placeholder with no binding. Not forwarded: it names a
+    /// credential this session was never given.
+    UnknownPlaceholder {
+        /// `<svc>:<cred>` (not secret).
+        reference: String,
+    },
+    /// The destination failed validation for this binding.
+    Destination {
+        /// `<svc>:<cred>`.
+        reference: String,
+        /// The destination refusal.
+        refusal: ConnectorRefusal,
+    },
+    /// The access token is expired and there is no refresh token.
+    TokenExpiredNoRefresh {
+        /// `<svc>:<cred>`.
+        reference: String,
+    },
+    /// The refresh failed, or was not attempted (cooldown).
+    TokenRefreshFailed {
+        /// `<svc>:<cred>`.
+        reference: String,
+        /// A static cause id: `transport`, `rejected`, `malformed`, `cooldown`.
+        cause: &'static str,
+    },
+    /// The secret contains a byte that cannot be in a header value.
+    SecretNotHeaderSafe {
+        /// `<svc>:<cred>`.
+        reference: String,
+    },
+}
+
+impl SubstitutionRefusal {
+    /// The stable, greppable identifier.
+    pub const fn id(&self) -> &'static str {
+        match self {
+            Self::MalformedPlaceholder => "broker_ref_malformed_placeholder",
+            Self::TooManyPlaceholders => "broker_ref_too_many_placeholders",
+            Self::TooManyHeaders { .. } => "broker_ref_too_many_headers",
+            Self::PlaceholderOutsideHeaderValues { .. } => "broker_ref_outside_header_values",
+            Self::UnknownPlaceholder { .. } => "broker_ref_unknown_placeholder",
+            Self::Destination { .. } => "broker_ref_destination_refused",
+            Self::TokenExpiredNoRefresh { .. } => "broker_ref_token_expired_no_refresh",
+            Self::TokenRefreshFailed { .. } => "broker_ref_token_refresh_failed",
+            Self::SecretNotHeaderSafe { .. } => "broker_ref_secret_not_header_safe",
+        }
+    }
+}
+
+impl std::fmt::Display for SubstitutionRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let id = self.id();
+        match self {
+            Self::MalformedPlaceholder => {
+                write!(
+                    f,
+                    "{id}: {BROKER_REF_PREFIX} is not followed by a valid <svc>:<cred>"
+                )
+            }
+            Self::TooManyPlaceholders => {
+                write!(
+                    f,
+                    "{id}: more than {MAX_PLACEHOLDERS_PER_REQUEST} placeholders"
+                )
+            }
+            Self::TooManyHeaders { count } => {
+                write!(f, "{id}: {count} headers exceeds the cap of {MAX_HEADERS}")
+            }
+            Self::PlaceholderOutsideHeaderValues { location } => {
+                write!(
+                    f,
+                    "{id}: a placeholder in the request {location} is never substituted"
+                )
+            }
+            Self::UnknownPlaceholder { reference } => {
+                write!(f, "{id}: no credential is bound to {reference}")
+            }
+            Self::Destination { reference, refusal } => {
+                write!(f, "{id}: {reference} may not be sent here: {refusal}")
+            }
+            Self::TokenExpiredNoRefresh { reference } => {
+                write!(
+                    f,
+                    "{id}: {reference} has expired and carries no refresh token"
+                )
+            }
+            Self::TokenRefreshFailed { reference, cause } => {
+                write!(f, "{id}: refreshing {reference} failed ({cause})")
+            }
+            Self::SecretNotHeaderSafe { reference } => {
+                write!(
+                    f,
+                    "{id}: the secret of {reference} cannot be carried in a header"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for SubstitutionRefusal {}
+
+/// Why a binding could not be registered.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BindingError {
+    /// The credential name is not a valid placeholder component.
+    InvalidCredentialName,
+    /// A binding for this `<svc>:<cred>` exists.
+    Duplicate,
+    /// The secret (or both tokens) is empty.
+    EmptySecret,
+    /// The token endpoint is not an https URL on one of the policy's token
+    /// hosts.
+    TokenEndpointNotAllowed {
+        /// Which rule it broke.
+        reason: &'static str,
+    },
+}
+
+impl std::fmt::Display for BindingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidCredentialName => f.write_str("broker_binding_invalid_credential_name"),
+            Self::Duplicate => f.write_str("broker_binding_duplicate"),
+            Self::EmptySecret => f.write_str("broker_binding_empty_secret"),
+            Self::TokenEndpointNotAllowed { reason } => {
+                write!(f, "broker_binding_token_endpoint_not_allowed: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BindingError {}
+
+/// Whether `token_url` is somewhere the refresh token may be sent.
+///
+/// `https`, no userinfo, default port, and a host in `token_hosts`. A debug
+/// build also accepts plain `http` to a **loopback** address so tests can run
+/// a local mock issuer; a release build never does (the same posture, and the
+/// same reason, as `AH_CODEX_AUTH_ISSUER` in `ah-cli`: an environment that
+/// could point a shipped broker at another issuer could harvest the refresh
+/// token).
+pub fn token_endpoint_is_allowed(
+    token_url: &str,
+    token_hosts: &[String],
+) -> Result<(), &'static str> {
+    if cfg!(debug_assertions) {
+        if let Some(rest) = token_url.strip_prefix("http://") {
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+            let (host, port_ok) = match authority.rsplit_once(':') {
+                Some((host, port)) if !host.ends_with(':') => (
+                    host,
+                    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()),
+                ),
+                _ => (authority, true),
+            };
+            if port_ok && matches!(host, "127.0.0.1" | "localhost" | "[::1]") {
+                return Ok(());
+            }
+        }
+    }
+    let authority = match url_authority(token_url) {
+        Ok(Some(authority)) => authority,
+        Ok(None) => return Err("not an absolute URL"),
+        Err(_) => return Err("malformed URL, userinfo, or a scheme other than https"),
+    };
+    // `url_authority` accepts only the https scheme (it refuses any other), but
+    // it also parses `//host` protocol-relative references; a token endpoint
+    // must name its scheme.
+    if !token_url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
+        return Err("not an https URL");
+    }
+    if authority.contains(':') {
+        let (host, port) = authority.rsplit_once(':').unwrap_or((authority, ""));
+        if port != "443" || host.contains(':') {
+            return Err("names a port other than 443");
+        }
+    }
+    let host = authority.split(':').next().unwrap_or("").to_ascii_lowercase();
+    if token_hosts.contains(&host) {
+        Ok(())
+    } else {
+        Err("host is not one of the connector's token hosts")
+    }
+}
+
+/// An OAuth2 token set held by the broker.
+///
+/// Not `Clone`; `Debug` prints lengths and the expiry only; every secret
+/// field is [`Zeroizing`]. There is **no accessor** for the refresh token
+/// outside this module: it is read in exactly one place, [`ConnectorRelay`]'s
+/// refresh, and handed to exactly one function, [`OAuthTokenService::refresh`].
+pub struct OAuthTokenSet {
+    access_token: Zeroizing<String>,
+    refresh_token: Option<Zeroizing<String>>,
+    expires_at: Option<u64>,
+    client_id: String,
+    client_secret: Option<Zeroizing<String>>,
+    token_url: String,
+    client_auth: ClientAuthStyle,
+    last_refresh_failure: Option<u64>,
+}
+
+impl OAuthTokenSet {
+    /// A token set.
+    ///
+    /// `access_token` may be empty when only a refresh token is known (the
+    /// first request then refreshes). `expires_at` is Unix seconds.
+    pub fn new(
+        access_token: String,
+        refresh_token: Option<String>,
+        expires_at: Option<u64>,
+        client_id: String,
+        client_secret: Option<String>,
+        token_url: String,
+        client_auth: ClientAuthStyle,
+    ) -> Self {
+        Self {
+            access_token: Zeroizing::new(access_token),
+            refresh_token: refresh_token.filter(|t| !t.is_empty()).map(Zeroizing::new),
+            expires_at,
+            client_id,
+            client_secret: client_secret.filter(|s| !s.is_empty()).map(Zeroizing::new),
+            token_url,
+            client_auth,
+            last_refresh_failure: None,
+        }
+    }
+
+    /// When the access token expires (Unix seconds), if known.
+    pub fn expires_at(&self) -> Option<u64> {
+        self.expires_at
+    }
+
+    fn needs_refresh(&self, now: u64) -> bool {
+        self.access_token.is_empty()
+            || self.expires_at.is_some_and(|at| now.saturating_add(REFRESH_SKEW_SECS) >= at)
+    }
+}
+
+impl std::fmt::Debug for OAuthTokenSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthTokenSet")
+            .field(
+                "access_token",
+                &format_args!("{REDACTED} ({} bytes)", self.access_token.len()),
+            )
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| REDACTED),
+            )
+            .field("expires_at", &self.expires_at)
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| REDACTED),
+            )
+            .field("token_url", &self.token_url)
+            .finish()
+    }
+}
+
+/// How the OAuth client authenticates at the token endpoint (RFC 6749 §2.3.1).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClientAuthStyle {
+    /// `client_id` and `client_secret` as form fields.
+    Body,
+    /// HTTP Basic with `client_id:client_secret`.
+    Basic,
+}
+
+/// What the relay hands the token service to refresh with. Borrowed from the
+/// relay's own memory for the duration of the call and not `Debug`.
+pub struct RefreshRequest<'a> {
+    /// The issuer's token endpoint, already checked against the policy.
+    pub token_url: &'a str,
+    /// The OAuth client id.
+    pub client_id: &'a str,
+    /// The OAuth client secret, for providers that need one.
+    pub client_secret: Option<&'a str>,
+    /// How the client authenticates.
+    pub client_auth: ClientAuthStyle,
+    /// The refresh token.
+    pub refresh_token: &'a str,
+}
+
+/// The issuer's answer to a refresh.
+pub struct RefreshedTokens {
+    /// The new access token.
+    pub access_token: Zeroizing<String>,
+    /// A rotated refresh token, when the issuer issued one. The old one is
+    /// then invalid at most issuers, so it must be persisted.
+    pub refresh_token: Option<Zeroizing<String>>,
+    /// The new token's lifetime in seconds (`expires_in`), when stated.
+    pub expires_in_secs: Option<u64>,
+}
+
+/// Why a refresh did not produce a token. Static causes only: an issuer's
+/// error body can echo the request, so no message from the wire is carried.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TokenRefreshError {
+    /// The issuer could not be reached or answered something unreadable.
+    Transport,
+    /// The issuer refused the refresh token (`invalid_grant`, 400/401).
+    Rejected,
+    /// The answer was not a usable token response.
+    Malformed,
+}
+
+impl TokenRefreshError {
+    const fn cause(self) -> &'static str {
+        match self {
+            Self::Transport => "transport",
+            Self::Rejected => "rejected",
+            Self::Malformed => "malformed",
+        }
+    }
+}
+
+/// The updated token set, for durable storage (sealing back into the vault).
+pub struct PersistRequest<'a> {
+    /// Which binding.
+    pub reference: &'a BrokerRef,
+    /// The access token now in force.
+    pub access_token: &'a str,
+    /// The refresh token now in force (rotated or unchanged).
+    pub refresh_token: Option<&'a str>,
+    /// When the access token expires, Unix seconds.
+    pub expires_at: Option<u64>,
+}
+
+/// The token service could not store a refreshed token set.
+///
+/// A unit type on purpose: the cause (a locked vault, a full disk) is the
+/// implementor's to log, and nothing the relay does depends on it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PersistError;
+
+impl std::fmt::Display for PersistError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the refreshed token set could not be stored")
+    }
+}
+
+impl std::error::Error for PersistError {}
+
+/// The two effects a refresh needs from outside the crate: a network call to
+/// the issuer, and durable storage of the result.
+///
+/// A trait, because this crate opens no sockets (see the crate docs) and
+/// writes no vault. `ah-cli` implements it over HTTP and `ah-vault`; the
+/// tests implement it over a loopback mock issuer.
+pub trait OAuthTokenService {
+    /// Exchange the refresh token for a new access token (RFC 6749 §6).
+    fn refresh(&self, request: &RefreshRequest<'_>) -> Result<RefreshedTokens, TokenRefreshError>;
+
+    /// Durably store the new token set. A failure is reported, not fatal: the
+    /// relay keeps the new tokens in memory (a rotated refresh token is the
+    /// only live one, so dropping it would lose the grant).
+    fn persist(&self, request: &PersistRequest<'_>) -> Result<(), PersistError>;
+}
+
+enum ConnectorSecret {
+    Static(Zeroizing<String>),
+    OAuth(OAuthTokenSet),
+}
+
+struct Binding {
+    policy: ConnectorEgressPolicy,
+    secret: ConnectorSecret,
+}
+
+/// An outbound request as the broker sees it.
+pub struct EgressRequest<'a> {
+    /// SNI, `Host`(s) and target authority the sandbox presented.
+    pub observed: &'a ObservedEgress,
+    /// The request target as received (`/v3/company/1/query?x=y`, or an
+    /// absolute URL).
+    pub target: &'a str,
+    /// Headers in wire order.
+    pub headers: &'a [(String, String)],
+    /// The body, scanned for stray placeholders but never modified.
+    pub body: &'a [u8],
+}
+
+/// A request with its placeholders resolved.
+pub struct SubstitutedRequest {
+    destination: Option<ConnectorDestination>,
+    headers: Vec<(String, Zeroizing<String>, bool)>,
+    refreshed: Vec<BrokerRef>,
+    persist_failures: Vec<BrokerRef>,
+}
+
+impl SubstitutedRequest {
+    /// The headers to put on the wire, in order. Values may carry a secret:
+    /// send them, never log them.
+    pub fn headers(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.headers.iter().map(|(n, v, _)| (n.as_str(), v.as_str()))
+    }
+
+    /// The names of the headers a secret was substituted into.
+    pub fn injected_header_names(&self) -> Vec<&str> {
+        self.headers
+            .iter()
+            .filter(|(_, _, injected)| *injected)
+            .map(|(n, _, _)| n.as_str())
+            .collect()
+    }
+
+    /// The validated destination; `None` when the request carried no
+    /// placeholder and was passed through unchanged.
+    pub fn destination(&self) -> Option<&ConnectorDestination> {
+        self.destination.as_ref()
+    }
+
+    /// Bindings whose access token was refreshed to serve this request.
+    pub fn refreshed(&self) -> &[BrokerRef] {
+        &self.refreshed
+    }
+
+    /// Bindings whose refreshed tokens could not be stored. The relay still
+    /// holds them; the operator must be told the vault copy is stale.
+    pub fn persist_failures(&self) -> &[BrokerRef] {
+        &self.persist_failures
+    }
+}
+
+impl std::fmt::Debug for SubstitutedRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let headers: Vec<(&str, &str)> = self
+            .headers
+            .iter()
+            .map(|(n, v, injected)| (n.as_str(), if *injected { REDACTED } else { v.as_str() }))
+            .collect();
+        f.debug_struct("SubstitutedRequest")
+            .field("destination", &self.destination)
+            .field("headers", &headers)
+            .field("refreshed", &self.refreshed)
+            .finish()
+    }
+}
+
+/// The broker's SaaS connector credential store and substitution engine.
+///
+/// One per broker process. `&mut self` throughout: a refresh mutates the token
+/// set, and a single owner is what serialises concurrent requests onto one
+/// refresh instead of N (a rotated refresh token is single-use at most
+/// issuers).
+#[derive(Default)]
+pub struct ConnectorRelay {
+    bindings: HashMap<BrokerRef, Binding>,
+    lends: usize,
+    refreshes: usize,
+}
+
+impl std::fmt::Debug for ConnectorRelay {
+    /// Names and counts only.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut names: Vec<String> = self.bindings.keys().map(ToString::to_string).collect();
+        names.sort();
+        f.debug_struct("ConnectorRelay")
+            .field("bindings", &names)
+            .field("lends", &self.lends)
+            .field("refreshes", &self.refreshes)
+            .finish()
+    }
+}
+
+impl ConnectorRelay {
+    /// An empty relay.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// How many times a secret has been read to serve a request. Zero on every
+    /// refusal; the count is part of the type for the reason
+    /// [`CredentialVault::lend_count`](crate::vault::CredentialVault::lend_count)
+    /// is.
+    pub fn lend_count(&self) -> usize {
+        self.lends
+    }
+
+    /// How many token-endpoint calls have been made.
+    pub fn refresh_count(&self) -> usize {
+        self.refreshes
+    }
+
+    /// The placeholder for a binding, if one exists. The only credential-shaped
+    /// value that may be given to the sandbox.
+    pub fn placeholder(&self, service: &str, credential: &str) -> Option<String> {
+        let reference = BrokerRef::new(service, credential)?;
+        self.bindings.contains_key(&reference).then(|| reference.placeholder())
+    }
+
+    /// Bind a static secret (API key, bearer token) to `policy`.
+    pub fn register_static(
+        &mut self,
+        credential: &str,
+        policy: ConnectorEgressPolicy,
+        secret: String,
+    ) -> Result<BrokerRef, BindingError> {
+        if secret.is_empty() {
+            return Err(BindingError::EmptySecret);
+        }
+        self.insert(
+            credential,
+            policy,
+            ConnectorSecret::Static(Zeroizing::new(secret)),
+        )
+    }
+
+    /// Bind an OAuth2 token set to `policy`. The token endpoint is checked
+    /// against the policy's token hosts now, so a bundle naming a different
+    /// issuer is refused at load, not at first refresh.
+    pub fn register_oauth(
+        &mut self,
+        credential: &str,
+        policy: ConnectorEgressPolicy,
+        tokens: OAuthTokenSet,
+    ) -> Result<BrokerRef, BindingError> {
+        if tokens.access_token.is_empty() && tokens.refresh_token.is_none() {
+            return Err(BindingError::EmptySecret);
+        }
+        token_endpoint_is_allowed(&tokens.token_url, policy.token_hosts())
+            .map_err(|reason| BindingError::TokenEndpointNotAllowed { reason })?;
+        self.insert(credential, policy, ConnectorSecret::OAuth(tokens))
+    }
+
+    fn insert(
+        &mut self,
+        credential: &str,
+        policy: ConnectorEgressPolicy,
+        secret: ConnectorSecret,
+    ) -> Result<BrokerRef, BindingError> {
+        let reference = BrokerRef::new(policy.service(), credential)
+            .ok_or(BindingError::InvalidCredentialName)?;
+        if self.bindings.contains_key(&reference) {
+            return Err(BindingError::Duplicate);
+        }
+        self.bindings.insert(reference.clone(), Binding { policy, secret });
+        Ok(reference)
+    }
+
+    /// Resolve the placeholders in `request`, or refuse it. See the section
+    /// comment for the order, which is the design.
+    pub fn substitute(
+        &mut self,
+        request: &EgressRequest<'_>,
+        tokens: &dyn OAuthTokenService,
+        now_unix: u64,
+    ) -> Result<SubstitutedRequest, SubstitutionRefusal> {
+        if request.headers.len() > MAX_HEADERS {
+            return Err(SubstitutionRefusal::TooManyHeaders {
+                count: request.headers.len(),
+            });
+        }
+
+        // 1-2. Find placeholders; only header values may carry one.
+        if contains_ref_prefix(request.target.as_bytes()) {
+            return Err(SubstitutionRefusal::PlaceholderOutsideHeaderValues { location: "target" });
+        }
+        if contains_ref_prefix(request.body) {
+            return Err(SubstitutionRefusal::PlaceholderOutsideHeaderValues { location: "body" });
+        }
+        let mut per_header: Vec<Vec<(Range<usize>, BrokerRef)>> =
+            Vec::with_capacity(request.headers.len());
+        let mut distinct: Vec<BrokerRef> = Vec::new();
+        for (name, value) in request.headers {
+            if contains_ref_prefix(name.as_bytes()) {
+                return Err(SubstitutionRefusal::PlaceholderOutsideHeaderValues {
+                    location: "header_name",
+                });
+            }
+            let refs = find_broker_refs(value)?;
+            for (_, reference) in &refs {
+                if !distinct.contains(reference) {
+                    distinct.push(reference.clone());
+                }
+            }
+            per_header.push(refs);
+        }
+        if distinct.len() > MAX_PLACEHOLDERS_PER_REQUEST {
+            return Err(SubstitutionRefusal::TooManyPlaceholders);
+        }
+
+        // Nothing to substitute: not the relay's business.
+        if distinct.is_empty() {
+            return Ok(SubstitutedRequest {
+                destination: None,
+                headers: request
+                    .headers
+                    .iter()
+                    .map(|(n, v)| (n.to_ascii_lowercase(), Zeroizing::new(v.clone()), false))
+                    .collect(),
+                refreshed: Vec::new(),
+                persist_failures: Vec::new(),
+            });
+        }
+
+        // 3-4. Every placeholder names a binding, and the destination is
+        // releasable for every one of them. No secret has been touched.
+        let mut destination: Option<ConnectorDestination> = None;
+        for reference in &distinct {
+            let binding = self.bindings.get(reference).ok_or_else(|| {
+                SubstitutionRefusal::UnknownPlaceholder {
+                    reference: reference.to_string(),
+                }
+            })?;
+            let validated = validate_connector_destination(&binding.policy, request.observed)
+                .map_err(|refusal| SubstitutionRefusal::Destination {
+                    reference: reference.to_string(),
+                    refusal,
+                })?;
+            destination = Some(validated);
+        }
+
+        // 5. Refresh what has expired, then read the secrets.
+        let mut refreshed = Vec::new();
+        let mut persist_failures = Vec::new();
+        for reference in &distinct {
+            let outcome = self.ensure_fresh(reference, tokens, now_unix)?;
+            if let Some(persisted) = outcome {
+                refreshed.push(reference.clone());
+                if !persisted {
+                    persist_failures.push(reference.clone());
+                }
+            }
+        }
+        let mut headers = Vec::with_capacity(request.headers.len());
+        for ((name, value), refs) in request.headers.iter().zip(&per_header) {
+            if refs.is_empty() {
+                headers.push((
+                    name.to_ascii_lowercase(),
+                    Zeroizing::new(value.clone()),
+                    false,
+                ));
+                continue;
+            }
+            let mut out = Zeroizing::new(String::with_capacity(value.len() + 64));
+            let mut cursor = 0;
+            for (range, reference) in refs {
+                out.push_str(&value[cursor..range.start]);
+                let secret = self.lend(reference);
+                if secret.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+                    return Err(SubstitutionRefusal::SecretNotHeaderSafe {
+                        reference: reference.to_string(),
+                    });
+                }
+                out.push_str(secret);
+                cursor = range.end;
+            }
+            out.push_str(&value[cursor..]);
+            headers.push((name.to_ascii_lowercase(), out, true));
+        }
+        Ok(SubstitutedRequest {
+            destination,
+            headers,
+            refreshed,
+            persist_failures,
+        })
+    }
+
+    /// The secret to inject for `reference`, counting the read. Only reached
+    /// after the destination was validated and the token freshened.
+    fn lend(&mut self, reference: &BrokerRef) -> &str {
+        self.lends += 1;
+        match &self.bindings[reference].secret {
+            ConnectorSecret::Static(secret) => secret.as_str(),
+            ConnectorSecret::OAuth(tokens) => tokens.access_token.as_str(),
+        }
+    }
+
+    /// Refresh `reference`'s OAuth token if it is due. `Some(persisted)` when a
+    /// refresh happened.
+    fn ensure_fresh(
+        &mut self,
+        reference: &BrokerRef,
+        service: &dyn OAuthTokenService,
+        now: u64,
+    ) -> Result<Option<bool>, SubstitutionRefusal> {
+        let name = reference.to_string();
+        let Some(binding) = self.bindings.get_mut(reference) else {
+            return Err(SubstitutionRefusal::UnknownPlaceholder { reference: name });
+        };
+        let ConnectorSecret::OAuth(tokens) = &mut binding.secret else {
+            return Ok(None);
+        };
+        if !tokens.needs_refresh(now) {
+            return Ok(None);
+        }
+        let Some(refresh_token) = tokens.refresh_token.as_ref() else {
+            return Err(SubstitutionRefusal::TokenExpiredNoRefresh { reference: name });
+        };
+        if tokens
+            .last_refresh_failure
+            .is_some_and(|failed| now < failed.saturating_add(REFRESH_COOLDOWN_SECS))
+        {
+            return Err(SubstitutionRefusal::TokenRefreshFailed {
+                reference: name,
+                cause: "cooldown",
+            });
+        }
+        self.refreshes += 1;
+        let answer = service.refresh(&RefreshRequest {
+            token_url: &tokens.token_url,
+            client_id: &tokens.client_id,
+            client_secret: tokens.client_secret.as_ref().map(|s| s.as_str()),
+            client_auth: tokens.client_auth,
+            refresh_token,
+        });
+        let answer = match answer {
+            Ok(answer) if !answer.access_token.is_empty() => answer,
+            Ok(_) => {
+                tokens.last_refresh_failure = Some(now);
+                return Err(SubstitutionRefusal::TokenRefreshFailed {
+                    reference: name,
+                    cause: TokenRefreshError::Malformed.cause(),
+                });
+            }
+            Err(error) => {
+                tokens.last_refresh_failure = Some(now);
+                return Err(SubstitutionRefusal::TokenRefreshFailed {
+                    reference: name,
+                    cause: error.cause(),
+                });
+            }
+        };
+        tokens.last_refresh_failure = None;
+        tokens.access_token = answer.access_token;
+        if let Some(rotated) = answer.refresh_token.filter(|t| !t.is_empty()) {
+            tokens.refresh_token = Some(rotated);
+        }
+        tokens.expires_at =
+            Some(now.saturating_add(answer.expires_in_secs.unwrap_or(DEFAULT_EXPIRES_IN_SECS)));
+        let persisted = service
+            .persist(&PersistRequest {
+                reference,
+                access_token: &tokens.access_token,
+                refresh_token: tokens.refresh_token.as_ref().map(|t| t.as_str()),
+                expires_at: tokens.expires_at,
+            })
+            .is_ok();
+        Ok(Some(persisted))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -597,6 +1515,800 @@ mod tests {
         for name in [RELAY_TARGET_HOST_HEADER, RELAY_OPERATION_HEADER] {
             assert!(name.starts_with(RELAY_HEADER_PREFIX), "{name}");
             assert_eq!(name, name.to_ascii_lowercase(), "{name} must be lowercase");
+        }
+    }
+}
+
+#[cfg(test)]
+mod connector_tests {
+    //! Tests for [`ConnectorRelay`].
+    //!
+    //! # What is faked, and why
+    //!
+    //! [`RecordingIssuer`] stands in for the OAuth2 token endpoint and the
+    //! vault's write-back, because this crate opens no sockets and writes no
+    //! vault by design (see the crate docs); the [`OAuthTokenService`] trait is
+    //! the seam where those effects enter. The stand-in *records* every call so
+    //! the tests can assert what the issuer was sent and, as importantly, that
+    //! it was **not** called on a refusal. The wire behaviour (a real form
+    //! POST to a real local HTTP listener, and the vault seal-back) is covered
+    //! without any fake in `ah-cli`'s
+    //! `test_service_credential_oauth_bundle_seals_and_refreshes_in_broker`.
+    //! Every secret in these tests is a labelled dummy.
+
+    use std::cell::{Cell, RefCell};
+
+    use super::*;
+    use crate::destination::{ConnectorEgressPolicy, ObservedEgress};
+
+    const ACCESS_OLD: &str = "ACCESS-TOKEN-OLD-DUMMY";
+    const ACCESS_NEW: &str = "ACCESS-TOKEN-NEW-DUMMY";
+    const REFRESH_OLD: &str = "REFRESH-TOKEN-OLD-DUMMY";
+    const REFRESH_NEW: &str = "REFRESH-TOKEN-ROTATED-DUMMY";
+    const CLIENT_SECRET: &str = "CLIENT-SECRET-DUMMY";
+    const NOW: u64 = 1_000_000;
+
+    /// (token_url, client_id, client_secret, refresh_token) of one refresh call.
+    type RefreshCall = (String, String, Option<String>, String);
+    /// (access_token, refresh_token, expires_in) the issuer answers with.
+    type Answer = Result<(String, Option<String>, Option<u64>), TokenRefreshError>;
+    /// (access_token, refresh_token, expires_at) handed to storage.
+    type Stored = (String, Option<String>, Option<u64>);
+    /// (location, target, headers, body) of a placeholder-misplacement attempt.
+    type Attempt<'a> = (&'a str, &'a str, Vec<(String, String)>, &'a [u8]);
+
+    #[derive(Default)]
+    struct RecordingIssuer {
+        calls: RefCell<Vec<RefreshCall>>,
+        answers: RefCell<Vec<Answer>>,
+        persisted: RefCell<Vec<Stored>>,
+        persist_fails: Cell<bool>,
+    }
+
+    impl RecordingIssuer {
+        fn answering(answer: Result<(&str, Option<&str>, Option<u64>), TokenRefreshError>) -> Self {
+            let issuer = Self::default();
+            issuer.push(answer);
+            issuer
+        }
+        fn push(&self, answer: Result<(&str, Option<&str>, Option<u64>), TokenRefreshError>) {
+            self.answers
+                .borrow_mut()
+                .push(answer.map(|(a, r, e)| (a.to_string(), r.map(ToString::to_string), e)));
+        }
+    }
+
+    impl OAuthTokenService for RecordingIssuer {
+        fn refresh(&self, r: &RefreshRequest<'_>) -> Result<RefreshedTokens, TokenRefreshError> {
+            self.calls.borrow_mut().push((
+                r.token_url.to_string(),
+                r.client_id.to_string(),
+                r.client_secret.map(ToString::to_string),
+                r.refresh_token.to_string(),
+            ));
+            let next = self.answers.borrow_mut().remove(0);
+            next.map(|(access, refresh, expires)| RefreshedTokens {
+                access_token: Zeroizing::new(access),
+                refresh_token: refresh.map(Zeroizing::new),
+                expires_in_secs: expires,
+            })
+        }
+        fn persist(&self, r: &PersistRequest<'_>) -> Result<(), PersistError> {
+            self.persisted.borrow_mut().push((
+                r.access_token.to_string(),
+                r.refresh_token.map(ToString::to_string),
+                r.expires_at,
+            ));
+            if self.persist_fails.get() {
+                Err(PersistError)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    fn hosts(list: &[&str]) -> Vec<String> {
+        list.iter().map(ToString::to_string).collect()
+    }
+
+    fn quickbooks_policy() -> ConnectorEgressPolicy {
+        ConnectorEgressPolicy::new(
+            "quickbooks",
+            &hosts(&["quickbooks.api.intuit.com"]),
+            &hosts(&["oauth.platform.intuit.com"]),
+        )
+        .unwrap()
+    }
+
+    fn tokens(access: &str, refresh: Option<&str>, expires_at: Option<u64>) -> OAuthTokenSet {
+        OAuthTokenSet::new(
+            access.to_string(),
+            refresh.map(ToString::to_string),
+            expires_at,
+            "client-id-dummy".to_string(),
+            Some(CLIENT_SECRET.to_string()),
+            "https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer".to_string(),
+            ClientAuthStyle::Basic,
+        )
+    }
+
+    fn qbo_relay(set: OAuthTokenSet) -> (ConnectorRelay, String) {
+        let mut relay = ConnectorRelay::new();
+        let reference = relay.register_oauth("qbo-oauth", quickbooks_policy(), set).unwrap();
+        (relay, reference.placeholder())
+    }
+
+    fn auth_header(placeholder: &str) -> Vec<(String, String)> {
+        vec![
+            ("Accept".to_string(), "application/json".to_string()),
+            ("Authorization".to_string(), format!("Bearer {placeholder}")),
+        ]
+    }
+
+    fn call(
+        relay: &mut ConnectorRelay,
+        issuer: &RecordingIssuer,
+        host: &str,
+        headers: &[(String, String)],
+        now: u64,
+    ) -> Result<SubstitutedRequest, SubstitutionRefusal> {
+        let observed = ObservedEgress::to(host);
+        relay.substitute(
+            &EgressRequest {
+                observed: &observed,
+                target: "/v3/company/1/query",
+                headers,
+                body: b"{}",
+            },
+            issuer,
+            now,
+        )
+    }
+
+    const QBO: &str = "quickbooks.api.intuit.com";
+
+    #[test]
+    fn an_expired_access_token_is_refreshed_out_of_process_and_the_grant_rotation_is_stored() {
+        let (mut relay, placeholder) =
+            qbo_relay(tokens(ACCESS_OLD, Some(REFRESH_OLD), Some(NOW - 10)));
+        let issuer = RecordingIssuer::answering(Ok((ACCESS_NEW, Some(REFRESH_NEW), Some(3600))));
+        let headers = auth_header(&placeholder);
+
+        let served = call(&mut relay, &issuer, QBO, &headers, NOW).expect("served after refresh");
+        let wire: Vec<(&str, &str)> = served.headers().collect();
+        assert_eq!(
+            wire,
+            vec![
+                ("accept", "application/json"),
+                ("authorization", &format!("Bearer {ACCESS_NEW}")[..])
+            ]
+        );
+        assert_eq!(served.injected_header_names(), vec!["authorization"]);
+        assert_eq!(served.refreshed().len(), 1);
+        assert!(served.persist_failures().is_empty());
+
+        // The issuer was sent exactly the refresh grant, once.
+        assert_eq!(relay.refresh_count(), 1);
+        assert_eq!(
+            issuer.calls.borrow().as_slice(),
+            [(
+                "https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer".to_string(),
+                "client-id-dummy".to_string(),
+                Some(CLIENT_SECRET.to_string()),
+                REFRESH_OLD.to_string()
+            )]
+        );
+        // The rotated refresh token and the new expiry were handed to storage.
+        assert_eq!(
+            issuer.persisted.borrow().as_slice(),
+            [(
+                ACCESS_NEW.to_string(),
+                Some(REFRESH_NEW.to_string()),
+                Some(NOW + 3600)
+            )]
+        );
+
+        // The next request reuses the fresh token: no second refresh.
+        call(&mut relay, &issuer, QBO, &headers, NOW + 60).expect("served");
+        assert_eq!(relay.refresh_count(), 1);
+        assert_eq!(relay.lend_count(), 2);
+        // And once the new token expires, the ROTATED refresh token is the one sent.
+        issuer.push(Ok(("ACCESS-THIRD-DUMMY", None, Some(60))));
+        call(&mut relay, &issuer, QBO, &headers, NOW + 3600).expect("served after second refresh");
+        assert_eq!(issuer.calls.borrow()[1].3, REFRESH_NEW);
+    }
+
+    #[test]
+    fn the_refresh_token_is_never_in_anything_the_sandbox_or_a_log_can_see() {
+        let (mut relay, placeholder) =
+            qbo_relay(tokens(ACCESS_OLD, Some(REFRESH_OLD), Some(NOW - 10)));
+        let issuer = RecordingIssuer::answering(Ok((ACCESS_NEW, Some(REFRESH_NEW), Some(3600))));
+        // What the sandbox is given:
+        assert_eq!(placeholder, "ah_broker_ref:quickbooks:qbo-oauth");
+        assert_eq!(
+            relay.placeholder("quickbooks", "qbo-oauth").as_deref(),
+            Some(placeholder.as_str())
+        );
+        assert_eq!(relay.placeholder("quickbooks", "other"), None);
+
+        let served = call(&mut relay, &issuer, QBO, &auth_header(&placeholder), NOW).unwrap();
+        // Every rendering the relay offers: Debug of relay, request and token set.
+        let renderings = [
+            format!("{relay:?}"),
+            format!("{served:?}"),
+            format!("{:?}", tokens(ACCESS_OLD, Some(REFRESH_OLD), Some(1))),
+            format!(
+                "{}",
+                SubstitutionRefusal::TokenRefreshFailed {
+                    reference: "a:b".into(),
+                    cause: "rejected"
+                }
+            ),
+        ];
+        for rendered in &renderings {
+            for secret in [
+                ACCESS_OLD,
+                ACCESS_NEW,
+                REFRESH_OLD,
+                REFRESH_NEW,
+                CLIENT_SECRET,
+            ] {
+                assert!(
+                    !rendered.contains(secret),
+                    "{secret} leaked into {rendered}"
+                );
+            }
+        }
+        // The substituted request carries the ACCESS token only.
+        let all_values: String = served.headers().map(|(_, v)| v).collect::<Vec<_>>().join("|");
+        assert!(all_values.contains(ACCESS_NEW));
+        assert!(!all_values.contains(REFRESH_OLD) && !all_values.contains(REFRESH_NEW));
+    }
+
+    #[test]
+    fn a_refused_destination_never_reaches_the_issuer_or_the_secret() {
+        // An EXPIRED token: the sandbox's best chance to trigger a refresh by
+        // sending the placeholder somewhere it should not.
+        let (mut relay, placeholder) =
+            qbo_relay(tokens(ACCESS_OLD, Some(REFRESH_OLD), Some(NOW - 10)));
+        let issuer = RecordingIssuer::default();
+        let headers = auth_header(&placeholder);
+        for host in [
+            "evil.example.com",
+            "oauth.platform.intuit.com",
+            "api.hubapi.com",
+        ] {
+            match call(&mut relay, &issuer, host, &headers, NOW) {
+                Err(SubstitutionRefusal::Destination { refusal, .. }) => {
+                    assert_eq!(refusal.id(), "connector_host_not_allowlisted", "{host}");
+                }
+                other => panic!("{host}: expected a destination refusal, got {other:?}"),
+            }
+        }
+        // SNI/Host mismatch on the right host is refused too.
+        let mismatch = ObservedEgress {
+            sni: Some("evil.example.com".into()),
+            host_headers: vec![QBO.into()],
+            target_authority: None,
+        };
+        let refused = relay.substitute(
+            &EgressRequest {
+                observed: &mismatch,
+                target: "/",
+                headers: &headers,
+                body: b"",
+            },
+            &issuer,
+            NOW,
+        );
+        assert_eq!(refused.unwrap_err().id(), "broker_ref_destination_refused");
+        assert_eq!((relay.refresh_count(), relay.lend_count()), (0, 0));
+        assert!(
+            issuer.calls.borrow().is_empty(),
+            "the issuer must not be called"
+        );
+    }
+
+    #[test]
+    fn a_failed_refresh_is_refused_with_a_cooldown_and_keeps_the_old_grant() {
+        let (mut relay, placeholder) =
+            qbo_relay(tokens(ACCESS_OLD, Some(REFRESH_OLD), Some(NOW - 10)));
+        let issuer = RecordingIssuer::answering(Err(TokenRefreshError::Rejected));
+        let headers = auth_header(&placeholder);
+
+        let refused = call(&mut relay, &issuer, QBO, &headers, NOW).unwrap_err();
+        assert_eq!(
+            refused,
+            SubstitutionRefusal::TokenRefreshFailed {
+                reference: "quickbooks:qbo-oauth".into(),
+                cause: "rejected"
+            }
+        );
+        assert_eq!(
+            relay.lend_count(),
+            0,
+            "a failed refresh must not release the stale token"
+        );
+        // Inside the cooldown the issuer is not called again.
+        let again = call(
+            &mut relay,
+            &issuer,
+            QBO,
+            &headers,
+            NOW + REFRESH_COOLDOWN_SECS - 1,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            again,
+            SubstitutionRefusal::TokenRefreshFailed {
+                cause: "cooldown",
+                ..
+            }
+        ));
+        assert_eq!(issuer.calls.borrow().len(), 1);
+        // At the cooldown boundary it is retried, with the ORIGINAL refresh token.
+        issuer.push(Ok((ACCESS_NEW, None, Some(3600))));
+        call(
+            &mut relay,
+            &issuer,
+            QBO,
+            &headers,
+            NOW + REFRESH_COOLDOWN_SECS,
+        )
+        .expect("retried");
+        assert_eq!(issuer.calls.borrow().len(), 2);
+        assert_eq!(issuer.calls.borrow()[1].3, REFRESH_OLD);
+        // An answer with an empty access token is a malformed refresh, not a token.
+        let (mut relay, placeholder) = qbo_relay(tokens("", Some(REFRESH_OLD), None));
+        let issuer = RecordingIssuer::answering(Ok(("", None, None)));
+        let refused = call(&mut relay, &issuer, QBO, &auth_header(&placeholder), NOW).unwrap_err();
+        assert!(matches!(
+            refused,
+            SubstitutionRefusal::TokenRefreshFailed {
+                cause: "malformed",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn an_expired_token_with_no_refresh_token_is_refused() {
+        let (mut relay, placeholder) = qbo_relay(tokens(ACCESS_OLD, None, Some(NOW - 10)));
+        let issuer = RecordingIssuer::default();
+        let refused = call(&mut relay, &issuer, QBO, &auth_header(&placeholder), NOW).unwrap_err();
+        assert_eq!(refused.id(), "broker_ref_token_expired_no_refresh");
+        assert_eq!((relay.refresh_count(), relay.lend_count()), (0, 0));
+        // A token with no expiry known is used as is.
+        let (mut relay, placeholder) = qbo_relay(tokens(ACCESS_OLD, None, None));
+        call(&mut relay, &issuer, QBO, &auth_header(&placeholder), NOW).expect("no expiry: served");
+    }
+
+    #[test]
+    fn the_refresh_skew_boundary_is_exact() {
+        // expires_at - now == SKEW refreshes; SKEW + 1 does not.
+        for (expires_at, refreshes) in [
+            (NOW + REFRESH_SKEW_SECS, 1),
+            (NOW + REFRESH_SKEW_SECS + 1, 0),
+        ] {
+            let (mut relay, placeholder) =
+                qbo_relay(tokens(ACCESS_OLD, Some(REFRESH_OLD), Some(expires_at)));
+            let issuer = RecordingIssuer::answering(Ok((ACCESS_NEW, None, Some(3600))));
+            call(&mut relay, &issuer, QBO, &auth_header(&placeholder), NOW).unwrap();
+            assert_eq!(
+                relay.refresh_count(),
+                refreshes,
+                "expires_at = now + {}",
+                expires_at - NOW
+            );
+        }
+        // Only a refresh token (no access token yet): the first request refreshes.
+        let (mut relay, placeholder) = qbo_relay(tokens("", Some(REFRESH_OLD), None));
+        let issuer = RecordingIssuer::answering(Ok((ACCESS_NEW, None, None)));
+        call(&mut relay, &issuer, QBO, &auth_header(&placeholder), NOW).unwrap();
+        assert_eq!(relay.refresh_count(), 1);
+        // No `expires_in` in the answer assumes the documented default lifetime.
+        assert_eq!(
+            issuer.persisted.borrow()[0].2,
+            Some(NOW + DEFAULT_EXPIRES_IN_SECS)
+        );
+    }
+
+    #[test]
+    fn a_storage_failure_is_reported_but_the_rotated_grant_is_kept_in_memory() {
+        let (mut relay, placeholder) =
+            qbo_relay(tokens(ACCESS_OLD, Some(REFRESH_OLD), Some(NOW - 10)));
+        let issuer = RecordingIssuer::answering(Ok((ACCESS_NEW, Some(REFRESH_NEW), Some(10_000))));
+        issuer.persist_fails.set(true);
+        let served =
+            call(&mut relay, &issuer, QBO, &auth_header(&placeholder), NOW).expect("served");
+        assert_eq!(served.persist_failures().len(), 1);
+        // Later refreshes use the rotated token even though it was never stored.
+        issuer.push(Ok(("A3", None, Some(10))));
+        call(
+            &mut relay,
+            &issuer,
+            QBO,
+            &auth_header(&placeholder),
+            NOW + 20_000,
+        )
+        .unwrap();
+        assert_eq!(issuer.calls.borrow()[1].3, REFRESH_NEW);
+    }
+
+    #[test]
+    fn the_token_endpoint_must_be_https_on_a_token_host() {
+        let hosts = hosts(&["oauth.platform.intuit.com"]);
+        for ok in [
+            "https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer",
+            "HTTPS://OAUTH.PLATFORM.INTUIT.COM/x",
+            "https://oauth.platform.intuit.com:443/x",
+            // A debug (test) build accepts a loopback http issuer; a release build does not.
+            "http://127.0.0.1:8080/token",
+            "http://localhost:9/token",
+        ] {
+            let expected = !ok.starts_with("http://") || cfg!(debug_assertions);
+            assert_eq!(
+                token_endpoint_is_allowed(ok, &hosts).is_ok(),
+                expected,
+                "{ok}"
+            );
+        }
+        for bad in [
+            "https://evil.example/token",
+            "https://oauth.platform.intuit.com.evil.example/token",
+            "https://oauth.platform.intuit.com@evil.example/token",
+            "https://evil.example@oauth.platform.intuit.com/token",
+            "https://oauth.platform.intuit.com:8443/token",
+            "https://oauth.platform.intuit.com\\@evil.example/token",
+            "http://oauth.platform.intuit.com/token",
+            "http://127.0.0.1@evil.example/token",
+            "http://127.0.0.1:80@evil.example/token",
+            "http://127.0.0.1.evil.example/token",
+            "//oauth.platform.intuit.com/token",
+            "/token",
+            "ftp://oauth.platform.intuit.com/token",
+            "",
+        ] {
+            assert!(
+                token_endpoint_is_allowed(bad, &hosts).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+        // Registration enforces it, so a hostile bundle fails at load.
+        let mut relay = ConnectorRelay::new();
+        let hostile = OAuthTokenSet::new(
+            ACCESS_OLD.into(),
+            Some(REFRESH_OLD.into()),
+            None,
+            "c".into(),
+            None,
+            "https://evil.example/token".into(),
+            ClientAuthStyle::Body,
+        );
+        assert!(matches!(
+            relay.register_oauth("qbo-oauth", quickbooks_policy(), hostile),
+            Err(BindingError::TokenEndpointNotAllowed { .. })
+        ));
+        // A policy with no token host cannot hold an OAuth binding at all.
+        let no_token_host = ConnectorEgressPolicy::new(
+            "quickbooks",
+            &["quickbooks.api.intuit.com".to_string()],
+            &[],
+        )
+        .unwrap();
+        assert!(
+            relay
+                .register_oauth(
+                    "qbo-oauth",
+                    no_token_host,
+                    tokens(ACCESS_OLD, Some(REFRESH_OLD), None)
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn registration_rejects_empty_duplicate_and_ill_named_bindings() {
+        let mut relay = ConnectorRelay::new();
+        assert_eq!(
+            relay.register_static("k", quickbooks_policy(), String::new()).unwrap_err(),
+            BindingError::EmptySecret
+        );
+        assert_eq!(
+            relay.register_static("bad name", quickbooks_policy(), "s".into()).unwrap_err(),
+            BindingError::InvalidCredentialName
+        );
+        relay.register_static("k", quickbooks_policy(), "s".into()).unwrap();
+        assert_eq!(
+            relay.register_static("k", quickbooks_policy(), "s".into()).unwrap_err(),
+            BindingError::Duplicate
+        );
+        assert_eq!(
+            relay
+                .register_oauth("o", quickbooks_policy(), tokens("", None, None))
+                .unwrap_err(),
+            BindingError::EmptySecret
+        );
+    }
+
+    #[test]
+    fn placeholders_are_found_exactly_and_malformed_ones_are_refused() {
+        let found =
+            find_broker_refs("Bearer ah_broker_ref:stripe:rk-1, x ah_broker_ref:a_b:c-d.").unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].1, BrokerRef::new("stripe", "rk-1").unwrap());
+        assert_eq!(
+            &"Bearer ah_broker_ref:stripe:rk-1, x ah_broker_ref:a_b:c-d."[found[0].0.clone()],
+            "ah_broker_ref:stripe:rk-1"
+        );
+        // The trailing period is not part of the credential name.
+        assert_eq!(found[1].1.credential(), "c-d");
+        assert!(find_broker_refs("no placeholder here").unwrap().is_empty());
+        let too_long = format!("ah_broker_ref:{}:c", "s".repeat(65));
+        for bad in [
+            "ah_broker_ref:",
+            "ah_broker_ref:svc",
+            "ah_broker_ref:svc:",
+            "ah_broker_ref::cred",
+            "ah_broker_ref:svc cred",
+            "AH_BROKER_REF:svc:cred",
+            "Ah_Broker_Ref:svc:cred",
+            too_long.as_str(),
+        ] {
+            assert_eq!(
+                find_broker_refs(bad).unwrap_err(),
+                SubstitutionRefusal::MalformedPlaceholder,
+                "{bad:?}"
+            );
+        }
+        // The cap on placeholders per value.
+        let many = "ah_broker_ref:s:c ".repeat(MAX_PLACEHOLDERS_PER_REQUEST + 1);
+        assert_eq!(
+            find_broker_refs(&many).unwrap_err(),
+            SubstitutionRefusal::TooManyPlaceholders
+        );
+    }
+
+    #[test]
+    fn a_placeholder_is_substituted_in_header_values_and_nowhere_else() {
+        let (mut relay, placeholder) =
+            qbo_relay(tokens(ACCESS_OLD, Some(REFRESH_OLD), Some(NOW + 9999)));
+        let issuer = RecordingIssuer::default();
+        let observed = ObservedEgress::to(QBO);
+        let good = auth_header(&placeholder);
+        let attempts: Vec<Attempt<'_>> = vec![
+            (
+                "target",
+                "/q?token=ah_broker_ref:quickbooks:qbo-oauth",
+                good.clone(),
+                b"",
+            ),
+            (
+                "target",
+                "https://quickbooks.api.intuit.com/AH_BROKER_REF:quickbooks:qbo-oauth",
+                good.clone(),
+                b"",
+            ),
+            (
+                "body",
+                "/q",
+                good.clone(),
+                b"{\"k\":\"ah_broker_ref:quickbooks:qbo-oauth\"}",
+            ),
+            ("body", "/q", good.clone(), b"AH_Broker_Ref:x"),
+            (
+                "header_name",
+                "/q",
+                vec![(
+                    "x-ah_broker_ref:quickbooks:qbo-oauth".to_string(),
+                    "v".to_string(),
+                )],
+                b"",
+            ),
+        ];
+        for (location, target, headers, body) in &attempts {
+            let refused = relay
+                .substitute(
+                    &EgressRequest {
+                        observed: &observed,
+                        target,
+                        headers,
+                        body,
+                    },
+                    &issuer,
+                    NOW,
+                )
+                .unwrap_err();
+            assert_eq!(
+                refused,
+                SubstitutionRefusal::PlaceholderOutsideHeaderValues { location },
+                "{location}"
+            );
+        }
+        assert_eq!(relay.lend_count(), 0);
+        // Header-value substitution works anywhere in the value, several per header.
+        let headers = vec![(
+            "X-Pair".to_string(),
+            format!("a={placeholder};b={placeholder}"),
+        )];
+        let served = relay
+            .substitute(
+                &EgressRequest {
+                    observed: &observed,
+                    target: "/q",
+                    headers: &headers,
+                    body: b"",
+                },
+                &issuer,
+                NOW,
+            )
+            .unwrap();
+        let wire: Vec<_> = served.headers().collect();
+        assert_eq!(
+            wire,
+            vec![("x-pair", format!("a={ACCESS_OLD};b={ACCESS_OLD}").as_str())]
+        );
+        assert_eq!(relay.lend_count(), 2);
+    }
+
+    #[test]
+    fn unknown_cross_connector_and_unsafe_secrets_fail_closed() {
+        let mut relay = ConnectorRelay::new();
+        relay
+            .register_static("qbo-key", quickbooks_policy(), "QBO-SECRET".into())
+            .unwrap();
+        let hubspot =
+            ConnectorEgressPolicy::new("hubspot", &hosts(&["api.hubapi.com"]), &[]).unwrap();
+        relay.register_static("hub-key", hubspot, "HUB-SECRET".into()).unwrap();
+        relay
+            .register_static(
+                "evil-key",
+                ConnectorEgressPolicy::new("injected", &hosts(&["api.example.com"]), &[]).unwrap(),
+                "line1\r\nX-Injected: 1".into(),
+            )
+            .unwrap();
+        let issuer = RecordingIssuer::default();
+        let send = |relay: &mut ConnectorRelay, host: &str, ph: &str| {
+            let headers = vec![("Authorization".to_string(), ph.to_string())];
+            let observed = ObservedEgress::to(host);
+            relay.substitute(
+                &EgressRequest {
+                    observed: &observed,
+                    target: "/",
+                    headers: &headers,
+                    body: b"",
+                },
+                &issuer,
+                NOW,
+            )
+        };
+        // Unknown binding.
+        assert_eq!(
+            send(&mut relay, QBO, "ah_broker_ref:quickbooks:nope").unwrap_err(),
+            SubstitutionRefusal::UnknownPlaceholder {
+                reference: "quickbooks:nope".into()
+            }
+        );
+        // The hubspot placeholder to quickbooks' host, and vice versa.
+        assert_eq!(
+            send(&mut relay, QBO, "ah_broker_ref:hubspot:hub-key").unwrap_err().id(),
+            "broker_ref_destination_refused"
+        );
+        assert_eq!(
+            send(
+                &mut relay,
+                "api.hubapi.com",
+                "ah_broker_ref:quickbooks:qbo-key"
+            )
+            .unwrap_err()
+            .id(),
+            "broker_ref_destination_refused"
+        );
+        // Two placeholders for two connectors in one request: BOTH must be releasable.
+        let two = "ah_broker_ref:quickbooks:qbo-key ah_broker_ref:hubspot:hub-key";
+        assert_eq!(
+            send(&mut relay, QBO, two).unwrap_err().id(),
+            "broker_ref_destination_refused"
+        );
+        assert_eq!(relay.lend_count(), 0);
+        // A secret with CR/LF cannot become a header (response splitting).
+        assert_eq!(
+            send(
+                &mut relay,
+                "api.example.com",
+                "ah_broker_ref:injected:evil-key"
+            )
+            .unwrap_err()
+            .id(),
+            "broker_ref_secret_not_header_safe"
+        );
+        // The control: the matching host is served.
+        assert!(send(&mut relay, QBO, "Bearer ah_broker_ref:quickbooks:qbo-key").is_ok());
+    }
+
+    #[test]
+    fn a_request_without_placeholders_passes_through_untouched() {
+        let mut relay = ConnectorRelay::new();
+        let issuer = RecordingIssuer::default();
+        // Even to a host no connector knows, and with no bindings at all.
+        let observed = ObservedEgress::to("example.org");
+        let headers = vec![(
+            "Authorization".to_string(),
+            "Bearer user-supplied".to_string(),
+        )];
+        let served = relay
+            .substitute(
+                &EgressRequest {
+                    observed: &observed,
+                    target: "/",
+                    headers: &headers,
+                    body: b"x",
+                },
+                &issuer,
+                NOW,
+            )
+            .unwrap();
+        assert!(served.destination().is_none());
+        assert!(served.injected_header_names().is_empty());
+        assert_eq!(
+            served.headers().collect::<Vec<_>>(),
+            vec![("authorization", "Bearer user-supplied")]
+        );
+        assert_eq!(relay.lend_count(), 0);
+        // The header cap is enforced before any scan.
+        let many: Vec<(String, String)> =
+            (0..=MAX_HEADERS).map(|i| (format!("h{i}"), "v".to_string())).collect();
+        let refused = relay
+            .substitute(
+                &EgressRequest {
+                    observed: &observed,
+                    target: "/",
+                    headers: &many,
+                    body: b"",
+                },
+                &issuer,
+                NOW,
+            )
+            .unwrap_err();
+        assert_eq!(
+            refused,
+            SubstitutionRefusal::TooManyHeaders {
+                count: MAX_HEADERS + 1
+            }
+        );
+    }
+
+    #[test]
+    fn every_substitution_refusal_has_a_unique_id() {
+        let all = [
+            SubstitutionRefusal::MalformedPlaceholder,
+            SubstitutionRefusal::TooManyPlaceholders,
+            SubstitutionRefusal::TooManyHeaders { count: 0 },
+            SubstitutionRefusal::PlaceholderOutsideHeaderValues { location: "body" },
+            SubstitutionRefusal::UnknownPlaceholder {
+                reference: String::new(),
+            },
+            SubstitutionRefusal::Destination {
+                reference: String::new(),
+                refusal: ConnectorRefusal::SniMissing,
+            },
+            SubstitutionRefusal::TokenExpiredNoRefresh {
+                reference: String::new(),
+            },
+            SubstitutionRefusal::TokenRefreshFailed {
+                reference: String::new(),
+                cause: "x",
+            },
+            SubstitutionRefusal::SecretNotHeaderSafe {
+                reference: String::new(),
+            },
+        ];
+        let mut ids: Vec<&str> = all.iter().map(SubstitutionRefusal::id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), all.len());
+        for refusal in &all {
+            assert!(refusal.to_string().starts_with(refusal.id()));
         }
     }
 }
