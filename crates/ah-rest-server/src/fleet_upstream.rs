@@ -29,8 +29,8 @@
 use std::sync::{Arc, RwLock};
 
 use ah_rest_api_contract::{
-    CreateTaskRequest, CreateTaskResponse, ExecutorInventory, FleetServer, InboxResponse,
-    ProblemDetails, Session, SessionStatus,
+    CreateTaskRequest, CreateTaskResponse, ExecutorInventory, ExecutorSummaryResponse, FleetServer,
+    InboxResponse, ProblemDetails, Session, SessionStatus,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -172,6 +172,16 @@ pub trait FleetUpstream: Send + Sync {
     /// `server`'s executors: its `GET /api/v1/executors`, read over the
     /// daemon's connection with the catalog entry's credential.
     async fn executors(&self, server: &str) -> Result<ExecutorInventory, FleetUpstreamError>;
+
+    /// `server`'s own executor summary (its `GET /api/v1/executors/summary`,
+    /// what its WebUI's badge shows), read over the daemon's connection with
+    /// the catalog entry's credential (DAPP-AREQ3).
+    async fn executor_summary(
+        &self,
+        server: &str,
+    ) -> Result<ExecutorSummaryResponse, FleetUpstreamError> {
+        Err(FleetUpstreamError::UnknownServer(server.to_string()))
+    }
 
     /// Create `request` on `server` (its `POST /api/v1/tasks`), where its
     /// placement (an executor label, `requires`) is decided.

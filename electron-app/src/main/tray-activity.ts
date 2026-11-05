@@ -291,9 +291,9 @@ export interface RenderOptions {
 // is rendered uniformly — no per-dot brand accent — to match the website
 // logo as users encounter it.
 
-const AH_DOT_RADIUS_RATIO = 23.5 / 130.5; // ~0.180 of the half-width
+export const AH_DOT_RADIUS_RATIO = 23.5 / 130.5; // ~0.180 of the half-width
 
-interface AhDot {
+export interface AhDot {
   /** Normalized x in [-1, 1]; 0 is center. */
   x: number;
   /** Normalized y in [-1, 1]; 0 is center, +y is down. */
@@ -305,7 +305,7 @@ interface AhDot {
 // Coordinates derived from the website logo. Each entry maps a dot center
 // from the 261×261 logo space to the [-1, 1] normalized space:
 //   normalized = (logo_coord - 130.5) / 130.5.
-const AH_LOGO_DOTS: readonly AhDot[] = [
+export const AH_LOGO_DOTS: readonly AhDot[] = [
   // Row 0 — top
   { x: 0, y: -0.82, row: 0 },
   // Row 1

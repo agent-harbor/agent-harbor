@@ -2588,6 +2588,17 @@ impl RestClient {
         self.get(&format!("/api/v1/executors/{executor_id}/features")).await
     }
 
+    /// The server's own executor summary, without the executors of servers
+    /// it is connected to (`GET /api/v1/executors/summary?scope=local`):
+    /// what a daemon adds to its own badge (DAPP-AREQ3). Asking for the local
+    /// scope keeps two daemons connected to each other from asking each
+    /// other in a loop.
+    pub async fn get_executor_summary(
+        &self,
+    ) -> RestClientResult<ah_rest_api_contract::ExecutorSummaryResponse> {
+        self.get("/api/v1/executors/summary?scope=local").await
+    }
+
     /// `GET /api/v1/executors` — the full discovery envelope.
     ///
     /// Distinct from [`Self::list_executors`], which throws away everything but

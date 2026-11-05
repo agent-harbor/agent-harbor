@@ -12808,10 +12808,37 @@ pub struct ExecutorSummaryResponse {
     pub available: usize,
     /// Per-OS breakdown of executor counts.
     pub by_os: HashMap<String, OsExecutorCount>,
+    /// On a daemon connected to other servers (`[servers.<name>]`,
+    /// Self-Hosted-Fleet §3.8), each one's own summary, by catalog name.
+    /// The counts above include every entry that has no `error`
+    /// (DAPP-AREQ3, `specs/Agent-Harbor-GUI.md`). Absent on a server
+    /// connected to no other.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub servers: Vec<FleetServerExecutorSummary>,
+}
+
+/// One connected server's executor summary, as the daemon relays it in
+/// [`ExecutorSummaryResponse::servers`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct FleetServerExecutorSummary {
+    /// The `[servers.<name>]` catalog name.
+    pub server: String,
+    /// Its executors (0 when it could not be asked).
+    pub total: usize,
+    /// Its executors available for tasks (0 when it could not be asked).
+    pub available: usize,
+    /// Its per-OS breakdown (empty when it could not be asked).
+    #[serde(default)]
+    pub by_os: HashMap<String, OsExecutorCount>,
+    /// Why the server could not be asked; its counts are then not included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Per-OS executor count for the summary badge.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct OsExecutorCount {
     /// Total executors registered for this OS.
