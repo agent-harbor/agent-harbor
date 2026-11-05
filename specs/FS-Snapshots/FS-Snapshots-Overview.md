@@ -546,8 +546,12 @@ of a test) or the explicit marker `AH_TEST_HARNESS`, which
 - on a dataset of the ZFS test pool: a dataset path with an `AH_test_zfs`
   component, or the dataset `AH_ZFS_TEST_DATASET` names and its descendants
   and `-ah_…` siblings ([Test-Filesystem.md](../Test-Filesystem.md)); and
-- never through the machine-wide socket (`/run/agentharborfsd/…`), whatever
-  the dataset.
+- never through a machine-wide socket — Linux's `/run/agentharborfsd/…` or the
+  macOS LaunchDaemon's `/var/run/agent-harbor/…` — whatever the dataset, and
+  on every platform. Each is recognised under the spelling a well-known
+  symlink also gives it (`/var/run/agentharborfsd/…`,
+  `/private/var/run/agent-harbor/…`); the check compares path components and
+  never resolves a path.
 
 Anything else fails loudly with a message naming the dataset or socket and the
 rule, decided **before** a request is sent or a `zfs` command runs: in the

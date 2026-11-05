@@ -3,7 +3,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed
   :recorded: 2026-11-02
   :observed_in: agent-harbor =agents= at db7a9cada (macOS 25.5.0, arm64), found during Halt-Discovery H5's macOS pass
   :area: crates/ah-domain-types/src/test_harness.rs (=is_machine_wide_snapshots_socket=, =isolated_snapshots_socket=, =check_zfs_mutation_under_test=)
@@ -72,3 +72,24 @@
   that needs a broader run than the Halt-Discovery H5 test scope allowed. Most
   of those are ZFS tests that do not run on macOS at all, which is part of why
   the macOS arm went unnoticed.
+
+* Resolution
+
+  Fixed by "fix(fs-snapshots): refuse the macOS machine-wide snapshots socket
+  in the test harness".
+  - =test_harness::is_machine_wide_snapshots_socket= is gone.
+    =ah_domain_types::workspace::is_system_wide_snapshots_socket= is the one
+    predicate. The test-harness refusal, the daemon's =AH_DEV_MODE=
+    default-open and the real-ZFS test guards all ask it.
+  - It compares path components against a fixed list and resolves nothing:
+    =/run/agentharborfsd=, =/var/run/agentharborfsd= (Linux's =/var/run= ->
+    =/run= compatibility symlink), =/var/run/agent-harbor= and
+    =/private/var/run/agent-harbor= (macOS's =/var= -> =/private/var=).
+  - Regression tests:
+    =the_machine_wide_socket_refusal_is_platform_independent= and
+    =the_machine_wide_socket_is_recognised_on_every_platform= in
+    =crates/ah-domain-types/src/test_harness.rs=,
+    =crates/ah-domain-types/tests/machine_wide_snapshots_socket_refused.rs=,
+    and =dev_mode_default_open_never_applies_to_a_system_wide_socket= in
+    =crates/ah-fs-snapshots-daemon/src/server.rs=. Each failed on the old
+    predicate.

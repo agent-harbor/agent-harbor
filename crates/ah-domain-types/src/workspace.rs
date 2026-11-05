@@ -235,7 +235,7 @@ pub fn worktree_suffix_for(
 /// `select_linux_production_socket`, which stay `#[cfg(target_os = "linux")]`
 /// because they implement Linux-only behaviour). Recognising the path is a
 /// different question from resolving it: the test-harness guard
-/// ([`crate::test_harness::is_machine_wide_snapshots_socket`]) must answer
+/// ([`is_system_wide_snapshots_socket`]) must answer
 /// "is this socket the machine-wide daemon's?" the same way on every platform,
 /// because a socket path can arrive from anywhere — an
 /// `AH_FS_SNAPSHOTS_DAEMON_SOCKET` inherited from a Linux-shaped CI
@@ -253,10 +253,40 @@ pub const LINUX_SYSTEM_SOCKET_DIR: &str = "/run/agentharborfsd";
 /// platform for the reason given at [`LINUX_SYSTEM_SOCKET_DIR`].
 pub const MACOS_SYSTEM_SOCKET_DIR: &str = "/var/run/agent-harbor";
 
+/// Every spelling of a system-wide `ah-fs-snapshots-daemon` socket directory
+/// that [`is_system_wide_snapshots_socket`] recognises.
+///
+/// `Path::starts_with` compares whole components and never resolves a
+/// symlink, so each spelling a well-known symlink gives the same directory is
+/// named here: on macOS `/var` is a symlink to `/private/var`, and on Linux
+/// `/var/run` is (per the FHS) a compatibility symlink to `/run`. A spelling
+/// that does not exist on the running platform names no socket, so listing
+/// it can only refuse a mistake.
+const SYSTEM_WIDE_SNAPSHOTS_SOCKET_DIRS: [&str; 4] = [
+    LINUX_SYSTEM_SOCKET_DIR,
+    "/var/run/agentharborfsd",
+    MACOS_SYSTEM_SOCKET_DIR,
+    "/private/var/run/agent-harbor",
+];
+
 /// Whether `socket` is a system-wide `ah-fs-snapshots-daemon` socket, Linux's
 /// or macOS's, rather than the per-user socket of a daemon a user started.
+///
+/// The one predicate for that question: the `ah-fs-snapshots-daemon`
+/// `AH_DEV_MODE` default-open (never on a system-wide socket) and the
+/// test-harness refusal ([`crate::test_harness::isolated_snapshots_socket`],
+/// [`crate::test_harness::check_zfs_mutation_under_test`]) both ask it.
+///
+/// It answers the same on every platform and is a pure check of the path's
+/// components, with no filesystem access: a socket path can arrive from
+/// another host's environment (see [`LINUX_SYSTEM_SOCKET_DIR`]), and a guard
+/// that resolved paths would answer differently depending on what exists
+/// locally. The cost is that a spelling reached only through some *other*
+/// symlink (or a `..` component) is not recognised; the guard refuses the
+/// names a system-wide socket is actually given, not every path that could
+/// lead to one.
 pub fn is_system_wide_snapshots_socket(socket: &Path) -> bool {
-    socket.starts_with(LINUX_SYSTEM_SOCKET_DIR) || socket.starts_with(MACOS_SYSTEM_SOCKET_DIR)
+    SYSTEM_WIDE_SNAPSHOTS_SOCKET_DIRS.iter().any(|dir| socket.starts_with(dir))
 }
 
 /// Choose the production Linux socket from its two candidates.
