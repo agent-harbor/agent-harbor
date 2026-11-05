@@ -1553,6 +1553,38 @@ cannot be ordered. "Current" is a separate fact, implemented in LU-M2
     cannot be a new `SessionStatus`: older clients, and the hub, reject an
     unknown status, so it is an additive field of the session view.
 
+### Stale runner references
+
+A recorder that pins its runtime root records a `Runner` live reference in the
+activation store and removes it when it exits. A recorder killed outright (an
+OOM kill, a host crash) leaves the reference behind. Until 2026-11-05 the
+successor's pre-drain validation refused any runner reference whose pid was
+dead, so one such leftover blocked every later hand-over on the host: the
+pin-7 rollout failed on nixos-ci-bare-002 with "live runner reference … points
+at dead pid 563153", left from a crash hours earlier (issue
+`2026-11-05-a-runner-reference-left-by-a-crash-blocks-every-hand-over`). The
+same leftover also made every later daemon start skip its stale-session
+reconciliation, which counts live runner references the same way.
+
+The rule now: neither the hand-over nor the start's reconciliation counts a
+runner reference whose process is gone, and the hand-over removes it once the
+live references have passed validation, so a hand-over that fails leaves the
+store as it found it. Nothing is signalled. The process is gone when its pid
+is dead (or a zombie), or when the pid belongs to another process, one whose
+start time differs from the start time the reference records
+(`process_start_ticks`, the Linux `/proc/<pid>/stat` start time, written by
+recorders from this change on). When the start times cannot be compared (an
+older reference records none; off Linux there is none to read), a live pid
+counts as the runner: wall-clock times cannot stand in, since a process's
+start time is derived from the boot time and moves with every clock step, and
+such a pid never blocked a hand-over. A reference whose runner is alive is
+validated and adopted as before, and its unsupported protocol version still
+aborts the hand-over. A reference whose removal fails is logged and does not
+block the hand-over. Known limit: a recorder running in another pid namespace
+records a pid this rule reads in the daemon's; no production path writes one.
+Test: `e2e_public_activation_reaps_runner_references_whose_process_is_gone`
+(`crates/ah-cli/tests/daemon_hot_upgrade_m3.rs`).
+
 ## Tests
 
 Serves: every LU-AREQ. Each test writes its own evidence directory and prints

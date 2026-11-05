@@ -458,9 +458,17 @@ M6 closes the remaining failure-mode coverage without claiming more than the
 current executable implementation provides. The daemon handoff path is still
 the M3 SIGTERM/rebind slice, so rollback coverage is a safe pre-drain
 validation gate rather than listener-FD handoff rollback. Generation N+1 reads
-activation-store live runner references, verifies referenced runner PIDs are
-alive, and checks their declared runner protocol versions before it may request
-generation N to drain. The deterministic M6 fault injection fails inside that
+activation-store live runner references, sets aside each one whose runner
+process is gone, and checks the declared runner protocol versions of the rest
+before it may request generation N to drain; once they pass, it removes the
+references it set aside. A runner's process is gone when its pid is dead, or
+when the pid now belongs to another process, one whose start time differs from
+the start time the reference records; a live pid whose start time cannot be
+compared counts as the runner. A runner killed outright (an OOM kill, a host
+crash) never removes its own reference, and before this rule its leftover
+blocked every later hand-over on the host (`specs/Live-Upgrades.md`
+§ Defects, "Stale runner references"). Removing a gone runner's reference
+signals no process. The deterministic M6 fault injection fails inside that
 validation gate, before N is signalled, before N+1 writes the daemon PID file,
 and before the activation current pointer is advanced. The test must prove
 daemon N is still the active PID-file owner, N runners keep their original PIDs
