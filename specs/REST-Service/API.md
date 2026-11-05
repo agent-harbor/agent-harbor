@@ -1564,7 +1564,7 @@ the machine and its last-seen time).
 
 #### Switch Session Account
 
-`[status:proposed]` (2026-11-04).
+Approved 2026-11-05 (operator).
 
 - `POST /api/v1/sessions/{id}/account-switch` with `{ "target_account"?: string }`
   → `200 { "previous_account", "account" }`. Switches the session's LLM
