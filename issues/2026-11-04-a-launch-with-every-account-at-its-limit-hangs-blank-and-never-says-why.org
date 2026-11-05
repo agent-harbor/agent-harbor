@@ -111,6 +111,9 @@
 
 * Resolution (selection side)
 
+  Landed on agents in b881950910. The issue stays open for the items under
+  "What is left open"; the selection side itself is fixed.
+
   - *Signed-out accounts are unusable.* =account_resolution::launch_unreadable_reason=
     reads the stored credential's non-secret metadata
     (=StoredCredentialMetadata=): a refresh token past its expiry, an issued
