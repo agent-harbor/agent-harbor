@@ -353,6 +353,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     handleLoadFullFile,
     handleNavigateToFile,
     handleOpenFileLink,
+    handleOpenTerminalFileLink,
+    handleOpenTerminalSession,
+    terminalLinkResolver,
     handleReclaimSnapshots,
     handleScrubberBranch,
     handleScrubberMomentClick,
@@ -1160,7 +1163,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                           initialRows={terminalGrid().rows}
                           onGrid={grid => setTerminalGrid(grid)}
                           spans={terminalLinkSpans()}
-                          onOpenFileLink={handleOpenFileLink}
+                          onOpenFileLink={handleOpenTerminalFileLink}
+                          linkResolver={terminalLinkResolver}
+                          onOpenSession={handleOpenTerminalSession}
                           onRecordingWithoutTerminal={() => setRecordingHadNoTerminal(true)}
                         />
                       </Show>

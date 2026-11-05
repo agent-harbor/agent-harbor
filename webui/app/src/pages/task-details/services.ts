@@ -20,6 +20,7 @@ import type { StepUpRequirement } from '../../lib/data-access';
 import type { CenterView } from '../../viewmodel/center-view-vm';
 import type { HistoryFacets } from '@agent-harbor/webui-shared/lib/history-completion';
 import type { SessionListStore } from '../../state/session-list-store';
+import type { SessionLinkDirectoryStore } from '../../state/session-link-directory-store';
 import type { subscribeToSession } from '../../lib/sse-manager.js';
 import type { ChatHistorySessionDetailDto, ChatHistorySessionItemDto } from './history-types';
 
@@ -64,6 +65,8 @@ export interface TaskDetailsServices {
   history: HistoryService;
   /** The app-wide sessions sidebar list (TDP-AREQ12, TDP-AREQ14). */
   sessionList: SessionListStore<ChatHistorySessionItemDto>;
+  /** The sessions terminal links may name, app-wide (specs/WebUI-Terminal-Links.md). */
+  terminalLinkDirectory: SessionLinkDirectoryStore;
   preferences: PreferencesService;
   router: RouterService;
   platform: { capabilities: Accessor<PlatformCapabilities> };

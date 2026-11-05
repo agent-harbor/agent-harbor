@@ -172,6 +172,8 @@ export default defineConfig({
         '**/fixed-height-cards.spec.ts',
         '**/mock-api-example.spec.ts',
         '**/model-selection-task-payload.spec.ts',
+        // New Task form: no validation messages until an edit or a launch attempt.
+        '**/draft-validation-after-interaction.spec.ts',
         '**/complete-rest-m1-task-details.spec.ts',
         '**/history-sidebar-filters.spec.ts',
         '**/complete-rest-m5-conversation-export-downloads.spec.ts',

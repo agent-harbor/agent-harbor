@@ -21,6 +21,7 @@ import {
   type HistoryFacets,
 } from '@agent-harbor/webui-shared/lib/history-completion';
 import { createSessionListStore, type ListReadResult } from '../../state/session-list-store';
+import { createSessionLinkDirectoryStore } from '../../state/session-link-directory-store';
 import {
   readCenterViewPreference,
   writeCenterViewPreference,
@@ -85,6 +86,15 @@ async function readChatHistorySessions(
  */
 const sidebarSessionList = createSessionListStore(readChatHistorySessions);
 
+/**
+ * The sessions terminal links may name (specs/WebUI-Terminal-Links.md
+ * § "Session directory"), held for the whole app like the sidebar's list, so
+ * a navigation between task pages keeps what was read.
+ */
+const terminalLinkDirectory = createSessionLinkDirectoryStore({
+  listSessions: async () => (await apiClient.listSessions({ perPage: 200 })).items,
+});
+
 /** Completion and advanced-search values (`GET /api/v1/chat-history/facets`). */
 async function fetchChatHistoryFacets(): Promise<HistoryFacets> {
   if (typeof window === 'undefined' || typeof window.fetch !== 'function') {
@@ -134,6 +144,7 @@ export function createLiveTaskDetailsServices(): TaskDetailsServices {
     events: subscribeToSession,
     history: { facets: fetchChatHistoryFacets, detail: fetchChatHistorySessionDetail },
     sessionList: sidebarSessionList,
+    terminalLinkDirectory,
     preferences: {
       readCenterView: () => readCenterViewPreference(),
       writeCenterView: view => writeCenterViewPreference(view),

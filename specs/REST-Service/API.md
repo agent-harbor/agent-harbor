@@ -1562,6 +1562,16 @@ the machine and its last-seen time).
 - `POST /api/v1/sessions/{id}/pause`
 - `POST /api/v1/sessions/{id}/resume`
 
+#### Switch Session Account
+
+`[status:proposed]` (2026-11-04).
+
+- `POST /api/v1/sessions/{id}/account-switch` with `{ "target_account"?: string }`
+  → `200 { "previous_account", "account" }`. Switches the session's LLM
+  account now; `409 { "reason": "pinned" | "no_alternate" | "target_not_permitted" }`.
+  Semantics in
+  [Remote-LLM-Proxy-Account-Selection.md § Operator-initiated switch](../Remote-LLM-Proxy-Account-Selection.md#operator-initiated-switch).
+
 #### Update Session
 
 - `PATCH /api/v1/sessions/{id}` with `UpdateSessionRequest` → the updated session (`200`, the same shape as `GET /api/v1/sessions/{id}`). `PUT` on the same path is accepted as an alias.
@@ -5111,6 +5121,24 @@ The endpoints require a `StartingPointProvider` to be configured on the server; 
   ```
 
   Response `400 Bad Request` if the id is not found. Response `501 Not Implemented` without a provider.
+
+- `GET /api/v1/starting-points/branch-maintenance/status` — in-flight and
+  last-result status of [tracked branch maintenance](../Session-Starting-Points.md#tracked-branch-maintenance).
+
+  Response `200 OK`:
+
+  ```json
+  { "configuredTrackedRefs": [], "statuses": [], "count": 0 }
+  ```
+
+  `configuredTrackedRefs` are the server's `starting-point.tracked-refs`;
+  `statuses` holds one entry per maintained `(project, ref, environment)` that
+  has been refreshed. A server that tracks no refs, or runs no maintenance
+  service, is in the ordinary unconfigured state and answers `200` with all
+  three empty, never an error: the WebUI reads this on every task-details load
+  and shows no maintenance badge for it. The refresh triggers
+  (`POST .../branch-maintenance/refresh` and `.../webhook`) are different: they
+  ask for work, and on a server with no tracked refs they answer `400`.
 
 #### Workspaces
 

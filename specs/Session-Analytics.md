@@ -15,8 +15,8 @@ from_, _how often it is sampled_, and _how it rolls up_. The metrics surface in 
 
 - Inline **indicators** in the session viewer status bar and the WebUI Task Details page
   (prevented-halts count; snapshots + disk footprint) — see
-  [`ah-agent-record.md`](ah-agent-record.md), [`Agent-Activity-TUI-PRD.md`](Agent-Activity-TUI-PRD.md),
-  and [`WebUI-PRD.md`](WebUI-PRD.md).
+  [`Session-Viewer-Status-Bar.md`](Session-Viewer-Status-Bar.md) and
+  [`WebUI-PRD.md`](WebUI-PRD.md).
 - A dedicated **Analytics screen** reachable from the TUI dashboard and the WebUI top-bar
   navigation menu — see [`TUI-PRD.md`](TUI-PRD.md) and [`WebUI-PRD.md`](WebUI-PRD.md).
 
@@ -215,8 +215,9 @@ feedback API.
   session roles defined in [`Long-Horizon-Task-Execution.md`](Long-Horizon-Task-Execution.md)
   §Session Roles: `startup_agent`, `planning`, `research`, `implementation`, `coordinator`,
   `reviewer`, `supervisor`.
-- **Data source.** Per-turn token counts from the `TurnComplete` event (already flowing),
-  which is what the footer/Task-Details "Context: N%" indicator is computed from.
+- **Data source.** The context occupancy of each `main` request, as
+  [`LLM-Request-Capture.md` § LRC-AREQ3](LLM-Request-Capture.md#lrc-areq3) defines it (the
+  figure the status bar's `N% ctx` shows).
 - **Cadence.** Per turn / per request (whenever occupancy changes materially).
 - **Unit.** Percent occupancy (and absolute tokens), as a 2-D heatmap (role × time, or
   project × role).

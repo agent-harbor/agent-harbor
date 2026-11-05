@@ -32,10 +32,16 @@ import { historyQueryAdmitsLocalCodingSession } from '@agent-harbor/webui-shared
 import { isServer } from 'solid-js/web';
 import { isTerminalStatus } from '@agent-harbor/sse-client';
 import { normalizeLinkSpans } from '@agent-harbor/webui-shared/lib/linkify';
-import { SPAN_TERMINAL, type LinkSpan } from '@agent-harbor/webui-shared/lib/hit-test';
+import {
+  SPAN_TERMINAL,
+  type LinkSpan,
+  type LinkTarget,
+} from '@agent-harbor/webui-shared/lib/hit-test';
 import { ApiClientError, isLinkSpansEvent } from '@agent-harbor/rest-client';
 import type { ModifiedFile } from '../../components/task-details/file-types';
 import { createFileLinkOpener, type OpenedReadonlyFile } from '../../lib/file-link-opener';
+import { terminalLinkLookups } from '../../lib/terminal-link-rest';
+import { TerminalLinkResolver } from '../../lib/terminal-smart-links';
 import {
   sessionPtyUrlFromEventsUrl,
   type TerminalGridSize,
@@ -1931,6 +1937,40 @@ export function createTaskDetailsPageVM(services: TaskDetailsServices) {
     api: services.api,
   });
 
+  // Smart links in the terminal (specs/WebUI-Terminal-Links.md). One resolver
+  // per page (the page is keyed on the route's id, TDP-AREQ14), so its cache of
+  // answers lives as long as the page. Paths resolve in the focused session's
+  // workspace; `resolve-path` is skipped for a session whose machine withholds
+  // its workspace (issues/2026-11-05-resolve-path-indexes-the-hub-for-a-direct-session).
+  const terminalLinkResolver = new TerminalLinkResolver({
+    viewedSessionId: () => focusedSessionId(),
+    // Only the focused session's own data says whether its workspace is
+    // withheld; while it is loading, `task()` may still be the previous one.
+    canResolvePaths: () => {
+      const session = task();
+      return (
+        session != null &&
+        session.id === focusedSessionId() &&
+        !(session.withheld ?? []).includes('workspace')
+      );
+    },
+    snapshotId: () => timelineSeek()?.snapshotId,
+    directory: () => services.terminalLinkDirectory.current(),
+    refreshDirectory: () => services.terminalLinkDirectory.refresh(),
+    ...terminalLinkLookups(services.api),
+  });
+  // A file followed from the terminal shows the files sidebar, which the
+  // Terminal view hides to make room for the grid (TLINK-AREQ3, TDP-AREQ10).
+  const handleOpenTerminalFileLink = (target: LinkTarget) => {
+    setFilesVisible(true);
+    handleOpenFileLink(target);
+  };
+  // A session followed from the terminal switches the page by a client-side
+  // route change (TLINK-AREQ3, TDP-AREQ14). Warming it on hover is the
+  // TDP-AREQ1 warm-item cache's job once it exists.
+  const handleOpenTerminalSession = (id: string) =>
+    navigate(withSidebarQuery(`/tasks/${encodeURIComponent(id)}`));
+
   const handleNavigateToFile = (direction: 'prev' | 'next', currentIndex: number) => {
     const files = filteredModifiedFiles();
     const targetIndex = direction === 'prev' ? currentIndex - 1 : currentIndex + 1;
@@ -2000,6 +2040,9 @@ export function createTaskDetailsPageVM(services: TaskDetailsServices) {
     handleLoadFullFile,
     handleNavigateToFile,
     handleOpenFileLink,
+    handleOpenTerminalFileLink,
+    handleOpenTerminalSession,
+    terminalLinkResolver,
     handleReclaimSnapshots,
     handleScrubberBranch,
     handleScrubberMomentClick,
