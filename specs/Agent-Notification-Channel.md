@@ -853,11 +853,13 @@ individually defensible ones.
 ☐ Kinds requested by [Fleet-Monitoring.md](Fleet-Monitoring.md) (draft, awaiting
 operator approval; each needs the detector that spec names before it is
 registered): `session.provider_blocked`, `session.idle`, `session.lost`,
-`session.children_lost`, `session.marked_complete`, `session.hidden`, `session.continued`,
+`session.children_lost`, `session.marked_complete`, `session.continued`,
 `executor.problem`, `executor.unreachable` and `executor.recovered` (class 1 and 2), and
 `session.finished` gaining `outcome` and `abnormal`. `session.resumed` (the lifecycle
 event `SessionResumed`, already mirrored in the workspace feed) is relayed to the feed
-unchanged.
+unchanged. `session.hidden` is not a registered kind: it is a line the reader's delivering
+side synthesizes per reader when a session leaves that reader's view, and it is never
+written to a queue, a journal or the feed.
 
 ## The command
 

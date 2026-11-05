@@ -153,7 +153,9 @@ presented as one line.
 ### FMON-AREQ9: One CLI vocabulary `[status:proposed]`
 
 Selection, ids, `--hub`, `--since` and `--json` mean the same in
-`ah agent monitor`, `ah session` and `ah inbox`; no flag lacks a stated purpose.
+`ah agent monitor`, `ah session` and `ah inbox`; no flag lacks a stated purpose. (`--hub`
+is the spelling once FOBS-AREQ16 lands; until then the three commands spell it
+`--server` and agree with one another.)
 The words _executor_ and _hub_ are used consistently in the spec and in every
 UX surface; _host_ is not a term of this spec (operator, 2026-11-04). _Hub_ is the
 operator's later decision of the same day for the central side that this requirement
@@ -607,7 +609,7 @@ ignores them; hook and drain-endpoint shapes are unchanged.
 
 ```json
 {
-  "cursor": "c1.L9d1:00000008f3a2.a3c:5c0e9a41b7d2-3f9a01bc~4be10c3a",
+  "cursor": "c1.L9d1:00000008f3a2.a3c:5c0e9a41b7d2-3f9a~4be10c3a",
   "id": 41,
   "epoch": 1,
   "queue": "session:ses_01JD8A4CQ7M2X9V5N3T6H8KBWE",
@@ -674,73 +676,86 @@ because the queue id names the hidden session and `id` is its event count.
   relayed under that key; there is no second, parent-queue copy and so no second key.
   **Per-reader surrogate key.** For a reader who may not see the queue's owning
   session, the hub (or the local daemon) replaces `queue`, `epoch` and `id` by
-  `key`, 16 hex characters of a keyed MAC over `(principal, queue, epoch, id)` under
-  a key held by the delivering side: the hub's key for the hub feed, and for the local
+  `key`, 16 hex characters of a keyed MAC (label `fmon/sur`) over `(principal, queue, epoch, id)` under
+  the master key held by the delivering side: the hub's key for the hub feed, and for the local
   feed the local daemon's own key, created with its database, so a daemon that has
   never connected mints surrogates too. A surrogate is stable for that principal (so a repeat is
   recognizable and deduplicated) and meaningless to anyone else: it names no session
   and carries no count. It also stands in for a hidden queue wherever a queue id would
-  otherwise appear (dedup below, watermarks).
-- **Epoch.** **Held by the origin** (the registering daemon) and floored by the
-  hub, never assigned by it. A registrant takes `max(its own last epoch for the
-session, the highest the hub has issued for the session + 1)`, sends it with the
-  registration, and the hub **rejects a registration whose epoch is not above the
-  highest it has issued** (so a registrant that was behind retries with the floor
-  the rejection returns); with no hub the local daemon increments the epoch it keeps in
-  its database. A session changes executor only through a hub registration (the
-  floor is then known), so a daemon that cannot reach the hub can only restart the
-  sessions it already holds, from its own persisted epoch, and cannot collide with
-  another registrant (author proposal, D7). A session's epoch only increases. Question and
-  option ids carry the epoch (§ Acting on events), so a re-registration can never
-  reissue an id an agent still holds. When a session re-registers (moves executor,
-  restarts from scratch) the previous registrant's **unsent events** are still
-  accepted for `source_timeout` x 10, so nothing is lost across the move; this is
-  the one exception to the registrar-only rule (§ Architecture, step 3). Attention
-  upserts carry `(epoch, version)` and the hub keeps the greatest by epoch, then
-  version, so a late upsert from the previous registrant never overwrites the new
-  registrant's level.
-- **Dedup.** Per (queue, epoch) the daemon keeps, for each attached monitor and only
-  for that process's lifetime (nothing is stored under a name), a delivered prefix and
-  the delivered ids above it, and drops an event whose key it holds. It exists to
-  merge the local feed and the hub feed without repeats; a restarted monitor starts
-  empty and recovers by state or by `--since <cursor>`. A late event with a
-  lower id than one already delivered is **delivered**. Ids this reader will never
-  see (not selected, hidden, informational, dropped on overflow) would stall the
-  prefix, so a `settled_through` watermark per (queue, epoch) advances it. Only the
-  **origin** issues watermarks, and only for ids it has either had acknowledged by
-  the hub or deliberately dropped (an overflow, which also relays a `feed.gap`); the
-  hub never invents one from what it happened to receive, because an event still in
-  an origin's outbox below a hub-computed watermark would be lost. The hub forwards
-  the origin's watermark to each attached monitor **after** that monitor's filtering,
-  and **only for queues whose owning session that reader may see**: ids withheld from
-  it (selector, focus, visibility) count as settled for it. A watermark names its
-  queue and so would confirm a hidden session's queue and its progress; for a queue the
-  reader may not see, the dedup is the per-reader surrogate `key` alone, an unordered
-  set with no prefix and no watermark. Folded ids are delivered, not settled. The
-  whole set (prefixes, ids above them, surrogate keys) is bounded to 10 000 keys,
-  past which the reader gets `feed.gap` and a snapshot rather than unbounded state.
-  Sized against the case that matters: a prefix collapses a queue's contiguous ids to
-  one entry, so only out-of-order ids and surrogate keys cost a key each; a
-  200-worker campaign finishing together, at about 20 events per worker inside one
-  horizon and every one of them out of order, is 4 000 keys, under the bound. A
-  fleet that sustains more than 10 000 unprefixed keys per hour pays one `feed.gap`
-  and snapshot per excess, announced in-band (FMON-AREQ4 permits it), and loses
-  only non-actionable history: the snapshot restores the level (author proposal, D10).
-  The bound is meant to be reached only by sustained traffic, never by a long-lived
-  monitor's history, so the state **expires** (author proposal, D10): a key older
-  than `dedup_horizon` (default 1 hour) is dropped, since a duplicate arriving later
-  than that is a hub replay or an outbox drain that the at-least-once contract
-  already allows to repeat (the repeat is recognizable by its `c=`); the prefixes and
-  surrogate keys of a session that was cleared (`view_clear_after`) or that the reader
-  stopped seeing (`session.hidden`) are evicted when that happens; and a surrogate key
-  needs no entry once the watermark of its queue is replaced by the per-feed scalar.
+  otherwise appear (the multi-hub key set below).
+- **Epoch and who may register.** **Held by the origin** (the registering daemon) and
+  floored by the hub, never assigned by it. Only a hub registration starts a new
+  epoch: the registrant takes `max(its own last epoch for the session, the highest
+the hub has issued for the session + 1)`, sends it with the registration, and the
+  hub **rejects a registration whose epoch is not above the highest it has issued**
+  (a registrant that was behind retries with the floor the rejection returns). A
+  daemon never starts an epoch on its own: while the hub is unreachable, a restart of
+  the daemon or of the session from scratch **continues the current epoch** and the
+  persisted id sequences and counters of the session record, so no event key and no
+  question or option id is reissued, and the next registration with the hub advances
+  the epoch from the floor. (With no hub configured, no other registrant can exist, and
+  the local daemon increments the epoch it keeps in its database on a restart from
+  scratch.) A restart that took `own epoch + 1` on its own could collide with the number
+  the hub later gives another executor for the same session (author proposal, D7).
+  **Which daemon may register an existing session id** (author proposal, D7). Only (a)
+  the **current registrant**, which may retry with the floor, and (b) a **different
+  executor by an authenticated move**: the executor migration of
+  [Session-Leadership-Migration.md](Session-Leadership-Migration.md), requested by the
+  principal the session runs as, in which the hub **fences** the old registrant (it
+  records the old registrant as superseded from that epoch on). Any other daemon's
+  registration of an existing id is rejected as `session_exists`, with no floor and no
+  detail, so a daemon that has merely seen a session id cannot take the session over.
+  A **superseded registrant** is told on its connection (`superseded`, with the epoch
+  that replaced it), or at its next connection if it was unreachable at the move; it
+  stops accepting new events for the session and relays what it still holds, and it
+  never retries a registration. The hub keeps accepting the **old epochs' unsent
+  events** of a superseded registrant for as long as the hub keeps the session, with no
+  time limit: they are keyed by the old epoch and cannot collide with the new
+  registrant's (a drained event arrives `late: true`), and an executor that comes back
+  after a long outage loses nothing. This is the one exception to the registrar-only
+  rule (§ Architecture, step 3). A session's epoch only increases. Question and option
+  ids carry the epoch (§ Acting on events). Attention upserts carry `(epoch, version)`
+  and the hub keeps the greatest by epoch, then version, so a late upsert from the
+  previous registrant never overwrites the new registrant's level.
+- **Dedup.** A repeat can arise in three places, and each has one place that removes
+  it (author proposal, D18).
+  1. **A resend by the origin** (the acknowledgement was lost): the **hub dedups at
+     ingest.** The origin's outbox sends each queue's events in `(queue, epoch, id)`
+     order, the hub keeps `accepted_through` per `(queue, epoch)` (one integer per queue,
+     next to the latest attention per session it already keeps), and a resend at or
+     below it is dropped and acknowledged again. A drained outbox event is therefore
+     accepted once, takes the next feed position and is delivered `late: true`; it is
+     never "below a watermark", because no watermark exists. On an outbox overflow the
+     origin relays a `feed.gap` and the hub moves `accepted_through` past the dropped
+     ids with it. A superseded registrant's drain uses its old epochs' own sequences.
+  2. **The local feed and the hub feed** are disjoint by construction: the hub's copy of
+     the reader's own origin is excluded (§ Architecture, step 4), and the default
+     scope's own-queue part is served by the same local feed, so an event that matches
+     both the own-queue part and the fleet part of one monitor is one event of one feed,
+     evaluated once against the union of the selections. No dedup state is kept for it.
+  3. **A session routed to more than one hub** ([Session-Routing.md](Session-Routing.md))
+     reaches a reader that reads two or more hub feeds once through each, under the same
+     origin key. Only here does the reader's daemon keep a dedup state, and only while
+     that monitor reads two or more hub feeds: a plain **set of keys** (the event key
+     `(queue, epoch, id)`, or the per-reader surrogate below for a queue the reader
+     cannot see), bounded to 10 000 keys, each dropped after `dedup_horizon` (default 1
+     hour). There are no prefixes, no per-queue state and no watermarks, so a hidden
+     queue is named nowhere. Past the bound the reader gets `feed.gap` and a snapshot
+     (announced, FMON-AREQ4 permits it); a duplicate that outlives the horizon prints
+     again, and the two prints carry the same session, kind and `ts`, which makes the
+     repeat recognizable, though not by `c=` (the two hubs' cursors differ). A monitor
+     of one hub plus the local feed holds no set at all.
+     A late event with a lower id than one already delivered cannot arrive from one origin
+     (its outbox drains in order); across queues and sources there is no order to violate
+     (below). What a restarted monitor loses is only what it did not print: it recovers by
+     state or by `--since <cursor>`.
 - **Executor events.** `executor.*` events are about no session. Their schema is
   `{kind, executor, affects: {count, ids}, exec_seq}`; the key is `executor` + hub
   epoch + `exec_seq`, a sequence the hub (or, for `executor.problem`, the executor's
   daemon) assigns. `exec_seq` counts the executor's events and so would tell anyone
   who sees one session there how busy the executor is: it is never printed plain.
   A reader sees it only inside the permuted cursor position and, for dedup, as the
-  per-reader surrogate `key` (both under their own domain-separated subkeys, § Cursor
+  per-reader surrogate `key` (both under their own domain-separated labels, § Cursor
   below), exactly as for a session queue it may not see. They pass the visibility
   decision like any event: `affects` is
   computed **per reader** from the sessions that reader may see, and an executor
@@ -755,7 +770,7 @@ session, the highest the hub has issued for the session + 1)`, sends it with the
 - **Cursor.** A line's `cursor` is compact and holds no daemon state (so no handle
   table exists to bound or persist). It has one entry per **feed** the monitor reads
   and one visibility marker: `c1.<entry>[.<entry>]...~<g>`, for example
-  `c1.L9d1:00000008f3a2.a3c:5c0e9a41b7d2-3f9a01bc~4be10c3a`. It uses only
+  `c1.L9d1:00000008f3a2.a3c:5c0e9a41b7d2-3f9a~4be10c3a`. It uses only
   `[A-Za-z0-9._:~-]`, is lower-case hexadecimal wherever it is hexadecimal, and is
   printed on every event line (`c=`) so a caller can resume from it and recognise a
   repeat.
@@ -773,13 +788,18 @@ session, the highest the hub has issued for the session + 1)`, sends it with the
     positions like any other), so the cursor has no separate own-queue entry and a
     same-executor child's `session.finished` has exactly one source and one position
     (the hub's copy of the reader's own origin is excluded, § Architecture, step 4).
-  - **`<tag>:<pos>-<mac>` is a hub feed.** `<tag>` is the first three hex
+  - **`<tag>:<pos>-<chk>` is a hub feed.** `<tag>` is the first three hex
     characters of a hash of the feed's `feed_id`; `<pos>` is 12 hex characters and
-    `<mac>` 8. The hub numbers all its executors' events in one `seq`.
+    `<chk>` 4. The hub numbers all its executors' events in one `seq`. A tag is a hint,
+    not an identity: two feeds can share one (about 1 in 4 000 for a pair), so entries
+    are matched in the **stable feed order** (the configured default hub first, then
+    by name), and the check value below decides which feed an entry belongs to; an
+    entry that verifies under neither feed is a `feed.gap` for the feed it was matched to.
   - **Positions are assigned in commit order** (author proposal, D10). A feed has one
     writer (the hub's append, the local daemon's index) that assigns the next
     position inside the transaction that makes the event durable, and a tailing
-    reader is served only up to the **committed watermark** of the feed, so a cursor
+    reader is served only up to the **committed watermark** of the feed (the highest
+    position below which everything has committed), so a cursor
     can never pass a lower position that has not yet committed and "everything at or
     below the cursor was delivered" holds on any store, a non-SQLite hub store
     included.
@@ -788,41 +808,55 @@ session, the highest the hub has issued for the session + 1)`, sends it with the
     or is withheld by the monitor's filters. Events held in the fold buffer
     (§ Cost control) are not yet printed, so **a line's entry never passes the oldest
     held event of that feed**: it is the smaller of the line's own position and the
-    position before the oldest held one. A monitor that crashes inside a fold window
+    position before the oldest held one. For a hub feed the daemon cannot compute
+    "the position before" (it holds no key, and a permuted position has no
+    arithmetic), so **every hub event arrives with two opaque strings, its `pos` and a
+    `before`**, the permuted position of the feed position immediately preceding it; the
+    entry is the event's `pos`, or the `before` of the oldest held event. (The local
+    feed's positions are plain, and the daemon computes the same without help.) A
+    monitor that crashes inside a fold window
     and resumes from the last cursor it printed therefore replays the held events
     instead of skipping them; it may also repeat a line already printed, which its
     `c=` makes recognizable. Resume never skips; it may repeat.
-  - **Keys, one master per feed, one subkey per purpose** (author proposal, D10). A
-    feed (a hub, or a local daemon for the local feed) holds one master key, persisted
-    with its database, and derives from it with HKDF-SHA-256 four subkeys, one per
-    label: `pos` (the position permutation), `mac` (the position MAC), `gen` (the
-    visibility hash) and `sur` (the per-reader surrogate key). A value minted for one
-    purpose is therefore never valid for another (a position MAC cannot be replayed
-    as a surrogate or as a generation). The reader's daemon also holds a key of its
-    own, `cur`, persisted in its database. **Rotation:** a rotated master keeps the
-    previous one valid for one generation for `pos` and `mac`; an entry that verifies
-    under neither yields `feed.gap` and a snapshot. Rotating `gen` or `cur` changes the
-    generation hash of every cursor once, so every monitor reconciles once, announced
-    by `AH-CTL reconcile`, and loses nothing. Rotating `sur` changes the surrogate keys
-    once, so a few events repeat, recognizable by `c=`, and none is lost. A daemon
-    that loses its `cur` key (a wiped database) is in the same case as a wiped database
-    for the local feed: its cursors yield `feed.gap`/`reconcile`.
+  - **Keys: one master per feed, one label per purpose** (author proposal, D10 and D18). A feed (a hub, or a local daemon for the
+    local feed) holds one master key, persisted with its database. Every use is an
+    HMAC-SHA-256 of that key over a fixed **domain label** followed by the fields, with
+    a different label for each purpose: `fmon/pos` (the round function of the position
+    permutation), `fmon/chk` (the check value), `fmon/gen` (the visibility hashed
+    counters) and `fmon/sur` (the per-reader surrogate keys). A value minted for one
+    purpose is therefore never valid for another (a check value cannot be replayed as a
+    surrogate or as a hashed counter), exactly as with separate keys. The reader's daemon
+    also holds a key of its own, `cur`, persisted in its database, used with the label
+    `fmon/cur` to fold the visibility hash. **Rotation:** one rotation of a feed's master
+    keeps the previous master valid for one generation for `fmon/pos` and `fmon/chk`
+    (positions and check values verify under either; one that verifies under neither
+    yields `feed.gap` and a snapshot). It changes the hashed counters and the
+    surrogate keys at once, so every monitor reconciles once, announced by `AH-CTL
+reconcile`, and a few events repeat (the surrogates changed), none is lost. The
+    purposes cannot be rotated independently; rotation is rare, and this is the cost of
+    one key. Rotating the reader daemon's `cur` changes every `<g>` it minted: one
+    reconcile. A daemon that loses its `cur` key (a wiped database) is in the same case
+    as for a wiped local feed: its cursors yield `feed.gap`, and then `reconcile` is not
+    printed as well (the gap's attach output already rebuilds the model).
   - **Hub positions are opaque** (author proposal, D10). `<pos>` is a keyed
-    permutation of the hub's `seq` (a 48-bit Feistel network keyed by the `pos`
-    subkey, the principal and the `feed_id`), and `<mac>` is HMAC-SHA-256, under the
-    `mac` subkey, over `(feed_id, seq, principal)` truncated to 32 bits. The same
+    permutation of the hub's `seq` (a 48-bit Feistel network whose round function is
+    the `fmon/pos` HMAC over the principal, the `feed_id` and the round), and `<chk>` is
+    the first 16 bits of the `fmon/chk` HMAC over `(feed_id, seq, principal)`. The same
     permutation covers an executor's `exec_seq`. A plain global `seq` would give any
     reader the event rate of the whole hub, including events it cannot see (a volume
-    side channel); two permuted positions of one principal reveal no rate. The MAC
-    binds the cursor to the principal, so another principal's cursor is refused with
-    `feed.gap`; it is a binding, not a secret, and a forged position can at worst
-    move the forger's own resume point, since replay is evaluated against visibility
-    (§ Resumption). The local position is plain: it carries only the local user's
-    sessions.
+    side channel); two permuted positions of one principal reveal no rate. **The check
+    value is an integrity check, not a security control** (a cursor carried by agents through text is the likeliest thing in the system to be
+    mangled by a dropped or altered hex digit: with no check a damaged position decodes to some
+    other position and the resume silently skips or repeats). It catches a damaged
+    entry, and another principal's cursor, with probability 1 − 2^-16. Security does not
+    rest on it: the permutation is keyed by principal, and replay is evaluated against
+    visibility (§ Resumption), so a forged or foreign position can at worst move the
+    forger's own resume point. The local position is plain: it carries only the local
+    user's sessions.
   - **Bound, stated honestly.** At most the local feed and **three** hubs. The
-    longest cursor is `c1.` (3) + local entry (17: `L`, tag, `:`, 12 hex) + three hub entries (`.` tag
-    `:` position `-` mac, 26 each) + `~` and 8 hex characters (9) = **107
-    characters**, so it stays under 110. A user connected to **more than three hubs**
+    longest cursor is `c1.` (3) + local entry (17: `L`, tag, `:`, 12 hex) + three hub
+    entries (`.` tag `:` position `-` check, 22 each) + `~` and 8 hex characters (9) =
+    **95 characters**, so it stays under 100. A user connected to **more than three hubs**
     does not get a failed attach: the default federated view reads the local feed and
     the first three hubs in a stable order (the configured default hub first, then by
     name), and says so in-band once per start with `scope.narrowed`, naming the hubs it
@@ -851,41 +885,61 @@ session, the highest the hub has issued for the session + 1)`, sends it with the
     visibility decision on the sessions a change touches, for the members of the scope
     it touches.
     - **A flip is an ordered marker, and `<g>` follows its consequences.** The hub
-      appends a `visibility.flip` marker (the scope and its new counter, never a
-      session) to the feed at the flip's place in the log. A delivering side that
-      reaches the marker computes its consequences for that reader from the new
-      state: an `[entered]` line for each session that joined the reader's view with an
-      actionable state, a `session.hidden` line for each that left it. The `<g>` that
-      goes into a printed cursor is the one for the generations **whose consequence
-      lines have all been printed** (held ones, such as `[entered]` events inside a
-      fold window, are not): the cursor's `<g>` is the one before the oldest held
-      consequence, as its position is (above). A cursor can therefore never name a
+      appends a `visibility.flip` marker to the feed at the flip's place in the log. It
+      names a scope by an opaque **scope tag** (8 hex characters of the `fmon/gen` HMAC
+      of the scope id) and carries the scope's new **hashed counter** `hc` (the first
+      32 bits of the `fmon/gen` HMAC over the scope and the counter): never a raw
+      counter, never a session. The marker is sent to every principal who was **or is** a
+      member of the scope across the change (old members and new members): a reader
+      who is removed from a team gets the marker too, so its running monitor can print
+      the `session.hidden` lines that the loss implies and does not keep a stale model
+      until its next resume. A delivering side that reaches the marker computes its
+      consequences for that reader from the new state: an `[entered]` line for each
+      session that joined the reader's view with an actionable state, a `session.hidden`
+      line for each that left it, each computed as a **difference against the monitor's
+      shown-set** (§ Snapshot: the sessions this monitor has shown the reader and not
+      since hidden), so a marker delivered twice (a reconnect, two monitors) changes
+      nothing the second time. The reader's daemon keeps, per feed and scope tag, the
+      last **applied** `hc`, the one whose consequence lines it has printed in full;
+      a marker whose `hc` equals the applied one is ignored. Lines held in the fold
+      buffer, such as `[entered]` events inside a burst, are not yet printed, so their
+      marker's `hc` is not yet applied. A printed cursor can therefore never name a
       generation whose lines the monitor did not deliver. A monitor killed between the
       flip and its `[entered]` or `session.hidden` lines resumes from a cursor that
       still carries the old `<g>`, finds the current generation different, and
       reconciles (§ Resumption): the snapshot says what the lost lines would have said.
-    - **`<g>` is a hash, built so that no one sees a counter.** Each feed returns, for
-      the principal, `h_i`: the first 32 bits of HMAC-SHA-256 under its `gen` subkey
-      over the sorted `(scope, counter)` pairs of the principal's scopes on that feed.
-      The reader's daemon never sees a counter, only `h_i`, and folds them under its own
-      `cur` key: `<g>` is the first 32 bits (8 hex characters) of HMAC-SHA-256 over the
-      feed tags in the cursor, the `h_i` of the feeds read and the **reader's session
-      id** (empty for a person at a terminal). It is compared for equality and nothing
-      else, so it reveals no count and no distance between two values, and a principal
-      that leaves one scope and joins another whose counter happens to be equal changes
-      the set of pairs and so the hash (a sum would not). A hub added to or dropped from
-      the feed set changes the set of tags hashed, so it is itself a change. **Binding to
-      the reader:** because the session id is hashed in, a cursor taken by a terminal and
-      used by a session-bound monitor of the same principal (or the reverse) never
-      matches and always reconciles; reader chains differ, so nothing is replayed under
-      the wrong chain. Two different states hash alike with probability 2^-32, which can
-      make a reader miss one reconcile (author proposal, D14). State stays O(teams +
-      users), not a marker per principal and change. It is conservative per scope: a flip
-      that does not touch a given reader but touches its scope still costs that reader
-      one reconcile (a snapshot). A principal learns only that something changed in scopes
-      it belongs to, not what. § Resumption uses it. The local daemon reports `<g>` for
-      the local feed from its cached rules, hashed under its own key (§ Architecture,
-      step 4).
+    - **`<g>` is a hash, built so that no one sees a counter.** The reader's daemon
+      never holds a raw counter: it folds the applied `hc` values of the principal's
+      scopes (per feed and scope tag, sorted) with the feed tags in the cursor and the
+      **reader's session id** (empty for a person at a terminal) under its own `cur` key:
+      `<g>` is the first 32 bits (8 hex characters) of that HMAC-SHA-256. On an attach
+      with `--since`, the feed returns the principal's current `(scope tag, hc)` pairs
+      (read atomically with the position, § Snapshot) and the daemon folds those the same
+      way; equal means no flip since the cursor, different means a reconcile. `<g>` is
+      compared for equality and nothing else, so it reveals no count and no distance
+      between two values, and a principal that leaves one scope and joins another whose
+      counter happens to be equal changes the set of pairs and so the hash (a sum would
+      not). A hub added to or dropped from the feed set changes the set of tags hashed,
+      so it is itself a change. **Binding to the reader:** because the session id is
+      hashed in, a cursor taken by a terminal and used by a session-bound monitor of the
+      same principal (or the reverse) never matches and always reconciles; reader chains
+      differ, so nothing is replayed under the wrong chain. Two different states hash
+      alike with probability 2^-32, which can make a reader miss one reconcile (author
+      proposal, D14). The hub's state stays O(teams + users) counters, plus the
+      `visibility.flip` markers, which are entries of the feed's log and live and are
+      compacted with it (a cursor older than the oldest retained marker already yields
+      `feed.gap`); no marker is written per principal and change. It is conservative per
+      scope: a flip that does not touch a given reader but touches its scope still costs
+      that reader one reconcile (a snapshot). A principal learns only that something
+      changed in scopes it belongs to, not what. § Resumption uses it.
+    - **The local feed has its own flips.** The local daemon applies the rules it cached
+      from each hub. When a cache refresh changes a decision for a session of the local
+      feed, it appends a `visibility.flip` marker to the **local feed** at that point,
+      with the scope tags and hashed counters it cached from the hub (it never mints a
+      counter of its own); with no hub there are no rules and no flips, and the local user
+      sees their own sessions. The local entry's contribution to `<g>` is the applied
+      cached `hc` values under the `cur` key like any other feed's, so a cursor taken
+      before a refresh that revoked a session reconciles after it.
   - An unknown or foreign feed, an entry that does not verify, or a position before
     what the retained stores hold yields `feed.gap` and a snapshot, never a silent
     skip.
@@ -893,24 +947,26 @@ session, the highest the hub has issued for the session + 1)`, sends it with the
 
 **Why this much machinery.** Every part below exists for a requirement, and a part
 that no requirement needs was removed (the stored reader positions, `--name` and
-`--takeover`, the hub-held handle table and the encrypted position token are gone). What
-remains, and why:
+`--takeover`, the hub-held handle table, the encrypted position token, the reader-side
+dedup prefixes and `settled_through` watermarks, the four derived subkeys and the
+32-bit position MAC are gone: D18). What remains, and why:
 
-| Part                                                    | Serves                  | What breaks without it                                                                                   |
-| ------------------------------------------------------- | ----------------------- | -------------------------------------------------------------------------------------------------------- |
-| Cursor with one entry per feed and `~<g>`               | FMON-AREQ4, FMON-AREQ5  | A stateless restart cannot continue exactly, so it either replays everything or skips events             |
-| Fold-buffer rule on the cursor                          | FMON-AREQ4, FMON-AREQ8  | Folding saves tokens but a crash inside a window would skip the held events                              |
-| Permuted, MAC-bound hub positions                       | FMON-AREQ12             | A plain `seq` hands every reader the event rate of sessions it cannot see                                |
-| Visibility generation `<g>`, applied-only, flip markers | FMON-AREQ4, FMON-AREQ12 | A reader who gained or lost sight of sessions while away would miss or keep them with no signal          |
-| Per-reader surrogate keys, filtered watermarks          | FMON-AREQ12             | `queue`, `id` and watermarks name sessions and queues the reader may not see                             |
-| Per-feed subkeys under one master                       | FMON-AREQ12             | One key for all purposes lets a value minted for one purpose pass for another                            |
-| Origin-held epoch in question and option ids            | FMON-AREQ4, FMON-AREQ6  | A restart or move could reissue an id an agent still holds, defeating "an id is its own staleness check" |
-| `reconcile` and the `AH ended` count                    | FMON-AREQ5              | A restart without state either leaves the model stale or hangs a manager waiting for "all done"          |
-| Dedup with expiry, bound and horizon                    | FMON-AREQ4, FMON-AREQ15 | Merging two feeds repeats events; unbounded state is a store of its own                                  |
+| Part                                                       | Serves                  | What breaks without it                                                                                                          |
+| ---------------------------------------------------------- | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| Cursor with one entry per feed and `~<g>`                  | FMON-AREQ4, FMON-AREQ5  | A stateless restart cannot continue exactly, so it either replays everything or skips events                                    |
+| Fold-buffer rule on the cursor (`pos` and `before`)        | FMON-AREQ4, FMON-AREQ8  | Folding saves tokens but a crash inside a window would skip the held events                                                     |
+| Permuted hub positions with a 16-bit check                 | FMON-AREQ12, FMON-AREQ4 | A plain `seq` hands every reader the event rate of sessions it cannot see; a damaged cursor resumes silently at the wrong place |
+| Visibility generation `<g>`, applied-only, flip markers    | FMON-AREQ4, FMON-AREQ12 | A reader who gained or lost sight of sessions while away would miss or keep them with no signal                                 |
+| Per-reader surrogate keys                                  | FMON-AREQ12             | `queue` and `id` name sessions and queues the reader may not see                                                                |
+| One master key per feed, domain-separated labels           | FMON-AREQ12             | One undifferentiated use of a key lets a value minted for one purpose pass for another                                          |
+| Origin-held epoch in event keys and question ids           | FMON-AREQ4, FMON-AREQ6  | A restart or move could reissue an id an agent still holds, defeating "an id is its own staleness check"                        |
+| Hub ingest dedup (`accepted_through` per queue)            | FMON-AREQ4              | An outbox resend after a lost acknowledgement would repeat an event in the feed                                                 |
+| Reader-side key set, only for a session routed to two hubs | FMON-AREQ4, FMON-AREQ15 | The same event arrives through two hub feeds and would print twice                                                              |
+| `reconcile` and the `AH ended` count                       | FMON-AREQ5              | A restart without state either leaves the model stale or hangs a manager waiting for "all done"                                 |
 
-The generation, the surrogate keys and the filtered watermarks are the same
-requirement seen three times (a reader sees only what it may), which is why they share
-one decision point and one key hierarchy and are not three mechanisms.
+The generation and the surrogate keys are the same requirement seen twice (a reader
+sees only what it may), which is why they share one decision point and one key and
+are not separate mechanisms.
 
 ### Focus
 
@@ -975,7 +1031,7 @@ before it prints its batch and exits.
    `AH fold <ts> <severity> <what> n=<N> sessions=<ids> [+K] [<cause-param>...] <position> -> <follow_up>`
    (§ Line format; `<what>` is `state/reason`, and `<position>` is `c=<cursor>`, or
    `[snapshot]` in an attach output), for example
-   `AH fold 2026-11-04T11:03:24Z warning provider/usage_limit n=12 sessions=ses_01JD8Z4CQ7M2X9V5N3T6H8KBWE,ses_01JD8Z4CR1F7A2B9C4D6E8GHJK,ses_01JD8Z4CS5K3M7P9Q2R4T6VWXY +9 resumes_at=14:30Z c=c1.L9d1:00000008f3b1.a3c:7d21c0e44f08-90ab12cd~4be10c3a -> ah session list --actionable --launched-by @main`.
+   `AH fold 2026-11-04T11:03:24Z warning provider/usage_limit n=12 sessions=ses_01JD8Z4CQ7M2X9V5N3T6H8KBWE,ses_01JD8Z4CR1F7A2B9C4D6E8GHJK,ses_01JD8Z4CS5K3M7P9Q2R4T6VWXY +9 resumes_at=14:30Z c=c1.L9d1:00000008f3b1.a3c:7d21c0e44f08-90ab~4be10c3a -> ah session list --actionable --launched-by @main`.
    The cause is the part of the event that makes the fix the same: the `reason`
    and, where it applies, `resumes_at`, the executor, or the `outcome`. Ids are never
    truncated individually: the list stops at the line cap and the rest are counted
@@ -1001,6 +1057,13 @@ before it prints its batch and exits.
    that named the session is not rewritten. The reader gets the session's
    `session.hidden` line, which names only the session id and carries no reason
    (§ Session visibility), and the session is removed from later folds and snapshots.
+   **Held events are purged first.** When a flip hides a session, or reverses an
+   `[entered]` the monitor has not yet printed, the monitor drops that session's events
+   from the fold buffer **before** it flushes (and before it prints the `session.hidden`
+   line), so a fold flushed after the loss can never name the session or count it in
+   `n=` or `+K`; the cursor's held bound is recomputed over what remains. The events
+   dropped were never printed, and the reader may not see them under today's rules, so
+   nothing it is entitled to is lost.
 
 Serves: FMON-AREQ8.
 
@@ -1027,6 +1090,30 @@ line so it is valid for everything printed above it, and a scheduled agent whose
 fleet is quiet still has a cursor to pass to `--until-event --since`, so no event
 falls into an unreplayed window. `--snapshot` prints exactly this output, `AH ended`
 included, and exits.
+
+**Captured atomically.** The snapshot, its cursor and its visibility generation are one
+read. The feed answers a snapshot request with (a) the committed position, (b) the
+principal's current `(scope tag, hc)` pairs and (c) the attention of the selected
+sessions evaluated under the rule-set version those pairs name, inside one read
+transaction (or under the feed's single writer lock on a store without transactions). A
+flip committed afterwards is a `visibility.flip` marker **after** the cursor and is
+processed in order; one committed before is already in (b) and (c). Without this, a flip
+landing between the evaluation and the cursor would show a session twice (evaluated
+under the new rules, the marker still ahead) or never (evaluated under the old rules,
+the cursor already past the marker), and the second loses a pending question. The same
+holds for attach output being printed while a flip arrives: the output comes from the one
+captured state, and markers after its cursor are applied afterwards.
+
+**The shown-set.** A monitor remembers the sessions it has shown the reader (printed as
+an attention line, an `[entered]` line or an attach-output entry or fold) and not since
+hidden or cleared: a set of session ids in the daemon's memory, bounded to `shown_max`
+(10 000, author proposal, D18; past it the monitor reconciles: `reconcile`, the attach
+output, the set rebuilt) and evicted when a session is cleared (`view_clear_after`),
+hidden (`session.hidden`) or leaves the selection. It is what makes the consequences of a
+marker differences (`[entered]` only for a session not in the set, `session.hidden` only
+for one in it) and so idempotent: a marker replayed, or seen by two paths, adds nothing
+the second time. It is lost on a restart, which is why a restart reconciles when `<g>`
+differs and otherwise recovers by state.
 
 **Endings the set leaves out.** Non-actionable endings (`done`, `killed`) are not in
 the set, so a monitor that attaches without a cursor would never learn that a worker
@@ -1064,7 +1151,7 @@ Serves: FMON-AREQ5, FMON-AREQ8.
  │ session queues (truth)│        │ feed: seq, feed_id   │     │ local daemon             │
  │ detectors ─▶ attention│─relay─▶│ attention per session│─SSE▶│  merge(local feed,       │─▶ ah agent
  │ outbox (durable)      │◀─acks──│ visibility decision  │     │   hub feed minus own)    │   monitor
- └───────────────────────┘        │ executor.unreachable │     │  + per-monitor dedup (memory) │
+ └───────────────────────┘        │ executor.unreachable │     │  + 2-hub key set (mem.)   │
  executor B … same                └──────────────────────┘     └──────────────────────────┘
         every arrow is carried on a connection the daemon opened outbound to the hub
 ```
@@ -1076,9 +1163,9 @@ Serves: FMON-AREQ5, FMON-AREQ8.
    its existing outbound hub connection ([Auto-Daemonization.md](Auto-Daemonization.md)
    § AHR streaming upstream), deleting a row on the hub's acknowledgement. Nothing
    is withheld from the hub. An outage only grows the outbox; on overflow it drops
-   the oldest non-actionable rows, relays a `feed.gap` for the session (which the
-   hub forwards only to readers that pass the visibility decision for it) and
-   advances its watermark past the dropped ids. On a clean shutdown the daemon
+   the oldest non-actionable rows, relays a `feed.gap` that names no session (the hub moves its accepted-through
+   position for the affected queues past the dropped ids with it, and forwards the gap
+   only to readers who can see a session on that executor). On a clean shutdown the daemon
    deregisters. The topology is the federated-hub star: executors and readers never
    connect to one another, only to the hub, and information flows both ways on those
    connections (events up, feed and commands down).
@@ -1090,6 +1177,13 @@ Serves: FMON-AREQ5, FMON-AREQ8.
    upserts up, with the outbox and acknowledgements); the daemon-verified key send
    (§ Acting on events) is one more request type on the daemon channel. No second
    connection is opened.
+
+   **Secondary daemons.** Auto-Daemonization item 6 gives the daemon-channel stream to the
+   machine's **primary** daemon only (a secondary daemon, on a custom ACP socket or an
+   isolated state root, does not claim the device id). A session on a secondary daemon is
+   therefore reachable by the hub for neither the relay nor the daemon-verified answer
+   through this channel; it is visible on its own executor's local feed (`--local`) only,
+   until that spec lets each daemon open a channel (a pending amendment, § Dependencies).
 
    **Registration metadata.** For the visibility decision the hub needs, per
    session and kept current by upserts: the launcher session id, the executor, the
@@ -1104,22 +1198,27 @@ Serves: FMON-AREQ5, FMON-AREQ8.
    only to readers who hold Drive (§ Attention, Who sees agent-written text), and
    marked wherever it is shown.
 
-3. **Hub feed.** The hub appends each event (assigning `seq`) and keeps the latest
-   attention per session. It **accepts events and attention for a session only from
-   the daemon that registered it** and rejects a mismatch, so one daemon cannot
-   preempt by dedup or forge another's session; the one exception is the previous
-   registrant's unsent events during an epoch handover (§ Events, Epoch), and its
+3. **Hub feed.** The hub appends each event (assigning `seq`), drops a resend it has
+   already accepted (`accepted_through` per `(queue, epoch)`, § Events, Dedup) and
+   keeps the latest attention per session. It **accepts events and attention for a
+   session only from the daemon that registered it** and rejects a mismatch, so one
+   daemon cannot preempt or forge another's session; the one exception is a superseded
+   registrant's unsent events for the epochs it held (§ Events, Epoch), and its
    attention upserts lose to the new registrant by `(epoch, version)`. It rejects a
    registration whose epoch is not above the highest it has issued for the session and
-   returns that floor (§ Events, Epoch). It serves `GET /api/v1/feed/events`
+   returns that floor to the current registrant only; any other daemon's registration of
+   an existing session id is rejected, and a different executor takes a session only
+   through an authenticated executor migration that fences the old registrant (§ Events,
+   Epoch). It serves `GET /api/v1/feed/events`
    (SSE, `Last-Event-ID`/`since`, selector and focus as query parameters) and `GET
 /api/v1/feed/attention`. Every delivery passes the session visibility decision
    (below), never trusting the event. `ah session list` reads the same attention.
    The hub owns `executor.unreachable`.
 4. **Merge.** The reader's local daemon serves the same endpoints for its own
    sessions and, in connected-hub mode, subscribes to each hub's feed with
-   the hub's events for its own origin excluded, so each session has exactly one
-   source. **The local part obeys the same visibility decision**: the local daemon
+   the hub's events for its own origin excluded, so each of the reader's own
+   sessions has exactly one source (a session of another executor routed to two hubs is
+   the multi-hub case of § Events, Dedup). **The local part obeys the same visibility decision**: the local daemon
    evaluates it with the last rule set and session metadata it received from the hub
    (cached, so a revocation reaches the local part as soon as the daemon is
    connected, and a daemon that has never connected has no rules to apply). **The
@@ -1132,9 +1231,9 @@ Serves: FMON-AREQ5, FMON-AREQ8.
    cached rules, reports the generation `~<g>` of that cache, and a revocation reaches
    it only when the daemon next syncs, after which a cursor taken earlier reconciles
    (D1). The local daemon also serves the default scope's own-queue part from the
-   local feed (§ Events, Cursor). It keeps one position per source and the
-   dedup state for each attached monitor in memory only, and stores nothing under a
-   name; the position is what each printed line's cursor carries, so a caller resumes
+   local feed (§ Events, Cursor). It keeps one position per source and, for each attached monitor, the shown-set and
+   (only while it reads two or more hubs) the key set of § Events, Dedup in memory only,
+   and stores nothing under a name; the position is what each printed line's cursor carries, so a caller resumes
    from the last line it read (at-least-once: a crash between a line being written and
    the caller reading it repeats that line, and the key makes the repeat
    recognizable).
@@ -1168,8 +1267,8 @@ which the operator confirmed for the first:
   command; an explicit selector or several `--session` with a bare integer is exit 2.
   Where the same event reaches both parts (a same-executor child's `session.finished`
   is in the own queue and in the fleet part) it is one event with one key from one
-  source, the local feed (§ Events, Cursor), and the monitor's in-memory dedup drops
-  the second sight. **Replay is evaluated against the rules in force now**, never the
+  source, the local feed (§ Events, Cursor), evaluated once against the union of the
+  two selections, so nothing is delivered twice and no dedup state is involved. **Replay is evaluated against the rules in force now**, never the
   rules of the time of the event: an event the reader could not see today is not
   replayed, and history from before the reader was granted a session is withheld
   (nothing is retroactively granted). **Visibility changed in between.** If the
@@ -1189,9 +1288,24 @@ since the cursor; discard the sessions you hold and rebuild from the set below`,
   resume trades replay for the level, and it announces itself. A session the reader
   gained appears in the snapshot, which is how test 26's "only its snapshot line
   appears" is produced. The line names no session, since naming one would confirm to
-  the reader that a session it can no longer see exists. The reason-free
+  the reader that a session it can no longer see exists. When a `feed.gap` is printed for the same attach (a foreign or wiped feed, an entry that does not verify), `reconcile` is not: the gap's attach output already rebuilds the model, and printing both would say the same thing twice. The reason-free
   `session.hidden` line is therefore produced only by a running monitor, for a session
   that monitor itself showed, and only on the delivering side (never stored).
+- **A hub unreachable at attach** (author proposal, D14). A feed the daemon cannot reach
+  when a `--since <cursor>` attach starts has no current `(scope tag, hc)` pairs and no
+  way to verify its entry, so `<g>` cannot be compared. The monitor treats it as a feed
+  that joins later: it prints `AH-CTL source.degraded hub=<name> ...` for that hub once,
+  reads the other feeds as usual (a `reconcile` over the reachable feeds if their
+  generation differs, and the attach output for them), keeps the unreachable hub's
+  entry **unchanged** in every cursor it prints meanwhile, and marks that hub's sessions
+  `unknown` after `source_timeout`. When the hub returns, its entry is verified then: a
+  good one resumes that feed after it, with its actionable sessions arriving as
+  `[entered]` lines under the selection-change rule; one that does not verify is a
+  `feed.gap` for that feed alone. The other feeds never wait for it. A hub the user
+  removes from the configuration while a monitor runs leaves the selection the same way
+  it joins: one `AH-CTL scope.narrowed hub=<name> removed from the configuration`, its
+  entry dropped from later cursors (the feed set then differs, so a later resume
+  reconciles), and its sessions are no longer read and not shown as `unknown` for ever.
 - **Recovery by state.** Without a cursor, a monitor prints on attach the currently
   actionable set (the attach output of § Snapshot, ending in the snapshot line with
   its cursor), then streams events after that cursor. A restart therefore loses nothing that still
@@ -1242,8 +1356,11 @@ events for as long as it keeps that session's record and recording, adds no expi
 setting of its own, and treats the log as a copy of data retained elsewhere, not a store
 of results. If the operator wants a different lifetime that is a decision about the hub's
 session history, not about the monitor (D17). The only state specific to monitoring is
-the in-memory dedup state of each attached monitor, which is bounded (§ Events, Dedup)
-and the visibility-generation counters (O(teams + users)). Nothing in this spec
+the in-memory state of each attached monitor (its shown-set, § Snapshot, and, for a
+reader of two or more hubs, a key set, § Events, Dedup; both bounded), the hub's
+`accepted_through` integers (one per queue, next to the attention it keeps), and the
+visibility-generation counters and `visibility.flip` markers (O(teams + users) counters;
+the markers are entries of the feed's log and are compacted with it). Nothing in this spec
 promises replay beyond what those stores keep; when they have less, the reader gets a
 gap notice and a snapshot.
 
@@ -1259,7 +1376,7 @@ that goes away is `source.degraded`, then `unknown` for its sessions (D14).
 | Failure                                                                               | Reader sees                                                                                                                                                                                                                                  |
 | ------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Hub unreachable from the reader's daemon                                              | `source.degraded` once; local sessions keep flowing; hub-sourced sessions become `unknown` after `source_timeout`; on return, retraction and a resume from its cursor                                                                        |
-| Hub unreachable from executor A                                                       | after `source_timeout` the hub raises `executor.unreachable` for A's sessions; on reconnect the outbox drains (`late`) and `executor.recovered` follows                                                                                      |
+| Hub unreachable from executor A                                                       | once the executor's presence threshold passes (FOBS-AREQ10/11; `source_timeout` only where none exists) the hub raises `executor.unreachable` for A's sessions; on reconnect the outbox drains (`late`) and `executor.recovered` follows     |
 | Executor A down, daemon killed                                                        | `executor.unreachable`; sessions `unknown`                                                                                                                                                                                                   |
 | Executor A shut down cleanly                                                          | deregistration: its sessions are `ended` or `unknown/deregistered` without an alarm                                                                                                                                                          |
 | Hub database replaced                                                                 | new `feed_id`: `feed.gap`, snapshot                                                                                                                                                                                                          |
@@ -1267,6 +1384,7 @@ that goes away is `source.degraded`, then `unknown` for its sessions (D14).
 | Monitor killed and restarted                                                          | without a cursor, the actionable set and the `AH ended` count on attach, then live events; with `--since <cursor>`, continuation that never skips (a crash inside a fold window replays the held events); repeats are recognizable by cursor |
 | Monitor restarted with `--since <cursor>` after visibility changed (a loss or a gain) | the cursor's `~<g>` differs from the principal's generation, or the feed set differs: `AH-CTL reconcile`, then the attach output; no session is named                                                                                        |
 | Session not registered with any hub                                                   | visible only on its own executor's local feed (§ Dependencies)                                                                                                                                                                               |
+| Hub unreachable when a `--since` attach starts                                        | `source.degraded hub=<name>` once; the other feeds attach normally; the hub's cursor entry is kept unchanged and verified when it returns (§ Resumption)                                                                                     |
 
 No step reads a multiplexer. Recognizers read the recorded PTY stream and proxy
 traffic the daemon already holds.
@@ -1290,13 +1408,16 @@ alignments this spec proposes (D16):
   `executor.recovered` are derived from that state's transitions to and from `offline`,
   not from a second detector. A **direct** (non-enrolled) daemon has no such state:
   FOBS-AREQ10 gives only its "last heard" (the latest of registration, accepted upload
-  and the origin's reverse stream being connected now) and no transition. For a direct
+  and the origin's reverse stream being connected now), defined per direct **session**, and no
+  transition; this spec applies it per direct **daemon** (the origin device, whose sessions
+  share one reverse stream). For a direct
   daemon `executor.unreachable` is raised when its reverse stream is not connected and
   its last heard is older than the threshold, and `executor.recovered` when either
   returns. The threshold is FOBS's to fix; this spec does not set it, and `source_timeout`
   (90 s) is only the monitor's own figure for a source that has no presence threshold,
   such as a hub as seen from a reader's daemon (a pending amendment of FOBS-AREQ10 and
-  FOBS-AREQ11: the transition source for both kinds of executor, and the threshold).
+  FOBS-AREQ11: the transition source for both kinds of executor, the "last heard" per origin
+  device rather than per session, and the threshold).
 - _Routing._ A session's events are relayed to the hub(s) the session is routed to,
   the ones it is "owed" to ([Session-Routing.md](Session-Routing.md); FOBS § 3
   `upstream_session_owed`), so a session routed to one hub appears only in that hub's
@@ -1376,12 +1497,11 @@ launcher exception is evaluated on.
   surrogate for a queue owner the reader cannot see) and `launched_by`; the
   snapshot and its `[snapshot]` lines; `attention` in `ah session list`; `follow_up`;
   executor events and their `affects` counts and ids; folds, which count and name only
-  visible sessions; gap notices; journal entries; watermarks (sent only for visible
-  queues); the `AH ended` and `cleared=` counts, which cover visible sessions only;
+  visible sessions; gap notices; journal entries; the `AH ended` and `cleared=` counts, which cover visible sessions only;
   `reconcile`, which names none; `session.hidden`; the cursor (its generation moves for
   members of a scope, never naming a session) and the `visibility.flip` markers behind
-  it, which name a scope and carry a hashed counter, never a session, and reach only
-  members of that scope; and the feed endpoints. The local
+  it, which name a scope and carry a hashed counter, never a session, and reach the members of that scope, old and
+  new; and the feed endpoints. The local
   daemon applies it to the local feed (§ Architecture, step 4). A field that would
   name a session the reader may not see is omitted: `launched_by` is dropped when the
   launcher is hidden from that reader. The alternative, evaluation at the origin, is
@@ -1528,19 +1648,19 @@ ah agent monitor [SELECTOR] [--session <ID>...] [--local | --hub <NAME>]
                  [--format line|json | --json] [--database <PATH>]
 ```
 
-| Flag                           | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| selector flags                 | § The selector flags                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| `--session <ID>` (repeatable)  | Exactly these sessions (id, prefix, `@alias`). One id and nothing else is today's command: its `--since <event-id>` and exit-at-end                                                                                                                                                                                                                                                                                                                                 |
-| `--local`                      | This executor's sessions only, never contacting a hub                                                                                                                                                                                                                                                                                                                                                                                                               |
-| `--hub <NAME>`                 | One hub's feed, resolved as for `ah sessions --hub`; default: the federated view                                                                                                                                                                                                                                                                                                                                                                                    |
-| `--focus <FOCUS>`              | Narrow the combined stream to these groups (§ Focus); comma-separated or repeated                                                                                                                                                                                                                                                                                                                                                                                   |
-| `--since <CURSOR\|start\|now>` | Resume from a cursor a line carried (and, with `--until-event`, acknowledge it). A bare integer is an **own-queue event id** (so existing re-arm instructions keep working): in the default scope it applies to the own-queue part only (§ Resumption), and it is refused with an explicit selector or several `--session`. Extends the id-only `--since` of `ah inbox watch`                                                                                       |
-| `--snapshot`                   | The attach output of § Snapshot and exit: the actionable set in the stream's own line format, **plus** executor-level alarms, the `AH ended` count, and always the snapshot line with the cursor to continue from (also when nothing is actionable). Stateless and idempotent. This is what `ah session list --actionable` cannot give: a cursor consistent with the stream, so a scheduled agent can follow it with `--until-event --since <cursor>` without a gap |
-| `--until-event`                | Print the next event(s) and exit 0: the blocking form for a background command whose exit wakes its caller. The attach output is a preface that does not end it (§ Resumption). It stores nothing; re-arm with `--since <cursor of the last line read>`                                                                                                                                                                                                             |
-| `--format line\|json`          | `line` (default; § Line format) or `json`, one object per line                                                                                                                                                                                                                                                                                                                                                                                                      |
-| `--json`                       | Alias of `--format json`, so the flag reads as in `ah session` and `ah inbox`                                                                                                                                                                                                                                                                                                                                                                                       |
-| `--database <PATH>`            | As today; single `--session` on this executor only. Refused with a fleet scope **except** the lone own-session form below                                                                                                                                                                                                                                                                                                                                           |
+| Flag                           | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| selector flags                 | § The selector flags                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `--session <ID>` (repeatable)  | Exactly these sessions (id, prefix, `@alias`). One id and nothing else is today's command: its `--since <event-id>` and exit-at-end                                                                                                                                                                                                                                                                                                                                   |
+| `--local`                      | This executor's sessions only, never contacting a hub                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `--hub <NAME>`                 | One hub's feed, resolved as for `ah sessions --hub`; default: the federated view (the option is spelled `--hub` once FOBS-AREQ16 lands and `--server` until then, in all three commands)                                                                                                                                                                                                                                                                              |
+| `--focus <FOCUS>`              | Narrow the combined stream to these groups (§ Focus); comma-separated or repeated                                                                                                                                                                                                                                                                                                                                                                                     |
+| `--since <CURSOR\|start\|now>` | Resume from a cursor a line carried (the command stores nothing, so passing the last cursor read to the next `--until-event` is how a caller acknowledges what it read). A bare integer is an **own-queue event id** (so existing re-arm instructions keep working): in the default scope it applies to the own-queue part only (§ Resumption), and it is refused with an explicit selector or several `--session`. Extends the id-only `--since` of `ah inbox watch` |
+| `--snapshot`                   | The attach output of § Snapshot and exit: the actionable set in the stream's own line format, **plus** executor-level alarms, the `AH ended` count, and always the snapshot line with the cursor to continue from (also when nothing is actionable). Stateless and idempotent. This is what `ah session list --actionable` cannot give: a cursor consistent with the stream, so a scheduled agent can follow it with `--until-event --since <cursor>` without a gap   |
+| `--until-event`                | Print the next event(s) and exit 0: the blocking form for a background command whose exit wakes its caller. The attach output is a preface that does not end it (§ Resumption). It stores nothing; re-arm with `--since <cursor of the last line read>`                                                                                                                                                                                                               |
+| `--format line\|json`          | `line` (default; § Line format) or `json`, one object per line                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `--json`                       | Alias of `--format json`, so the flag reads as in `ah session` and `ah inbox`                                                                                                                                                                                                                                                                                                                                                                                         |
+| `--database <PATH>`            | As today; single `--session` on this executor only. Refused with a fleet scope **except** the lone own-session form below                                                                                                                                                                                                                                                                                                                                             |
 
 (`--scope` of [Manager-Agent.md](Manager-Agent.md) FM-AREQ23 filters Manager Journal
 entries inside the `journal` focus; the selector uses other names so the two never
@@ -1620,7 +1740,7 @@ succeeds without sending keys, which is why exit 0 for `--answer` means "the ans
 is in place", not "keys were sent". `ah session complete` takes several ids and
 handles them independently, in order; it exits 0 only if every id was marked,
 otherwise with the highest-ranked failure (1 over 3), with one stderr line per failed
-id, and the ids already marked stay marked (the mark is per session and reversible).
+id, and the ids already marked stay marked (the mark is per session).
 "No such session" and "a session the caller may not see" are one answer (§ Session
 visibility).
 
@@ -1676,7 +1796,7 @@ minimum for ever and make the note re-deliver everything. The minimum can cost a
 duplicate (the note delivers what the laggard has not delivered); it can never lose
 an event. The monitor's own read of the note's `proxy-inject` position is read-only
 and unchanged, and the hook's `hook:<session>` reader keeps its own stored position as
-today (it is the notification hook, not a monitor).
+today (it is the notification hook, not a monitor). **Garbage collection and the starting position** (author proposal, D4): a monitor withdraws its two rows when it exits cleanly, so an `--until-event` re-arm normally leaves none behind; rows of an instance that died are removed once their heartbeat has been stale for 10 minutes (`instance_gc`), by whichever daemon next reads the queue's presence. A new instance's `monitor-delivered:<instance>` row starts at the position from which it will deliver: the queue head at attach when it has no cursor (it prints the set as state and events after the head), the cursor's own-queue id for `--since <int>`, and `0` only for `--since start`, which really will deliver everything. A new row never starts at 0 by default, so it cannot pin the minimum and make the note redeliver the queue.
 
 **The default format changes.** Today the command defines only `json`, as its
 default. The default becomes `line` for every scope, because the plain-text line is
@@ -1710,11 +1830,13 @@ grammar).
 ```abnf
 line         = event-line / fold-line / ended-line / snapshot-line / ctl-line
 
-event-line   = ("AH" / "AH~" / "AH=") SP ts SP severity SP what SP sid SP alias SP exec
-               SP position *(SP field) *(SP marker) ":" SP summary SP "->" SP follow-up
+event-line   = plain-line / retract-line
+plain-line   = "AH" SP header SP position *(SP field) *(SP marker) ":" SP summary SP "->" SP follow-up
+retract-line = ("AH~" / "AH=") SP header SP "c=" cursor SP "of=" cursor *(SP field) *(SP marker)
+               ":" SP summary SP "->" SP follow-up       ; "of=": the line retracted or replaced
+header       = ts SP severity SP what SP sid SP alias SP exec
 position     = "c=" cursor / "[snapshot]"      ; "[snapshot]" only on attach-output entries
-field        = "of=" cursor                    ; required on AH~ and AH=, absent on AH
-             / "resumes_at=" when
+field        = "resumes_at=" when
              / "count=" 1*DIGIT
              / "inbox=" ("waiting" / "drafted") "@" when
              / "affects=" 1*DIGIT
@@ -1735,7 +1857,8 @@ ended-line   = "AH ended" SP ts 1*(SP class "=" 1*DIGIT) [SP "ids=" idlist]
 class        = "done" / "killed" / "failed" / "crashed" / "lost"
 snapshot-line = "AH-CTL" SP ts SP "snapshot" 1*(SP (state / "actionable") "=" 1*DIGIT)
                SP "c=" cursor SP "->" SP follow-up
-ctl-line     = "AH-CTL" SP ts SP ctl-kind [SP detail] [SP "->" SP follow-up]
+ctl-line     = "AH-CTL" SP ts SP ctl-kind [SP "hub=" hub-name] [SP detail] [SP "->" SP follow-up]
+hub-name      = 1*(ALPHA / DIGIT / "." / "_" / "-")           ; on source.degraded, source.recovered, scope.narrowed
 ctl-kind     = "reconcile" / "feed.gap" / "source.degraded" / "source.recovered"
              / "scope.narrowed"
 
@@ -1750,14 +1873,16 @@ severity     = "info" / "warning" / "error"     ; the channel's EventSeverity
 sid          = "-" / id                         ; "-" on executor events
 alias        = "-" / "?" / "@" 1*(ALPHA / DIGIT / "." / "_" / "-")    ; "?": failed the grammar, § below
 exec         = "-" / "?" / 1*(ALPHA / DIGIT / "." / "_" / "-")
-id           = 1*(ALPHA / DIGIT / "." / "_" / ":" / "-")     ; session ids
+id           = 1*(ALPHA / DIGIT / "." / "_" / "-") *(":" 1*(ALPHA / DIGIT / "." / "_" / "-"))
+                                                               ; session ids; a colon only between segments, never last,
+                                                               ; so the header split at ": " (below) cannot cut an id
 qid          = "q" 1*DIGIT "." 1*DIGIT                       ; q<epoch>.<n>, § Acting on events
 oid          = "a" 1*DIGIT "." 1*DIGIT                       ; a<epoch>.<n>
 idlist       = id *("," id)
 cursor       = "c1." entry *("." entry) "~" 8HEXDIG          ; § Events, Cursor; lower-case hex
 entry        = local-entry / hub-entry
 local-entry  = "L" 3HEXDIG ":" 12HEXDIG                      ; local feed: tag, position
-hub-entry    = 3HEXDIG ":" 12HEXDIG "-" 8HEXDIG              ; hub feed: tag, permuted position, MAC
+hub-entry    = 3HEXDIG ":" 12HEXDIG "-" 4HEXDIG              ; hub feed: tag, permuted position, check value
 ts           = 4DIGIT "-" 2DIGIT "-" 2DIGIT "T" 2DIGIT ":" 2DIGIT ":" 2DIGIT "Z"
 when         = ts / (2DIGIT ":" 2DIGIT "Z")     ; UTC always; "HH:MMZ" only when on ts's date
 label        = *(ALPHA / DIGIT / SP / "." / "_" / ":" / "/" / "-" / "?")
@@ -1814,25 +1939,25 @@ without Drive gets `q=<id> kind=<kind> opts=<N>` and no `opt=` (§ Attention). T
 answering command takes the id, never the label.
 
 ```text
-AH 2026-11-04T11:03:22Z warning input/menu ses_01JD8Z4CQ7M2X9V5N3T6H8KBWE @worker-1 exec-a c=c1.L9d1:00000008f3a2.a3c:5c0e9a41b7d2-3f9a01bc~4be10c3a q=q1.7 opt=a1.1:"Yes" a1.2:"No" a1.3:"Skip" [external]: waiting on a menu with 3 options -> ah session show ses_01JD8Z4CQ7M2X9V5N3T6H8KBWE
-AH~ 2026-11-04T11:04:10Z info input/menu ses_01JD8Z4CQ7M2X9V5N3T6H8KBWE @worker-1 exec-a c=c1.L9d1:00000008f3c0.a3c:5c0e9a41b7d9-77e21a0d~4be10c3a of=c1.L9d1:00000008f3a2.a3c:5c0e9a41b7d2-3f9a01bc~4be10c3a: the menu was answered -> ah session show ses_01JD8Z4CQ7M2X9V5N3T6H8KBWE
-AH 2026-11-04T11:05:40Z warning provider/usage_limit ses_01JD8Z4CR1F7A2B9C4D6E8GHJK @worker-2 exec-b c=c1.L9d1:00000008f3b0.a3c:5c0e9a41b7e4-12c0ffee~4be10c3a resumes_at=14:30Z q=q1.9 opt=a1.5:"Wait for reset" a1.6:"Switch account" [external]: worker-2 hit a usage limit -> ah session show ses_01JD8Z4CR1F7A2B9C4D6E8GHJK
-AH 2026-11-04T11:06:10Z warning idle/no_report ses_01JD8Z4CS5K3M7P9Q2R4T6VWXY @worker-3 exec-a c=c1.L9d1:00000008f3b4.a3c:5c0e9a41b7f0-0badc0de~4be10c3a inbox=drafted@11:16Z: worker-3 ended its turn and a draft answer is ready -> ah session report ses_01JD8Z4CS5K3M7P9Q2R4T6VWXY
-AH 2026-11-04T11:06:30Z warning degraded/children_lost ses_01JD8Z4CQ7M2X9V5N3T6H8KBWE @worker-1 exec-a c=c1.L9d1:00000008f3b8.a3c:5c0e9a41b7f8-5eed1e55~4be10c3a count=2: two background runs died -> ah session tree ses_01JD8Z4CQ7M2X9V5N3T6H8KBWE --observed
-AH 2026-11-04T11:07:00Z info session.continued ses_01JD8Z4CT2N6R8V4W1X3Y5Z7MN @worker-1 exec-a c=c1.L9d1:00000008f3be.a3c:5c0e9a41b801-9a9a9a9a~4be10c3a: worker-1 continues ses_01JD8Z4CQ7M2X9V5N3T6H8KBWE -> ah session show ses_01JD8Z4CT2N6R8V4W1X3Y5Z7MN
-AH 2026-11-04T11:07:30Z error executor/disk_low - - exec-a c=c1.L9d1:00000008f3c1.a3c:5c0e9a41b80a-4d4d4d4d~4be10c3a affects=3 ids=ses_01JD8Z4CQ7M2X9V5N3T6H8KBWE,ses_01JD8Z4CS5K3M7P9Q2R4T6VWXY +1: exec-a is low on disk -> ah executor show exec-a
-AH 2026-11-04T11:07:45Z info journal ses_01JD8A4CQ7M2X9V5N3T6H8KBWE @main - c=c1.L9d1:00000008f3c2.a3c:5c0e9a41b80d-2b2b2b2b~4be10c3a: campaign note: reviews landed -> read .ah/manager-journal/2026/11/2026-11-04T11-07-40Z-reviews-landed.org
-AH 2026-11-04T11:07:50Z info session.hidden ses_01JD8Z4CU9P3Q5S7T1V2W4X6YZ - - c=c1.L9d1:00000008f3c3.a3c:5c0e9a41b80f-1f1f1f1f~d07a2e91: no longer visible -> ah session list --actionable --launched-by @main
-AH fold 2026-11-04T11:03:24Z warning provider/usage_limit n=12 sessions=ses_01JD8Z4CQ7M2X9V5N3T6H8KBWE,ses_01JD8Z4CR1F7A2B9C4D6E8GHJK,ses_01JD8Z4CS5K3M7P9Q2R4T6VWXY +9 resumes_at=14:30Z c=c1.L9d1:00000008f3b1.a3c:7d21c0e44f08-90ab12cd~4be10c3a -> ah session list --actionable --launched-by @main
-AH-CTL 2026-11-04T11:09:00Z source.degraded hub unreachable since 11:08:30Z; local sessions only
-AH-CTL 2026-11-04T11:09:50Z source.recovered hub reachable again
+AH 2026-11-04T11:03:22Z warning input/menu ses_01JD8Z4CQ7M2X9V5N3T6H8KBWE @worker-1 exec-a c=c1.L9d1:00000008f3a2.a3c:5c0e9a41b7d2-3f9a~4be10c3a q=q1.7 opt=a1.1:"Yes" a1.2:"No" a1.3:"Skip" [external]: waiting on a menu with 3 options -> ah session show ses_01JD8Z4CQ7M2X9V5N3T6H8KBWE
+AH~ 2026-11-04T11:04:10Z info input/menu ses_01JD8Z4CQ7M2X9V5N3T6H8KBWE @worker-1 exec-a c=c1.L9d1:00000008f3c0.a3c:5c0e9a41b7d9-77e2~4be10c3a of=c1.L9d1:00000008f3a2.a3c:5c0e9a41b7d2-3f9a~4be10c3a: the menu was answered -> ah session show ses_01JD8Z4CQ7M2X9V5N3T6H8KBWE
+AH 2026-11-04T11:05:40Z warning provider/usage_limit ses_01JD8Z4CR1F7A2B9C4D6E8GHJK @worker-2 exec-b c=c1.L9d1:00000008f3b0.a3c:5c0e9a41b7e4-12c0~4be10c3a resumes_at=14:30Z q=q1.9 opt=a1.5:"Wait for reset" a1.6:"Switch account" [external]: worker-2 hit a usage limit -> ah session show ses_01JD8Z4CR1F7A2B9C4D6E8GHJK
+AH 2026-11-04T11:06:10Z warning idle/no_report ses_01JD8Z4CS5K3M7P9Q2R4T6VWXY @worker-3 exec-a c=c1.L9d1:00000008f3b4.a3c:5c0e9a41b7f0-0bad~4be10c3a inbox=drafted@11:16Z: worker-3 ended its turn and a draft answer is ready -> ah session report ses_01JD8Z4CS5K3M7P9Q2R4T6VWXY
+AH 2026-11-04T11:06:30Z warning degraded/children_lost ses_01JD8Z4CQ7M2X9V5N3T6H8KBWE @worker-1 exec-a c=c1.L9d1:00000008f3b8.a3c:5c0e9a41b7f8-5eed~4be10c3a count=2: two background runs died -> ah session tree ses_01JD8Z4CQ7M2X9V5N3T6H8KBWE --observed
+AH 2026-11-04T11:07:00Z info session.continued ses_01JD8Z4CT2N6R8V4W1X3Y5Z7MN @worker-1 exec-a c=c1.L9d1:00000008f3be.a3c:5c0e9a41b801-9a9a~4be10c3a: worker-1 continues ses_01JD8Z4CQ7M2X9V5N3T6H8KBWE -> ah session show ses_01JD8Z4CT2N6R8V4W1X3Y5Z7MN
+AH 2026-11-04T11:07:30Z error executor/disk_low - - exec-a c=c1.L9d1:00000008f3c1.a3c:5c0e9a41b80a-4d4d~4be10c3a affects=3 ids=ses_01JD8Z4CQ7M2X9V5N3T6H8KBWE,ses_01JD8Z4CS5K3M7P9Q2R4T6VWXY +1: exec-a is low on disk -> ah executor show exec-a
+AH 2026-11-04T11:07:45Z info journal ses_01JD8A4CQ7M2X9V5N3T6H8KBWE @main - c=c1.L9d1:00000008f3c2.a3c:5c0e9a41b80d-2b2b~4be10c3a: campaign note: reviews landed -> read .ah/manager-journal/2026/11/2026-11-04T11-07-40Z-reviews-landed.org
+AH 2026-11-04T11:07:50Z info session.hidden ses_01JD8Z4CU9P3Q5S7T1V2W4X6YZ - - c=c1.L9d1:00000008f3c3.a3c:5c0e9a41b80f-1f1f~d07a2e91: no longer visible -> ah session list --actionable --launched-by @main
+AH fold 2026-11-04T11:03:24Z warning provider/usage_limit n=12 sessions=ses_01JD8Z4CQ7M2X9V5N3T6H8KBWE,ses_01JD8Z4CR1F7A2B9C4D6E8GHJK,ses_01JD8Z4CS5K3M7P9Q2R4T6VWXY +9 resumes_at=14:30Z c=c1.L9d1:00000008f3b1.a3c:7d21c0e44f08-90ab~4be10c3a -> ah session list --actionable --launched-by @main
+AH-CTL 2026-11-04T11:09:00Z source.degraded hub=main unreachable since 11:08:30Z; local sessions only
+AH-CTL 2026-11-04T11:09:50Z source.recovered hub=main reachable again
 AH-CTL 2026-11-04T11:10:00Z reconcile visibility changed since the cursor; discard the sessions you hold and rebuild from the set below
 AH 2026-11-04T11:10:00Z warning input/menu ses_01JD8Z4CQ7M2X9V5N3T6H8KBWE @worker-1 exec-a [snapshot] q=q1.11 opt=a1.8:"Yes" a1.9:"No" [external]: waiting on a menu with 2 options -> ah session show ses_01JD8Z4CQ7M2X9V5N3T6H8KBWE
-AH fold 2026-11-04T11:10:00Z warning provider/usage_limit n=7 sessions=ses_01JD8Z4CQ7M2X9V5N3T6H8KBWE,ses_01JD8Z4CR1F7A2B9C4D6E8GHJK +5 resumes_at=14:30Z [snapshot] -> ah session list --actionable --launched-by @main
+AH fold 2026-11-04T11:10:00Z warning provider/usage_limit n=7 sessions=ses_01JD8Z4CR1F7A2B9C4D6E8GHJK,ses_01JD8Z4CS5K3M7P9Q2R4T6VWXY +5 resumes_at=14:30Z [snapshot] -> ah session list --actionable --launched-by @main
 AH ended 2026-11-04T11:10:00Z done=3 killed=1 cleared=0 -> ah session list --status ended --launched-by @main
-AH-CTL 2026-11-04T11:10:01Z snapshot input=1 provider=7 actionable=8 c=c1.L9d1:00000008f3c4.a3c:5c0e9a41b813-6c6c6c6c~d07a2e91 -> ah session list --actionable --launched-by @main
-AH 2026-11-04T11:12:00Z warning input/menu ses_01JD8Z4CV3R7T9W2X4Y6Z8ABCD @worker-4 exec-b c=c1.L9d1:00000008f3d0.a3c:5c0e9a41b82a-3e3e3e3e~4be10c3a q=q1.3 opt=a1.1:"Yes" a1.2:"No" [entered] [external]: waiting on a menu with 2 options -> ah session show ses_01JD8Z4CV3R7T9W2X4Y6Z8ABCD
-AH-CTL 2026-11-04T11:20:00Z snapshot actionable=0 c=c1.L9d1:00000008f3c9.a3c:5c0e9a41b820-7b7b7b7b~d07a2e91 -> ah session list --actionable --launched-by @main
+AH-CTL 2026-11-04T11:10:01Z snapshot input=1 provider=7 actionable=8 c=c1.L9d1:00000008f3c4.a3c:5c0e9a41b813-6c6c~d07a2e91 -> ah session list --actionable --launched-by @main
+AH 2026-11-04T11:12:00Z warning input/menu ses_01JD8Z4CV3R7T9W2X4Y6Z8ABCD @worker-4 exec-b c=c1.L9d1:00000008f3d0.a3c:5c0e9a41b82a-3e3e~d07a2e91 q=q1.3 opt=a1.1:"Yes" a1.2:"No" [entered] [external]: waiting on a menu with 2 options -> ah session show ses_01JD8Z4CV3R7T9W2X4Y6Z8ABCD
+AH-CTL 2026-11-04T11:20:00Z snapshot actionable=0 c=c1.L9d1:00000008f3d8.a3c:5c0e9a41b83c-7b7b~d07a2e91 -> ah session list --actionable --launched-by @main
 ```
 
 (`[snapshot]` entries print before the `AH ended` and snapshot lines of the same
@@ -1921,12 +2046,15 @@ proposal (D3):
 - It records who marked it complete and when, ends the session's attention, takes the
   session out of the standard views and default snapshots at once instead of after
   the view-clearing delay, and emits an informational `session.marked_complete`.
-- It destroys nothing and is reversible: an in-place resume of a paused or dormant
-  session clears the mark. A **continuation** (`resume --agent`) is a new session and
-  leaves the mark on the original, which stays marked complete; the continuation has its own
-  attention. A complete, resume and end cycle restarts `view_clear_after` and
-  `resource_cleanup_after` from the new end (§ After a session ends). It tells the
-  reaper the session's work is finished and its
+- It destroys nothing, and the session can still be brought back, but **no verb in
+  this spec clears the mark** (author proposal, D3): a session can be marked only once it
+  has `ended`, an in-place resume applies to paused and dormant sessions only, and a
+  **continuation** (`resume --agent`) is a new session that leaves the mark on the
+  original, which stays marked complete, while the continuation has its own attention. The
+  continuation's own end restarts `view_clear_after` and `resource_cleanup_after` for the
+  continuation, from that end (§ After a session ends). Whether a mark can be undone is
+  open (D3(f)); nothing in the requirements asks for it, so no `--undo` flag is added. It
+  tells the reaper the session's work is finished and its
   resources may go, so the cleanup delay starts from the mark when that is
   earlier than the session's end plus the delay; the reaper
   ([Task-Resource-Management.md](Task-Resource-Management.md) § 4, which already
@@ -1960,7 +2088,8 @@ The delays are configuration (§ Configuration) and their defaults are open (D3)
   mirrors as `session.resumed`. The monitor reuses that name deliberately (an
   informational kind in the `attention` focus: the session is live again), keyed like
   every event by the origin's queue, epoch and id, with the deliverer in its detail.
-  It clears a complete mark and re-enters snapshots with the current attention.
+  It re-enters snapshots with the current attention (a session cannot be marked complete
+  before it has ended, so there is no mark to clear).
   Neither CLI/session.md nor Session-Lifecycle.md says whether a session in a terminal
   `ended` state is resumable in place (Dormant covers "after the agent exits"); this
   spec assumes an `ended` session with a recording is brought back by continuation,
@@ -2038,11 +2167,13 @@ shows the options as software-issued ids (§ Line format), for example
 session's **epoch**: a question id is `q<epoch>.<n>` and an option id `a<epoch>.<n>`
 (`q1.7`, `a1.2`), with `<n>` from a per-epoch counter that starts at 1 and is
 persisted in the daemon database with the session record. Because the epoch only
-increases (§ Events, Epoch) and is part of the id, a restart from scratch or a move
-to another executor starts ids in a different namespace and can never reissue an id an
-agent still holds, whatever the hub had learned of the old counter (a counter handed
-over through the hub could not promise that: the local feed shows a question before the
-hub has it, and an executor that dies in between leaves the hub behind). An id from an
+increases (§ Events, Epoch) and is part of the id, a hub registration (a move to another
+executor, or a re-registration) starts ids in a different namespace, and a restart while
+the hub is unreachable **continues the current epoch and the persisted counter**, so
+neither can reissue an id an agent still holds, whatever the hub had learned of the old
+counter (a counter handed over through the hub could not promise that: the local feed
+shows a question before the hub has it, and an executor that dies in between leaves the
+hub behind). An id from an
 older epoch is refused as `stale_question`, and `a1.2` names that option of that
 question and no other: **an id is itself the staleness check**, and a stale one cannot
 name a live option. A free-text field is offered as an option too, with the fixed
@@ -2262,10 +2393,16 @@ menu_settle    = "100ms" # quiet time on the PTY before the next menu key (at mo
 answer_text_max = 1000   # longest --text accepted, in characters
 answer_grace   = "10m"   # how long a closed question record is kept for idempotence
 delivery_stall = "5m"    # a monitor whose delivery position stands still this long stops pinning the note's minimum
-dedup_horizon  = "1h"    # a dedup key older than this is dropped; a later duplicate may repeat (recognizable by c=)
+dedup_horizon  = "1h"    # multi-hub readers only: a dedup key older than this is dropped; a later duplicate may repeat
+shown_max      = 10000   # sessions a monitor remembers having shown; past it the monitor reconciles
+instance_gc    = "10m"   # a monitor instance whose heartbeat is stale this long has its presence rows removed
 view_clear_after       = "24h"      # ended sessions leave the default views after this
-resource_cleanup_after = "7d"       # the reaper's delay after the end; owned by Task-Resource-Management
 ```
+
+`resource_cleanup_after` (default `7d`, an author proposal) is the reaper's delay after an
+end. It is named here only because this spec proposes the figure; it is read from the
+reaper's configuration ([Task-Resource-Management.md](Task-Resource-Management.md)), not
+from `[monitor]`.
 
 There is no retention setting (FMON-AREQ15). The answering-timeline knobs
 (`time-to-prepare-draft`, `time-to-answer`, `auto-draft`, `auto-answer`) belong to
@@ -2324,15 +2461,21 @@ note skipping at the minimum over live instances (channel spec); the kinds
 `session.continued` and `session.resumed` in the channel spec's kind list and in the
 Triggers table of [Manager-Agent.md](Manager-Agent.md) (the table itself is untouched
 by this draft); the hub's visibility-generation counters (bumped only when a visibility decision or a
-selection flips, appended to the feed as ordered `visibility.flip` markers, carried in
-the cursor as a hash that each feed computes under its own `gen` subkey and the reader's
-daemon folds under its own key), permuted and MAC-bound feed positions under
-HKDF-derived per-purpose subkeys, positions assigned in commit order and served up to a
-committed watermark, a tagged local feed position, per-reader surrogate keys and the
-local feed's serving of the own queue (`REST-Service/API.md` feed endpoints, and the
+selection flips, appended to the feed as ordered `visibility.flip` markers that carry a
+hashed counter per scope and go to old and new members, folded by the reader's daemon
+into the cursor's `<g>`), permuted feed positions with a 16-bit check value under one
+master key per feed with domain-separated labels, a `before` string beside every hub
+event's `pos`, positions assigned in commit order and served up to a committed
+watermark, a tagged local feed position, per-reader surrogate keys, the local feed's
+serving of the own queue and its own `visibility.flip` markers, and ingest dedup
+(`accepted_through` per queue) at the hub (`REST-Service/API.md` feed endpoints, and the
 daemon); the epoch held by the origin and floored by the hub, with the hub rejecting a
-registration whose epoch is not above the highest it has issued, and carried in question
-and option ids (no counter hand-over); recording a successor and re-pointing an alias
+registration whose epoch is not above the highest it has issued and any registration of
+an existing session id other than by the current registrant or an authenticated executor
+migration that fences the old one ([Session-Leadership-Migration.md](Session-Leadership-Migration.md)),
+and the epoch carried in question and option ids (no counter hand-over); a daemon
+channel for secondary daemons, since Auto-Daemonization item 6 gives it to the primary
+daemon only; recording a successor and re-pointing an alias
 bumping the generation of the scope of the sessions they move (Manager-Agent.md
 FM-AREQ24);
 copying `launched_by` to a continuation and recording
@@ -2347,8 +2490,9 @@ of [Agent-Question-Automation.md](Agent-Question-Automation.md) § Status & Know
 [Fleet-Observability.md](Fleet-Observability.md) (D16): `executor.unreachable` and
 `executor.recovered` derived from the executor presence state of FOBS-AREQ11 for an
 enrolled executor and from the "last heard" and reverse stream of FOBS-AREQ10 for a
-direct daemon, which needs those two requirements to name the transition source and the
-threshold (the threshold is theirs to set), and the event relay's state under
+direct daemon, which needs those two requirements to name the transition source, to define "last
+heard" per origin device rather than per session, and the threshold (the threshold is
+theirs to set), and the event relay's state under
 `event_relay` in `ah sessions show --json` (not `relay`, which FOBS uses for the live
 recorder). The renames that spec decides (`ah sessions`, `--hub`) are not made here,
 including the `--server <NAME|URL>` still written in [CLI/inbox.md](CLI/inbox.md),
@@ -2386,8 +2530,7 @@ exception and the incognito audience are evaluated on the reader chain (the sess
 the sessions it continues, its alias predecessors; 32 links, cycle-safe), and a
 session-bound reader is never in the audience as "the launching user"; the exception
 needs no rules and holds offline; queue, epoch and id are replaced by a per-reader
-surrogate key for a queue owner the reader cannot see, and watermarks are sent only
-for visible queues; `--local` cannot learn a visibility change and reports the
+surrogate key for a queue owner the reader cannot see; `--local` cannot learn a visibility change and reports the
 generation of its cache; every output path calls the decision (the closed list in
 § Session visibility); and the upward step of the reader chain from a continuation to
 the session it continues is taken only when the continuation's `resumed_by` is the
@@ -2429,7 +2572,7 @@ secrets as a label; the alternative is to show it to every observer)_.
 Approved by the operator and no longer open: completion is the request category
 `session.complete` for humans, bounded by the consent-boundary flag for agents whose
 default is launcher-chain only. Still open author proposals: (a) `complete` is a
-reversible mark on an `ended` session: attention ends, the session leaves the
+non-destructive mark on an `ended` session: attention ends, the session leaves the
 standard views at once, the reaper is told the work is finished, nothing is
 destroyed, `session.marked_complete` is emitted _(recommended)_; (b) also usable on a
 running session, which then stops it; (c) complete is a lifecycle feature specified
@@ -2450,7 +2593,7 @@ a live continuation must hold its original's working directory against the reape
 Task-Resource-Management.md has no per-session default and may prefer its own name),
 and recording retention left to the recording store, because no spec for AHR
 recording retention was found (assumption: one is needed, or the operator knows where
-it lives). A complete, resume and end cycle restarts both timers. Also open: the
+it lives). A continuation's own end restarts both timers for the continuation. Also open: (f) whether a mark can be undone (no verb clears it in this draft, because nothing requires it _(recommended)_; the alternative is `ah session complete --undo`); the
 `--all` and `--include-cleared` spellings, the flag spelling `allow_session_complete`
 and its CLI form, and whether `resume` of a cleaned-up session may rebuild from the
 recording alone; and (e) `--launched-by X` also selects what continuations of X launched,
@@ -2465,7 +2608,8 @@ operator's question; `--since <cursor>` is kept (operator-confirmed). Settled by
 operator: stateless coexisting monitors, and the actionable set printed at every
 attach. Open for confirmation: (b) presence means "at least one live monitor", with
 per-instance heartbeat **and** delivery rows and the note skipping at the minimum over
-live instances, a pending amendment of the channel spec; (c) `--snapshot` is kept
+live instances, a pending amendment of the channel spec, with stale rows removed after
+`instance_gc` (10 minutes) and a new row starting at the queue head, not at 0; (c) `--snapshot` is kept
 because it is that same output without streaming, the form for a scheduled wake that
 cannot hold a process, and could be dropped in favour of `--until-event` alone; (d)
 the `AH ended` count line on attach, and a no-cursor loss of endings older than the
@@ -2510,7 +2654,10 @@ for a record we closed with the same option and text digest; the epoch carried i
 the menu is success, `closed_by: us`); the clear-field step before a retry of a partly
 typed free-text field; the origin-held epoch (`max(own, hub highest + 1)`, the hub
 rejecting a registration not above its highest, a session changing executor only
-through a hub registration); and the dependency on an incremental driver and on enabling
+through a hub registration, a daemon never starting an epoch on its own while the hub is
+unreachable, only the current registrant or an authenticated executor migration being able to
+register an existing session id, a superseded registrant being told and stopping, and its
+old-epoch events being accepted without a time limit); and the dependency on an incremental driver and on enabling
 the existing pipe in production.
 
 **D8. Workspace feed as a focus.** (a) Keep session attention a separate feed with
@@ -2527,22 +2674,27 @@ finished worker, which for a 200-worker campaign is 200 lines before the automat
 answer). A line printed while events are held carries a cursor that does not pass the
 oldest held event, so a crash inside a fold window repeats at worst and never skips.
 
-**D10. Proposed numbers and vocabularies.** `source_timeout` 90 s, `disk_low`
-5 GiB, the 400-character line cap and its truncation order, the 40-character label
-cap, the 10 000-key dedup bound, the 100 ms settle, the attention precedence order and
-the reason vocabularies are the author's proposals. So is the cursor: positions of a
-hub feed are a keyed permutation of the hub's `seq` with a 32-bit MAC bound to the
-principal (the alternative is a plain `seq`, which leaks the hub's event rate to every
-reader; an encrypted token does not fit the length bound), the bound of the local feed
-plus three hubs and 107 characters (the local entry carries a feed tag), one master key per feed with HKDF subkeys for the position permutation, the position MAC,
-the generation hash and the surrogate keys (one generation of rotation for the first two;
-a rotation of the others costs one reconcile or a few recognizable repeats), positions
-assigned in commit order and served up to a committed watermark, the `dedup_horizon` of
-1 hour with the sizing of § Events (Dedup), the position permutation also covering
-`exec_seq`, and the visibility generation as per-scope counters bumped only on a flipped
-decision or selection, appended as ordered markers and carried as a 32-bit hash. The
-exit-status numbers (§ The command) are also author proposals, accepted by the
-operator as any sound choice.
+**D10. Proposed numbers and vocabularies.** `source_timeout` 90 s (only where no
+presence threshold exists, D16), `disk_low` 5 GiB, the 400-character line cap and its
+truncation order, the 40-character label cap, the 10 000-key bounds (the multi-hub key
+set and the shown-set), the 100 ms settle, `instance_gc` 10 minutes, the attention
+precedence order and the reason vocabularies are the author's proposals. So is the
+cursor: positions of a hub feed are a keyed permutation of the hub's `seq` with a
+**16-bit check value** (the alternative is a plain `seq`, which leaks the hub's event
+rate to every reader; an encrypted token does not fit the length bound; the check value
+is an integrity check against a cursor damaged in transit, not a security control, D18),
+the bound of the local feed plus three hubs and **95 characters** (the local entry
+carries a feed tag, a hub entry is 22 characters), **one master key per feed with
+domain-separated HMAC labels** for the position permutation, the check value, the
+hashed counters and the surrogate keys (one generation of rotation for the first two; a
+rotation of the master costs every monitor one reconcile and a few recognizable
+repeats, and the purposes cannot be rotated independently, D18), positions assigned in
+commit order and served up to a committed watermark, the `before` string beside every
+hub event's position, the `dedup_horizon` of 1 hour for the multi-hub key set, the
+position permutation also covering `exec_seq`, and the visibility generation as
+per-scope counters bumped only on a flipped decision or selection, appended as ordered
+markers carrying a hashed counter and carried as a 32-bit hash. The exit-status numbers
+(§ The command) are also author proposals, accepted by the operator as any sound choice.
 
 **D11. Idle presentation.** An ended turn shows as `idle` attention carrying the
 inbox item's stage (`waiting|drafted`), with an informational line when it is
@@ -2563,34 +2715,40 @@ route for sandboxed fleet scope. The draft lists both as pending amendments. The
 alternative is to specify them first as their own change.
 
 **D14. Restart and reconciliation.** The cursor carries a **visibility generation**
-that is the one the monitor has **applied**: a 32-bit hash that each feed computes
-under its own `gen` subkey over the sorted (scope, counter) pairs of the principal's
-scopes (per team, per user for personal sessions, per organization for rules), and that
-the reader's daemon folds under its own key together with the feed tags and the reader's
-session id (so a terminal's cursor and a session-bound monitor's never match). A counter
-is bumped only when a change **flips** what, or which sessions, at least one member of
-the scope has in view: a visibility decision flipping, or a successor record or alias
-re-point moving existing sessions into or out of a reader's expansion; gains as well as
-losses. Registrations and launcher or continuation records never bump (a new
-registration needs none, since events after the cursor are replayed under today's
-rules). Bumping on every launch was rejected: it makes every re-arm in a busy team print
-a `reconcile`, and it leaks the rate of launches the reader may not see. A flip reaches
-the reader as an ordered `visibility.flip` marker, and the `<g>` of a printed cursor is
-that of the generations whose consequence lines (`[entered]`, `session.hidden`) have all
-been printed, so a monitor killed between the flip and its lines resumes with the old
-generation and reconciles. A restart whose generation or feed set differs prints
-`reconcile`, the attach output, and continues from its snapshot cursor, naming no
-session _(recommended: it confirms nothing to a reader who lost access, and it delivers
-a session the reader gained)_; the alternative is for the hub to remember what each
-reader was shown, which is state of its own. The counters are conservative per scope (a
-flip elsewhere in a shared team costs one unnecessary snapshot) and keep state at
-O(teams + users); a hash can miss one reconcile with probability 2^-32 (the alternative
-is a longer MAC, which the cursor bound limits). A hub joining a running monitor is a
-feed added to the selection (snapshot lines, a cursor entry), and a fourth hub is named
-in `scope.narrowed` and not read. `--status` is evaluated at event time on a stream and
-at call time in a snapshot or `list`, as test 2 pins; after a reconcile the snapshot is
-call-time. The `AH ended` count line on attach and the loss of older endings without a
-cursor are D4(d).
+that is the one the monitor has **applied**: a 32-bit hash that the reader's daemon
+folds, under its own `cur` key, from the applied hashed counters `hc` of the principal's
+scopes (per team, per user for personal sessions, per organization for rules; each `hc`
+is minted by the feed under its `fmon/gen` label, so no raw counter leaves the feed),
+together with the feed tags and the reader's session id (so a terminal's cursor and a
+session-bound monitor's never match). A counter is bumped only when a change **flips**
+what, or which sessions, at least one member of the scope has in view: a visibility
+decision flipping, or a successor record or alias re-point moving existing sessions into
+or out of a reader's expansion; gains as well as losses. Registrations and launcher or
+continuation records never bump (a new registration needs none, since events after the
+cursor are replayed under today's rules). Bumping on every launch was rejected: it makes
+every re-arm in a busy team print a `reconcile`, and it leaks the rate of launches the
+reader may not see. A flip reaches the reader as an ordered `visibility.flip` marker
+sent to old and new members of the scope, its consequence lines (`[entered]`,
+`session.hidden`) are differences against the monitor's shown-set, and the `<g>` of a
+printed cursor is that of the markers whose consequence lines have all been printed, so
+a monitor killed between the flip and its lines resumes with the old generation and
+reconciles. The snapshot, its position and its generation are one atomic read. A restart
+whose generation or feed set differs prints `reconcile`, the attach output, and continues
+from its snapshot cursor, naming no session _(recommended: it confirms nothing to a
+reader who lost access, and it delivers a session the reader gained)_; the alternative is
+for the hub to remember what each reader was shown, which is state of its own. A
+`feed.gap` printed for the same attach replaces the `reconcile`. A hub unreachable at a
+`--since` attach is treated as a feed that joins later, with its cursor entry kept
+unchanged until it returns. The counters are conservative per scope (a flip elsewhere in
+a shared team costs one unnecessary snapshot) and keep state at O(teams + users); a hash
+can miss one reconcile with probability 2^-32 (the alternative is a longer hash, which
+the cursor bound limits). A hub joining a running monitor is a feed added to the
+selection (snapshot lines, a cursor entry), and a fourth hub is named in `scope.narrowed`
+and not read; a hub removed from the configuration leaves the selection with one
+`scope.narrowed` line. `--status` is evaluated at event time on a stream and at call time
+in a snapshot or `list`, as test 2 pins; after a reconcile the snapshot is call-time. The
+`AH ended` count line on attach and the loss of older endings without a cursor are
+D4(d).
 
 **D15. Line grammar.** The grammar and shapes of § Line format are proposals the
 golden test pins: `[snapshot]` in place of `c=` on attach-output entries and folds, the
@@ -2631,6 +2789,37 @@ against; (c) keep no hub log and replay only from each origin, which makes `--si
 depend on every executor being reachable. The operator should also say which spec owns
 the hub's session-history lifetime, since this spec cannot.
 
+**D18. Simplifications applied, and what each gives up.** Round 8 of the review asked
+whether the cursor and dedup machinery could shrink; three parts were removed or reduced
+because the spec's own architecture made them unnecessary. Each is an author proposal.
+(a) **The hub dedups at ingest** (`accepted_through` per `(queue, epoch)`, one integer per
+queue), and the reader-side prefixes, `settled_through` watermarks, filtered watermarks and
+per-queue state are gone. Architecture step 4 already gives each of the reader's own
+sessions exactly one source (the hub's copy of its own origin is excluded) and serves the
+own-queue part from the same local feed, so the overlap the reader-side machinery merged
+does not exist; what remains is a plain bounded, expiring **key set kept only while a
+monitor reads two or more hub feeds**, for a session routed to more than one hub. _Gives
+up:_ exact dedup beyond `dedup_horizon` or past 10 000 keys for a multi-hub reader (a rare
+repeat, recognizable by session, kind and `ts` but not by `c=`), and the tolerance of an
+out-of-order drain from one origin (the outbox drains each queue in order, and the hub
+would need a gap rule if an origin ever did not). _Recommended: apply._ (b) **The
+position check is 16 bits, not a 32-bit MAC.** The security properties come from the
+principal-keyed permutation and from replay being evaluated under current visibility, so
+the 32-bit MAC bound nothing the permutation did not; what the check still does is catch a
+cursor mangled in transit (agents carry cursors as text), which a plain position cannot.
+_Gives up:_ 16 bits of the "another principal's cursor is refused" guarantee (it holds
+with probability 1 − 2^-16) and 16 cursor characters (the bound is 95, not 107).
+_Recommended: apply;_ the alternative is no check at all, which makes a damaged cursor
+resume silently at the wrong place, or the 32-bit MAC, which costs 12 more characters
+for three hubs. (c) **One master key per feed with domain-separated HMAC labels** replaces
+four HKDF-derived subkeys: separation of purposes is the same (a value minted for one
+label is never valid for another). _Gives up:_ independent rotation of the purposes (one
+rotation changes the hashed counters and the surrogate keys together: one reconcile for
+every monitor, and a few recognizable repeats), which a single master could not deliver anyway. _Recommended: apply._ Not simplified, and why:
+the visibility generation, the flip markers, the shown-set and the fold-buffer rule
+each serve a requirement that fails without them (the table in § Events, Why this much
+machinery).
+
 ## Tests to add
 
 Integration tests with real processes, SQLite and PTYs. Each fake is justified in
@@ -2667,14 +2856,20 @@ object is faked.
    answer ends it at any stage; no timer other than the inbox's exists.
 6. **Relay under outage (property test):** two daemons and a hub, random kills and
    restores; every emitted key is delivered at least once and every repeat shares
-   its key; a late lower id is delivered, not dropped, including when higher ids
-   from the same origin already reached the hub and the reader (no hub-computed
-   watermark may pass an id still in an origin outbox); watermarks come only from the
-   origin; a daemon posting for a session it did not register is rejected; connections
+   its key; **hub ingest dedup:** an outbox resend after a lost acknowledgement is dropped
+   at or below `accepted_through` and appears once in the feed, and a drained outbox event
+   takes a later feed position and is delivered `late: true`, not dropped, including when
+   events of other queues already reached the hub and the reader (no watermark exists to
+   pass it); a daemon posting for a session it did not register is rejected; connections
    are only ever outbound to the hub. **Epoch handover:** a session moved to another
-   executor with unsent events in the old outbox: those events are accepted once,
-   and a late attention upsert from the old registrant never overwrites the new
-   level (`(epoch, version)`). **Cross-executor parent:** a child on one executor
+   executor with unsent events in the old outbox: those events are accepted once, with no
+   time limit however late the old executor returns, and a late attention upsert from the
+   old registrant never overwrites the new level (`(epoch, version)`). **Who may
+   register:** another executor's registration of an existing session id is rejected as
+   `session_exists` with no floor and no detail; the current registrant retried with the
+   floor succeeds; an authenticated executor migration fences the old registrant, which is
+   told `superseded` (at its next connection if unreachable at the move), accepts no new
+   events, drains its old-epoch outbox and never retries a registration. **Cross-executor parent:** a child on one executor
    and its launcher on another: the event is written to the child's journal under
    one key and the launcher's reader gets it once; the same-executor child's
    `session.finished` reaches the manager once across the own-queue and fleet parts.
@@ -2702,7 +2897,8 @@ object is faked.
 9. **Snapshot equals level** after random event sequences, against `ah session list
 --json`.
 10. **Executor faults:** SIGKILL a daemon → `executor.unreachable` within
-    `source_timeout`, sessions `unknown`; restart → `executor.recovered`, drained
+    the executor kind's presence threshold (a controllable fixture clock, as test 54),
+    sessions `unknown`; restart → `executor.recovered`, drained
     outbox; clean shutdown → no alarm; full test volume →
     `executor.problem/disk_low`.
 11. **Folding:** twelve sessions reach `provider/usage_limit` with the same reset
@@ -2732,7 +2928,7 @@ object is faked.
     `follow_up`; the `opt=-` form; the label `a1.9:Wipe everything` is quoted so the
     parser sees one option; an alias with newlines, ANSI escapes or an instruction-like sentence
     prints `?`; an `[external]` summary is marked; a 10 KB summary keeps ids and
-    `follow_up`; a cursor that does not match the `cursor` rule (a missing tag, a generation that is not 8 hex characters, a character outside `[A-Za-z0-9._:~-]`), or a question or option id that does not match `qid` or `oid`, drops the line; the
+    `follow_up`; a cursor that does not match the `cursor` rule (a missing tag, a check value that is not 4 hex characters, a generation that is not 8 hex characters, a character outside `[A-Za-z0-9._:~-]`), or a question or option id that does not match `qid` or `oid`, drops the line; the
     snapshot collapses to one line carrying the continue-from cursor; a repeat after
     a crash prints the same `c=`; a summary with non-ASCII text (including the `…`
     truncation mark) parses, while a summary containing a C0 or C1 control character is
@@ -2742,7 +2938,7 @@ object is faked.
     `scope.narrowed`, `source.degraded`, `source.recovered`, `feed.snapshot` begin and end,
     `attention.snapshot`, and the internal `visibility.flip` which is never printed)
     round-trips as a control object; a script (`abnf_test.pl` style, run in CI) extracts
-    the fenced example lines of § Line format and fails the build if any does not parse.
+    the fenced example lines of § Line format and fails the build if any does not parse. An `AH~` or `AH=` line without `of=` does not parse (the grammar, not a comment, requires it), a session id ending in a colon is dropped, and `source.degraded`, `source.recovered` and `scope.narrowed` carry `hub=<name>`.
 15. **Default format migration:** with no `--format` the output is line text and
     every in-repo parser (`monitor_bootstrap_harness`, `agent_monitor`) passes
     `--format json` and still decodes one object per line; the bootstrap command
@@ -2774,8 +2970,8 @@ object is faked.
     M gets W's `session.finished` with a per-reader surrogate `key` and no `queue`,
     `epoch` or `id`, so M's session id and event count are not exposed; the surrogate
     is stable across a repeat for that principal and different for another; the
-    hub forwards no watermark for M's queue to that reader, and the dedup still drops
-    a repeat; `AH ended` and `cleared=` count only visible sessions; the cursor's
+    protocol has no watermark, so M's queue is named nowhere on the way to that reader, and
+    a two-hub reader's key set drops a repeat of the event by the surrogate; `AH ended` and `cleared=` count only visible sessions; the cursor's
     generation moves for team members without naming a session; `session.hidden` is
     synthesized per reader and appears in no queue, journal or feed log.
 17. **Cross-executor action:** event on executor A, `show|logs|prompt|attach` from
@@ -2823,8 +3019,9 @@ object is faked.
     from default `ah session list`, snapshots and `--status ended`, and present with
     the inclusion flag; `complete` clears it at once and deletes nothing (the
     workspace, branch and recording are intact; the reaper is only told); `complete`
-    is reversed by an in-place `ah session resume` of a dormant session (which emits
-    `session.resumed` with a fresh key); resuming a cleared-out `done` session whose
+    needs an `ended` session and no verb clears the mark (an in-place `ah session resume`
+    of a dormant session emits `session.resumed` with a fresh key and has no mark to
+    clear); resuming a cleared-out `done` session whose
     resources were already cleaned up is a continuation (`resume --agent`): a new id,
     `session.continued`, delivered to a monitor that had settled the ending, and the
     continuation joins snapshots under the visibility rules (including the launcher
@@ -2861,11 +3058,14 @@ object is faked.
     dropped from the feed set reconciles too; replay never delivers an event the
     reader may not see under today's rules; a running monitor still emits one
     reason-free `session.hidden` for a session it showed; a cursor of another
-    principal is refused with `feed.gap`; two hub positions of one principal taken
-    at different times reveal no event rate (the permutation), a tampered MAC is
-    refused, a rotated key is accepted for one generation and refused after;
-    the longest cursor (local feed, three hubs, an 8-hex generation) is 107
-    characters and under 110, and with more than three hubs the default view reads the local feed and the first three
+    principal is refused with `feed.gap` (the check value differs; with probability
+    1 − 2^-16, asserted on fixed fixture keys); two hub positions of one principal taken
+    at different times reveal no event rate (the permutation); a damaged position or
+    check value is refused (every one-digit corruption of a sampled set of 4 096 cursors
+    is refused, allowing at most one that collides); a rotated key is accepted for one
+    generation and refused after; the longest cursor (local feed, three hubs, an 8-hex
+    generation) is 95 characters and under 100; two feeds whose tags collide are matched
+    in the stable feed order and told apart by the check value, and with more than three hubs the default view reads the local feed and the first three
     and says so with `scope.narrowed` (it neither fails nor guesses), also when a fourth
     appears while running; a generation that
     moves for a change not affecting the reader costs one reconcile and no loss.
@@ -2879,13 +3079,17 @@ object is faked.
     with principals times events). `<g>` is a hash: a principal that leaves team T
     (counter 5) and joins team U (counter 5) gets a different `<g>`, which a sum of
     counters would not give; two values of one principal reveal no count or distance;
-    the value moves when either of two hubs' counters moves.
+    the value moves when either of two hubs' counters moves. A `visibility.flip` marker
+    carries a scope tag and a hashed counter, and no raw counter appears on the wire or in
+    the daemon.
     26b. **Local feed identity:** a cursor taken on executor A and used on executor B,
     and a cursor taken before the daemon database was wiped and recreated, carry another
     local tag and yield `feed.gap` and a snapshot, instead of being read as positions of
     this feed (in particular when the foreign position lies beyond the new index, which
     would otherwise wait for events that never come); the local position is 12 hex
-    characters.
+    characters. A daemon that lost its database also lost its `cur` key: the attach
+    prints `feed.gap` and the attach output and **no** `reconcile` (the gap already
+    rebuilds the model); `reconcile` appears only when `<g>` differs and no gap was printed.
     26c. **A flip not yet applied (finding of the review of 2026-11-05):** reader R is
     granted a session X that is already in `input`; the hub appends the
     `visibility.flip` marker; the monitor is killed **after** the marker reached it and
@@ -2953,8 +3157,8 @@ object is faked.
     `resumed_by` set to the caller; the manager's `--launched-by` stream receives
     `session.continued` and the continuation's attention; incognito is inherited and
     the starting resource set is the original's; the original stays ended and stays
-    marked complete; an in-place resume of a dormant session emits `session.resumed` and
-    clears a complete mark; the view-clearing and cleanup delays restart from the new
+    marked complete; an in-place resume of a dormant session emits `session.resumed` (no
+    verb clears a complete mark, and the original stays marked after a continuation); the view-clearing and cleanup delays restart from the new
     end; the reaper does not clean up a workspace a live continuation uses.
 31. **Presence and delivery:** two own monitors, one started with `--since now` and
     its stdout discarded: the note does not skip events the other monitor has not
@@ -3003,7 +3207,8 @@ object is faked.
     naming the recorded answer. The daemon is killed after the `sending` mark is
     written and before the first key: on restart a retry never resends (the question
     still open is `interrupted` with the current record; the question gone closes as
-    `closed_by: unknown` and the retry is refused). A session moved to another
+    `closed_by: unknown` and the retry is refused). A restart with the hub unreachable continues the epoch and the persisted counter
+    (no id is reissued); a session moved to another
     executor starts a new epoch and its ids carry it (`a2.1`), so none equals an id the
     old epoch issued even when the hub never learned the old counter (the old executor
     is killed right after printing `a1.3`), and an old epoch's `a1.3` is
@@ -3054,15 +3259,17 @@ object is faked.
     gains an entry; a fourth hub yields `scope.narrowed` and is not read. **More than three hubs at
     attach:** a user connected to five hubs gets the local feed and the first three (the
     default hub first, then by name), one `scope.narrowed` line naming the other two, a
-    cursor of at most 107 characters, and exit status 0 (no failed attach); `--hub <NAME>`
+    cursor of at most 95 characters, and exit status 0 (no failed attach); `--hub <NAME>`
     reads exactly that hub, including a hub outside the first three.
 44. **No multiplexer (FMON-AREQ7):** the detectors and the monitor run with `tmux` and
     `screen` replaced on `PATH` by a shim that fails the test when executed; nothing
     invokes it, and the recognizers read the recorded PTY stream.
 45. **One vocabulary (FMON-AREQ9):** the help text and output of `ah agent monitor` and
     the help text of the selector flags on `ah session list` and `ah inbox list|watch`
-    use _executor_ and _hub_, take `--hub <NAME>` and contain no `--server` and no
-    _host_ outside quoted physical-machine prose; the `host` field that `ah inbox list`
+    use _executor_ and _hub_, take `--hub <NAME>` (the spelling of FOBS-AREQ16: until it
+    lands the test asserts instead that the three commands spell the option alike, as
+    `--server`, and `CLI/inbox.md` states the pending rename) and contain no _host_
+    outside quoted physical-machine prose; the `host` field that `ah inbox list`
     already prints ([CLI/inbox.md](CLI/inbox.md): the machine's hostname, such as
     `nixos-ci-bare-002`) is existing output, not a term of this spec, and is not asserted
     absent; the selector flags parse and select identically in the three commands;
@@ -3095,11 +3302,14 @@ object is faked.
 49. **`--launched-by` follows continuations downward:** after M is continued as M′ and
     M′ launches W3, `--launched-by M` selects W1, W2 and W3, `--launched-by M′` selects
     W3 and (through the chain) W1 and W2; the walk stops at 32 links.
-50. **Dedup state expires:** a monitor running longer than `dedup_horizon` with steady
-    traffic never reaches the 10 000-key bound (keys older than the horizon and the
-    prefixes of cleared or hidden sessions are evicted, so no spurious `feed.gap` and
-    snapshot); a duplicate arriving after the horizon may print again and is
-    recognizable by its `c=`; within the horizon a duplicate is dropped.
+50. **Multi-hub key set expires:** a monitor that reads two hubs and runs longer than
+    `dedup_horizon` with steady traffic never reaches the 10 000-key bound (keys older
+    than the horizon and the keys of cleared or hidden sessions are evicted, so no
+    spurious `feed.gap` and snapshot); a duplicate of an event that arrives through the
+    second hub within the horizon is dropped; one arriving after the horizon may print
+    again and has the same session, kind and `ts` as the first print; a monitor that
+    reads one hub plus the local feed holds no key set at all (nothing is allocated for
+    it).
 51. **`session.hidden` under every focus, `AH ended` scope:** with `--focus journal` a
     session that stops being visible still yields its reason-free `session.hidden`
     line; the `AH ended` count covers only the endings of the sessions in the reader's
@@ -3123,35 +3333,81 @@ object is faked.
     which has no `offline` state for it); the `event_relay` key, not `relay`, carries the
     event outbox state in `ah sessions show --json`.
 
-55. **Key hierarchy:** a position MAC minted under `mac` is not accepted as a surrogate
-    key or as a generation hash, and a surrogate is not accepted as a position MAC
-    (domain separation by subkey); after a master-key rotation the previous generation's
-    positions still verify once and then yield `feed.gap` and a snapshot; rotating the
-    `gen` subkey or the daemon's `cur` key makes every monitor reconcile exactly once
-    with `AH-CTL reconcile` and no loss; rotating `sur` repeats a few events whose `c=`
-    shows the repeat and loses none; a daemon whose `cur` key was lost reconciles.
+55. **Key labels:** a check value minted under `fmon/chk` is not accepted as a
+    surrogate key or as a hashed counter, and a surrogate is not accepted as a check
+    value (domain separation by label under the one master key: swapping the label in
+    the verifier makes each fail); after a master-key rotation the previous generation's
+    positions and check values still verify once and then yield `feed.gap` and a snapshot;
+    the same rotation changes the hashed counters and the surrogate keys, so every monitor
+    reconciles exactly once with `AH-CTL reconcile` and no loss, and a few events repeat
+    (their surrogates changed) with none lost; rotating the reader daemon's `cur` key
+    reconciles every monitor once; a daemon whose `cur` key was lost prints `feed.gap`
+    and the attach output and no `reconcile`.
+
 56. **Hub receives every event (FMON-AREQ11):** with a recording hub, every event and
     attention upsert a daemon admits, including `info` kinds and `trust: external`
     summaries, reaches the hub (nothing is withheld by the executor), and the hub's
     visibility decision, not the executor, narrows what a reader gets.
 57. **`--hub <NAME>`:** `ah agent monitor --hub b` reads only hub b's feed with a
     cursor of one hub entry; an unknown name exits 1 naming the choices; the same
-    option parses identically in `ah session list` and `ah inbox list|watch`.
-58. **Epoch authority:** a registrant restarted with the hub unreachable takes
-    `own epoch + 1` from its database and issues ids in that namespace; a registration
-    whose epoch is not above the hub's highest is rejected with the floor and succeeds
-    on retry; a session changes executor only through a hub registration; no sequence
-    of crashes reissues a question or option id an agent holds.
-59. **Dedup sizing:** two hundred workers finishing together with twenty out-of-order
-    events each stay under the 10 000-key bound (no `feed.gap`), and a synthetic load of
-    more than 10 000 unprefixed keys inside the horizon yields one announced `feed.gap`
-    and a snapshot and loses no actionable state.
+    option parses identically in `ah session list` and `ah inbox list|watch` (gated on
+    FOBS-AREQ16 like test 45: before it lands the test runs with `--server`).
+58. **Epoch authority:** a registrant restarted with the hub unreachable **continues its
+    epoch** and its persisted counters and issues ids in that namespace (no `own epoch + 1`
+    is taken offline); a registration whose epoch is not above the hub's highest is
+    rejected with the floor and succeeds on retry by the current registrant; a session
+    changes executor only through an authenticated executor migration, which is a hub
+    registration; the hub never gives a new registrant a number an offline restart could
+    already have used; no sequence of crashes, offline restarts and moves reissues an
+    event key or a question or option id an agent holds (a state-machine test over those
+    operations asserts every issued id is unique over the session's lifetime). Another
+    executor's registration of the id is `session_exists` (test 6).
+59. **Dedup sizing:** two hundred workers finishing together with twenty events each,
+    read through two hubs, stay under the 10 000-key bound (no `feed.gap`); a synthetic
+    load of more than 10 000 distinct keys inside the horizon on a two-hub reader yields
+    one announced `feed.gap` and a snapshot and loses no actionable state; the same load on
+    a one-hub reader produces no gap, because it keeps no key set.
 60. **Free-text retry:** a `--text` answer that stops with the field half typed and
     is retried clears the field first and ends with the text exactly once; an adapter that
     cannot clear its field refuses the retry as `not_landed` with `keys_sent`.
 61. **Executor event sequence:** a reader who sees one session on an executor cannot
-    infer the executor's event count: `exec_seq` appears in no line, and two positions
-    taken at different times differ by no recoverable amount.
+    infer the executor's event count: `exec_seq` appears in no line; over 1 000 pairs of
+    positions of consecutive events taken at different times, the fraction that increase
+    is between 40% and 60% and no pair differs by exactly one position (the permutation
+    leaves no monotone or adjacent trace).
+
+62. **Markers reach old and new members; the shown-set makes them idempotent:** a
+    reader removed from a team while its monitor runs receives the `visibility.flip`
+    marker and prints `session.hidden` for each session of that team it had been shown
+    and none for a session it was never shown; a reader added to the team gets
+    `[entered]` lines for the team's actionable sessions; the same marker delivered twice
+    (a reconnect, or two monitors on one daemon) prints nothing the second time; the
+    shown-set is bounded at `shown_max`, past which the monitor reconciles.
+63. **Atomic snapshot:** with a writer committing flips continuously (a controllable
+    interleaving fixture) while a monitor attaches, the snapshot's sessions, its position
+    and its generation always agree: no session appears both in the snapshot and as an
+    `[entered]` line after its cursor, none is missing from both, and a flip committed
+    after the read is a marker after the cursor.
+64. **Held events are purged when a session is hidden:** four foldable events of
+    session X sit in the fold buffer when a flip hides X; the monitor prints
+    `session.hidden` for X, the later flush neither names X nor counts it in `n=` or
+    `+K`, and the next cursor's held bound is recomputed over what remains.
+65. **A hub unreachable at attach, or removed:** a `--since` attach with one of two
+    hubs unreachable prints `source.degraded hub=<name>` once, attaches the other feed
+    (with a `reconcile` over it when its generation differs), carries the unreachable
+    hub's entry unchanged in every cursor it prints, and on the hub's return verifies it:
+    a good entry resumes with `[entered]` lines, a bad one is a `feed.gap` for that feed
+    alone; removing a hub from the configuration while the monitor runs prints one
+    `scope.narrowed hub=<name>` and drops its entry from later cursors.
+66. **Presence rows:** an `--until-event` re-arm loop leaves no stale rows (each exit
+    withdraws its two rows); the rows of a killed instance are removed after
+    `instance_gc`; a new instance without a cursor starts its `monitor-delivered` row at
+    the queue head, so it does not pin the note's minimum at 0 and the note does not
+    redeliver the queue, while `--since start` starts it at 0.
+67. **Secondary daemon:** a session on a secondary daemon (custom ACP socket) is visible
+    through `--local` on its own executor and is not relayed through the hub's daemon
+    channel; `prompt --answer` for it through the hub is refused with a message that names
+    the limitation.
 
 ## Implementation gap
 
