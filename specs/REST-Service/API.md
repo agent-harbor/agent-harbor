@@ -1756,7 +1756,8 @@ and `project_id` query filters.
         "title": "Rework the vault unsealing",
         "host": "nixos-ci-bare-002",
         "agent": "Claude",
-        "status": "running"
+        "status": "running",
+        "label": "Rework the vault unsealing (nixos-ci-bare-002)"
       },
       "priority": "normal",
       "effectivePriority": "high",
@@ -1779,6 +1780,12 @@ and `project_id` query filters.
 - `kind` is `blocked_question`, `ended_turn`, `permission_gate`,
   `login_request` or `async_feedback`. A blocked question carries its text as
   `question`.
+- `session.label` is how every client names the session: its `title` (the
+  description, else the first line of the prompt, never a placeholder such as
+  "Unknown task") with the `host`, or, when the server knows no title, the
+  agent, the host and the first segment of the id
+  (`Claude Code on gpu-server-001 · 420a67fa`). How long the item has waited
+  is its `explanation`.
 - `id` is the session and the start of its wait: it stays the same while the
   item waits and differs for the session's next wait.
 - `boost` is present only while the item is boosted. `reasons` lists every

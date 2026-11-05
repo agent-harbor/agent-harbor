@@ -227,15 +227,13 @@ export function InboxProvider(props: { children: JSX.Element }) {
     setNavigated(item.session.id);
     changed();
     const path = inboxItemPath(item);
-    if (location.pathname.startsWith('/tasks/')) {
-      // From one task page to another the page is loaded afresh: reused
-      // across two unrelated sessions, the task-details page kept the first
-      // one's resources through the router's transition and never showed the
-      // second. The place in the inbox survives the load.
-      savePlace(navigator, item.session.id);
-      window.location.assign(path);
-      return;
-    }
+    // Always a router navigation (TDP-AREQ14): the task-details page is keyed
+    // on its route id, so it builds a fresh page for the next session without
+    // reloading the document, and the app-level state (the sessions sidebar's
+    // list, this navigator) survives. A reload here restarted the sidebar from
+    // empty on every press and aborted its list read. The place is still saved
+    // so a page load (a refresh, a pasted link) can restore it.
+    savePlace(navigator, item.session.id);
     navigate(path);
   };
 

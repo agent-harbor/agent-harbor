@@ -90,6 +90,144 @@ WIN=$(tmux list-windows -a -F '#S:#I:#W' | awk -F: -v t="ah-task-${TASK_ID}" '$3
 
 Combine the creation script above with the TUI control index to either focus an existing `ah-task-<id>` window or create it and then run `ah tui --follow <id>`.
 
+## The AH View Button
+
+> **Status:** operator request R6 of 2026-11-05, ☐ not yet met.
+> Milestones: [`2026-11-05-tmux-AH-View-Button.milestones.org`](../../milestones/2026-11-05-tmux-AH-View-Button.milestones.org).
+
+A tmux pane that runs an Agent Harbor session (an `ai --ah-lite <agent>` pane)
+shows an **AH view** button in the tmux status bar, with the key binding
+`prefix A`. It splits the window and runs `ah session view <id>` for that pane's
+session beside the pane, and a second press closes the split. The button
+itself is fleet tooling outside this repository: `bin/tmux-ah-split` and
+`stow/tmux/ah-buttons.conf` in the dotfiles repository. The viewer it runs,
+the daemon's REST endpoints and the recorder are in this repository. The
+requirements below hold for the pair.
+
+The operator, verbatim: "I've tried the "AH View" buttons in few sessions and
+it started with quite a bit of delay, but produced a wildly different output
+than its corresponding native TUI. As far as I can tell, it doesn't show data
+from the same session."
+
+Measured on nixos-ci-bare-002 the same day:
+
+- **Delay.** `ah session view` waits for
+  `GET /api/v1/sessions/<id>/recording/moments` before it opens the terminal
+  stream. That request took 3.3 to 4.1 s for a long session (a 4.4 MB
+  recording) and returned an empty list. The view stayed blank meanwhile.
+- **Different output.** The terminal stream rendered the right session
+  garbled: word fragments at the left edge and stray letters at the right.
+  That held even at the session's own size, 197×42. An idle session showed
+  nothing. The button also pressed F4, which switched to the Agent Activity
+  view, and that view was empty for these sessions.
+- **The session itself.** Every stamped pane on three fleet hosts named its
+  own session. The button could still open another session in three cases:
+  - a pane whose session could not be found yet took the id set on its window;
+  - a pane carried an id that something other than the button had stamped,
+    which a restart or resume in the pane leaves stale;
+  - before the stamping work (dotfiles `0c2abbc`), most panes carried no id.
+
+### TMUX-AREQ1: The view opens the session the pane runs, or refuses
+
+☐ Planned.
+
+The AH view of a pane opens the Agent Harbor session that runs in that pane's
+process tree now, and no other. When it cannot tell which session that is, it
+opens nothing and says why. It never falls back to the newest session in the
+directory or on the host, or to an id set on the window or tmux session.
+
+- _Rationale:_ the operator could not tell whether the view showed the pane's
+  session. A view of another session is worse than none: it is acted on.
+- _Design:_ the session id of a pane is resolved from the pane's processes,
+  in this order:
+  1. the `AH_SESSION_ID` in the environment of the agent that `ai` recorded on
+     the pane (`@ai_live_pid`), if that process still runs under the pane and
+     the id differs from the one the pane itself inherited;
+  2. else the shallowest `ah` process under the pane: the session whose
+     recorder socket it listens on (`run/background/<id>.sock`), else the id
+     in its agent's environment.
+
+  The result is stamped on the pane as pane-level options: `@ah_session_id`,
+  plus `@ah_session_pid` as `pid:start-time` of that process. The stamp holds
+  only while that process still runs under the pane, so a restart, a resume
+  or pid reuse invalidates it. An id put on the pane by anything else stands
+  only while no session runs in the pane, as in a pane that attaches a hub
+  session (`@ah_attach_session`). For an `ai --ah-lite` pane (pane-level
+  `@ai_ah_lite`), ids set on the window or tmux session are ignored. The
+  button refuses with "cannot tell which Agent Harbor session runs in pane
+  %N" when no id is resolved. Two sessions in one directory are told apart
+  because each pane has its own process tree. The split shows the session id
+  and the pane id it was opened for, so the operator can check them.
+
+- _Observed:_ an end-to-end test on a private tmux socket (never the default
+  server) runs real `ai --ah-lite` panes with a fake agent and checks:
+  - two sessions started in one directory are each stamped with their own
+    id, and each pane's view runs `ah session view` with its own id;
+  - after the pane's session changes (a stale id left on the pane, or the
+    `ah` restarted), the view opens the session that runs now;
+  - an ah-lite pane with no `ah` under it yet, in a window carrying another
+    session's id, opens no view and shows the refusal.
+
+### TMUX-AREQ2: The view starts at once
+
+☐ Planned.
+
+The split shows its first paint within 0.5 s of the click, naming the session
+and the pane. On the local daemon, the viewer shows the session's current
+terminal content within 1 s of the click, however long the recording is.
+
+- _Rationale:_ "it started with quite a bit of delay". A blank split for
+  seconds reads as broken, and the operator clicks again.
+- _Design:_
+  - The split's command prints a placeholder before it starts `ah`:
+    `[AH view]`, the session id, the pane and the server.
+  - The viewer opens the terminal stream first and paints from it. The
+    recording moments (the timeline marks) are fetched alongside or after
+    the stream and never gate the first paint.
+  - The moments endpoint does not scan the whole recording to answer. It
+    serves an index kept as the recording is written, or reads it lazily,
+    so its cost does not grow with the recording's size.
+- _Observed:_
+  - The e2e test on a private tmux socket measures click to placeholder
+    with a viewer that starts slowly. It must be under 0.5 s; 241 ms was
+    measured.
+  - A viewer test checks that the terminal stream is requested before the
+    moments response arrives: a stub server holds that response for 5 s
+    while the first frame paints.
+  - A daemon test times the moments request on a recording of at least
+    4 MB against a fixed bound.
+
+### TMUX-AREQ3: The view shows what the pane shows
+
+☐ Planned.
+
+When the view opens, it shows the session's current screen, the same text the
+agent's own pane shows, then follows it live. This holds for an idle session
+too. It does not replay output from an arbitrary point in the recording, and
+it does not start in a different view (Agent Activity) unless asked.
+
+- _Rationale:_ "a wildly different output than its corresponding native TUI".
+  A view that differs from the pane beside it cannot be trusted, even when it
+  is the right session.
+- _Design:_
+  - The daemon's terminal stream (`/sessions/<id>/terminal`) begins with a
+    snapshot of the recorder's current screen at the session's size. That
+    snapshot includes the cursor, the attributes, the scroll region and the
+    alternate screen. The live bytes follow from exactly the point where the
+    snapshot was taken.
+  - When the viewer is a different size, it renders the snapshot in the
+    session's grid, cropped or padded. It does not reflow it.
+  - The button opens the native view. The Agent Activity view stays one
+    `F4` away, and the button no longer presses F4 itself.
+- _Observed:_ an e2e test on a private tmux socket:
+  - it runs a fake agent that draws a known full-screen frame with absolute
+    and relative cursor moves, then sits idle;
+  - it opens the view after the recording holds more than one screen of
+    earlier output;
+  - it compares the view's visible text with the agent pane's
+    `capture-pane`, cell for cell over the session's grid;
+  - it repeats the check after the agent draws a new frame.
+
 ## References
 
 1. tmux(1) manual — panes/windows, `split-window`, `-c <start-directory>`: [man7 tmux(1)][1]

@@ -554,25 +554,36 @@ async fn ranked_inbox(
     })
 }
 
+/// An item's title: the session's description, else its prompt's title,
+/// unless the prompt is withheld. A placeholder in either place (the
+/// "Unknown task" a session without a task row reads back) is no title, so
+/// the clients label the item by agent, host and short id instead
+/// ([`InboxSessionSummary::label`]).
+fn inbox_title(description: Option<&str>, prompt: &str, withheld: bool) -> Option<String> {
+    let real = |text: &&str| !crate::handlers::sessions::placeholder_session_prompt(text.trim());
+    description.filter(real).map(str::to_string).or_else(|| {
+        (!withheld && real(&prompt))
+            .then(|| ah_domain_types::agent::session_prompt_title(prompt))
+            .flatten()
+    })
+}
+
 fn summary(session: &Session) -> InboxSessionSummary {
     let withheld = session.withholds(ah_rest_api_contract::SESSION_WITHHELD_PROMPT);
-    let title =
-        session
-            .description
-            .clone()
-            .filter(|title| !title.trim().is_empty())
-            .or_else(|| {
-                (!withheld)
-                    .then(|| ah_domain_types::agent::session_prompt_title(&session.task.prompt))
-                    .flatten()
-            });
-    InboxSessionSummary {
+    let mut summary = InboxSessionSummary {
         id: session.id.clone(),
-        title,
+        title: inbox_title(
+            session.description.as_deref(),
+            &session.task.prompt,
+            withheld,
+        ),
         host: session.workspace.host.clone().filter(|host| !host.is_empty()),
         agent: session.agent.agent.software,
         status: session.status.clone(),
-    }
+        label: String::new(),
+    };
+    summary.label = summary.label();
+    summary
 }
 
 fn wire_kind(kind: ah_inbox::InboxItemKind) -> InboxItemKind {

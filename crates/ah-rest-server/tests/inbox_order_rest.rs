@@ -285,6 +285,10 @@ async fn e2e_rest_inbox_orders_sessions() {
     }
 
     let warm_item = item(&inbox, &warm);
+    // The server names the session for every client: a local session with a
+    // prompt is labelled by its title.
+    assert!(warm_item["session"]["title"].is_string(), "{warm_item}");
+    assert_eq!(warm_item["session"]["label"], warm_item["session"]["title"]);
     assert_eq!(warm_item["kind"], "ended_turn");
     assert_eq!(warm_item["priority"], "normal");
     assert_eq!(warm_item["effectivePriority"], "high");
