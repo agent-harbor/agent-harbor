@@ -6,7 +6,7 @@
 import { createMemo, createSignal, onCleanup, onMount } from 'solid-js';
 
 import type { Session, SessionEvent } from '../../../lib/api.js';
-import { subscribeToSession } from '../../../lib/sse-manager.js';
+import { useSessionCardServices } from '../../../contexts/SessionCardServicesContext';
 import { dashboardLiveSlots } from '~/lib/live-slots';
 import {
   type LiveActivityState,
@@ -17,6 +17,8 @@ import {
 } from '../../../state/types/index.js';
 
 export const useSessionLiveActivity = (session: () => Session) => {
+  // The page's event subscription (its services), or the app's.
+  const { subscribe: subscribeToSession } = useSessionCardServices();
   const [liveActivityState, setLiveActivityState] = createSignal<LiveActivityState>(
     initialActivityFromRecentEvents(session().recent_events as any),
   );
