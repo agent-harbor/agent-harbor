@@ -18,6 +18,7 @@
 //! | credentials only inside the broker; auth injected at egress | [`egress`], [`vault`] | the credential has one reader, and it counts |
 //! | separate UID/label; no `ptrace`, no `/proc`, no admin socket | [`isolation`] | a witness with no other constructor |
 //! | the broker API is not a general proxy | [`destination`], [`redirect`] | a closed endpoint set + a validated-destination token |
+//! | SaaS connector secrets are released only to their own hosts | [`destination`], [`relay`] | a per-connector exact-host policy, SNI and `Host` both checked, placeholders substituted in the broker (Department SaaS Connectors M2) |
 //! | no debug endpoints; no crash dumps | [`admin`], [`isolation`] | a `cfg(test)`-only module in a featureless crate, and two `prctl`s |
 //!
 //! [`escape`] is the fifth: the enumerated **stages** at which a credential could
@@ -48,8 +49,9 @@ pub mod vault;
 
 pub use admin::{BrokerOperation, DEBUG_OPERATION_NAMES};
 pub use destination::{
-    AuthScheme, BrokeredMethod, BrokeredRequest, DestinationRefusal, ProviderEndpoint,
-    ValidatedDestination, validate_destination,
+    AuthScheme, BrokeredMethod, BrokeredRequest, ConnectorDestination, ConnectorEgressPolicy,
+    ConnectorPolicyError, ConnectorRefusal, DestinationRefusal, ObservedEgress, ProviderEndpoint,
+    ValidatedDestination, validate_connector_destination, validate_destination,
 };
 pub use egress::{AuthorizedRequest, authorize, dispatch};
 pub use escape::{DEFAULT_SENTINEL, EscapeMechanism, EscapeStage, contains_sentinel};
@@ -58,8 +60,11 @@ pub use isolation::{
 };
 pub use redirect::{MAX_REDIRECT_HOPS, RedirectHop, follow_redirects};
 pub use relay::{
-    BROKER_ADMIN_SOCKET_FILE, BROKER_ENDPOINT_FILE, BROKER_PID_FILE, RELAY_HEADER_PREFIX,
-    RELAY_OPERATION_HEADER, RELAY_TARGET_HOST_HEADER, RelayRefusal, brokered_request_from_relay,
+    BROKER_ADMIN_SOCKET_FILE, BROKER_ENDPOINT_FILE, BROKER_PID_FILE, BROKER_REF_PREFIX,
+    BindingError, BrokerRef, ClientAuthStyle, ConnectorRelay, EgressRequest, OAuthTokenService,
+    OAuthTokenSet, PersistError, PersistRequest, RELAY_HEADER_PREFIX, RELAY_OPERATION_HEADER,
+    RELAY_TARGET_HOST_HEADER, RefreshRequest, RefreshedTokens, RelayRefusal, SubstitutedRequest,
+    SubstitutionRefusal, TokenRefreshError, brokered_request_from_relay,
 };
 pub use vault::{BrokerCredential, CredentialVault, REDACTED};
 

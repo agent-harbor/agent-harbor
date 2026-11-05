@@ -36,6 +36,10 @@
 //! * [`CancelSignal`] — upstream cancellation and downstream disconnect
 //!   propagated through every in-flight item transaction (M2c), with the
 //!   `item/cancel` notification [`CorrectionPlugin::cancel`].
+//! * [`shield`] — the department shield pattern registry (`iban`, `routing_number`,
+//!   `tax_id_ein_ssn`, `stripe_live_key`, `crm_contact_pii`,
+//!   `contract_signatory_pii`) and its reversible, trust-class-gated tokenizer
+//!   (Department SaaS Connectors M2).
 //!
 //! The crate is a leaf library with no I/O and no clock; the proxy constructs
 //! an assembler only for a session that opted into a non-`off` Active Proxy
@@ -54,6 +58,7 @@ mod pipeline;
 mod plain_json;
 mod release;
 mod rewriter;
+pub mod shield;
 mod sse;
 #[cfg(test)]
 mod test_log;
