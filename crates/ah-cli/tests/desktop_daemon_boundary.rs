@@ -129,6 +129,8 @@ impl HostedDaemon {
                 acp_sock: None,
                 task_manager_sock: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .expect("write the daemon PID file");

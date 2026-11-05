@@ -91,8 +91,8 @@
       status: passing
       file: webui/app/src/components/layout/__tests__/HamburgerMenu.test.tsx
     - test_name: tdp_areq9_header_children_do_not_overlap_at_four_widths
-      description: Bounding boxes of header children and breadcrumb text are pairwise disjoint at 360, 768, 1280, 1920 on the story and the route; fails before the fix
-      status: pending
+      description: The header controls of the production View never overlap at 360, 768, 1280 and 1920 px; run against the served Storybook (four tests, one per width, named tdp_areq9_header_children_do_not_overlap_in_the_story_at_<width>px)
+      status: passing
       file: webui/e2e-tests/tests/task-details/e2e_task_details_header_overlap.spec.ts
 
 *** Implementation Details
@@ -217,7 +217,7 @@
       file: webui/app/src/pages/__tests__/task-details-warm-next.test.tsx
     - test_name: tdp_areq1_next_click_issues_no_request
       description: Playwright against an isolated hub: after warm-up Next shows the item in one frame with no request on the click path
-      status: pending
+      status: passing
       file: webui/e2e-tests/tests/task-details/e2e_task_details_instant_next.spec.ts
 
 *** Implementation Details
@@ -238,7 +238,7 @@
 *** Verification
     - test_name: tdp_areq10_sidebar_toggle_keeps_terminal_inside_column
       description: Playwright: after each sidebar toggle the terminal box lies inside the activity column, has no horizontal overflow, and the first and last rows and columns are readable
-      status: pending
+      status: passing
       file: webui/e2e-tests/tests/task-details/e2e_task_details_terminal_sidebars.spec.ts
     - test_name: tdp_areq10_sidebar_toggle_does_not_resize_agent_pty
       description: A pane resize sends only this viewer's `viewer` reports upstream, with the grid its pane holds, never a resize

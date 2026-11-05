@@ -436,6 +436,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     terminalLinkSpans,
     terminalOpened,
     setTerminalViewerSize,
+    setPageRoot,
     terminalReadOnly,
     terminalRecordingUrl,
     terminalViewLayout,
@@ -461,6 +462,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     >
       <div
         class="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-surface-page"
+        ref={element => setPageRoot(element)}
         data-testid="task-details"
         data-center-view={centerView()}
         data-session-status={focusedSessionStatus() ?? ''}
