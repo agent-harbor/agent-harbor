@@ -34,6 +34,13 @@ cd "$root"
 destination="$root/target/x86_64-unknown-linux-gnu/release"
 binaries=(ah ah-fs-snapshots-daemon llm-api-proxy)
 outputs=()
+if [[ "$mode" == stage ]]; then
+  # The builds take hours between them and each may trigger an automatic garbage
+  # collection, so every output stays rooted until the copy below has finished.
+  # shellcheck source=lib/nix-gc-roots.sh
+  source "$root/scripts/lib/nix-gc-roots.sh"
+  ah_nix_gc_roots_begin
+fi
 
 for binary in "${binaries[@]}"; do
   attribute="${binary}-portable${suffix}"
@@ -41,7 +48,7 @@ for binary in "${binaries[@]}"; do
     derivation="$(nix eval --raw ".#${attribute}.drvPath")"
     printf '%s\t%s\n' "$attribute" "$derivation"
   else
-    output="$(nix build ".#${attribute}" --no-link --print-out-paths)"
+    output="$(ah_nix_build_rooted "$attribute" ".#${attribute}")"
     [[ -x "$output/bin/$binary" ]] || {
       echo "Missing executable $output/bin/$binary" >&2
       exit 1

@@ -871,6 +871,7 @@ name = "ah-agent-activity"
 version = "0.6.16"
 dependencies = [
  "ah-credentials",
+ "ah-scenario-format",
  "regex",
  "serde",
  "serde_json",
@@ -3581,6 +3582,7 @@ dependencies = [
  "ci-skip-tracker",
  "thiserror 1.0.69",
  "tracing",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]

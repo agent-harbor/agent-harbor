@@ -201,6 +201,13 @@ pub struct Config {
     /// `specs/Agent-Question-Automation.md` §"Answering Policy".
     pub manager: Option<ManagerConfig>,
 
+    /// Three-part context and campaign Manager settings.
+    #[serde(default)]
+    pub manager_agent: Option<ah_config_types::llm_policy::ManagerAgentConfig>,
+    /// Server-started fleet Manager settings.
+    #[serde(default)]
+    pub fleet_manager: Option<ah_config_types::manager::FleetManagerConfig>,
+
     /// Named bundle declarations (`[bundles.<name>]` sections).
     ///
     /// Participates in normal precedence layering — a repo-scope bundle can be
@@ -922,6 +929,16 @@ impl Config {
         self.manager.as_ref()
     }
 
+    /// Three-part context and persistent campaign Manager settings.
+    pub fn manager_agent(&self) -> Option<&ah_config_types::llm_policy::ManagerAgentConfig> {
+        self.manager_agent.as_ref()
+    }
+
+    /// Server-started fleet Manager settings.
+    pub fn fleet_manager(&self) -> Option<&ah_config_types::manager::FleetManagerConfig> {
+        self.fleet_manager.as_ref()
+    }
+
     /// The `manager.auto-answer` set from the merged config, if any layer set
     /// it. This is the config-file/env value that feeds the CLI-flag override
     /// in [`crate::auto_answer::resolve_auto_answer`].
@@ -1233,6 +1250,8 @@ mod tests {
             ah_lib_config: None,
             remote: None,
             manager: None,
+            manager_agent: None,
+            fleet_manager: None,
             bundles: None,
             extensions: None,
             branch: None,

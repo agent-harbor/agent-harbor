@@ -3035,6 +3035,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // compare with theirs in the handshake (Local-State-Channels.md
         // § Runtime endpoints and the handshake).
         build: Some(ah_domain_types::BuildIdentity::current()),
+        // What `ah daemon status` names besides the version (Fleet-Observability.md
+        // § 4.2): the build's commit when it embeds one, and the log file.
+        commit: crate::daemon::own_build_commit(),
+        log_file: crate::daemon::own_log_file(),
     };
     write_pid_file_atomic(&pid_file_path, &contents)
         .with_context(|| format!("writing PID file {}", pid_file_path.display()))?;
@@ -4216,6 +4220,8 @@ mod tests {
             acp_sock: None,
             task_manager_sock: None,
             build: None,
+            commit: None,
+            log_file: None,
         }
     }
 

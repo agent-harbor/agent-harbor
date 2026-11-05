@@ -412,6 +412,13 @@ whether or not one is.
 
 ### How the server serves it
 
+A session is a candidate only in the `waiting_on_operator` state of
+[Session-Activity-States.md](Session-Activity-States.md) (NI-AREQ1 in
+[WebUI-PRD.md](WebUI-PRD.md#needs-input-authoritative-requirements)): a
+turn end while sub-agents or background work run is not a wait. The
+recorder emits the park only in that state, and a `session.activity.state`
+other than `waiting_on_operator` releases a wait (☐ NI-M3).
+
 `GET /api/v1/inbox` ([REST-Service/API.md](REST-Service/API.md#inbox)) is computed
 in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inbox`:
 

@@ -53,6 +53,8 @@ function standIn(dir: string, host: string, ids: string): string {
     file,
     `#!/bin/sh\ncase "$1" in --version) echo '1.0.0 (Claude Code)'; exit 0;; esac\n` +
       `printf '%s\\n' "$AH_SESSION_ID" >> '${ids}'\n` +
+      // Never outlive the test, whatever becomes of it.
+      `( sleep 600; kill $$ 2>/dev/null ) &\n` +
       `echo "DIRECT-SESSION-ON-${host}"\n` +
       `while IFS= read -r line; do echo "answered:$line"; done\n`,
     { mode: 0o755 },
@@ -114,6 +116,7 @@ test('test_hub_dashboard_lists_direct_sessions', async ({ page }) => {
     log.record(`pageerror: ${String(error)}`);
   });
   const procs: Array<{ stop: () => Promise<void> }> = [];
+  let stopSessions: () => Promise<void> = async () => undefined;
   try {
     const hub = await startHub(root, log);
     procs.push(hub.proc);
@@ -152,7 +155,15 @@ test('test_hub_dashboard_lists_direct_sessions', async ({ page }) => {
       { name: 'host-a', sessions: 2 },
       { name: 'host-b', sessions: 1 },
     ];
-    const direct: Array<{ id: string; host: string }> = [];
+    const direct: Array<{ id: string; host: string; restUrl: string }> = [];
+    stopSessions = async () => {
+      // A detached session outlives its daemon: stop each one this test made.
+      for (const session of direct) {
+        await fetch(`${session.restUrl}/api/v1/sessions/${session.id}/stop`, {
+          method: 'POST',
+        }).catch(() => undefined);
+      }
+    };
     for (const host of hosts) {
       const hostRoot = path.join(root, host.name);
       const work = path.join(hostRoot, 'work');
@@ -188,7 +199,7 @@ test('test_hub_dashboard_lists_direct_sessions', async ({ page }) => {
       procs.push(workstation.proc);
       for (let i = 0; i < host.sessions; i++) {
         const id = await launch({ ...workstation.env, ...agentEnv }, work, ids, log);
-        direct.push({ id, host: host.name });
+        direct.push({ id, host: host.name, restUrl: workstation.restUrl });
       }
     }
     const records = await hubLists(
@@ -263,6 +274,7 @@ test('test_hub_dashboard_lists_direct_sessions', async ({ page }) => {
     log.record(`FAILED: ${String(error)}`);
     throw new Error(`${String(error)}; ${log.context()}`);
   } finally {
+    await stopSessions();
     for (const proc of procs.reverse()) {
       await proc.stop();
     }
