@@ -169,6 +169,7 @@ pub mod transport;
 pub mod tui;
 #[cfg(test)]
 pub(crate) mod unit_test_log;
+pub mod upgrade_cmd;
 pub mod use_cmd;
 pub mod vm;
 pub mod voice;
@@ -487,6 +488,9 @@ pub enum Commands {
     Browser(browser::BrowserArgs),
     /// Unified daemon lifecycle commands (`autostart`, `remote-tasks`, `status`).
     Daemon(daemon::DaemonArgs),
+    /// Which Agent Harbor build the daemon and each session's runner run,
+    /// against the installed version (`ah upgrade status`).
+    Upgrade(upgrade_cmd::UpgradeArgs),
     /// Start the Agent Harbor WebUI server
     Webui(webui::WebuiArgs),
     /// Inspect the daemon's audit logs (`ah audit data-sources`)
@@ -979,6 +983,7 @@ impl Cli {
             Some(Commands::BrowserProfiles(_)) => {}
             Some(Commands::Browser(_)) => {}
             Some(Commands::Daemon(_)) => {}
+            Some(Commands::Upgrade(_)) => {}
             Some(Commands::Webui(_)) => {}
             Some(Commands::Audit(_)) => {}
             Some(Commands::BreakageReports(_)) => {}
