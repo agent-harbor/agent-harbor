@@ -1666,6 +1666,7 @@ mod tests {
     /// capture still records the agent's work.
     ///
     /// Real SQLite, Git and logging; nothing is mocked.
+    #[cfg(unix)]
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn in_place_launch_baseline_hashes_only_changed_files_and_logs_it() {
