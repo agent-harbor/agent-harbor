@@ -499,6 +499,42 @@ async fn abandon_hosted_task(
     }
 }
 
+/// The SDK environment (`AH_SDK_TOKEN`, `AH_SDK_BASE_URL`) of a task
+/// executor's launch. The executor runs as its startup anchor session
+/// (`anchor_session_id`, the session its events fan out to), so the token is
+/// minted for that session's launch and carries the session claim
+/// (`specs/Task-Orchestration-SDK.md` § "Authentication and scope", "The
+/// session claim"); a deep-research ask the executor's manager makes is then
+/// attributed to it. With no anchor session the token carries no claim.
+fn executor_launch_sdk_environment(
+    state: &AppState,
+    task_id: &str,
+    tenant_ctx: &TenantContext,
+    anchor_session_id: Option<&str>,
+) -> ServerResult<Vec<(String, String)>> {
+    let sdk_base_url = crate::sdk_auth::sdk_base_url_for_state(state).ok_or_else(|| {
+        ServerError::Internal(
+            "Cannot mint manager SDK token without a resolvable REST server port".to_string(),
+        )
+    })?;
+    let org_id = Some(tenant_ctx.org_id().as_ref());
+    match anchor_session_id {
+        Some(session_id) => crate::sdk_auth::manager_sdk_environment_for_session_launch(
+            &state.sdk_tokens,
+            task_id,
+            org_id,
+            session_id,
+            &sdk_base_url,
+        ),
+        None => crate::sdk_auth::manager_sdk_environment_for_tenant(
+            &state.sdk_tokens,
+            task_id,
+            org_id,
+            &sdk_base_url,
+        ),
+    }
+}
+
 async fn create_executor_startup_anchor_session(
     state: &AppState,
     task_id: &str,
@@ -2012,20 +2048,12 @@ pub(crate) async fn create_task_from_body(
                 executor_config = executor_config.llm_provider(llm.clone());
             }
 
-            let sdk_base_url =
-                crate::sdk_auth::sdk_base_url_for_state(&state).ok_or_else(|| {
-                    ServerError::Internal(
-                        "Cannot mint manager SDK token without a resolvable REST server port"
-                            .to_string(),
-                    )
-                })?;
-            executor_config =
-                executor_config.env_vars(crate::sdk_auth::manager_sdk_environment_for_tenant(
-                    &state.sdk_tokens,
-                    &task_id,
-                    Some(tenant_ctx.org_id().as_ref()),
-                    &sdk_base_url,
-                )?);
+            executor_config = executor_config.env_vars(executor_launch_sdk_environment(
+                &state,
+                &task_id,
+                &tenant_ctx,
+                startup_session_ids.first().map(String::as_str),
+            )?);
 
             // Forward the ACP agent command from the first agent config, if present.
             if let Some(acp_cmd) =
@@ -2309,20 +2337,12 @@ pub(crate) async fn create_task_from_body(
                 executor_config = executor_config.llm_provider(llm.clone());
             }
 
-            let sdk_base_url =
-                crate::sdk_auth::sdk_base_url_for_state(&state).ok_or_else(|| {
-                    ServerError::Internal(
-                        "Cannot mint manager SDK token without a resolvable REST server port"
-                            .to_string(),
-                    )
-                })?;
-            executor_config =
-                executor_config.env_vars(crate::sdk_auth::manager_sdk_environment_for_tenant(
-                    &state.sdk_tokens,
-                    &task_id,
-                    Some(tenant_ctx.org_id().as_ref()),
-                    &sdk_base_url,
-                )?);
+            executor_config = executor_config.env_vars(executor_launch_sdk_environment(
+                &state,
+                &task_id,
+                &tenant_ctx,
+                startup_session_ids.first().map(String::as_str),
+            )?);
 
             // Pass the startup session ID so the manager harness includes it as
             // parentSessionId in all sub-session creation requests.
