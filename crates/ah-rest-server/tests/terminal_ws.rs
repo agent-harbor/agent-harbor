@@ -183,10 +183,16 @@ async fn test_webui_terminal_readonly_observer_cannot_inject() {
     let url = harness.terminal_ws_url(&session_id, "mode=observer");
     let (mut ws, _resp) = connect_async(&url).await.expect("observer WS connects");
 
-    // Observer still receives output.
+    // Observer still receives output. The recorder reported no size, so no
+    // grid is claimed (the hub's model would only have its 80x24 default):
+    // the snapshot follows the hello directly.
     expect_hello(&mut ws, "ro").await;
-    let _grid = next_json(&mut ws).await;
     let data = next_json(&mut ws).await;
+    assert_eq!(
+        data.get("type").and_then(Value::as_str),
+        Some("pty"),
+        "{data}"
+    );
     assert!(paint(80, 24, &data).screen().contents().contains("visible"));
 
     // Observer attempts to inject — both encodings.

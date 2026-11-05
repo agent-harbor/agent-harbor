@@ -67,7 +67,9 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
         resume_argv: "claude --resume {id}",
         idle_prompt: "❯ ",
         turn_end_report: Some("Stop hook"),
-        sub_agent_report: None,
+        sub_agent_report: Some(
+            "PreToolUse on the Agent tool opens a sub-agent, keyed by its tool_use_id; SubagentStop closes it, keyed through the parent transcript's toolUseResult.agentId",
+        ),
         background_store: "background shells are relay keepers reparented to the supervisor",
         watcher_classes: "a non-relayed child shell of claude is a Monitor",
         observability: Observability {
@@ -84,7 +86,7 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
             rearms_background: false,
         }),
         tested_versions: &["2.1.312"],
-        quirks: "the harness blocks a standalone `sleep` in tool calls. SubagentStop is the spec's unmeasured assumption, so no sub-agent report is declared until a scenario shows it. The turn-end signal is AH's awaiting-input state, fed by its Stop hook.",
+        quirks: "the harness blocks a standalone `sleep` in tool calls. The Agent tool runs in the background: its PreToolUse hook fires at the call, SubagentStop after the sub-agent finishes, and the main Stop after both (measured on 2.1.312, probe-subagent.sh). The turn-end signal is AH's awaiting-input state, fed by its Stop hook.",
     },
     LiveUpgradeDeclaration {
         agent: "codex",

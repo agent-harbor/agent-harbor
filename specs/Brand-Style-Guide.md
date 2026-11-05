@@ -4,6 +4,63 @@ This document consolidates all brand identity rules for Agent Harbor. It is the
 single source of truth for the name, logo, color palette, and usage guidelines
 across every surface (TUI, web, documentation, marketing).
 
+## Authoritative Requirements
+
+Requirements the operator stated or confirmed
+([Spec-Driven-Development.md § Authoritative Requirements vs. Design](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design)).
+Only the operator changes them.
+
+### BSG-AREQ1: The app icon is brand cyan on navy
+
+_Non-negotiable constraint. The operator's decision of 2026-11-05 on request
+R29 ("I don't like the icon of the app … they are barely legible when sitting
+in the macOS dock. I've seen the tray icon in the past and it looks better"),
+picking from the reviewed candidates: "Let's go for the brand cyan on navy
+icon." Candidate B, as reviewed, graded its dots from Brand Primary to
+Tertiary. A final side-by-side check with every dot in Brand Primary
+measured 14.0:1 against the gradient's 11.2:1 at 32 px, with the same
+outline. The manager relaying the pick had asked for the solid variant in
+that case, so the dots are solid. The review rounds are recorded in
+[App-Icon-Dock-Legibility.milestones.org](../milestones/App-Icon-Dock-Legibility.milestones.org)._
+
+The app icon keeps the logo's 12-dot diamond and colors it:
+
+| Part      | Color                                                  |
+| --------- | ------------------------------------------------------ |
+| Tile      | navy, vertical gradient `#12304A` (top) to `#0A121C`   |
+| Tile rim  | `#2B4A66`, 4 px on the 1024 px canvas, inside the edge |
+| Dots      | Brand Primary `#8FF5FF`, all twelve                    |
+| Mark size | 74 % of the tile's width, centred                      |
+
+The tile is the rounded square of Apple's app-icon grid (824 px inset
+100 px on a 1024 px canvas) on every platform; favicons crop to the tile.
+
+_Rationale:_ the shipped icon was pastel dots on a transparent canvas and
+measured 1.36:1 against a light Dock. A solid tile gives the icon its own
+background, so it reads on any Dock.
+_Observed by:_ `test_master_matches_brand_style_guide` (the master uses
+exactly this table's colors).
+
+### BSG-AREQ2: The app icon is legible at Dock size
+
+_Stated 2026-11-05 with BSG-AREQ1. **The 4.5:1 threshold is proposed, not
+the operator's:** the operator stated no number, so the threshold is WCAG
+2.2 AA's text contrast, stricter than its 3:1 for graphics. The operator may
+raise it._
+
+At 32 px, the smallest Dock size at 1x, the contrast between the icon's dots
+and the field they sit on is at least **4.5:1** (WCAG 2.x contrast ratio,
+<https://www.w3.org/TR/WCAG22/#dfn-contrast-ratio>). It is measured on the
+rendered pixels, so anti-aliasing counts, over both a light Dock (`#E6E6E8`)
+and a dark Dock (`#2A2A2D`).
+
+_Rationale:_ the operator's complaint was legibility in the Dock. A number
+checked on every change keeps a future recoloring from repeating it.
+_Observed by:_ `test_app_icon_contrast_at_dock_size`, which checks the master
+and the committed 32 px rasters, including the `.icns` block the Dock reads.
+`test_contrast_check_rejects_the_previous_icon` shows the same check fails
+the pre-R29 icon.
+
 ## Brand Identity
 
 - **Name**: "Agent Harbor" — always two words, both capitalized.
@@ -48,6 +105,34 @@ While the logo uses a 12-color gradient, the UI across all properties uses a sim
 | **ASCII (large)**   | Default terminal fallback                                    | Uses `⬤` (U+2B24, Black Large Circle) for each position.                                                                             |
 | **ASCII (small)**   | Kitty terminal                                               | Uses `●` (U+25CF, Black Circle) — Kitty's font renders `⬤` too wide.                                                                 |
 | **256-color ASCII** | GNU Screen (`$TERM` contains "screen")                       | Same glyph layout but colors are mapped to the nearest 256-color palette index via the 6×6×6 color cube.                             |
+
+### App Icon
+
+_Serves: BSG-AREQ1, BSG-AREQ2._
+
+One master, `scripts/app_icon/master.json`, holds the BSG-AREQ1 coloring;
+`scripts/app_icon/icon.py` holds the 12-dot geometry and renders it. Every icon
+asset is generated from them by `python3 -m scripts.app_icon.generate`
+(`scripts/generate-electron-icons.sh` runs it), and none is edited by hand:
+
+| Asset                                                                              | Consumer                                                               |
+| ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| `electron-app/assets/icon.icns` (16 to 1024 px, 1x and 2x)                         | macOS: electron-builder, `nix/macos-app.nix`, the ah-background bundle |
+| `electron-app/assets/icon.ico`                                                     | Windows app, NSIS installer and uninstaller                            |
+| `electron-app/assets/icon.png`, `icons/<n>x<n>.png`                                | electron-builder; Linux AppImage, deb, rpm and `.desktop`              |
+| `electron-app/assets/icon.svg`                                                     | the vector form                                                        |
+| `assets/icon.{png,icns,ico}`                                                       | repository-level copies                                                |
+| `webui/app/public/favicon.ico`, the two sites' `favicon.ico`, `assets/favicon.ico` | favicons (tile cropped to the edges)                                   |
+| `webui/app/src/assets/agent-harbor-icon.png`                                       | WebUI asset                                                            |
+
+The menu-bar and tray icon is drawn at run time instead
+([Agent-Harbor-GUI.md § Animated Tray Icon](Agent-Harbor-GUI.md#animated-tray-icon)).
+Its badge disk uses the same dark slate family as the app icon's tile.
+
+To review a recoloring, render a contact sheet
+(`just app-icon-contact-sheet <candidates.json> <out>`): every candidate at
+Dock sizes on light and dark Docks, beside neighbouring app icons, with the
+BSG-AREQ2 contrast measured.
 
 ### Logo Gradient (12 Colors)
 

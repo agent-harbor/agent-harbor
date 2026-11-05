@@ -57,6 +57,11 @@ pub enum Request {
     /// event: the sender never names the session. Appended last, so every
     /// earlier variant keeps its union index.
     DeepResearchCompleted(DeepResearchCompletedPayload),
+    /// A sub-agent of the launch started (`started`) or stopped. `tool_use_id` is the
+    /// `Agent` call that launched it, which both hooks name (see
+    /// `ah_agent_activity::tool_use_id_for_agent`). Appended after the deep-research
+    /// variant, so the selectors of the variants above do not change.
+    SubAgent(SubAgentPayload),
 }
 
 /// Payload of [`Request::DeepResearchCompleted`]: the provider, the blinded
@@ -69,6 +74,13 @@ pub struct DeepResearchCompletedPayload {
     pub brief_id: Vec<u8>,
     /// Unix seconds at which the brief completed.
     pub completed_at: u64,
+}
+
+/// Payload of [`Request::SubAgent`].
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct SubAgentPayload {
+    pub started: bool,
+    pub tool_use_id: Vec<u8>,
 }
 
 /// Payload for snapshot notifications that include a tool_use_id for
@@ -173,6 +185,12 @@ pub enum IpcCommand {
     /// Forward a native hook boundary to the recorder's lifecycle stream.
     Activity {
         awaiting_input: bool,
+        response_tx: tokio::sync::oneshot::Sender<Response>,
+    },
+    /// A sub-agent started or stopped; see [`Request::SubAgent`].
+    SubAgent {
+        started: bool,
+        tool_use_id: String,
         response_tx: tokio::sync::oneshot::Sender<Response>,
     },
     /// The launch's TUI-injection decision, still serialized; the recorder
@@ -436,6 +454,11 @@ async fn handle_connection(
             decision,
             response_tx,
         },
+        Request::SubAgent(payload) => IpcCommand::SubAgent {
+            started: payload.started,
+            tool_use_id: String::from_utf8_lossy(&payload.tool_use_id).into_owned(),
+            response_tx,
+        },
         Request::EnsureDaemon(_) => unreachable!("answered above"),
     };
     command_tx
@@ -517,6 +540,15 @@ impl IpcClient {
     /// Send a native turn-boundary hook without creating a filesystem snapshot.
     pub async fn notify_activity(&self, awaiting_input: bool) -> io::Result<Response> {
         self.send_request(Request::Activity(awaiting_input)).await
+    }
+
+    /// Report a sub-agent that started or stopped under the `Agent` call `tool_use_id`.
+    pub async fn notify_subagent(&self, started: bool, tool_use_id: &str) -> io::Result<Response> {
+        self.send_request(Request::SubAgent(SubAgentPayload {
+            started,
+            tool_use_id: tool_use_id.as_bytes().to_vec(),
+        }))
+        .await
     }
 
     /// Hand the recorder the launch's TUI-injection decision (a serialized
@@ -635,6 +667,29 @@ mod tests {
             }
             other => panic!("Expected SnapshotWithToolUseId, got {:?}", other),
         }
+    }
+
+    /// A sub-agent request round-trips, and the variants before it keep their
+    /// union selectors: an older recorder reads the same selector for `Activity`
+    /// and refuses only the new variant, so a mixed build loses no turn boundary.
+    #[test]
+    fn test_subagent_request_roundtrip_and_selectors_are_stable() {
+        let started = Request::SubAgent(SubAgentPayload {
+            started: true,
+            tool_use_id: b"call_a97e".to_vec(),
+        });
+        let bytes = started.as_ssz_bytes();
+        assert_eq!(Request::from_ssz_bytes(&bytes).unwrap(), started);
+
+        assert_eq!(
+            Request::Activity(true).as_ssz_bytes()[0],
+            Request::Activity(false).as_ssz_bytes()[0],
+            "the selector names the variant, not its payload"
+        );
+        assert!(
+            bytes[0] > Request::EnsureDaemon(0).as_ssz_bytes()[0],
+            "the new variant is appended after EnsureDaemon"
+        );
     }
 
     /// Verifies successful IPC Response preserves snapshot metadata.

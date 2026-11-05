@@ -1075,3 +1075,148 @@
 
     Shards 2/3 and 3/3 of this run will fail the same way; the fix is on the
     next tree.
+
+** 2026-11-05, run 42014450537: it reaches =Build test binaries=
+
+   The cargo-cache fix landed and the shard went further than any before it:
+
+   | step                           | result                                   |
+   |--------------------------------+------------------------------------------|
+   | Set up the Reprobuild dev env  | 45.6m success                            |
+   | Install JS dependencies        | 27.9m success                            |
+   | Restore cached Playwright      | 0m success (miss)                        |
+   | Install Playwright browsers    | cut off at 45.1m                         |
+   | Save cached Playwright         | *skipped* (install =outcome= not success)|
+   | *Cache Cargo build artifacts*  | *0m success* -- was 2m failure           |
+   | *Build test binaries*          | *running* -- never reached before        |
+
+   Naming the lock files turned a 120-second template failure into a step that
+   resolves instantly. Three blockers down: the dev-environment cap, the
+   Playwright step, and the glob behind it. Each was invisible until the one
+   before it was removed.
+
+*** The budget is now the binding constraint, and 45 minutes of it buy nothing
+
+    At 174.5 of the 240-minute cap, =Build test binaries= had been running
+    48.5 minutes with ~65 left for it *and* the tests. The arithmetic:
+
+    | 45.6 | dev environment                                   |
+    | 27.9 | JS dependencies                                   |
+    | 45.1 | *Install Playwright browsers -- timed out, again* |
+    | 48.5+| Build test binaries (the actual work)             |
+    | ?    | the tests (the actual work)                       |
+
+    Both runs that reached that step timed out at exactly 45.1 min, leaving the
+    browsers absent and =e2e_migration= recording its tracked skip. The 45
+    minutes bought no coverage either time, and they are the difference between
+    a cold build fitting inside the cap or not.
+
+    Reduced to 12 minutes. That is enough for the cache to restore and the step
+    to confirm the browsers and exit in seconds, and a quarter of the cost when
+    it misses.
+
+*** Two caches that cannot bootstrap
+
+    This is the part worth someone's decision, because neither cache can fill
+    itself:
+
+    1. *Playwright browsers.* The cache saves only on
+       =steps.playwright-install.outcome == 'success'= -- deliberately, so a
+       half-downloaded browser set is never stored -- and a cold fetch has
+       never finished inside any bound tried (24 to 135 minutes observed, zero
+       successes in 11 attempts). So the cache stays empty and the fetch stays
+       cold, forever.
+    2. *The cargo cache.* =actions/cache= saves in its post-step, which does
+       not run when the job is cancelled at the cap. Every Windows shard so
+       far has been cancelled at the cap, so this cache has never been written
+       either -- which is why =Build test binaries= is cold, which is why the
+       job runs out of budget, which is why it is cancelled.
+
+    The second is self-reinforcing and the more important of the two: one
+    Windows shard that finishes inside the cap would save a cargo cache, and
+    every run after it would start warm.
+
+*** The question
+
+    Does Windows want browser coverage at all on the Rust-test shards?
+
+    If yes, it needs a job with the budget to fetch a browser set *once* and
+    save it -- a scheduled or manual warm-up job that does nothing else, after
+    which the 12-minute bound here is a fast cache hit. If no, the step can go
+    entirely: =e2e_migration= already records a skip on every Windows run
+    today, so removing it loses no coverage that exists and returns 12 more
+    minutes to the build.
+
+    Either answer is better than the present state, where the step runs, fails,
+    costs the tests their budget, and records the same skip it would have
+    recorded for free.
+
+** The complete account: ephemeral runners plus a job that never completes
+
+   Shard 2/3 of run 42014450537 was cancelled at the cap, and its last steps
+   are the whole story:
+
+   #+begin_example
+   0m    success    Cache Cargo build artifacts
+   115m  cancelled  Build test binaries
+   0m    skipped    Run Rust tests (shard 2/3)
+   0m    skipped    Post Cache Cargo build artifacts
+   #+end_example
+
+   A cold =Build test binaries= needs *at least 115 minutes*, and when the job
+   is cancelled =actions/cache='s post-step is *skipped*, so no cargo cache is
+   written.
+
+   The fact that closes the loop: these runners are *ephemeral*
+   (=eph-win-x64=). Nothing survives a run -- not =YARN_CACHE_FOLDER=, not
+   =CARGO_HOME=, not the browser set. =scripts/run-test-suite.sh= pins those
+   caches to =%LOCALAPPDATA%= for persistence, which is the right thing on a
+   durable runner and buys nothing here. So the only persistence available is
+   =actions/cache=, and it cannot fill, because filling it requires a job that
+   finishes, and finishing requires it to be filled:
+
+   #+begin_example
+   ephemeral runner -> everything cold -> 45.6 dev env + 27.9 JS deps
+       + a >=115 min build -> exceeds the 240 min cap -> cancelled
+       -> post-step skipped -> no cache saved -> next run cold
+   #+end_example
+
+   A month of "the Windows shards never reach their test step" is that cycle.
+   It is not a flaky test, a slow compiler or a bad runner; it is a budget that
+   cannot amortise because the thing that would amortise it is never written.
+
+*** What the 12-minute Playwright bound buys
+
+    | after setup (~8m) | 240 - 8 = 232 |
+    | dev environment   | -45.6 -> 186  |
+    | JS dependencies   | -27.9 -> 158  |
+    | Playwright, was 45| -45 -> 113    |
+    | Playwright, now 12| -12 -> *146*  |
+
+    A >=115 minute build fits in 146 and leaves ~31 minutes for the shard's
+    tests. That is the first arithmetic in this file where a Windows shard can
+    finish -- tight, and *if* it does, the post-step writes the cargo cache and
+    every run after it starts warm, which ends the cycle permanently.
+
+    It is one change away from plausible rather than guaranteed, and the next
+    run is the experiment.
+
+*** If 31 minutes is not enough for the tests
+
+    Then the remedies are the owner's, and they are all cheap next to the
+    present state:
+
+    1. *Populate the caches out of band.* One scheduled job, no tests, a
+       generous cap, whose only purpose is to build the workspace and save the
+       cargo cache (and fetch the browser set once). Every shard then starts
+       warm. This is the fix that matches the diagnosis.
+    2. *Raise the Windows cap* above 240 for the first run only. Crude, and the
+       job comment already notes Windows capacity is scarce.
+    3. *Drop the Playwright step entirely* from these shards, reclaiming the
+       last 12 minutes, since =e2e_migration= records a tracked skip on every
+       Windows run today and loses no coverage that exists.
+    4. *Two shards instead of three.* Fewer cold builds competing for two
+       runners, though each shard then carries more tests.
+
+    The measurements for all four are in this file. What should not happen is
+    another month of reading these cancellations as test failures.

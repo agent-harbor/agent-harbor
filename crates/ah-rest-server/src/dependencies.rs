@@ -619,6 +619,7 @@ pub trait TaskController: Send + Sync {
             offset: None,
             skip: 0,
             raw: self.subscribe_pty_from_floor(session_id).await?,
+            size: None,
         })
     }
 

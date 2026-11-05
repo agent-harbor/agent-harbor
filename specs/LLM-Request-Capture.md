@@ -1845,13 +1845,17 @@ session with a `/clear` and a resume reports one monotone total equal to the
 sum of its requests.
 
 **Spending rate** `[status:proposed]` (operator, 2026-11-05). A session's
-spending rate, in each of the two figures, is the cost of its usage records
-whose responses completed in the trailing 30 minutes of wall-clock time,
-divided by half an hour, in dollars per hour. Idle time counts, so an idle
-session's rate falls to zero within 30 minutes; a session younger than 30
-minutes divides by its age, with a floor of 5 minutes so the first request
-does not read as an extreme rate. The rate history is kept in 5-minute
-buckets over the session's life, for the
+spending rate, in each of the two figures, is the cost it incurred in a
+trailing window of wall-clock time divided by the window, in dollars per hour.
+The window is at most 5 minutes: 5 by default, settable down to 1
+(`tui.status-bar.cost-rate-window`), so the rate tracks what the session is
+doing now. Each request's cost is spread evenly over the time its response
+streamed (from the first usage event to the final one), so a long response
+raises the rate while it runs instead of as one spike when it completes, and a
+short window does not swing with every completion. Idle time counts: an idle
+session's rate falls to zero one window after its last response. A session
+younger than the window divides by its age, with a floor of one minute. The
+rate history is kept in 1-minute buckets over the session's life, for the
 [cost popup](Session-Viewer-Status-Bar.md#cost-popup).
 
 <a id="lrc-areq3"></a>

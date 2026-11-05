@@ -159,3 +159,138 @@
   =2026-09-28-m3-mcl-001-loses-job-communication.md= and
   =2026-10-26-codetracer-ci-lanes-time-out-on-cold-ephemeral-garm-slots.md=.
   This file keeps the release-side record.
+
+* 2026-11-05: what the silent exit is, and what is still unknown
+
+  Investigated on home-pc (x86_64, 32 cores, 125 GiB) for BPP-M2 from the
+  job logs of run 41732659870 and the tree at 310c770607. No CI run was
+  started and no other host was used.
+
+** Established: the exit 1 is the inner Yarn process dying of a signal
+
+  The job's =yarn= is the release dev shell's =yarn-berry-4.13.0= (a
+  =node= script). =.yarnrc.yml= sets =yarnPath:
+  .yarn/releases/yarn-4.13.0.cjs=, so that Yarn runs the vendored one as a
+  child with =execFileSync(process.execPath, [yarnPath, ...args], {stdio:
+  "inherit"})= and returns =error.status ?? 1= when it fails (function =OSt=
+  in the bundled CLI). A child killed by a signal has =status === null=, so the
+  outer Yarn exits 1 and prints nothing. Any Yarn-level failure (a network
+  error, a checksum mismatch under =checksumBehavior: throw=, a missing
+  package) is printed as a =YN= error code and a "Failed with errors" line
+  first. None of the failed jobs printed either.
+
+  Reproduced with the same =nodejs-24.14.1= and =yarn-berry-4.13.0= as the CI
+  shells (=nix shell --inputs-from . nixpkgs#yarn-berry nixpkgs#nodejs=), on a
+  three-package scratch project with the vendored release as =yarnPath=,
+  =CI=true= and =GITHUB_ACTIONS=true=: killing the inner Yarn with SIGKILL or
+  SIGSEGV once "Fetch step" appears ends the output at
+
+  #+begin_example
+  ➤ YN0000: ┌ Fetch step
+  ::group::Fetch step
+  #+end_example
+
+  and the outer Yarn exits 1 with nothing more, which is the jobs' output
+  exactly.
+
+** Measured: a cold fetch of this lockfile needs about 4 GiB
+
+  A manifest-only copy of the workspace (root and the 20 workspace
+  =package.json= files, =yarn.lock=, =.yarnrc.yml=, the vendored release),
+  installed with =yarn install --mode=skip-build=, =CI=true= and an empty
+  private cache, sampling the inner Yarn's =VmHWM= (=/proc/<pid>/status=) every 0.2 s:
+
+  | Setting                                       | Fetch step | Peak RSS of the inner Yarn | Result                                   |
+  |-----------------------------------------------+------------+----------------------------+------------------------------------------|
+  | 32 CPUs, defaults                             | 34 s       | 5.88 GiB                   | exit 0                                   |
+  | 4 CPUs (=taskset -c 0-3=), defaults           | 37 s       | 4.00 GiB                   | exit 0                                   |
+  | 4 CPUs, =YARN_NETWORK_CONCURRENCY=8=          | 41 s       | 3.71 GiB                   | exit 0                                   |
+  | 4 CPUs, =YARN_TASK_POOL_MODE=async=           | 52 s       | 1.92 GiB                   | exit 0                                   |
+  | 4 CPUs, 3 GiB memory limit, no swap           | killed     | 2.75 GiB when killed       | OOM kill 14 s into the fetch step, exit 1, the CI output |
+  | 4 CPUs, 3 GiB limit, =YARN_TASK_POOL_MODE=async= | 45 s    | 2.01 GiB                   | exit 0, no OOM kill                      |
+
+  The fetch adds 2762 packages (1.47 GiB). The rows point at Yarn's worker
+  threads: =taskPoolMode= defaults to =workers=, with =taskPoolConcurrency=
+  set to =os.availableParallelism()=. The peak grows with the CPU count, and
+  =async= halves it. The arm64 guests report
+  =NIX_BUILD_CORES=4=. The limited runs used =systemd-run --user --scope -p
+  MemoryMax=3G -p MemorySwapMax=0 -p OOMPolicy=continue=; the scope's
+  =memory.events= recorded =oom_kill 1=, and the outer Yarn survived and
+  exited 1 with no message. The three CI jobs died 14 s, 23 s and 49 s into
+  the fetch step.
+
+  For comparison in the same run: the x64 Electron job (persistent
+  gpu-server-002, warm cache) finished its fetch in 4 s, and the x64 Docker
+  job (ephemeral container garm-ta7wyyjneacx, cold cache, 24 cores) in 45 s.
+
+** Not established
+
+  The arm64 guests' memory size is in neither the job logs nor this
+  workspace. The Ephemeral Runner Fleet runbook is in the metacraft-labs
+  =infra= repository, which is not checked out here, and no kernel log
+  survives an ephemeral guest. So an OOM kill on m3's guests is the
+  hypothesis that fits every observation, not a finding. A native crash of
+  =node= on aarch64 (SIGSEGV or SIGBUS) gives the same output and is not ruled
+  out. Neither is host memory pressure on m3 starving the guest.
+
+** Ruled out, with the evidence
+
+  - A Yarn plugin. =.yarnrc.yml= loads none. =YARN_PLUGINS= (yarn-outdated) is
+    exported only by the default dev shell's =shellHook=
+    (=nix/devshell.nix=); the release shell's environment, dumped in the
+    failing "Install dependencies" step, has no =YARN_*= variable.
+  - =supportedArchitectures=. It decides which optional packages are fetched
+    (32 =cpu=arm64= entries in =yarn.lock=). A package that cannot be fetched
+    or fails its checksum is a printed =YN0001= or =YN0018= error, not a
+    silent exit.
+  - IPv6, DNS or Tart NAT as the direct cause. A failed request is retried
+    (=httpRetry= 3, =httpTimeout= 60 s by default) and then printed as
+    =YN0001=; it does not kill the process. The =setup-nix= preflight
+    timeouts show that the guests' network was degraded, which can make the
+    fetch slower, not silent.
+  - =enableTelemetry=. Yarn starts telemetry only when it is not in CI and
+    stdout is a TTY (function =MSt=).
+  - A Node or Yarn mismatch on aarch64. Both architectures' shells use
+    =nodejs-24.14.1= and =yarn-berry-4.13.0= with the same vendored
+    =yarn-4.13.0.cjs=, and the arm64 Resolution and Post-resolution steps
+    completed in about the same time as on x64.
+  - V8 heap exhaustion. It prints "FATAL ERROR: … JavaScript heap out of
+    memory" to the inherited stderr before aborting; nothing was printed.
+  - The guest's disk (35 G free in the Docker arm64 job) and a cold cache as
+    such (the ephemeral x64 Docker job fetched cold and passed).
+
+** Next: the diagnostic
+
+  One job is enough. "Build Electron Linux (arm64)" fails first, 14 s into
+  its "Install dependencies" step, so it is the cheapest. On the next release
+  dry run, or by hand on an =eph-linux-arm64= guest from the repository root
+  inside =nix develop .#release=, run the vendored Yarn directly, so that the
+  shell reports the signal (137 = SIGKILL, 139 = SIGSEGV, 135 = SIGBUS):
+
+  #+begin_src sh
+  nproc; free -m; swapon --show || true
+  cat /sys/fs/cgroup/memory.max 2>/dev/null || true
+  ( while sleep 2; do printf '%s ' "$(date +%T)"; free -m | awk '/^Mem:/ {print "used=" $3 " available=" $7}'; done ) &
+  sampler=$!
+  status=0
+  node .yarn/releases/yarn-4.13.0.cjs install --inline-builds || status=$?
+  kill "$sampler"
+  echo "inner yarn exit status: $status"
+  sudo dmesg -T | grep -iE 'out of memory|oom-kill|killed process' | tail -n 5 || true
+  exit "$status"
+  #+end_src
+
+  - Status 137 with an =oom-kill= line: the cause is the guests' memory.
+    The candidate fix is =taskPoolMode: async= in =.yarnrc.yml= (or
+    =YARN_TASK_POOL_MODE=async= in the three arm64 jobs only), which kept the
+    fetch under 3 GiB here at the cost of about 15 s. A contract test can
+    pin the setting, and the fix lands as interim milestone BPP-M2j. Raising
+    the guests' memory is the infra-side alternative (=metacraft-pm/issues/=,
+    see "Where the runner half belongs" above).
+  - 139 or 135: a native crash of =node= on aarch64. Keep the guest and
+    collect a core dump (=ulimit -c unlimited=) or run the same command under =gdb --args=.
+  - It passes: the failure needs the overloaded host. Record that here and
+    re-check m3's load and disk during the run.
+
+  Changing the workflow to run this needs the operator's approval and a CI
+  slot, so this record does not change =release.yml=.
