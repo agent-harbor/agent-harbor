@@ -128,24 +128,38 @@
 *** Key Source Files
 *** Outstanding Tasks
 
-** M4: Self-explanatory session timeline (TDP-AREQ7)
+** M4: Discreet activity strip on the top bar (TDP-AREQ7)
    :PROPERTIES:
    :status: planned
    :depends_on: M1
    :END:
 
 *** Deliverables
-    - [ ] TimelineLegend, title, empty-state legend and per-mark tooltips; stories updated
+    - [ ] activity-strip-vm: idle spans, nearest event, event links; fixtures for mostly idle, mostly active, empty and running sessions
+    - [ ] ActivityStrip component with popup, stories first, replacing the body of SessionTimelineScrubber
+    - [ ] Strip drawn as the bottom edge of the task header; Create Branch and click-to-seek reachable from the popup
 
 *** Verification
-    - test_name: tdp_areq7_legend_strings_and_mark_tooltips
-      description: Legend text for all four kinds, click and fork meaning; a tooltip per mark kind; empty-state legend
+    - test_name: tdp_areq7_idle_spans_from_fixture_data
+      description: Idle spans come from feedback intervals and turn end to prompt gaps; server idleSpans take precedence; a Manager continuation is not idle
       status: pending
-      file: webui/app/src/components/task-details/__tests__/SessionTimelineScrubber.legend.test.tsx
-    - test_name: tdp_areq7_legend_opens_and_click_shows_read_only_banner
-      description: Playwright: open the legend by keyboard, click a mark, see the read-only banner
+      file: webui/shared/src/viewmodel/activity-strip-vm.test.ts
+    - test_name: tdp_areq7_nearest_event_lookup
+      description: Closest event wins, ties go to the earlier, nothing beyond 24 px of strip width, empty list gives none
       status: pending
-      file: webui/e2e-tests/tests/task-details/e2e_task_details_timeline_legend.spec.ts
+      file: webui/shared/src/viewmodel/activity-strip-vm.test.ts
+    - test_name: tdp_areq7_event_links_open_the_item
+      description: Commit links to its diff, moment to the seek, compaction to its summary, session and sub-agent to the session, question to its card
+      status: pending
+      file: webui/app/src/components/task-details/__tests__/ActivityStrip.test.tsx
+    - test_name: tdp_areq7_create_branch_only_on_snapshot_moments_and_keyboard_contract
+      description: The popup offers Create Branch for snapshot moments only; arrows step events, Enter opens the first link, Escape closes
+      status: pending
+      file: webui/app/src/components/task-details/__tests__/ActivityStrip.test.tsx
+    - test_name: tdp_areq7_hover_popup_and_link_on_the_live_page
+      description: Playwright: hover the strip on the live page, see the popup, follow a link
+      status: pending
+      file: webui/e2e-tests/tests/task-details/e2e_task_details_activity_strip.spec.ts
 
 *** Implementation Details
 *** Key Source Files
@@ -222,6 +236,39 @@
       description: Playwright: zero new WebSockets and the same terminal DOM node across toggles
       status: pending
       file: webui/e2e-tests/tests/task-details/e2e_task_details_view_toggle.spec.ts
+
+*** Implementation Details
+*** Key Source Files
+*** Outstanding Tasks
+
+** M8: Sessions sidebar keeps its list and follows the focus (TDP-AREQ12, TDP-AREQ13)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - [ ] Session list state machine: last good list survives 401, 403, 429, step-up and network errors; stale notice with Retry
+    - [ ] One list read at a time, trailing coalescing; the focused session always present in the list
+    - [ ] Highlight derived from the route parameter; parallel selection signal removed
+
+*** Verification
+    - test_name: tdp_areq12_failed_list_read_keeps_last_good_items
+      description: Reproduces the empty-after-rapid-Next case first: a failing list read after a good one leaves items unchanged and sets stale; fails before the fix
+      status: pending
+      file: webui/app/src/viewmodel/__tests__/session-list-state-vm.test.ts
+    - test_name: tdp_areq12_stale_notice_and_retry_render
+      description: The stale notice names the reason (429 retry-after, step-up link) and Retry reads again
+      status: pending
+      file: webui/app/src/components/task-details/__tests__/SessionListStale.test.tsx
+    - test_name: tdp_areq13_highlight_follows_route_parameter
+      description: Changing the route moves the highlight with no other input; a stale selection signal cannot override it
+      status: pending
+      file: webui/app/src/routes/(app)/__tests__/task-details-sidebar-focus.test.tsx
+    - test_name: tdp_areq12_13_fifty_rapid_nexts_list_never_empty_highlight_matches_url
+      description: Playwright: 50 rapid Next presses with the list endpoint failing intermittently; the list is never empty and the highlighted row always matches the URL; Back and Forward keep them equal
+      status: pending
+      file: webui/e2e-tests/tests/task-details/e2e_task_details_sidebar_rapid_next.spec.ts
 
 *** Implementation Details
 *** Key Source Files

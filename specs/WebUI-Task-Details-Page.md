@@ -6,7 +6,7 @@
 
 The operator uses the hub WebUI on the real fleet and judged the task details
 page "very user-unfriendly". This spec turns their feedback into numbered
-requirements (`TDP-AREQ1` to `TDP-AREQ11`), each with a design and an observable
+requirements (`TDP-AREQ1` to `TDP-AREQ13`), each with a design and an observable
 check, so a reviewer can tell from a test whether it holds. The quoted words
 are the operator's, verbatim. The Storybook design the operator made in April
 2026 (`Pages.stories.tsx` `TaskDetailsPage` at `c82ebc612f1`, plus the
@@ -159,35 +159,69 @@ Neither link is in the top bar.
 - _Observed:_ a component test renders `Navbar` and the task header and asserts
   no element named "Portal" or "Account limits" outside the opened menu.
 
-### TDP-AREQ7: The session timeline explains itself
+### TDP-AREQ7: The session timeline is a discreet activity strip on the top bar
 
 ☐ Planned.
 
-A person who has never used the scrubber can learn from the page what it shows,
-what a click does and what "fork from here" means.
+The session timeline is a thin strip forming the bottom edge of the top bar. It
+shows, first, when the task was active and when it was idle; hovering it names
+the nearest event and links to the thing it is about.
 
-- _Rationale:_ the operator: it is "an interesting control, but I don't fully
-  get it. What does it show exactly?"
-- _Design:_ `SessionTimelineScrubber` gets (a) a visible title "Session
-  moments" with an info button opening `TimelineLegend`, (b) the legend inline
-  while the timeline has no moments, and (c) a tooltip on every mark.
-  Legend text, fixed by this spec so tests can assert it:
-  - _What this is:_ "The moments recorded in this session, oldest on the left."
-  - _prompt:_ "You or a manager instructed the agent."
-  - _turn end:_ "The agent finished a turn and is waiting."
-  - _question:_ "The agent asked for input."
-  - _snapshot:_ "A copy of the project files was saved here."
-  - _Click:_ "Shows the agent's screen and the files as they were at that
-    moment. Read-only; use Back to live to return."
-  - _Create branch_ (the fork action; the timeline button is labelled
-    "Create branch (fork from here)"): "Starts a new session from that moment's files and
-    conversation, with a new instruction. The original session is untouched."
-    Mark tooltips read "<kind> at <time>. Click to see the agent's screen then."
-    Marks stay keyboard focusable; the legend is reachable by keyboard and
-    closes on Escape.
-- _Observed:_ a component test asserts the legend strings, a tooltip per mark
-  kind and the empty-state legend; a Playwright test opens the legend, clicks a
-  mark and sees the read-only banner.
+- _Rationale:_ the operator, first: "an interesting control, but I don't fully
+  get it. What does it show exactly?", then, replacing the legend idea: "I
+  think the timeline is interesting, but I think we can make it much more
+  discreet by drawing it as the bottom layer of the top bar. The primary value
+  for me is the fact that it can quickly show the moments this task was idle.
+  Placing the mouse over the timeline can show a tooltip-like popup with the
+  nearest event (where events are things like started sessions, compactions,
+  commits, etc). These events can have clickable information that allows you to
+  examine the respective item of interest."
+- _Idle and active:_ the model is the one of
+  [Session-Analytics.md § Session Activity Model](Session-Analytics.md#session-activity-model-idle-non-idle-turn):
+  a session is idle when it waits for the user (a question, or a turn that
+  ended), and a Manager continuation is never idle. The recorded stream has no
+  explicit idle events yet, so until the server sends `idleSpans` with the
+  timeline, the view model derives spans from what exists: an open feedback
+  request until it is answered, and the gap from a turn end to the next prompt.
+  Derived spans are marked "approximate" in the popup. When the server sends
+  `idleSpans` they win and the mark goes away.
+- _Design:_ `ActivityStrip` (replacing the body of `SessionTimelineScrubber`;
+  the pure logic is `viewmodel/activity-strip-vm.ts`) is a 6 px strip along the
+  bottom border of the header row, 16 px tall on hover for hit-testing. The
+  strip is one bar over the session's span (start to end, or to now while
+  running): active time is a solid cyan fill, idle time a hatched dim fill, a
+  span outside any session a gap. Events are small ticks above the bar, only
+  where they fit; the strip never carries text. The strip is hidden for a
+  session with no recorded moments and no span, so a new task shows no empty
+  bar. The 1-px structure of the old timeline (title row, 56 px tall bar)
+  goes away; the viewing position stays as a bright marker.
+- _Nearest event:_ `nearestEvent(events, tMs)` returns the event whose time is
+  closest to the pointer's time, ties to the earlier, and none when the pointer
+  is further than 24 px of strip width from every event. Events:
+  `session_started`, `session_ended`, `compaction`, `commit`, `question`,
+  `sub_agent_started`, `turn_end`, `moment` (a recorded point). Each has a
+  time, a label and zero or more **links**.
+- _Popup:_ hovering or keyboard-focusing the strip opens a popup anchored at
+  the pointer with the event's label, time and relative time, the
+  active/idle state at that instant ("Idle for 12 min: waiting for your
+  answer") and its links: a commit links to its diff in the files panel, a
+  recorded moment links to the agent's screen then (**click-to-seek**, read-only,
+  with the "Read-only snapshot" banner), a compaction to its summary, a session
+  or sub-agent to that session, a question to its card. A moment with a
+  filesystem snapshot also offers **Create Branch** in the popup (the action
+  that starts a new session from that moment's files and conversation with a
+  new instruction; the popup says so in one line). Left and Right arrow keys
+  step between events when the strip is focused; Enter opens the first link;
+  Escape closes the popup. The popup stays open while the pointer moves into
+  it.
+- _Observed:_ unit tests of `activity-strip-vm` for idle spans from fixture
+  data (feedback interval, turn end to prompt, `idleSpans` precedence,
+  Manager continuation not idle), `nearestEvent` (ties, outside reach, empty),
+  and link building per event kind; a component test for the popup's links,
+  Create Branch on snapshot moments only, and the keyboard contract; Storybook
+  stories for a mostly idle, a mostly active, an empty and a running session; a
+  Playwright test that hovers the strip on the live page, sees the popup and
+  follows a link.
 
 ### TDP-AREQ8: The brand label is a hamburger menu of every destination
 
@@ -203,7 +237,7 @@ lists every navigation destination.
   of `getHomePortalNavSections()`, which already follows the deployment's
   capabilities), with Account limits among the pinned items
   (`getHomePinnedPortalNavItems()`); Analytics; Org & Heartbeat; Settings.
-  Items are links (`role="menuitem"`), the active route is marked
+  Items are ordinary links in a disclosure navigation (the `PortalMenu` pattern, so a browser can open one in a new tab), the active route is marked
   `aria-current="page"`. Enter/Space/ArrowDown open it, arrows move, Home/End
   jump, Escape closes and returns focus to the button, a click outside closes
   it. A destination added to the nav registry appears with no change to the
@@ -284,6 +318,60 @@ one and hides the other.
   object and the same timeline element survive, with one socket created in
   total. A Playwright test records WebSocket creations and DOM node identity
   of the terminal across toggles (zero new sockets, same node).
+
+### TDP-AREQ12: The sessions sidebar never silently empties
+
+☐ Planned.
+
+The sidebar that lists the sessions keeps the last good list when a refresh
+fails, and says the list is stale.
+
+- _Rationale:_ the operator: "After I clicked many times on the Next button,
+  eventually the sidebar that lists the active sessions got empty (it displayed
+  the single current session perhaps)... It did recover now, which is a bit
+  weird too."
+- _Design:_ the list is read through one resource whose state is `{ items,
+status }`, where `status` is `fresh`, `refreshing` or `stale(reason)`. A
+  response that is not a success (401, 403, 429, a step-up challenge such as
+  "Confirm it is you to keep reading your history", a network error or a
+  timeout) never replaces `items`: the previous list stays, `status` becomes
+  `stale` with the reason, and the sidebar shows a one-line notice with a Retry
+  button (for a 429, the retry-after time; for a step-up challenge, a link that
+  starts the confirmation). A successful response replaces the items. Only a
+  successful response with no sessions renders the empty state. Rapid Next
+  presses never start more than one list read at a time; later requests
+  coalesce into one trailing read. The currently focused session is always
+  shown in the list even when it is missing from the response (it is added, and
+  marked "not in list yet"), so the list is never empty while a session is
+  open.
+- _Observed:_ a unit test of the list state machine over the response kinds
+  (success, empty success, 401, 403, 429 with retry-after, step-up, network
+  error) asserting `items` survives every failure; a component test that the
+  stale notice and Retry render; a Playwright test that presses Next 50 times
+  rapidly, with the list endpoint failing intermittently, and asserts the list
+  is never empty and never shorter than the last good list.
+
+### TDP-AREQ13: The highlighted session is the focused session
+
+☐ Planned.
+
+The sidebar's highlight, the header and the URL always name the same session,
+through Next, Prev, back and forward and direct links.
+
+- _Rationale:_ the operator: the sidebar "was not accurately tracking the
+  focused session."
+- _Design:_ the focused session id has one source, the route parameter. The
+  sidebar highlight, the breadcrumb and the warm-item cache (TDP-AREQ1) derive
+  from it; Next and Prev navigate (changing the URL), they do not set a
+  parallel selection. A selection kept elsewhere (`selectedSessionId`) is
+  removed or becomes a function of the route. When the focused session is not
+  in the list, the list scrolls to the highlighted row once it appears, and
+  until then the pinned row of TDP-AREQ12 carries the highlight.
+- _Observed:_ a component test that changing the route parameter moves the
+  highlight with no other input and that a stale selection signal cannot
+  override it; a Playwright test that after each of 50 rapid Next presses the
+  highlighted row's session id equals the URL's, and that browser Back and
+  Forward keep them equal.
 
 ## Visual evidence
 
