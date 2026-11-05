@@ -68,12 +68,12 @@ static NEXT_SNAPSHOT_KEY: LazyLock<KeyEvent> =
 
 /// Assert that the current snapshot is visible and follows the spec rules.
 ///
-/// According to ah-agent-record.md Task Entry Movement Rules:
-/// - If expect_centered=false: The target snapshot was already visible on screen before the move
-///   and there was enough room to fit the task entry box, so no scrolling should have occurred.
-/// - If expect_centered=true: The target snapshot was not visible on screen or there was not enough
-///   room to fit the task entry box, so the screen should center around the snapshot.
-/// - If expect_centered=None: Just verify that the snapshot is visible (used for general testing).
+/// According to ah-agent-record.md §6.0.1, the task entry stays at the bottom of the pane and the
+/// window is positioned so that the snapshot's line (the branch point) is its last line, right
+/// above the entry, or starts at the oldest held line when less than a window precedes it.
+/// - If expect_centered=true: The target snapshot was not visible on screen before the move, and
+///   the view moved to it.
+/// - If expect_centered=false or None: Just verify the placement (used for general testing).
 fn assert_snapshot_visible(view_model: &mut SessionViewerViewModel, expect_centered: Option<bool>) {
     let current_snapshot_index =
         view_model.current_snapshot_index.expect("Task entry should be active");
@@ -109,12 +109,29 @@ fn assert_snapshot_visible(view_model: &mut SessionViewerViewModel, expect_cente
         // the scroll offset before the operation. The main purpose is visibility verification.
     }
 
-    // If the task entry is visible in the display structure, it should be positioned correctly
-    if display_structure.task_entry_height > 0 {
+    // The task entry is at the bottom of the pane, not between terminal lines, and the snapshot's
+    // line is the window's last line, right above it, unless the window starts at the oldest line
+    assert_eq!(
+        display_structure.task_entry_height, 0,
+        "The task entry is not drawn between terminal lines"
+    );
+    let first_held_line = view_model.first_held_line();
+    let window_rows = view_model.display_rows() as usize;
+    if snapshot_line + 1 >= first_held_line + window_rows {
         assert_eq!(
-            display_structure.after_task_entry.first_line.as_usize(),
+            display_structure.terminal_output.last_line.as_usize(),
             snapshot_line,
-            "Snapshot line should be the first line of after_task_entry"
+            "Snapshot line {} should be the last line of the window {:?}",
+            snapshot_line,
+            display_structure.terminal_output
+        );
+    } else {
+        assert_eq!(
+            display_structure.terminal_output.first_line.as_usize(),
+            first_held_line,
+            "Snapshot line {} has less than a window before it: the window {:?} starts at the oldest held line",
+            snapshot_line,
+            display_structure.terminal_output
         );
     }
 }
@@ -478,8 +495,10 @@ fn test_task_entry_navigation() {
     assert_eq!(view_model.current_snapshot_index, Some(1)); // Latest snapshot
 
     let display_items = get_display_items(&mut view_model);
-    // Should include TaskEntry in the display items since we scrolled to make it visible
-    assert!(display_items.iter().any(|item| matches!(item, DisplayItem::TaskEntry)));
+    // The task entry is drawn at the bottom of the pane, not between the terminal lines, and the
+    // view moved to show the snapshot above it
+    assert!(display_items.iter().all(|item| matches!(item, DisplayItem::TerminalLine(_))));
+    assert_snapshot_visible(&mut view_model, None);
 
     // Send MoveToPreviousSnapshot key again to navigate to previous snapshot
     let _ = view_model.update(SessionViewerMsg::Key(*PREVIOUS_SNAPSHOT_KEY));
@@ -535,13 +554,11 @@ fn test_scroll_back_behavior() {
     assert!(snapshot_line >= display_structure.terminal_output.first_line.as_usize());
     assert!(snapshot_line <= display_structure.terminal_output.last_line.as_usize());
 
-    // If the task entry is visible, the snapshot line should match the first line of after_task_entry
-    if display_structure.task_entry_height > 0 {
-        assert_eq!(
-            display_structure.after_task_entry.first_line.as_usize(),
-            snapshot_line
-        );
-    }
+    // The snapshot line is the last line of the window, right above the task entry at the bottom
+    assert_eq!(
+        display_structure.terminal_output.last_line.as_usize(),
+        snapshot_line
+    );
 
     // Test navigating forward with MoveToNextSnapshot (Ctrl+Shift+Down)
     let _ = view_model.update(SessionViewerMsg::Key(*NEXT_SNAPSHOT_KEY));
@@ -690,9 +707,9 @@ fn test_mouse_scrolling() {
     assert!(view_model.auto_follow);
 }
 
-/// Verifies visible snapshot navigation does not trigger scroll.
+/// Verifies navigating to a moment already in the window still puts it right above the task entry.
 #[test]
-fn test_snapshot_navigation_visible_no_scroll() {
+fn test_snapshot_navigation_to_a_visible_moment_puts_it_above_the_entry() {
     let mut view_model = create_test_view_model(80, 24, 1000);
 
     // Create enough snapshots to fill the viewport
@@ -735,6 +752,8 @@ fn test_snapshot_navigation_visible_no_scroll() {
     );
 
     // Record the scroll offset before navigation
+    assert_snapshot_visible(&mut view_model, None);
+    let scroll_before_move = view_model.scroll_offset.as_usize();
 
     // Navigate to the target snapshot (just 1 step back to ensure it's still visible with room)
     let _ = view_model.update(SessionViewerMsg::Key(*PREVIOUS_SNAPSHOT_KEY));
@@ -744,7 +763,18 @@ fn test_snapshot_navigation_visible_no_scroll() {
         Some(target_snapshot_index)
     );
 
-    // Verify no scrolling occurred since the snapshot was already visible (expect_centered = false)
+    // A moment already in the window is still put right above the task entry at the bottom
+    // (ah-agent-record.md 6.0.1): the window moves with the jump, by as many lines as the moments
+    // are apart
+    let previous_moment_line =
+        view_model.recording_terminal_state.borrow().snapshot_line_index(24).as_usize();
+    let moment_line =
+        view_model.recording_terminal_state.borrow().snapshot_line_index(23).as_usize();
+    assert_eq!(
+        scroll_before_move - view_model.scroll_offset.as_usize(),
+        previous_moment_line - moment_line,
+        "The window moves with the jump"
+    );
     assert_snapshot_visible(&mut view_model, Some(false));
 }
 
@@ -904,11 +934,22 @@ fn test_auto_follow_suppressed_when_task_entry_visible() {
         "Scroll offset should not change when task entry is visible, even with new content arriving"
     );
 
-    // The display structure should show the task entry at the same position
+    // The task entry is still open, at the bottom of the pane: its rows are left out of the
+    // window, which still fills every row above it
     let display_structure = view_model.get_display_structure();
     assert!(
-        display_structure.task_entry_height > 0,
+        view_model.task_entry_visible,
         "Task entry should still be visible"
+    );
+    let window_rows = view_model.display_rows();
+    assert_eq!(
+        window_rows,
+        24 - 1 - view_model.task_entry.full_height(),
+        "The window leaves the task entry's rows and the status row out"
+    );
+    assert_eq!(
+        display_structure.terminal_output.len(),
+        window_rows as usize
     );
 
     // The snapshot should still be visible (since we haven't scrolled)
@@ -920,11 +961,13 @@ fn test_auto_follow_suppressed_when_task_entry_visible() {
         .as_usize();
     assert!(snapshot_line >= display_structure.terminal_output.first_line.as_usize());
     assert!(snapshot_line <= display_structure.terminal_output.last_line.as_usize());
+    // and is still right above the task entry, where the jump put it
+    assert_snapshot_visible(&mut view_model, None);
 }
 
-/// Verifies manual scrolling keeps task entry at its snapshot line.
+/// Verifies manual scrolling moves the window while the task entry stays at the bottom.
 #[test]
-fn test_manual_scrolling_moves_task_entry_with_snapshot() {
+fn test_manual_scrolling_keeps_task_entry_at_the_bottom() {
     let mut view_model = create_test_view_model(80, 24, 1000);
 
     // Create enough content to fill the viewport multiple times
@@ -941,13 +984,11 @@ fn test_manual_scrolling_moves_task_entry_with_snapshot() {
         view_model.current_snapshot_index,
         Some(target_snapshot_index)
     );
+    assert_snapshot_visible(&mut view_model, None);
 
-    // Get initial display structure
-    let initial_display = view_model.get_display_structure();
-    assert!(initial_display.task_entry_height > 0);
-
-    // Record the initial scroll offset
+    // Record the initial scroll offset and window height
     let initial_scroll_offset = view_model.scroll_offset.as_usize();
+    let window_rows = view_model.display_rows();
 
     // Manually scroll up (simulate mouse wheel up or keyboard)
     let _ = view_model.update(SessionViewerMsg::MouseScrollUp);
@@ -956,30 +997,16 @@ fn test_manual_scrolling_moves_task_entry_with_snapshot() {
     // The scroll offset should have changed (moved up)
     assert!(scrolled_scroll_offset < initial_scroll_offset);
 
-    // Get the new display structure
+    // The window follows the scroll, and the task entry stays open at the bottom, outside it
     let scrolled_display = view_model.get_display_structure();
-
-    // Task entry should still be visible
-    assert!(scrolled_display.task_entry_height > 0);
-
-    // The snapshot should still be in the same relative position within the viewport
-    // (the task entry should have moved up with the scroll)
-    let scrolled_snapshot_line = view_model
-        .recording_terminal_state
-        .borrow()
-        .snapshot_line_index(target_snapshot_index)
-        .as_usize();
-    assert!(scrolled_snapshot_line >= scrolled_display.terminal_output.first_line.as_usize());
-    assert!(scrolled_snapshot_line <= scrolled_display.terminal_output.last_line.as_usize());
-
-    // Verify the task entry is positioned correctly relative to its snapshot
-    if scrolled_display.task_entry_height > 0 {
-        assert_eq!(
-            scrolled_display.after_task_entry.first_line.as_usize(),
-            scrolled_snapshot_line,
-            "Snapshot line should be the first line of after_task_entry after scrolling"
-        );
-    }
+    assert!(view_model.task_entry_visible);
+    assert_eq!(view_model.display_rows(), window_rows);
+    assert_eq!(scrolled_display.task_entry_height, 0);
+    assert_eq!(
+        scrolled_display.terminal_output.first_line.as_usize(),
+        scrolled_scroll_offset
+    );
+    assert_eq!(scrolled_display.terminal_output.len(), window_rows as usize);
 }
 
 /// Verifies Esc dismisses task entry or arms exit after two presses.

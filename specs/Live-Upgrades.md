@@ -544,6 +544,12 @@ declaration provides one, from the agent's own report.
 
 ### Safe checkpoint (LU-AREQ8)
 
+The checkpoint and the inbox's "needs input" are two predicates over the
+same activity record and session state, defined in
+[Session-Activity-States.md § States](Session-Activity-States.md#states);
+the sub-agents and background work of Claude Code come from its task
+ledger there (☐ NI-M2, NI-M4).
+
 A **safe checkpoint** is the end of a turn with no sub-agents running and no
 pending tool executions:
 

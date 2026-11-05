@@ -4323,6 +4323,8 @@ mod tests {
             acp_sock: None,
             task_manager_sock: Some(task_manager_sock.clone()),
             build: None,
+            commit: None,
+            log_file: None,
         };
         write_pid_file_atomic(&pid_file, &pid_contents)?;
 
@@ -4746,6 +4748,8 @@ mod tests {
             acp_sock: None,
             task_manager_sock: served.map(PathBuf::from),
             build: None,
+            commit: None,
+            log_file: None,
         };
         let mut run =
             |owner: &DirectSocketOwner,

@@ -301,7 +301,7 @@ fn scroll_counter_keeps_counting_past_the_cap() {
 
 /// A moment recorded past the cap is landed on: opening the task entry at it
 /// brings the line the moment was taken on into the window. The PTY is taller
-/// here so the inline task entry fits beside terminal lines.
+/// here so terminal lines fit above the task entry at the bottom.
 #[test]
 fn moment_recorded_past_the_cap_is_shown() {
     let mut vm = make_view_model_with_pty_rows(15);
@@ -376,11 +376,13 @@ fn viewer_follows_across_the_first_dropped_line() {
 }
 
 /// A moment whose line has dropped off the top of the scrollback lands the
-/// window on the oldest line still held, never above it, and the inline task
-/// entry is not drawn (`specs/ah-agent-record.md` section 7.7).
+/// window on the oldest line still held, never above it, with the task entry
+/// at the bottom of the pane, not between terminal lines
+/// (`specs/ah-agent-record.md` sections 6.0.1 and 7.7). The PTY is tall
+/// enough for terminal lines to show above the entry.
 #[test]
 fn moment_that_dropped_off_lands_on_the_oldest_held_line() {
-    let mut vm = make_view_model();
+    let mut vm = make_view_model_with_pty_rows(TALL_PTY_ROWS);
     feed(&mut vm, b"line 1\r\nline 2\r\n");
     let moment = vm
         .recording_terminal_state
@@ -404,7 +406,30 @@ fn moment_that_dropped_off_lands_on_the_oldest_held_line() {
     );
     assert_eq!(
         structure.task_entry_height, 0,
-        "the inline task entry has no line to sit on"
+        "no task entry is drawn between terminal lines"
+    );
+
+    // Rendered, the box is at the bottom, its last row just above the status
+    // row, and the terminal lines above it show no branch marker: the line it
+    // would mark is gone.
+    let buffer = frame_sized(&mut vm, WIDTH, TALL_PTY_ROWS + 1);
+    let rows: Vec<String> = (0..TALL_PTY_ROWS)
+        .map(|y| {
+            (0..WIDTH)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
+        .collect();
+    let entry_top = (TALL_PTY_ROWS - vm.task_entry.full_height()) as usize;
+    assert!(
+        rows[entry_top + 1].contains("New Task"),
+        "the box's title is on its second row, at the bottom of the pane: {rows:#?}"
+    );
+    assert!(
+        rows.iter().all(|row| !row.contains("branched here")),
+        "no branch marker is drawn for a line that is gone: {rows:#?}"
     );
 }
 
@@ -415,7 +440,7 @@ const DROPPED_MOMENT_NOTICE: &str =
 
 /// A viewer wide enough for the dropped-moment notice on its status row.
 const WIDE: u16 = 100;
-/// A PTY tall enough for the inline task entry to sit beside terminal lines
+/// A PTY tall enough for terminal lines to fit above the task entry
 /// at a held moment (as in `moment_recorded_past_the_cap_is_shown`).
 const TALL_PTY_ROWS: u16 = 15;
 

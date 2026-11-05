@@ -229,6 +229,15 @@ const PTY_EXIT_DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(2);
 /// How long the reader waits for output before it checks whether the child
 /// exited (the PTY need not report EOF while a descendant holds the slave).
 const PTY_READ_WAIT: Duration = Duration::from_millis(10);
+/// How often the top of the capture loop refreshes the residual process group
+/// while the child runs. Members only matter once the child exits, and the exit
+/// path refreshes before the leader is reaped, so this only bounds how stale the
+/// set is meanwhile. (Off Linux, `try_wait_after_process_refresh` still
+/// refreshes before each wait check, since it cannot observe an exit without
+/// reaping; there the refresh lists the session's own process group, which is
+/// cheap.)
+#[cfg(unix)]
+const RESIDUAL_GROUP_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 
 /// The most input held for an agent that is not reading it. Far more than
 /// anyone types; a write that would exceed it is refused whole.
@@ -693,6 +702,8 @@ impl PtyRecorder {
                 }
 
                 debug!("PTY recorder thread started, entering main loop");
+                #[cfg(unix)]
+                let mut last_group_refresh = Instant::now();
 
                 // Check initial child status
                 match self.try_wait_after_process_refresh() {
@@ -714,8 +725,11 @@ impl PtyRecorder {
 
                 loop {
                     #[cfg(unix)]
-                    if let Some(process_group) = &self.residual_process_group {
-                        process_group.refresh();
+                    if last_group_refresh.elapsed() >= RESIDUAL_GROUP_REFRESH_INTERVAL {
+                        if let Some(process_group) = &self.residual_process_group {
+                            process_group.refresh();
+                        }
+                        last_group_refresh = Instant::now();
                     }
 
                     // Try to read from PTY with timeout
@@ -1864,6 +1878,43 @@ mod tests {
     /// disappear. Both normally take milliseconds.
     #[cfg(unix)]
     const PROCESS_GROUP_FIXTURE_HANG_GUARD: Duration = Duration::from_secs(30);
+
+    /// A quiet child costs the capture loop a few group refreshes a second,
+    /// not one per turn of the loop: refreshing on every 10 ms wait held
+    /// recorders at one to two cores. Linux only, where the exit path
+    /// refreshes only once the child has exited, so the count is the loop's
+    /// alone; on macOS the CPU-budget integration test
+    /// (`crates/ah-cli/tests/quiet_session_cpu_budget.rs`) covers it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_quiet_childs_process_group_is_refreshed_a_few_times_a_second() {
+        let (recorder, _events) = PtyRecorder::spawn(
+            "sh",
+            &["-c".to_string(), "sleep 5".to_string()],
+            PtyRecorderConfig::default(),
+        )
+        .expect("spawn a quiet PTY child");
+        let group = recorder.residual_process_group().expect("the child leads its process group");
+        let (capture, mut killer, _controller) = recorder.start_capture_and_get_killer();
+        let quiet = Duration::from_millis(1500);
+        let before = group.refreshes.load(std::sync::atomic::Ordering::Relaxed);
+        thread::sleep(quiet);
+        let refreshes = group.refreshes.load(std::sync::atomic::Ordering::Relaxed) - before;
+        killer.kill().expect("terminate the quiet child");
+        capture
+            .join()
+            .expect("PTY capture thread must not panic")
+            .expect("PTY capture must finish after the child is killed");
+        // 1.5 s at one refresh per 250 ms is 6; the slack absorbs a loaded host.
+        assert!(
+            refreshes <= 10,
+            "the capture loop refreshed the process group {refreshes} times in {quiet:?}"
+        );
+        assert!(
+            refreshes >= 1,
+            "the capture loop still refreshes the process group"
+        );
+    }
 
     #[cfg(unix)]
     #[test]

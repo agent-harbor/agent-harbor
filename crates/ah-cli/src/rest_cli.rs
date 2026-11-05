@@ -1637,6 +1637,8 @@ mod tests {
                 acp_sock: None,
                 task_manager_sock: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .expect("write pid file");
@@ -1667,6 +1669,8 @@ mod tests {
                 acp_sock: None,
                 task_manager_sock: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .expect("write pid file");
@@ -1700,6 +1704,8 @@ mod tests {
                 acp_sock: None,
                 task_manager_sock: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .expect("write pid file");
@@ -1733,6 +1739,8 @@ mod tests {
                 acp_sock: None,
                 task_manager_sock: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .expect("write pid file");

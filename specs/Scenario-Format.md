@@ -1665,6 +1665,57 @@ timeline:
   - complete: true
 ```
 
+### Session-state scenarios
+
+Session-state scenarios prove the session activity state of
+[Session-Activity-States.md](Session-Activity-States.md) at every step
+(NI-AREQ2). They are a separate file kind with their own schema, in
+`tests/scenarios/session-state/`, loaded by
+`ah_scenario_format::session_state::SessionStateScenario`. A file is:
+
+```yaml
+name: background_subagent_outlives_the_turn # equals the file name
+agent: claude-code # the agent whose signals the steps use
+description: optional prose
+steps:
+  - hook: Stop
+    expect: { state: waiting_on_background, needsInput: false, checkpoint: false, subAgents: 1 }
+```
+
+Each step holds exactly one action and an `expect`:
+
+| Action                                          | Meaning                                                                                                                                                  |
+| ----------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `hook: <event>`                                 | the agent runs `UserPromptSubmit`, `Stop`, `SubagentStop` or `Notification`; at a `Stop` the screen returns to the idle prompt unless a question is open |
+| `transcript: { [in: <agentId>,] <entry> }`      | the agent appends to its main transcript, or with `in` to that sub-agent's transcript                                                                    |
+| `screen: idle_prompt \| question \| permission` | the screen changes                                                                                                                                       |
+| `advance: <duration>`                           | the clock advances (`5s`, `31m`, `2h`, or milliseconds)                                                                                                  |
+| `agentExit: {}`                                 | the agent process exits                                                                                                                                  |
+
+The clock advances one second before every step, so steps happen in order
+in time. A `transcript` step may carry `writtenBefore: <duration>`: its
+lines are stamped that long before the step, as when a line written before
+a `Stop` hook is read after it.
+
+Transcript entries, rendered by `ClaudeTranscript` as the lines Claude Code
+2.1.312 writes: `userPrompt { origin }` (a meta line for origins other than
+`human` and `task-notification`), `metaPrompt { text }`, `localCommand
+{ name }`, `interrupt {}`, `sendMessageResumed { agentId }`, `wakeupFires
+{}`, `compactSummary {}`, `apiError {}`, `toolResultInterrupted
+{ toolUseId }`, `asyncAgentLaunched { agentId,
+description }`, `toolCall { toolUseId, name }`, `toolResult { toolUseId }`,
+`backgroundCommand { taskId, command, auto }`, `monitor { taskId,
+timeoutMs, persistent }`, `scheduleWakeup { inSeconds }`,
+`taskNotification { taskId, status }` (without `status`, a Monitor event),
+`taskStop { taskId }`, `dequeue { reason }` and `assistantText { text }`;
+`scheduleWakeup` also takes `stopped`.
+
+`expect.state` is required (`idle`, `working`, `waiting_on_background`,
+`waiting_on_operator`, `ended`). `needsInput`, `checkpoint`, `subAgents`,
+`toolExecutions`, `background`, `watchers`, `schedules` and `queuedInput`
+are checked when given. A `needsInput` that contradicts the state is a load
+error, as is a step with no `expect`.
+
 ### References
 
 - CLI behaviors and flow: [CLI.md](CLI.md)

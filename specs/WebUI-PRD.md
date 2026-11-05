@@ -110,6 +110,56 @@ a simple, task-focused design with two main areas:
   - **Blocked (agent stopped)**: Card has a strong visual highlight — amber/red pulsing border, "Needs your input" label, and the card is sorted to the top of the list. Clicking opens the Input Required Modal focused on this task.
   - **Feedback requested (agent still working)**: Card shows a subtle feedback badge (existing "Needs Follow-up" badge) with the question preview. Clicking opens the Input Required Modal.
   - **No input needed**: Standard card appearance.
+
+  ##### Needs Input: Authoritative Requirements
+
+  "Needs your input", the Input-Required inbox and its Prev / Next buttons
+  ([Inbox-Prioritization.md § Navigation](Inbox-Prioritization.md#navigation-prev-and-next-beside-the-bell))
+  all show one state of a session: waiting on the operator. The states, the
+  signals each agent gives and the detector are designed in
+  [Session-Activity-States.md](Session-Activity-States.md).
+
+  ###### NI-AREQ1: A session whose sub-agents run does not need input
+
+  ☐ Planned (operator request R15, 2026-11-05).
+
+  A session needs input only when it waits on the operator. A session whose
+  agent ended its turn while sub-agents, background commands or other work
+  that will resume the agent by itself still run is **not** waiting for input:
+  it is not shown as "Needs your input", it is not an inbox item, and Prev /
+  Next skip it. It needs input once that work has ended and the agent has
+  ended its turn with nothing left running.
+
+  Proposed reading, not stated by the operator and pending their decision
+  ([NI-OD4](Session-Activity-States.md#ni-od4-a-question-while-sub-agents-run)):
+  a session needs input as soon as it asks the operator a question, a
+  permission or a login, whatever runs at that time.
+  - _Rationale:_ the operator: "Most of the sessions that have been brought up
+    for my attention in the inbox's Next/Prev buttons are not idle. They have
+    sub-agents working on something." On one fleet host's 189 recorded
+    Claude Code sessions, about nine in ten of the turn ends the classifier
+    reported as needing input went on by themselves
+    ([Session-Activity-States.md § Evidence](Session-Activity-States.md#evidence)).
+  - _Observed by:_ the scenario tests of NI-AREQ2, and the read-only sample
+    of the real hub in
+    [the milestone file](../milestones/2026-11-05-Needs-Input-Classifier.milestones.org).
+
+  ###### NI-AREQ2: Scenario files that exercise sub-agents prove the classification at every step
+
+  ☐ Planned (operator request R15, 2026-11-05).
+
+  Scenario files exercise sub-agents and background work, and each step
+  states the session's expected state. A test plays every scenario through
+  the real recorder, daemon and REST server and asserts that the reported
+  state, "needs input" and the inbox match the expectation **after every
+  step**, not only at the end. Each scenario whose sessions wait on
+  background work fails on the classifier that predates NI-AREQ1; the
+  others are controls that it already gets right.
+  - _Rationale:_ the operator: "We can surely get this right by designing
+    scenario files that exercise sub-agents and making sure our detector
+    matches the expected states at any time."
+  - _Observed by:_ `tests/scenarios/session-state/*.yaml` and the tests that
+    play them (milestones NI-M1 and NI-M3).
   - **Search Bar** (centered): Trigger button with search icon + "⌘K" shortcut hint.
     Opens a full-screen search overlay (GlobalSearchPanel) that searches across:
     - **Specs and milestones**: Specification documents and milestone progress
@@ -264,6 +314,14 @@ Lines 3-5: **ALWAYS 3 fixed-height activity rows** (never empty, never more, nev
 - **Behavior**: Draws attention to tasks requiring user action
 
 #### Sessions beside tasks
+
+### WDASH-AREQ1: The dashboard lists every session the server knows `[status:delivered]`
+
+Operator request R1 (2026-11-05): every `ai --ah-lite` session the hub knows is
+listed on the dashboard and opens its task-details page, from
+`GET /api/v1/sessions`, beside the tasks of `GET /api/v1/tasks`. Delivered by
+`fix(webui): list every session the hub knows on its dashboard`; check
+`test_hub_dashboard_lists_direct_sessions`. The design follows.
 
 Operator decision (2026-11-05): every session the server knows can be listed
 on the dashboard and opens its task-details page, including the sessions that
@@ -780,8 +838,8 @@ After using the page on the real fleet the operator called it "very user-unfrien
       - **The knob is remembered.** A click on either tab is the viewer's choice and is kept per browser (`localStorage` key `ah.taskDetails.centerView`, value `terminal` or `activity`); it then wins over the default on every session page, except that a session with no terminal still shows Activity. Storage that is unavailable (private window, blocked) only loses the memory, never the page.
     - **Live Terminal panel (xterm.js)**: A browser terminal (xterm.js) attached to the session's raw PTY stream.
       - **Output**: Renders the raw terminal bytes — backlog then live — from the session's PTY stream, reusing the mechanisms that already exist. The read-only stream is the existing `GET /api/v1/sessions/{id}/pty` (SSE emitting base64 `PtyData` / `PtyResize` frames); the terminal decodes and writes them to xterm.js. For finished/recorded sessions there is nothing new to build: the **AHR file already precisely recreates the native TUI** (its `RecData`/`RecResize` records replayed through the vt100 model), so the panel replays the recording read-only via the same path as `ah agent replay`.
-      - **Terminal size & column layout**: Unlike the fluid Activity timeline, the agent's terminal is a **fixed grid** (cols×rows) set by the session PTY — from the recorded `meta`/`RecResize` for replay, or the live `PtyResize` frames. So switching to Terminal view **resizes the center (activity) column to accommodate the terminal** at a legible font: the center column widens (collapsing the right files/diff sidebar as needed); if the terminal grid is still wider than the available space, the panel fit-scales the font down (or offers horizontal scroll), and letterboxes/centers when the column is larger than the grid. Agent Harbor **adapts the layout to the terminal rather than force-resizing the agent's PTY** — the PTY size is shared across all attached viewers and set by the agent/harness, and cannot be resized at all for a recording. This mirrors the terminal SessionViewer's **Terminal viewport preservation** (see [`ah-agent-record.md`](ah-agent-record.md) §6). On switching back to Activity, the column restores its previous width.
-      - **Interaction**: For live sessions the panel is interactive like attaching to a tmux pane — keystrokes are sent back to the running agent's TTY. Because SSE is output-only, interaction uses a **bidirectional WebSocket** `WS /api/v1/sessions/{id}/terminal` (contract in [REST-Service/API.md](REST-Service/API.md)) that carries `PtyData`/`PtyResize` out and keystrokes in, bridging the server's session PTY fan-out (`TaskSocketHub`) outbound and the input-injection path (`InjectInput`) inbound — the same session-socket follower mechanism the terminal SessionViewer and `ah show-sandbox-execution` use (see [`Command-Execution-Tracing.md`](Command-Execution-Tracing.md), [`ACP.md`](ACP.md) §Command Execution & Terminals). Resize is **not** sent by default (see Terminal size & column layout); an interactive session MAY offer an explicit opt-in "resize agent to fit" action that sends a `PtyResize`, but it affects the agent and every attached viewer, so it is never automatic.
+      - **Terminal size & column layout**: Unlike the fluid Activity timeline, the agent's terminal is a **fixed grid** (cols×rows) set by the session PTY — from the recorded `meta`/`RecResize` for replay, or the live `PtyResize` frames. So switching to Terminal view **resizes the center (activity) column to accommodate the terminal** at a legible font: the center column widens (collapsing the right files/diff sidebar as needed); if the terminal grid is still wider than the available space, the panel scrolls horizontally at its fixed font, and when the column is larger than the grid it draws the grid top left and leaves the rest empty (operator decision 2026-11-05: fonts are never scaled; [WebUI-Terminal-Size.md](WebUI-Terminal-Size.md) TSIZE-AREQ1). Agent Harbor **adapts the layout to the terminal rather than force-resizing the agent's PTY** — the PTY size is shared across all attached viewers and set by the agent/harness, and cannot be resized at all for a recording. This mirrors the terminal SessionViewer's **Terminal viewport preservation** (see [`ah-agent-record.md`](ah-agent-record.md) §6). On switching back to Activity, the column restores its previous width.
+      - **Interaction**: For live sessions the panel is interactive like attaching to a tmux pane — keystrokes are sent back to the running agent's TTY. Because SSE is output-only, interaction uses a **bidirectional WebSocket** `WS /api/v1/sessions/{id}/terminal` (contract in [REST-Service/API.md](REST-Service/API.md)) that carries `PtyData`/`PtyResize` out and keystrokes in, bridging the server's session PTY fan-out (`TaskSocketHub`) outbound and the input-injection path (`InjectInput`) inbound — the same session-socket follower mechanism the terminal SessionViewer and `ah show-sandbox-execution` use (see [`Command-Execution-Tracing.md`](Command-Execution-Tracing.md), [`ACP.md`](ACP.md) §Command Execution & Terminals). Size is negotiated as tmux does: each viewer reports the grid its panel holds at its fixed font and whether it is active, and the PTY takes the smallest grid of the active viewers ([WebUI-Terminal-Size.md](WebUI-Terminal-Size.md), operator decision 2026-11-05, superseding the earlier "never automatic" rule).
       - **Multiple viewers**: Multiple browser terminals (and native followers) may attach to the same session simultaneously; each receives backlog + live output and any of them can type — consistent with the multi-follower model.
       - **Security**: Interactive input to a live agent's TTY is privileged; the WebSocket is gated by session ownership/authorization, and read-only viewers (no input capability) are supported for shared/observer access.
       - **Terminal bridge decisions** (2026-11-04, decided by the implementing agent under the operator's delegation: "My input is likely not needed for the details"). The panel is the browser counterpart of `ah session attach` ([CLI/session.md](CLI/session.md#ah-session-attach)) and consumes the same endpoint:
@@ -790,7 +848,7 @@ After using the page on the real fleet the operator called it "very user-unfrien
         - **Snapshot on attach**: the first frames are the server's `hello`, the agent's grid (`resize`) and a **screen snapshot** — the visible screen, up to 500 lines of scrollback above it, the cursor position and visibility, the alternate screen, and the input modes (application cursor and keypad, bracketed paste, mouse reporting, focus reporting) — built from the serving side's terminal model, not a tail of raw bytes. A browser that attaches an hour into a session paints what a terminal attached from the start shows, and keys and pastes are encoded the way the agent asked for; live output follows with no gap and no duplicate, also while a reconnecting recorder resends output. The terminal model is the server's own for the sessions it relays from its terminal hub (local and direct sessions). A session placed on an enrolled executor is painted from its recorder's session socket, whose snapshot is Live-Upgrades LU-M3's, and until then from its byte backlog; so is a connected server's session in the local WebUI, which the daemon relays over that server's binary framing. Not restored by a snapshot: the main screen behind an active alternate screen, a scroll region, origin mode, the window title and the cursor style. The snapshot frame carries the PTY offset it stands at, so link spans (`anchor_byte`) keep mapping onto the grid after it.
         - **Input mode**: the browser asks for `mode=auto`: read-write when the viewer holds `executor.attach_terminal` for the session (its owner and operators), read-only otherwise. The `hello` frame names the granted mode and, when read-only, the reason, which the panel shows above the terminal. "Watch only" asks for `mode=observer` explicitly. Read-only stays enforced on the serving side.
         - **Keys, paste and focus**: every keystroke xterm.js produces is sent as one `input` frame, including control keys; a paste arrives as one `input` frame, wrapped in bracketed-paste markers exactly when the agent enabled that mode. The terminal takes keyboard focus when the Terminal view opens on a read-write attachment and on click; with focus reporting on, focus changes reach the agent as `CSI I` / `CSI O`. Browser shortcuts that are not terminal input (e.g. Ctrl+T, Cmd+C with a selection) keep their browser meaning.
-        - **Resize**: never automatic (see Terminal size & column layout). A read-write viewer may press **Fit agent to window**, which sends one `resize` with the grid that fits the panel; it resizes the agent for every attached viewer.
+        - **Resize** (operator decision 2026-11-05, R2, superseding "never automatic" and **Fit agent to window**): the PTY is sized to the smallest grid of the active viewers, tmux's rule; fonts are fixed, a viewer's grid is its panel's size divided by its cell size, a hidden or idle viewer stops counting and the PTY grows back, a flicker does not resize it, and the agent gets `SIGWINCH` only when the effective grid changes. Requirements TSIZE-AREQ1 to TSIZE-AREQ8: [WebUI-Terminal-Size.md](WebUI-Terminal-Size.md).
         - **Reconnection**: a dropped socket reconnects with capped exponential backoff (1 s doubling to 30 s), and every reconnect starts with a fresh snapshot, which replaces the screen (it begins with a terminal reset), so nothing is painted twice. A browser attached to a session the server relays from its own hub is repainted from a new snapshot when it falls behind the live stream or when the recorder's stream moves (a reconnect's resend, or skipped bytes), instead of drawing a gap or a duplicate; on the other paths a follower that falls behind still skips frames. An `exit` frame ends the attachment; the panel then shows the recording.
         - **Electron**: the Agent Harbor GUI loads the daemon's WebUI ([Agent-Harbor-GUI.md](Agent-Harbor-GUI.md)), so the same component, defaults and transport apply unchanged; nothing in the panel is browser-specific beyond `WebSocket` and `localStorage`.
         - **Tests**: the snapshot model round-trips (feeding its snapshot to a fresh terminal reproduces screen, cursor and modes); the hub keeps it across recorder reconnects (resent bytes skipped, a gap rebuilt from `recording.ahr`); the WebSocket serves `hello` + snapshot to a follower that attaches after the start of the stream has left the in-memory backlog, and `mode=auto` grants read-only to a role without `executor.attach_terminal`; unit tests for the panel (hello, focus, default view and its memory); and a headless-browser test against a real daemon and a real session that renders a screen painted before the backlog's horizon, types into it, and pastes with bracketed paste.
@@ -1485,6 +1543,32 @@ What a user sees:
 > A 401 on another page does not redirect to the form in local mode, as before:
 > the form is reached by its address. Its copy says how to set a password
 > (`ah server set-password`) when the hub has none.
+
+### WSIGN-AREQ1: Any page, signed out, leads to sign-in and back `[status:proposed]`
+
+Operator decision, 2026-11-05 (R3), verbatim: "Hitting any page on the hub
+when I'm not authenticated should take me to a login screen (including the
+home page). Once I log in, I should reach the original page I've requested."
+This supersedes "A 401 on another page does not redirect to the form in local
+mode" for a server that requires sign-in (a hub with REST authentication, the
+hosted platform). Design:
+
+- A page whose first API read answers `401` (or a server that reports sign-in
+  required in its capabilities) replaces itself with the sign-in page: the
+  password form (`/auth/password`, or the passkey page in `passkey` mode) on
+  a single-user hub, `/auth/login` on the hosted platform. It shows no part
+  of the page that was asked for.
+- The requested path, query and fragment go along as `next`. After sign-in
+  the browser goes to `next` only when it is a path on this origin (it starts
+  with one `/` and not `//` or `/\`, has no scheme and no host); otherwise
+  to `/` (`resolvePostLoginTarget`).
+- A session that expires while a page is open does the same on its next
+  `401`, keeping the page's path as `next`.
+- The sign-in page itself, its files and the health probe never redirect.
+- Check: `test_hub_signed_out_page_goes_to_sign_in_and_back` (WebUI e2e,
+  a real hub): `/`, `/tasks/<id>?at=1` and a deep settings page each land on
+  the form and, after sign-in, on the page asked for; a `next` naming
+  another origin lands on `/`.
 
 **Addresses that name no page** (amended 2026-11-04 by the agent fixing
 agent-harbor#664 at the operator's direction; reported to the operator, not
