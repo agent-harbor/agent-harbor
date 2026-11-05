@@ -1136,6 +1136,12 @@ fn agent_output_does_not_draw_over_the_open_palette() {
     log.note(&format!(
         "screen with the palette open under output:\n{screen}"
     ));
+    // The palette must still be on screen after the output: its rows are there.
+    assert!(
+        screen.contains("Close session, return to dashboard"),
+        "the palette must stay on screen under agent output (see {}):\n{screen}",
+        log.path().display()
+    );
     // A palette row with agent text cut into it is a row the agent drew over.
     let drawn_over = screen
         .lines()
