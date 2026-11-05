@@ -179,7 +179,12 @@ Today the listener waits for `<leader>, please ...` with the built-in leader
   `background.always-on-voice` in the user's configuration, so it survives
   restarts; a system-enforced value pins the item (shown as "managed").
   `--always-on-audio` / `AH_BACKGROUND_ALWAYS_ON_AUDIO` override the saved
-  choice for one run.
+  choice for one run. While no workspace has a Manager name, the item reads
+  **Listen for your Manager's name**, is shown disabled, and clicking it opens
+  the naming step (Settings → Voice) instead of switching the listener on; the
+  mode reports `ModeUnavailable::NoManagerName`, rendered "Name your Manager
+  first" (MN-Q14, decided 2026-11-04 by Zahary Karadjov;
+  [Voice-Channel.md → Before a name is chosen](Voice-Channel.md#before-a-name-is-chosen)).
 - Detection: voice activity splits the microphone stream into utterances. An
   open-vocabulary keyword spotter (sherpa-onnx KWS, the 3.3M-parameter
   gigaspeech model, in the prototypes) checks each utterance for the names, and

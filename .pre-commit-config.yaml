@@ -902,7 +902,19 @@ repos:
         # decision, not a lint fix; it is filed, and `ah-lib/`'s non-test files
         # were measured clean, so the exclusion is as narrow as the debt.
         # Removing this line is the fix; widening it is not.
-        exclude: (\.yarn|next-env\.d\.ts|/dist/|/node_modules/|/\.next/|^ah-lib/tests/)
+        # The `^ah-lib/tests/` entry this replaces excluded the whole
+        # DIRECTORY, so the twelve files of recorded licensing debt and any
+        # future file arriving with a reciprocal header were unguarded alike.
+        # The debt is enumerated instead, which is what makes it debt rather
+        # than permission: these twelve are the AGPL-3.0-only files measured
+        # under `ah-lib/tests/` on 2026-10-29 and re-measured unchanged on
+        # 2026-11-05 (12 of the 32 files this hook's `files:` pattern selects
+        # there; the other 20 are already Apache-2.0 and none is headerless).
+        # Relicensing them is a decision, not a lint fix -- see agent-harbor-pm
+        # `issues/2026-10-29-addlicense-never-corrects-a-wrong-header-so-the-apache-surface-drifted-to-agpl.md`.
+        # A thirteenth misliced file under `ah-lib/tests/` now FAILS here
+        # instead of joining a silent hole.
+        exclude: (\.yarn|next-env\.d\.ts|/dist/|/node_modules/|/\.next/|^ah-lib/tests/(design-first-campaign|desktop-automation-skill|fan-out-parentage|refinement-apply-guard|refinement-isolation|refinement-off-topic|refinement-roster|refinement-unreadable-verdict|role-prompt-capabilities|session-completion|speculative-research)\.test\.ts$|^ah-lib/tests/session-double\.ts$)
         types: [file]
 
       # ========================================================================

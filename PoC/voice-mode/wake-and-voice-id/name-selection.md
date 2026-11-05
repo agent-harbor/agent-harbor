@@ -261,6 +261,12 @@ were never measured against each other's clips, so vetting rule 5 holds
 within each batch but has not been measured across the whole pool. Both gaps
 are closed by one whole-pool run with a real person's recordings (below).
 
+Onboarding suggests all 20 names now, gaps included (MN-Q17, decided
+2026-11-04 by Zahary Karadjov). The spec requires the pool to be grown and
+that whole-pool run with real recordings to be made before onboarding ships
+(`specs/Voice-Channel.md` → "What is suggested now, and what must happen
+before onboarding ships").
+
 This is more than the handful of names first recommended, but it is not yet
 the large set the operator asked for: it gives 3 to 9 names per style, and
 the helpers and scientists group has no scientist (Faraday, Volta, Fermi,

@@ -18,7 +18,10 @@
 
   - specs/User-Onboarding.md § "Data Structures", =pub enum ModeUnavailable=:
     =UnsupportedPlatform=, =NotSignedIn=, =PolicyDenied { detail }=, and, from
-    VMP-M9 (MN-Q13, approved 2026-11-03), =ListenerNotInstalled=.
+    VMP-M9, =ListenerNotInstalled= (MN-Q13, approved 2026-11-03) and
+    =NoManagerName= ("Name your Manager first", for =AlwaysOnVoice= while no
+    workspace has a Manager name; MN-Q14, decided 2026-11-04 by Zahary
+    Karadjov). Neither VMP-M9 variant is in the code yet.
   - crates/ah-core/src/resident/mod.rs:110-119: =UnsupportedPlatform=,
     =Unmanaged= ("This build ships nothing to activate for this mode"),
     =NotSignedIn=, =PolicyDenied { detail }=; =message()= (line 130) renders
@@ -53,8 +56,18 @@
   - =always_on_voice= reports =Unmanaged= today because the switch is not
     wired to the backend yet. VMP-M9 adds =ListenerNotInstalled= ("Needs the
     Agent Harbor desktop app") for a computer without the listener's
-    background process. Once the switch is wired, which reason applies when is
-    a spec decision; the two must not both describe the same state.
+    background process, and =NoManagerName= ("Name your Manager first") for a
+    computer where no workspace has a name. Once the switch is wired, which
+    reason applies when is a spec decision; no two may describe the same
+    state, and when two hold at once (no listener and no name) the spec does
+    not say which is reported.
+  - User-Onboarding.md § "Manager Name and Voice Setup", "Flow" step 4, shows
+    the always-on offer disabled with "Say the name five times first" when the
+    say-it check failed or was skipped (MN-Q5), and a name given with
+    =ah onboard --manager-name= counts as skipped (User-Onboarding.md's
+    reading of MN-Q15, awaiting the operator's review). That reason is not
+    a =ModeUnavailable= variant, so =detect_modes()= and the tray cannot
+    report it as the enum stands.
   - Using =Unmanaged= for "the probe failed" makes a transient failure read as
     a property of the installation. Whether that deserves its own reason is
     not specified.
@@ -76,4 +89,4 @@
     approved text" (=ListenerNotInstalled=).
   - specs/Auto-Daemonization.md § "Honest status".
   - issues/2026-11-05-the-code-still-defaults-the-managers-name-to-harbor.org
-    (MN-Q14 there: how the no-name refusal is represented in =ModeUnavailable=).
+    (MN-Q14, decided 2026-11-04: the no-name refusal is =NoManagerName=).
