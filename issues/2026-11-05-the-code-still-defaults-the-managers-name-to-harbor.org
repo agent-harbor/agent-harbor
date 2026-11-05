@@ -1,0 +1,98 @@
+#+TITLE: The code still defaults the Manager's name to =Harbor= and the leader suffix to =please=, which the approved Manager-naming decisions forbid (MN-Q10: no default name; MN-Q1: the suffix is empty by default)
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-05
+  :observed_in: agent-harbor @ 386c96d4a (origin/agents merged), read in the source on m4 while reviewing VMP-M9 of milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org
+  :area: crates/ah-voice/src/leader.rs =LeaderPhraseConfig=; crates/ah-background/src/audio.rs =VoiceDesktopConfig=; crates/ah-background/src/lib.rs (=--help= text); docs/research/Linux-Desktop-Audio-Entry.md
+  :END:
+
+  The always-on listener starts with a built-in leader phrase, =Harbor,
+  please=, whether or not the user has named the Manager. The specs now say
+  that the Manager has no name until the user chooses one, that =Harbor= is
+  never a default or a fallback, and that the always-on listener does not run
+  until a name exists. The leader suffix also defaults to =please= and cannot
+  be set empty, where the specs now make the phrase ={name}, …= with an empty
+  suffix by default.
+
+* Observed
+
+  - crates/ah-voice/src/leader.rs:15-22, =impl Default for
+    LeaderPhraseConfig=: =leader: "Harbor"=, =suffix: "please"=. Its own
+    helper at line 212 and the tests in crates/ah-voice/tests/local_backend_l2.rs
+    and local_backend_l7.rs use this default.
+  - crates/ah-background/src/audio.rs:58-71, =impl Default for
+    VoiceDesktopConfig=: =leader: "Harbor".to_owned()=,
+    =leader_suffix: "please".to_owned()=. =from_env_values()= (line 79 on)
+    starts from this default and replaces it only when
+    =AH_BACKGROUND_VOICE_LEADER= / =AH_BACKGROUND_VOICE_LEADER_SUFFIX= are set;
+    =Tier1Config::from_args_and_env()= then applies =--voice-leader= /
+    =--voice-leader-suffix=. =leader_phrase()= (line 130) always formats
+    ="{leader}, {suffix}"=, and the always-on thread (line 731) and the tray's
+    =Listen for "…"= item (crates/ah-background/src/lib.rs:2306) use it.
+  - crates/ah-background/src/audio.rs:120-123, =set_leader_suffix()= rejects
+    an empty value (=validate_non_empty("voice leader suffix", …)=), so the
+    suffix cannot be turned off.
+  - crates/ah-background/src/lib.rs:375-379, the =--help= text:
+    "=--voice-leader <WORD>= Leader word. … Default: Harbor." and
+    "=--voice-leader-suffix <WORD>= … Default: please."
+  - docs/research/Linux-Desktop-Audio-Entry.md:74 describes this behaviour:
+    "Tier-1 passes =--voice-required-leader "Harbor, please"= by default."
+
+* Expected
+
+  The decisions approved 2026-11-03 by Zahary Karadjov:
+
+  - specs/Voice-Channel.md § "Manager Name, Wake Detection and Voice
+    Enrollment" → "The name is the leader token": "there is no default name,
+    neither a configuration default, a fallback, nor a value used before
+    onboarding has run"; § "Desktop Global Audio Entry": "There is no default
+    name: "Harbor" is never a default, a fallback or a suggestion. Until the
+    user has chosen a name, always-on listening does not run".
+  - The same section → "Before a name is chosen" (written 2026-11-04 to carry
+    out MN-Q10, awaiting the operator's review): the listener does not listen
+    for a workspace without a name, does not run at all when no workspace has
+    one, and an updated installation stops listening for the built-in
+    =Harbor, please …=; a leader the user set themselves is kept.
+  - § "Configuration" and specs/Configuration.md § "=[voice.desktop]= Section":
+    =voice.desktop.leader= has no default; =voice.desktop.leader_suffix=
+    defaults to empty (MN-Q1).
+  - specs/Slint-Tier1-Launcher-PRD.md § "Always-On Leader Keyword": "there is
+    no default leader, and =Harbor= is never one. Until a name is chosen the
+    listener does not run."
+
+  How switching always-on on is refused while there is no name, and what the
+  tray item shows then, are open (MN-Q14 in Voice-Channel.md § "Open
+  questions"), so a fix of the refusal's API shape waits for that answer. The
+  default itself does not: no value may stand in for the user's choice.
+
+* Evidence
+
+  From the agent-harbor root at the commit above:
+
+  #+begin_example
+  git grep -n '"Harbor' -- 'crates/*.rs'
+  git grep -n -e 'leader_suffix: "please"' -e 'suffix: "please"' -e 'Default: Harbor' -- 'crates/*.rs'
+  #+end_example
+
+  These are claims about the source, read there. No binary was run.
+
+* Suggested direction
+
+  Make the leader an =Option<String>= with no default in =VoiceDesktopConfig=
+  and remove =LeaderPhraseConfig='s =Default= (tests construct the phrase they
+  test explicitly); let the suffix be empty, and format the phrase without a
+  separator when it is. With no leader resolved, do not start the always-on
+  thread and report the switch unavailable, in the form MN-Q14 settles. Update
+  the =--help= text and docs/research/Linux-Desktop-Audio-Entry.md. Reading the
+  saved =voice.desktop.leader= per workspace is the other half, recorded in the
+  related issue below.
+
+* Related
+
+  - issues/2026-11-03-voice-channel-names-voice-desktop-always-on-keys-the-background-process-never-reads-and-the-leader-is-never-read-from-config.org
+    (the leader is never read from saved configuration).
+  - milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org: VMP-M9.
+  - specs/Voice-Channel.md § "Manager Name, Wake Detection and Voice
+    Enrollment"; specs/User-Onboarding.md § "Manager Name and Voice Setup".

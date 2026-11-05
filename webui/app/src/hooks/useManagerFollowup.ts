@@ -11,7 +11,7 @@
  * replace the polling later without changing this hook's public shape.
  */
 
-import { createSignal, onCleanup, onMount, type Accessor } from 'solid-js';
+import { createEffect, createSignal, on, onCleanup, onMount, type Accessor } from 'solid-js';
 import { apiClient } from '~/lib/api';
 import {
   ManagerFollowupVM,
@@ -140,8 +140,16 @@ export function useManagerFollowup(opts: UseManagerFollowupOptions): UseManagerF
     }, delay);
   }
 
+  // Read as soon as the task id is known, and again when it changes. The page
+  // resolves the id after it mounts, so a read made only on mount found no id
+  // and the row of live agents waited for the first poll.
+  createEffect(
+    on(opts.taskId, id => {
+      if (id) void refreshActiveAgents();
+    }),
+  );
+
   onMount(() => {
-    void refreshActiveAgents();
     schedulePoll();
   });
 

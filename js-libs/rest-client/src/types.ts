@@ -1122,6 +1122,12 @@ export interface InboxItem {
   /** The question's text, for a blocked question. */
   question?: string;
   cacheWarmth?: SessionCacheWarmth;
+  /**
+   * The connected server the item lives on, on a daemon that merges its
+   * fleet's inboxes; absent for the daemon's own items. With `id`, it
+   * identifies the item.
+   */
+  server?: string;
 }
 
 /** `GET /api/v1/inbox`. */
@@ -1131,6 +1137,11 @@ export interface InboxResponse {
   generatedAt: string;
   /** The next instant the order changes on its own (ISO 8601). */
   nextChangeAt?: string;
+  /**
+   * On a daemon that merges its fleet's inboxes: the connected servers whose
+   * inbox could not be read (their items are left out, not answered).
+   */
+  degraded?: { server: string; reason: string }[];
 }
 
 /**

@@ -1,0 +1,79 @@
+#+TITLE: =ModeUnavailable::Unmanaged= is in the code and on every unimplemented mode, but specs/User-Onboarding.md § "Data Structures" does not list it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-05
+  :observed_in: agent-harbor @ 386c96d4a (origin/agents merged), read in the source on m4 while reviewing VMP-M9 of milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org
+  :area: specs/User-Onboarding.md § "Data Structures" (=ModeUnavailable=); crates/ah-core/src/resident/mod.rs; crates/ah-cli/src/onboard
+  :END:
+
+  The spec enumerates the reasons a resident-mode checkbox can be disabled,
+  and the code has one more. The spec's list is the only place the reasons
+  are enumerated (the REST examples carry =unavailable_reason: null= only), so
+  a front-end written from the spec cannot render the reason the backend sends
+  most often.
+
+* Observed
+
+  - specs/User-Onboarding.md § "Data Structures", =pub enum ModeUnavailable=:
+    =UnsupportedPlatform=, =NotSignedIn=, =PolicyDenied { detail }=, and, from
+    VMP-M9 (MN-Q13, approved 2026-11-03), =ListenerNotInstalled=.
+  - crates/ah-core/src/resident/mod.rs:110-119: =UnsupportedPlatform=,
+    =Unmanaged= ("This build ships nothing to activate for this mode"),
+    =NotSignedIn=, =PolicyDenied { detail }=; =message()= (line 130) renders
+    =Unmanaged= as "Not available in this installation". The comment on
+    =message()= says these are "the exact strings User-Onboarding.md names",
+    but User-Onboarding.md names no string for =Unmanaged=.
+  - =Unmanaged= is produced for:
+    - autostart when the package ships no resident unit
+      (=impl From<&AutostartStatus> for ModeStatus=, resident/mod.rs:229,
+      from =AutostartState::Unmanaged=, which specs/Auto-Daemonization.md
+      § "Honest status" does specify as the =unmanaged= autostart state);
+    - =quick_launch_shortcuts= and =always_on_voice= on every run, as "not
+      implemented as switches yet" (crates/ah-cli/src/onboard/backend.rs:336-337,
+      crates/ah-cli/src/onboard/wizard.rs:1860-1861);
+    - every mode when the probe itself failed (=unavailable_modes()=,
+      crates/ah-cli/src/onboard/mod.rs:46-58).
+  - crates/ah-cli/src/onboard/wizard.rs:1510 renders it in the TUI.
+
+* Expected
+
+  specs/User-Onboarding.md § "Data Structures" is the enumeration of
+  =ModeUnavailable=, and its =ModeStatus= rule ("Neither control is silently
+  omitted when merely unavailable") means every reason the backend sends is
+  shown to the user, so every variant the code has must be in it, with the
+  string it renders. Not specified for =Unmanaged= itself. Proposed: add
+  =Unmanaged= to the spec's enum with its doc comment and its rendering ("Not
+  available in this installation"), and say which of its three uses are
+  intended.
+
+  Two questions for whoever settles it:
+
+  - =always_on_voice= reports =Unmanaged= today because the switch is not
+    wired to the backend yet. VMP-M9 adds =ListenerNotInstalled= ("Needs the
+    Agent Harbor desktop app") for a computer without the listener's
+    background process. Once the switch is wired, which reason applies when is
+    a spec decision; the two must not both describe the same state.
+  - Using =Unmanaged= for "the probe failed" makes a transient failure read as
+    a property of the installation. Whether that deserves its own reason is
+    not specified.
+
+* Evidence
+
+  From the agent-harbor root at the commit above:
+
+  #+begin_example
+  git grep -n 'ModeUnavailable::Unmanaged' -- 'crates/*.rs'
+  awk '/^pub enum ModeUnavailable/,/^}/' specs/User-Onboarding.md
+  #+end_example
+
+  These are claims about the source, read there. No binary was run.
+
+* Related
+
+  - specs/User-Onboarding.md § "Manager Name and Voice Setup" → "Changes to
+    approved text" (=ListenerNotInstalled=).
+  - specs/Auto-Daemonization.md § "Honest status".
+  - issues/2026-11-05-the-code-still-defaults-the-managers-name-to-harbor.org
+    (MN-Q14 there: how the no-name refusal is represented in =ModeUnavailable=).

@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M2: Vault-Aware Credential and Browser Detection with Smart-Skip Metadata (M1 completion tracking and first-use trigger are committed). M6 (ah enroll folded into ah login, decided 2026-11-04) can start independently.
-  :last_updated: 2026-11-04
-  :current_milestone: M2
+  :next_steps: Implement M3: Immediate Post-Login Account & Vault Synchronization in Onboarding Backend (M1 and M2 are complete). M6 (ah enroll folded into ah login, decided 2026-11-04) can start independently.
+  :last_updated: 2026-11-05
+  :current_milestone: M3
   :executive_summary: Automatic first-use onboarding trigger for CLI and Desktop App, login-first onboarding wizard step order (Connect & Vault Sync -> Run Modes -> Multiplexer/System Setup -> Agents -> Browser Migration), immediate E2E credential vault pull and materialization after sign-in, and smart-skipping of coding-agent credentials and browser sessions already imported and synced in the user's account.
   :status: active
   :END:
@@ -181,32 +181,32 @@
 
 ** M2: Vault-Aware Credential and Browser Detection with Smart-Skip Metadata
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Define `CredentialSource` (`VaultSynced`, `LocalRegistry`, `SystemImportable`, `None`) and add `already_synced: bool` and `credential_source: CredentialSource` to `DetectedAgent` in `crates/ah-core/src/onboard/types.rs` and `AgentInfo` in `crates/ah-rest-server/src/handlers/onboard.rs`.
-    - [ ] Update `detect_agents` in `crates/ah-core/src/onboard/detection.rs` to inspect the Agent Harbor credential registry (`ah_credentials::storage::load_registry`) and vault sync ledger (`vault/sync.toml`) first, marking agents satisfied by synced vault objects as `CredentialSource::VaultSynced` (`already_synced = true`) and local registry entries as `CredentialSource::LocalRegistry` (`already_synced = true`).
-    - [ ] Add `already_synced: bool` to `ServiceCookieStatus` in `crates/ah-core/src/onboard/types.rs` and update `detect_browser_profiles` / `migrate_browser_cookies` in `crates/ah-core/src/onboard/detection.rs` to inspect cookies already materialized in Agent Harbor's managed browser profiles (`~/.local/share/agent-browser-profiles/`) and skip already-synced AI services.
-    - [ ] Remove the pre-wizard `if !has_authenticated_agent { anyhow::bail!(...) }` guard from `crates/ah-cli/src/onboard/mod.rs` so `ah onboard` launches even when zero agents are authenticated prior to Step 1 login and vault sync.
+    - [X] Define `CredentialSource` (`VaultSynced`, `LocalRegistry`, `SystemImportable`, `None`) and add `already_synced: bool` and `credential_source: CredentialSource` to `DetectedAgent` in `crates/ah-core/src/onboard/types.rs` and `AgentInfo` in `crates/ah-rest-server/src/handlers/onboard.rs`.
+    - [X] Update `detect_agents` in `crates/ah-core/src/onboard/detection.rs` to inspect the Agent Harbor credential registry (`ah_credentials::storage::load_registry`) and vault sync ledger (`vault/sync-state.toml`) first, marking agents satisfied by synced vault objects as `CredentialSource::VaultSynced` (`already_synced = true`) and local registry entries as `CredentialSource::LocalRegistry` (`already_synced = true`).
+    - [X] Add `already_synced: bool` to `ServiceCookieStatus` in `crates/ah-core/src/onboard/types.rs` and update `detect_browser_profiles` / `migrate_browser_cookies` in `crates/ah-core/src/onboard/detection.rs` to inspect cookies already materialized in Agent Harbor's managed browser profiles (`~/.local/share/agent-browser-profiles/`) and skip already-synced AI services.
+    - [X] Remove the pre-wizard `if !has_authenticated_agent { anyhow::bail!(...) }` guard from `crates/ah-cli/src/onboard/mod.rs` so `ah onboard` launches even when zero agents are authenticated prior to Step 1 login and vault sync.
 
 *** Verification
     - test_name: test_detect_agents_identifies_vault_synced_and_local_registry_credentials
       file: crates/ah-core/src/onboard/detection.rs
-      description: Verifies that detect_agents marks agents present in accounts.toml and vault/sync.toml as VaultSynced with already_synced = true, and agents with only raw home files as SystemImportable with already_synced = false
-      status: pending
+      description: Verifies that detect_agents marks agents present in accounts.toml and vault/sync-state.toml as VaultSynced with already_synced = true, and agents with only raw home files as SystemImportable with already_synced = false
+      status: passing
 
     - test_name: test_detect_browser_profiles_marks_services_already_in_managed_profile
       file: crates/ah-core/src/onboard/detection.rs
       description: Verifies that when the managed agent browser profile already contains active cookies for ChatGPT and Claude, detect_browser_profiles sets already_synced = true for those services and migrate_browser_cookies skips them
-      status: pending
+      status: passing
 
     - test_name: test_onboard_starts_when_installed_agents_are_not_yet_authenticated
       file: crates/ah-cli/tests/onboard_wizard_e2e.rs
       description: Verifies that ah onboard does not bail before opening the wizard when agents are installed but unauthenticated prior to Step 1 sign-in
-      status: pending
+      status: passing
 
 *** Implementation Details
     Add a helper `DetectedBrowserProfile::has_unsynced_services(&self) -> bool`
@@ -215,10 +215,39 @@
     this predicate to skip the Browser Credential Migration step altogether when
     vault sync already covers every local browser service.
 
+    As built:
+    - Vault-sync ledger: `vault/sync-state.toml` with the existing
+      `ah_vault::SyncState` schema, not the `vault/sync.toml` name this
+      milestone first gave. A synced account is one whose
+      `ah_vault::object_id(name, software.cli_arg())` is in the ledger AND
+      whose account is in the registry. Detection reads the ledger and never
+      writes it.
+    - Milestone text corrected at the two `sync.toml` mentions (deliverable and
+      verification description). No other milestone text changed.
+    - Step decision: the pre-wizard bail is removed, so `ah onboard` opens with
+      zero authenticated agents. The Agents step keeps its existing Enter
+      re-prompt when nothing selectable is chosen. That is a re-prompt, not a
+      bail, and it does not refuse startup. Sign-in still follows the Agents
+      step until M4 reorders the wizard, so until then a user with no
+      authenticated agent can only cancel from that step.
+    - `ah-core` gained a dependency on `ah-vault` (Cargo.toml and Cargo.lock).
+    - Minor note: `stored_credentials` reads the ledger and registry with
+      blocking file I/O inside the async `detect_agents`. The reads are small
+      and happen once per call; left as is.
+    - Unrelated pre-existing failures in ah-cli (about 129, not run here) and
+      in ah-rest-server (`acp_session_new_includes_model_catalog`,
+      `devcontainer_image_task_launch_live`, `rate_limit_wake_resumes_own_workspace`)
+      are not in M2 scope.
+
 *** Key Source Files
-    - crates/ah-core/src/onboard/types.rs - `CredentialSource`, `DetectedAgent`, and `ServiceCookieStatus` types
-    - crates/ah-core/src/onboard/detection.rs - Vault-aware agent and browser cookie detection
-    - crates/ah-cli/src/onboard/mod.rs - Precondition checks for `ah onboard`
+    - crates/ah-core/src/onboard/types.rs - `CredentialSource`, `DetectedAgent`, `ServiceCookieStatus`, `has_unsynced_services`
+    - crates/ah-core/src/onboard/detection.rs - Vault-aware agent and browser cookie detection, managed-profile check
+    - crates/ah-core/src/onboard.rs - re-exports `CredentialSource`
+    - crates/ah-core/Cargo.toml - adds `ah-vault` dependency
+    - crates/ah-cli/src/onboard/mod.rs - pre-wizard authentication bail removed
+    - crates/ah-cli/src/onboard/wizard.rs - browser step gated on `has_unsynced_services`
+    - crates/ah-cli/tests/onboard_wizard_e2e.rs - zero-authenticated start test
+    - crates/ah-rest-server/src/handlers/onboard.rs - `AgentInfo` carries `already_synced` and `credential_source`
 
 ** M3: Immediate Post-Login Account & Vault Synchronization in Onboarding Backend
    :PROPERTIES:

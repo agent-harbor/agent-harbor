@@ -105,6 +105,116 @@ Why `cleanup_token`?
 
 Providers expose the same operations via the trait; the Workspace Manager and Agent Time‑Travel are provider‑agnostic.
 
+## Build-Cache Warmth in Isolated Branches
+
+A core objective (above) is that an isolated branch builds **as warm as the host
+would** — a one-line source change recompiles only what changed, not the world —
+_without_ the branch's build writes touching the host or any sibling branch.
+This section states that objective as requirements and the mechanism that
+satisfies them. It applies to every CoW provider (ZFS clone, Btrfs snapshot,
+AgentHarborFS branch); Git-worktree isolation cannot meet it and is the cold
+fallback.
+
+### Requirements
+
+- **FSS-AREQ-WARM1 (inherit, don't copy).** Preparing a branch MUST make the
+  base workspace's build cache available to the branch at **zero copy cost**, by
+  CoW inheritance of the backing filesystem — never by copying the target
+  directory.
+- **FSS-AREQ-WARM2 (inherited artifacts are actually reused).** The inherited
+  cache MUST be _valid_ for the branch, not merely present: the build tool's
+  cache keys MUST resolve identically in the branch and on the host. Cargo keys
+  its fingerprints on absolute paths (the workspace root, `CARGO_TARGET_DIR`, the
+  `rustc`/wrapper path) and on toolchain identity; if any differ, every crate is
+  rebuilt despite the artifacts being present. Meeting this is the purpose of
+  **path preservation**: the branch is mounted at the base's canonical path so
+  those keys match.
+- **FSS-AREQ-WARM3 (writes are branch-private and reclaimed).** A branch's build
+  writes — new object files, test binaries, and the incremental graph — MUST
+  diverge into that branch's own CoW storage, MUST NOT mutate the base cache or
+  any sibling branch's cache, and MUST be reclaimed when the branch is torn down.
+  **There is no shared, writable cache directory across branches.** Branches use
+  the _same path_ (FSS-AREQ-WARM2), which can look like one shared directory, but
+  each is a distinct CoW view: the only sharing is read-only inheritance of the
+  base's blocks, so concurrent branches never contend and never accumulate in a
+  common location.
+- **FSS-AREQ-WARM4 (incremental stays on and effective).** Isolation MUST NOT
+  force a cold or non-incremental build. The branch inherits the base's
+  incremental compilation state (via FSS-AREQ-WARM1) and continues from it.
+  (Batch/CI runs may still disable incremental for disk reasons — an independent
+  policy set at the invocation layer, e.g. the Justfile test recipes'
+  `CARGO_INCREMENTAL=0` default with a per-run opt-out — orthogonal to this
+  requirement.)
+- **FSS-AREQ-WARM5 (the session's build environment is PRESERVED from the
+  launcher, not re-derived).** The environment inside the branch MUST resolve the
+  same build-cache locations and toolchain as a host build — `CARGO_TARGET_DIR`,
+  `CARGO_HOME`, `XDG_CACHE_HOME`, and the pinned compiler/toolchain on `PATH`.
+  These are owned by the **dev shell**, which keys `CARGO_TARGET_DIR` on
+  `${XDG_CACHE_HOME:-$HOME/.cache}/ah/cargo-target/<first 16 hex of the SHA-256 of
+the canonical repo path>` (mirroring `ah_core::workspace::workspace_id`), so a
+  launcher running inside the dev shell already has them set and valid for the
+  canonical path. The launch MUST **preserve** them into the session unchanged:
+  it MUST NOT re-derive them (the dev shell is the single source of truth;
+  re-deriving risks drift) and MUST NOT scrub or drop them. The two exec paths
+  differ in how preservation is achieved and MUST both honor it:
+  - a raw (no-sandbox) exec inherits the launcher's environment, and
+    `CARGO_TARGET_DIR` is **not** an internal/scrubbed variable, so it is
+    preserved as-is;
+  - a sandboxed exec passes only an allowlisted bounded environment, which today
+    admits `XDG_CACHE_HOME`/`CARGO_HOME`/`RUSTUP_HOME`/`GOPATH`
+    (`sandbox-fs` `DEFAULT_TOOL_CACHE_DIRS`) but **not `CARGO_TARGET_DIR`**; the
+    allowlist MUST be extended to carry `CARGO_TARGET_DIR` or sandboxed branch
+    builds go cold.
+
+  A launch whose launcher does **not** have these set — `ah` started outside the
+  dev shell — has nothing to preserve and builds cold into a per-directory
+  default (`./target`); establishing the dev environment for the launcher is
+  therefore part of the contract. (The current non-conformance for launchers that
+  trust a foreign `IN_NIX_SHELL` is tracked in
+  [the dev-shell launcher issue](../../issues/2026-10-29-dev-shell-launchers-trust-any-in-nix-shell-so-a-host-home-launch-from-a-foreign-nix-shell-builds-cold.org).)
+
+### Mechanism
+
+1. **Cache inside the snapshotted subtree.** The build cache lives under a
+   directory the provider snapshots — for the ZFS/Btrfs home-clone path, the
+   shared cache root under `~/.cache` (`CARGO_TARGET_DIR` and `CARGO_HOME` default
+   beneath `${XDG_CACHE_HOME:-$HOME/.cache}/ah/`), which is inside the cloned
+   dataset. The clone therefore contains the warm cache as a CoW copy of the
+   base's blocks at its usual path ("the whole dataset — sibling repositories,
+   caches — is the clone's copy at its usual paths"). (FSS-AREQ-WARM1)
+2. **Path preservation validates the inheritance.** The branch is mounted at the
+   base's canonical path (Linux: mount namespace + bind/mount-over of the clone;
+   macOS/Windows: AgentHarborFS path-preserving mount), so `CARGO_TARGET_DIR`
+   (keyed on the canonical path) resolves to the same id and every absolute path
+   cargo fingerprints is identical to the host's; inherited artifacts validate
+   instead of rebuilding. (FSS-AREQ-WARM2)
+3. **Writes diverge into the branch.** CoW semantics send the branch's new blocks
+   (fresh artifacts, incremental data) to the branch's own storage; the base and
+   siblings are untouched. Teardown destroys the branch's dataset/subvolume/branch
+   and reclaims exactly those divergent blocks (the `cleanup_token` path).
+   (FSS-AREQ-WARM3)
+4. **Environment preservation, not re-derivation.** The dev shell computes the
+   build-cache environment once, keyed on the canonical path, when the launcher
+   enters it. The launch carries that environment through to the agent unchanged:
+   on a raw exec by inheritance (the scrub list excludes the tool-cache and
+   target variables), and on a sandboxed exec by the bounded-environment
+   allowlist (which MUST list `CARGO_TARGET_DIR` alongside the other tool-cache
+   variables). Because path preservation makes those exact paths valid inside the
+   branch, the preserved `CARGO_TARGET_DIR` points at the CoW-inherited warm
+   cache, so both `just`-mediated and bare `cargo` builds are warm. `ah`
+   deliberately does **not** recompute these paths itself — the dev shell is their
+   single source of truth, and preserving them keeps the two in agreement without
+   duplicating the derivation. (FSS-AREQ-WARM4, FSS-AREQ-WARM5)
+
+### Why Git-worktree isolation cannot be warm
+
+A Git worktree is a separate directory at a **different** absolute path, not a
+CoW view at the canonical path. It therefore fails FSS-AREQ-WARM2 (cargo
+fingerprints differ → full rebuild) and has no CoW inheritance for
+FSS-AREQ-WARM1. Git isolation is the correctness fallback where no CoW provider
+or path-preserving mount is available; it is cold by construction, and callers
+that need warmth MUST use a CoW provider with path preservation.
+
 ## Configuration
 
 Two top‑level options select snapshotting and working‑copy strategies. Both default to `auto`.

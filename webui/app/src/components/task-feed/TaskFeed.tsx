@@ -16,7 +16,7 @@ import { FleetLaunchNotices } from './FleetLaunchNotices';
 import { TaskFeedHeader } from './TaskFeedHeader';
 import { TaskFeedDraftsSection } from './draft/TaskFeedDraftsSection';
 import { TaskFeedSessionsSection } from './session/TaskFeedSessionsSection';
-import { TaskFeedTasksSection } from './task/TaskFeedTasksSection';
+import { TaskFeedTasksSection, taskSessionIds } from './task/TaskFeedTasksSection';
 
 type TaskFeedProps = {
   draftTasks?: DraftTask[];
@@ -220,7 +220,10 @@ export const TaskFeed = (props: TaskFeedProps) => {
             fallback={<TaskFeedSessionsSection initialSessions={props.initialSessions} />}
           >
             <TaskFeedTasksSection tasks={props.initialTasks!.tasks} />
-            <TaskFeedSessionsSection initialSessions={props.initialSessions} fleetOnly />
+            <TaskFeedSessionsSection
+              initialSessions={props.initialSessions}
+              besideTasks={taskSessionIds(props.initialTasks!.tasks)}
+            />
           </Show>
         </div>
       </section>
