@@ -129,23 +129,23 @@
    :END:
 
 *** Deliverables
-    - [ ] S1: createDashboardPageVM owns what the route owns today (the tasks, sessions, drafts and agents reads, the org and project scope from the URL, the plugin inbox flags, the repository catalog); DashboardPageView renders what the route renders; the three routes (index.tsx, index.csr.tsx, index.ssr.tsx) only wire
+    - [x] S1: createDashboardPageVM owns what the route owns today (the tasks, sessions, drafts and agents reads, the org and project scope from the URL, the plugin inbox flags, the repository catalog); DashboardPageView renders what the route renders; the three routes (index.tsx, index.csr.tsx, index.ssr.tsx) only wire
     - [ ] S2: DashboardServices (api, sessions, drafts, repositoryCatalog, platform, router) with the live implementation over the app contexts and a strict fake over fixtures; the Pages/Dashboard story renders DashboardPageView over the fake
     - [ ] S3: DashboardPageView adopts the DashboardContent composition of the story and keeps the TaskFeed behaviour the story lacks (fleet launch notices, the tasks section, keyboard navigation with its announcements, the plugin inbox); the story-local dashboard layout is deleted
     - [ ] S4: the dashboard routes and story are off the allowlist; each TDP and WTA requirement that names the dashboard is re-evaluated
 
 *** Verification
     - test_name: wta_areq9_dashboard_view_model_reads_only_through_its_services
-      description: S1. The ViewModel built over a fake with no network renders the loading state, then the page; a read the fake does not answer fails by name
-      status: pending
+      description: S1. Over fake services and with fetch failing the test, the View shows the loading state until every read settled (a route with no agents read does not wait for one), then hands the feed what the services answered, the model names, the catalog and the plugin inbox only when the services have them, and the team switcher selects through the services
+      status: passing
       file: webui/app/src/pages/__tests__/dashboard-view-model.test.tsx
     - test_name: wta_areq9_dashboard_scope_comes_from_the_url_for_every_read
       description: S1. An org_id and project_id in the URL scope the sessions and drafts reads and the repository catalog, and an isolated test tenant skips the tasks read, as the routes do today
-      status: pending
-      file: webui/app/src/pages/__tests__/dashboard-view-model.test.tsx
+      status: passing
+      file: webui/app/src/pages/__tests__/dashboard-live-services.test.tsx
     - test_name: wta_areq9_the_three_dashboard_routes_render_the_same_view
       description: S1. index.tsx, index.csr.tsx and index.ssr.tsx render the same structural signature over the same fake services
-      status: pending
+      status: passing
       file: webui/app/src/pages/__tests__/dashboard-routes.test.tsx
     - test_name: wta_areq7_dashboard_route_and_story_have_equal_structure
       description: S2 and S3. The route and the Pages/Dashboard story render the same structural signature against the same mock services
