@@ -413,3 +413,97 @@
     here (the step needs Nix plus a 60-minute run, and auto-GC under disk
     pressure is not reproducible on demand). My own reading is (1), with (3)
     as the real cure.
+
+* Tenth entry: m3 killed the darwin gate mid-job at its disk floor (run 41947949632)
+
+  =Rust tests | aarch64-darwin= concluded =failure= on =m3-agent-harbor-001=
+  having failed *no test*. Its steps:
+
+  | 1--20 | =success= / =skipped= | SQLCipher spike, complete plugin-host package, gosti binding gate, GuiAssert binding gate, =Check compilation= -- every suite that ran, passed |
+  | 21    | =in_progress=, conclusion *NULL* | =Install Node.js dependencies= |
+  | 22--28, 53--56 | =pending=, conclusion *NULL* | through =Complete runner= |
+
+  That is the lost-host signature this ledger established: a killed job leaves
+  null conclusions through its post-steps and =Complete runner=, where a failed
+  test leaves its own step =failure= and its post-steps =success=.
+
+  The host is m3, and it was at its disk floor at the time -- independently
+  observed from the same machine: the local test guard refused with
+  =free=16GiB required=20GiB=, =df= read 13 GiB of 1.9 TB (100% used), and
+  shortly after, this session's own tooling hit ENOSPC. The two observations
+  corroborate each other; neither depends on the other's reading.
+
+  Darwin's third consecutive run with no failing test of its own, and the
+  tenth required-gate failure in this ledger traced to a resource fault
+  rather than to the tree. Nothing was collected or deleted from here: disk
+  relief on m3 is the operator's.
+
+* Eleventh entry: the Linux shard's seven failures are one loaded host
+
+  =Rust tests | x86_64-linux= concluded =failure= on
+  =gpu-server-001-agent-harbor-002= -- this ledger's titular host -- with
+  =21409 tests run: 21402 passed, 3 failed, 4 timed out=. The step ran 70.6
+  minutes. Unlike the darwin job this *is* the failed-test signature (step 23
+  =failure=, post-steps =success=), so the failures are real events; the
+  question is their cause.
+
+** The distribution, which is the evidence
+
+   | observation                   | value                                      |
+   |-------------------------------+--------------------------------------------|
+   | tests marked =SLOW= (>30 s)   | 23, of which 16 *passed* at 30--64 s       |
+   | the four timeouts             | 60.070, 60.502, 61.066, 61.455 s           |
+   | =hostile_markup= overshoot    | 2.364645073 s against a 2 s budget (+18%)  |
+
+   Four independently slow tests do not cluster within 1.5 s of the 60 s kill;
+   a load-shifted distribution does exactly that. And sixteen unrelated tests
+   running 10--50x their usual duration -- =session_git_*=, =vm::recipe::*=,
+   =session_priority_round_trips= -- is contention observed *without* reference
+   to the failures, so the reasoning is not circular.
+
+** Why the host was loaded is documented in the workflow
+
+   =ci.yml='s own =test-matrix= job says it:
+
+   #+begin_quote
+   The current one-shot GARM scale set is backed by one 32-core host. A
+   workspace build happens in every nextest partition, so launching three
+   partitions together triples compilation and oversubscribes the host without
+   increasing test coverage. Scale this back out once the ephemeral pool spans
+   multiple capacity providers.
+   #+end_quote
+
+   Hence =LINUX_SHARDS=1=, =MACOS_SHARDS=1=. And the bare-metal pool that
+   =lint= requires (=[self-hosted, linux, x64, bare-metal]=) is four runners
+   across *two* physical hosts, two apiece -- =gpu-server-001= and
+   =gpu-server-002= -- shared between =lint=, =Sandbox isolation=, the
+   Postgres leg and the Rust Linux shard. Two runners on one machine contend
+   for its cores by construction.
+
+   So the capacity model is known and already compensated for once. The seven
+   failures are what is left of that compensation being insufficient.
+
+** What I did NOT do
+
+   No =slow-timeout= overrides were added for the four timeouts. An override
+   is the right instrument for a test that is *inherently* slower than the
+   budget -- as for =ah-source-snapshot= earlier in this campaign, where the
+   recursive case genuinely needed longer. It is the wrong instrument for a
+   test that is fast on a quiet host, because it hides the capacity problem
+   and buys nothing when the next contended run pushes a different four tests
+   over the line. Papering over a measured host problem with seven per-test
+   exemptions would make the gate quieter and less truthful.
+
+** The deciding experiment, and the question
+
+   A re-run of this shard on an uncontended runner. If the seven pass, the
+   reading above holds and nothing in the tree needs changing.
+
+   The question for whoever owns the fleet: the workflow's own comment names
+   the fix ("scale this back out once the ephemeral pool spans multiple
+   capacity providers"). Until then, is one 32-core ephemeral host plus two
+   doubled-up bare-metal hosts enough to run a 21,409-test gate with
+   wall-clock assertions in it? The alternative reading -- that the budgets
+   themselves are too tight for the fleet as it exists -- is also actionable,
+   and cheaper, but it means accepting that =hostile_markup='s 2 s is a
+   statement about the host and not about the algorithm.

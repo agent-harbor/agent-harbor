@@ -688,6 +688,61 @@ from a terminal; sessions the daemon launched itself through its REST
 executor are bound to its lifetime and end with any daemon exit, graceful,
 watchdog-cut or forced.
 
+### Test-run binding
+
+A daemon started on demand is detached and, by default, effectively never
+idles out, so a daemon a **test** caused outlives the test unless something
+stops it. Harness `Drop`s and watchdogs stop some of them; none of them runs
+when the test run itself is killed (a session's command timeout, the OOM
+killer), and a test whose harness has no such hook stops nothing. On
+2026-11-05 a shared host had 133 debug daemons, each hours older than its
+test, polling the host's ZFS until it melted
+(`issues/2026-11-05-leaked-test-daemons-poll-host-zfs-and-melt-the-host.org`).
+So the daemon binds itself to its test run
+(`crates/ah-cli/src/daemon/test_run_binding.rs`), independent of any harness:
+
+- **Owner.** `scripts/run-test-suite.sh` exports its own identity:
+  `AH_TEST_SUITE_RUN_ID`, `AH_TEST_SUITE_OWNER_PID` and
+  `AH_TEST_SUITE_OWNER_START_TIME` (on Linux the kernel start time in clock
+  ticks, field 22 of `/proc/<pid>/stat`; elsewhere the start time `ps` reports). Every test
+  process inherits it, and the spawner passes it on to the daemon (its
+  environment sanitization strips only recorder-scoped variables). A daemon
+  whose environment holds a well-formed owner pid and start time polls that
+  process once a second and shuts down once it is gone, is a zombie, or its
+  pid names a process with another start time. Nothing in the suite has to run
+  for this, so it holds when the suite is `SIGKILL`ed. Without `/proc` only the
+  pid's existence is checked: a reused pid keeps a daemon alive longer, never
+  ends one wrongly.
+- **Home.** Under the test harness only (`NEXTEST` or `AH_TEST_HARNESS` in
+  the environment, `ah_domain_types::test_harness::under_test_harness`), the
+  daemon also polls its `AH_HOME` and the directory holding its PID file, and
+  shuts down once one of them, having existed, is removed. A test that ends
+  normally drops its temporary home, and its daemon goes with it while the
+  suite runs on. A directory is watched only from the first poll that finds
+  it, so a daemon that creates its home is not taken for one whose home went
+  away.
+
+The shutdown is the graceful one above, entered as if a signal had arrived
+(its reason is logged as `test-run owner gone` or `test home removed`). The
+watch is armed at the start of the daemon's run, before its slow startup steps;
+a daemon that has still not shut down 30 seconds after the release (one stuck
+in its startup, before it awaits its shutdown arm) ends with `_exit`. Without
+the owner variables and outside the test harness nothing is watched: a
+production daemon's lifetime is unchanged.
+
+Two rules keep the binding effective. A test that scrubs its child's
+environment of `AH_*` variables keeps `AH_TEST_SUITE_*`. And a daemon of the
+run that is still running when the suite command ends outlived its test while
+its home stayed: `scripts/check-test-daemons.sh`, run by `run-test-suite.sh`
+before its process cleanup, finds such daemons by this run's
+`AH_TEST_SUITE_RUN_ID` in `/proc/<pid>/environ` (never by path), waits a
+grace period (`AH_TEST_DAEMON_GRACE_SECONDS`, default 35: long enough for a daemon
+released just before the suite ended to finish its shutdown or `_exit`), prints each
+survivor (pid, start, test, `AH_HOME`, command line), stops it, and fails the
+run even when every test passed. Separately, a daemon under the test harness
+runs no host-wide ZFS pass unless its test asks for one
+([FS-Snapshots-Overview.md § Tests never reach a real dataset](FS-Snapshots/FS-Snapshots-Overview.md#tests-never-reach-a-real-dataset)).
+
 ## Foreground agents and the executor-enrollment analogy
 
 ### The two-process model
@@ -2106,3 +2161,5 @@ inherits. The new spec inherits and extends those tests:
 - [`crates/ah-cli/tests/daemon_discovery.rs`](../crates/ah-cli/tests/daemon_discovery.rs): Automatic daemon spawning upon stale or missing socket discovery
 - [`crates/ah-server/tests/readiness_handshake.rs`](../crates/ah-server/tests/readiness_handshake.rs): Daemon socket readiness and startup handshake verification
 - [`crates/ah-cli/tests/daemon_installed_version_activation.rs`](../crates/ah-cli/tests/daemon_installed_version_activation.rs): Package manager version activation and hot handoff
+- [`crates/ah-cli/tests/daemon_test_run_binding.rs`](../crates/ah-cli/tests/daemon_test_run_binding.rs): A daemon an `ah` command auto-starts under the test harness ends when its test-run owner is `SIGKILL`ed and when its test home is removed; outside the harness it does neither (§ Test-run binding)
+- [`crates/cargo-test-catalog/tests/check_test_daemons.rs`](../crates/cargo-test-catalog/tests/check_test_daemons.rs): The suite guard names and stops a daemon of its own run that outlived its test, fails, and leaves other runs' daemons alone
