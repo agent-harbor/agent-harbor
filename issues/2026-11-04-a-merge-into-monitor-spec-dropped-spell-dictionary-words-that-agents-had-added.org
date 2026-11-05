@@ -1,0 +1,57 @@
+#+TITLE: A merge of origin/agents into monitor-spec dropped spell dictionary words that agents had added, so cspell fails on agents
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-04
+  :observed_in: agents @ 386c96d4a4 (home-pc), =prek run --files specs/Packaging.md= during the BPP-M2h review
+  :area: =.cspell.json= (=words=); =scripts/merge-spell-dicts.py= (the =spell-dict= merge driver)
+  :owner: whoever owns the spell-dictionary merge driver; found and restored by the BPP-M2h review
+  :milestone: [[file:../milestones/2026-11-02-Background-Process-Packaging.milestones.org][BPP-M2h]]
+  :END:
+
+* Observed
+
+  On agents @ 386c96d4a4 the cspell hook fails on a file nobody changed
+  since it last passed:
+
+  #+begin_example
+  specs/Packaging.md:2451:194 - Unknown word (appindicator)
+  specs/Packaging.md:2451:208 - Unknown word (xkbcommon)
+  specs/Packaging.md:2451:233 - Unknown word (libglvnd)
+  specs/Packaging.md:2451:507 - Unknown word (FONTCONFIG)
+  #+end_example
+
+  Those words were in =.cspell.json= at 6cc7ed9632 (they came with
+  9aa75e9ff0, BPP-M2) and are gone at 386c96d4a4, with fifteen others. Thirteen
+  of the fifteen are still used in tracked files (=writeln= in 828 of them):
+  appindicator, brancher, canopylabs, fixpoint, fontconfig, libglvnd,
+  localise, pyrepl, thresholding, undrained, unlabel, writeln, xkbcommon.
+  =hseq= and =reowned= are no longer used.
+
+  The first commit without them is 74cb8820b8, "Merge remote-tracking
+  branch 'origin/agents' into monitor-spec". Its agents parent 70f37f41f6
+  has the words; its other parent d5006797df and the merge base c782120792
+  do not. A three-way merge of the word list keeps an addition made on one
+  side only, so the merge result should have had them. Later merges of
+  agents into other branches then carried the shortened list back to agents.
+
+* Expected
+
+  A merge keeps every word that either side added (the spell-dict driver
+  exists for that), and a file that passed cspell keeps passing until it
+  changes.
+
+* Mitigation
+
+  The BPP-M2h change restores the thirteen words still in use, each at its
+  former sorted position. Why 74cb8820b8 lost them (the driver, or a
+  conflict resolved toward one side) is not established; nothing here
+  changes the driver.
+
+  bcaa61b897 (PMON-M1) restored the same words on agents independently, and
+  its list in turn lacks seven words agents had meanwhile added (fmon,
+  sysexits, tempfail, ghjk, glab, kbwe, vwxy), the same symptom again. The
+  merge of agents into bg-packaging (4ced07aa1f) went through the spell-dict
+  driver and kept every word from both sides, so agents has all of them
+  once BPP-M2h lands. The cause is still open.

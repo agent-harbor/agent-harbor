@@ -68,6 +68,15 @@ Build contract:
   binary is compiled. The release pipeline runs `just build-webui-csr-embed`
   before the Linux package/portable/musl builds and before the Docker build; the
   macOS/Windows Electron builds run the CSR build before compiling `ah`.
+- `git add`-ing the bundle dirties the tree, and the release-channel Nix
+  outputs refuse a dirty tree ([Local-State-Channels.md § Build
+  channels](Local-State-Channels.md#build-channels)). A release job step that
+  evaluates them therefore runs before the embed in that job. The Linux
+  packages job builds the Electron x64 app, whose bundled CLI is the
+  `*-portable-release` Nix outputs, before `just build-webui-csr-embed`. With
+  no git-tracked bundle the flake builds the CSR bundle itself and embeds that
+  (`webuiClientDir` in `nix/packages.nix`), as in the dedicated Electron x64
+  job, which has no embed step.
 - `crates/ah-rest-server/build.rs` declares `rerun-if-changed` on
   `webui/app/dist/client/`, so incremental builds re-embed a rebuilt bundle.
 - The embed is `#[allow_missing = true]` (a missing bundle does not fail

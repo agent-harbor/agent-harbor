@@ -328,19 +328,21 @@ async fn repaint_agent(state: &ViewerState) {
     paint(&attach_chrome::repaint(&state.snapshot(), rows, cols)).await;
 }
 
-/// What the palette made of the keys typed while it was open.
+/// What the palette made of one chunk of keys.
 enum PaletteStep {
     /// Escape or Enter: close the palette.
     Dismiss,
-    /// A key the palette names.
+    /// A command named by the chunk (a key sequence the palette maps to one).
     Command(Command),
-    /// Anything else: the palette stays open and the key goes nowhere.
+    /// Printable text, and what is left of the filter after backspaces.
+    Filter(String),
+    /// Anything else: the palette stays as it is.
     Stay,
 }
 
 /// The palette's reading of one chunk of keys. None of them reach the agent
 /// while the palette is open.
-fn palette_step(chunk: &[u8]) -> PaletteStep {
+fn palette_step(chunk: &[u8], filter: &str) -> PaletteStep {
     if chunk.windows(3).any(|w| w == b"\x1bOS") || chunk.windows(5).any(|w| w == b"\x1b[14~") {
         return PaletteStep::Command(Command::SwitchTui);
     }
@@ -350,14 +352,37 @@ fn palette_step(chunk: &[u8]) -> PaletteStep {
     if chunk == [0x1b] || chunk.iter().any(|byte| *byte == b'\r' || *byte == b'\n') {
         return PaletteStep::Dismiss;
     }
-    PaletteStep::Stay
+    if chunk.contains(&0x7f) || chunk.contains(&0x08) {
+        let mut next = filter.to_string();
+        for _ in chunk.iter().filter(|b| **b == 0x7f || **b == 0x08) {
+            next.pop();
+        }
+        return PaletteStep::Filter(next);
+    }
+    let typed: String = chunk
+        .iter()
+        .filter(|byte| byte.is_ascii_graphic() || **byte == b' ')
+        .map(|byte| char::from(*byte))
+        .collect();
+    if typed.is_empty() {
+        return PaletteStep::Stay;
+    }
+    PaletteStep::Filter(format!("{filter}{typed}"))
 }
 
 /// Show the palette and read keys until one of them closes it or names a
 /// command. `rest` holds keys that came in the same read as the leader.
 async fn palette_session(mut rest: Vec<u8>, stdin: &mut tokio::io::Stdin) -> Option<Command> {
+    let rows_all = attach_chrome::palette_rows();
+    let mut filter = String::new();
     let (cols, rows) = current_viewport();
-    paint(&attach_chrome::palette(rows, cols)).await;
+    paint(&attach_chrome::palette(
+        rows,
+        cols,
+        &filter,
+        &attach_chrome::filtered_rows(&rows_all, &filter),
+    ))
+    .await;
     let mut buf = [0u8; 1024];
     loop {
         let chunk = if rest.is_empty() {
@@ -369,11 +394,20 @@ async fn palette_session(mut rest: Vec<u8>, stdin: &mut tokio::io::Stdin) -> Opt
         } else {
             std::mem::take(&mut rest)
         };
-        match palette_step(&chunk) {
+        match palette_step(&chunk, &filter) {
             PaletteStep::Dismiss => return None,
             PaletteStep::Command(command) => return Some(command),
-            PaletteStep::Stay => {}
+            PaletteStep::Filter(next) => filter = next,
+            PaletteStep::Stay => continue,
         }
+        let (cols, rows) = current_viewport();
+        paint(&attach_chrome::palette(
+            rows,
+            cols,
+            &filter,
+            &attach_chrome::filtered_rows(&rows_all, &filter),
+        ))
+        .await;
     }
 }
 
@@ -383,6 +417,11 @@ async fn palette_session(mut rest: Vec<u8>, stdin: &mut tokio::io::Stdin) -> Opt
 async fn run_tui(state: &ViewerState) {
     state.suspended.store(true, std::sync::atomic::Ordering::SeqCst);
     paint(b"\x1b[r\x1b[2J\x1b[H").await;
+    // The viewer holds raw mode from `RawModeGuard::engage`. The TUI is a child
+    // that expects a terminal it can configure, so the viewer lets go of raw
+    // mode for the child's run; crossterm keeps the saved state, so re-entering
+    // raw mode is only meaningful after this explicit disable.
+    let _ = crossterm::terminal::disable_raw_mode();
     let program = std::env::var_os(TUI_COMMAND_ENV);
     let status =
         tokio::task::spawn_blocking(move || -> std::io::Result<std::process::ExitStatus> {
@@ -400,6 +439,16 @@ async fn run_tui(state: &ViewerState) {
             component = "ah-cli",
             operation = "attach",
             "the AH TUI did not run; back to the agent's screen"
+        );
+    }
+    // The TUI restores the terminal to cooked mode when it exits, and the viewer
+    // takes keys as bytes again only in raw mode: put it back before the repaint.
+    let raw = crossterm::terminal::enable_raw_mode();
+    if raw.is_err() {
+        tracing::warn!(
+            component = "ah-cli",
+            operation = "attach",
+            "could not put the terminal back in raw mode after the AH TUI"
         );
     }
     state.suspended.store(false, std::sync::atomic::Ordering::SeqCst);
