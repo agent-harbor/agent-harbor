@@ -2565,6 +2565,10 @@ renderers. A failed step fails the release; no build step may ignore a failure.
 It runs at the end of the build and again in electron-builder's `beforePack` hook, so
 a package cannot ship without them, whichever recipe produced it.
 
+A Nix output that a release recipe copies stays rooted until the copy has finished
+(`scripts/lib/nix-gc-roots.sh`). Any Nix command on the host can start an automatic
+garbage collection, and an output with no root does not survive one.
+
 ## Key Source Files
 
 | File                                                          | Purpose                                                                      |

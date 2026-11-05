@@ -188,6 +188,9 @@ jobs:
       - name: Verify Electron release builds carry every preload and renderer
         run: just test-electron-build-outputs --contract-only
 
+      - name: Verify release builds hold a GC root until their outputs are copied
+        run: just test-nix-gc-roots
+
       - name: Verify Windows builds compile ggml for a portable CPU
         run: just test-windows-ggml-portable
 

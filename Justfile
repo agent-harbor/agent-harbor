@@ -4784,6 +4784,11 @@ test-electron-linux-release-channels:
 test-electron-build-outputs *args:
     @python3 "{{root-dir}}/tests/electron_build_outputs_test.py" "$@"
 
+# Release outputs stay GC-rooted until copied. Uses the real Nix store with a
+# handful of tiny fixture paths.
+test-nix-gc-roots:
+    @python3 "{{root-dir}}/tests/nix_gc_roots_test.py"
+
 # Keep ah-cli's compile-time macOS launchd unit inside the filtered Nix
 # workspace source without admitting the whole packaging tree.
 test-macos-server-plist-fileset-contract:
@@ -8197,7 +8202,9 @@ build-ai-agents-darwin:
     fi; \
     echo "Building AI agent binaries for macOS ($TRIPLE) via Nix..."; \
     echo "Building ai-coding-agents package..."; \
-    if ! NIX_OUT=$({{nix}} build .#ai-coding-agents --print-out-paths --no-link); then \
+    source "{{root-dir}}/scripts/lib/nix-gc-roots.sh"; \
+    ah_nix_gc_roots_begin; \
+    if ! NIX_OUT=$(ah_nix_build_rooted ai-coding-agents .#ai-coding-agents); then \
         echo "Error: nix build .#ai-coding-agents failed"; \
         exit 1; \
     elif [ -z "$NIX_OUT" ]; then \
@@ -8363,12 +8370,18 @@ build-sandbox-tools-darwin:
     fi
     @echo "Building portable sandbox-tools for macOS..."
     @mkdir -p nix-out/sandbox-tools
-    @SANDBOX_TOOLS_PATH=$({{nix}} build .#sandbox-tools-portable --print-out-paths --no-link) && \
-        echo "Copying sandbox-tools from $SANDBOX_TOOLS_PATH..." && \
-        chmod -R u+w nix-out/sandbox-tools 2>/dev/null || true && \
-        rm -rf nix-out/sandbox-tools/* && \
-        cp -r "$SANDBOX_TOOLS_PATH/bin" nix-out/sandbox-tools/ && \
-        cp -r "$SANDBOX_TOOLS_PATH/lib" nix-out/sandbox-tools/ 2>/dev/null || mkdir -p nix-out/sandbox-tools/lib
+    @source "{{root-dir}}/scripts/lib/nix-gc-roots.sh"; \
+        ah_nix_gc_roots_begin; \
+        SANDBOX_TOOLS_PATH=$(ah_nix_build_rooted sandbox-tools-portable .#sandbox-tools-portable); \
+        echo "Copying sandbox-tools from $SANDBOX_TOOLS_PATH..."; \
+        chmod -R u+w nix-out/sandbox-tools 2>/dev/null || true; \
+        rm -rf nix-out/sandbox-tools/*; \
+        cp -r "$SANDBOX_TOOLS_PATH/bin" nix-out/sandbox-tools/; \
+        if [ -d "$SANDBOX_TOOLS_PATH/lib" ]; then \
+            cp -r "$SANDBOX_TOOLS_PATH/lib" nix-out/sandbox-tools/; \
+        else \
+            mkdir -p nix-out/sandbox-tools/lib; \
+        fi
     @echo "Portable sandbox-tools ready in nix-out/sandbox-tools/"
 
 # Build the portable ONNX Runtime dylib closure for the macOS app bundle.
@@ -8386,11 +8399,13 @@ build-onnxruntime-portable-darwin:
     fi
     @echo "Building portable ONNX Runtime dylib closure for macOS..."
     @mkdir -p nix-out/onnxruntime
-    @ORT_PORTABLE_PATH=$({{nix}} build .#onnxruntime-portable --print-out-paths --no-link) && \
-        echo "Copying onnxruntime closure from $ORT_PORTABLE_PATH..." && \
-        chmod -R u+w nix-out/onnxruntime 2>/dev/null || true && \
-        rm -rf nix-out/onnxruntime/* && \
-        cp -r "$ORT_PORTABLE_PATH/lib" nix-out/onnxruntime/ && \
+    @source "{{root-dir}}/scripts/lib/nix-gc-roots.sh"; \
+        ah_nix_gc_roots_begin; \
+        ORT_PORTABLE_PATH=$(ah_nix_build_rooted onnxruntime-portable .#onnxruntime-portable); \
+        echo "Copying onnxruntime closure from $ORT_PORTABLE_PATH..."; \
+        chmod -R u+w nix-out/onnxruntime 2>/dev/null || true; \
+        rm -rf nix-out/onnxruntime/*; \
+        cp -r "$ORT_PORTABLE_PATH/lib" nix-out/onnxruntime/; \
         chmod -R u+w nix-out/onnxruntime/lib
     @echo "Portable onnxruntime ready in nix-out/onnxruntime/lib ($(ls -1 nix-out/onnxruntime/lib | wc -l | tr -d ' ') dylibs)"
 
