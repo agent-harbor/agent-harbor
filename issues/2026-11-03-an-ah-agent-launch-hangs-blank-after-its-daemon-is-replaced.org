@@ -206,3 +206,10 @@
   and a stack: =gdb -batch -ex "thread apply all bt" -p <pid>= (or
   =eu-stack -p <pid>=). With those this issue can name the wait and get its
   bound.
+
+* Related: account selection
+
+  Account selection with exhausted accounts (which account a launch picks,
+  and what it says about the choice) is tracked in
+  [[file:2026-11-04-a-launch-with-every-account-at-its-limit-hangs-blank-and-never-says-why.org][2026-11-04-a-launch-with-every-account-at-its-limit-hangs-blank-and-never-says-why]];
+  it is not the wait this issue is about.

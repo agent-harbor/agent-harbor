@@ -238,8 +238,21 @@ pub enum AttachExit {
 pub type OnClose = std::sync::Arc<dyn Fn() + Send + Sync>;
 
 /// The env var naming the program `Ctrl+^ F4` runs in place of `ah tui`. Unset
-/// in production; the test suite points it at a stand-in.
+/// in production; the test suite points it at a stand-in, and only a build with
+/// the `attach-tui-seam` feature reads it.
 pub const TUI_COMMAND_ENV: &str = "AH_ATTACH_TUI_COMMAND";
+
+/// The program the viewer runs for `Ctrl+^ F4` instead of `ah tui`, given the
+/// seam's variable. A production build ignores the variable, so a user's
+/// environment cannot redirect the key to another program.
+#[must_use]
+pub fn tui_program_override(value: Option<std::ffi::OsString>) -> Option<std::ffi::OsString> {
+    if cfg!(feature = "attach-tui-seam") {
+        value
+    } else {
+        None
+    }
+}
 
 /// The viewer's screen, shared by the output path, the resize path and the
 /// input path: the agent's output as the screen model sees it, and whether the
@@ -422,7 +435,7 @@ async fn run_tui(state: &ViewerState) {
     // mode for the child's run; crossterm keeps the saved state, so re-entering
     // raw mode is only meaningful after this explicit disable.
     let _ = crossterm::terminal::disable_raw_mode();
-    let program = std::env::var_os(TUI_COMMAND_ENV);
+    let program = tui_program_override(std::env::var_os(TUI_COMMAND_ENV));
     let status =
         tokio::task::spawn_blocking(move || -> std::io::Result<std::process::ExitStatus> {
             match program {
@@ -606,7 +619,11 @@ fn spawn_resize_forwarder(
             if let Ok(mut screen) = state.screen.lock() {
                 screen.resize(rows, cols);
             }
-            paint(&attach_chrome::status_row(window_rows, window_cols)).await;
+            // While the AH TUI has the terminal, the status row belongs to the
+            // viewer's screen, not the TUI's: it is repainted when the TUI exits.
+            if !state.suspended.load(std::sync::atomic::Ordering::SeqCst) {
+                paint(&attach_chrome::status_row(window_rows, window_cols)).await;
+            }
             if control_tx.send(FollowerToServer::Resize { cols, rows }).is_err() {
                 return;
             }
@@ -636,6 +653,25 @@ pub async fn connect_local(
 
 #[cfg(test)]
 mod tests {
+
+    /// `AH_ATTACH_TUI_COMMAND` is a test seam: a production build ignores it, so
+    /// a user's environment cannot redirect `Ctrl+^ F4` to another program. The
+    /// seam is honoured only when the `attach-tui-seam` feature is enabled, which
+    /// the test suite turns on.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn tui_seam_is_honoured_only_with_the_test_feature() {
+        let override_value = Some(std::ffi::OsString::from("/tmp/some-program"));
+        let honoured = tui_program_override(override_value);
+        if cfg!(feature = "attach-tui-seam") {
+            assert_eq!(
+                honoured,
+                Some(std::ffi::OsString::from("/tmp/some-program"))
+            );
+        } else {
+            assert_eq!(honoured, None, "a production build must ignore the seam");
+        }
+    }
     use super::*;
 
     #[test]

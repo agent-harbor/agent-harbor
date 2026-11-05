@@ -298,10 +298,15 @@ How the REST server does it (`crates/ah-rest-server/src/cache_warmth.rs`):
   (`llmProvider.baseUrl`), else its agent's provider host. The model is the
   request's, or for activity alone the session's configured model. The auth
   mode is API key when the session names its own endpoint and key, else the mode
-  of the request's serving credentials account (its limit provider in the
-  credential registry), else API key when the server hands the agent its
-  provider's API-key variable. The plan state is read from the account's
-  recorded limit windows and re-read whenever they change.
+  of the request's serving credentials account, else API key when the server
+  hands the agent its provider's API-key variable. The account's mode is its
+  limit provider: in the server's own credential registry, else in the account
+  limits its database holds. On a hub the second covers the accounts a
+  remote proxy host pushed ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md),
+  AL17): a remote-mode fleet session is served by one of those, and the hub's
+  registry does not hold it. The plan state is read from the account's
+  recorded limit windows and re-read whenever they change, and so is an auth
+  mode that was still unknown: the windows can arrive after the first request.
 - **Timed transitions.** Each session has exactly one pending wake-up, at the
   instant its state next changes on its own: where the reach margin begins
   while it is `warm`, the deadline while it is `expiring`, none after. The
