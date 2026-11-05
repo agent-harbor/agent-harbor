@@ -112,5 +112,6 @@ pub mod whatsapp_oauth;
 /// Graph-Workflows GW4 — durable workflow-graph runs: admission, the
 /// controller's committed steps and the progress driver's run pass.
 pub mod workflow_runs;
+pub mod workspace_org_chart;
 pub mod workspaces;
 pub mod zulip_oauth;

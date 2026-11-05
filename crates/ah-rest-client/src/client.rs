@@ -2739,6 +2739,15 @@ impl RestClient {
         self.get(&format!("/api/v1/workspaces/{workspace_id}/configuration")).await
     }
 
+    /// Read the Org-Chart & Heartbeat projection of workspace `workspace_id`
+    /// (`GET /api/v1/workspaces/{id}/org-chart`).
+    pub async fn get_workspace_org_chart(
+        &self,
+        workspace_id: &str,
+    ) -> RestClientResult<ah_rest_api_contract::org::WorkspaceOrgChartResponse> {
+        self.get(&format!("/api/v1/workspaces/{workspace_id}/org-chart")).await
+    }
+
     /// Preview a launch's execution contract
     /// (`POST /api/v1/execution-profiles/preview`). Pure: the server clones,
     /// runs, releases and creates nothing.

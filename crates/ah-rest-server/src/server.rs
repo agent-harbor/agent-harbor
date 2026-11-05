@@ -2053,6 +2053,10 @@ impl Server {
                 get(handlers::workspaces::get_workspace_configuration),
             )
             .route(
+                "/workspaces/:id/org-chart",
+                get(handlers::workspaces::get_workspace_org_chart),
+            )
+            .route(
                 "/workspaces/:id/enrollment",
                 put(handlers::workspaces::enroll_workspace)
                     .delete(handlers::workspaces::unenroll_workspace),

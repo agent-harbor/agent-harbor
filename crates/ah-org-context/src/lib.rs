@@ -26,6 +26,8 @@
 //! - a bound person **without** `task.steer` ⇒ [`WorkspaceRole::Viewer`];
 //! - an unknown / unbound principal ⇒ [`WorkspaceRole::Viewer`].
 
+pub mod org_chart;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -1588,7 +1590,7 @@ impl OrgContext {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const FULL: &str = r#"
@@ -2712,7 +2714,7 @@ roles = ["r1"]
     /// The workspace configuration (JSON) that applying `template` with
     /// `overrides` writes: `org`, `workspace_template`, `question_automation`
     /// and `extensions.<template>.options`.
-    fn template_workspace_config(template: &str, overrides: &[(&str, &str)]) -> Value {
+    pub(crate) fn template_workspace_config(template: &str, overrides: &[(&str, &str)]) -> Value {
         let catalog = BuiltinCatalog::discover(&ah_lib_loader::AhLib::embedded());
         let manifest = &catalog.get(template).expect("built-in template").manifest;
         let overrides: BTreeMap<String, String> =

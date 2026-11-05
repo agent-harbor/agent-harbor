@@ -195,6 +195,12 @@ const COMMANDS: &[DocumentedCommand] = &[
         heading: "ah agent kill",
         argv: &["agent", "kill"],
     },
+    // Workspace Templates M5: the terminal org-chart. Pinned so `--json` (the
+    // REST projection) is the flag the document promises and the binary accepts.
+    DocumentedCommand {
+        heading: "ah workspace org-chart",
+        argv: &["workspace", "org-chart"],
+    },
     // Account Limits AL4, AL11 and AL18. Pinned so the documented flags (AL11
     // adds `--refresh` and `--timeout-seconds`, AL18 `--history`, `--since`,
     // `--scope` and `--limit`) are the ones the binary accepts.

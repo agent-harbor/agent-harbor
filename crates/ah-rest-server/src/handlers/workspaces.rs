@@ -16,6 +16,7 @@
 //! | `DELETE /api/v1/workspaces/{id}/enrollment` | `AdministerWorkspaces` on the team      |
 //! | `DELETE /api/v1/workspaces/{id}`            | `AdministerWorkspaces` on the team      |
 //! | `GET /api/v1/workspaces/{id}/configuration` | membership of the owning team           |
+//! | `GET /api/v1/workspaces/{id}/org-chart`     | membership of the owning team           |
 //!
 //! Each workspace belongs to exactly one team: the caller's active team
 //! ([`TeamContext`], re-verified against live membership by the tenant
@@ -627,6 +628,86 @@ pub async fn get_workspace_configuration(
         workspace: to_contract(workspace),
         fragments,
     }))
+}
+
+/// Read the workspace's Org-Chart & Heartbeat projection
+/// (`specs/Workspace-Templates.md` §"REST API Contract").
+///
+/// The projection is a deterministic function of the workspace's resolved
+/// database configuration (the org, team and workspace layers: `org`,
+/// `workspace_template`, `question_automation`, `extensions`, `schedules`,
+/// `triggers`) and the applied template's manifest, joined with the scheduler's
+/// state for the declared schedules. A workspace with no live state still
+/// renders its structure and declared cadences; `liveSources` reports which
+/// live sources were consulted. The persistent-session store and the spend
+/// ledger do not exist yet, so `oracles[].live` and the circuit-breaker's spend
+/// are absent and the breaker reads `unobserved` when a ceiling is configured.
+///
+/// `422` when the resolved configuration does not validate (the chart is never
+/// drawn from a configuration the authority decisions would refuse).
+#[utoipa::path(
+    get,
+    path = "/api/v1/workspaces/{id}/org-chart",
+    params(("id" = String, Path, description = "The workspace identity, `ws_<ULID>`")),
+    responses(
+        (status = 200, description = "The workspace's org-chart and heartbeat projection", body = ah_rest_api_contract::org::WorkspaceOrgChartResponse),
+        (status = 404, description = "No such workspace in the caller's team"),
+        (status = 422, description = "The workspace's resolved organization or schedules do not validate")
+    ),
+    tag = "workspaces"
+)]
+pub async fn get_workspace_org_chart(
+    Extension(team_ctx): Extension<TeamContext>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
+    State(state): State<AppState>,
+    Path(workspace_id): Path<String>,
+) -> ServerResult<Json<ah_rest_api_contract::org::WorkspaceOrgChartResponse>> {
+    use super::workspace_org_chart::{read_schedule_live, template_info_for};
+    use ah_org_context::org_chart::{OrgChartLive, project_org_chart};
+
+    validate_uid(&workspace_id)?;
+    let mut tx = state.db.begin_tenant_tx(team_ctx.org_id().as_str()).await?;
+    let caller = CatalogCaller::resolve(tx.as_mut(), &team_ctx, &principal).await?;
+    caller.require(TeamPermission::ViewTeam, "reading a workspace's org-chart")?;
+    let workspace = WorkspaceCatalog::get(tx.as_mut(), &caller.org_id, &workspace_id)
+        .await?
+        .filter(|workspace| caller.owns(workspace))
+        .ok_or_else(|| ServerError::NotFound(format!("workspace {workspace_id} not found")))?;
+    tx.commit().await.map_err(|error| ServerError::Database(error.into()))?;
+
+    // The configuration layers the workspace resolves: its organization's, its
+    // team's and its own.
+    let selectors = crate::config::DbLayerSelectors {
+        org_id: &caller.org_id,
+        team_key: workspace.team_id.as_deref(),
+        workspace_key: Some(&workspace.uid),
+        repo_key: None,
+    };
+    let resolved = crate::config::resolve_database_configuration(&state.db, &selectors)
+        .await
+        .map_err(|error| {
+            ServerError::Internal(format!(
+                "failed to resolve the workspace's configuration: {error}"
+            ))
+        })?;
+    let config = resolved.json;
+
+    let schedule_ids: Vec<String> = config
+        .get("schedules")
+        .and_then(|schedules| schedules.as_object())
+        .map(|schedules| schedules.keys().cloned().collect())
+        .unwrap_or_default();
+    let mut live = OrgChartLive {
+        schedules: read_schedule_live(&state, team_ctx.tenant(), &workspace.uid, &schedule_ids)
+            .await?,
+        ..Default::default()
+    };
+    live.sources.scheduled_tasks = true;
+
+    let template = template_info_for(&config).await;
+    let chart = project_org_chart(Some(&workspace.uid), &config, template.as_ref(), &live)
+        .map_err(|error| ServerError::UnprocessableEntity(error.to_string()))?;
+    Ok(Json(chart))
 }
 
 /// The workspace `uid` names, when it is a workspace of the caller's scope

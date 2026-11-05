@@ -179,6 +179,7 @@ pub(crate) mod workspace_db_layer_cache;
 pub mod workspace_enrollment;
 pub mod workspace_materialize;
 pub mod workspace_migrate;
+pub mod workspace_org_chart;
 pub mod workspace_template;
 
 /// Run `f` on the stack `ah`'s own `main` parses its command line on
