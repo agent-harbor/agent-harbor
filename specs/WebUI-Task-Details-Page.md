@@ -6,7 +6,7 @@
 
 The operator uses the hub WebUI on the real fleet and judged the task details
 page "very user-unfriendly". This spec turns their feedback into numbered
-requirements (`TDP-AREQ1` to `TDP-AREQ14`), each with a design and an observable
+requirements (`TDP-AREQ1` to `TDP-AREQ15`), each with a design and an observable
 check, so a reviewer can tell from a test whether it holds. The quoted words
 are the operator's, verbatim. The Storybook design the operator made in April
 2026 (`Pages.stories.tsx` `TaskDetailsPage` at `c82ebc612f1`, plus the
@@ -407,6 +407,68 @@ stores, above all the sessions list, alive.
   a Playwright test presses Next 40 times and asserts exactly one main-frame
   navigation in total, no aborted list read caused by navigation, and the full
   list in the sidebar on the first frame after each press.
+
+### TDP-AREQ15: No infinite animation runs while the terminal is shown
+
+☐ Planned (the page's own animations are stopped; the terminal cursor is the
+terminal panel's).
+
+While the Terminal view is shown, nothing on the task page runs an infinite CSS
+animation, so a typed key is echoed in the DOM without waiting for the next
+60 Hz frame.
+
+- _Rationale:_ operator request R26: "I can feel a slight lag when interacting
+  with the terminal in the WebUI." The profile in
+  [the latency issue](../issues/2026-11-05-webui-terminal-keystroke-to-echo-latency.org)
+  shows the server path takes under 1 ms and the page adds about 25 to 30 ms:
+  while any infinite CSS animation runs, Chromium delivers the WebSocket
+  message and runs xterm's render on the next frame. Keydown to DOM is 26.4 ms
+  at p50 with the animations and 2.1 ms with them off. Three animations
+  matter, and only all three removed fixes it: the active-status dot
+  (`animate-pulse`), the cyan ring beside it (`animate-ping`), and the xterm
+  cursor blink (`xterm-cursor-blink`).
+- _Design:_ the page root carries `data-center-view` (`activity` or
+  `terminal`). One rule in `app.css` sets `animation: none` for
+  `.animate-pulse`, `.animate-ping` and `.animate-bounce` under
+  `[data-center-view='terminal']`, so every such animation in the page,
+  including those of components added later, stops with no per-component code;
+  the Activity view keeps them. The cursor blink belongs to the terminal panel
+  (`cursorBlink` in `TerminalPanel.tsx`): it must be static, or confined so it
+  does not share the terminal's paint, and that change is the terminal work's.
+  A new infinite animation anywhere in the task page needs the same scoping.
+  The rule moves with the page into the shared View (WTA-AREQ8) and applies to
+  the Storybook story too.
+- _Observed:_ a unit test reads the real stylesheet for the scoped rule and a
+  route test checks the attribute follows the view. The latency itself is
+  measured by `bench_webui_terminal_latency_hub` in
+  `webui/e2e-tests/webui-term/bench_webui_terminal_latency.spec.ts` with
+  `TERMINAL_LATENCY_P95_BUDGET_MS=15`: the keydown-to-DOM p95 must stay under
+  15 ms. The bench needs a built `ah`, Chromium and a hub, so it runs in the
+  terminal work's bench job, not in the unit suite.
+
+## Re-evaluation against the story design (2026-11-05)
+
+The operator prefers the Storybook page designs and asked that the page View
+and ViewModel be shared by production and Storybook
+([WebUI-Testing-Architecture.md § Page Views and ViewModels](WebUI-Testing-Architecture.md#page-views-and-viewmodels),
+WTA-AREQ3 to WTA-AREQ9). What the `Pages/TaskDetailsPage` story already shows,
+checked in `stories/Pages.stories.tsx` on 2026-11-05:
+
+| Requirement                            | In the story today                                                          | Status after adoption                                                            |
+| -------------------------------------- | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| TDP-AREQ2 one top bar                  | One header row: toggle, account menu, one breadcrumb, inbox, search, toggle | Closed by adopting the story header in the shared View                           |
+| TDP-AREQ3 story is reference           | It is the reference                                                         | Closed by WTA-AREQ8 (the story becomes the production View)                      |
+| TDP-AREQ6, 8 menu                      | No hamburger; the account menu holds account items                          | Open: the hamburger menu (built) joins the shared header                         |
+| TDP-AREQ9 chip overlap                 | The overlap is in the story itself (the operator saw it)                    | Open: the fix lands once, in the shared header; its test runs on the story too   |
+| TDP-AREQ5 priority light               | No priority control at all                                                  | Open                                                                             |
+| TDP-AREQ7 activity strip               | No timeline scrubber in the page story                                      | Open                                                                             |
+| TDP-AREQ4, 10, 11 terminal             | No terminal in the page story                                               | Open: built in the live page (AREQ4 and AREQ11 done), moved into the shared View |
+| TDP-AREQ1, 12, 13, 14 Next and sidebar | No inbox strip, Next or live session list                                   | Open: live behaviour, built in the shared View's ViewModel                       |
+
+So adoption closes the header composition (`AREQ2`, `AREQ3`) and removes the
+second implementation that let the designs drift; everything the story does not
+show is built once, in the shared View, and appears in the story with the mock
+services.
 
 ## Visual evidence
 

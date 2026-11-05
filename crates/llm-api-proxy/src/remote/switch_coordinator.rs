@@ -488,6 +488,25 @@ impl SwitchCoordinator {
         lock(&self.shims).contains_key(session)
     }
 
+    /// Whether the proxy may substitute a credential in a request of
+    /// `session`, an `agent` session, under `[credentials.interventions]
+    /// substitution = "recorded"`: its shim reported a version whose row
+    /// records an intervention. `Err` carries the version it reported, or
+    /// `None` without a shim (or without a version).
+    pub(crate) fn intervention_recorded(
+        &self,
+        session: &str,
+        agent: AgentSoftware,
+    ) -> Result<(), Option<String>> {
+        let version = self
+            .shim(session)
+            .and_then(|attachment| attachment.channel.endpoint().version.clone());
+        match self.table.intervention(agent, version.as_deref()) {
+            Some(_) => Ok(()),
+            None => Err(version),
+        }
+    }
+
     fn shim(&self, session: &str) -> Option<Arc<ShimAttachment>> {
         lock(&self.shims).get(session).cloned()
     }
@@ -821,6 +840,56 @@ mod tests {
 
     fn read_json(path: &Path) -> Value {
         serde_json::from_slice(&std::fs::read(path).expect("read")).expect("json")
+    }
+
+    /// ACS-M2, `substitution = "recorded"`: a session whose shim reported a
+    /// version inside a row with a recorded intervention may be substituted;
+    /// a version outside it, or a session without a shim, may not, and the
+    /// answer names the version the shim reported.
+    #[tokio::test]
+    async fn only_a_reported_version_with_a_recorded_intervention_may_be_substituted() {
+        let table: &'static StrategyTable = Box::leak(Box::new(
+            StrategyTable::parse(&format!(
+                "schema = \"{}\"\nmeasured = \"2026-11-03\"\n\
+                 [[row]]\nagent = \"amp\"\nfirst = \"1.0.0\"\nlast = \"1.5.0\"\n\
+                 pending_turn = \"M6\"\nnext_turn = \"M6\"\nretryable_status = 503\n\
+                 spec = \"x\"\n\
+                 intervention = {{ kind = \"blessing\", record = \"blessings/amp.md\" }}\n",
+                ah_credentials::switch_strategy::STRATEGY_SCHEMA
+            ))
+            .expect("table"),
+        ));
+        for (version, recorded) in [("1.2.0", true), ("1.6.0", false)] {
+            let coordinator = SwitchCoordinator::new(table, DEFAULT_SWITCH_DEADLINE);
+            assert_eq!(
+                coordinator.intervention_recorded(SESSION, AgentSoftware::Amp),
+                Err(None),
+                "no shim: no known version"
+            );
+            let key = ShimKey::generate();
+            let (proxy_side, _shim_side) = tokio::net::UnixStream::pair().expect("pair");
+            let (reader, writer) = proxy_side.into_split();
+            coordinator.attach(Arc::new(LineShimChannel::new(
+                endpoint(AgentSoftware::Amp, version, &key),
+                reader,
+                writer,
+            )));
+            let answer = coordinator.intervention_recorded(SESSION, AgentSoftware::Amp);
+            if recorded {
+                assert_eq!(answer, Ok(()), "{version} lies in the blessed range");
+            } else {
+                assert_eq!(
+                    answer,
+                    Err(Some(version.to_string())),
+                    "{version} is outside it"
+                );
+            }
+            assert_eq!(
+                coordinator.intervention_recorded(SESSION, AgentSoftware::Codex),
+                Err(Some(version.to_string())),
+                "another agent's row is not this one's"
+            );
+        }
     }
 
     fn headers(account_id: &str) -> Vec<(String, String)> {

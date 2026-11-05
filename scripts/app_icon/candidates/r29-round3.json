@@ -1,0 +1,105 @@
+{
+  "candidates": [
+    {
+      "key": "current",
+      "name": "Shipped (baseline)",
+      "tile": null,
+      "dots": [
+        "#55C9FF",
+        "#00FFF7",
+        "#68CBFF",
+        "#86CFFF",
+        "#40C6FF",
+        "#5ECAFF",
+        "#98D1FE",
+        "#B6D5FE",
+        "#70CCFF",
+        "#8ED0FE",
+        "#ABD3FE",
+        "#A0D2FE"
+      ],
+      "note": "Transparent, full-bleed pastel dots (#40C6FF to #D9D9FE gradient, one #00FFF7)."
+    },
+    {
+      "key": "a-tray-mono",
+      "name": "A  Tray monochrome",
+      "tile": [
+        "#1E293B",
+        "#0F172A"
+      ],
+      "dots": [
+        "#FFFFFF"
+      ],
+      "mark_scale": 0.74,
+      "tile_stroke": "#475569",
+      "note": "White dots on slate-900: the tray's dark-appearance look. Most legible; no brand hue."
+    },
+    {
+      "key": "a2-tray-mono-accent",
+      "name": "A2  Tray mono + cyan dot",
+      "tile": [
+        "#1E293B",
+        "#0F172A"
+      ],
+      "dots": [
+        "#FFFFFF",
+        "#00EEFC",
+        "#FFFFFF",
+        "#FFFFFF",
+        "#FFFFFF",
+        "#FFFFFF",
+        "#FFFFFF",
+        "#FFFFFF",
+        "#FFFFFF",
+        "#FFFFFF",
+        "#FFFFFF",
+        "#FFFFFF"
+      ],
+      "mark_scale": 0.74,
+      "tile_stroke": "#475569",
+      "note": "A, keeping the shipped icon's accent dot (c2) in Brand Dim cyan #00EEFC."
+    },
+    {
+      "key": "b-brand-navy",
+      "name": "B  Brand cyan on navy",
+      "tile": [
+        "#12304A",
+        "#0A121C"
+      ],
+      "dots": [
+        "#8FF5FF",
+        "#65AFFF"
+      ],
+      "mark_scale": 0.74,
+      "tile_stroke": "#2B4A66",
+      "note": "Today's hues (Brand Primary to Tertiary) on a deep navy tile: the shipped look, made legible."
+    },
+    {
+      "key": "c2-tray-blue-deep",
+      "name": "C'  Tray blue, deeper",
+      "tile": [
+        "#2563EB",
+        "#1E3A8A"
+      ],
+      "dots": [
+        "#FFFFFF"
+      ],
+      "mark_scale": 0.74,
+      "note": "White on the tray's blue, deepened; best outline on both Docks, least distinctive."
+    },
+    {
+      "key": "f-cyan-tile",
+      "name": "F  Cyan tile, navy dots",
+      "tile": [
+        "#8FF5FF",
+        "#00C8E0"
+      ],
+      "dots": [
+        "#0B1016"
+      ],
+      "mark_scale": 0.74,
+      "tile_stroke": "#00A3BA",
+      "note": "Brand cyan tile with TUI-background dots and a darker cyan rim; boldest brand colour."
+    }
+  ]
+}

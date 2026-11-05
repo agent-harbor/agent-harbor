@@ -580,6 +580,16 @@ impl UpstreamRequestHooks for AuthHostHooks {
                          launch through the proxy again",
                     )
                 }
+                AuthRequest::Discovery | AuthRequest::Jwks
+                    if !self.credentials.settings().interventions.answer_auth =>
+                {
+                    refusal(
+                        403,
+                        super::injection::AUTH_ANSWERS_DISABLED,
+                        "the proxy host's configuration turns off its answers to the agent's \
+                         own auth requests (answer-auth = false)",
+                    )
+                }
                 AuthRequest::Discovery => {
                     self.answer_issuer_document(origin_host, target, true).await
                 }

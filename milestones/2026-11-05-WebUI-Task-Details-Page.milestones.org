@@ -297,3 +297,32 @@
 *** Implementation Details
 *** Key Source Files
 *** Outstanding Tasks
+
+** M10: No infinite animation while the terminal is shown (TDP-AREQ15)
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: M3
+   :END:
+
+*** Deliverables
+    - [x] The page root carries data-center-view and one scoped rule stops animate-pulse, animate-ping and animate-bounce under the terminal view
+    - [ ] The terminal cursor blink made static or confined, by the terminal work (TerminalPanel cursorBlink)
+    - [ ] The bench runs in the terminal work's bench job with the 15 ms budget
+
+*** Verification
+    - test_name: r26_css_stops_the_infinite_animations_while_the_terminal_view_is_shown
+      description: The real CSS file has the scoped rule for pulse, ping and bounce
+      status: passing
+      file: webui/app/src/__tests__/task-details-terminal-animations.test.ts
+    - test_name: tdp_areq4_instructions_card_is_hidden_in_terminal_view_and_back_in_activity
+      description: The page root's data-center-view follows the shown view (terminal, then activity)
+      status: passing
+      file: webui/app/src/routes/(app)/__tests__/task-details-terminal-switch.test.tsx
+    - test_name: bench_webui_terminal_latency_hub
+      description: With TERMINAL_LATENCY_P95_BUDGET_MS=15 the keydown-to-DOM p95 on the hub topology stays under 15 ms; needs the cursor blink fixed as well
+      status: pending
+      file: webui/e2e-tests/webui-term/bench_webui_terminal_latency.spec.ts
+
+*** Implementation Details
+*** Key Source Files
+*** Outstanding Tasks

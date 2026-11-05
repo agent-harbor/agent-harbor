@@ -790,6 +790,18 @@ function ChatConversationHistoryView(props: {
   );
 }
 
+/**
+ * A `ref` that keeps `inert` on the element while `hidden()` is true. Views that
+ * stay mounted while another is shown (TDP-AREQ4, TDP-AREQ11) are removed from
+ * the layout by their `hidden` class and from the tab order and the
+ * accessibility tree by `inert`. Set as an attribute, which every browser
+ * reflects to the `inert` property, so it also holds where the property is
+ * missing.
+ */
+function hiddenWhen(hidden: () => boolean): (element: HTMLElement) => void {
+  return element => createEffect(() => element.toggleAttribute('inert', hidden()));
+}
+
 export default function TaskDetailsPage() {
   const params = useParams();
   return (
@@ -889,6 +901,13 @@ function TaskDetailsPageInner() {
   // terminal output: it has nothing to show in the Terminal view.
   const [recordingHadNoTerminal, setRecordingHadNoTerminal] = createSignal(false);
   const [centerView, setCenterView] = createSignal<CenterView>('activity');
+  // TDP-AREQ11: the terminal is created the first time the Terminal view is shown
+  // and then kept (hidden, not destroyed) so switching back and forth is a
+  // visibility swap and the xterm instance and its socket survive.
+  const [terminalOpened, setTerminalOpened] = createSignal(false);
+  createEffect(() => {
+    if (centerView() === 'terminal') setTerminalOpened(true);
+  });
   const [terminalGrid, setTerminalGrid] = createSignal<TerminalGridSize>({ cols: 80, rows: 24 });
   let filesVisibleBeforeTerminal = true;
 
@@ -1113,7 +1132,7 @@ function TaskDetailsPageInner() {
     // Only build the WS URL when the Terminal view is active — avoids opening a
     // socket for sessions the user never inspects, and keeps the memo inert
     // (and independent of the rest-client method) until then.
-    if (centerView() !== 'terminal') return '';
+    if (!terminalOpened()) return '';
     const sessionId = focusedSessionId();
     if (!sessionId) return '';
     const build = apiClient.getSessionTerminalWsUrl?.bind(apiClient);
@@ -1142,7 +1161,7 @@ function TaskDetailsPageInner() {
   // Session Terminal"). Its `/pty` stream replays the recorded terminal and
   // ends, so that is what the panel plays back instead.
   const terminalRecordingUrl = createMemo(() => {
-    if (centerView() !== 'terminal') return '';
+    if (!terminalOpened()) return '';
     const sessionId = focusedSessionId();
     if (!sessionId || !focusedSessionIsTerminal()) return '';
     return sessionPtyUrlFromEventsUrl(apiClient.getSessionEventsUrl(sessionId));
@@ -2496,6 +2515,7 @@ function TaskDetailsPageInner() {
       <div
         class="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-surface-page"
         data-testid="task-details"
+        data-center-view={centerView()}
         data-session-status={focusedSessionStatus() ?? ''}
       >
         {/* Task detail header — SessionBreadcrumbs (with live agents row +
@@ -3109,44 +3129,52 @@ function TaskDetailsPageInner() {
                       </button>
                     </Show>
                   </div>
-                  <Show
-                    when={centerView() === 'terminal'}
-                    fallback={
-                      <Show when={focusedSessionId()} keyed>
-                        {ownerSessionId => (
-                          <ActivityTimeline
-                            sessionId={ownerSessionId}
-                            sessionStatus={focusedSessionStatus()!}
-                            initialEvents={initialActivityEvents}
-                            initialEventsOwnerSessionId={initialActivityEventsOwnerSessionId}
-                            class="min-h-0 flex-1"
-                            onAnswerQuestion={answerOwnedQuestion(
-                              ownerSessionId,
-                              focusedSessionId,
-                              // A stopped (dormant) session's question is still
-                              // answered here; answering resumes it
-                              // (Agent-Question-Automation, inbox-on-stop).
-                              () =>
-                                focusedSessionIsTerminal() && focusedSessionStatus() !== 'stopped',
-                              (session, request, answer) =>
-                                apiClient.answerQuestion(session, request, answer),
-                            )}
-                            onHeroStop={handleStopFocusedSession}
-                            onSessionTerminal={() =>
-                              setStreamTerminalSessionId(focusedSessionId() ?? null)
-                            }
-                            onBranch={handleTimelineBranch}
-                            onOpenFileLink={handleOpenFileLink}
-                            {...(timelineFocusMoment() !== undefined
-                              ? { focusTimestampMs: timelineFocusMoment()! }
-                              : {})}
-                          />
-                        )}
-                      </Show>
-                    }
+                  {/* TDP-AREQ11: both views stay mounted; the other one is hidden and inert. */}
+                  <div
+                    class="flex min-h-0 flex-1 flex-col"
+                    classList={{ hidden: centerView() === 'terminal' }}
+                    data-testid="center-view-activity-host"
+                    ref={hiddenWhen(() => centerView() === 'terminal')}
+                    aria-hidden={centerView() === 'terminal' ? 'true' : undefined}
                   >
+                    <Show when={focusedSessionId()} keyed>
+                      {ownerSessionId => (
+                        <ActivityTimeline
+                          sessionId={ownerSessionId}
+                          sessionStatus={focusedSessionStatus()!}
+                          initialEvents={initialActivityEvents}
+                          initialEventsOwnerSessionId={initialActivityEventsOwnerSessionId}
+                          class="min-h-0 flex-1"
+                          onAnswerQuestion={answerOwnedQuestion(
+                            ownerSessionId,
+                            focusedSessionId,
+                            // A stopped (dormant) session's question is still
+                            // answered here; answering resumes it
+                            // (Agent-Question-Automation, inbox-on-stop).
+                            () =>
+                              focusedSessionIsTerminal() && focusedSessionStatus() !== 'stopped',
+                            (session, request, answer) =>
+                              apiClient.answerQuestion(session, request, answer),
+                          )}
+                          onHeroStop={handleStopFocusedSession}
+                          onSessionTerminal={() =>
+                            setStreamTerminalSessionId(focusedSessionId() ?? null)
+                          }
+                          onBranch={handleTimelineBranch}
+                          onOpenFileLink={handleOpenFileLink}
+                          {...(timelineFocusMoment() !== undefined
+                            ? { focusTimestampMs: timelineFocusMoment()! }
+                            : {})}
+                        />
+                      )}
+                    </Show>
+                  </div>
+                  <Show when={terminalOpened()}>
                     <div
                       class="min-h-0 flex-1 overflow-auto"
+                      classList={{ hidden: centerView() !== 'terminal' }}
+                      ref={hiddenWhen(() => centerView() !== 'terminal')}
+                      aria-hidden={centerView() !== 'terminal' ? 'true' : undefined}
                       data-testid="center-view-terminal"
                       data-terminal-grid-cols={terminalGrid().cols}
                       data-terminal-grid-rows={terminalGrid().rows}
@@ -3227,7 +3255,22 @@ function TaskDetailsPageInner() {
                     />
                   </div>
                 </Show>
-                <div class="hidden border-t border-bdr sm:block">
+                {/*
+                  TDP-AREQ4: in the Terminal view the agent's native TUI has its own
+                  input box, so this card is hidden and inert (it stays mounted, so
+                  a half-typed instruction survives a tab switch) and gives its
+                  space to the terminal.
+                */}
+                <div
+                  class="border-t border-bdr"
+                  classList={{
+                    'hidden sm:block': centerView() !== 'terminal',
+                    hidden: centerView() === 'terminal',
+                  }}
+                  data-testid="instructions-card-host"
+                  ref={hiddenWhen(() => centerView() === 'terminal')}
+                  aria-hidden={centerView() === 'terminal' ? 'true' : undefined}
+                >
                   <InstructionsCard
                     onSubmit={text => void handleSubmitPrompt(text)}
                     onStop={() => void handleStopFocusedSession()}
