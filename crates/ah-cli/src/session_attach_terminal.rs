@@ -619,7 +619,11 @@ fn spawn_resize_forwarder(
             if let Ok(mut screen) = state.screen.lock() {
                 screen.resize(rows, cols);
             }
-            paint(&attach_chrome::status_row(window_rows, window_cols)).await;
+            // While the AH TUI has the terminal, the status row belongs to the
+            // viewer's screen, not the TUI's: it is repainted when the TUI exits.
+            if !state.suspended.load(std::sync::atomic::Ordering::SeqCst) {
+                paint(&attach_chrome::status_row(window_rows, window_cols)).await;
+            }
             if control_tx.send(FollowerToServer::Resize { cols, rows }).is_err() {
                 return;
             }
