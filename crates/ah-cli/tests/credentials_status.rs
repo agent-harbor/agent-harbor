@@ -591,8 +591,9 @@ fn assert_no_token_shaped_word(label: &str, text: &str) {
 // ---------------------------------------------------------------------------
 
 /// The real `ah` against a daemon it starts: the table has the spec's columns,
-/// a held window's account waits "in <duration>", a rolled-over window says it
-/// was not observed since its reset, and `--json` is the REST list shape.
+/// a held window's account waits "in <duration>", a rolled-over window
+/// shows its reset time only (milestone AL51), and `--json` is the REST list
+/// shape.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_credentials_status_table_and_json_against_daemon() {
     let mut log = TestLog::new("table_and_json");
@@ -629,8 +630,8 @@ async fn e2e_credentials_status_table_and_json_against_daemon() {
     assert_waits_minutes(work_a);
     let work_b = row(&table.stdout, "codex:work-b");
     assert!(
-        work_b.contains("(not observed since)") && work_b.contains("reset "),
-        "the rolled-over window: {work_b}"
+        work_b.contains("reset at ") && !work_b.contains("0%"),
+        "the rolled-over window, its reset time only (AL51): {work_b}"
     );
 
     let json = fixture.run(&["--json"], &mut log).await;
@@ -782,7 +783,7 @@ async fn e2e_credentials_status_offline_reads_stored_state() {
     assert!(work_a.contains("72% ↺1h"), "{work_a}");
     assert_waits_minutes(work_a);
     let work_b = row(&table.stdout, "codex:work-b");
-    assert!(work_b.contains("(not observed since)"), "{work_b}");
+    assert!(work_b.contains("reset at "), "{work_b}");
 
     let json = fixture.run_command(offline(&["--json"]), &["--json"], &mut log).await;
     assert!(json.success, "the offline JSON run exits 0");
