@@ -367,3 +367,55 @@ describe('the session timeline moment (`/tasks/{id}?at=<ms>`)', () => {
     expect(cardIndexAtMoment([], T0)).toBeUndefined();
   });
 });
+
+describe('LlmTrafficView terminal tab', () => {
+  afterEach(() => cleanup());
+
+  it('shows the terminal as it was when the exchange started', async () => {
+    const loadTerminal = vi.fn((atMs: number) =>
+      Promise.resolve({ anchorByte: 10, cols: 80, rows: 2, grid: ['$ cargo test', `at ${atMs}`] }),
+    );
+    render(() => (
+      <LlmTrafficView
+        sessionId="sess"
+        data={{ list: fixture(), qMatches: null }}
+        filter={EMPTY_FILTER}
+        selectedId="x-m2"
+        detail={detailOf('x-m2')}
+        live={false}
+        utc
+        harUrl=""
+        jsonlUrl=""
+        onFilter={() => {}}
+        onSelect={() => {}}
+        loadTerminal={loadTerminal}
+      />
+    ));
+    fireEvent.click(screen.getByRole('tab', { name: 'Terminal' }));
+    expect(await screen.findByText('$ cargo test', { exact: false })).toBeInTheDocument();
+    expect(loadTerminal).toHaveBeenCalledWith(T0 + 900);
+    expect(screen.getByTestId('terminal-moment')).toHaveTextContent('Terminal at 09:00:00.900');
+    expect(screen.getByTestId('terminal-grid')).toHaveTextContent(`at ${T0 + 900}`);
+  });
+
+  it('says why when the recording cannot be read', async () => {
+    render(() => (
+      <LlmTrafficView
+        sessionId="sess"
+        data={{ list: fixture(), qMatches: null }}
+        filter={EMPTY_FILTER}
+        selectedId="x-m2"
+        detail={detailOf('x-m2')}
+        live={false}
+        utc
+        harUrl=""
+        jsonlUrl=""
+        onFilter={() => {}}
+        onSelect={() => {}}
+        loadTerminal={() => Promise.reject(new Error('the server does not hold this recording'))}
+      />
+    ));
+    fireEvent.click(screen.getByRole('tab', { name: 'Terminal' }));
+    expect(await screen.findByText(/does not hold this recording/)).toBeInTheDocument();
+  });
+});

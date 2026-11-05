@@ -423,6 +423,7 @@ a detail pane with the same collapsible sections as the WebUI.
 | `t`                  | cycle the thread filter                                            |
 | `f`                  | follow newest                                                      |
 | `o`                  | open this exchange's timeline moment in the WebUI                  |
+| `r`                  | in the Terminal tab: read the terminal again                       |
 | `q`                  | quit                                                               |
 
 **The tmux side-by-side button runs `ah session traffic <SESSION_ID>`.**
@@ -431,9 +432,16 @@ a detail pane with the same collapsible sections as the WebUI.
 
 What the agent printed when it made a call is the third view of a three-way
 debug, so each surface can show the terminal recording at an exchange's
-start (`startedAtMs`). It is the terminal with every recorded output and
-resize up to that moment applied: the same replay as `ah agent replay
---fast`, stopped early. The replay is `ah_recorder::terminal_state_at`.
+start (`startedAtMs`). It is the terminal with recorded output and resizes
+applied in replay order up to the first record later than that moment: the
+same replay as `ah agent replay --fast`, stopped early. Locally the replay is
+`ah_recorder::terminal_state_at`. The REST server's seek RPC stops at the same
+record, so a clock that stepped back mid-recording gives both the same screen.
+
+In the terminal view the tab is anchored at its newest line: `k` scrolls up
+toward older lines and `j` scrolls back down. `r` reads the terminal again,
+which helps after a failed read, or when a live session's recording had not
+caught up when it was first read.
 
 - **WebUI and the terminal view over REST:** the Terminal tab asks the
   existing follower seek RPC, `POST /api/v1/sessions/{id}/recording/seek`,
@@ -530,6 +538,10 @@ by the tests. No real credentials are used, and no live provider is called.
   session holding hundreds of megabytes of traffic, that costs seconds of CPU
   per call. The fix is to cache one view per session, kept up to date
   incrementally.
+- **Terminal reads replay the whole recording.** Each seek over REST reads and
+  replays the session's recording from its start, and the terminal view waits
+  for the answer. On a long live session with the Terminal tab open, each new
+  exchange pauses the view briefly.
 - **Live cursors.** A live exchange's `eventCursor` counts the events the
   stream has applied, so it can differ from the event's position in a
   history read later. The timeline link uses `startedAtMs`, not the cursor.
