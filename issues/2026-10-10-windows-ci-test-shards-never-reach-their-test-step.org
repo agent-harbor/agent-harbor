@@ -1017,3 +1017,61 @@
     capacity decision outside this repository; the second is one line here but
     lengthens each shard. Either resolves the floor; neither is mine to pick,
     and the gate stays slow until one of them is.
+
+** 2026-11-05, run 41980483455: past Playwright, and straight into the next landmine
+
+   The bound worked exactly as designed, and the evidence is precise:
+
+   | step                              | result                                    |
+   |-----------------------------------+-------------------------------------------|
+   | Set up the Reprobuild dev env     | 64.5m success (inside the 90 m cap)       |
+   | Install JS dependencies           | 33.4m success                             |
+   | Restore cached Playwright browsers| 0m success (miss, as expected first time) |
+   | Install Playwright browsers       | cut off at 45.1m                          |
+   | Save cached Playwright browsers   | *skipped*                                 |
+
+   =##[error]The action 'Install Playwright browsers' has timed out after 45
+   minutes.= -- so the step did *not* succeed, though the API reports its
+   =conclusion= as =success=: =continue-on-error= masks the real result in
+   =outcome=. That is why the save was skipped, its condition being
+   =steps.playwright-install.outcome == 'success'=. The split restore/save
+   earned itself here: a single =actions/cache= step would have written the
+   half-downloaded browser directory under the =yarn.lock= key and left every
+   later run restoring junk.
+
+   And the shard went *on*, which no Windows shard had done in 25 runs.
+
+*** It then failed on =Cache Cargo build artifacts= -- a month-old landmine
+
+    #+begin_example
+    ##[error]The template is not valid. .github/workflows/ci.yml (Line: 2344, Col: 16):
+    hashFiles('**/Cargo.lock') couldn't finish within 120 seconds.
+    #+end_example
+
+    The =**= walks the whole worktree, which by that step holds =node_modules=
+    (yarn install populates it immediately above) and =target= -- over 177,000
+    files between them in a local checkout (127,319 + 50,028) -- and on this
+    filesystem that traversal does not finish inside GitHub's 120-second cap
+    for =hashFiles=. The job fails on an invalid template, not on anything it
+    was testing.
+
+    This was unreachable for a month: Playwright always consumed the job
+    first. Bounding one step did not create the next failure, it *revealed*
+    it, which is what bounding a step is for.
+
+    I considered whether the partial browser directory my change leaves behind
+    made the traversal slower, and it is not the cause: a partial browser set
+    is a few thousand files against 177,000, and only the Windows job uses
+    this glob at all (=ci.yml:2344= is its only occurrence), which is why
+    Linux and darwin never hit it.
+
+    Fixed by naming the lock files -- =hashFiles('Cargo.lock',
+    'platform/Cargo.lock')= -- which removes the traversal and is also more
+    correct: =**= additionally matched =PoC/voice-mode/*/Cargo.lock= and a
+    fixture lock under =crates/cargo-test-catalog=, none of which this cache's
+    contents depend on, so edits to them churned the key for nothing. The =v3=
+    prefix and =restore-keys= are kept so an existing cache still restores by
+    prefix.
+
+    Shards 2/3 and 3/3 of this run will fail the same way; the fix is on the
+    next tree.
