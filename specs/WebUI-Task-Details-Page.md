@@ -6,7 +6,7 @@
 
 The operator uses the hub WebUI on the real fleet and judged the task details
 page "very user-unfriendly". This spec turns their feedback into numbered
-requirements (`TDP-AREQ1` to `TDP-AREQ13`), each with a design and an observable
+requirements (`TDP-AREQ1` to `TDP-AREQ14`), each with a design and an observable
 check, so a reviewer can tell from a test whether it holds. The quoted words
 are the operator's, verbatim. The Storybook design the operator made in April
 2026 (`Pages.stories.tsx` `TaskDetailsPage` at `c82ebc612f1`, plus the
@@ -372,6 +372,41 @@ through Next, Prev, back and forward and direct links.
   override it; a Playwright test that after each of 50 rapid Next presses the
   highlighted row's session id equals the URL's, and that browser Back and
   Forward keep them equal.
+
+### TDP-AREQ14: Next is a client-side route change
+
+☐ Planned.
+
+Moving from one task page to another (Next, Prev, a sidebar click, a link) is a
+router navigation. It never reloads the document, and it keeps the app-level
+stores, above all the sessions list, alive.
+
+- _Rationale:_ a read-only repro on the real hub (2026-11-05) of the
+  operator's "sidebar empties after many Next": 40 presses caused 58 main-frame
+  page loads; every press re-fetched the whole bootstrap and restarted the
+  sidebar from one item; 34 of 58 list reads were aborted by the next
+  navigation, so the list filled only when the presses stopped. The cause is
+  `InboxContext.go`, which calls `window.location.assign` between two task
+  pages because the task-details page, reused across two sessions, kept the
+  first session's resources through the router's transition. That is a defect
+  of the page, and the reload is a workaround for it.
+- _Design:_ the task-details page is keyed on the route's session id: the
+  per-session subtree (resources, terminal, timeline, drafts) is created anew
+  for each id, and the sidebar and the sessions-list store sit above that key
+  so they survive. With that, `InboxContext.go` uses `navigate(path)` in every
+  case and the `window.location.assign` branch is removed. A navigation
+  cancels only the per-session requests of the page it leaves. The sessions
+  list is a single app-level store (TDP-AREQ12) seeded from memory, so the
+  sidebar paints the full list on the first frame of the new page.
+  Coordination: the Prev/Next strip and `InboxContext` belong to the inbox
+  work; the change there is the removal of that one branch, agreed with its
+  owner and landed after this page change.
+- _Observed:_ a component test mounts the page under a router, navigates
+  between two sessions with unrelated data and asserts the second session's
+  data is shown and the first's is gone (the failure the reload worked around);
+  a Playwright test presses Next 40 times and asserts exactly one main-frame
+  navigation in total, no aborted list read caused by navigation, and the full
+  list in the sidebar on the first frame after each press.
 
 ## Visual evidence
 

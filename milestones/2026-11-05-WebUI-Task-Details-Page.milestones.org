@@ -93,7 +93,7 @@
       status: pending
       file: webui/shared/src/viewmodel/priority-light-vm.test.ts
     - test_name: tdp_areq5_priority_menu_roles_keyboard_and_api
-      description: menuitemradio per level, current checked, keyboard, API call, revert on error
+      description: a radio menu item per level, current checked, keyboard, API call, revert on error
       status: pending
       file: webui/app/src/components/task-details/__tests__/PriorityLight.test.tsx
     - test_name: tdp_areq5_priority_row_gone_and_change_persists
@@ -265,10 +265,34 @@
       description: Changing the route moves the highlight with no other input; a stale selection signal cannot override it
       status: pending
       file: webui/app/src/routes/(app)/__tests__/task-details-sidebar-focus.test.tsx
-    - test_name: tdp_areq12_13_fifty_rapid_nexts_list_never_empty_highlight_matches_url
+    - test_name: tdp_areq12_13_fifty_rapid_next_presses_list_never_empty_highlight_matches_url
       description: Playwright: 50 rapid Next presses with the list endpoint failing intermittently; the list is never empty and the highlighted row always matches the URL; Back and Forward keep them equal
       status: pending
       file: webui/e2e-tests/tests/task-details/e2e_task_details_sidebar_rapid_next.spec.ts
+
+*** Implementation Details
+*** Key Source Files
+*** Outstanding Tasks
+
+** M9: Next is a client-side route change (TDP-AREQ14)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M8
+   :END:
+
+*** Deliverables
+    - [ ] Task-details page keyed on the route session id; sidebar and sessions-list store above the key
+    - [ ] InboxContext.go uses navigate in every case (the window.location.assign branch removed, agreed with the inbox owner)
+
+*** Verification
+    - test_name: tdp_areq14_navigating_between_two_sessions_shows_the_second_sessions_data
+      description: Reproduces the failure the full reload worked around: with one page instance and two sessions of unrelated data, navigation shows the second session's data and none of the first's; fails before the fix
+      status: pending
+      file: webui/app/src/routes/(app)/__tests__/task-details-route-rekey.test.tsx
+    - test_name: tdp_areq14_forty_next_presses_are_one_document_load
+      description: Playwright: 40 Next presses cause exactly one main-frame navigation, no navigation-aborted list read, and the full list in the sidebar on the first frame after each press
+      status: pending
+      file: webui/e2e-tests/tests/task-details/e2e_task_details_rapid_next_single_load.spec.ts
 
 *** Implementation Details
 *** Key Source Files
