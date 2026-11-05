@@ -6473,6 +6473,18 @@ pub struct SessionGitCommitAttributedEvent {
         deserialize_with = "session_event_json::deserialize_utf8"
     )]
     pub commit_sha: Vec<u8>,
+    /// The commit's blinded patch id, 64 lowercase hex chars:
+    /// `SHA256("ah-badge-patch-v1:" || git patch-id --stable)`. Stable across
+    /// a rebase or cherry-pick that leaves the change itself unchanged, so
+    /// the per-user ledger counts such a commit once. Empty for a commit
+    /// without a patch (a merge, an empty commit), and absent from JSON
+    /// recorded before the field existed (decoded as empty).
+    #[serde(
+        default,
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub patch_id_sha256: Vec<u8>,
     /// The commit's parent object ids, in parent order.
     #[serde(
         serialize_with = "session_event_json::serialize_utf8_vec",

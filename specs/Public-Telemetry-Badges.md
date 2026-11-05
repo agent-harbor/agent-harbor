@@ -142,6 +142,7 @@ When an Agent Harbor session executes on an enrolled executor, local daemon, or 
      - `repo_fingerprint`: 64-hex-char SHA-256 digest of the repository identity
      - `project_fingerprint`: 64-hex-char SHA-256 digest of the project identity
      - `commit_sha`: 40-hex-char or 64-hex-char Git object ID created during the session
+     - `patch_id_sha256`: 64-hex-char blinded patch id, `hex(SHA256("ah-badge-patch-v1:" || patch_id))`, where `patch_id` is what `git patch-id --stable` prints for the commit's `git diff-tree -p -M --root` patch. A rebase, cherry-pick or `git am` that replays the same change keeps it while the commit id changes. Empty for a commit with no patch of its own (a merge, an empty commit); JSON recorded before the field existed decodes as empty. It is private data like the fingerprints (§ "Privacy & Redaction Rules", item 4)
      - `parent_shas`: parent commit OIDs
      - `authored_at`: RFC 3339 timestamp
      - `lines_added`: `u64` (`git diff-tree --numstat` additions excluding binary files)
@@ -260,6 +261,22 @@ or `/finalize`:
    - `badge_attributed_prs`: primary key `(user_id, repo_fingerprint, forge_kind, pr_number)`,
      recording `first_session_id`, `latest_head_sha`, `status` (`opened` | `merged`), and
      `forge_verified` (`bool`).
+   - **Who the user is**: a session belongs to the user who created its task
+     (`tasks.created_by_user_id`, the per-user attribution key). A session of a task with no
+     recorded creator belongs to no user's ledger or badge.
+   - **Commit ledger rules**: a commit id already in the user's ledger for that repository only
+     widens the row's first and last observation times. Otherwise a row with the same
+     `patch_id_sha256` in the same repository is the same change under a new id: nothing more
+     counts, and the row's `commit_sha` becomes the id observed most recently (by the event
+     `timestamp`), so replaying sessions in any order leaves the same row. Otherwise the commit
+     is new and counts. A row keeps the line counts of its first observation; the same change
+     in another repository (a different `repo_fingerprint`) is a different commit, and commits
+     without a patch id never match by change. A commit counts in the rolling windows at the
+     earliest time any session observed any of its forms (`first_observed_at`).
+   - **Request ledger rules**: `opened` and `merged` observations create or fold into the row;
+     `merged` is final, the earliest opening and merge times are kept, and `latest_head_sha`
+     is the most recently observed non-empty head. An `updated` observation only refreshes the
+     head of a request already in the ledger: the ledger admits no request on an update alone.
 3. **Optional Forge Webhook Verification**:
    When a repository has the Agent Harbor GitHub App or GitLab webhook configured, an incoming
    `pull_request` (`action = closed`, `merged = true`) or `push` event computes
@@ -291,9 +308,9 @@ with badge-specific derivations that plug into `MetricProcessor`:
 `GitThroughputDerivation` (commits, lines, requests, inventory) and `DeepResearchDerivation`
 (`crates/ah-analytics/src/badge.rs`) write these at the session tier. A derivation counts an
 event only when its `session_id` is the session being replayed and its fingerprints (64
-lowercase hex) and commit id (40 or 64 lowercase hex) are well formed; any other attribution
+lowercase hex), commit id (40 or 64 lowercase hex) and patch id (empty or 64 lowercase hex) are well formed; any other attribution
 frame — one recorded for another session, or carrying a raw name where a fingerprint belongs —
-is ignored. Within a session, commits deduplicate on `(repo_fingerprint, commit_sha)` (the range
+is ignored. The per-user ledger reads the same events under the same validation. Within a session, commits deduplicate on `(repo_fingerprint, commit_sha)` (the range
 and the command trace may both record one), requests on `(repo_fingerprint, forge_kind,
 pr_number, state)`, and briefs on `brief_id`; an `updated` request is recorded but not counted.
 Cross-session deduplication is the ledger's (§2).
@@ -319,13 +336,30 @@ rolling time windows (`7d`, `30d`, `90d`) anchored at the rollup evaluation time
   have one and is **partial**: a lower bound, flagged as such in `telemetry-badge.json` and
   rendered with a `+` suffix on the card (§ "SVG Visual Layout Specification", Card 8). A total
   is exact (not partial) only when every repository counted has a `tests` sample.
+- **What each window counts** (evaluated at `now`, the rollup evaluation timestamp):
+  - events count by their own `timestamp`, so a session contributes to a window only what it
+    recorded inside it, and nothing after `now` counts; tokens, prevented halts and
+    deep-research briefs are the session-tier derivations' counters over those events;
+  - **autonomous sessions** are the user's sessions with at least one event in the window
+    whose status is still in progress (not terminal) or `completed`; a session that ended
+    `failed`, `cancelled`, `stopped`, `finished` or `reclaimed` is not a run;
+  - **agent families** are the display names of the agents (`Claude Code`, `Codex`, …) of the
+    user's sessions with at least one event in the window;
+  - **Git throughput** is the ledger's: commits by `first_observed_at` with their lines,
+    requests opened by their earliest opening and merged by their earliest merge.
+- The **retention window** of the tracked-size totals is the 90-day window. The active
+  repository count takes the repositories of the user's attributed commits, of requests opened
+  or merged, and of inventory samples in that window; the active project count takes the
+  projects of attributed commits (only commit events carry a `project_fingerprint`).
 
 ---
 
 ## Privacy & Opt-In Controls
 
 Public telemetry badges are **opt-in** (`enabled = false` by default for every user and
-self-hosted installation).
+self-hosted installation), and every `visibility` flag defaults to `false`: a
+category the user has not explicitly opted into is hidden. A user who never saved a
+configuration has the default one.
 
 ### Configuration Schema (`TelemetryBadgeConfig`)
 
@@ -365,6 +399,11 @@ Stored in `user_telemetry_badge_configs` (`ah-local-db`) and configurable via RE
    `expose_git_throughput = false` or `expose_deep_research = false`), the server zeroes that
    category in `telemetry-badge.json` and renders `— (private)` in the corresponding SVG card
    slot rather than leaking the underlying numbers.
+   The cached / input / output split (`expose_token_breakdown`) is shown only when
+   `expose_token_counts` is also on, because the split sums to the total it would otherwise
+   reveal. Likewise `expose_codebase_totals` shows the tracked code, documentation and test
+   totals (Card 8) but not how many repositories they span: a repository count belongs to
+   `expose_project_and_repo_counts` alone.
 3. **Zero Sensitive Metadata in SVG or JSON**:
    Neither the SVG endpoint nor `/api/v1/users/:handle/telemetry-badge.json` ever includes:
    - Repository names, URLs, or `repo_fingerprint` hashes
@@ -421,6 +460,12 @@ Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'
   every 5 minutes (or invalidated when the user updates `TelemetryBadgeConfig`), so repeated
   unauthenticated hits to `/badges/users/:handle/telemetry.svg` never trigger per-request `.ahr`
   event replay.
+  The rollup materialized during a 5-minute bucket is evaluated at the bucket's start
+  (`floor(now / 300) * 300`), so every read within one bucket sees the same numbers. The
+  `badge_user_rollups` row of a user records that bucket and the revision of the
+  `TelemetryBadgeConfig` it was computed under (a counter that every save increments); a read
+  in another bucket or under another revision recomputes it, and saving the configuration
+  deletes the row in the same transaction as the save.
 
 ### 2. `GET /api/v1/users/:handle/telemetry-badge.json`
 

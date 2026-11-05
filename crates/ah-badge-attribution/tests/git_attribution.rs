@@ -441,3 +441,90 @@ fn inventory_counts_lines_skips_vendored_trees_and_leaves_tests_unknown() {
     // source text) and not zero.
     assert_eq!(inventory.test_count, None, "no reported count: unknown");
 }
+
+/// The blinded patch id the per-user ledger deduplicates rebases and
+/// cherry-picks on (`specs/Public-Telemetry-Badges.md` § "Commit & PR
+/// Deduplication Ledger"): a change replayed onto another parent keeps its
+/// patch id while its commit id changes; a different change, a merge and an
+/// empty commit do not share it.
+#[test]
+fn rebased_and_cherry_picked_commits_keep_their_patch_id() {
+    let sandbox = Sandbox::new("rebased_and_cherry_picked_commits_keep_their_patch_id");
+    let repo = sandbox.init("repo");
+    sandbox.commit_file(&repo, 1_000, "base.txt", "base\n");
+    sandbox.git_at(&repo, 1_000, &["checkout", "-q", "-b", "feature"]);
+    let original = sandbox.commit_file(&repo, 2_000, "lib.rs", "fn a() {}\nfn b() {}\n");
+    sandbox.git_at(&repo, 2_000, &["checkout", "-q", "main"]);
+    sandbox.commit_file(&repo, 3_000, "other.txt", "upstream moved on\n");
+    // Rebase the feature onto the new main: same change, new parent.
+    sandbox.git_at(&repo, 4_000, &["checkout", "-q", "feature"]);
+    sandbox.git_at(&repo, 4_000, &["rebase", "-q", "main"]);
+    let rebased = sandbox.git_at(&repo, 4_000, &["rev-parse", "HEAD"]);
+    assert_ne!(original, rebased, "a rebase changes the commit id");
+
+    let original_stats = git::commit_stats(&repo, &original).expect("original stats");
+    let rebased_stats = git::commit_stats(&repo, &rebased).expect("rebased stats");
+    let patch = original_stats.patch_id_sha256.clone().expect("a change has a patch id");
+    assert!(is_fingerprint(&patch), "64 lowercase hex: {patch}");
+    assert_eq!(
+        rebased_stats.patch_id_sha256.as_deref(),
+        Some(patch.as_str())
+    );
+    assert_eq!(
+        (rebased_stats.lines_added, rebased_stats.lines_removed),
+        (original_stats.lines_added, original_stats.lines_removed)
+    );
+
+    // A cherry-pick onto another branch keeps it too.
+    sandbox.git_at(&repo, 5_000, &["checkout", "-q", "-b", "picked", "main"]);
+    sandbox.git_at(&repo, 5_000, &["cherry-pick", &original]);
+    let picked = sandbox.git_at(&repo, 5_000, &["rev-parse", "HEAD"]);
+    let picked_stats = git::commit_stats(&repo, &picked).expect("picked stats");
+    assert_ne!(picked, original);
+    assert_eq!(
+        picked_stats.patch_id_sha256.as_deref(),
+        Some(patch.as_str())
+    );
+
+    // A different change has a different id.
+    let other = sandbox.commit_file(&repo, 6_000, "lib.rs", "fn a() {}\nfn c() {}\n");
+    let other_stats = git::commit_stats(&repo, &other).expect("other stats");
+    assert_ne!(other_stats.patch_id_sha256.as_deref(), Some(patch.as_str()));
+
+    // A merge and an empty commit have none.
+    sandbox.git_at(&repo, 6_500, &["checkout", "-q", "-b", "side", "main"]);
+    sandbox.commit_file(&repo, 6_500, "side.txt", "side\n");
+    sandbox.git_at(&repo, 7_000, &["checkout", "-q", "picked"]);
+    sandbox.git_at(
+        &repo,
+        7_000,
+        &["merge", "-q", "--no-ff", "-m", "merge", "side"],
+    );
+    let merge = sandbox.git_at(&repo, 7_000, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        git::commit_stats(&repo, &merge).expect("merge").patch_id_sha256,
+        None
+    );
+    sandbox.git_at(
+        &repo,
+        8_000,
+        &["commit", "-q", "--allow-empty", "-m", "empty"],
+    );
+    let empty = sandbox.git_at(&repo, 8_000, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        git::commit_stats(&repo, &empty).expect("empty").patch_id_sha256,
+        None
+    );
+
+    // The event carries the digest, never the raw `git patch-id` output.
+    let fingerprints = RepoFingerprints {
+        repo: "a".repeat(64),
+        project: "b".repeat(64),
+    };
+    let SessionEvent::SessionGitCommitAttributed(event) =
+        ah_badge_attribution::commit_event("ses", &fingerprints, &rebased_stats, 4_000)
+    else {
+        panic!("a commit event");
+    };
+    assert_eq!(event.patch_id_sha256, patch.as_bytes());
+}
