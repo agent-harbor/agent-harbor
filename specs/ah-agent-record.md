@@ -1285,6 +1285,17 @@ line, in recording order, and its `line` field in the JSON, Markdown and CSV
 output still reports the absolute line it was recorded at (1-based in
 Markdown and CSV).
 
+The follower recording RPCs (Session-Sharing M13) follow it too. They replay
+the recording with the live recorder's cap, and a moment's `terminalLine` in
+the `recording/moments` index and in a `recording/seek` response is its
+absolute line. The seek's `grid` holds the lines the replay still holds,
+oldest to newest, and its `firstLineIndex` is the absolute index of `grid[0]`:
+0 below the cap, the number of lines that have dropped off the top past it.
+Absolute line `n` is therefore `grid[n - firstLineIndex]`, and a moment whose
+`terminalLine` is below `firstLineIndex` has dropped off and is not in the
+grid. A response from a server that predates the field omits it, and a client
+reads that as 0.
+
 ---
 
 ## 8. Snapshot IPC
