@@ -203,12 +203,57 @@ pub fn held_recording_path(
     Ok(path.exists().then_some(path))
 }
 
-/// Resolve a session's recording from the server's configured `recordings_dir`.
+/// Path of `session_id`'s `recording.ahr` on this server, or `None` when it
+/// has none: the recording it holds in `recordings_dir` (an executor's upload,
+/// or a local session's when the two directories are one), else the one a
+/// local session's recorder writes in the canonical local-session layout
+/// under `local_recordings` (`<dir>/<id>/recording.ahr`,
+/// [`ah_core::AgentExecutor::get_recordings_dir`]).
+///
+/// The daemon's `recordings_dir` (`--recordings-dir`, where it keeps each
+/// session's `events.ahr`; by default the platform data directory) and the
+/// recorders' directory (`AH_HOME/recordings`, else the platform state
+/// directory) are resolved separately and differ on a daemon without
+/// `AH_HOME` on Linux and Windows. A reader that looked in only the first
+/// found no terminal recording for the sessions the daemon itself launches.
+pub fn session_recording_ahr(
+    recordings_dir: Option<&Path>,
+    local_recordings: Option<&Path>,
+    session_id: &str,
+) -> ServerResult<Option<std::path::PathBuf>> {
+    for root in [recordings_dir, local_recordings].into_iter().flatten() {
+        if let Some(path) = held_recording_path(root, session_id)? {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
+/// [`session_recording_ahr`] over the directories `state`'s server is
+/// configured with.
+pub fn session_recording_on(
+    state: &AppState,
+    session_id: &str,
+) -> ServerResult<Option<std::path::PathBuf>> {
+    session_recording_ahr(
+        state.config.recordings_dir.as_deref(),
+        state.config.local_recordings_dir.as_deref(),
+        session_id,
+    )
+}
+
+/// Resolve a session's recording from the directories this server is
+/// configured with ([`session_recording_on`]).
 fn load_local_recording(state: &AppState, session_id: &str) -> ServerResult<LocalRecording> {
-    let recordings_dir = state.config.recordings_dir.as_ref().ok_or_else(|| {
-        ServerError::NotImplemented("recordings_dir not configured on this server".into())
-    })?;
-    load_recording_from_dir(recordings_dir, session_id)
+    if state.config.recordings_dir.is_none() && state.config.local_recordings_dir.is_none() {
+        return Err(ServerError::NotImplemented(
+            "recordings_dir not configured on this server".into(),
+        ));
+    }
+    match session_recording_on(state, session_id)? {
+        Some(path) => load_recording_from_path(&path),
+        None => Ok(LocalRecording::NotHeld),
+    }
 }
 
 /// Replay AHR events through a [`TerminalState`], recording each terminal
@@ -1144,4 +1189,60 @@ fn recording_not_held(session_id: &str) -> ServerError {
         "recording for session {session_id} is not held on this server \
          (executor delegation is Session-Sharing M15)"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_recording(root: &Path, session_id: &str) -> std::path::PathBuf {
+        let path = root.join(session_id).join(ah_core::SESSION_RECORDING_AHR_FILE_NAME);
+        std::fs::create_dir_all(path.parent().expect("a session directory")).expect("mkdir");
+        std::fs::write(&path, b"recording").expect("write");
+        path
+    }
+
+    #[test]
+    fn a_local_sessions_recording_is_found_where_its_recorder_wrote_it() {
+        // The daemon keeps `events.ahr` in its own `--recordings-dir`; the
+        // session's recorder wrote `recording.ahr` under AH_HOME/recordings.
+        let daemon = tempfile::tempdir().expect("tempdir");
+        let local = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(daemon.path().join("s-local")).expect("mkdir");
+        let written = write_recording(local.path(), "s-local");
+        assert_eq!(
+            session_recording_ahr(Some(daemon.path()), Some(local.path()), "s-local")
+                .expect("resolves"),
+            Some(written)
+        );
+    }
+
+    #[test]
+    fn the_recording_this_server_holds_comes_first() {
+        let daemon = tempfile::tempdir().expect("tempdir");
+        let local = tempfile::tempdir().expect("tempdir");
+        let held = write_recording(daemon.path(), "s-both");
+        write_recording(local.path(), "s-both");
+        assert_eq!(
+            session_recording_ahr(Some(daemon.path()), Some(local.path()), "s-both")
+                .expect("resolves"),
+            Some(held)
+        );
+    }
+
+    #[test]
+    fn no_recording_anywhere_is_none_and_an_unsafe_id_is_refused() {
+        let daemon = tempfile::tempdir().expect("tempdir");
+        let local = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            session_recording_ahr(Some(daemon.path()), Some(local.path()), "s-none")
+                .expect("resolves"),
+            None
+        );
+        assert_eq!(
+            session_recording_ahr(None, None, "s-none").expect("resolves"),
+            None
+        );
+        assert!(session_recording_ahr(None, Some(local.path()), "../escape").is_err());
+    }
 }

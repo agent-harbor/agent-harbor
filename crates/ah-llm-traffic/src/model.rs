@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 /// The resolution of an exchange's times.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum TimingPrecision {
     /// The capture recorded millisecond times (`startedAtMs` in the head).
@@ -23,6 +24,7 @@ pub enum TimingPrecision {
 
 /// How an exchange ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum ExchangeState {
     /// The response ended normally.
@@ -50,6 +52,7 @@ impl ExchangeState {
 
 /// The provider API an exchange spoke.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum ApiKind {
     /// Anthropic Messages (`/v1/messages`).
@@ -80,6 +83,7 @@ impl ApiKind {
 
 /// Whether an exchange's bodies are in the recording.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum BodiesState {
     /// The request and response bodies were captured.
@@ -93,6 +97,7 @@ pub enum BodiesState {
 
 /// Token usage of one exchange, normalized across providers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Usage {
     /// Input tokens (uncached and cached together, as the provider reported).
@@ -121,6 +126,7 @@ impl Usage {
 
 /// A tool call a response made.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ToolCallRef {
     /// The provider's call id (`toolu_…`, `call_…`).
@@ -131,6 +137,7 @@ pub struct ToolCallRef {
 
 /// One exchange, as lists and live updates carry it.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ExchangeSummary {
     /// The `exchangeId`, or `llm-<cursor>` for an `LlmRequest` without traffic.
@@ -221,6 +228,7 @@ pub struct ExchangeSummary {
 
 /// What kind of conversation a thread is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum ThreadKind {
     /// The session's main conversation.
@@ -236,6 +244,7 @@ pub enum ThreadKind {
 
 /// One conversation thread and its lane.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct TrafficThread {
     /// Stable id: `t-<16 hex digits>` of the thread key, or `other`.
@@ -266,6 +275,7 @@ pub struct TrafficThread {
 
 /// The capture stopped at `monitoring.llm-traffic-max-bytes`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct CapNotice {
     /// Bytes captured before the cap.
@@ -278,6 +288,7 @@ pub struct CapNotice {
 
 /// Where the session's other views are.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct TrafficLinks {
     /// The WebUI traffic page.
@@ -290,6 +301,7 @@ pub struct TrafficLinks {
 
 /// `GET /api/v1/sessions/{id}/llm-traffic`, and the stream's `snapshot`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct TrafficList {
     /// The session.
@@ -310,6 +322,7 @@ pub struct TrafficList {
 
 /// The kind of a content block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum BlockKind {
     /// Plain text.
@@ -329,6 +342,7 @@ pub enum BlockKind {
 
 /// One content block of a message or a response.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Block {
     /// The block's kind.
@@ -366,6 +380,7 @@ impl Block {
 
 /// One message of a request.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Message {
     /// `user`, `assistant`, `system`, `developer`, `tool`, …
@@ -376,6 +391,7 @@ pub struct Message {
 
 /// A tool the request offered the model.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ToolDef {
     /// The tool's name.
@@ -387,6 +403,7 @@ pub struct ToolDef {
 
 /// A request body, parsed.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Conversation {
     /// The system prompt (or instructions).
@@ -400,6 +417,7 @@ pub struct Conversation {
     pub messages: Vec<Message>,
     /// The remaining request parameters.
     #[serde(default)]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Object))]
     pub params: serde_json::Value,
     /// Why the body could not be parsed; the raw body is still shown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -408,6 +426,7 @@ pub struct Conversation {
 
 /// A response body, parsed (a stream rebuilt from its events).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ParsedResponse {
     /// The content the model produced.
@@ -438,9 +457,12 @@ pub struct ParsedResponse {
 
 /// One part (request or response) of an exchange, as stored.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct PartView {
     /// The headers, in order, values redacted.
+    /// Each header as a `[name, value]` pair.
+    #[cfg_attr(feature = "utoipa", schema(value_type = Vec<Vec<String>>))]
     pub headers: Vec<(String, String)>,
     /// The redacted body.
     pub body: String,
@@ -457,6 +479,7 @@ pub struct PartView {
 
 /// `GET /api/v1/sessions/{id}/llm-traffic/exchanges/{exchangeId}`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ExchangeDetail {
     /// The exchange's summary.

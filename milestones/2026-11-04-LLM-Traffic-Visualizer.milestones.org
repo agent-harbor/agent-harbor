@@ -112,3 +112,45 @@
     in the spec). The eighth, rebuilding the view on every request, is the
     first follow-up below.
     The follow-ups listed in the spec's § "What is left".
+
+** M2: Follow-ups — one reassembly, OpenAPI schema, terminal at an exchange
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - [X] One chunk reassembly (ah_rest_api_contract::llm_traffic_chunks) shared by ah_recorder::llm_traffic and TrafficView.
+    - [X] The traffic routes and types in the OpenAPI document.
+    - [ ] The terminal recording at an exchange's time: ah agent replay --at, and a Terminal tab in both views.
+
+*** Verification
+    - test_name: chunks_join_in_index_order_whatever_the_arrival_order
+      description: The shared reassembly joins chunks by index and reads the head from chunk 0.
+      status: passing
+    - test_name: a_missing_chunk_is_reported_and_a_repeated_one_is_idempotent
+      description: Missing chunks are reported; a repeated chunk changes nothing.
+      status: passing
+    - test_name: an_unknown_part_or_an_unreadable_head_is_not_fatal
+      description: Unknown parts are refused and an unparsable head leaves the part readable.
+      status: passing
+    - test_name: test_openapi_spec_documents_the_llm_traffic_routes
+      description: The four traffic routes, their parameters and response schemas are documented.
+      status: passing
+    - test_name: test_openapi_spec_documents_the_llm_traffic_errors_and_defaults
+      description: The 403 body, the 400 and the inference default are documented.
+      status: passing
+    - test_name: llm_traffic_an_unparsable_request_still_has_object_params
+      description: params is an object on the parse-error path, as documented.
+      status: passing
+
+*** Implementation Details
+    The reassembly lives in the contract crate beside the event types, because
+    making ah-recorder depend on ah-llm-traffic would pull ah-credentials into
+    every recorder user (several daemons do not otherwise need it).
+
+*** Key Source Files
+    - crates/ah-rest-api-contract/src/llm_traffic_chunks.rs - The shared reassembly.
+
+*** Outstanding Tasks
+    The OpenAPI schema and the terminal-at-exchange deliverables above.

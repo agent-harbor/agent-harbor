@@ -8,13 +8,13 @@ import { tmpdir } from 'node:os';
 import { JSDOM } from 'jsdom';
 import { PluginHost } from '../src/host.js';
 import { validateMessage } from '../src/protocol.js';
-import { referencePluginsDir, fixturePluginsDir, loadGolden } from './helpers.js';
+import { helloPanelPluginsDir, fixturePluginsDir, loadGolden } from './helpers.js';
 
 const ENABLED = { experimental: { plugins: true } };
 
 describe('PluginHost load + register (real workers)', () => {
   it('test_plugin_host_loads_and_registers_panel', async () => {
-    const host = new PluginHost({ config: ENABLED, pluginsDir: referencePluginsDir() });
+    const host = new PluginHost({ config: ENABLED, pluginsDir: helloPanelPluginsDir() });
     const loaded = await host.load();
 
     expect(loaded).toHaveLength(1);
@@ -39,7 +39,7 @@ describe('PluginHost load + register (real workers)', () => {
 
 describe('Static frame on both surfaces (T1 producer + web render)', () => {
   it('test_static_frame_renders_on_both_surfaces', async () => {
-    const host = new PluginHost({ config: ENABLED, pluginsDir: referencePluginsDir() });
+    const host = new PluginHost({ config: ENABLED, pluginsDir: helloPanelPluginsDir() });
     await host.load();
 
     // --- WebUI: the produced HTML frame matches the golden and renders into a box ---
@@ -105,7 +105,7 @@ describe('Disabled without the experimental.plugins flag', () => {
     let spawned = 0;
     const host = new PluginHost({
       config: { experimental: { plugins: false } },
-      pluginsDir: referencePluginsDir(),
+      pluginsDir: helloPanelPluginsDir(),
       workerFactory: () => {
         spawned += 1;
         throw new Error('worker must not be spawned when disabled');
@@ -123,7 +123,7 @@ describe('Disabled without the experimental.plugins flag', () => {
     expect(host.tuiFrameMessages()).toEqual([]);
 
     // Flag entirely absent behaves the same as explicitly false.
-    const host2 = new PluginHost({ pluginsDir: referencePluginsDir() });
+    const host2 = new PluginHost({ pluginsDir: helloPanelPluginsDir() });
     expect(host2.enabled()).toBe(false);
     expect(await host2.load()).toEqual([]);
   });

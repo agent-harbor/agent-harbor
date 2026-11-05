@@ -1,0 +1,858 @@
+{
+  "data": {
+    "r0": {
+      "dev": {
+        "compare": {
+          "aheadBy": 0,
+          "behindBy": 0
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "bf59d7dcfc7631c127fdff068b967a7a07309e07"
+        }
+      },
+      "a2d": {
+        "nodes": []
+      },
+      "prs": {
+        "nodes": [
+          {
+            "number": 1,
+            "headRefName": "agents-to-dev-2026-10-03",
+            "state": "MERGED",
+            "mergedAt": "2026-10-03T14:55:59Z",
+            "url": "https://github.com/metacraft-labs/nim-faststreams/pull/1",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "r1": {
+      "dev": {
+        "compare": {
+          "aheadBy": 53,
+          "behindBy": 0
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "a64b261f93d349a1496198f2f86eb9aeb4415ee0"
+        }
+      },
+      "a2d": {
+        "nodes": [
+          {
+            "name": "agents-to-dev-2026-11-04",
+            "target": {
+              "oid": "a64b261f93d349a1496198f2f86eb9aeb4415ee0",
+              "committedDate": "2026-11-04T04:32:44Z"
+            },
+            "toDev": {
+              "behindBy": 53
+            }
+          }
+        ]
+      },
+      "prs": {
+        "nodes": [
+          {
+            "number": 12,
+            "headRefName": "agents-to-dev-2026-11-04",
+            "state": "OPEN",
+            "mergedAt": null,
+            "url": "https://github.com/metacraft-labs/nim-libvterm/pull/12",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 11,
+            "headRefName": "agents-to-dev-2026-10-03",
+            "state": "CLOSED",
+            "mergedAt": null,
+            "url": "https://github.com/metacraft-labs/nim-libvterm/pull/11",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 10,
+            "headRefName": "ci/remove-agents-branch-ci",
+            "state": "MERGED",
+            "mergedAt": "2026-09-29T01:26:20Z",
+            "url": "https://github.com/metacraft-labs/nim-libvterm/pull/10",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 9,
+            "headRefName": "build/nimcache-per-checkout",
+            "state": "MERGED",
+            "mergedAt": "2026-09-26T11:10:59Z",
+            "url": "https://github.com/metacraft-labs/nim-libvterm/pull/9",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 8,
+            "headRefName": "chore/devops-modules-rename",
+            "state": "MERGED",
+            "mergedAt": "2026-09-14T07:09:51Z",
+            "url": "https://github.com/metacraft-labs/nim-libvterm/pull/8",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "r2": {
+      "dev": {
+        "compare": {
+          "aheadBy": 5,
+          "behindBy": 0
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "2845abd58dd2073475177301590c8b51aa5c9094"
+        }
+      },
+      "a2d": {
+        "nodes": [
+          {
+            "name": "agents-to-dev-2026-10-03",
+            "target": {
+              "oid": "1aa33787b0a24ce78beeac3f8ea585fabcc64650",
+              "committedDate": "2026-10-27T08:10:34Z"
+            },
+            "toDev": {
+              "behindBy": 43
+            }
+          }
+        ]
+      },
+      "prs": {
+        "nodes": [
+          {
+            "number": 11,
+            "headRefName": "agents-to-dev-2026-10-03",
+            "state": "OPEN",
+            "mergedAt": null,
+            "url": "https://github.com/metacraft-labs/nim-pty/pull/11",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 10,
+            "headRefName": "ci/cancel-superseded-pr-runs",
+            "state": "MERGED",
+            "mergedAt": "2026-09-29T23:22:42Z",
+            "url": "https://github.com/metacraft-labs/nim-pty/pull/10",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 9,
+            "headRefName": "ci/remove-agents-branch-ci",
+            "state": "MERGED",
+            "mergedAt": "2026-09-29T01:18:33Z",
+            "url": "https://github.com/metacraft-labs/nim-pty/pull/9",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 8,
+            "headRefName": "build/nimcache-per-checkout",
+            "state": "MERGED",
+            "mergedAt": "2026-09-26T11:05:36Z",
+            "url": "https://github.com/metacraft-labs/nim-pty/pull/8",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 7,
+            "headRefName": "build/nimcache-per-checkout",
+            "state": "MERGED",
+            "mergedAt": "2026-09-26T09:09:52Z",
+            "url": "https://github.com/metacraft-labs/nim-pty/pull/7",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "r3": {
+      "dev": {
+        "compare": {
+          "aheadBy": 0,
+          "behindBy": 1
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "6333cc915689559b00f81371734783c2e894ca45"
+        }
+      },
+      "a2d": {
+        "nodes": []
+      },
+      "prs": {
+        "nodes": [
+          {
+            "number": 5,
+            "headRefName": "agents-to-dev-2026-10-31",
+            "state": "MERGED",
+            "mergedAt": "2026-10-31T12:21:14Z",
+            "url": "https://github.com/metacraft-labs/nim-shm-gset/pull/5",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 4,
+            "headRefName": "agents-to-dev-2026-10-03",
+            "state": "MERGED",
+            "mergedAt": "2026-10-19T12:02:19Z",
+            "url": "https://github.com/metacraft-labs/nim-shm-gset/pull/4",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 3,
+            "headRefName": "ci/remove-agents-branch-ci",
+            "state": "MERGED",
+            "mergedAt": "2026-09-29T01:31:41Z",
+            "url": "https://github.com/metacraft-labs/nim-shm-gset/pull/3",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 2,
+            "headRefName": "give-macos-a-real-boot-identity",
+            "state": "MERGED",
+            "mergedAt": "2026-09-10T08:18:09Z",
+            "url": "https://github.com/metacraft-labs/nim-shm-gset/pull/2",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 1,
+            "headRefName": "parameterise-key-discipline",
+            "state": "CLOSED",
+            "mergedAt": null,
+            "url": "https://github.com/metacraft-labs/nim-shm-gset/pull/1",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "r4": {
+      "dev": {
+        "compare": {
+          "aheadBy": 1,
+          "behindBy": 0
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "84fd76b174d4868e703ba3d599668ee340e0b6ea"
+        }
+      },
+      "a2d": {
+        "nodes": [
+          {
+            "name": "agents-to-dev-2026-11-04",
+            "target": {
+              "oid": "84fd76b174d4868e703ba3d599668ee340e0b6ea",
+              "committedDate": "2026-10-30T07:55:01Z"
+            },
+            "toDev": {
+              "behindBy": 1
+            }
+          }
+        ]
+      },
+      "prs": {
+        "nodes": [
+          {
+            "number": 6,
+            "headRefName": "agents-to-dev-2026-10-03",
+            "state": "MERGED",
+            "mergedAt": "2026-10-19T11:44:55Z",
+            "url": "https://github.com/metacraft-labs/nim-shm-queue/pull/6",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 5,
+            "headRefName": "build/nimcache-per-checkout",
+            "state": "MERGED",
+            "mergedAt": "2026-09-26T12:37:44Z",
+            "url": "https://github.com/metacraft-labs/nim-shm-queue/pull/5",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 4,
+            "headRefName": "build/nimcache-per-checkout",
+            "state": "MERGED",
+            "mergedAt": "2026-09-26T11:17:23Z",
+            "url": "https://github.com/metacraft-labs/nim-shm-queue/pull/4",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 3,
+            "headRefName": "ci/rc4-capability-labels",
+            "state": "MERGED",
+            "mergedAt": "2026-09-13T23:05:13Z",
+            "url": "https://github.com/metacraft-labs/nim-shm-queue/pull/3",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 2,
+            "headRefName": "fix/mga-main-to-dev",
+            "state": "MERGED",
+            "mergedAt": "2026-08-28T22:48:18Z",
+            "url": "https://github.com/metacraft-labs/nim-shm-queue/pull/2",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "r5": {
+      "dev": {
+        "compare": {
+          "aheadBy": 0,
+          "behindBy": 1
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "c1d55ce33fb2a29e4cf8d8bdbe1713f355370d0a"
+        }
+      },
+      "a2d": {
+        "nodes": [
+          {
+            "name": "agents-to-dev-2026-10-20",
+            "target": {
+              "oid": "88913f2bef1b40110f0de007756898b0764b12d9",
+              "committedDate": "2026-10-18T13:38:51Z"
+            },
+            "toDev": {
+              "behindBy": 0
+            }
+          }
+        ]
+      },
+      "prs": {
+        "nodes": [
+          {
+            "number": 25,
+            "headRefName": "agents-to-dev-2026-11-01",
+            "state": "MERGED",
+            "mergedAt": "2026-11-01T02:30:20Z",
+            "url": "https://github.com/metacraft-labs/nim-stackable-hooks/pull/25",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "SUCCESS"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 23,
+            "headRefName": "agents-to-dev-2026-10-15",
+            "state": "MERGED",
+            "mergedAt": "2026-10-16T03:30:00Z",
+            "url": "https://github.com/metacraft-labs/nim-stackable-hooks/pull/23",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "SUCCESS"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 22,
+            "headRefName": "agents-to-dev-2026-10-14",
+            "state": "MERGED",
+            "mergedAt": "2026-10-14T17:00:31Z",
+            "url": "https://github.com/metacraft-labs/nim-stackable-hooks/pull/22",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "SUCCESS"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 21,
+            "headRefName": "agents-to-dev-2026-10-14",
+            "state": "MERGED",
+            "mergedAt": "2026-10-14T11:44:27Z",
+            "url": "https://github.com/metacraft-labs/nim-stackable-hooks/pull/21",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "SUCCESS"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 20,
+            "headRefName": "agents-to-dev-2026-10-13",
+            "state": "MERGED",
+            "mergedAt": "2026-10-13T23:13:48Z",
+            "url": "https://github.com/metacraft-labs/nim-stackable-hooks/pull/20",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "SUCCESS"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "r6": {
+      "dev": {
+        "compare": {
+          "aheadBy": 12,
+          "behindBy": 0
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "16a81f4d2fc90598a4c61b72aaf93b51162bed3e"
+        }
+      },
+      "a2d": {
+        "nodes": [
+          {
+            "name": "agents-to-dev-2026-10-03",
+            "target": {
+              "oid": "e5e373c92a002233b86b94275bc83d45bed35049",
+              "committedDate": "2026-10-26T21:44:01Z"
+            },
+            "toDev": {
+              "behindBy": 15
+            }
+          }
+        ]
+      },
+      "prs": {
+        "nodes": [
+          {
+            "number": 10,
+            "headRefName": "agents-to-dev-2026-10-03",
+            "state": "OPEN",
+            "mergedAt": null,
+            "url": "https://github.com/metacraft-labs/nim-termctl/pull/10",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 9,
+            "headRefName": "ci/cancel-superseded-pr-runs",
+            "state": "MERGED",
+            "mergedAt": "2026-09-29T23:22:56Z",
+            "url": "https://github.com/metacraft-labs/nim-termctl/pull/9",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 8,
+            "headRefName": "ci/remove-agents-branch-ci",
+            "state": "MERGED",
+            "mergedAt": "2026-09-29T01:26:34Z",
+            "url": "https://github.com/metacraft-labs/nim-termctl/pull/8",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 7,
+            "headRefName": "build/nimcache-per-checkout",
+            "state": "MERGED",
+            "mergedAt": "2026-09-26T11:04:03Z",
+            "url": "https://github.com/metacraft-labs/nim-termctl/pull/7",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 6,
+            "headRefName": "chore/devops-modules-rename",
+            "state": "MERGED",
+            "mergedAt": "2026-09-14T07:10:07Z",
+            "url": "https://github.com/metacraft-labs/nim-termctl/pull/6",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "r7": {
+      "dev": {
+        "compare": {
+          "aheadBy": 11,
+          "behindBy": 0
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "1b00fe59ca0f474acdad919cbf97d838a0d6248d"
+        }
+      },
+      "a2d": {
+        "nodes": [
+          {
+            "name": "agents-to-dev-2026-11-04",
+            "target": {
+              "oid": "cc5644ab64486e194e2c7454810b06e49cf771c2",
+              "committedDate": "2026-11-04T04:06:18Z"
+            },
+            "toDev": {
+              "behindBy": 10
+            }
+          }
+        ]
+      },
+      "prs": {
+        "nodes": [
+          {
+            "number": 727,
+            "headRefName": "ci/cancel-superseded-pr-runs",
+            "state": "CLOSED",
+            "mergedAt": null,
+            "url": "https://github.com/metacraft-labs/nix-blockchain-development/pull/727",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 726,
+            "headRefName": "ci/remove-agents-branch-ci",
+            "state": "MERGED",
+            "mergedAt": "2026-09-29T01:29:43Z",
+            "url": "https://github.com/metacraft-labs/nix-blockchain-development/pull/726",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 725,
+            "headRefName": "create-pull-request/update-flake-lockfile-1789521211",
+            "state": "OPEN",
+            "mergedAt": null,
+            "url": "https://github.com/metacraft-labs/nix-blockchain-development/pull/725",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 724,
+            "headRefName": "create-pull-request/update-flake-lockfile-1789515627",
+            "state": "OPEN",
+            "mergedAt": null,
+            "url": "https://github.com/metacraft-labs/nix-blockchain-development/pull/724",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 723,
+            "headRefName": "create-pull-request/update-flake-lockfile-1789501528",
+            "state": "OPEN",
+            "mergedAt": null,
+            "url": "https://github.com/metacraft-labs/nix-blockchain-development/pull/723",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  }
+}

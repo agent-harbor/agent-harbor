@@ -472,6 +472,53 @@ closed-loop mechanisms so tasks never block waiting for a human keystroke:
    marks the department circuit-breaker as `tripped`, and sends an escalation
    digest to the operator's external notification channel.
 
+#### How the Zero-Human Keys Are Consumed
+
+The keys the materializer writes (see [Materialization
+Details](#cli-surface-and-materialization-semantics)) are read back by
+`OrgContext::with_governance_from_config` (`crates/ah-org-context`), which
+attaches the resolved governance to the organization context:
+
+| Key read                                                         | Resolves to                                                                                                                                |
+| ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `workspace_template.autonomy_mode`                               | `AutonomyMode` (`department-owner` when absent)                                                                                            |
+| `question_automation.mode`                                       | the question-automation mode (`oracle-consensus` when absent in a `zero-human` workspace, otherwise `manager`)                             |
+| `extensions.<template>.options.min_review_vendors`               | `CircuitBreakerPolicy.min_consensus_vendors` (`3` when a `zero-human` workspace omits it, otherwise `1`)                                   |
+| `extensions.<template>.options.daily_spend_cap_usd`              | `CircuitBreakerPolicy.daily_ceiling_usd` (absent: no daily ceiling)                                                                        |
+| `extensions.<template>.options.monthly_spend_cap_usd`            | `CircuitBreakerPolicy.monthly_ceiling_usd`; when absent, the monthly `[org.spend]` envelope of the first role of the `spend.approve` chain |
+| the last role of `org.escalation."spend.approve"` (or `default`) | `CircuitBreakerPolicy.escalation_target_role`: the human of last resort paged on a trip                                                    |
+
+`CircuitBreakerPolicy` is a pure, consumer-facing projection of those two
+ceilings, not a spend engine: it holds no ledger, and
+`CircuitBreakerPolicy::evaluate` is a deterministic function of a spent-so-far
+amount the caller supplies. The cumulative ledger, rolling windows, hierarchical
+policy schema and the proxy and dispatch gates belong to
+[Spend Circuit-Breakers](Spend-Circuit-Breakers.md); when its effective org
+ceilings land they populate this policy rather than introduce a second ceiling
+type.
+
+The breaker reports one of three states: `unlimited` (no ceiling configured),
+`armed` (a ceiling is configured and no window has reached it) and `tripped`.
+A window trips when its spend **reaches** its ceiling (`spent >= ceiling`; a
+ceiling of `0` is exhausted from the start, not unlimited). Amounts that are
+negative or not finite trip the breaker rather than reading as armed. While
+tripped, no autonomous spend proposal is admitted; while armed, a proposal is
+admitted only if it keeps every window at or below its ceiling. The alert goes to
+`OrgContext::escalation_chain("spend.approve")`, in chain order.
+
+Loading is fail-closed: an unknown autonomy or question-automation mode, a
+negative or non-numeric ceiling, a `min_review_vendors` below `1`, a `zero-human`
+workspace whose `question_automation.mode` is not `oracle-consensus`, and a
+`zero-human` workspace with no `spend.approve` (or `default`) escalation chain
+are errors, because a tripped breaker would otherwise have nobody to page.
+
+`question_automation.mode = "oracle-consensus"` is consumed by the task
+submission path: the mode travels on the task request
+(`manager.questionAutomation`), and the server widens the task's auto-answer
+set to cover `questions` (an explicit `none` is replaced), so a clarifying
+question never waits in the human Inbox. See [Agent Question
+Automation](Agent-Question-Automation.md#question-automation-mode-who-answers).
+
 ## CLI Surface and Materialization Semantics
 
 ### CLI Commands (`crates/ah-cli/src/workspace_cmd.rs`)
