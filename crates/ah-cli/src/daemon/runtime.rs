@@ -2760,6 +2760,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
 
     startup.step("recording aggregator and upstream uploader");
     let mut shutdown_uploader: Option<ah_server::uploader::AhrUploader> = None;
+    // The recording aggregator, told when the shutdown begins (or this future
+    // is dropped, in an embedding process) that a recorder disconnect from
+    // then on stops no session (`RecordingAggregator::begin_shutdown`).
+    let mut shutdown_aggregator: Option<AggregatorShutdownOnDrop> = None;
     let mut shutdown_direct_upstream: Option<ah_server::direct_upstream::DirectUpstream> = None;
     if task_manager_sock_path.is_some() {
         let tm_pre = pre_iter.next().expect("task-manager pre-bound listener must be present");
@@ -2862,6 +2866,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             )
             .with_prompt_subscriber_controller(prompt_subscriber_controller.clone())
             .with_direct_upstream(direct_upstream);
+        shutdown_aggregator = Some(AggregatorShutdownOnDrop(aggregator.clone()));
         if reconcile_stale_sessions_on_startup {
             // Once the grace period has told live sessions from the ones a
             // previous daemon left behind, remove the Git worktrees the previous
@@ -3198,6 +3203,12 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             Ok(())
         }
     };
+    // The shutdown has begun: recorders that lose their connection to it from
+    // now on lose it because this daemon goes away, not because their session
+    // ended. The next daemon decides about those sessions.
+    if let Some(aggregator) = shutdown_aggregator.as_ref() {
+        aggregator.0.begin_shutdown();
+    }
     // Every exit path runs the shutdown sequence below under the watchdog, so
     // it is bounded and each phase is reported (`daemon::shutdown`).
     // A shutdown the daemon was asked for (a signal) ends with status 0 even
@@ -3315,6 +3326,17 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     watchdog.test_stall_if_requested(StallPoint::AfterPidRelease);
     watchdog.finished();
     result
+}
+
+/// Tells the recording aggregator the daemon is shutting down when dropped:
+/// at the end of the shutdown sequence, or when an embedding process drops the
+/// daemon's future without running it.
+struct AggregatorShutdownOnDrop(ah_server::recorder::RecordingAggregator);
+
+impl Drop for AggregatorShutdownOnDrop {
+    fn drop(&mut self) {
+        self.0.begin_shutdown();
+    }
 }
 
 /// The failed-after-commit guard of a hot-upgrade successor (see
