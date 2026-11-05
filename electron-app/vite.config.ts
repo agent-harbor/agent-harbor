@@ -11,53 +11,51 @@
  */
 
 import { defineConfig } from 'vite';
-import electron from 'vite-plugin-electron/simple';
+import electron, { type ElectronOptions } from 'vite-plugin-electron';
 import solid from 'vite-plugin-solid';
-import { createRequire } from 'node:module';
-import { fileURLToPath } from 'node:url';
-
-const require = createRequire(import.meta.url);
 
 /**
- * Resolve Electron executable path using Node's module resolver (PnP-aware)
- * This is more robust than scanning .yarn/unplugged directories.
+ * One preload script as its own build.
+ *
+ * A preload runs in a sandboxed renderer, which can `require` only `electron` and a few
+ * built-ins, so it must stay a single self-contained file: Rollup's chunk splitting would
+ * emit a shared chunk the sandbox cannot load. `inlineDynamicImports` is what forbids the
+ * split, and Rollup rejects it with more than one input. The simple API of
+ * vite-plugin-electron takes one preload build, hence the array API and one build each.
+ *
+ * The output settings are the ones that API applies: a CommonJS body under the `.mjs` name
+ * this `type: module` package loads (`join(__dirname, 'renderer/preload.mjs')`). See
+ * https://www.electronjs.org/docs/latest/tutorial/esm#preload-scripts
  */
-function resolveElectronCli(): string | undefined {
-  // Preferred: exact path to Electron's CLI entry
-  try {
-    return require.resolve('electron/cli.js');
-  } catch {
-    // Continue through the PnP-aware resolution fallbacks below.
-  }
-
-  // Fallback for Node >= 20: import.meta.resolve returns a file URL
-  try {
-    const url = import.meta.resolve('electron/cli.js');
-    return fileURLToPath(url);
-  } catch {
-    // Continue to the package's exported executable path.
-  }
-
-  // Last resort: the 'electron' package exports the binary path as a string
-  try {
-    const binPath = require('electron') as unknown as string;
-    return binPath;
-  } catch {
-    // Electron is optional for configuration-only consumers.
-  }
-
-  return undefined;
+function preloadBuild(name: string, entry: string): ElectronOptions {
+  return {
+    onstart: args => {
+      args.reload();
+    },
+    vite: {
+      build: {
+        outDir: 'dist-electron/renderer',
+        rollupOptions: {
+          input: { [name]: entry },
+          external: ['electron'],
+          output: {
+            format: 'cjs',
+            inlineDynamicImports: true,
+            entryFileNames: '[name].mjs',
+            chunkFileNames: '[name].mjs',
+            assetFileNames: '[name].[ext]',
+          },
+        },
+      },
+    },
+  };
 }
-
-const electronPath = resolveElectronCli();
 
 export default defineConfig(({ command }) => ({
   plugins: [
     solid(),
-    electron({
-      // vite-plugin-electron will spawn this executable
-      ...(electronPath ? { electronPath } : {}),
-      main: {
+    electron([
+      {
         // Main process entry point
         entry: 'src/main/index.ts',
         vite: {
@@ -82,39 +80,14 @@ export default defineConfig(({ command }) => ({
           },
         },
       },
-      preload: {
-        // Preload script entry point
-        input: {
-          preload: 'src/renderer/preload.ts',
-          // The Health window's own preload (M9): three calls, no other bridge.
-          'health-preload': 'src/renderer/health/preload.ts',
-        },
-        vite: {
-          build: {
-            outDir: 'dist-electron/renderer',
-            rollupOptions: {
-              external: ['electron'],
-            },
-          },
-        },
-      },
-      // Renderer build for onboarding wizard (M30)
-      // Main WebUI is loaded from mock server / ah webui, but wizard needs its own build
-      renderer: {
-        entry: 'src/renderer/onboarding/index.html',
-        vite: {
-          build: {
-            outDir: 'dist-electron/renderer/onboarding',
-            rollupOptions: {
-              input: {
-                index: 'src/renderer/onboarding/index.html',
-              },
-            },
-          },
-        },
-      },
-    }),
+      preloadBuild('preload', 'src/renderer/preload.ts'),
+      // The Health window's own preload (M9): three calls, no other bridge.
+      preloadBuild('health-preload', 'src/renderer/health/preload.ts'),
+    ]),
   ],
+  // This config builds the main process and the preloads only. The onboarding and Health
+  // renderers have their own configs (vite.onboarding.config.ts, vite.health.config.ts), which
+  // `yarn build:electron` runs; scripts/check-build-outputs.mjs refuses a build without them.
   // Only configure build for development/preview, disable for production build
   build:
     command === 'serve'

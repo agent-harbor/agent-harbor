@@ -185,6 +185,9 @@ jobs:
       - name: Verify CI collects Nix garbage only when short of space
         run: just test-ci-reclaim-nix-store
 
+      - name: Verify Electron release builds carry every preload and renderer
+        run: just test-electron-build-outputs --contract-only
+
       - name: Verify Windows builds compile ggml for a portable CPU
         run: just test-windows-ggml-portable
 

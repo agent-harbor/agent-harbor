@@ -67,7 +67,12 @@ let
       ++ map (m: "${m}/package.json\n${builtins.readFile (../. + "/${m}/package.json")}") localMembers
     )
   );
-  # Moved for db609145a3 (`feat(electron): add the Health window with per-issue
+  # Moved for the Electron build fix that added a `build:electron` script and
+  # dropped `|| true` from `build:dev` in electron-app/package.json. Another
+  # `scripts`-only edit: the dependency SET and yarn.lock are unchanged, so the
+  # fixed-output hash below did not move, for the reason given next.
+  #
+  # Moved before that for db609145a3 (`feat(electron): add the Health window with per-issue
   # fix actions`), which edited two `scripts` entries in
   # electron-app/package.json -- `build` and `build:dev` swap
   # `electron-builder` for a second `vite build --config
@@ -90,7 +95,7 @@ let
   # commit time, and the `webui-deps-pin` pre-push hook evaluates it for the
   # pushed commit, so the next such change is refused there; both name
   # `just repin-webui-deps`, which moves every pin in one step.
-  expectedDependencyManifestFingerprint = "2feda4b58fba1915860bc5776abcc0efb155b837849850e950b04c831046bc67";
+  expectedDependencyManifestFingerprint = "e692022cea9b947cd57e759238fe3b33f417b6ae154fddda1d196f3d4b7b765e";
 
   # cp commands that place each workspace member's package.json into a staging
   # dir, used to build the deps-only source for the cache FOD.

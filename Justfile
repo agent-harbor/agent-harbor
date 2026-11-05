@@ -4778,6 +4778,12 @@ test-nix-package-channel:
 test-electron-linux-release-channels:
     @python3 "{{root-dir}}/tests/electron_linux_release_channels.py"
 
+# Every release recipe builds, and refuses to package without, the preloads and
+# renderers the Electron windows load. `--contract-only` skips the real build.
+[positional-arguments]
+test-electron-build-outputs *args:
+    @python3 "{{root-dir}}/tests/electron_build_outputs_test.py" "$@"
+
 # Keep ah-cli's compile-time macOS launchd unit inside the filtered Nix
 # workspace source without admitting the whole packaging tree.
 test-macos-server-plist-fileset-contract:
@@ -8022,10 +8028,10 @@ build-electron-linux-x64: electron-build-webui build-cli-linux-x64
     @echo "Swapping in portable musl-static CLI binaries for the Electron bundle..."
     just stage-electron-linux-portable-cli-x64
     @echo "Compiling Electron main process and preload scripts..."
-    # build:libs first: the main process bundles @agent-harbor/webui-shared
-    # (and its @agent-harbor/rest-client import), which resolve through their
-    # package `exports` to dist/ — absent on a fresh checkout.
-    cd electron-app && yarn generate-build-info && yarn build:libs && yarn vite build
+    # build:dev is the complete build every release target runs: the shared
+    # libraries first (the main process bundles @agent-harbor/webui-shared), then
+    # the main process, both preloads and the onboarding and Health renderers.
+    cd electron-app && yarn generate-build-info && yarn build:dev
     # Explicit formats keep CLI architecture selection authoritative; a bare
     # --linux lets the YAML target list re-add every configured architecture.
     cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true USE_SYSTEM_MKSQUASHFS=true yarn electron-builder --publish never --linux AppImage deb rpm --x64
@@ -8045,10 +8051,10 @@ stage-electron-linux-portable-cli-x64 *args:
 build-electron-linux-arm64: electron-build-webui build-cli-linux-arm64
     @echo "Building Electron app for Linux arm64 (AppImage, deb, rpm)..."
     @echo "Compiling Electron main process and preload scripts..."
-    # build:libs first: the main process bundles @agent-harbor/webui-shared
-    # (and its @agent-harbor/rest-client import), which resolve through their
-    # package `exports` to dist/ — absent on a fresh checkout.
-    cd electron-app && yarn generate-build-info && yarn build:libs && yarn vite build
+    # build:dev is the complete build every release target runs: the shared
+    # libraries first (the main process bundles @agent-harbor/webui-shared), then
+    # the main process, both preloads and the onboarding and Health renderers.
+    cd electron-app && yarn generate-build-info && yarn build:dev
     cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true USE_SYSTEM_MKSQUASHFS=true yarn electron-builder --publish never --linux AppImage deb rpm --arm64
     @echo "Linux arm64 packages built in electron-app/release/"
 
