@@ -952,13 +952,6 @@ export interface Session {
   updatedAt: string;
   /** Original prompt for this session */
   prompt: string;
-  /**
-   * The one-line label the operator gave the launch (`--description`). For a
-   * session another machine registered with this server (a direct session,
-   * `ai --ah-lite`) it is what identifies the session, since the server never
-   * learns its prompt or working directory.
-   */
-  description?: string;
   /** Version control system configuration */
   vcs: VcsConfig;
   /** Runtime configuration */
