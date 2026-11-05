@@ -9,6 +9,13 @@
  * hub does not know this session" or "the workspace has no such file", which
  * the resolver caches as a "no"; anything else (a network error, a `5xx`, a
  * refused step-up) is a failure, thrown so the resolver asks again later.
+ *
+ * `fileExists` reads `GET /sessions/{id}/files/{path}`, which the hub relays to a
+ * direct session's machine but which answers only for a file the session
+ * changed: an unchanged file is a 404 there. So where it is the only check (a
+ * session whose workspace is withheld) only changed files link, until
+ * `resolve-path` is relayed too
+ * (issues/2026-11-05-resolve-path-indexes-the-hub-for-a-direct-session).
  */
 
 import { ApiClientError } from '@agent-harbor/rest-client';
@@ -70,7 +77,9 @@ export function terminalLinkLookups(
           path,
           snapshotId ? { snapshotId } : undefined,
         );
-        return metadata != null;
+        // The route describes a file the session changed; a file it deleted
+        // no longer exists, so there is nothing to open.
+        return metadata != null && metadata.status !== 'deleted';
       } catch (error) {
         if (isNotFound(error)) return false;
         throw error;

@@ -25,6 +25,10 @@
   The index is also rebuilt on every call, so each request walks the whole
   workspace.
 
+  =ResolvePathRequest.at_snapshot= is accepted but read by nothing in
+  =crates/=: a resolution during time travel answers for the live
+  workspace.
+
 * Expected
 
   Click-To-Open-File.md § Transport: resolve-path "reuses the executor's
@@ -37,9 +41,10 @@
 
   WebUI terminal links (WebUI-Terminal-Links.md TLINK-AREQ2) do not call
   resolve-path for a session whose =withheld= names =workspace=; they check
-  workspace-relative tokens by file metadata instead, so bare file names and
-  partial paths printed by fleet sessions are not linked until this is
-  fixed.
+  workspace-relative tokens with =GET /sessions/{id}/files/{path}= instead.
+  That route answers only for a file the session changed (404 otherwise), so
+  on fleet sessions only changed files link: a file the agent only read, a
+  bare file name and a partial path do not, until resolve-path is relayed.
 
 * Fix direction
 

@@ -117,30 +117,156 @@ function withLocation(target: LinkTarget, token: TerminalToken): LinkTarget {
   return located;
 }
 
+/** How long one request may take before it counts as failed (TLINK-AREQ2). */
+export const REQUEST_TIMEOUT_MS = 3_000;
 /**
- * Resolves terminal tokens into links, caching what the server answered for
- * the life of the page (TLINK-AREQ2): an answer that names nothing is cached
- * like one that names something, a failed request is not, and one request in
- * flight is shared by every row that shows its token.
+ * A failed request is not asked again for this long. xterm.js asks the
+ * provider again on every redraw of the hovered row, and an agent's spinner
+ * redraws several times a second, so retrying at once would be a stream.
+ */
+export const FAILURE_RETRY_MS = 10_000;
+/**
+ * An answer that names nothing is trusted this long, so a path printed before
+ * its file was created ("Creating src/new.ts") links once it exists.
+ */
+export const NEGATIVE_ANSWER_TTL_MS = 60_000;
+/** At most this many requests run at once. */
+export const MAX_CONCURRENT_REQUESTS = 4;
+/** At most this many path candidates of one row are resolved. */
+export const MAX_PATHS_PER_ROW = 8;
+/** At most this many path candidates are resolved for one link list. */
+export const MAX_PATHS_PER_LIST = 32;
+
+/** What a request produced, and how long it may be trusted (forever when undefined). */
+interface Answer<T> {
+  value: T;
+  ttlMs?: number;
+}
+
+/**
+ * Answers by key: one request in flight is shared by every caller, an answer
+ * is kept for its time to live, and a failure is kept (as a rejection) for
+ * {@link FAILURE_RETRY_MS}, after which the next caller asks again.
+ */
+class AnswerCache<T> {
+  private readonly entries = new Map<string, { pending: Promise<T>; expiresAt?: number }>();
+
+  constructor(private readonly now: () => number) {}
+
+  get(key: string, ask: () => Promise<Answer<T>>): Promise<T> {
+    const entry = this.entries.get(key);
+    if (entry && (entry.expiresAt === undefined || entry.expiresAt > this.now())) {
+      return entry.pending;
+    }
+    const fresh: { pending: Promise<T>; expiresAt?: number } = {
+      pending: Promise.resolve() as Promise<T>,
+    };
+    fresh.pending = ask().then(
+      answer => {
+        if (answer.ttlMs !== undefined) fresh.expiresAt = this.now() + answer.ttlMs;
+        return answer.value;
+      },
+      error => {
+        fresh.expiresAt = this.now() + FAILURE_RETRY_MS;
+        throw error;
+      },
+    );
+    // A rejection a caller never awaits is still handled.
+    fresh.pending.catch(() => undefined);
+    this.entries.set(key, fresh);
+    return fresh.pending;
+  }
+}
+
+/** Runs at most `max` tasks at a time; the rest wait their turn. */
+class RequestLimiter {
+  private active = 0;
+  private readonly waiting: Array<() => void> = [];
+
+  constructor(private readonly max: number) {}
+
+  async run<T>(task: () => Promise<T>): Promise<T> {
+    if (this.active >= this.max) await new Promise<void>(resolve => this.waiting.push(resolve));
+    this.active += 1;
+    try {
+      return await task();
+    } finally {
+      this.active -= 1;
+      this.waiting.shift()?.();
+    }
+  }
+}
+
+/** `promise`, or a rejection once `ms` have passed. */
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`no answer within ${ms} ms`)), ms);
+    promise.then(
+      value => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      error => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
+export interface TerminalLinkResolverOptions {
+  /** Milliseconds now; injectable for tests. */
+  now?: () => number;
+}
+
+/**
+ * Resolves terminal tokens into links (TLINK-AREQ2), for the life of one page.
+ *
+ * - An answer is cached: one that names something for the page, one that
+ *   names nothing for {@link NEGATIVE_ANSWER_TTL_MS}.
+ * - A failed or timed-out request ({@link REQUEST_TIMEOUT_MS}) is not asked
+ *   again for {@link FAILURE_RETRY_MS}.
+ * - One request in flight is shared by every row that shows its token, at
+ *   most {@link MAX_CONCURRENT_REQUESTS} run at once, and a row resolves at
+ *   most {@link MAX_PATHS_PER_ROW} path candidates.
  */
 export class TerminalLinkResolver {
-  /** Path answers, keyed by snapshot and token (with its location). */
-  private readonly paths = new Map<string, Promise<TerminalLinkAction | null>>();
+  private readonly now: () => number;
+  /** Path answers, keyed by session, snapshot and token (with its location). */
+  private readonly paths: AnswerCache<TerminalLinkAction | null>;
   /** Hub answers for full ids outside the directory. */
-  private readonly hubSessions = new Map<string, Promise<TerminalLinkAction | null>>();
+  private readonly hubSessions: AnswerCache<TerminalLinkAction | null>;
+  /** Metadata checks, shared by spellings of one path (`x` and `./x`). */
+  private readonly existence: AnswerCache<boolean>;
+  private readonly limiter = new RequestLimiter(MAX_CONCURRENT_REQUESTS);
 
-  constructor(private readonly deps: TerminalLinkResolverDeps) {}
+  constructor(
+    private readonly deps: TerminalLinkResolverDeps,
+    options: TerminalLinkResolverOptions = {},
+  ) {
+    this.now = options.now ?? (() => Date.now());
+    this.paths = new AnswerCache(this.now);
+    this.hubSessions = new AnswerCache(this.now);
+    this.existence = new AnswerCache(this.now);
+  }
+
+  /** One request, through the limiter and under the timeout. */
+  private request<T>(ask: () => Promise<T>): Promise<T> {
+    return this.limiter.run(() => withTimeout(ask(), REQUEST_TIMEOUT_MS));
+  }
 
   /**
    * The resolved links that touch buffer row `y` (0-based) of `buffer` — the
    * buffer that is active when xterm.js asks, main or alternate screen
    * (TLINK-AREQ7). Candidates overlapping an `occupied` range (an executor
-   * link span already shown there) are skipped without a request.
+   * link span already shown there) are skipped without a request. `budget`
+   * caps the path candidates several rows resolve together (the link list).
    */
   async linksForRow(
     buffer: BufferLike,
     y: number,
     occupied: readonly CellRange[] = [],
+    budget?: { paths: number },
   ): Promise<ResolvedTerminalLink[]> {
     const line = readLogicalLine(buffer, y);
     if (line.text.trim().length === 0) return [];
@@ -152,15 +278,29 @@ export class TerminalLinkResolver {
       resolve: () => Promise<TerminalLinkAction | null>;
     };
     const candidates: Candidate[] = [];
-    const place = (start: number, end: number, resolve: Candidate['resolve']) => {
+    const place = (start: number, end: number, resolve: Candidate['resolve']): boolean => {
       const range = line.rangeFor(start, end);
-      if (!range || range.start.y > row || range.end.y < row) return;
-      if (occupied.some(other => rangesOverlap(range, other))) return;
-      if (candidates.some(other => rangesOverlap(range, other.range))) return;
+      if (!range || range.start.y > row || range.end.y < row) return false;
+      if (occupied.some(other => rangesOverlap(range, other))) return false;
+      if (candidates.some(other => rangesOverlap(range, other.range))) return false;
       candidates.push({ range, text: line.text.slice(start, end), resolve });
+      return true;
     };
 
-    // Names first: they are known sessions, while a token is only a shape.
+    // URLs and paths first: a session name inside one is part of it.
+    const tokens = findTerminalTokens(line.text);
+    for (const token of tokens) {
+      if (token.kind === 'url') place(token.start, token.end, () => this.resolveToken(token));
+    }
+    let paths = 0;
+    for (const token of tokens) {
+      if (token.kind !== 'path') continue;
+      if (paths >= MAX_PATHS_PER_ROW || (budget && budget.paths <= 0)) break;
+      if (place(token.start, token.end, () => this.resolveToken(token))) {
+        paths += 1;
+        if (budget) budget.paths -= 1;
+      }
+    }
     const viewed = this.deps.viewedSessionId();
     const names =
       this.deps.directory()?.findNames(line.text, viewed ? { excludeId: viewed } : {}) ?? [];
@@ -168,8 +308,9 @@ export class TerminalLinkResolver {
       const action: TerminalLinkAction = { kind: 'session', sessionId: name.id, label: name.label };
       place(name.start, name.end, async () => action);
     }
-    for (const token of findTerminalTokens(line.text)) {
-      place(token.start, token.end, () => this.resolveToken(token));
+    for (const token of tokens) {
+      if (token.kind === 'session-id')
+        place(token.start, token.end, () => this.resolveToken(token));
     }
 
     const resolved = await Promise.all(
@@ -178,6 +319,9 @@ export class TerminalLinkResolver {
         return action ? { range: candidate.range, text: candidate.text, action } : null;
       }),
     );
+    // The screen may have been redrawn while the answers were on their way:
+    // links for text that is no longer there would open the wrong thing.
+    if (readLogicalLine(buffer, y).text !== line.text) return [];
     // Reading order, whatever order the candidates were found in.
     return resolved
       .filter((link): link is ResolvedTerminalLink => link !== null)
@@ -191,9 +335,10 @@ export class TerminalLinkResolver {
     rows: number,
     occupied: readonly CellRange[] = [],
   ): Promise<ResolvedTerminalLink[]> {
+    const budget = { paths: MAX_PATHS_PER_LIST };
     const perRow = await Promise.all(
       Array.from({ length: Math.max(0, rows) }, (_, index) =>
-        this.linksForRow(buffer, top + index, occupied),
+        this.linksForRow(buffer, top + index, occupied, budget),
       ),
     );
     const seen = new Set<string>();
@@ -247,22 +392,12 @@ export class TerminalLinkResolver {
   }
 
   private askHub(id: string): Promise<TerminalLinkAction | null> {
-    const cached = this.hubSessions.get(id);
-    if (cached) return cached;
-    const pending = this.deps.lookupSession(id).then(
-      (session): TerminalLinkAction | null => {
-        if (!session) return null;
-        const label = session.label?.trim();
-        return { kind: 'session', sessionId: session.id, ...(label ? { label } : {}) };
-      },
-      error => {
-        // A failure is not an answer: forget it, so the next hover asks again.
-        this.hubSessions.delete(id);
-        throw error;
-      },
-    );
-    this.hubSessions.set(id, pending);
-    return pending;
+    return this.hubSessions.get(id, async () => {
+      const session = await this.request(() => this.deps.lookupSession(id));
+      if (!session) return { value: null, ttlMs: NEGATIVE_ANSWER_TTL_MS };
+      const label = session.label?.trim();
+      return { value: { kind: 'session', sessionId: session.id, ...(label ? { label } : {}) } };
+    });
   }
 
   private resolvePathToken(token: TerminalToken): Promise<TerminalLinkAction | null> {
@@ -272,75 +407,51 @@ export class TerminalLinkResolver {
     const key = [sessionId, snapshotId ?? '', token.value, token.line ?? '', token.col ?? ''].join(
       '\u0000',
     );
-    const cached = this.paths.get(key);
-    if (cached) return cached;
-    const pending = this.resolvePathUncached(sessionId, snapshotId, token).then(
-      ({ action, answered }) => {
-        if (!answered) this.paths.delete(key);
-        return action;
-      },
-      error => {
-        this.paths.delete(key);
-        throw error;
-      },
-    );
-    this.paths.set(key, pending);
-    return pending;
+    return this.paths.get(key, async () => {
+      const action = await this.resolvePathUncached(sessionId, snapshotId, token);
+      return action ? { value: action } : { value: null, ttlMs: NEGATIVE_ANSWER_TTL_MS };
+    });
   }
 
   /**
    * The resolution order of TLINK-AREQ2: `resolve-path` when the server can
    * run it for this session, else (or when it fails) the metadata check of a
-   * workspace-relative token. `answered` is false when the outcome rests on a
-   * failed request and must not be cached.
+   * workspace-relative token. Rejects when no request could answer.
    */
   private async resolvePathUncached(
     sessionId: string,
     snapshotId: string | undefined,
     token: TerminalToken,
-  ): Promise<{ action: TerminalLinkAction | null; answered: boolean }> {
-    let answered = true;
+  ): Promise<TerminalLinkAction | null> {
+    let failure: unknown;
     if (this.deps.canResolvePaths()) {
       try {
-        const candidates = await this.deps.resolvePath(sessionId, {
-          token: token.value,
-          ...(token.line !== undefined ? { line: token.line } : {}),
-          ...(token.col !== undefined ? { col: token.col } : {}),
-          ...(snapshotId ? { atSnapshot: snapshotId } : {}),
-        });
+        const candidates = await this.request(() =>
+          this.deps.resolvePath(sessionId, {
+            token: token.value,
+            ...(token.line !== undefined ? { line: token.line } : {}),
+            ...(token.col !== undefined ? { col: token.col } : {}),
+            ...(snapshotId ? { atSnapshot: snapshotId } : {}),
+          }),
+        );
         const targets = candidates.filter(openable).map(target => withLocation(target, token));
-        return { action: targets.length > 0 ? { kind: 'file', targets } : null, answered };
-      } catch {
-        answered = false;
+        return targets.length > 0 ? { kind: 'file', targets } : null;
+      } catch (error) {
+        failure = error;
       }
     }
     const relative = workspaceRelative(token.value);
-    if (!relative) return { action: null, answered };
-    const exists = await this.metadataCheck(sessionId, relative, snapshotId);
-    if (!exists) return { action: null, answered };
-    return {
-      action: { kind: 'file', targets: [withLocation({ path: relative, exists: true }, token)] },
-      answered,
-    };
-  }
-
-  /** Metadata checks, shared by spellings of the same path (`x` and `./x`). */
-  private readonly existence = new Map<string, Promise<boolean>>();
-
-  private metadataCheck(
-    sessionId: string,
-    path: string,
-    snapshotId: string | undefined,
-  ): Promise<boolean> {
-    const key = [sessionId, snapshotId ?? '', path].join('\u0000');
-    const cached = this.existence.get(key);
-    if (cached) return cached;
-    const pending = this.deps.fileExists(sessionId, path, snapshotId).catch(error => {
-      this.existence.delete(key);
-      throw error;
+    if (!relative) {
+      if (failure !== undefined) throw failure;
+      return null;
+    }
+    const key = [sessionId, snapshotId ?? '', relative].join('\u0000');
+    const exists = await this.existence.get(key, async () => {
+      const found = await this.request(() => this.deps.fileExists(sessionId, relative, snapshotId));
+      return found ? { value: true } : { value: false, ttlMs: NEGATIVE_ANSWER_TTL_MS };
     });
-    this.existence.set(key, pending);
-    return pending;
+    if (!exists) return null;
+    return { kind: 'file', targets: [withLocation({ path: relative, exists: true }, token)] };
   }
 }
 

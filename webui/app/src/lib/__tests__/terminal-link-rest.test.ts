@@ -60,6 +60,17 @@ describe('terminal link REST lookups', () => {
     await expect(down.fileExists('s', 'src/lib.rs', undefined)).rejects.toBe(unavailable);
   });
 
+  it('tlink_areq2_a_deleted_file_does_not_exist', async () => {
+    const lookups = terminalLinkLookups(
+      api({
+        getSessionFileMetadata: async (_id, path) =>
+          ({ path, status: path === 'gone.rs' ? 'deleted' : 'modified' }) as never,
+      }),
+    );
+    expect(await lookups.fileExists('s', 'gone.rs', undefined)).toBe(false);
+    expect(await lookups.fileExists('s', 'kept.rs', undefined)).toBe(true);
+  });
+
   it('tlink_areq2_lookups_carry_label_snapshot_and_location', async () => {
     const requests: unknown[] = [];
     const lookups = terminalLinkLookups(

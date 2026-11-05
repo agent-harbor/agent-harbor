@@ -79,6 +79,8 @@ export const NEAR_MISSES = [
   'sha1b2c3d4e5f6 x1b2c3d4e 1b2c3d4 deadbeefcafe0123456789abcdef0123456789',
   'mail dev@example.com or user@host',
   'call term.write(data) and console.log(x)',
+  'code: self.config this.state process.env.HOME window.location.href x.y.z',
+  'glued _https://example.com',
   'xhttps://example.com ftp://example.com javascript:alert(1)',
   '/** a doc comment */ // and a line comment -->',
 ];

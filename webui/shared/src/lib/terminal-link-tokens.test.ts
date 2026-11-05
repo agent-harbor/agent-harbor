@@ -97,6 +97,12 @@ describe('TLINK-AREQ1: recognized tokens', () => {
     // The range covers the path, not the `a/` prefix.
     const [first] = findTerminalTokens(UNIFIED_DIFF[2]!);
     expect(first?.text).toBe('webui/app/src/lib/api.ts');
+    // Agents show diffs indented under their own glyphs.
+    expect(summarize(['  ⎿  diff --git a/src/x.ts b/src/x.ts', '     +++ b/src/x.ts'])).toEqual([
+      'path:src/x.ts',
+      'path:src/x.ts',
+      'path:src/x.ts',
+    ]);
     // Outside a diff header `a/` is an ordinary directory.
     expect(summarize(['see a/b/c.txt'])).toEqual(['path:a/b/c.txt']);
   });

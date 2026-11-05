@@ -13,10 +13,12 @@
  * Ids resolve the way specs/CLI/session.md § "Session id prefixes" resolves
  * an abbreviated id argument, with one difference: text in a terminal was not
  * typed as an id, so a prefix needs 8 characters (what the task feed and
- * `ah session list` print) instead of 4. Names match exactly, and a label made
- * only of letters only in a spelling no prose uses (`@review`,
- * `build-03:review`), so an ordinary word never links because a session is
- * named after it.
+ * `ah session list` print) instead of 4. Names match exactly. A label links in
+ * its bare spelling only when it has the fleet's `name@manager` or
+ * `host:name` shape; any other label (`review`, `e2e`, `agent-harbor`, "Fix the
+ * login bug") links only as `@label` or `<host>:label`, so ordinary words,
+ * paths and repository names never link because a session is named after
+ * them.
  *
  * Pure: no framework and no network. The WebUI's store
  * (`webui/app/src/state/session-link-directory-store.ts`) builds one from each
@@ -64,11 +66,13 @@ const MIN_LABEL_LENGTH = 3;
 const CANONICAL_UUID_RE =
   /^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$/;
 const HEX_ID_RE = /^[0-9A-Fa-f-]+$/;
-const LETTERS_ONLY_RE = /^[A-Za-z]+$/;
+// The fleet's labels (`webui-term@agent-upgrades`, `nixos-ci-bare-003:x`): one
+// word holding `@` or `:`, which no prose word or path segment does.
+const FLEET_LABEL_RE = /^[^\s/]*[@:][^\s/]*$/;
 // Characters that would continue a name on either side, so a match next to
-// one is part of a longer word. `:` and `/` may precede a name (`host:name`).
-const NAME_CONTINUES_BEFORE = /[A-Za-z0-9_@.-]/;
-const NAME_CONTINUES_AFTER = /[A-Za-z0-9_@-]/;
+// one is part of a longer word or a path. `:` may precede a name (`host:name`).
+const NAME_CONTINUES_BEFORE = /[A-Za-z0-9_@./~-]/;
+const NAME_CONTINUES_AFTER = /[A-Za-z0-9_@/-]/;
 const WORD_CHAR = /[A-Za-z0-9_]/;
 
 /** `<parent>.<suffix>` split at the first dot (a child id: `<uuid>.corner-cases`). */
@@ -192,7 +196,7 @@ export class SessionLinkDirectory {
       const host = this.entry(id)?.host?.trim();
       const spellings = [`@${label}`];
       if (host) spellings.push(`${host}:${label}`);
-      if (!LETTERS_ONLY_RE.test(label)) spellings.push(label);
+      if (FLEET_LABEL_RE.test(label)) spellings.push(label);
       for (const spelling of spellings) {
         for (let at = text.indexOf(spelling); at >= 0; at = text.indexOf(spelling, at + 1)) {
           const end = at + spelling.length;

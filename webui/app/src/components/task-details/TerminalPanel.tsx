@@ -189,7 +189,9 @@ export function isLinkListChord(event: KeyboardEvent): boolean {
     event.shiftKey &&
     !event.altKey &&
     !event.metaKey &&
-    event.key.toLowerCase() === 'l'
+    // The physical key, so a non-Latin layout (where it types another letter)
+    // works too.
+    (event.code === 'KeyL' || event.key.toLowerCase() === 'l')
   );
 }
 
@@ -796,7 +798,8 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
       />
       {/* Terminal links. Absolutely placed, so none of them changes the
           terminal's size; the tooltip never takes the pointer, so a click
-          always reaches the link under it. */}
+          always reaches the link under it. The Links… control is reached with
+          Tab and shown only while it has focus, so it never covers the grid. */}
       <Show when={linkTip()}>
         {tip => (
           <div
@@ -821,9 +824,8 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
             title="Links on screen (Ctrl+Shift+L)"
             onClick={() => void open()()}
             class={`
-              absolute bottom-2 right-3 z-10 rounded border border-bdr bg-surface-card/80 px-2 py-0.5
-              text-xs text-secondary opacity-60 transition-opacity hover:text-primary
-              hover:opacity-100 focus:opacity-100
+              sr-only absolute right-3 top-2 z-10 rounded border border-bdr bg-surface-card px-2 py-0.5
+              text-xs text-secondary focus:not-sr-only focus:absolute
             `}
           >
             Links…

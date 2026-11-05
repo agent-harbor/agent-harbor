@@ -72,7 +72,11 @@ import { isServer } from 'solid-js/web';
 import { isTerminalStatus } from '@agent-harbor/sse-client';
 import { isLinkSpansEvent } from '@agent-harbor/rest-client';
 import { normalizeLinkSpans } from '@agent-harbor/webui-shared/lib/linkify';
-import { SPAN_TERMINAL, type LinkSpan } from '@agent-harbor/webui-shared/lib/hit-test';
+import {
+  SPAN_TERMINAL,
+  type LinkSpan,
+  type LinkTarget,
+} from '@agent-harbor/webui-shared/lib/hit-test';
 import {
   sessionFsSnapshotsToBrowserSnapshots,
   sessionFsSnapshotsToProviderStatus,
@@ -87,6 +91,9 @@ import { createSessionListStore, type ListReadResult } from '../../../state/sess
 import { staleMessage } from '../../../viewmodel/session-list-state-vm';
 import type { ModifiedFile } from '../../../components/task-details/file-types';
 import { createFileLinkOpener, type OpenedReadonlyFile } from '../../../lib/file-link-opener';
+import { terminalLinkLookups } from '../../../lib/terminal-link-rest';
+import { TerminalLinkResolver } from '../../../lib/terminal-smart-links';
+import { createSessionLinkDirectoryStore } from '../../../state/session-link-directory-store';
 import { OpenedFileReadonly } from '../../../components/task-details/OpenedFileReadonly';
 import { ModifiedFiles } from '../../../components/task-details/ModifiedFiles';
 import { ActivityTimeline } from '../../../components/task-details/ActivityTimeline';
@@ -622,6 +629,15 @@ async function readChatHistorySessions(
  * that the next navigation may abort.
  */
 const sidebarSessionList = createSessionListStore(readChatHistorySessions);
+
+/**
+ * The sessions terminal links may name (specs/WebUI-Terminal-Links.md
+ * § "Session directory"), held for the whole app like the sidebar's list, so
+ * a navigation between task pages keeps what was read.
+ */
+const terminalLinkDirectory = createSessionLinkDirectoryStore({
+  listSessions: async () => (await apiClient.listSessions({ perPage: 200 })).items,
+});
 
 /** Completion and advanced-search values (`GET /api/v1/chat-history/facets`). */
 async function fetchChatHistoryFacets(): Promise<HistoryFacets> {
@@ -2472,6 +2488,35 @@ function TaskDetailsPageInner() {
     api: apiClient,
   });
 
+  // Smart links in the terminal (specs/WebUI-Terminal-Links.md). One resolver
+  // per page (the page is keyed on the route's id, TDP-AREQ14), so its cache of
+  // answers lives as long as the page. Paths resolve in the focused session's
+  // workspace; `resolve-path` is skipped for a session whose machine withholds
+  // its workspace (issues/2026-11-05-resolve-path-indexes-the-hub-for-a-direct-session).
+  const terminalLinkResolver = new TerminalLinkResolver({
+    viewedSessionId: () => focusedSessionId(),
+    // Only the focused session's own data says whether its workspace is
+    // withheld; while it is loading, `task()` may still be the previous one.
+    canResolvePaths: () => {
+      const session = task();
+      return (
+        session != null &&
+        session.id === focusedSessionId() &&
+        !(session.withheld ?? []).includes('workspace')
+      );
+    },
+    snapshotId: () => timelineSeek()?.snapshotId,
+    directory: () => terminalLinkDirectory.current(),
+    refreshDirectory: () => terminalLinkDirectory.refresh(),
+    ...terminalLinkLookups(apiClient),
+  });
+  // A file followed from the terminal shows the files sidebar, which the
+  // Terminal view hides to make room for the grid (TLINK-AREQ3, TDP-AREQ10).
+  const handleOpenTerminalFileLink = (target: LinkTarget) => {
+    setFilesVisible(true);
+    handleOpenFileLink(target);
+  };
+
   const handleNavigateToFile = (direction: 'prev' | 'next', currentIndex: number) => {
     const files = filteredModifiedFiles();
     const targetIndex = direction === 'prev' ? currentIndex - 1 : currentIndex + 1;
@@ -3213,7 +3258,12 @@ function TaskDetailsPageInner() {
                           initialRows={terminalGrid().rows}
                           onGrid={grid => setTerminalGrid(grid)}
                           spans={terminalLinkSpans()}
-                          onOpenFileLink={handleOpenFileLink}
+                          onOpenFileLink={handleOpenTerminalFileLink}
+                          linkResolver={terminalLinkResolver}
+                          onOpenSession={id =>
+                            navigate(withSidebarQuery(`/tasks/${encodeURIComponent(id)}`))
+                          }
+                          // onWarmSession: the warm-item cache of TDP-AREQ1 plugs in here.
                           onRecordingWithoutTerminal={() => setRecordingHadNoTerminal(true)}
                         />
                       </Show>

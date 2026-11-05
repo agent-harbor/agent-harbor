@@ -16,7 +16,7 @@
  * no xterm.js renderer.
  */
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { modelBuffer } from '@agent-harbor/webui-shared/lib/__fixtures__/model-terminal-buffer';
 import type { LinkTarget } from '@agent-harbor/webui-shared/lib/hit-test';
@@ -25,6 +25,11 @@ import { SessionLinkDirectory } from '@agent-harbor/webui-shared/lib/session-lin
 import {
   TerminalLinkResolver,
   describeTerminalLink,
+  FAILURE_RETRY_MS,
+  MAX_CONCURRENT_REQUESTS,
+  MAX_PATHS_PER_ROW,
+  NEGATIVE_ANSWER_TTL_MS,
+  REQUEST_TIMEOUT_MS,
   type TerminalLinkResolverDeps,
 } from '../terminal-smart-links';
 
@@ -45,7 +50,7 @@ interface Calls {
   refreshDirectory: number;
 }
 
-function harness(overrides: Partial<TerminalLinkResolverDeps> = {}) {
+function harness(overrides: Partial<TerminalLinkResolverDeps> = {}, clock = { now: 0 }) {
   const calls: Calls = { resolvePath: [], fileExists: [], lookupSession: [], refreshDirectory: 0 };
   let directory: SessionLinkDirectory | undefined = new SessionLinkDirectory([
     { id: VIEWED, label: 'viewed@agent-upgrades' },
@@ -93,7 +98,7 @@ function harness(overrides: Partial<TerminalLinkResolverDeps> = {}) {
   return {
     calls,
     deps,
-    resolver: new TerminalLinkResolver(deps),
+    resolver: new TerminalLinkResolver(deps, { now: () => clock.now }),
     setDirectory(next: SessionLinkDirectory | undefined) {
       directory = next;
     },
@@ -105,6 +110,10 @@ async function linksOf(resolver: TerminalLinkResolver, text: string, cols = 120)
   const links = await resolver.linksForRow(modelBuffer([{ text, cols }]), 0);
   return links.map(link => [link.text, link.action] as const);
 }
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 describe('TLINK-AREQ2: path resolution', () => {
   it('tlink_areq2_path_resolution_order_and_cache', async () => {
@@ -157,20 +166,92 @@ describe('TLINK-AREQ2: path resolution', () => {
     expect(calls.fileExists).toEqual(['src/lib.rs', 'lib.rs']);
   });
 
-  it('tlink_areq2_a_failed_resolve_path_falls_back_and_is_not_cached', async () => {
+  it('tlink_areq2_a_failed_resolve_path_falls_back_without_a_retry_storm', async () => {
+    const clock = { now: 0 };
     let fail = true;
+    const { resolver, calls } = harness(
+      {
+        resolvePath: async (sessionId, request) => {
+          calls.resolvePath.push({ sessionId, ...request });
+          if (fail) throw new Error('503 executor_unavailable');
+          return [{ path: 'src/lib.rs', exists: true }];
+        },
+      },
+      clock,
+    );
+    // The metadata check answers when resolve-path fails.
+    expect((await linksOf(resolver, 'src/lib.rs')).map(([text]) => text)).toEqual(['src/lib.rs']);
+    expect(calls.fileExists).toEqual(['src/lib.rs']);
+    // Redraws ask again and again: no request is repeated.
+    for (let redraw = 0; redraw < 10; redraw += 1) await linksOf(resolver, 'src/lib.rs');
+    expect(calls.resolvePath).toHaveLength(1);
+
+    // A token only resolve-path can answer: its failure is held back, then asked again.
+    await linksOf(resolver, 'see /abs/x.rs');
+    await linksOf(resolver, 'see /abs/x.rs');
+    expect(calls.resolvePath.filter(call => call.token === '/abs/x.rs')).toHaveLength(1);
+    fail = false;
+    clock.now = FAILURE_RETRY_MS;
+    await linksOf(resolver, 'see /abs/x.rs');
+    expect(calls.resolvePath.filter(call => call.token === '/abs/x.rs')).toHaveLength(2);
+  });
+
+  it('tlink_areq2_answers_that_name_nothing_expire', async () => {
+    const clock = { now: 0 };
+    const { resolver, calls } = harness({}, clock);
+    await linksOf(resolver, 'Creating new.rs');
+    await linksOf(resolver, 'Creating new.rs');
+    expect(calls.resolvePath).toHaveLength(1);
+    clock.now = NEGATIVE_ANSWER_TTL_MS;
+    await linksOf(resolver, 'Creating new.rs');
+    expect(calls.resolvePath).toHaveLength(2);
+  });
+
+  it('tlink_areq2_a_hung_request_times_out_and_does_not_hide_the_row', async () => {
+    vi.useFakeTimers();
+    const { resolver } = harness({
+      // The server never answers.
+      resolvePath: () => new Promise<LinkTarget[]>(() => undefined),
+    });
+    const pending = linksOf(resolver, 'https://example.com/a and hung.rs');
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS);
+    expect((await pending).map(([text]) => text)).toEqual(['https://example.com/a']);
+  });
+
+  it('tlink_areq2_requests_are_capped_per_row_and_in_flight', async () => {
+    let active = 0;
+    let peak = 0;
     const { resolver, calls } = harness({
-      resolvePath: async (_sessionId, request) => {
-        calls.resolvePath.push({ sessionId: _sessionId, ...request });
-        if (fail) throw new Error('503 executor_unavailable');
+      resolvePath: async (sessionId, request) => {
+        calls.resolvePath.push({ sessionId, ...request });
+        active += 1;
+        peak = Math.max(peak, active);
+        await new Promise(resolve => setTimeout(resolve, 5));
+        active -= 1;
+        return [];
+      },
+    });
+    const row = Array.from({ length: 20 }, (_, index) => `f${index}.rs`).join(' ');
+    await linksOf(resolver, row, 200);
+    expect(calls.resolvePath).toHaveLength(MAX_PATHS_PER_ROW);
+    expect(peak).toBeLessThanOrEqual(MAX_CONCURRENT_REQUESTS);
+  });
+
+  it('tlink_areq2_a_reply_for_a_redrawn_row_is_dropped', async () => {
+    let text = 'see src/lib.rs';
+    const buffer = {
+      get length() {
+        return 1;
+      },
+      getLine: (y: number) => modelBuffer([{ text, cols: 40 }]).getLine(y),
+    };
+    const { resolver } = harness({
+      resolvePath: async () => {
+        text = 'something else entirely';
         return [{ path: 'src/lib.rs', exists: true }];
       },
     });
-    expect((await linksOf(resolver, 'src/lib.rs')).map(([text]) => text)).toEqual(['src/lib.rs']);
-    expect(calls.fileExists).toEqual(['src/lib.rs']);
-    fail = false;
-    await linksOf(resolver, 'src/lib.rs');
-    expect(calls.resolvePath).toHaveLength(2);
+    expect(await resolver.linksForRow(buffer, 0)).toEqual([]);
   });
 
   it('tlink_areq2_path_answers_are_keyed_by_snapshot', async () => {

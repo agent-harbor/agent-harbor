@@ -75,10 +75,15 @@ The terminal recognizes these tokens, and only these:
   `<host>:<label>` (`workspace.host`, e.g.
   `nixos-ci-bare-003:webui-term@agent-upgrades`).
 - **File paths**: absolute (`/…`), home-relative (`~/…`), relative with a
-  directory (`src/lib.rs`, `./x`, `../x`) and bare file names with an
-  extension (`Cargo.toml`), each optionally followed by `:line` or
+  directory (`src/lib.rs`, `./x`, `../x`) and bare file names with a
+  lowercase extension (`Cargo.toml`), each optionally followed by `:line` or
   `:line:col`. In a unified-diff header (`--- a/x`, `+++ b/x`,
-  `diff --git a/x b/x`) the `a/` and `b/` prefixes are not part of the path.
+  `diff --git a/x b/x`), also one indented under an agent's glyphs as tool
+  output shows it, the `a/` and `b/` prefixes are not part of the path. Code
+  is not a file name: a name followed by `(` (`term.write(`), a property
+  chain on a common receiver (`this.state`, `console.log`,
+  `window.location.href`, `process.env.HOME`) and one-letter chains
+  (`x.y.z`) are not candidates.
 - **URLs**: `http://` and `https://` URLs. Trailing sentence punctuation is
   not part of a URL, and a closing parenthesis is only when the URL opened
   one.
@@ -86,7 +91,10 @@ The terminal recognizes these tokens, and only these:
 A token is bounded: the characters on either side cannot continue it, so a
 token is never carved out of a longer word. A hex run inside a longer hex run
 or word, and a URL scheme inside a word (`xhttps://…`), are not recognized,
-and a path inside a URL is part of the URL. Box-drawing frame
+and a path inside a URL is part of the URL. A session name inside a URL or a
+path is part of it, and the characters `/` and `~` continue a name, so
+`~/ah/agent-harbor/webui` is a path even when a session is named
+`agent-harbor`. Box-drawing frame
 characters and the glyphs agents prefix lines with (`⏺`, `●`, `⎿`, `└`,
 `•`, `│`) are boundaries.
 
@@ -112,10 +120,13 @@ after it resolved, and the resolution is what the click acts on:
     for 4, because the text was not typed as an id. An ambiguous prefix is
     not a link.
   - A name links when it is exactly one listed session's label,
-    case-sensitively. A label made only of letters (`review`) links only in
-    its `@review` and `<host>:review` spellings, so an ordinary word the
-    agent prints never becomes a link because a session happens to be named
-    after it. Two sessions with the same label make that label not a link.
+    case-sensitively. Its bare spelling links only when the label has the
+    fleet's shape, one word holding `@` or `:` (`webui-term@agent-upgrades`).
+    Any other label (`review`, `e2e`, `agent-harbor`, "Fix the login bug")
+    links only as `@label` or `<host>:label`, so an ordinary word, a
+    repository name or a sentence the agent prints never becomes a link
+    because a session happens to be named after it. Two sessions with the
+    same label make that label not a link.
   - The session the page shows is not linked to itself.
 - **File paths resolve against the viewed session's workspace**, in this
   order:
@@ -129,19 +140,36 @@ after it resolved, and the resolution is what the click acts on:
      directory the hub never learns), or when the request fails, a
      workspace-relative token is checked with
      `GET /api/v1/sessions/{id}/files/{path}` metadata, which the hub relays
-     to the session's machine; it links when that file exists. An absolute
+     to the session's machine; it links when that file exists. That route
+     answers only for a file the session changed (an unchanged file is a
+     `404` there), so on such a session only changed files link until the
+     server relays `resolve-path` too
+     ([issue](../issues/2026-11-05-resolve-path-indexes-the-hub-for-a-direct-session.org)).
+     A file the session deleted does not exist and does not link. An absolute
      token, or one that climbs out with `..`, is then not resolvable, since
      the workspace root is withheld. Only a file links: a candidate that is a
      directory or no longer exists is dropped.
 - **URLs** resolve when the browser's `URL` parser accepts them with an
   `http:` or `https:` scheme.
 
-Each answer the server gives is cached for the page by `(kind, token)`, an
-answer that names nothing as well as one that names something, so moving
-the mouse back over a line issues no request. A request that fails (a
-network error, a `5xx`) is not cached and is asked again on the next hover.
-Path answers are also keyed by the time-travel snapshot, and a request in
-flight is shared by every line that shows the same token. Short ids and
+xterm.js asks again on every redraw of the hovered row, so requests are
+bounded:
+
+- An answer that names something is cached for the page by
+  `(kind, token)`; one that names nothing for 60 s, so a path printed before
+  its file existed ("Creating src/new.ts") links a minute later.
+- A request that fails (a network error, a `5xx`) or takes longer than 3 s
+  counts as failed, links nothing, and is not asked again for 10 s.
+- A request in flight is shared by every row that shows the same token, at
+  most 4 requests run at once, a row resolves at most 8 path candidates and
+  the link list at most 32.
+- An answer that arrives after the row was redrawn with other text is
+  dropped, so a link never covers text it was not resolved for.
+
+Path answers are also keyed by the time-travel snapshot. The server does not
+read `at_snapshot` yet and resolves against the live workspace, so in time
+travel a path links if it exists now (recorded in the
+[issue](../issues/2026-11-05-resolve-path-indexes-the-hub-for-a-direct-session.org)). Short ids and
 names are matched against the directory on every hover: that is local, and
 it lets a session started after the page opened link once the directory has
 refreshed.
@@ -156,7 +184,10 @@ unit tests and the near-miss tests (`tlink_areq2_*`).
 - **A file** opens in the task details files sidebar through the page's
   existing opener (`createFileLinkOpener`): a file the session modified opens
   as its diff, any other file read-only, at the line when the token gave
-  one. A path with several candidates opens a menu of them at the pointer;
+  one. (The server's file routes do not serve an unchanged file yet, so a
+  read-only open shows their error until
+  [that issue](../issues/2026-11-05-session-file-content-refuses-unchanged-files.org)
+  is fixed; the link itself is correct.) A path with several candidates opens a menu of them at the pointer;
   choosing one opens it, Escape dismisses it. When the files sidebar is
   hidden (the Terminal view hides it to make room for the grid), opening a
   file shows it, which resizes the terminal and hides none of it
@@ -177,10 +208,10 @@ design" and "URLs open in a new tab". _Observed by:_ the Playwright test
 ### TLINK-AREQ4: Hovering shows what a link does `[status:proposed]`
 
 A resolved link is underlined and shows a pointer cursor while hovered, and a
-small tooltip inside the terminal (`xterm-hover`, so it never reaches the
-agent as a click) names the action: "Open `src/lib.rs:12` in the sidebar",
+small tooltip over the terminal, which never takes the pointer so the click
+reaches the link, names the action: "Open `src/lib.rs:12` in the sidebar",
 "Switch to session `webui-term@agent-upgrades` (`1b2c3d4e`)", "Open
-`https://…` in a new tab", or "`3` files match — click to choose". Text that
+`https://…` in a new tab", or "`2` files match `lib.rs`: click to choose". Text that
 is not a link changes nothing on hover.
 
 _Why:_ a link that does not say what it will do is a surprise, above all one
@@ -188,11 +219,13 @@ that leaves the page. _Observed by:_ panel unit test (`tlink_areq4_*`).
 
 ### TLINK-AREQ5: Every link is reachable from the keyboard `[status:proposed]`
 
-**Links…** in the terminal's toolbar, and **Ctrl+Shift+L** while the terminal
-has focus, open a list of the links on the visible screen, top to bottom.
+**Ctrl+Shift+L** while the terminal has focus, and a **Links…** control
+reached with Tab (shown only while it has focus, so it never covers the
+grid), open a list of the links on the visible screen, top to bottom.
 Arrow keys move, Enter follows, Escape closes and returns focus to the
 terminal. The chord is taken by the panel before xterm.js sees it, so it is
-never sent to the agent; Ctrl+L without Shift still is.
+never sent to the agent; Ctrl+L without Shift still is. The chord is matched
+on the physical key as well, so it works on a non-Latin keyboard layout.
 
 _Why:_ the brief asks for keyboard access; a link only the mouse can follow
 excludes keyboard users, and an agent that turned mouse reporting on takes
@@ -202,7 +235,10 @@ mouse clicks for itself. _Observed by:_ component test (`tlink_areq5_*`).
 
 Links work the same in a read-write terminal, a read-only one (an observer, a
 viewer without `executor.attach_terminal`, "Watch only") and an ended
-session's recording. Following a link never sends input to the session.
+session's recording. Following a link never sends input to the session,
+with one exception the panel does not control: while the agent has turned
+mouse reporting on, xterm.js also reports the click to the agent. The link
+list (TLINK-AREQ5) follows links with no click at all.
 
 _Why:_ following a link reads the page; it does not drive the agent. _Observed
 by:_ panel unit test with a read-only terminal (`tlink_areq6_*`).

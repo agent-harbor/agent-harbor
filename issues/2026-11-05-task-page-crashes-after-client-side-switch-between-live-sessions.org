@@ -1,0 +1,45 @@
+#+TITLE: The task page crashes ("reading 'hasFork'") after a client-side switch between two live sessions
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-05
+  :observed_in: agent-harbor agents (merge f8a418565c) plus the terminal links change, real workstation daemon, headless Chromium (test_webui_terminal_smart_links.spec.ts)
+  :area: WebUI task details page, keyed per route id (TDP-AREQ14)
+  :owner: webui-taskpage
+  :END:
+
+* Observed
+
+  Two live local sessions, each with a stand-in TUI. On the first session's
+  page (Terminal view), a router navigation to =/tasks/<second id>= — here
+  by following a session link in the terminal, which calls the same
+  =navigate(withSidebarQuery(`/tasks/${id}`))= as a sidebar item — changes
+  the URL without a document load, and the page then shows the app error
+  boundary:
+
+  #+begin_example
+  [AppErrorBoundary] unhandled application error: TypeError: Cannot read properties of undefined (reading 'hasFork')
+      at get when (assets/SnapshotBrowser-*.js:355:797)
+  #+end_example
+
+  The failing read is =<Show when={props.timeline.hasFork}>= in
+  =ActivityTimelineView= (=webui/shared/src/components/task-details/ActivityTimeline.tsx=):
+  a =when= getter re-evaluated after =props.timeline= became undefined,
+  apparently while the per-session subtree of the page is being disposed
+  and rebuilt. The jsdom test =tdp_areq14_navigating_between_two_sessions_shows_the_second_sessions_data=
+  passes, so it needs live sessions (an activity stream and terminal
+  attached) to show.
+
+* Expected
+
+  TDP-AREQ14: moving from one task page to another is a router navigation
+  that builds the second session's page; no error boundary.
+
+* Reproduction
+
+  =just test-webui-term-e2e test_webui_terminal_smart_links.spec.ts=: every
+  step passes up to the switch (the URL is the other session's, same
+  document); the last assertion — the other session's terminal panel — fails
+  on this crash. Trace: the test's =trace.zip=, console message from
+  =AppErrorBoundary=.

@@ -23,6 +23,8 @@ const SAME_PREFIX_B = 'abcdef01-2222-4000-8000-000000000004';
 const PLAIN_NAMED = '9f9f9f9f-0000-4000-8000-000000000005';
 const DUP_1 = '7a7a7a7a-0000-4000-8000-000000000006';
 const DUP_2 = '7b7b7b7b-0000-4000-8000-000000000007';
+const REPO_NAMED = '5c5c5c5c-0000-4000-8000-000000000008';
+const SENTENCE_NAMED = '4d4d4d4d-0000-4000-8000-000000000009';
 
 const ENTRIES: SessionDirectoryEntry[] = [
   { id: MANAGER, label: 'ai:ahlite-default@agent-upgrades', host: 'nixos-ci-bare-001' },
@@ -34,6 +36,8 @@ const ENTRIES: SessionDirectoryEntry[] = [
   { id: PLAIN_NAMED, label: 'review', host: 'build-03' },
   { id: DUP_1, label: 'shared-name' },
   { id: DUP_2, label: 'shared-name' },
+  { id: REPO_NAMED, label: 'agent-harbor', host: 'build-03' },
+  { id: SENTENCE_NAMED, label: 'Fix the login bug' },
 ];
 
 const directory = new SessionLinkDirectory(ENTRIES);
@@ -102,6 +106,26 @@ describe('TLINK-AREQ2: session names', () => {
     expect(directory.findNames('xwebui-term@agent-upgrades')).toEqual([]);
     expect(directory.findNames('webui-term@agent-upgrades-2')).toEqual([]);
     expect(directory.findNames('WEBUI-TERM@agent-upgrades')).toEqual([]);
+  });
+
+  it('tlink_areq2_a_label_without_the_fleet_shape_never_links_bare', () => {
+    // Repository names, paths, URLs and prose stay theirs.
+    for (const line of [
+      'see https://github.com/agent-harbor/agent-harbor/pull/12',
+      'cd ~/ah/agent-harbor/webui',
+      'the agent-harbor repo',
+      'please Fix the login bug today',
+    ]) {
+      expect(directory.findNames(line), line).toEqual([]);
+    }
+    // The spellings that address a session still do.
+    const line = 'ask @agent-harbor or build-03:agent-harbor';
+    expect(directory.findNames(line).map(match => line.slice(match.start, match.end))).toEqual([
+      '@agent-harbor',
+      'build-03:agent-harbor',
+    ]);
+    // A fleet label inside a path is part of the path.
+    expect(directory.findNames('cat /logs/webui-term@agent-upgrades/out')).toEqual([]);
   });
 
   it('tlink_areq2_a_label_two_sessions_share_is_not_a_link', () => {

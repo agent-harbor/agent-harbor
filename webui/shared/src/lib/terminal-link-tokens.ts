@@ -48,17 +48,56 @@ export interface TerminalToken {
 // characters RFC 3986 allows in a URL (https://www.rfc-editor.org/rfc/rfc3986#section-2),
 // minus the quote, which in terminal text closes a quoted URL far more often
 // than it belongs to one. Non-ASCII is excluded, so box-drawing borders end it.
-const URL_RE = /(?<![A-Za-z0-9])https?:\/\/[A-Za-z0-9\-._~:/?#[\]@!$&()*+,;=%]+/g;
+const URL_RE = /(?<![A-Za-z0-9_])https?:\/\/[A-Za-z0-9\-._~:/?#[\]@!$&()*+,;=%]+/g;
 
 // Characters a path token is made of. Anything else (spaces, quotes, brackets,
 // commas, `:` and every non-ASCII glyph such as `⏺`, `⎿`, `│`, `║`) ends it.
 const PATH_RUN_RE = /[A-Za-z0-9_.~/+@%-]+/g;
 const LOCATION_SUFFIX_RE = /^:(\d{1,7})(?::(\d{1,5}))?/;
 
-// A bare file name: a stem and an extension that starts with a letter, so
-// versions (`0.6.16`, `v1.2`) and decimals are not file names.
-const BARE_FILE_RE =
-  /^[A-Za-z0-9_][A-Za-z0-9_+-]*(?:\.[A-Za-z0-9_+-]+)*\.([A-Za-z][A-Za-z0-9]{0,9})$/;
+// A bare file name: a stem and a lowercase extension that starts with a letter,
+// so versions (`0.6.16`, `v1.2`), decimals and property chains ending in a
+// capitalized member (`process.env.HOME`) are not file names.
+const BARE_FILE_RE = /^[A-Za-z0-9_][A-Za-z0-9_+-]*(?:\.[A-Za-z0-9_+-]+)*\.([a-z][a-z0-9]{0,9})$/;
+// Receivers that start a property chain in code far more often than a file
+// name: `this.state`, `console.log`, `window.location.href`. Each path
+// candidate costs a request, so these are not candidates.
+const CODE_RECEIVERS = new Set([
+  'this',
+  'self',
+  'window',
+  'document',
+  'process',
+  'console',
+  'props',
+  'state',
+  'event',
+  'err',
+  'error',
+  'ctx',
+  'req',
+  'res',
+  'options',
+  'opts',
+  'config',
+  'env',
+  'module',
+  'exports',
+  'location',
+  'navigator',
+  'math',
+  'json',
+  'object',
+  'array',
+  'string',
+  'promise',
+  'os',
+  'sys',
+  'np',
+  'pd',
+  'e',
+  'el',
+]);
 const HAS_LETTER_RE = /[A-Za-z]/;
 
 // Session ids (specs/CLI/session.md § "Session id prefixes"): a canonical
@@ -72,7 +111,9 @@ const CANONICAL_UUID_RE =
 
 // Lines whose `a/` and `b/` path prefixes are git's, not directories
 // (https://git-scm.com/docs/diff-format#_generating_patch_text_with_p).
-const DIFF_HEADER_RE = /^(?:diff --git |--- |\+\+\+ )/;
+// Agents show diffs indented under their own glyphs (Claude Code: `  ⎿  diff --git`),
+// so the header may follow whitespace and those glyphs.
+const DIFF_HEADER_RE = /^[\s⎿│└•⏺●]*(?:diff --git |--- |\+\+\+ )/;
 
 /** Sentence punctuation that ends a URL rather than belonging to it. */
 const URL_TRAILING = new Set(['.', ',', ';', ':', '!', '?', '*', "'"]);
@@ -150,6 +191,9 @@ function isPathShaped(path: string, next: string | undefined): boolean {
   // A bare file name.
   if (path.includes('@')) return false; // an e-mail address
   if (next === '(') return false; // a method call: `term.write(`
+  const segments = path.split('.');
+  if (CODE_RECEIVERS.has(segments[0]!.toLowerCase())) return false;
+  if (segments.every(segment => segment.length <= 1)) return false; // `x.y.z`
   const match = BARE_FILE_RE.exec(path);
   if (!match) return false;
   const extension = match[1]!;
