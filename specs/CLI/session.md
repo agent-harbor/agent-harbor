@@ -2182,7 +2182,7 @@ agent-written sections of `ah session report`.
 
 ```text
   --waiting              Only sessions with an open inbox item, oldest first
-  --launched-by <ALIAS|ID>  Only sessions that session launched, directly or transitively (a manager's campaign)
+  --launched-by <ALIAS|ID>  Only sessions that session launched, directly or transitively, including what its continuations launched (a manager's campaign)
   --executor <NAME|ID>   Only sessions placed on that executor (globs on names; repeatable, OR). Extends
                          `ah session attach --executor <ID>`, which takes one id
   --managers             Only manager sessions (fleet and campaign managers)
@@ -2253,8 +2253,8 @@ ah session prompt <SESSION_ID> --keys <KEY>... --question <QUESTION_ID>
 
 `complete` marks an `ended` session complete (the `session.complete` grant for a human; for
 an agent, the consent-boundary flag `allow_session_complete`, default launcher chain only):
-its attention ends, it leaves the standard views at once, and the reaper is told the owner
-has finished. It destroys nothing: an in-place `ah session resume` of a dormant session reverses it,
+its attention ends, it leaves the standard views at once, and the reaper is told the session's
+work is finished. It destroys nothing: an in-place `ah session resume` of a dormant session reverses it,
 while `ah session resume --agent` registers a continuation (a new session, `continuesFrom`;
 its launcher and incognito flag are copied from the original and the caller is recorded as
 `resumed_by`) and leaves the original completed. A session whose ending is only `lost` is
@@ -2262,7 +2262,7 @@ refused until the reconciler confirms it. An ended session otherwise leaves the 
 ([Fleet-Monitoring.md](../Fleet-Monitoring.md) § After a session ends). A refused call changes nothing and exits 3 (a session the caller may not see is "no such session", exit 1); the exit-status tables are in Fleet-Monitoring.md § The command.
 `prompt --answer` answers a question or modal menu a text prompt cannot dismiss. The
 monitor line (or `ah session show`) lists the options as software-issued ids
-(`opt=a1:Yes a2:No`); the agent gives one id, and no question id, position or keys.
+(`opt=a1.1:"Yes" a1.2:"No"`, the ids carrying the session's epoch); the agent gives one id, and no question id, position or keys.
 The daemon on the session's executor remembers the question it detected, translates the
 option into keystrokes through the agent's TUI adapter (navigating from the live
 highlight), and takes the session's input lock (which an attached person's input also
