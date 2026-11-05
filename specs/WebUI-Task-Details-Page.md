@@ -408,6 +408,30 @@ stores, above all the sessions list, alive.
   navigation in total, no aborted list read caused by navigation, and the full
   list in the sidebar on the first frame after each press.
 
+## Re-evaluation against the story design (2026-11-05)
+
+The operator prefers the Storybook page designs and asked that the page View
+and ViewModel be shared by production and Storybook
+([WebUI-Testing-Architecture.md § Page Views and ViewModels](WebUI-Testing-Architecture.md#page-views-and-viewmodels),
+WTA-AREQ3 to WTA-AREQ9). What the `Pages/TaskDetailsPage` story already shows,
+checked in `stories/Pages.stories.tsx` on 2026-11-05:
+
+| Requirement                            | In the story today                                                          | Status after adoption                                                            |
+| -------------------------------------- | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| TDP-AREQ2 one top bar                  | One header row: toggle, account menu, one breadcrumb, inbox, search, toggle | Closed by adopting the story header in the shared View                           |
+| TDP-AREQ3 story is reference           | It is the reference                                                         | Closed by WTA-AREQ8 (the story becomes the production View)                      |
+| TDP-AREQ6, 8 menu                      | No hamburger; the account menu holds account items                          | Open: the hamburger menu (built) joins the shared header                         |
+| TDP-AREQ9 chip overlap                 | The overlap is in the story itself (the operator saw it)                    | Open: the fix lands once, in the shared header; its test runs on the story too   |
+| TDP-AREQ5 priority light               | No priority control at all                                                  | Open                                                                             |
+| TDP-AREQ7 activity strip               | No timeline scrubber in the page story                                      | Open                                                                             |
+| TDP-AREQ4, 10, 11 terminal             | No terminal in the page story                                               | Open: built in the live page (AREQ4 and AREQ11 done), moved into the shared View |
+| TDP-AREQ1, 12, 13, 14 Next and sidebar | No inbox strip, Next or live session list                                   | Open: live behaviour, built in the shared View's ViewModel                       |
+
+So adoption closes the header composition (`AREQ2`, `AREQ3`) and removes the
+second implementation that let the designs drift; everything the story does not
+show is built once, in the shared View, and appears in the story with the mock
+services.
+
 ## Visual evidence
 
 Each requirement lands with Storybook and live-page screenshots whose paths

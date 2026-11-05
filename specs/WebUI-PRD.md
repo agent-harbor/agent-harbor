@@ -47,6 +47,18 @@ The WebUI provides a browser-based experience for creating, monitoring, and mana
 6. Receive non-intrusive error notifications for failed operations without workflow interruption.
 7. Get visual feedback on draft auto-save status for confidence in work persistence.
 
+### Page Architecture
+
+Operator decision of 2026-11-05: every page is a View driven by a page
+ViewModel; a route only wires services into the ViewModel; Storybook page
+stories render the same View and ViewModel with mocked services, and never a
+story-local layout. The operator's words: "StoryBook is supposed to mock only
+services used by the ViewModels." The numbered requirements (`WTA-AREQ3` to
+`WTA-AREQ9`), the enforcement check and the parity test are in
+[WebUI-Testing-Architecture.md § Page Views and ViewModels](WebUI-Testing-Architecture.md#page-views-and-viewmodels).
+The Storybook page designs are the target design of the dashboard and the task
+details page.
+
 ### Dashboard Layout
 
 The main page is the **Agent Harbor Dashboard** (formerly "Task Feed"). It follows
