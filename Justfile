@@ -2515,9 +2515,12 @@ test-shf-m15-webui-e2e *args: webui-build-libs webui-build-csr
 # AH_HOME launches a real session, and headless Chromium checks that the task
 # page opens on its native terminal, paints a screen drawn before the in-memory
 # backlog's horizon, and that typed keys, application-cursor arrows and a
-# bracketed paste reach the session. Builds the `ah` binary, the WebUI
-# libraries and the CSR WebUI first; runs under Xvfb like the other browser
-# e2e targets.
+# bracketed paste reach the session. Also the hub's own WebUI
+# (agent-harbor#664): a browser signs in to a real hub with its password, finds
+# a session placed on a real enrolled executor and types into its terminal, and
+# an address that names no page shows "Page not found". Builds the `ah` binary,
+# the WebUI libraries and the CSR WebUI first; runs under Xvfb like the other
+# browser e2e targets.
 [positional-arguments]
 test-webui-term-e2e *args: webui-build-libs webui-build-csr
     #!/usr/bin/env bash

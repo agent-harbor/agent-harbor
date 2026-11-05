@@ -1,0 +1,620 @@
+{
+  "data": {
+    "r0": {
+      "dev": {
+        "compare": {
+          "aheadBy": 70,
+          "behindBy": 0
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "863ef0ee3ff34bde3db4e9d4b19967fd2057c256"
+        }
+      },
+      "a2d": {
+        "nodes": [
+          {
+            "name": "agents-to-dev-2026-11-04",
+            "target": {
+              "oid": "77d2a2625662241983b70f5627bbaac79787cdd1",
+              "committedDate": "2026-11-04T02:45:18Z"
+            },
+            "toDev": {
+              "behindBy": 71
+            }
+          }
+        ]
+      },
+      "prs": {
+        "nodes": [
+          {
+            "number": 2,
+            "headRefName": "build/nimcache-per-checkout",
+            "state": "MERGED",
+            "mergedAt": "2026-09-26T12:38:16Z",
+            "url": "https://github.com/metacraft-labs/GuiAssert/pull/2",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 1,
+            "headRefName": "build/nimcache-per-checkout",
+            "state": "MERGED",
+            "mergedAt": "2026-09-26T12:03:26Z",
+            "url": "https://github.com/metacraft-labs/GuiAssert/pull/1",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "r1": {
+      "dev": {
+        "compare": {
+          "aheadBy": 4,
+          "behindBy": 0
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "2bab49b0cb33d29ace2ebc14981f550d87b6d956"
+        }
+      },
+      "a2d": {
+        "nodes": [
+          {
+            "name": "agents-to-dev-2026-10-04",
+            "target": {
+              "oid": "0b6241cb954ddeb65d3e89c3b00808325e955afd",
+              "committedDate": "2026-10-05T00:25:27Z"
+            },
+            "toDev": {
+              "behindBy": 4
+            }
+          }
+        ]
+      },
+      "prs": {
+        "nodes": [
+          {
+            "number": 3,
+            "headRefName": "build/nimcache-per-checkout",
+            "state": "MERGED",
+            "mergedAt": "2026-09-26T12:39:54Z",
+            "url": "https://github.com/metacraft-labs/GuiAssert-Did/pull/3",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 2,
+            "headRefName": "build/nimcache-per-checkout",
+            "state": "MERGED",
+            "mergedAt": "2026-09-26T12:09:46Z",
+            "url": "https://github.com/metacraft-labs/GuiAssert-Did/pull/2",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 1,
+            "headRefName": "chore/devops-modules-rename",
+            "state": "MERGED",
+            "mergedAt": "2026-09-14T07:07:38Z",
+            "url": "https://github.com/metacraft-labs/GuiAssert-Did/pull/1",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "r2": {
+      "dev": {
+        "compare": {
+          "aheadBy": 4,
+          "behindBy": 0
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "9bc8d5b323c06982748fb8783d379eb4fe4446df"
+        }
+      },
+      "a2d": {
+        "nodes": [
+          {
+            "name": "agents-to-dev-2026-10-04",
+            "target": {
+              "oid": "17d34655d8df08fe91a9a536ff800c322c30dc7a",
+              "committedDate": "2026-10-05T15:04:48Z"
+            },
+            "toDev": {
+              "behindBy": 6
+            }
+          }
+        ]
+      },
+      "prs": {
+        "nodes": [
+          {
+            "number": 3,
+            "headRefName": "build/nimcache-per-checkout",
+            "state": "MERGED",
+            "mergedAt": "2026-09-26T12:40:09Z",
+            "url": "https://github.com/metacraft-labs/GuiAssert-ElevenLabs/pull/3",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 2,
+            "headRefName": "build/nimcache-per-checkout",
+            "state": "MERGED",
+            "mergedAt": "2026-09-26T12:10:00Z",
+            "url": "https://github.com/metacraft-labs/GuiAssert-ElevenLabs/pull/2",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 1,
+            "headRefName": "chore/devops-modules-rename",
+            "state": "MERGED",
+            "mergedAt": "2026-09-14T07:08:14Z",
+            "url": "https://github.com/metacraft-labs/GuiAssert-ElevenLabs/pull/1",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "r3": {
+      "dev": {
+        "compare": {
+          "aheadBy": 4,
+          "behindBy": 0
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "fe0e84cc7dbd7595728d1156e9b1ad923ade758f"
+        }
+      },
+      "a2d": {
+        "nodes": [
+          {
+            "name": "agents-to-dev-2026-10-04",
+            "target": {
+              "oid": "731f7415db323b73eacb0ae072ad22e5f6817d40",
+              "committedDate": "2026-10-05T00:25:28Z"
+            },
+            "toDev": {
+              "behindBy": 4
+            }
+          }
+        ]
+      },
+      "prs": {
+        "nodes": [
+          {
+            "number": 3,
+            "headRefName": "build/nimcache-per-checkout",
+            "state": "MERGED",
+            "mergedAt": "2026-09-26T12:40:25Z",
+            "url": "https://github.com/metacraft-labs/GuiAssert-HeyGen/pull/3",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 2,
+            "headRefName": "build/nimcache-per-checkout",
+            "state": "MERGED",
+            "mergedAt": "2026-09-26T12:10:16Z",
+            "url": "https://github.com/metacraft-labs/GuiAssert-HeyGen/pull/2",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 1,
+            "headRefName": "chore/devops-modules-rename",
+            "state": "MERGED",
+            "mergedAt": "2026-09-14T07:08:19Z",
+            "url": "https://github.com/metacraft-labs/GuiAssert-HeyGen/pull/1",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "r4": {
+      "dev": {
+        "compare": {
+          "aheadBy": 3,
+          "behindBy": 0
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "eb54c0d1cc8440c3c8976e0fae46a2995666a6b3"
+        }
+      },
+      "a2d": {
+        "nodes": [
+          {
+            "name": "agents-to-dev-2026-10-04",
+            "target": {
+              "oid": "fed037d1add13bbe05810c3533d79fc1a7c38eae",
+              "committedDate": "2026-10-04T07:45:25Z"
+            },
+            "toDev": {
+              "behindBy": 1
+            }
+          }
+        ]
+      },
+      "prs": {
+        "nodes": [
+          {
+            "number": 3,
+            "headRefName": "build/nimcache-per-checkout",
+            "state": "MERGED",
+            "mergedAt": "2026-09-26T12:40:39Z",
+            "url": "https://github.com/metacraft-labs/GuiAssert-MuseTalk/pull/3",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 2,
+            "headRefName": "build/nimcache-per-checkout",
+            "state": "MERGED",
+            "mergedAt": "2026-09-26T12:10:31Z",
+            "url": "https://github.com/metacraft-labs/GuiAssert-MuseTalk/pull/2",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 1,
+            "headRefName": "chore/devops-modules-rename",
+            "state": "MERGED",
+            "mergedAt": "2026-09-14T07:08:25Z",
+            "url": "https://github.com/metacraft-labs/GuiAssert-MuseTalk/pull/1",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "r5": {
+      "dev": {
+        "compare": {
+          "aheadBy": 4,
+          "behindBy": 0
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "c4db1ac3e961f2763e45f09b1c8f8aeafcd97ac4"
+        }
+      },
+      "a2d": {
+        "nodes": [
+          {
+            "name": "agents-to-dev-2026-10-04",
+            "target": {
+              "oid": "8349cc41b1837a2ba92436fd9ff8fbd38ad5ab9e",
+              "committedDate": "2026-10-04T07:46:38Z"
+            },
+            "toDev": {
+              "behindBy": 1
+            }
+          }
+        ]
+      },
+      "prs": {
+        "nodes": [
+          {
+            "number": 3,
+            "headRefName": "build/nimcache-per-checkout",
+            "state": "MERGED",
+            "mergedAt": "2026-09-26T12:40:54Z",
+            "url": "https://github.com/metacraft-labs/GuiAssert-SadTalker/pull/3",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 2,
+            "headRefName": "build/nimcache-per-checkout",
+            "state": "MERGED",
+            "mergedAt": "2026-09-26T12:10:46Z",
+            "url": "https://github.com/metacraft-labs/GuiAssert-SadTalker/pull/2",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 1,
+            "headRefName": "chore/devops-modules-rename",
+            "state": "MERGED",
+            "mergedAt": "2026-09-14T07:08:30Z",
+            "url": "https://github.com/metacraft-labs/GuiAssert-SadTalker/pull/1",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "r6": {
+      "dev": {
+        "compare": {
+          "aheadBy": 4,
+          "behindBy": 0
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "b191d5f20280a362de8c9b14fa4c9be02766fedd"
+        }
+      },
+      "a2d": {
+        "nodes": [
+          {
+            "name": "agents-to-dev-2026-10-04",
+            "target": {
+              "oid": "57b4e19c7c1d03708b0f5c62e87f6904116b79c6",
+              "committedDate": "2026-10-05T00:25:27Z"
+            },
+            "toDev": {
+              "behindBy": 4
+            }
+          }
+        ]
+      },
+      "prs": {
+        "nodes": [
+          {
+            "number": 3,
+            "headRefName": "build/nimcache-per-checkout",
+            "state": "MERGED",
+            "mergedAt": "2026-09-26T12:41:08Z",
+            "url": "https://github.com/metacraft-labs/GuiAssert-Synthesia/pull/3",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 2,
+            "headRefName": "build/nimcache-per-checkout",
+            "state": "MERGED",
+            "mergedAt": "2026-09-26T12:11:02Z",
+            "url": "https://github.com/metacraft-labs/GuiAssert-Synthesia/pull/2",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 1,
+            "headRefName": "chore/devops-modules-rename",
+            "state": "MERGED",
+            "mergedAt": "2026-09-14T07:08:35Z",
+            "url": "https://github.com/metacraft-labs/GuiAssert-Synthesia/pull/1",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "r7": {
+      "dev": {
+        "compare": {
+          "aheadBy": 4,
+          "behindBy": 0
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "b6496c1cb994898696a1ee82e72688cf4052cfaf"
+        }
+      },
+      "a2d": {
+        "nodes": [
+          {
+            "name": "agents-to-dev-2026-10-04",
+            "target": {
+              "oid": "c024e691176e15c59ee89a65bac61f87b38c1571",
+              "committedDate": "2026-10-05T00:25:29Z"
+            },
+            "toDev": {
+              "behindBy": 4
+            }
+          }
+        ]
+      },
+      "prs": {
+        "nodes": [
+          {
+            "number": 3,
+            "headRefName": "build/nimcache-per-checkout",
+            "state": "MERGED",
+            "mergedAt": "2026-09-26T12:41:24Z",
+            "url": "https://github.com/metacraft-labs/GuiAssert-Tavus/pull/3",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 2,
+            "headRefName": "build/nimcache-per-checkout",
+            "state": "MERGED",
+            "mergedAt": "2026-09-26T12:11:17Z",
+            "url": "https://github.com/metacraft-labs/GuiAssert-Tavus/pull/2",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 1,
+            "headRefName": "chore/devops-modules-rename",
+            "state": "MERGED",
+            "mergedAt": "2026-09-14T07:08:40Z",
+            "url": "https://github.com/metacraft-labs/GuiAssert-Tavus/pull/1",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  }
+}

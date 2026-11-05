@@ -65,6 +65,71 @@ table would refuse each other on every open. The runner validates the name
 that is also listed as a legacy tracking table or a product marker table. Both
 cases are covered by `crates/ah-db-migrations/tests/runner.rs`.
 
+### Concurrent SQLite opens: the `.migrate.lock` sibling
+
+SQLite has no advisory locks, so `ah-local-db` serializes the openers of one
+file with a `flock` on `<db>.migrate.lock`. That covers every `ah-local-db`
+opener on the host: the daemon, each `ah` command and each agent launch. The
+notification store (`ah-notification-routing`) opens the same file through its
+own pool and takes no `flock`.
+
+The holder keeps the lock for its whole open: the migration pool, the legacy
+check, the switch to WAL, the migrations and the runtime pool. A holder stuck
+behind a busy database (the busy timeout is 60 s per statement) therefore
+held up every later opener. Fleet launches went blank for minutes this way
+(issue `2026-11-03-an-ah-agent-launch-hangs-blank-after-its-daemon-is-replaced`).
+Three rules keep that from recurring:
+
+- **An open with nothing to do takes no lock.** It first looks at an
+  existing file through one read-only connection
+  (`ah_db_migrations::sqlite_migrations_are_current`). It skips the lock and
+  the migration pool when all of these hold:
+  - the file is already in WAL mode;
+  - it is tracked by this build's table, so it is neither empty nor legacy;
+  - planning finds no pending migration and no checksum to rewrite.
+
+  Any doubt sends the open down the locked path, which reports the problem
+  as before. That includes a check that fails transiently, which then makes
+  a no-op open wait like before. Readers of a WAL database do not wait for
+  writers, so a busy database does not stall the check. It can wait briefly
+  in the rarer cases that do block readers (recovery, a journal-mode
+  switch): each statement waits at most 2 s, and SQLite gives up on a
+  contended read after about 10 s.
+
+  Known window: an opener deleting a legacy database under the lock can
+  overlap a check that has the old file open without the lock. The check's
+  connection only reads, and SQLite does not checkpoint into a moved file,
+  but on Windows the open handle makes the deletion fail. That opener then
+  fails once and the next open succeeds. Legacy deletion is one-time per
+  host.
+
+- **A waiter says whom it waits for.** The lock is retried without blocking.
+  After 2 s, and every 30 s after that, the waiter logs the holder's pid and
+  command line, read from `/proc/locks` on Linux. Builds from before this
+  rule still take the lock on every open, so on a fleet that runs mixed
+  versions a holder can still be a no-op open of an older build.
+- **An open that can do without the database is bounded.**
+  `Database::open_with_migration_lock_wait(…, MigrationLockWait::AtMost(d))`
+  gives up after `d`, covering the lock and the rest of the open. If it gives
+  up while waiting for the lock, the error names the holder; if it gives up
+  later in the open, the error says the open took too long. Giving up
+  mid-migration releases the lock before the SQLite statement in flight has
+  finished, so the next opener can meet a migration that committed after all,
+  and fail once on it. Each migration is its own transaction, so nothing is
+  left half-applied. The bound also cuts a first open's genesis migration on
+  a slow disk: that caller then goes on without the database, and a later
+  open completes the migration. An agent launch's optional opens use this
+  bound, so the launch starts its agent and logs what it went without. These
+  opens are:
+  - the workspace-feed mirror;
+  - the session row (every `RunSessions::open`, `ah review`'s included);
+  - account affinity;
+  - the prompt snapshot;
+  - the limit check, which runs after the agent exits.
+
+  `Database::open` still waits as long as it takes, which a daemon starting
+  up must do.
+
 ## Layout
 
 | Root                                           | Backend    | Applied by                                                                                                                                                                   |

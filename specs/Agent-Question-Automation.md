@@ -319,6 +319,36 @@ _when_ to walk through it. ☐ A proposed timing mode also evaluates the decisio
 the session's prompt cache expires
 ([Inbox Prioritization → Cost-Aware Auto-Answer Timing](Inbox-Prioritization.md#cost-aware-auto-answer-timing)).
 
+### Question automation mode: who answers
+
+`--auto-answer` decides **whether** a category may be answered without a human.
+`question_automation.mode` decides **who** answers when it may. It is a workspace
+configuration key (`ah workspace init --template zero-human-*` writes it) and a
+per-task REST field (`manager.questionAutomation`), and it has two values:
+
+| Value              | Meaning                                                                                                                                                                                                                     |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `manager`          | The default. The Manager Agent answers when `--auto-answer` allows `questions`; otherwise the question waits in the human Inbox.                                                                                            |
+| `oracle-consensus` | The zero-human mode. The persistent oracles `@spec-index` and `@coordinator` answer from existing textual artifacts and at least `min_review_vendors` independent model families must agree. The human Inbox is never used. |
+
+`oracle-consensus` is not subject to the `--auto-answer` set: it compiles
+`questions` into the effective set (`QuestionAutomationMode::apply_to`), so an
+explicit `--auto-answer none` is replaced by `questions` and every other named
+category is kept. The CLI applies this when it builds the task request and the
+server applies it again to `manager.autoAnswer`, so a REST client cannot route a
+question to the human Inbox in a zero-human workspace. An empty `autoAnswer`
+still means "no explicit set", and the engine-derived default (`all`) already
+covers `questions`. `ah-cli` exposes the routing decision as
+`route_blocking_question` (human Inbox, Manager, or oracle consensus). Because replacing an
+explicit operator choice must not be silent, `ah task` logs a warning
+when the mode overrides an explicit `--auto-answer` set that did not cover
+`questions`.
+
+> [!NOTE]
+> Forking the persistent oracle sessions and tallying the vendor consensus is
+> not implemented: no persistent oracle session exists yet. Until it does, the
+> Manager Agent answers the question the mode has taken out of the human Inbox.
+
 ### The answering timeline
 
 ☐ Proposed (2026-10-21). Every item that waits for the operator — a blocking

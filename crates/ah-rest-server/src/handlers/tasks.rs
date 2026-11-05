@@ -2043,8 +2043,9 @@ pub(crate) async fn create_task_from_body(
             // driver's Manager enforces the boundary the caller requested. Empty
             // / absent leaves the loop driver in its legacy permissive mode.
             if let Some(manager) = request.manager.as_ref() {
-                if !manager.auto_answer.is_empty() {
-                    executor_config = executor_config.auto_answer(manager.auto_answer.clone());
+                let effective = manager.effective_auto_answer();
+                if !effective.is_empty() {
+                    executor_config = executor_config.auto_answer(effective);
                 }
             }
 
@@ -2331,8 +2332,9 @@ pub(crate) async fn create_task_from_body(
             // driver's Manager enforces the boundary the caller requested. Empty
             // / absent leaves the loop driver in its legacy permissive mode.
             if let Some(manager) = request.manager.as_ref() {
-                if !manager.auto_answer.is_empty() {
-                    executor_config = executor_config.auto_answer(manager.auto_answer.clone());
+                let effective = manager.effective_auto_answer();
+                if !effective.is_empty() {
+                    executor_config = executor_config.auto_answer(effective);
                 }
             }
 

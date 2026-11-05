@@ -1,0 +1,34 @@
+#+TITLE: The attached viewer stays in cooked mode after ah tui exits from F4
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-05
+  :observed_in: nixos-ci-bare-001, workspace ~/ah/lu-m3, branch lu-m3
+  :area: crates/ah-cli/src/session_attach_terminal.rs (run_tui), tests/live_upgrades_m3.rs
+  :END:
+
+* Observed
+
+  After =Ctrl+^ F4= runs =ah tui= from the attached viewer and the TUI exits,
+  the viewer's terminal is in cooked mode (=icanon= and =echo= set), so keys do
+  not reach the agent as bytes. The viewer is meant to be back in raw mode.
+
+  The test =raw_mode_is_back_after_the_tui_exits= (live_upgrades_m3) reads the
+  viewer's pty with =stty -F= after the TUI exits and sees =icanon echo=. Polling
+  for 30 seconds does not change it. The stand-in TUI does run, and the agent
+  keeps running underneath.
+
+* Expected
+
+  The viewer is back in raw mode once the TUI exits, before it repaints the
+  agent's screen.
+
+* Cause
+
+  Verified by reading crossterm 0.28.1: =enable_raw_mode()= returns =Ok= at once
+  when the process already holds saved terminal state, which =RawModeGuard=
+  sets at attach start. So calling =enable_raw_mode()= after the TUI exits
+  changes nothing. The re-entry needs an explicit =disable_raw_mode()= before the
+  child runs (added, not yet proven by the test). Whether that alone fixes the
+  pty mode is still to be shown by the test.

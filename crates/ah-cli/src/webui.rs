@@ -376,9 +376,45 @@ fn open_browser(url: &str) -> Result<()> {
     Ok(())
 }
 
+/// Open a web address that came from a server (`ah session traffic --open`,
+/// the traffic view's `o` key) in the default browser.
+///
+/// Only an absolute `http`/`https` URL is opened, so a launcher is never
+/// handed something it would read as a file. On Windows the launcher runs
+/// through `cmd /C start`, which parses `& | ^ < > "` as shell syntax, so a URL
+/// that holds one is refused rather than run.
+pub(crate) fn open_web_url(url: &str) -> Result<()> {
+    let parsed = url::Url::parse(url).with_context(|| format!("not a URL: {url}"))?;
+    anyhow::ensure!(
+        matches!(parsed.scheme(), "http" | "https"),
+        "refusing to open a non-web URL: {url}"
+    );
+    if cfg!(target_os = "windows") {
+        anyhow::ensure!(
+            !parsed.as_str().contains(['&', '|', '^', '<', '>', '"']),
+            "refusing to open a URL the Windows shell would parse: {url}"
+        );
+    }
+    open_browser(parsed.as_str())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server-supplied address is opened only when it is a web URL: a file
+    /// path or a script URL is refused before any launcher runs.
+    #[test]
+    fn open_web_url_refuses_what_is_not_a_web_address() {
+        for url in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "/tmp/x.html",
+            "not a url",
+        ] {
+            assert!(open_web_url(url).is_err(), "{url} was accepted");
+        }
+    }
 
     #[test]
     #[serial_test::parallel(env)]

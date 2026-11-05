@@ -123,7 +123,7 @@ wait-out, which today read the merged snapshot.
 | Accounts with no 5-hour limit                           | ⚠     | AL48 (operator 2026-11-03, from the Anthropic announcement of 2026-10-30) implemented: the 5-hour-limit marker rows (`ah_account_limits::five_hour_limit`), signal (a) in the usage-body parser and signal (b) in the claude.ai DOM capture, the served `five_hour_limit` and `plan` (REST, SSE), the weekly-only binding in `pacing_with`, `limit_etas_with` and `depletion_key_with` with shared vectors, and the "No 5h cap" cell on the WebUI, the TUI and the CLI. NEEDS-LIVE and Open Question 25 pending; see [Accounts with no 5-hour limit](#accounts-with-no-5-hour-limit-al48-operator-2026-11-03).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | Hub named by several addresses                          | ⚠     | AL49 implemented (the manager's promise to Self-Hosted-Fleet §3.10's author, 2026-11-03): the hub-view reader, the daemon's relay, the CLI and the TUI read a hub whose `[servers.<name>]` entry carries `fallback_urls` through the `ah-config-types` resolver (`ah_account_limits_hub::HubAddresses`, `RestHubTransport`), under each read's `hub-timeout`; the AL16 sync worker pushes and pulls the same way; `RestClient::get_response_via` and `send_with_headers_via` confine every request to the entry's validated origins; `view.reason` gains `all_addresses_unreachable` and `all_addresses_timeout` (§ As implemented (AL49)). The `just` recipe legs and the live check have not run.                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | Usage JSON with only `limits[]`                         | ⚠     | AL50 (operator 2026-11-04) implemented: the Anthropic body variant `v2` and the page variant `claude_json_v2` read a body with neither `five_hour` nor `seven_day` through `limits[]`; an empty `limits[]` is "no subscription windows" (run `ok`, no row, the CLI says so), an unknown `kind` is skipped, and `anthropic_five_hour_verdict` reads absent only from the weekly window `seven_day` yielded. The breakage registry lists the two variant ids (appended with AL50). **U** until its live capture.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| A rolled-over window shows its reset time only          | ☐      | AL51 (Open Question 23, Option B, operator 2026-11-04), planned: "reset at HH:MM" with no share and no bar on the WebUI, the TUI and `ah credentials status`; the availability and the orders keep the presumed 0.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| A rolled-over window shows its reset time only          | ⚠     | AL51 (Open Question 23, Option B, operator 2026-11-04) implemented: "reset at HH:MM" with no share and no bar on the WebUI, the TUI, `ah account-limits` and `ah credentials status` (`dense::BarCell::RolledOver`, the view model's `kind: 'reset'` bar); the availability and the orders keep the presumed 0. Its tests, the browser e2e test included, pass; the live check has not run                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | Selection reads an absent 5-hour limit (AL48-SEL)       | ☐      | AL52 (operator 2026-11-04), planned: rule AL48-SEL in `ah-credentials` selection and `ah accounts rotate`; its decision table awaits the operator.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 
 ## Goals `[status:proposed]`
@@ -949,11 +949,11 @@ never stored:
   replace it under the merge rule, for example after the operator spends a
   reset (M11).
 - **rolled over**: `reset_at <= now` and `observed_at < reset_at`. The
-  provider has reset the window since it was last read. Surfaces show
-  "reset at <time>; not observed since". They show `used_percent` as
-  _presumed_ 0, and `status` is `unknown` until a new observation arrives.
-  This is what lets the dashboard answer "available now?" correctly for an
-  account nobody has used since its reset. A refresh that reads the window
+  provider has reset the window since it was last read. The wire serves
+  `used_percent` as _presumed_ 0 and `status` as `unknown` until a new
+  observation arrives, and surfaces show the window's reset time only
+  (AL51, below). This is what lets the dashboard answer "available now?"
+  correctly for an account nobody has used since its reset. A refresh that reads the window
   again ends the presumption: from AL44 a reading that says no instance is
   open (nothing used, no reset time: the Claude usage API's answer between
   windows) replaces the rolled-over row under the merge rule's _idle_
@@ -966,19 +966,41 @@ never stored:
   ([Availability](#availability)), the 5h underutilization score and the
   AL28 and AL45 orders. It is no longer shown.
 
-  ☐ **Planned (AL51): a rolled-over window shows its reset time only.** On
-  the WebUI, the TUI (and `ah account-limits`, which shares
+  ✓ **Implemented (AL51): a rolled-over window shows its reset time only.**
+  On the WebUI, the TUI (and `ah account-limits`, which shares
   `dense::bar_of`) and `ah credentials status`, the window's cell reads
   "reset at 14:05" (the friendly clock time of
   [WebUI dashboard](#webui-dashboard), "Times") and nothing else: no share,
   no bar or dashed empty bar, no ideal-burn marker, no ETA, and no
-  "0% (presumed)" (`percentLabel` in `account-limits-vm.ts`). Its accessible
-  name and hover read "5h limit reset at 14:05; not read since". The row
-  detail keeps "reset 14:05 — not observed since" without a share. The wire
-  does not change: REST and `--json` still serve the window with
-  `used_percent` 0 and `status` `unknown`, so every client orders and
-  answers "available now?" alike. Until AL51 lands, the surfaces show the
-  presumed 0 as described in the surface sections below.
+  "0% (presumed)". Its accessible name and hover read "5h limit reset at
+  14:05; not read since". The row detail keeps "reset 14:05 — not observed
+  since" without a share. The wire does not change: REST and `--json` still
+  serve the window with `used_percent` 0 and `status` `unknown`, so every
+  client orders and answers "available now?" alike.
+
+  _As implemented (AL51)._ The rule is classified at each surface's own
+  clock, so a window that rolls over while a page, a TUI or a watched table
+  is open turns into the reset-only cell with no new reading.
+  `ah_account_limits_hub::dense::bar_of` returns `BarCell::RolledOver` (with
+  the reset time) for such a window (the `Bar::rolled_over` flag is gone), and
+  `dense::rolled_over_cell` and `dense::rolled_over_detail` hold the two
+  phrasings the terminal surfaces print; the WebUI view model's
+  `rolledOverCellLabel` and `rolledOverDescription` hold the same words, and
+  each surface's tests assert them literally. A server that says
+  `rolled_over` without a reset time reads `reset since`, the Data column's
+  freshness word. In the view model a rolled-over `LimitBarModel` has `kind`
+  `reset` (`percent`, `percentLabel`, `expectedPercent` and `eta` `null`,
+  `resetLabel` the cell's text), and the detail's `WindowMeterModel` has
+  `display` `reset` (no share, no counts, no status badge, no meter); the
+  Credentials page's limits summary prints the same `reset at 14:05`. The
+  terminal detail lines drop the previous reading's counts too, since they
+  are a share in other units. `ah credentials status` classifies with
+  `dense::rolled_over` rather than the served word alone, so its 5H, WEEKLY
+  and OTHER cells (and the OTHER column's peak) roll over at the command's
+  clock as the other surfaces do, and its rolled-over clock time is the
+  friendly one (`friendly_local_clock`), not the table's `Oct 21 14:05`.
+  `windowUsedPercentAt`, `windowStatusAt`, `pacing_at`, `depletion_key_at`
+  and the orders are unchanged and still read the presumed 0.
 
 - **fresh**: neither of the above, and
   `now - observed_at <= freshness_budget(row)`.
@@ -4954,8 +4976,8 @@ amp:main                       -     -           -          no limit source  unk
 — no data yet: run a prompt with the account to populate it, or `ah credentials status --refresh`
 ```
 
-`↺` precedes the time until reset. A rolled-over window prints
-`reset 14:05 (not observed since)`. Accounts that are signed out print
+`↺` precedes the time until reset. A rolled-over window prints its reset
+time only, `reset at 14:05` (AL51). Accounts that are signed out print
 `signed out` under AVAILABLE. The account names and values above are
 invented.
 
@@ -5304,8 +5326,8 @@ window, label, confirmed, stale, age, source}`, or `null` when there is no readi
     `bankableSupported` saying whether the provider has the feature at all) is the one the
     AL-WEBUI-DENSE table's "Bankable resets" column renders, by its `label`; it is read from
     the banked-reset row so that a `window_updated` moves it.
-    A rolled-over window shows "reset — not observed since" with a dashed
-    presumed-0 bar.
+    A rolled-over window shows "reset 14:05 — not observed since" with no
+    share and no meter (AL51; it showed a dashed presumed-0 bar before).
   - **Credential expiry**: access, refresh, issued-token and session expiry,
     each with the severity of `expirySeverity` in `credentials-vm.ts`, which
     is reused. The signed-in state, plan tier and last verification. A
@@ -5420,7 +5442,7 @@ semantics), so a change of kind, loading to empty for one, is announced in place
 | `local_fallback`                              | The view line becomes the warning banner (border, background, ⚠ and the words): "Hub hub-a unreachable since 13:02; showing this device's local copy as of 12:58", or the own-device form. Rows the copy lacks are absent; the table stays.                                                                                                                                                          |
 | `local_only`                                  | The view line, quiet: "This device's data only (no hub configured)".                                                                                                                                                                                                                                                                                                                                  |
 | `local`, and no `view` (a daemon before AL40) | The view line is a banner: the copy asked for, or "Showing this device's local copy; this daemon does not report a hub view"; without a `view` the AL16 sync line stays under it.                                                                                                                                                                                                                     |
-| Fresh, stale, rolled over                     | The Data cell: the freshness word and dot (stale amber, held red, "reset since" grey) with the age and source. A rolled-over window shows the presumed 0 %, its dashed bar and "not observed since" in the detail until AL51 (☐): Open Question 23 is decided (Option B), and its cell becomes "reset at 14:05" with no bar.                                                                          |
+| Fresh, stale, rolled over                     | The Data cell: the freshness word and dot (stale amber, held red, "reset since" grey) with the age and source. A rolled-over window's 5h or Weekly cell is its reset time, "reset at 14:05", with no bar, marker, share or ETA, and its detail "reset 14:05 — not observed since" with no share (AL51, Open Question 23 Option B).                                                                    |
 | No reading yet                                | The same row: each bar cell a dash named "No 5h limit window reported" / "No weekly limit window reported" (hover and assistive text), the reset cell a dash named "No reset time reported", the Resets dash of its kind, the Data cell "no data"; the detail says "No limit observed yet".                                                                                                           |
 | An empty list                                 | The table body's `empty` placeholder: "No accounts yet", with the hint to add an account on the Credentials page. The headers, toolbar and view line stay.                                                                                                                                                                                                                                            |
 | Every account filtered out                    | The `filtered` placeholder, "No account matches these filters.", in the one flat table (also in the "By provider" order, which has no group to draw).                                                                                                                                                                                                                                                 |
@@ -5744,7 +5766,9 @@ and added what follows (see [As implemented (AL43)](#as-implemented-al43)).
   a word after it (`under`, `over`, `full`), always, not only when the
   colors are unavailable; the ETA to the limit (AL44) is under the bar. Like
   the WebUI since AL44, no percentage is printed in a row; the row detail
-  has them. Color always comes with a word or a glyph.
+  has them. Color always comes with a word or a glyph. A rolled-over window
+  (AL51) draws `reset at 14:05` in place of the bar, with no marker, word or
+  ETA, and its detail line `reset 14:05 — not observed since`.
 - **Narrow terminals.** The columns drop in the WebUI's collapse order,
   least important first (the Data column's source, then the Data column,
   then the provider and plan), and the bars, reset times and the bankable
@@ -6525,9 +6549,10 @@ the collectors follow:
     `seven_day`; an empty `limits[]` is "no subscription windows" and an unknown `kind` is
     skipped ([Provider sources](#provider-sources)). **U** until its live capture.
 12. **A rolled-over window shows its reset time only (AL51, Open Question 23 Option B,
-    operator 2026-11-04).** "reset at 14:05" with no share and no bar on the WebUI, the TUI and
-    `ah credentials status`; the availability and the orders unchanged
-    ([Staleness and presumed resets](#staleness-and-presumed-resets)).
+    operator 2026-11-04).** Implemented: "reset at 14:05" with no share and no bar on the
+    WebUI, the TUI, `ah account-limits` and `ah credentials status`; the availability and the
+    orders unchanged ([Staleness and presumed resets](#staleness-and-presumed-resets)). The
+    live check remains.
 13. **Account selection reads an absent 5-hour limit (AL52, AL48-SEL, operator 2026-11-04).**
     The AL48 selection note, implemented in this campaign as rule AL48-SEL of
     [Credentials-Management.md](Credentials-Management.md#al48-sel-account-selection-reads-an-absent-5-hour-limit-account-limits-al52),

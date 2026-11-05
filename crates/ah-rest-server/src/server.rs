@@ -1775,6 +1775,23 @@ impl Server {
                 "/sessions/:id/conversation",
                 get(handlers::sessions::export_conversation),
             )
+            // The LLM traffic visualizer (specs/LLM-Traffic-Visualizer.md).
+            .route(
+                "/sessions/:id/llm-traffic",
+                get(handlers::session_llm_traffic::get_llm_traffic),
+            )
+            .route(
+                "/sessions/:id/llm-traffic/exchanges/:exchange_id",
+                get(handlers::session_llm_traffic::get_llm_traffic_exchange),
+            )
+            .route(
+                "/sessions/:id/llm-traffic/stream",
+                get(handlers::session_llm_traffic::stream_llm_traffic),
+            )
+            .route(
+                "/sessions/:id/llm-traffic/export",
+                get(handlers::session_llm_traffic::export_llm_traffic),
+            )
             // Fleet-Session-Archive FSA5 — search the session index of the
             // caller's tenant, and excerpt one session around a match.
             .route(
