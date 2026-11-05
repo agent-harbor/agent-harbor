@@ -26,6 +26,7 @@ pub mod ask_engine;
 pub mod attach_chrome;
 pub mod attach_screen;
 pub mod auto_answer;
+pub mod auto_answer_timing;
 pub mod autocomplete;
 pub mod branch;
 pub mod branch_context;
@@ -74,6 +75,7 @@ pub mod health;
 pub mod history_cmd;
 pub mod implement;
 pub mod inbox_cmd;
+pub mod layered_setting;
 /// The leak GC: periodic daemon pass and the read-only view `ah health` shows.
 pub mod leak_sweeper;
 /// The serving half shared by the capability endpoints handed into sandboxes.
@@ -169,6 +171,7 @@ pub mod transport;
 pub mod tui;
 #[cfg(test)]
 pub(crate) mod unit_test_log;
+pub mod upgrade_cmd;
 pub mod use_cmd;
 pub mod vm;
 pub mod voice;
@@ -487,6 +490,9 @@ pub enum Commands {
     Browser(browser::BrowserArgs),
     /// Unified daemon lifecycle commands (`autostart`, `remote-tasks`, `status`).
     Daemon(daemon::DaemonArgs),
+    /// Which Agent Harbor build the daemon and each session's runner run,
+    /// against the installed version (`ah upgrade status`).
+    Upgrade(upgrade_cmd::UpgradeArgs),
     /// Start the Agent Harbor WebUI server
     Webui(webui::WebuiArgs),
     /// Inspect the daemon's audit logs (`ah audit data-sources`)
@@ -979,6 +985,7 @@ impl Cli {
             Some(Commands::BrowserProfiles(_)) => {}
             Some(Commands::Browser(_)) => {}
             Some(Commands::Daemon(_)) => {}
+            Some(Commands::Upgrade(_)) => {}
             Some(Commands::Webui(_)) => {}
             Some(Commands::Audit(_)) => {}
             Some(Commands::BreakageReports(_)) => {}

@@ -459,6 +459,31 @@ ready, so a page is never replaced while being read (the [Stability](#stability)
 rule). Keyboard: `]` for Next and `[` for Prev when no text field has focus. The TUI
 dashboard gets the same two actions.
 
+**Instant Next** (☐ [TDP-AREQ1](WebUI-Task-Details-Page.md#tdp-areq1-next-is-a-visibility-swap),
+stated by the operator on 2026-11-05: "The UI should perform some pre-loading
+and off-screen rendering, so when I click the Next button, this is an immediate
+change (just something in the DOM gets hidden and another thing gets
+unhidden)."; this section approved by the operator on 2026-11-05). The
+task-details page owns the warm pages (its `WarmItemCache`);
+the inbox owns which items they are:
+
+- The navigator answers, without moving, which item **Next** and **Prev** would
+  open now (`peek()`): Next's is the selector's top item excluding the one on
+  screen, Prev's the previous visited item. The cache warms exactly those and
+  re-warms when the answer changes; the inbox never orders the cache, and the
+  cache never orders the inbox.
+- **Next** and **Prev** do not load a page. They move the navigator, and the
+  page shows the entry the cache already holds for that session; the address
+  bar follows with `history.pushState`, so reload and the browser's Back still
+  open the same item. When the cache holds no entry for it (the order changed
+  in the same instant, or the item is a feedback request screen), the page
+  opens it as any link would.
+- Preloading changes when an item shows, never which item: `peek()` is what
+  Next would open under [Order](#order) and [Stability](#stability) (priority,
+  boosts, the top of the recomputed order excluding the item on screen, so an
+  item already visited is offered again when it is on top). The operator
+  confirmed on 2026-11-05 that Next follows this spec and no separate rule.
+
 **Auto-switch** (☐ FES-AREQ7, stated by the developer on 2026-11-04; off by
 default, a per-surface option). As soon as the item on screen leaves its
 waiting state because of the operator's own action (an instruction sent, a
@@ -595,7 +620,11 @@ the current autonomy bias:
   which `ConsentBoundary` always allows: steer the agent toward work that does not
   depend on the open question. That keeps the cache warm without deciding anything
   for the user. If there is no such work, the Manager does nothing and the cache
-  expires.
+  expires. A session held on its question (a blocking `request_permission` or
+  question RPC the agent is waiting on) has no such work: any message delivered
+  to it is taken as the reply, so a steer would answer the question. Such a
+  session receives nothing at the deadline evaluation unless the category is
+  permitted.
 
 The **fire margin** covers the Manager's own decision time and the request's
 latency: the larger of 60 seconds and 10% of the lifetime, plus the observed 90th

@@ -1085,6 +1085,12 @@ export interface InboxItem {
     host?: string;
     agent: string;
     status: SessionStatus;
+    /**
+     * How clients name the session, filled by the server: the title (with
+     * the host), else the agent, host and short id. Absent from an older
+     * server; see `inboxSessionLabel`.
+     */
+    label?: string;
   };
   priority: SessionPriority;
   effectivePriority: SessionPriority;
