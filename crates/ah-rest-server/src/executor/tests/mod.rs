@@ -14680,3 +14680,44 @@ async fn the_executor_start_finishes_the_workspace_releases_a_restart_interrupte
     );
     Ok(())
 }
+
+/// The per-user daemon does not idle out while a session its REST executor
+/// launched still runs (Auto-Daemonization.md §_Activity and idle shutdown_).
+/// An owner that has finished, or panicked, stays registered until something
+/// claims it, so it must not be counted as running; otherwise one crashed
+/// session would keep the daemon up for ever.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn running_session_count_skips_finished_and_panicked_owners() -> anyhow::Result<()> {
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(db, store, None);
+
+    let (release, released) = oneshot::channel::<()>();
+    let running = agent_task_fixture(async move {
+        let _ = released.await;
+        AgentProcessOutcome::failure(None, "fixture released")
+    });
+    let finished = agent_task_fixture(async { AgentProcessOutcome::failure(None, "exited") });
+    let panicked = AgentProcessHandle::spawn_test_owner(|_| async {
+        panic!("fixture owner lost before retirement proof")
+    });
+    {
+        let mut tasks = executor.running_tasks.write().await;
+        tasks.insert("running".to_string(), running.clone());
+        tasks.insert("finished".to_string(), finished.clone());
+        tasks.insert("panicked".to_string(), panicked.clone());
+    }
+    assert!(finished.clone().await.is_ok());
+    assert!(panicked.clone().await.is_err());
+    assert_eq!(
+        executor.running_session_count().await,
+        1,
+        "only the owner whose process still runs counts"
+    );
+
+    let _ = release.send(());
+    assert!(running.clone().await.is_ok());
+    assert_eq!(executor.running_session_count().await, 0);
+    Ok(())
+}

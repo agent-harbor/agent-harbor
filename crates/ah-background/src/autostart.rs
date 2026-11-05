@@ -218,4 +218,32 @@ mod home_resolution_tests {
 
         std::env::remove_var(ah_core::AH_TEST_HOME_ENV);
     }
+
+    /// Under the test hook, an inherited `XDG_CONFIG_HOME` is ignored too: it
+    /// is the developer's, and honouring it put a test's unit into the
+    /// developer's own `~/.config/systemd/user`. The unit directory follows the
+    /// redirected home, and no system-wide unit directory is consulted.
+    #[test]
+    fn from_env_under_the_test_home_ignores_an_inherited_xdg_config_home() {
+        let isolated = tempfile::TempDir::new().expect("create isolated home");
+        let developer_config = tempfile::TempDir::new().expect("create decoy config home");
+
+        std::env::set_var(ah_core::AH_TEST_HOME_ENV, isolated.path());
+        std::env::set_var("XDG_CONFIG_HOME", developer_config.path());
+
+        let paths = AutostartPaths::from_env().expect("the override must resolve");
+        std::env::remove_var(ah_core::AH_TEST_HOME_ENV);
+        std::env::remove_var("XDG_CONFIG_HOME");
+
+        assert_eq!(paths.xdg_config_home, None);
+        assert_eq!(
+            paths.linux_user_unit_dir(),
+            isolated.path().join(".config").join("systemd").join("user"),
+            "the unit directory follows the test home, not the inherited XDG_CONFIG_HOME"
+        );
+        assert!(
+            paths.linux_system_unit_dirs.is_empty(),
+            "a test never reads the host's system-wide unit directories"
+        );
+    }
 }

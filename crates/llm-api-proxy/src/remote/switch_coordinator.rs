@@ -56,8 +56,10 @@
 //!
 //! The coordinator also keeps the switching counters of the admin surface
 //! (`specs/Remote-LLM-Proxy.md` § Switching counters): every switch runtime
-//! switching makes ([`SwitchCoordinator::record_switch`], by [`SwitchReason`])
-//! and every answer and verdict of its own ([`ShimOutcome`]), keyed by the
+//! switching makes ([`SwitchCoordinator::record_switch`], by [`SwitchReason`]),
+//! every provider `429` passed on to the agent instead
+//! ([`SwitchCoordinator::record_passed_on`], by [`PassOnCause`]) and every
+//! answer and verdict of its own ([`ShimOutcome`]), keyed by the
 //! session's agent and closed enums only, so their label sets are bounded and
 //! carry no account, session or device.
 
@@ -182,6 +184,42 @@ impl SwitchReason {
     }
 }
 
+/// Why runtime switching passed a provider `429` on to the agent instead of
+/// holding or switching (decision Q114): the `cause` of the passed-on
+/// counter (`specs/Remote-LLM-Proxy.md` § Switching counters). A closed set,
+/// so a metric labelled by it has a bounded number of series.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum PassOnCause {
+    /// A limit of an unnamed session, with no hold the agent's hold limit
+    /// can serve and no permitted account left untried and unlimited.
+    NoPermittedAlternate,
+    /// A limit of a named session, which never switches (decision Q37), with
+    /// no hold the agent's hold limit can serve.
+    Named,
+    /// The request reached its safety bound of upstream attempts (decision
+    /// Q94).
+    ReplayBound,
+    /// The `429` answered a request detoured after a `401` (decision Q95),
+    /// which is detoured at most once.
+    Detour,
+    /// The `429` was not classified as a limit (an overload, or neither a
+    /// rejected window nor a usage-limit body): passed on untouched.
+    NotClassified,
+}
+
+impl PassOnCause {
+    /// The metric label's and the status document's spelling.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::NoPermittedAlternate => "no_permitted_alternate",
+            Self::Named => "named",
+            Self::ReplayBound => "replay_bound",
+            Self::Detour => "detour",
+            Self::NotClassified => "not_classified",
+        }
+    }
+}
+
 /// What the coordinator did with a switch, or saw after it: the `outcome`
 /// (and, for a substitution, the `reason`) of the shim outcome counter
 /// (`specs/Remote-LLM-Proxy.md` § Switching counters).
@@ -238,6 +276,7 @@ impl ShimOutcome {
 struct SwitchCounters {
     switches: std::collections::BTreeMap<(&'static str, SwitchReason), u64>,
     outcomes: std::collections::BTreeMap<(&'static str, ShimOutcome), u64>,
+    passed_on: std::collections::BTreeMap<(&'static str, PassOnCause), u64>,
 }
 
 /// A snapshot of the switching counters, sorted by agent then key; only the
@@ -248,6 +287,8 @@ pub(crate) struct SwitchCounts {
     pub(crate) switches: Vec<(&'static str, SwitchReason, u64)>,
     /// `(session agent, outcome) -> count`.
     pub(crate) outcomes: Vec<(&'static str, ShimOutcome, u64)>,
+    /// `(session agent, cause) -> 429s passed on to the agent`.
+    pub(crate) passed_on: Vec<(&'static str, PassOnCause, u64)>,
 }
 
 /// Whether the agent adopted an ordered switch.
@@ -354,6 +395,12 @@ impl SwitchCoordinator {
         *lock(&self.counters).switches.entry((agent.cli_arg(), reason)).or_default() += 1;
     }
 
+    /// Count one provider `429` passed on to a session of `agent` for
+    /// `cause` (decision Q114).
+    pub(crate) fn record_passed_on(&self, agent: AgentSoftware, cause: PassOnCause) {
+        *lock(&self.counters).passed_on.entry((agent.cli_arg(), cause)).or_default() += 1;
+    }
+
     /// Count one shim outcome of a session of `agent`.
     fn record_outcome(&self, agent: AgentSoftware, outcome: ShimOutcome) {
         *lock(&self.counters).outcomes.entry((agent.cli_arg(), outcome)).or_default() += 1;
@@ -379,6 +426,11 @@ impl SwitchCoordinator {
                 .outcomes
                 .iter()
                 .map(|(&(agent, outcome), &count)| (agent, outcome, count))
+                .collect(),
+            passed_on: counters
+                .passed_on
+                .iter()
+                .map(|(&(agent, cause), &count)| (agent, cause, count))
                 .collect(),
         }
     }
@@ -946,6 +998,44 @@ mod tests {
                 "known_limited",
                 "account_unhealthy",
                 "auth_failure"
+            ]
+        );
+    }
+
+    /// Decision Q114: every `429` passed on to the agent is counted by the
+    /// session's agent and a closed cause, sorted like the switches.
+    #[test]
+    fn limits_passed_on_are_counted_per_agent_and_cause() {
+        let coordinator = SwitchCoordinator::default();
+        coordinator.record_passed_on(AgentSoftware::Claude, PassOnCause::NoPermittedAlternate);
+        coordinator.record_passed_on(AgentSoftware::Claude, PassOnCause::NoPermittedAlternate);
+        coordinator.record_passed_on(AgentSoftware::Claude, PassOnCause::Named);
+        coordinator.record_passed_on(AgentSoftware::Codex, PassOnCause::NotClassified);
+        let counts = coordinator.counts();
+        assert_eq!(
+            counts.passed_on,
+            vec![
+                ("claude", PassOnCause::NoPermittedAlternate, 2),
+                ("claude", PassOnCause::Named, 1),
+                ("codex", PassOnCause::NotClassified, 1),
+            ]
+        );
+        assert!(counts.switches.is_empty() && counts.outcomes.is_empty());
+        assert_eq!(
+            [
+                PassOnCause::NoPermittedAlternate,
+                PassOnCause::Named,
+                PassOnCause::ReplayBound,
+                PassOnCause::Detour,
+                PassOnCause::NotClassified,
+            ]
+            .map(PassOnCause::as_str),
+            [
+                "no_permitted_alternate",
+                "named",
+                "replay_bound",
+                "detour",
+                "not_classified"
             ]
         );
     }

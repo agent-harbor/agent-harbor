@@ -1980,6 +1980,12 @@ impl RestClient {
         self.get(&url).await
     }
 
+    /// The items waiting for the operator, in the server's next-item
+    /// selector order (`GET /api/v1/inbox`).
+    pub async fn get_inbox(&self) -> RestClientResult<ah_rest_api_contract::InboxResponse> {
+        self.get("/api/v1/inbox").await
+    }
+
     /// Change a session's priority (`PATCH /api/v1/sessions/{id}`).
     ///
     /// The server records a `priority_changed` timeline event when the level
@@ -2737,6 +2743,15 @@ impl RestClient {
         workspace_id: &str,
     ) -> RestClientResult<ah_rest_api_contract::WorkspaceConfiguration> {
         self.get(&format!("/api/v1/workspaces/{workspace_id}/configuration")).await
+    }
+
+    /// Read the Org-Chart & Heartbeat projection of workspace `workspace_id`
+    /// (`GET /api/v1/workspaces/{id}/org-chart`).
+    pub async fn get_workspace_org_chart(
+        &self,
+        workspace_id: &str,
+    ) -> RestClientResult<ah_rest_api_contract::org::WorkspaceOrgChartResponse> {
+        self.get(&format!("/api/v1/workspaces/{workspace_id}/org-chart")).await
     }
 
     /// Preview a launch's execution contract

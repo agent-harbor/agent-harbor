@@ -5,20 +5,23 @@
 import { RouteSectionProps } from '@solidjs/router';
 
 import { Navbar } from '../components/layout/Navbar';
-import { AgentQuestionInbox } from '../components/common/AgentQuestionInbox';
+import { InboxNavigation } from '../components/common/InboxNavigation';
 import { Footer } from '../components/layout/Footer';
 import { HostedAuthGate } from '../components/platform/HostedAuthGate';
+import { InboxProvider } from '../contexts/InboxContext';
 
 export default function AppLayout(props: RouteSectionProps) {
   return (
     <HostedAuthGate>
-      <div class="flex h-screen flex-col bg-surface-page">
-        <Navbar inputRequired={<AgentQuestionInbox />} />
-        <main id="main" class="flex-1 overflow-hidden">
-          {props.children}
-        </main>
-        <Footer />
-      </div>
+      <InboxProvider>
+        <div class="flex h-screen flex-col bg-surface-page">
+          <Navbar inputRequired={<InboxNavigation />} />
+          <main id="main" class="flex-1 overflow-hidden">
+            {props.children}
+          </main>
+          <Footer />
+        </div>
+      </InboxProvider>
     </HostedAuthGate>
   );
 }

@@ -5082,6 +5082,12 @@ Local files are paths in this repository at `57e007a8561` unless marked; web pag
 > below and the conditions agreed with the credential-acquisition campaign. The text of this
 > subsection is unchanged; AL48-SEL is what AL52 builds, and its open choices are in its own
 > decision table.
+>
+> **Update (AL52, 2026-11-05):** points 1, 2, 4 (the `ah accounts rotate` picker; the `auto`
+> launch path reads the same `score_account`) and 5 are implemented as AL48-SEL; point 3 (the
+> multi-slot preference and the cap) waits for rows 2 and 3 of the AL48-SEL decision table, and
+> point 6 (pacing) is not adopted by selection. See
+> [As implemented (AL52)](#al48-sel-as-implemented-al52).
 
 **The fact.** Source: the Anthropic @claudeai announcement of 2026-10-30 and secondary reports,
 relayed by the operator on 2026-11-03. It has not been verified live.
@@ -5137,7 +5143,12 @@ stored rows, or read the served object
 
 ### AL48-SEL: account selection reads an absent 5-hour limit (account-limits AL52)
 
-> **Status:** ☐ Planned: milestone AL52 of the account-limits campaign
+> **Status:** ⚠ Implemented except the proposed rows (AL52, 2026-11-05): clauses 1 to 5 are in
+> code for `score_account`, the held-limit rule and `ah accounts rotate`; rows 2 and 3 of the
+> decision table await the operator and keep today's behaviour; the clause-4 admission bullet
+> and the entitlement leg of clause 3 wait for code that does not exist yet (see
+> [As implemented (AL52)](#al48-sel-as-implemented-al52)). Milestone AL52 of the account-limits
+> campaign
 > ([2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org](../milestones/2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org)),
 > decided by the operator on 2026-11-04. The rule below is the decision; the
 > [decision table](#al48-sel-decisions) holds what is still proposed. This subsection is
@@ -5197,6 +5208,47 @@ row 2 or row 3 is approved, AL52 keeps today's behaviour for it.
 Tests: AL52's verification (`test_al52_*` in `crates/ah-credentials`), among them
 `test_al52_an_absent_state_never_readmits_an_excluded_account` for clause 3 and
 `test_al52_unknown_reads_exactly_as_before_al48` for row 1.
+
+<a id="al48-sel-as-implemented-al52"></a>
+
+**As implemented (AL52, 2026-11-05).**
+
+- **Input (clause 1).** `AccountLimits.five_hour_limit` (`FiveHourLimitState`, default `unknown`)
+  in `crates/ah-credentials/src/account_limits/snapshot.rs`, from
+  `LimitSnapshotSource::five_hour_limit`. `StoreLimitSnapshots` derives it with
+  `ah_account_limits::five_hour_limit_state` over the account's latest `five_hour_limit/api` and
+  `five_hour_limit/page` marker rows and its account-wide `rolling_5h` row (with that row's source,
+  so a header reading flips an `absent` back only when it is `limited`), the derivation the REST
+  server's account view applies. `InMemoryLimitSnapshots::with_five_hour_limit` seeds it; the
+  trait's default is `unknown`. `AccountLimits` also carries `limit_reached_beyond_five_hour`, the
+  latest held window with the account-wide `rolling_5h` row left out
+  (`LimitSnapshotSource::exhausted_window_beyond_five_hour`).
+- **Order and never re-admits (clauses 2 and 3).** `score_account` reads the 5-hour state only
+  after its hard exclusions (registry status, the per-account cap, back-off, an expired
+  credential), and `select_assignments_biased` applies the held-limit rule to what it scored. A
+  reset-backed depleted account stays held by its weekly window until a fresh reading shows the
+  window restored. Rule 0 (`MAS-AREQ6`) and the banked-reset candidate rule have no code in
+  `crates/ah-credentials`; when they are built they run before this point, and their leg of
+  `test_al52_an_absent_state_never_readmits_an_excluded_account` is added then.
+- **Absent (clause 4).** `five_hour_risk_score` is 0 for an `absent` account, including the load
+  term of "no telemetry"; `AccountLimits::five_hour_window` returns no row for it;
+  `AccountLimits::limited_until` reads `limit_reached_beyond_five_hour`, so the superseded row holds
+  nothing and a held weekly window still does. `weekly_pressure` and `new_window_bonus` are
+  unchanged. The proxy's reset fallback (`exhausted_window`) and `AccountLimits::usage_window` (the
+  cost report, the highest-limit strategy, `ah credentials verify --json`) are not selection
+  stages and are unchanged. The five-hour admission stage has no code, so no admission code
+  changed.
+- **`ah accounts rotate` (clause 4).** `pick_claude_account` reports `PickReadings::of` (the
+  5-hour share through `five_hour_window`, and the state), and applies the same held-limit rule as
+  `select_assignments`: while any scored candidate is free, a held one is listed under `excluded`;
+  when every one is held, the one whose limit lifts first ranks first. The text prints
+  `no 5h cap` for an absent account (`selected '<name>' (no 5h cap, weekly 10% used)`, and in the
+  runners-up); `--json` prints `fiveHour: null` and `fiveHourLimit: "absent"`, and
+  `fiveHourLimit` (`present` / `unknown`) for every other account.
+- **Present and unknown (clause 5, row 1).** Unchanged: a property test over 256 cases compares
+  the scores, held-until times and assignments with the state left at its default.
+- **Rows 2 and 3.** Not approved; not built. No multi-slot preference, and the per-account cap
+  stays `PolicyWeights::max_concurrent_per_account` (2) for every account.
 
 ## Repository-Scoped Provider and Account Routing & Restrictions ✓
 

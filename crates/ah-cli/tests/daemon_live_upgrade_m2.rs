@@ -829,3 +829,166 @@ fn a_daemon_whose_exit_handler_hangs_still_exits() -> Result<()> {
     env.passed();
     Ok(())
 }
+
+/// Daemon A runs; its PID file and instance-lock file are removed and daemon
+/// B starts on the same coordinates, taking a lock of its own on the new lock
+/// file and the same socket paths. That is how primaries ended up running for
+/// hours beside their successor on nixos-ci-bare-001
+/// (issue `2026-11-04-replaced-primary-daemons-keep-running-for-hours`).
+/// Returns A, B's PID-file record, and B.
+fn displace_a_daemon(env: &Env, a_env: &[(&str, &str)]) -> Result<(Owned, DaemonPidFile, Owned)> {
+    // Longer than B's start, so B has taken the coordinates over (and bound
+    // the sockets) before A first looks: A's exit must then leave them alone.
+    let mut cmd = env.command(&env.ah_bin);
+    cmd.env("AH_DAEMON_DISPLACEMENT_CHECK_SECS", "8");
+    for (key, value) in a_env {
+        cmd.env(key, value);
+    }
+    let a = spawn_daemon_with(env, cmd)?;
+    let a_record = wait_for_pid_file(env, Duration::from_secs(60))?;
+    std::fs::remove_file(ah_server::pidfile::instance_lock_path(&env.pid_file))?;
+    std::fs::remove_file(&env.pid_file)?;
+    let b = spawn_daemon(env, &env.ah_bin)?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let b_record = loop {
+        if let Ok(Some(record)) = read_pid_file_opt(&env.pid_file) {
+            if record.pid != a_record.pid && pid_running(record.pid) {
+                break record;
+            }
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "the second daemon did not publish the PID file; {}",
+                env.hint()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    Ok((a, b_record, b))
+}
+
+/// Waits up to `timeout` for the test's own child `daemon` to exit.
+fn exited_within(daemon: &mut Owned, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if matches!(daemon.0.try_wait(), Ok(Some(_))) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+/// A displaced daemon with no children leaves within seconds, and leaves its
+/// successor's PID file and sockets alone.
+#[test]
+fn a_displaced_daemon_without_children_exits() -> Result<()> {
+    let env = Env::new()?;
+    let (mut a, b_record, _b) = displace_a_daemon(&env, &[])?;
+    assert!(
+        exited_within(&mut a, Duration::from_secs(30)),
+        "the displaced daemon is still running; {}",
+        env.hint()
+    );
+    let after = read_pid_file_opt(&env.pid_file)?.context("the successor's PID file is gone")?;
+    assert_eq!(
+        after.pid,
+        b_record.pid,
+        "the PID file no longer names the successor; {}",
+        env.hint()
+    );
+    assert!(
+        pid_running(b_record.pid),
+        "the successor died; {}",
+        env.hint()
+    );
+    assert!(
+        std::os::unix::net::UnixStream::connect(&env.control_sock).is_ok(),
+        "the successor's control socket is gone; {}",
+        env.hint()
+    );
+    env.passed();
+    Ok(())
+}
+
+/// A displaced daemon that still has a child keeps running while the child
+/// lives (a session it serves is not cut off), then leaves.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_displaced_daemon_waits_for_its_children() -> Result<()> {
+    let env = Env::new()?;
+    let (mut a, b_record, _b) = displace_a_daemon(&env, &[("AH_DAEMON_TEST_CHILD_SECS", "40")])?;
+    assert!(
+        !exited_within(&mut a, Duration::from_secs(4)),
+        "the displaced daemon left while its child was still running; {}",
+        env.hint()
+    );
+    assert!(
+        exited_within(&mut a, Duration::from_secs(75)),
+        "the displaced daemon did not leave after its child ended; {}",
+        env.hint()
+    );
+    assert!(
+        pid_running(b_record.pid),
+        "the successor died; {}",
+        env.hint()
+    );
+    env.passed();
+    Ok(())
+}
+
+/// A daemon whose instance-lock file is only removed, with no daemon taking
+/// its place, was not displaced: it stays, and takes the lock again.
+#[test]
+fn a_daemon_whose_lock_file_is_only_removed_stays() -> Result<()> {
+    let env = Env::new()?;
+    let mut cmd = env.command(&env.ah_bin);
+    cmd.env("AH_DAEMON_DISPLACEMENT_CHECK_SECS", "1");
+    let mut daemon = spawn_daemon_with(&env, cmd)?;
+    let record = wait_for_pid_file(&env, Duration::from_secs(60))?;
+    std::fs::remove_file(ah_server::pidfile::instance_lock_path(&env.pid_file))?;
+    assert!(
+        !exited_within(&mut daemon, Duration::from_secs(6)),
+        "the only daemon left because its lock file was removed; {}",
+        env.hint()
+    );
+    assert!(
+        ah_server::pidfile::daemon_instance_running(&env.pid_file),
+        "the daemon did not take its instance lock again; {}",
+        env.hint()
+    );
+    assert_eq!(
+        read_pid_file_opt(&env.pid_file)?.map(|pf| pf.pid),
+        Some(record.pid)
+    );
+    env.passed();
+    Ok(())
+}
+
+/// A daemon whose PID file another writer points at a different live process
+/// (a build that takes no instance lock) leaves.
+#[test]
+fn a_daemon_whose_pid_file_names_another_live_process_leaves() -> Result<()> {
+    let env = Env::new()?;
+    let mut cmd = env.command(&env.ah_bin);
+    cmd.env("AH_DAEMON_DISPLACEMENT_CHECK_SECS", "1");
+    let mut daemon = spawn_daemon_with(&env, cmd)?;
+    let record = wait_for_pid_file(&env, Duration::from_secs(60))?;
+    let other = Owned(Command::new("sleep").arg("120").spawn()?);
+    let mut rewritten = serde_json::to_value(&record)?;
+    rewritten["pid"] = other.0.id().into();
+    std::fs::write(&env.pid_file, serde_json::to_vec(&rewritten)?)?;
+    assert!(
+        exited_within(&mut daemon, Duration::from_secs(30)),
+        "the daemon kept running while its PID file named another process; {}",
+        env.hint()
+    );
+    assert_eq!(
+        read_pid_file_opt(&env.pid_file)?.map(|pf| pf.pid),
+        Some(other.0.id()),
+        "the leaving daemon removed a PID file it no longer owned; {}",
+        env.hint()
+    );
+    env.passed();
+    Ok(())
+}

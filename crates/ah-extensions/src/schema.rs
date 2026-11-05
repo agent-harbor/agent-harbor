@@ -1686,6 +1686,29 @@ impl ExtraManifest {
         }
     }
 
+    /// The manifest data the Org-Chart projection needs and the workspace file
+    /// does not carry: the template's title and each role's title and
+    /// department tag (`[[org.roles]]` has no `department` field,
+    /// `Workspace-Templates.md` "Materialization Details"). `None` when this
+    /// Extension declares no `[workspace_template]`. Option interpolation is
+    /// irrelevant to these fields, so no option values are resolved.
+    pub fn org_chart_template_info(&self) -> Option<ah_org_context::org_chart::TemplateInfo> {
+        let template = self.workspace_template.as_ref()?;
+        Some(ah_org_context::org_chart::TemplateInfo {
+            name: self.name.clone(),
+            title: self.title.clone(),
+            roles: template
+                .roles
+                .iter()
+                .map(|role| ah_org_context::org_chart::TemplateRoleInfo {
+                    id: role.id.clone(),
+                    title: role.title.clone(),
+                    department: role.department.clone(),
+                })
+                .collect(),
+        })
+    }
+
     /// The `[workspace_template]` with every `${options.<key>}` resolved
     /// against `overrides` (validated against the option schema) and the
     /// declared defaults. Interpolates practice option values, role spend caps

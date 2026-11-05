@@ -124,7 +124,7 @@ wait-out, which today read the merged snapshot.
 | Hub named by several addresses                          | ⚠     | AL49 implemented (the manager's promise to Self-Hosted-Fleet §3.10's author, 2026-11-03): the hub-view reader, the daemon's relay, the CLI and the TUI read a hub whose `[servers.<name>]` entry carries `fallback_urls` through the `ah-config-types` resolver (`ah_account_limits_hub::HubAddresses`, `RestHubTransport`), under each read's `hub-timeout`; the AL16 sync worker pushes and pulls the same way; `RestClient::get_response_via` and `send_with_headers_via` confine every request to the entry's validated origins; `view.reason` gains `all_addresses_unreachable` and `all_addresses_timeout` (§ As implemented (AL49)). The `just` recipe legs and the live check have not run.                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | Usage JSON with only `limits[]`                         | ⚠     | AL50 (operator 2026-11-04) implemented: the Anthropic body variant `v2` and the page variant `claude_json_v2` read a body with neither `five_hour` nor `seven_day` through `limits[]`; an empty `limits[]` is "no subscription windows" (run `ok`, no row, the CLI says so), an unknown `kind` is skipped, and `anthropic_five_hour_verdict` reads absent only from the weekly window `seven_day` yielded. The breakage registry lists the two variant ids (appended with AL50). **U** until its live capture.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | A rolled-over window shows its reset time only          | ⚠     | AL51 (Open Question 23, Option B, operator 2026-11-04) implemented: "reset at HH:MM" with no share and no bar on the WebUI, the TUI, `ah account-limits` and `ah credentials status` (`dense::BarCell::RolledOver`, the view model's `kind: 'reset'` bar); the availability and the orders keep the presumed 0. Its tests, the browser e2e test included, pass; the live check has not run                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| Selection reads an absent 5-hour limit (AL48-SEL)       | ☐      | AL52 (operator 2026-11-04), planned: rule AL48-SEL in `ah-credentials` selection and `ah accounts rotate`; its decision table awaits the operator.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| Selection reads an absent 5-hour limit (AL48-SEL)       | ⚠     | AL52 (operator 2026-11-04), implemented 2026-11-05: rule AL48-SEL in `ah-credentials` selection (`score_account`, `five_hour_risk`, the held-limit rule) and `ah accounts rotate` (`no 5h cap`); rows 2 and 3 of its decision table await the operator and are not built, and the entitlement leg waits for rule 0's code.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 
 ## Goals `[status:proposed]`
 
@@ -230,7 +230,7 @@ Their fixtures change, because they set `telemetry.rate_limits` directly
 **Exception (operator, 2026-11-04): AL48-SEL.** The operator decided that
 this campaign implements the AL48 selection note as milestone AL52: rule
 AL48-SEL of [Credentials-Management.md § AL48-SEL](Credentials-Management.md#al48-sel-account-selection-reads-an-absent-5-hour-limit-account-limits-al52)
-(planned). It changes what selection reads for an account whose 5-hour
+(implemented by AL52, 2026-11-05, except the proposed rows of its decision table). It changes what selection reads for an account whose 5-hour
 limit is `absent`, and nothing else; the rest of this non-goal stands.
 
 Reading a window's unused share from its `used_percent` when it reports no
@@ -1572,6 +1572,16 @@ independent of and ahead of the pending OD-5 and OD-10; the entitlement stage an
 banked-reset supply rules first, so an `absent` state never re-admits an account they exclude;
 and its open choices in a decision table of its own, proposed for the operator. The rest of the
 paragraph below describes the state before AL52.
+
+⚠ **As implemented (AL52, 2026-11-05).** For an account whose 5-hour state is `absent`,
+`score_account` gives `five_hour_risk` 0 and the held-limit rule leaves the superseded `rolling_5h`
+row out, after the hard exclusions; `present` and `unknown` read as before. `ah accounts rotate`
+ranks it on its weekly terms and prints `no 5h cap` (`--json`: `fiveHour` null, `fiveHourLimit`
+`absent`). The selection input is derived from the stored markers by `five_hour_limit_state`, as
+this spec serves it. The multi-slot preference and a different cap (rows 2 and 3 of the AL48-SEL
+decision table) are not built, the five-hour admission stage still has no code, and pacing is not
+adopted by selection. Details:
+[Credentials-Management.md § AL48-SEL, As implemented](Credentials-Management.md#al48-sel-as-implemented-al52).
 
 That policy belongs to the credential-acquisition and account-selection campaign. The proposed
 text is appended to [Credentials-Management.md § Multi-Account Selection Policy](Credentials-Management.md#multi-account-selection-policy),
@@ -6556,7 +6566,8 @@ the collectors follow:
 13. **Account selection reads an absent 5-hour limit (AL52, AL48-SEL, operator 2026-11-04).**
     The AL48 selection note, implemented in this campaign as rule AL48-SEL of
     [Credentials-Management.md](Credentials-Management.md#al48-sel-account-selection-reads-an-absent-5-hour-limit-account-limits-al52),
-    with its decision table proposed for the operator.
+    with its decision table proposed for the operator. Implemented (2026-11-05) except rows 2
+    and 3 of that table, which await the operator; the NEEDS-LIVE check remains.
 
 The 2026-10-23 re-prioritization set the queue after the Claude
 manual-refresh path as AL11b, AL12b, AL19, AL13, AL14, AL24, AL22, AL23,

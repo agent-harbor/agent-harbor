@@ -176,6 +176,8 @@ describe('M6: SSR Content Validation', () => {
       statusOptions: [],
       repoFilter: () => '',
       setRepoFilter: vi.fn(),
+      sortOrder: () => 'newest' as const,
+      setSortOrder: vi.fn(),
       requestSessionsRefresh,
       setInitialSessions: vi.fn(),
     };

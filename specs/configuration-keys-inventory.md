@@ -183,6 +183,19 @@ Declared as `Option<SessionPriority>` in clap (no `default_value`). The schema t
 value as a string; `crate::session_priority` in `ah-cli` validates every layer and names
 the layer that holds an invalid level.
 
+The next-item selector's keys, read by the server that orders `GET /api/v1/inbox`
+(`ah_rest_server::inbox::InboxSettings::from_config`, resolved by the daemon at its
+start). No CLI flag or environment variable maps to them; an unusable value is logged
+naming its key and the section's defaults apply.
+
+- `inbox.cache-boost` (boolean) - Apply the cache-warm boost. **Default**: `true`.
+- `inbox.boost-threshold` (integer, token equivalents) - Minimum stake for a cache-warm boost. **Default**: `25000`.
+- `inbox.local-boost-threshold` (duration string) - Minimum expected prefill time for a cache-warm boost on local inference. **Default**: `10s`.
+- `inbox.recency-window` (duration string or `off`) - How long a session that just stopped stays boosted. **Default**: `10m`.
+- `inbox.reach-margin` (duration string or `auto`) - Time an operator needs to answer an item; also the warmth estimate's warm / expiring boundary. **Default**: `auto` (60 s for caches of 10 minutes or less, 3 minutes above).
+- `inbox.notify-before` (duration string or `off`) - Raise `SessionCacheExpiring` this long before a boosted cache deadline. **Default**: `off`.
+  - **Sources**: Configuration.md ("[inbox] Section"), Inbox-Prioritization.md ("Next-Item Selector", "Configuration")
+
 **Subsystem Config Type**: `InboxConfig`
 
 ### 4b-import. Session Import Configuration (ah-config-types, ah-cli crates)

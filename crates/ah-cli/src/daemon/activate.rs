@@ -265,6 +265,23 @@ impl From<ActivateRootArgs> for ActivationRequest {
 }
 
 pub fn run_activate_installed_version(args: ActivationRequest) -> Result<()> {
+    let primary_pid_file = resolve_pid_file_path(args.pid_file.as_deref());
+    let installed_version_dir = absolutize(&args.installed_version_dir);
+    activate_primary(args)?;
+    // The primary is on the installed version: stop the user's idle isolated
+    // daemons of older release builds and report the busy ones
+    // (specs/Live-Upgrades.md § Daemon replacement, "A rollout's activation
+    // and isolated daemons"). This step only reports; it never fails the
+    // activation.
+    let roots = super::isolated::IsolatedRoots::for_primary(&primary_pid_file);
+    let current = ah_server::current_build::CurrentBuild::from_root(&installed_version_dir);
+    super::isolated::retire_idle_isolated_daemons(&roots, &primary_pid_file, current.as_ref());
+    Ok(())
+}
+
+/// Hand the primary daemon over to the installed version (or keep it, when it
+/// already runs that version) and publish the activation pointer.
+fn activate_primary(args: ActivationRequest) -> Result<()> {
     let installed_version_dir = absolutize(&args.installed_version_dir);
     let activation_store = absolutize(&args.activation_store);
     let runtime_pin = args.runtime_pin.as_ref().map(|path| absolutize(path));

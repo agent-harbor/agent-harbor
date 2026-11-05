@@ -34,7 +34,11 @@
 //!   lay the agent's output out on a grid the agent never drew on;
 //! * the recorder's main loop never waits on the socket: frames are queued
 //!   ([`QUEUE_FRAMES`]) and a full queue drops PTY data — the next frame's
-//!   offset then tells the task manager about the gap.
+//!   offset then tells the task manager about the gap. A producer that may
+//!   wait hands output over with [`RecorderControlLink::send_pty`] instead,
+//!   which drops nothing: a dropped end of a burst is announced only by the
+//!   next output, so a quiet agent would leave the task manager's screen
+//!   stale.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -127,6 +131,23 @@ impl RecorderControlLink {
             offset,
             data: data.to_vec(),
         });
+    }
+
+    /// Forward PTY output that starts at PTY byte `offset`, waiting while the
+    /// queue is full rather than dropping it, so the end of a burst is never
+    /// lost. For a producer that may wait: the headless recording's bridge
+    /// (`crate::passthrough_control_bridge`), which reads the session socket
+    /// in its own task. The recorder's PTY pump uses [`Self::forward_pty`],
+    /// which must never hold up the agent's terminal.
+    pub async fn send_pty(&self, offset: u64, data: &[u8]) {
+        // An error means the link task has ended (the recorder is closing).
+        let _ = self
+            .commands
+            .send(Command::Pty {
+                offset,
+                data: data.to_vec(),
+            })
+            .await;
     }
 
     /// Forward a frame that may be dropped under backpressure (a resize).
@@ -474,6 +495,7 @@ async fn read_inbound(
 mod tests {
     use super::*;
     use ah_core::task_manager_wire::RECORDER_CONTROL_REFUSED;
+    use std::sync::Arc;
 
     /// The routes, and the receiving end of each.
     type RoutesUnderTest = (
@@ -817,5 +839,65 @@ mod tests {
             "a reconnect announces the latest size"
         );
         link.close(Duration::from_secs(5)).await;
+    }
+
+    /// Output handed over with [`RecorderControlLink::send_pty`] is never
+    /// dropped, however far the task manager falls behind: a burst far larger
+    /// than the queue and the socket's buffers arrives whole, its end
+    /// included, with no gap announced. (With `forward_pty`, which must not
+    /// wait, the end of such a burst was lost, and a quiet agent left every
+    /// follower on a stale screen until it wrote again.)
+    #[tokio::test]
+    async fn waited_output_arrives_whole_however_far_the_task_manager_falls_behind() {
+        const CHUNK: usize = 1024;
+        const CHUNKS: usize = 4 * QUEUE_FRAMES;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("tm.sock");
+        let (routes, _inject_rx, _signal_rx, _resize_rx) = routes();
+        let mut listener = ah_core::task_manager_ipc::IpcListener::bind(&socket).expect("bind");
+        let link = Arc::new(RecorderControlLink::spawn(
+            LinkConfig {
+                socket: socket.clone(),
+                session_id: "ses-burst".into(),
+                session_socket: None,
+                capability: RecorderControlCapability::mint(),
+                start_offset: 0,
+                initial_size: None,
+            },
+            routes,
+        ));
+        let (mut stream, _) = accept_registration(&mut listener, RECORDER_CONTROL_ACCEPTED).await;
+        assert_eq!(
+            next_frame(&mut stream).await,
+            TaskManagerMessage::BacklogFloor(0)
+        );
+
+        // The producer runs ahead while nothing reads the task manager side.
+        let producer = {
+            let link = Arc::clone(&link);
+            tokio::spawn(async move {
+                for index in 0..CHUNKS {
+                    let chunk = vec![(index % 251) as u8; CHUNK];
+                    link.send_pty((index * CHUNK) as u64, &chunk).await;
+                }
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let mut received = Vec::with_capacity(CHUNK * CHUNKS);
+        while received.len() < CHUNK * CHUNKS {
+            match next_frame(&mut stream).await {
+                TaskManagerMessage::PtyData(bytes) => received.extend_from_slice(&bytes),
+                other => panic!("no gap or other frame expected, got {other:?}"),
+            }
+        }
+        producer.await.expect("producer");
+        let expected: Vec<u8> = (0..CHUNKS)
+            .flat_map(|index| std::iter::repeat_n((index % 251) as u8, CHUNK))
+            .collect();
+        assert!(
+            received == expected,
+            "every byte, in order, the last chunk included"
+        );
     }
 }

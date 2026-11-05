@@ -11,7 +11,10 @@
 //!
 //! * the scored selection policy (`crate::selection::score_account`):
 //!   `weekly_pressure` and `new_window_bonus` read the account-wide `weekly`
-//!   window, `five_hour_risk` reads `rolling_5h` ([`AccountLimits`]);
+//!   window, `five_hour_risk` reads `rolling_5h` ([`AccountLimits`]) unless
+//!   the account's 5-hour limit is `absent` (rule AL48-SEL of
+//!   `specs/Credentials-Management.md`, milestone AL52), when that row is
+//!   superseded and read by nothing;
 //! * the M11 capacity planner reads `weekly`, the window a banked reset
 //!   resets;
 //! * the proxy's cached reset fallback reads the window whose limit holds
@@ -33,7 +36,10 @@
 
 use std::collections::HashMap;
 
-use ah_account_limits::{WindowKind, WindowStatus, WindowValues, account_id, latest_held_window};
+use ah_account_limits::{
+    FiveHourLimitState, FiveHourMarker, FiveHourReading, FiveHourSignal, WindowKind, WindowStatus,
+    WindowValues, account_id, five_hour_limit_state, latest_held_window,
+};
 use ah_domain_types::AgentSoftware;
 use chrono::{DateTime, Utc};
 
@@ -41,7 +47,7 @@ use crate::types::{Account, RateLimitInfo};
 
 /// The account-wide windows the selection policy and the M11 planner read,
 /// for one account.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AccountLimits {
     /// The account-wide rolling 5-hour window (`rolling_5h`, scope `""`):
     /// the input of `five_hour_risk`.
@@ -58,20 +64,73 @@ pub struct AccountLimits {
     /// (`specs/Credentials-Management.md` § Multi-Account Selection Policy,
     /// "Accounts known to be at a limit"; fleet bug FC10).
     pub limit_reached: Option<RateLimitInfo>,
+    /// [`Self::limit_reached`] with the account-wide `rolling_5h` row left
+    /// out: the held window [`Self::limited_until`] reads when that row is
+    /// superseded ([`FiveHourLimitState::Absent`], rule AL48-SEL of
+    /// `specs/Credentials-Management.md`, milestone AL52). A held weekly
+    /// window, or any other held window, is still in it.
+    pub limit_reached_beyond_five_hour: Option<RateLimitInfo>,
+    /// The account's 5-hour limit, `present`, `absent` or `unknown`, derived
+    /// by `ah_account_limits::five_hour_limit_state` from the stored
+    /// 5-hour-limit markers and the account-wide `rolling_5h` row, the same
+    /// derivation the account-limits REST server serves
+    /// ([`LimitSnapshotSource::five_hour_limit`]). Defaults to `unknown`,
+    /// which every reader reads exactly as before AL48; only `absent`
+    /// changes what selection reads (AL48-SEL, clause 4).
+    pub five_hour_limit: FiveHourLimitState,
+}
+
+impl Default for AccountLimits {
+    fn default() -> Self {
+        Self {
+            rolling_5h: None,
+            weekly: None,
+            limit_reached: None,
+            limit_reached_beyond_five_hour: None,
+            five_hour_limit: FiveHourLimitState::Unknown,
+        }
+    }
 }
 
 impl AccountLimits {
+    /// Whether the account-wide `rolling_5h` row is superseded: the 5-hour
+    /// limit is `absent`, so no selection term reads the row (AL48-SEL,
+    /// clause 4). `present` and `unknown` are not (clause 5).
+    pub fn five_hour_superseded(&self) -> bool {
+        self.five_hour_limit == FiveHourLimitState::Absent
+    }
+
+    /// The rolling 5-hour window as selection reads it: [`Self::rolling_5h`],
+    /// or `None` when that row is superseded ([`Self::five_hour_superseded`]).
+    /// `None` here is not "no telemetry" for an absent account: the caller
+    /// asks [`Self::five_hour_superseded`] to tell the two apart, because an
+    /// absent limit has no 5-hour term at all.
+    pub fn five_hour_window(&self) -> Option<&RateLimitInfo> {
+        if self.five_hour_superseded() {
+            None
+        } else {
+            self.rolling_5h.as_ref()
+        }
+    }
+
     /// Until when the account is known to be at a limit at `now`: the reset
     /// of [`Self::limit_reached`] while it is still ahead, else `None`. A
     /// held limit does not age (`ah_account_limits::classify_freshness`
     /// checks `Held` before staleness, decision Q86's freshness budget does
     /// not apply to it), so a reading of any age counts; a limit whose reset
     /// has passed holds nothing (the window rolled over).
+    ///
+    /// When the 5-hour limit is `absent` the superseded `rolling_5h` row is
+    /// no held limit (AL48-SEL, clause 4), so
+    /// [`Self::limit_reached_beyond_five_hour`] is read instead: a held
+    /// weekly window still holds the account.
     pub fn limited_until(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        self.limit_reached
-            .as_ref()
-            .and_then(|window| window.reset_at)
-            .filter(|reset_at| *reset_at > now)
+        let held = if self.five_hour_superseded() {
+            self.limit_reached_beyond_five_hour.as_ref()
+        } else {
+            self.limit_reached.as_ref()
+        };
+        held.and_then(|window| window.reset_at).filter(|reset_at| *reset_at > now)
     }
 
     /// The window a reader that wants "the account's plan usage" reads: the
@@ -94,6 +153,22 @@ pub trait LimitSnapshotSource: std::fmt::Debug + Send + Sync {
     /// among the windows reported limited with a reset still ahead, the one
     /// with the latest reset. `None` when no window is limited that way.
     fn exhausted_window(&self, account_id: &str, now_ms: i64) -> Option<RateLimitInfo>;
+
+    /// [`Self::exhausted_window`] with the account-wide `rolling_5h` window
+    /// left out: what holds the account when its 5-hour limit is absent and
+    /// that row is superseded (AL48-SEL; [`AccountLimits::limited_until`]).
+    fn exhausted_window_beyond_five_hour(
+        &self,
+        account_id: &str,
+        now_ms: i64,
+    ) -> Option<RateLimitInfo>;
+
+    /// The 5-hour limit of `account_id` (milestone AL52). This default knows
+    /// nothing, which is `unknown`: read exactly as before AL48.
+    fn five_hour_limit(&self, account_id: &str) -> FiveHourLimitState {
+        let _ = account_id;
+        FiveHourLimitState::Unknown
+    }
 
     /// Whether `account_id` draws on usage credits (Anthropic "extra usage",
     /// the `overage` window) at `now_ms`, or `None` when its `overage` window
@@ -138,6 +213,8 @@ pub trait LimitSnapshotSource: std::fmt::Debug + Send + Sync {
             // (held at `now` exactly when that latest reset is still ahead),
             // so the selection policy stays a pure function of its `now`.
             limit_reached: self.exhausted_window(&id, i64::MIN),
+            limit_reached_beyond_five_hour: self.exhausted_window_beyond_five_hour(&id, i64::MIN),
+            five_hour_limit: self.five_hour_limit(&id),
         }
     }
 }
@@ -229,6 +306,55 @@ impl LimitSnapshotSource for StoreLimitSnapshots {
         latest_held_window(self.windows_of(account_id), now_ms).map(rate_limit_info_from_window)
     }
 
+    fn exhausted_window_beyond_five_hour(
+        &self,
+        account_id: &str,
+        now_ms: i64,
+    ) -> Option<RateLimitInfo> {
+        let others: Vec<WindowValues> = self
+            .windows_of(account_id)
+            .iter()
+            .filter(|window| !is_account_wide_five_hour(window.window_kind, &window.scope))
+            .cloned()
+            .collect();
+        latest_held_window(&others, now_ms).map(rate_limit_info_from_window)
+    }
+
+    /// `ah_account_limits::five_hour_limit_state` over the account's latest
+    /// `api` and `page` markers and its account-wide `rolling_5h` row, with
+    /// that row's source (a header reading cannot flip an absent verdict
+    /// back unless it is limited): the derivation the REST server's account
+    /// view applies (`ah-rest-server` `handlers/account_limits.rs`,
+    /// `five_hour_limit`), so selection and every surface agree.
+    fn five_hour_limit(&self, account_id: &str) -> FiveHourLimitState {
+        let windows = self.windows_of(account_id);
+        let marker = |signal: FiveHourSignal| {
+            windows
+                .iter()
+                .filter_map(|window| {
+                    FiveHourMarker::of_row(
+                        window.window_kind,
+                        &window.scope,
+                        window.label.as_deref(),
+                        window.observed_at_ms,
+                    )
+                })
+                .filter(|(of, _)| *of == signal)
+                .map(|(_, marker)| marker)
+                .max_by_key(|marker| marker.observed_at_ms)
+        };
+        let five_hour_window = windows
+            .iter()
+            .find(|window| is_account_wide_five_hour(window.window_kind, &window.scope))
+            .map(FiveHourReading::of_values);
+        five_hour_limit_state(
+            marker(FiveHourSignal::UsageApi),
+            marker(FiveHourSignal::UsagePage),
+            five_hour_window,
+        )
+        .state
+    }
+
     fn draws_on_usage_credits(&self, account_id: &str, now_ms: i64) -> Option<bool> {
         let windows = self.windows_of(account_id);
         let is_overage = |window: &WindowValues| {
@@ -252,6 +378,8 @@ impl LimitSnapshotSource for StoreLimitSnapshots {
 #[derive(Debug, Clone, Default)]
 pub struct InMemoryLimitSnapshots {
     windows: HashMap<(String, WindowKind, String), RateLimitInfo>,
+    /// Seeded 5-hour limits by account id; an account not here is `unknown`.
+    five_hour_limits: HashMap<String, FiveHourLimitState>,
 }
 
 impl InMemoryLimitSnapshots {
@@ -283,6 +411,35 @@ impl InMemoryLimitSnapshots {
         self.insert(agent, name, kind, "", values);
         self
     }
+
+    /// Seed the 5-hour limit of the account `name` of `agent` (milestone
+    /// AL52). An account never seeded is `unknown`.
+    pub fn with_five_hour_limit(
+        mut self,
+        agent: AgentSoftware,
+        name: &str,
+        state: FiveHourLimitState,
+    ) -> Self {
+        self.five_hour_limits.insert(account_id(agent, name), state);
+        self
+    }
+
+    /// The latest reset among `account_id`'s windows that `keep` admits and
+    /// that hold at `now_ms` ([`info_holds`]).
+    fn latest_held(
+        &self,
+        account_id: &str,
+        now_ms: i64,
+        keep: impl Fn(WindowKind, &str) -> bool,
+    ) -> Option<RateLimitInfo> {
+        self.windows
+            .iter()
+            .filter(|((id, kind, scope), _)| id == account_id && keep(*kind, scope))
+            .map(|(_, values)| values)
+            .filter(|values| info_holds(values, now_ms))
+            .max_by_key(|values| values.reset_at)
+            .cloned()
+    }
 }
 
 impl LimitSnapshotSource for InMemoryLimitSnapshots {
@@ -292,14 +449,31 @@ impl LimitSnapshotSource for InMemoryLimitSnapshots {
 
     fn exhausted_window(&self, account_id: &str, now_ms: i64) -> Option<RateLimitInfo> {
         // The latest reset among the windows that hold ([`info_holds`]).
-        self.windows
-            .iter()
-            .filter(|((id, _, _), _)| id == account_id)
-            .map(|(_, values)| values)
-            .filter(|values| info_holds(values, now_ms))
-            .max_by_key(|values| values.reset_at)
-            .cloned()
+        self.latest_held(account_id, now_ms, |_, _| true)
     }
+
+    fn exhausted_window_beyond_five_hour(
+        &self,
+        account_id: &str,
+        now_ms: i64,
+    ) -> Option<RateLimitInfo> {
+        self.latest_held(account_id, now_ms, |kind, scope| {
+            !is_account_wide_five_hour(kind, scope)
+        })
+    }
+
+    fn five_hour_limit(&self, account_id: &str) -> FiveHourLimitState {
+        self.five_hour_limits
+            .get(account_id)
+            .copied()
+            .unwrap_or(FiveHourLimitState::Unknown)
+    }
+}
+
+/// Whether a window of `kind` and `scope` is the account-wide `rolling_5h`
+/// row: the one an `absent` 5-hour limit supersedes.
+fn is_account_wide_five_hour(kind: WindowKind, scope: &str) -> bool {
+    kind == WindowKind::Rolling5h && scope.is_empty()
 }
 
 /// Whether a per-window value holds at `now_ms`, the store's rule read from

@@ -809,7 +809,7 @@ OPTIONS
   --json                     (global) With --list: print the list as JSON
 
 KEYS (terminal view)
-  j/k ↑/↓ move · Enter/Tab detail · Space fold · 1-4 tabs · / search ·
+  j/k ↑/↓ move · Enter/Tab detail · Space fold · 1-5 tabs (5: the terminal at the exchange; r reads it again) · / search ·
   e errors · a all traffic · t thread · f follow · o timeline · q quit
 ```
 

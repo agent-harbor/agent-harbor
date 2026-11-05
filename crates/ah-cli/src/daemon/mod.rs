@@ -42,8 +42,19 @@ pub mod activate;
 pub mod agent_screen_collector;
 pub mod browser_page_collector;
 pub mod desktop_input;
+pub(crate) mod displacement;
+pub(crate) mod isolated;
+
+/// Declare that this process exits once the daemon it runs returns, so the
+/// shutdown watchdog also covers the runtime teardown after it. The `ah`
+/// binary calls it at startup; a process that runs a daemon and goes on (a
+/// test) must not (`shutdown::this_process_exits_after_the_daemon`).
+pub fn this_process_exits_after_the_daemon() {
+    shutdown::this_process_exits_after_the_daemon();
+}
 pub mod footprint;
 pub(crate) mod handover;
+pub mod idle;
 pub mod modes;
 pub mod runtime;
 pub mod serve;
@@ -264,7 +275,7 @@ pub enum InstalledVersionStorageMode {
 impl DaemonArgs {
     pub async fn run(self, config: &crate::config::ConfigResult, json: bool) -> Result<()> {
         match self.command {
-            DaemonSubcommands::Autostart(args) => args.run(json).await,
+            DaemonSubcommands::Autostart(args) => args.run(config, json).await,
             DaemonSubcommands::RemoteTasks(args) => args.run(config, json).await,
             DaemonSubcommands::Serve(args) => args.run().await,
             DaemonSubcommands::Status(args) => args.run(json).await,

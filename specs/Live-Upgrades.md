@@ -1290,7 +1290,13 @@ LU-M2 closes that gap in two ways ([OD-18](#od-18-the-path-part-of-the-daemon-id
 
 - on Linux the successor inherits the predecessor daemon's `PATH` (read
   from `/proc/<pid>/environ`), so a hand-over never changes the fingerprint
-  by itself. Elsewhere it does not; the next rule covers those hosts;
+  by itself. macOS has no `/proc`: there the Home Manager module's
+  activation runs the hand-over command, and only that command, with the
+  user's ordinary `PATH`. That is the Nix profile directories, then
+  `/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`, then Homebrew's
+  `/opt/homebrew/bin:/opt/homebrew/sbin`, instead of the minimal activation
+  `PATH` that every session the successor launches would otherwise inherit.
+  The next rule covers the fingerprint difference that may remain;
 - a strict client never replaces a daemon of the current build (§ Daemon
   replacement), whatever its host tools, and logs the difference instead.
 
@@ -1370,8 +1376,9 @@ cannot be ordered. "Current" is a separate fact, implemented in LU-M2
   the user's primary daemon, which rollouts upgrade, and an installed
   (`release`-channel) `ah` ignores a dev shell's worktree suffix. An
   isolated daemon that nonetheless holds live sessions falls under this
-  spec's upgrade policy like the primary one. How a rollout reaches it is
-  not specified yet (§ Not Yet Covered). _Amended 2026-11-04 per the
+  spec's upgrade policy like the primary one; a rollout's activation
+  reaches it as "A rollout's activation and isolated daemons" below says.
+  _Amended 2026-11-04 per the
   operator's decisions of that day (issue
   `2026-11-04-a-session-launched-inside-an-agent-harbor-dev-shell-is-recorded-by-a-stale-worktree-daemon`,
   § Decisions, 1 and 2; agent-harbor d9e4d8c446, dotfiles 617be7d). The
@@ -1388,6 +1395,127 @@ cannot be ordered. "Current" is a separate fact, implemented in LU-M2
   which every spawn is rewritten), or when the daemon is unreachable. When neither the daemon nor
   the client is current, the daemon is kept: replacing it would not move
   the host forward.
+- **A displaced daemon leaves.** A daemon owns its PID file, its instance
+  lock and its socket paths for its whole life, and only its own shutdown
+  releases them. If another process takes them over while it runs, it
+  notices and leaves. That happens when another process holds the lock on
+  the file that replaced its instance-lock file, or when its PID file names
+  another live process (a writer that takes no lock, such as an older
+  build).
+  - Every 30 s (`AH_DAEMON_DISPLACEMENT_CHECK_SECS`; `0` disables it) it
+    checks both.
+  - A lock file that is only removed, or replaced by one nobody locks, is
+    not a displacement. The daemon takes the lock again and stays.
+  - A displaced daemon logs why (the PID-file case names the process), and
+    waits until it has no live child process left: a session it started
+    itself is not cut off. Then it runs its ordinary shutdown. That shutdown
+    releases only what it still owns: the PID file only while it names this
+    daemon, the socket files only while they are the inodes it bound.
+  - It waits for its children rather than for adoption: a child of a
+    process cannot be handed to another, so a runner it started ends with
+    its session or is replaced by the successor's.
+  - Linux only, where `/proc` lists its children. Elsewhere a displaced
+    daemon logs that it cannot count its children and keeps running until
+    it is stopped, as before.
+
+  Known limits:
+  - Sessions it did not start are cut off when it leaves. Recorders of
+    sessions launched with `--detach` by a CLI, and TUI or GUI
+    connections, connect to it rather than being its children.
+  - While it waits it still accepts work (its fleet enrollment and REST port
+    stay open).
+  - A daemon with a permanent helper child, such as the plugin host under
+    `experimental.plugins`, never reaches zero children and so does not
+    leave.
+
+  _Added in LU-M2 (2026-11-05): on nixos-ci-bare-001 three replaced
+  primaries ran for hours on the primary's socket paths beside their
+  successor, without children, until someone sent them SIGTERM (issue
+  `2026-11-04-replaced-primary-daemons-keep-running-for-hours`). How their
+  coordinates were taken over is not proven. The rule makes a daemon
+  leave however it happened._
+
+- **A rollout's activation and isolated daemons.** After it hands the
+  primary over, the activation looks at the user's isolated daemons. A dev
+  shell gave each one a state directory of its own. Its name is the
+  worktree suffix (`<worktree dir name>-<hash>`), and it sits under the
+  default state directory: on Linux,
+  `~/.local/state/agent-harbor/<suffix>/server.pid` with its database at
+  `~/.local/share/agent-harbor/<suffix>/daemon.sqlite`. Every subdirectory
+  whose `server.pid` instance lock is held is looked at. For each one:
+  - It is left alone when it runs a dev build: its PID file's build channel
+    is not `release`, as a dev-build test's daemon has. It is also left
+    alone when it runs the current build, or when its PID file does not
+    name the process that holds its lock (on Linux, from `/proc/locks`, and
+    owned by this user).
+  - Otherwise it is stopped with SIGTERM, its ordinary shutdown, only when
+    it provably holds no session. That means its database (the one the
+    process has open, else the derived path) lists no session in a status
+    other than `stopped`, `completed`, `failed`, `cancelled` or `reclaimed`,
+    and it has no live child process. A `finished` session still holds its
+    resources and counts.
+  - Every doubt leaves it running and reported: a database not found or not
+    readable, children that cannot be counted, a lock holder that cannot be
+    confirmed. Off Linux the last two are always so, and nothing is stopped.
+  - One that holds sessions is reported on standard error with the host,
+    the daemon's pid and its session ids, and left running. The next rollout
+    looks again.
+
+  Isolated daemons are not handed over. A successor would need that
+  daemon's state paths, which a release build no longer derives from a dev
+  shell (`d9e4d8c446`). Their sessions need no hand-over: no operator
+  session starts on one any more, so they end where they run.
+
+  Known limits:
+  - A foreground session's recorder may be registered with the primary
+    rather than the isolated daemon (they share the task-manager socket
+    path), so the isolated daemon's database can omit a session whose
+    client still talks to it.
+  - A stale row (a session whose recorder died) keeps its daemon running
+    and reported on every rollout. No release build starts that daemon
+    again, so an operator stops it.
+
+  The activation's result and exit status are those of the primary's
+  hand-over; this step only reports. _Decided 2026-11-05 by the fleet
+  manager (option A of three), applying the operator's decision 2b._
+
+- **Which binary a supervisor starts on macOS.** The fleet's Macs run the
+  Nix-pinned `ah`, as Linux hosts do. One pin (the `agent-harbor` flake
+  input) supplies the CLI, the daemon and the hub
+  (`docs/agent-harbor-deployment.md` in dotfiles).
+  - The Home Manager module installs no LaunchAgent. Its daemon is started
+    by `ah` and, at a rollout, by the activation's hand-over. The successor
+    is a child of the activation, not of launchd, so nothing restarts it
+    when it exits. The next client that reads the activation store
+    (`AH_ACTIVATION_STORE`, which the module exports to the user's shells)
+    starts the current build ("Daemons are started from the current
+    build"). A client without it, such as a GUI or LaunchAgent process,
+    starts its own build.
+  - A `com.agent-harbor.daemon` LaunchAgent that `ah server autostart`
+    registered starts, at login only, the executable its plist names: the
+    path the registering `ah` wrote. Its `KeepAlive` is false, so launchd
+    never restarts it when it exits.
+  - That executable is the current build's only after a daemon of that
+    build has rewritten the plist. A daemon does so at its start when all
+    of these hold:
+    - `daemon.autostart` is on;
+    - a registration exists and is stale;
+    - the registration names this daemon's own profile: the same home and
+      XDG roots and PID-file, socket, database and REST overrides, with only
+      `AH_BIN` allowed to differ.
+
+    The rewrite does not reload launchd, so it takes effect at the next
+    login. Otherwise the plist names the build that registered it, possibly
+    a store path since collected; nothing then starts at login until a
+    client starts the daemon.
+
+  - The Agent Harbor app bundle's own LaunchAgent (users without Nix) runs
+    the bundled CLI. It is the product path and outside the fleet's module.
+
+  _Recorded 2026-11-05 at the operator's request, after the pin6 rollout
+  left every Mac on its old daemon (the module's activation was
+  Linux-only)._
+
 - **Daemons are started from the current build.** Every spawn of a governed
   daemon runs the current root's `bin/ah`, whatever the spawning process
   runs, with nothing of the spawning build's runtime environment: `AH_BIN`
@@ -1817,12 +1945,11 @@ relays in the sessions reconnect without the agent seeing an error.
 
 Recorded so that no milestone claims them silently:
 
-- **Isolated daemons that hold live sessions.** They fall under the
-  upgrade policy (§ Daemon replacement, "Which daemon it governs"), but a
-  rollout's activation hands over only the daemon whose PID file it
-  records, so nothing upgrades one yet. Since the 2026-11-04 decisions no
-  operator session should start on one, so the case is left for when one
-  is found holding sessions.
+- **Moving an isolated daemon's sessions to the current build.** A rollout
+  stops idle isolated daemons and reports busy ones (§ Daemon replacement,
+  "A rollout's activation and isolated daemons"). Handing one over would
+  need an explicit, channel-independent name for a daemon's state root,
+  which specs/Local-State-Channels.md does not have.
 
 - **Remote, VM and devcontainer sessions.** The executor's own daemon applies
   the policy to the runners on its machine, and the hub shows the states it

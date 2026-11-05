@@ -143,8 +143,9 @@ pub mod replay;
 pub use ahr_events::{AhrEvent, AhrSnapshot};
 pub use reader::AhrReader;
 pub use replay::{
-    BranchPointsResult, InterleavedItem, ReplayResult, create_branch_points,
-    interleave_with_terminal_state, replay_ahr_events, replay_ahr_file,
+    BranchPointsResult, InterleavedItem, ReplayResult, TerminalMoment, create_branch_points,
+    interleave_with_terminal_state, replay_ahr_events, replay_ahr_file, terminal_lines,
+    terminal_state_at,
 };
 
 #[cfg(all(test, unix))]

@@ -34,7 +34,14 @@
  * ```
  */
 
-import type { Session, SessionOrigin, SessionStatus, MilestoneProgressResponse } from '../api.js';
+import type {
+  Session,
+  SessionCacheWarmth,
+  SessionOrigin,
+  SessionPriority,
+  SessionStatus,
+  MilestoneProgressResponse,
+} from '../api.js';
 import { sessionOrigin } from '../api.js';
 
 /** The closed vocabulary of a report's `outcome:` line (specs/Sub-Session-Reporting.md). */
@@ -234,6 +241,10 @@ export interface SessionCardViewProps {
   sessionStatus: string;
   awaitingInput?: boolean | undefined;
   awaitingInputSource?: string | undefined;
+  /** The session's priority; the card shows a chip for every level but normal. */
+  priority?: SessionPriority | undefined;
+  /** The prompt-cache estimate; the card shows it while the agent is stopped. */
+  cacheWarmth?: SessionCacheWarmth | undefined;
   failureReason?: string | undefined;
   /**
    * The agent's own `outcome:` word from its report (done | partial | blocked
@@ -590,6 +601,8 @@ export class SessionCardVM {
       sessionStatus: this.sessionStatus,
       awaitingInput: this.config.session.awaiting_input,
       awaitingInputSource: this.config.session.awaiting_input_source,
+      priority: this.config.session.priority,
+      cacheWarmth: this.config.session.cacheWarmth,
       failureReason: this.config.session.failure_reason,
       reportedOutcome: reportedOutcome(this.config.session.reported_outcome),
       repoName: this.repoName,

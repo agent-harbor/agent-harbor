@@ -617,6 +617,12 @@ prepare-nix-home-manager-switch-base:
 test-nix-home-manager-switch:
     {{root-dir}}/tests/nix-home-manager-switch/run-switch-test.sh
 
+# The Home Manager module's activation step hands the user's daemon over on
+# macOS as on Linux: it evaluates the module per platform and runs the
+# generated step with stub `ah` and `nix-store`. No VM, no Docker.
+test-nix-home-manager-module:
+    {{root-dir}}/tests/nix-home-manager-module/activation-hands-over-on-every-platform.sh
+
 # Run the NixOS VM-backed N -> N+1 system switch-flow integration test.
 test-nixos-system-switch:
     {{root-dir}}/tests/nix-nixos-system-switch/run-switch-test.sh

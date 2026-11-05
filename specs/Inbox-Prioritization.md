@@ -2,8 +2,9 @@
 
 > **Status:** ☐ Proposed, 2026-10-13; navigation, familiarity and drafts added
 > 2026-10-21. Implemented so far: session priority, the
-> surface catalog and warmth function, and the REST server's warmth estimate
-> (milestones M0 to M2 of
+> surface catalog and warmth function, the REST server's warmth estimate, and
+> the next-item selector serving `GET /api/v1/inbox` with `SessionCacheExpiring`
+> (milestones M0 to M2 and M4 of
 > `milestones/2026-10-14-Inbox-Prioritization.milestones.org`). Option names,
 > the recency boost, the four priority levels and the no-money UI rule were decided
 > on 2026-10-13; keeping a cache warm through a fork is under investigation
@@ -377,10 +378,17 @@ Every item shows why it is where it is, in one line, for example:
 - "High priority · cache warm, 3:12 left"
 - "Normal priority, raised · stopped 2 minutes ago"
 - "Normal priority · cache cold"
-- "Low priority · request-billed plan, timing does not change cost"
+- "Low priority · request-billed plan, timing does not matter"
 
 The countdown is shown for `exact` and `estimated` confidence. A `learned` estimate
 is shown as "likely warm" without seconds.
+
+The line is the level (", raised" when a boost lifted it), then what places the
+item, joined by " · ": the cache's state (nothing for an `unknown` surface or a
+working agent), and "stopped … ago" while the recency boost holds. An item with
+neither says how long it has waited ("waiting 2 hours"), and an async feedback
+request says "agent still working". No line contains a currency, a price, a cost,
+a token count or the stake.
 
 ### Notifications
 
@@ -388,6 +396,41 @@ When a boosted item's deadline is within `notify-before` (default off) and the i
 is not open, a `SessionCacheExpiring` event is raised through
 [Notification Routing](Notification-Routing.md), so the user can be told on another
 channel.
+
+As implemented (M4): the deadline is the **cache** boost's (the cache deadline
+minus the reach margin); a recency boost raises nothing, since it saves no cache.
+The notice is raised once per wait of a session (an item), to the organization's
+`operator` role, with the item's explanation as its body. The server cannot yet
+tell whether an inbox is open: that needs the inbox stream and cursors
+([CLI and Streaming](#cli-and-streaming)). Until they exist the notice is raised
+whether or not one is.
+
+### How the server serves it
+
+`GET /api/v1/inbox` ([REST-Service/API.md](REST-Service/API.md#inbox)) is computed
+in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inbox`:
+
+- **Candidates.** Every session the caller may list (the session list's scoping)
+  whose work has no final outcome and whose timeline says it waits. A `stopped`
+  session is not final: one that stopped or went dormant on an unanswered question
+  stays in the inbox, as
+  [Agent-Question-Automation.md](Agent-Question-Automation.md#human-fallback-inline-card--inbox-on-stop)
+  requires. No event marks a wait answered, so a fold
+  over the timeline decides it: the agent parks (`session_awaiting_input`, its
+  `session_awaiting_input_kind` refinement, `agent_question`, `login_required`) and
+  is released by a resume, user input, a tool call or a final status. The fold is
+  kept per session, hydrated from the session's history (store and recording) the
+  first time the inbox reads it and then fed the store's live events.
+- **Kinds.** A question or a pending-question refinement is a blocked question; a
+  login request is a login request; any other park is an ended turn. A native
+  agent's permission prompt reaches the server as a pending question, so it is
+  listed as a blocked question: no timeline event tells a permission gate apart yet.
+  Async feedback requests are not collected yet.
+- **Entered time.** The first park of the wait; the item's id is the session and
+  that time, so it stays the same while the wait is refined.
+- **Time.** The server's warmth clock (`CacheWarmthTracker::clock`), so tests move
+  it. The response carries `nextChangeAt`, the next instant a boost ends or a cache
+  changes state, so clients fetch again then instead of polling.
 
 ## Navigation: Prev and Next beside the Bell
 
@@ -634,8 +677,10 @@ ships.
 
 ## Configuration
 
-These keys are added to [Configuration](Configuration.md) and
-`configuration-keys-inventory.md` when the implementation lands.
+The `inbox.*` keys are in [Configuration](Configuration.md#inbox-section) and
+`configuration-keys-inventory.md` (M4, 2026-11-05: `default-priority` and the six
+selector keys; the familiarity and navigation keys arrive with their milestones).
+The `manager.*` keys are added when their milestones land.
 
 | Key                           | Type                                | Default               | Purpose                                                                                                                                 |
 | ----------------------------- | ----------------------------------- | --------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
