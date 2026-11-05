@@ -67,22 +67,22 @@
     - spec: specs/Public-Telemetry-Badges.md
       sections: Analytics Store & Rollup Extensions (Tracked Code & Tests)
       summary: When some repositories have a reported test count and others do not, the test total sums those that have one and is partial; a later sample with no count leaves an earlier reported count in place. Operator decision of 2026-11-05 ("Sum, marked partial"), superseding the implementer's earlier unflagged-sum rule. Not exercised until a producer reports counts and M2's rollup sums them.
-      commits: db2a7960b
+      commits: db2a7960b 474d027e1
       approval: approved 2026-11-05 by operator (relayed by fm-mgr)
     - spec: specs/Public-Telemetry-Badges.md
       sections: Analytics Store & Rollup Extensions (Tracked Code & Tests); HTTP Endpoints & Caching Contract (2. GET /api/v1/users/:handle/telemetry-badge.json); SVG Visual Layout Specification (Card 8)
       summary: Operator decision of 2026-11-05, "Sum, marked partial". A partial test total is a lower bound: telemetry-badge.json carries it as tests with tests_partial true (false when every counted repository reported a count; both fields absent when the total is unknown), and Card 8 renders it with a + after the number (1,204+ tests). An unknown total is still omitted, never 0.
-      commits: uncommitted
+      commits: 474d027e1
       approval: approved 2026-11-05 by operator (relayed by fm-mgr)
     - spec: specs/Public-Telemetry-Badges.md
       sections: Session-Level Git & PR Attribution in .ahr Recordings (item 6, Deep research briefs)
       summary: Operator decision of 2026-11-05, "Session claim in token". SDK deep-research asks (POST /api/v1/ask) are attributed to the session named by the SDK token's signed sessionId claim when that session belongs to the token's task and tenant: one SessionDeepResearchCompleted per completed brief, same brief_id and provider mapping as ah ask, computed server-side, into that session's durable log and events.ahr, never the brief. Tokens without the claim, a claim naming another task's or tenant's session, and instant / deep-think asks record nothing; never fails the ask. Replaces the statement that SDK asks are not attributed.
-      commits: uncommitted
+      commits: 474d027e1
       approval: approved 2026-11-05 by operator (relayed by fm-mgr)
     - spec: specs/Task-Orchestration-SDK.md
       sections: Authentication and scope (The session claim); Asking a model
       summary: Operator decision of 2026-11-05, "Session claim in token". Adds the optional signed sessionId claim, minted only for one session's launch (the task executor's launch naming its startup anchor session, and a placed manager-harness session's dispatch), absent from the sdk-token route's and operation executions' tokens; it grants nothing, old tokens verify unchanged, and its one reader, POST /api/v1/ask, re-checks the session against the token's task and tenant before attributing a deep-research ask to it.
-      commits: uncommitted
+      commits: 474d027e1
       approval: approved 2026-11-05 by operator (relayed by fm-mgr)
 
 *** Verification
