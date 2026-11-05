@@ -1419,7 +1419,12 @@ while it relays the session, and the session's `recording.ahr`. They are
 joined by PTY byte offset: whatever lies in front of the in-memory backlog (all
 of it after a server restart, or what the in-memory cap evicted) is replayed
 from the recording, and every byte is sent once, in order, whichever source it
-came from. The recording is read incrementally, never loaded whole.
+came from. The recording is read incrementally, never loaded whole. The
+server looks for `<id>/recording.ahr` in its own recordings directory
+(`--recordings-dir`: its sessions' `events.ahr` and executors' uploads) and
+then where the sessions it launches write it (`AH_HOME/recordings`, else the
+platform state directory). The two are resolved separately and differ by
+default on a daemon without `AH_HOME` (Linux and Windows).
 
 For an ended session the recording is the whole stream, and the stream closes
 after it instead of waiting for live output that cannot come. A live stream
@@ -1478,7 +1483,8 @@ paste, mouse protocol and encoding, focus reporting). The model is fed from
 PTY offset 0; when the server joined the stream late (it restarted, or the
 recorder skipped bytes) it is rebuilt for the attach from `recording.ahr` up
 to the in-memory backlog's floor, then the backlog. When neither is possible
-the retained frames are sent, as before. The builder is
+the retained frames are sent, as before, and the server logs a warning when
+they start mid-stream. The builder is
 `ah_recorder::screen_snapshot`, shared by every serving side; what it does not
 restore is listed in WebUI-PRD.md ("Snapshot on attach"). A snapshot's JSON
 `pty` frame carries `"snapshot": true` and, when known, the PTY `offset` it

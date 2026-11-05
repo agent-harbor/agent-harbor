@@ -83,9 +83,12 @@ An `LlmRequest` with no `exchangeId` becomes an exchange of its own, with no
 bodies (`bodies: "absent"`). This covers sessions without traffic capture.
 
 The assembler is incremental: a live event updates one exchange and the
-threads, with no re-read of the history. `ah_recorder::llm_traffic`, which
-`ah agent replay --print-llm-traffic` prints, keeps its own batch
-reassembly of the same chunks ([What is left](#what-is-left)).
+threads, with no re-read of the history. The chunks themselves are joined by
+one piece of code, `ah_rest_api_contract::llm_traffic_chunks`. Both this view
+and `ah_recorder::llm_traffic`, the report that `ah agent replay
+--print-llm-traffic` prints and the halt investigator reads, use it. It sits
+beside the event types because a dependency on the visualizer would pull
+`ah-credentials` into every user of the recorder.
 
 ### Exchange summary
 
@@ -504,6 +507,3 @@ by the tests. No real credentials are used, and no live provider is called.
 - **Live cursors.** A live exchange's `eventCursor` counts the events the
   stream has applied, so it can differ from the event's position in a
   history read later. The timeline link uses `startedAtMs`, not the cursor.
-- **One reassembly.** `ah_recorder::llm_traffic` (the investigator's report)
-  and `ah_llm_traffic::TrafficView` each join chunks. The report should be
-  built on the view's assembler.
