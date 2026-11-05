@@ -300,7 +300,16 @@ import { HistoryReadRefused } from './history-types';
 import type { ChatHistorySessionDetailDto, ChatHistorySessionItemDto } from './history-types';
 import type { TaskDetailsServices } from './services';
 
-export function createTaskDetailsPageVM(services: TaskDetailsServices) {
+/** Where the page starts; a story or a test opens it collapsed, a viewer toggles it later. */
+export interface TaskDetailsPageOptions {
+  taskListVisible?: boolean;
+  filesVisible?: boolean;
+}
+
+export function createTaskDetailsPageVM(
+  services: TaskDetailsServices,
+  options: TaskDetailsPageOptions = {},
+) {
   const params = {
     get id() {
       return services.router.routeId();
@@ -324,8 +333,8 @@ export function createTaskDetailsPageVM(services: TaskDetailsServices) {
   const [statusFilter, setStatusFilter] = createSignal<string>('all');
   const [showFeedbackPanel, setShowFeedbackPanel] = createSignal(true);
   const [showSemanticSearch, setShowSemanticSearch] = createSignal(false);
-  const [isTaskListVisible, setTaskListVisible] = createSignal(true);
-  const [isFilesVisible, setFilesVisible] = createSignal(true);
+  const [isTaskListVisible, setTaskListVisible] = createSignal(options.taskListVisible ?? true);
+  const [isFilesVisible, setFilesVisible] = createSignal(options.filesVisible ?? true);
   const [promptSubmissionState, setPromptSubmissionState] = createSignal<
     'idle' | 'submitting' | 'unconfirmed' | 'confirmed'
   >('idle');

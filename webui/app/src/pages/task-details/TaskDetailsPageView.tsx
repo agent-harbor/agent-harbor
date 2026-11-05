@@ -694,6 +694,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             <div class="hidden sm:contents" data-testid="open-ide-desktop-actions">
               <OpenInIdeButton
                 taskId={taskId() ?? ''}
+                preferencesClient={api}
                 session={task() ?? null}
                 platformMode={capabilities().mode}
               />
