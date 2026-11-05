@@ -1150,3 +1150,111 @@
     Either answer is better than the present state, where the step runs, fails,
     costs the tests their budget, and records the same skip it would have
     recorded for free.
+
+** The complete account: ephemeral runners plus a job that never completes
+
+   Shard 2/3 of run 42014450537 was cancelled at the cap, and its last steps
+   are the whole story:
+
+   #+begin_example
+   0m    success    Cache Cargo build artifacts
+   115m  cancelled  Build test binaries
+   0m    skipped    Run Rust tests (shard 2/3)
+   0m    skipped    Post Cache Cargo build artifacts
+   #+end_example
+
+   A cold =Build test binaries= needs *at least 115 minutes*, and when the job
+   is cancelled =actions/cache='s post-step is *skipped*, so no cargo cache is
+   written.
+
+   The fact that closes the loop: these runners are *ephemeral*
+   (=eph-win-x64=). Nothing survives a run -- not =YARN_CACHE_FOLDER=, not
+   =CARGO_HOME=, not the browser set. =scripts/run-test-suite.sh= pins those
+   caches to =%LOCALAPPDATA%= for persistence, which is the right thing on a
+   durable runner and buys nothing here. So the only persistence available is
+   =actions/cache=, and it cannot fill, because filling it requires a job that
+   finishes, and finishing requires it to be filled:
+
+   #+begin_example
+   ephemeral runner -> everything cold -> 45.6 dev env + 27.9 JS deps
+       + a >=115 min build -> exceeds the 240 min cap -> cancelled
+       -> post-step skipped -> no cache saved -> next run cold
+   #+end_example
+
+   A month of "the Windows shards never reach their test step" is that cycle.
+   It is not a flaky test, a slow compiler or a bad runner; it is a budget that
+   cannot amortise because the thing that would amortise it is never written.
+
+*** What the 12-minute Playwright bound buys
+
+    | after setup (~8m) | 240 - 8 = 232 |
+    | dev environment   | -45.6 -> 186  |
+    | JS dependencies   | -27.9 -> 158  |
+    | Playwright, was 45| -45 -> 113    |
+    | Playwright, now 12| -12 -> *146*  |
+
+    A >=115 minute build fits in 146 and leaves ~31 minutes for the shard's
+    tests. That is the first arithmetic in this file where a Windows shard can
+    finish -- tight, and *if* it does, the post-step writes the cargo cache and
+    every run after it starts warm, which ends the cycle permanently.
+
+    It is one change away from plausible rather than guaranteed, and the next
+    run is the experiment.
+
+*** If 31 minutes is not enough for the tests
+
+    Then the remedies are the owner's, and they are all cheap next to the
+    present state:
+
+    1. *Populate the caches out of band.* One scheduled job, no tests, a
+       generous cap, whose only purpose is to build the workspace and save the
+       cargo cache (and fetch the browser set once). Every shard then starts
+       warm. This is the fix that matches the diagnosis.
+    2. *Raise the Windows cap* above 240 for the first run only. Crude, and the
+       job comment already notes Windows capacity is scarce.
+    3. *Drop the Playwright step entirely* from these shards, reclaiming the
+       last 12 minutes, since =e2e_migration= records a tracked skip on every
+       Windows run today and loses no coverage that exists.
+    4. *Two shards instead of three.* Fewer cold builds competing for two
+       runners, though each shard then carries more tests.
+
+    The measurements for all four are in this file. What should not happen is
+    another month of reading these cancellations as test failures.
+
+*** The tool store is the biggest prize, and unlike the cargo cache it can bootstrap
+
+    Run 42051550984 added a fact worth more than its own failure. The dev
+    environment provisions third-party archives into
+    =C:\Users\runner\AppData\Local\repro\store\tool-store= on *every*
+    run, because the runners are ephemeral -- and in that run GitHub answered
+    one of those downloads with a 504, so the gate failed at 13.2 minutes
+    having compiled nothing. See the fourteenth entry of
+    [[file:2026-11-04-gpu-server-001-took-two-required-gates-down-mid-run.org]].
+
+    So the 45.6-minute dev environment is not only slow, it is a chain of
+    network fetches, each one able to fail the gate on its own. Two separate
+    costs, one cause.
+
+    *Caching that store is the strongest remedy available here*, and it has a
+    property the cargo cache lacks. =actions/cache='s post-step is skipped when
+    a job is *cancelled*, which is why the cargo cache can never fill -- every
+    Windows shard so far has been cancelled at the cap. It is *not* skipped
+    when a job merely *fails*: darwin's post-steps ran to =success= on a failed
+    job in run 41980483455. A tool-store cache saved by the dev-environment
+    step would therefore populate on the very first run that gets past it,
+    cancelled or not, and every run after would skip both the download and
+    much of the provisioning.
+
+    That plausibly turns 45.6 minutes into a few, which is far more than the 33
+    this file reclaimed from Playwright, and it removes the 504 class of
+    failure entirely.
+
+    *Not attempted here.* The dev environment is the step every other step
+    depends on, this workspace cannot run or even compile anything Windows, and
+    a stale or partial tool store would fail in ways much harder to read than
+    a clean cold start -- the same argument that kept =repro.nim='s browser
+    path and the Linux I/O signal out of this campaign's commits. The key would
+    need to cover the repro pin and =config/windows-pins.json=, and whoever
+    owns the Windows dev environment can judge whether the store is safe to
+    restore wholesale. The measurement justifying it is here; the change is
+    theirs.

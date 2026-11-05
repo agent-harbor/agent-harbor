@@ -49,6 +49,9 @@ pub async fn get_inbox(
     let org_id = tenant_ctx.org_id().as_ref().to_string();
     let team = team_ctx.team().map(|team| team.as_str());
     let allow_unscoped = matches!(state.config.deployment_mode, DeploymentMode::SingleUser);
+    // The filters name this server's organizations and projects, which a
+    // connected server does not share: a filtered read is this server's own.
+    let scoped = scope.org_id.is_some() || scope.project_id.is_some();
     let filters = FilterQuery {
         org_id: scope.org_id,
         project_id: scope.project_id,
@@ -57,5 +60,11 @@ pub async fn get_inbox(
     let inbox = crate::inbox::inbox_for(&state, &filters, &org_id, team, allow_unscoped)
         .await
         .map_err(|error| ServerError::Internal(format!("the inbox could not be read: {error}")))?;
-    Ok(Json(inbox))
+    // A daemon with a fleet serves its servers' items too
+    // (`specs/Inbox-Prioritization.md` § "A fleet's inbox through the local
+    // daemon"); a server without one serves its own unchanged.
+    if scoped {
+        return Ok(Json(inbox));
+    }
+    Ok(Json(crate::inbox::with_fleet(&state, inbox).await))
 }

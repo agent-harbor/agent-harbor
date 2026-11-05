@@ -300,7 +300,24 @@ import { HistoryReadRefused } from './history-types';
 import type { ChatHistorySessionDetailDto, ChatHistorySessionItemDto } from './history-types';
 import type { TaskDetailsServices } from './services';
 
-export function createTaskDetailsPageVM(services: TaskDetailsServices) {
+/** Where the page starts; a story or a test opens it collapsed, a viewer toggles it later. */
+export interface TaskDetailsPageOptions {
+  taskListVisible?: boolean;
+  filesVisible?: boolean;
+  /**
+   * Whether this is the page on screen (TDP-AREQ1). A warm page, kept mounted
+   * off-screen so that Next is a visibility swap, answers no window shortcut
+   * and leaves the shared state (the inbox "seen" mark, the URL query) alone.
+   * Default: always active.
+   */
+  active?: () => boolean;
+}
+
+export function createTaskDetailsPageVM(
+  services: TaskDetailsServices,
+  options: TaskDetailsPageOptions = {},
+) {
+  const active = options.active ?? (() => true);
   const params = {
     get id() {
       return services.router.routeId();
@@ -324,8 +341,8 @@ export function createTaskDetailsPageVM(services: TaskDetailsServices) {
   const [statusFilter, setStatusFilter] = createSignal<string>('all');
   const [showFeedbackPanel, setShowFeedbackPanel] = createSignal(true);
   const [showSemanticSearch, setShowSemanticSearch] = createSignal(false);
-  const [isTaskListVisible, setTaskListVisible] = createSignal(true);
-  const [isFilesVisible, setFilesVisible] = createSignal(true);
+  const [isTaskListVisible, setTaskListVisible] = createSignal(options.taskListVisible ?? true);
+  const [isFilesVisible, setFilesVisible] = createSignal(options.filesVisible ?? true);
   const [promptSubmissionState, setPromptSubmissionState] = createSignal<
     'idle' | 'submitting' | 'unconfirmed' | 'confirmed'
   >('idle');
@@ -389,7 +406,8 @@ export function createTaskDetailsPageVM(services: TaskDetailsServices) {
   // visibility swap and the xterm instance and its socket survive.
   const [terminalOpened, setTerminalOpened] = createSignal(false);
   createEffect(() => {
-    if (centerView() === 'terminal') setTerminalOpened(true);
+    // A warm page (TDP-AREQ1) opens no socket until it is on screen.
+    if (centerView() === 'terminal' && active()) setTerminalOpened(true);
   });
   const [terminalGrid, setTerminalGrid] = createSignal<TerminalGridSize>({ cols: 80, rows: 24 });
   let filesVisibleBeforeTerminal = true;
@@ -1780,6 +1798,7 @@ export function createTaskDetailsPageVM(services: TaskDetailsServices) {
   onMount(() => {
     if (typeof window === 'undefined') return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (!active()) return;
       if ((e.ctrlKey || e.metaKey) && (e.key === 'm' || e.key === 'M')) {
         // Don't hijack Ctrl+M when the user is typing in a text field; the
         // browser already uses it for "add bookmark" / nothing meaningful in
@@ -1988,6 +2007,7 @@ export function createTaskDetailsPageVM(services: TaskDetailsServices) {
     if (typeof window === 'undefined') return;
 
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (!active()) return;
       // An Esc already handled (a popup closing) is not a request to leave.
       if (event.key === 'Escape' && !event.defaultPrevented) {
         event.preventDefault();
@@ -2048,6 +2068,7 @@ export function createTaskDetailsPageVM(services: TaskDetailsServices) {
     handleScrubberMomentClick,
     handleSessionSelection,
     handleStopFocusedSession,
+    active,
     handleSubmitPrompt,
     handleTimelineBranch,
     healthChips,
