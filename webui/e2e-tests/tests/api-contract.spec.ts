@@ -4,6 +4,7 @@
  */
 
 import { test, expect } from '@playwright/test';
+import { MockServerClient } from '../test-helpers/mock-server';
 
 // These tests hit the Rust mock REST server directly. `start-servers.sh` spawns
 // it on a dynamic port and exports MOCK_API_BASE_URL, which the `api-tests`
@@ -439,5 +440,184 @@ test.describe('API Contract Tests', () => {
 
       expect(response.status()).toBeGreaterThanOrEqual(400);
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Inbox Prioritization M5: the mock server's `/api/v1/inbox` and the sessions'
+// `cacheWarmth` validate against the Rust server's own OpenAPI document
+// (`/api/v1/openapi.json`, generated from the contract types), so the WebUI's
+// E2E tests run against the shape production serves.
+// ---------------------------------------------------------------------------
+
+type Schema = Record<string, any>;
+
+/**
+ * Validate `value` against an OpenAPI 3 schema, resolving `$ref`s in
+ * `document`. Covers what the generated schemas use: `$ref`, `type` (one or a
+ * list, `null` included), `enum`, `required`, `properties`, `items`,
+ * `additionalProperties` (as a schema) and `allOf` / `oneOf` / `anyOf`.
+ * Returns the problems found, each with the JSON path it was found at.
+ */
+function validate(value: unknown, schema: Schema, document: Schema, path = '$'): string[] {
+  if (schema['$ref']) {
+    const name = String(schema['$ref']).replace('#/components/schemas/', '');
+    const target = document['components']?.['schemas']?.[name];
+    if (!target) return [`${path}: unresolved ${schema['$ref']}`];
+    return validate(value, target, document, path);
+  }
+  for (const part of schema['allOf'] ?? []) {
+    const problems = validate(value, part, document, path);
+    if (problems.length) return problems;
+  }
+  for (const key of ['oneOf', 'anyOf'] as const) {
+    if (schema[key]) {
+      const fits = (schema[key] as Schema[]).some(
+        part => validate(value, part, document, path).length === 0,
+      );
+      if (!fits) return [`${path}: matches none of ${key}`];
+    }
+  }
+  const types: string[] =
+    schema['type'] === undefined
+      ? []
+      : Array.isArray(schema['type'])
+        ? schema['type']
+        : [schema['type']];
+  if (value === null) {
+    return types.length === 0 || types.includes('null') || schema['nullable']
+      ? []
+      : [`${path}: null is not ${types.join('|')}`];
+  }
+  const kind = Array.isArray(value) ? 'array' : Number.isInteger(value) ? 'integer' : typeof value;
+  // `null` matches only a null (handled above), never another value.
+  const typeFits = (type: string) => type === kind || (type === 'number' && kind === 'integer');
+  if (types.length > 0 && !types.some(typeFits)) {
+    return [`${path}: ${kind} is not ${types.join('|')}`];
+  }
+  if (schema['enum'] && !schema['enum'].includes(value)) {
+    return [`${path}: ${JSON.stringify(value)} is not one of ${JSON.stringify(schema['enum'])}`];
+  }
+  const problems: string[] = [];
+  if (Array.isArray(value) && schema['items']) {
+    value.forEach((item, index) =>
+      problems.push(...validate(item, schema['items'], document, `${path}[${index}]`)),
+    );
+  }
+  if (kind === 'object') {
+    const record = value as Record<string, unknown>;
+    for (const required of schema['required'] ?? []) {
+      if (!(required in record)) problems.push(`${path}: missing ${required}`);
+    }
+    for (const [key, child] of Object.entries(record)) {
+      const property = schema['properties']?.[key];
+      if (property) {
+        problems.push(...validate(child, property, document, `${path}.${key}`));
+      } else if (typeof schema['additionalProperties'] === 'object') {
+        problems.push(
+          ...validate(child, schema['additionalProperties'], document, `${path}.${key}`),
+        );
+      }
+    }
+  }
+  return problems;
+}
+
+test.describe('Inbox API contract', () => {
+  test('mock server inbox matches the server contract', async ({ request }) => {
+    const mock = new MockServerClient();
+    const context = mock.createTestContext('inbox-contract');
+    const now = Date.now();
+    await context.setSessionsState([
+      {
+        id: 'inbox-contract-warm',
+        status: 'running',
+        prompt: 'Contract: warm',
+        priority: 'high',
+        agent: {
+          agent: { software: 'Opencode', version: 'latest' },
+          model: 'claude-sonnet-4-5',
+          count: 1,
+          settings: {},
+        },
+      },
+      { id: 'inbox-contract-question', status: 'stopped', prompt: 'Contract: question' },
+    ]);
+    await context.pushEvents('inbox-contract-warm', [
+      {
+        type: 'llm_request',
+        model: 'claude-sonnet-4-5',
+        messageCount: 3,
+        responseSummary: 'done',
+        hasToolCalls: false,
+        usage: {
+          source: 'proxy_response',
+          inputTokens: 20,
+          outputTokens: 400,
+          cacheReadInputTokens: 0,
+          cacheCreationInputTokens: 150_000,
+        },
+        isSessionTied: true,
+        timestamp: now - 20_000,
+        capture: { providerHost: 'api.anthropic.com' },
+      },
+      { type: 'session_awaiting_input', request: 'claude-stop-hook', timestamp: now - 15_000 },
+    ]);
+    await context.pushEvents('inbox-contract-question', [
+      {
+        type: 'agent_question',
+        request: 'q-1',
+        kind: 'free_form',
+        prompt: 'Which branch?',
+        options: [],
+        timestamp: now - 60_000,
+      },
+      { type: 'session_awaiting_input', request: 'q-1', timestamp: now - 60_000 },
+    ]);
+    const query = new URLSearchParams(context.getQueryParams()).toString();
+
+    const document = (await (await request.get('/api/v1/openapi.json')).json()) as Schema;
+    const schemaOf = (name: string): Schema => {
+      const schema = document['components']?.['schemas']?.[name];
+      expect(schema, `the OpenAPI document defines ${name}`).toBeTruthy();
+      return schema;
+    };
+
+    const inboxResponse = await request.get(`/api/v1/inbox?${query}`);
+    expect(inboxResponse.ok()).toBeTruthy();
+    const inbox = await inboxResponse.json();
+    expect(validate(inbox, schemaOf('InboxResponse'), document)).toEqual([]);
+    // Vacuity: both seeded items are there, one warm with a boost and one a
+    // question, so the optional parts of the shape were validated too.
+    const items = inbox.items as Array<Record<string, any>>;
+    const warm = items.find(item => item.session.id === 'inbox-contract-warm');
+    const question = items.find(item => item.session.id === 'inbox-contract-question');
+    expect(warm?.cacheWarmth?.state).toBe('warm');
+    expect(warm?.boost?.reasons).toContain('cache_warm');
+    expect(question?.kind).toBe('blocked_question');
+    expect(question?.question).toBe('Which branch?');
+    // A malformed copy fails, so the validator is not vacuous.
+    expect(
+      validate(
+        { ...inbox, items: [{ ...warm, kind: 'nap' }] },
+        schemaOf('InboxResponse'),
+        document,
+      ),
+    ).not.toEqual([]);
+    // ... and so does a bad value inside an optional (nullable) object.
+    expect(
+      validate(
+        { ...inbox, items: [{ ...warm, boost: { ...warm!.boost, reasons: ['nap'] } }] },
+        schemaOf('InboxResponse'),
+        document,
+      ),
+    ).not.toEqual([]);
+
+    const sessions = await (await request.get(`/api/v1/sessions?${query}`)).json();
+    const listed = (sessions.items as Array<Record<string, any>>).find(
+      session => session.id === 'inbox-contract-warm',
+    );
+    expect(listed?.cacheWarmth).toBeTruthy();
+    expect(validate(listed!.cacheWarmth, schemaOf('SessionCacheWarmth'), document)).toEqual([]);
   });
 });

@@ -109,7 +109,18 @@ pub fn resolution_store_over(
     config: &crate::config::ConfigResult,
     installed_roots: Vec<std::path::PathBuf>,
 ) -> ah_extras::builtin::InstalledWithBuiltins {
-    let ah_lib = builtin_ah_lib(&config.resolved_json, &config.provenance);
+    resolution_store_in(&config.resolved_json, &config.provenance, installed_roots)
+}
+
+/// [`resolution_store_over`] from the parts of a resolved configuration, for a
+/// caller that holds a [`config_core::Resolved`] rather than a
+/// [`crate::config::ConfigResult`] (`ah task create`).
+pub fn resolution_store_in(
+    resolved: &serde_json::Value,
+    provenance: &config_core::provenance::Provenance,
+    installed_roots: Vec<std::path::PathBuf>,
+) -> ah_extras::builtin::InstalledWithBuiltins {
+    let ah_lib = builtin_ah_lib(resolved, provenance);
     ah_extras::builtin::InstalledWithBuiltins::new(installed_roots, &ah_lib)
 }
 
@@ -151,4 +162,50 @@ pub fn configured_effective_names(
         }
     }
     names.into_iter().collect()
+}
+
+pub use ah_extras::with_selection::{
+    WithSelectionError, describe_known_extensions, expand_connector_selection,
+    expand_connector_selection_in,
+};
+
+/// Expand the `--with` references `references` (bare `name[@version]`) of a
+/// launch into the references to put in the effective set: a requested SaaS
+/// connector or department preset also brings its transitive `depends_on`
+/// Extensions (`finance-suite` enables `stripe-finance`,
+/// `quickbooks-accounting`, … and the practice they build on), and an unknown
+/// name fails closed with the Extensions that do exist.
+///
+/// This is the one `--with <connector>` expansion shared by `ah claude|codex|…
+/// --with`, `ah agent start --with`, `ah task create --with` and `ah workspace
+/// init --with`; `store` is the store the launch resolves names in
+/// ([`resolution_store`]). See [`ah_extras::with_selection`] for the ordering,
+/// deduplication and cycle rules.
+pub fn expand_with_references(
+    references: &[String],
+    store: &dyn ah_extras::store::ExtensionStore,
+) -> Result<Vec<String>, WithSelectionError> {
+    expand_connector_selection_in(references, store)
+}
+
+/// [`expand_with_references`] over raw `--with` flag values
+/// (`name[@version][:key=value[,key=value…]]`): the inline per-task option
+/// suffix is parsed and dropped (it rides the materialization option map, not
+/// the set), and a malformed selector is an error.
+///
+/// # Errors
+///
+/// A malformed selector, an unknown Extension or a missing dependency, each
+/// naming the offending `--with` entry.
+pub fn expand_with_flags(
+    with: &[String],
+    store: &dyn ah_extras::store::ExtensionStore,
+) -> anyhow::Result<Vec<String>> {
+    let mut references = Vec::with_capacity(with.len());
+    for entry in with {
+        let selector =
+            ah_extras::parse_with_selector(entry).map_err(|message| anyhow::anyhow!(message))?;
+        references.push(selector.reference);
+    }
+    expand_with_references(&references, store).map_err(anyhow::Error::new)
 }

@@ -97,9 +97,15 @@ impl Env {
     }
 
     /// Variables a developer's own session or host would leak into the test:
-    /// its `ah` (Home Manager's `AH_BIN`), and its recorder's daemon route.
-    const SCRUBBED: [&'static str; 6] = [
+    /// its `ah` (Home Manager's `AH_BIN`) and the runtime its package names
+    /// (`AH_RUNTIME_ROOT` and what a launcher derives from it, which Home
+    /// Manager also exports), and its recorder's daemon route.
+    const SCRUBBED: [&'static str; 10] = [
         "AH_BIN",
+        "AH_RUNTIME_ROOT",
+        "AH_RUNTIME_ROOT_CHANNEL",
+        "AH_LIB_DIR",
+        "AH_SANDBOX_TOOLS_DIR",
         "AH_DAEMON_PAYLOAD_VERSION",
         "AH_DAEMON_SPAWN_SOCKET",
         "AH_DAEMON_SPAWN_OWNER_PID",
@@ -485,6 +491,152 @@ fn daemon_spawned_in_an_agent_tree_outlives_the_session() -> Result<()> {
     Ok(())
 }
 
+/// A daemon started through a wrapper (its identity names the wrapper, as the
+/// activation's hand-over successor names the package's `bin/ah`) is the same
+/// package as a client running the binary that wrapper execs under the same
+/// runtime root (its identity names that binary, as `ah review` and every
+/// client without `AH_BIN` do). The client must use the daemon. On
+/// nixos-ci-bare-001 such a client replaced the hand-over successor with a
+/// daemon of the very same package, ending its sessions for nothing
+/// (`specs/Live-Upgrades.md` § Daemon identity).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_client_of_the_binary_a_wrapper_execs_keeps_that_wrappers_daemon() -> Result<()> {
+    let env = Env::new()?;
+    let outcome = strict_binary_client_against_wrapper_daemon(&env, &env.current_root())?;
+    assert!(
+        outcome.client_succeeded,
+        "the client did not reach a daemon: {}; {}",
+        outcome.client_stderr,
+        env.hint()
+    );
+    assert_eq!(
+        outcome.after,
+        outcome.before,
+        "a client of the wrapped binary replaced the wrapper's daemon of the same package; {}",
+        env.hint()
+    );
+    let log = std::fs::read_to_string(env.root.join("daemon.log")).unwrap_or_default();
+    assert!(
+        log.contains("another launcher of this client's own package"),
+        "the client kept the daemon without the same-package rule, so the test proves nothing; {}",
+        env.hint()
+    );
+    env.passed();
+    Ok(())
+}
+
+/// The same binary under another runtime root is another package (a Nix
+/// package that wraps one unchanged binary with other libraries or sandbox
+/// tools): its client still replaces the daemon, as the identity rule says
+/// when no build is current.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_client_of_the_same_binary_from_another_package_replaces_the_daemon() -> Result<()> {
+    let env = Env::new()?;
+    let other_root = env.root.join("other-root");
+    std::fs::create_dir_all(&other_root)?;
+    let outcome = strict_binary_client_against_wrapper_daemon(&env, &other_root)?;
+    assert!(
+        outcome.client_succeeded,
+        "the client did not reach a daemon: {}; {}",
+        outcome.client_stderr,
+        env.hint()
+    );
+    assert_ne!(
+        outcome.after.0,
+        outcome.before.0,
+        "a client of another package of the same binary kept the daemon; {}",
+        env.hint()
+    );
+    env.passed();
+    Ok(())
+}
+
+/// What [`strict_binary_client_against_wrapper_daemon`] observed: the
+/// daemon's `(pid, version)` before and after the client ran.
+#[cfg(target_os = "linux")]
+struct ClientOutcome {
+    before: (u32, String),
+    after: (u32, String),
+    client_succeeded: bool,
+    client_stderr: String,
+}
+
+/// Starts a daemon through a wrapper of this build under
+/// [`Env::current_root`], then runs a strict client of the binary itself
+/// (no `AH_BIN`, so its identity names the binary) with `AH_RUNTIME_ROOT` set
+/// to `client_runtime_root`. Every daemon involved is stopped gracefully
+/// before returning, so the client's sandbox job ends with it.
+#[cfg(target_os = "linux")]
+fn strict_binary_client_against_wrapper_daemon(
+    env: &Env,
+    client_runtime_root: &Path,
+) -> Result<ClientOutcome> {
+    let wrapper = env.wrapper_in(&env.current_root())?;
+    let daemon = spawn_daemon(env, &wrapper)?;
+    let before = wait_for_pid_file(env, Duration::from_secs(60))?;
+    assert_ne!(
+        before.version,
+        ah_cli::daemon::payload_version_for_executable(&env.ah_bin),
+        "the wrapper's daemon must publish another identity than the binary for this test to mean anything"
+    );
+
+    // A strict client: an observer such as `ah session list` never replaces
+    // a daemon. A detached sandbox job ensures the daemon, then posts a job
+    // that runs `true`; its success shows the client reached a daemon.
+    let output = env
+        .command(&env.ah_bin)
+        .env("AH_RUNTIME_ROOT", client_runtime_root)
+        .args(["sandbox", "--detach", "--ttl", "60", "--", "true"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .context("running ah sandbox --detach")?;
+    std::fs::write(env.root.join("client.stdout.log"), &output.stdout)?;
+    std::fs::write(env.root.join("client.stderr.log"), &output.stderr)?;
+    // Read without `?`: a replacement daemon is not this test's child, so it
+    // must be stopped before any early return.
+    let after = read_pid_file_opt(&env.pid_file);
+
+    let replacement = after.as_ref().ok().and_then(Option::as_ref).map(|pf| pf.pid);
+    for pid in replacement.into_iter().chain([before.pid]) {
+        stop_gracefully(pid);
+    }
+    drop(daemon);
+    let after = after?.context("no PID file after the client ran")?;
+    Ok(ClientOutcome {
+        before: (before.pid, before.version),
+        after: (after.pid, after.version),
+        client_succeeded: output.status.success() && !output.stdout.is_empty(),
+        client_stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
+}
+
+/// SIGTERM `pid` (a daemon this test started or its PID file names) and wait
+/// up to 30 s for it to exit, so it retires what it launched. A daemon that is
+/// this test's own child stays a zombie until it is reaped, which counts as
+/// exited.
+#[cfg(target_os = "linux")]
+fn stop_gracefully(pid: u32) {
+    let alive = || {
+        pid_running(pid)
+            && std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
+                // `pid (comm) state …`: the state follows the last `)`.
+                stat.rsplit_once(')')
+                    .is_none_or(|(_, rest)| !rest.trim_start().starts_with('Z'))
+            })
+    };
+    if !alive() {
+        return;
+    }
+    let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).status();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while alive() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// `home-switch` runs the activation on every switch, also when the pin did not
 /// change. Activating the installed version the running daemon already runs
 /// must leave that daemon alone: a hand-over there restarts the daemon for
@@ -672,6 +824,169 @@ fn a_daemon_whose_exit_handler_hangs_still_exits() -> Result<()> {
     assert!(
         log.contains("registering an exit handler that never returns"),
         "the test hook was not armed, so the test proves nothing; {}",
+        env.hint()
+    );
+    env.passed();
+    Ok(())
+}
+
+/// Daemon A runs; its PID file and instance-lock file are removed and daemon
+/// B starts on the same coordinates, taking a lock of its own on the new lock
+/// file and the same socket paths. That is how primaries ended up running for
+/// hours beside their successor on nixos-ci-bare-001
+/// (issue `2026-11-04-replaced-primary-daemons-keep-running-for-hours`).
+/// Returns A, B's PID-file record, and B.
+fn displace_a_daemon(env: &Env, a_env: &[(&str, &str)]) -> Result<(Owned, DaemonPidFile, Owned)> {
+    // Longer than B's start, so B has taken the coordinates over (and bound
+    // the sockets) before A first looks: A's exit must then leave them alone.
+    let mut cmd = env.command(&env.ah_bin);
+    cmd.env("AH_DAEMON_DISPLACEMENT_CHECK_SECS", "8");
+    for (key, value) in a_env {
+        cmd.env(key, value);
+    }
+    let a = spawn_daemon_with(env, cmd)?;
+    let a_record = wait_for_pid_file(env, Duration::from_secs(60))?;
+    std::fs::remove_file(ah_server::pidfile::instance_lock_path(&env.pid_file))?;
+    std::fs::remove_file(&env.pid_file)?;
+    let b = spawn_daemon(env, &env.ah_bin)?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let b_record = loop {
+        if let Ok(Some(record)) = read_pid_file_opt(&env.pid_file) {
+            if record.pid != a_record.pid && pid_running(record.pid) {
+                break record;
+            }
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "the second daemon did not publish the PID file; {}",
+                env.hint()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    Ok((a, b_record, b))
+}
+
+/// Waits up to `timeout` for the test's own child `daemon` to exit.
+fn exited_within(daemon: &mut Owned, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if matches!(daemon.0.try_wait(), Ok(Some(_))) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+/// A displaced daemon with no children leaves within seconds, and leaves its
+/// successor's PID file and sockets alone.
+#[test]
+fn a_displaced_daemon_without_children_exits() -> Result<()> {
+    let env = Env::new()?;
+    let (mut a, b_record, _b) = displace_a_daemon(&env, &[])?;
+    assert!(
+        exited_within(&mut a, Duration::from_secs(30)),
+        "the displaced daemon is still running; {}",
+        env.hint()
+    );
+    let after = read_pid_file_opt(&env.pid_file)?.context("the successor's PID file is gone")?;
+    assert_eq!(
+        after.pid,
+        b_record.pid,
+        "the PID file no longer names the successor; {}",
+        env.hint()
+    );
+    assert!(
+        pid_running(b_record.pid),
+        "the successor died; {}",
+        env.hint()
+    );
+    assert!(
+        std::os::unix::net::UnixStream::connect(&env.control_sock).is_ok(),
+        "the successor's control socket is gone; {}",
+        env.hint()
+    );
+    env.passed();
+    Ok(())
+}
+
+/// A displaced daemon that still has a child keeps running while the child
+/// lives (a session it serves is not cut off), then leaves.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_displaced_daemon_waits_for_its_children() -> Result<()> {
+    let env = Env::new()?;
+    let (mut a, b_record, _b) = displace_a_daemon(&env, &[("AH_DAEMON_TEST_CHILD_SECS", "40")])?;
+    assert!(
+        !exited_within(&mut a, Duration::from_secs(4)),
+        "the displaced daemon left while its child was still running; {}",
+        env.hint()
+    );
+    assert!(
+        exited_within(&mut a, Duration::from_secs(75)),
+        "the displaced daemon did not leave after its child ended; {}",
+        env.hint()
+    );
+    assert!(
+        pid_running(b_record.pid),
+        "the successor died; {}",
+        env.hint()
+    );
+    env.passed();
+    Ok(())
+}
+
+/// A daemon whose instance-lock file is only removed, with no daemon taking
+/// its place, was not displaced: it stays, and takes the lock again.
+#[test]
+fn a_daemon_whose_lock_file_is_only_removed_stays() -> Result<()> {
+    let env = Env::new()?;
+    let mut cmd = env.command(&env.ah_bin);
+    cmd.env("AH_DAEMON_DISPLACEMENT_CHECK_SECS", "1");
+    let mut daemon = spawn_daemon_with(&env, cmd)?;
+    let record = wait_for_pid_file(&env, Duration::from_secs(60))?;
+    std::fs::remove_file(ah_server::pidfile::instance_lock_path(&env.pid_file))?;
+    assert!(
+        !exited_within(&mut daemon, Duration::from_secs(6)),
+        "the only daemon left because its lock file was removed; {}",
+        env.hint()
+    );
+    assert!(
+        ah_server::pidfile::daemon_instance_running(&env.pid_file),
+        "the daemon did not take its instance lock again; {}",
+        env.hint()
+    );
+    assert_eq!(
+        read_pid_file_opt(&env.pid_file)?.map(|pf| pf.pid),
+        Some(record.pid)
+    );
+    env.passed();
+    Ok(())
+}
+
+/// A daemon whose PID file another writer points at a different live process
+/// (a build that takes no instance lock) leaves.
+#[test]
+fn a_daemon_whose_pid_file_names_another_live_process_leaves() -> Result<()> {
+    let env = Env::new()?;
+    let mut cmd = env.command(&env.ah_bin);
+    cmd.env("AH_DAEMON_DISPLACEMENT_CHECK_SECS", "1");
+    let mut daemon = spawn_daemon_with(&env, cmd)?;
+    let record = wait_for_pid_file(&env, Duration::from_secs(60))?;
+    let other = Owned(Command::new("sleep").arg("120").spawn()?);
+    let mut rewritten = serde_json::to_value(&record)?;
+    rewritten["pid"] = other.0.id().into();
+    std::fs::write(&env.pid_file, serde_json::to_vec(&rewritten)?)?;
+    assert!(
+        exited_within(&mut daemon, Duration::from_secs(30)),
+        "the daemon kept running while its PID file named another process; {}",
+        env.hint()
+    );
+    assert_eq!(
+        read_pid_file_opt(&env.pid_file)?.map(|pf| pf.pid),
+        Some(other.0.id()),
+        "the leaving daemon removed a PID file it no longer owned; {}",
         env.hint()
     );
     env.passed();

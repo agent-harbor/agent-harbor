@@ -465,10 +465,19 @@ used only for that one exchange and is never written into the session store.
 #### 2.4.1 What "as long as the daemon is running" means
 
 The auto-enrollment's lifetime is the **daemon's** lifetime, not the disk's.
-When the daemon idles out, is killed, or the machine sleeps or shuts down, the
+When the daemon stops or is killed, or the machine sleeps or shuts down, the
 executor stops heartbeating and the server walks it through the normal presence
 state machine (§6.7.1) to `Lost` and then `Reaped`. Nothing is left behind
-claiming the machine is available. When the daemon comes back — because the
+claiming the machine is available.
+
+The daemon does **not** idle out while it holds an active auto-enrollment
+([Auto-Daemonization.md](Auto-Daemonization.md) §_Activity and idle shutdown_;
+approved by the product owner on 2026-11-04, "Enrolled stays up"). Keeping the
+machine reachable is what the enrollment is for, so the enrollment is itself
+the activity that keeps the daemon up. The daemon's idle timeout
+(`daemon.idle-timeout-secs`) therefore never ends an enrollment: the enrollment
+ends first (`ah logout`, "start tasks from anywhere" turned off), and only then
+can the daemon idle out. When the daemon comes back — because the
 user ran another `ah` command, opened the GUI, or the machine booted with
 the "start automatically" mode enabled — it re-enrolls and the executor
 reappears.
@@ -490,12 +499,13 @@ during onboarding as two checkboxes, **both checked by default**:
 The first governs whether the daemon is resident, and therefore whether the
 enrollment comes back after a reboot; the second governs whether an automatic
 enrollment is kept at all. They are independent: a machine can be resident but
-decline remote work, or accept remote work only while the user is actively
-using Agent Harbor.
+decline remote work, or accept remote work only once the user has started
+Agent Harbor since the computer last started.
 
 Neither checkbox installs anything. The service artifacts are laid down once by
 the installer or the OS package with the privileges that step already has;
-"start at startup" activates a **per-user login registration** and "start tasks
+"start at startup" sets the **run-at-startup setting** (`daemon.autostart`) that
+the always-installed per-user startup service reads at login, and "start tasks
 from anywhere" sets a **config key plus a data row** in `enrollments.toml`. That
 is why onboarding can offer both without an admin prompt. The CLI equivalents
 are `ah server autostart` and `ah server remote-tasks`
@@ -1642,6 +1652,38 @@ Force termination (`ah session cancel`, REST `DELETE /sessions/{id}`). Includes 
 
 Implements `ah session run <SESSION_ID> …`. Request contains command argv, environment delta, working directory, stdio routing, and execution policy (foreground, background, restart-on-exit). Response returns `pid`, `process_id` (stable handle), and a `log_token` for streaming output via the existing event transport.
 
+#### ExecuteAgent: the assembled prompt (server → executor)
+
+`ExecuteAgent` (`PullRpcRequest::ExecuteAgent` in
+`crates/ah-executor-control-proto`) carries, for a session whose prompt the
+server assembles ([Enabled-Practices.md → Prompt assembly](Enabled-Practices.md#prompt-assembly)),
+the optional `prompt_snapshot`: the JSON prompt snapshot the server recorded
+for the session. It is instruction text, never a credential. The executor
+verifies it (its format, its delivery channel and the hash of its system
+text) before anything runs and delivers it to the agent unchanged, as a local
+launcher's `--prompt-snapshot` does: the system text on the agent's own
+system-prompt channel (Claude Code's `--append-system-prompt` or
+`--system-prompt`), or in front of the first user turn when the agent has none
+(an external ACP agent behind `ah tui acp-client`), and the task fragments in
+front of the first user turn. A snapshot it cannot verify or deliver (an
+agent it cannot identify, a run with no first user turn to carry it) is
+refused with `prompt_snapshot_refused` and nothing is launched; the gateway
+treats the code as terminal. Only an executor that advertises
+`sessions.prompt_snapshot` (§6.8) is sent one: an executor built before the
+field would decode the request and drop the snapshot.
+
+`ResumeAgent` carries the same optional `prompt_snapshot` when it resumes an
+archived session whose source ran with an assembled prompt: the snapshot the
+hub recorded for the continuation, a copy of its source's. The resumed
+transcript already holds the source's first user turn and whatever rode it,
+so the executor applies only the system text again, on the agent's own
+system-prompt channel (Claude Code's `--append-system-prompt` or
+`--system-prompt`); when the snapshot recorded such a channel and the agent
+resumed in has none, the system text goes in front of the resumed turn. A
+snapshot that does not verify, and one on a resume of a native session (which
+the hub never recorded), are refused with `prompt_snapshot_refused` before
+anything is downloaded or run.
+
 #### ExecuteOperation / CancelOperation (server → executor)
 
 Runs a durable task operation's pinned program — a `script` operation's
@@ -2143,6 +2185,7 @@ that executor. A host that is not a vault device advertises nothing.
 | `crypto`     | `secure_enclave`       | `vendor: apple\|amd-sev\|intel-tdx`                                                                                                                                                                                 | —                                                                                                                                                                                                                                                                                                                                          |
 | `operations` | `program`              | `workflowCommands: {<name>: {digest, interpreter?, idempotent, timeoutSeconds?, inputSchema?, outputSchema?, description?}}`, `workflowPins: ["<name>@<digest>"]`, `interpreters: ["node", "python", "bash", "sh"]` | Runs task operations' pinned programs (`ExecuteOperation`, §6.3); the commands are the executor's own registrations, and `interpreters` lists the script interpreters on the `PATH` its executions run with (`[operations] execution-path`, else its own) — a script is placed only where its pinned interpreter is (Graph-Workflows GW4). |
 | `sessions`   | `resume`               | `sources: ["archived", "native"]`                                                                                                                                                                                   | Answers `ResumeAgent` (§6.3) for those source kinds (`native` since FSA7b); the enrollment daemon adds it before the manifest merge, so an override can withdraw it.                                                                                                                                                                       |
+| `sessions`   | `prompt_snapshot`      | —                                                                                                                                                                                                                   | Delivers `ExecuteAgent`'s and `ResumeAgent`'s `prompt_snapshot` (§6.3) to the agent; added like `sessions.resume`. Required to place a session whose prompt the server assembles.                                                                                                                                                          |
 | `os`         | `*`                    | `family, version, kernel`                                                                                                                                                                                           | Always emitted (one per executor).                                                                                                                                                                                                                                                                                                         |
 
 Feature names are stable; attributes may extend by appending new

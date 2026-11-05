@@ -1,0 +1,72 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The services the task details page ViewModel uses (specs/WebUI-Testing-
+ * Architecture.md, WTA-AREQ3 and WTA-AREQ8). The ViewModel reaches the world
+ * only through this object: the production route supplies the live
+ * implementation (`live-services.ts`), and Storybook and tests supply a fake
+ * over fixtures. "StoryBook is supposed to mock only services used by the
+ * ViewModels" (operator, 2026-11-05): this interface is that list.
+ *
+ * Types only, so the ViewModel, the View and any fake may import it.
+ */
+
+import type { Accessor } from 'solid-js';
+
+import type { apiClient } from '../../lib/api.js';
+import type { PlatformCapabilities } from '../../contexts/PlatformContext';
+import type { BreadcrumbItem } from '../../contexts/BreadcrumbContext';
+import type { StepUpRequirement } from '../../lib/data-access';
+import type { CenterView } from '../../viewmodel/center-view-vm';
+import type { HistoryFacets } from '@agent-harbor/webui-shared/lib/history-completion';
+import type { SessionListStore } from '../../state/session-list-store';
+import type { subscribeToSession } from '../../lib/sse-manager.js';
+import type { ChatHistorySessionDetailDto, ChatHistorySessionItemDto } from './history-types';
+
+/** The REST client; a fake implements the methods the page calls. */
+export type TaskDetailsApi = typeof apiClient;
+
+/** The live session event subscription (one multiplexed SSE per session). */
+export type SessionEvents = typeof subscribeToSession;
+
+/** The encrypted chat-history reads behind the left sidebar. */
+export interface HistoryService {
+  /** The facet values for completion and the advanced-search panel. */
+  facets(): Promise<HistoryFacets>;
+  /** One chat transcript; `stepUp` is set when the daemon asks for a step-up. */
+  detail(
+    sessionId: string,
+  ): Promise<{ detail: ChatHistorySessionDetailDto | null; stepUp: StepUpRequirement | null }>;
+}
+
+/** The viewer's remembered choices, kept per browser. */
+export interface PreferencesService {
+  readCenterView(): CenterView | null;
+  writeCenterView(view: CenterView): void;
+}
+
+/** The router, as the page needs it. The route builds this from its hooks. */
+export interface RouterService {
+  /** The route's id parameter (a task, session or chat id). */
+  routeId: Accessor<string | undefined>;
+  navigate(path: string): void;
+  /** The URL's query parameters (`?q=` carries the sidebar query). */
+  searchParams: Accessor<Record<string, string | string[] | undefined>>;
+  setSearchParams(
+    params: Record<string, string | undefined>,
+    options?: { replace?: boolean },
+  ): void;
+}
+
+export interface TaskDetailsServices {
+  api: TaskDetailsApi;
+  events: SessionEvents;
+  history: HistoryService;
+  /** The app-wide sessions sidebar list (TDP-AREQ12, TDP-AREQ14). */
+  sessionList: SessionListStore<ChatHistorySessionItemDto>;
+  preferences: PreferencesService;
+  router: RouterService;
+  breadcrumbs: { set(crumbs: BreadcrumbItem[]): void };
+  platform: { capabilities: Accessor<PlatformCapabilities> };
+}

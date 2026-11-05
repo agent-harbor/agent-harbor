@@ -60,7 +60,7 @@ cannot). The strongest observed pattern is an agentic supervisor whose every
 mechanical action is a deterministic, verifiable tool call.
 
 _(Case study: the 2026-07 review program — agentic triage/apply/converge over
-rigid `repomix` / `ah ask --incognito` / lint / commit sub-steps.)_
+rigid `repomix` / `ah ask --private` / lint / commit sub-steps.)_
 
 ## Scaffolding every agentic loop needs
 

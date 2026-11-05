@@ -44,6 +44,35 @@
     deadline" line. Also wanted: who replaced them at 02:24, 02:29, 05:05 and
     06:52 (an "ah_server::client" replacement warning, or a hand-over).
 
+* Fix (2026-11-05)
+
+  Whatever takes the coordinates over, the daemon now notices and leaves
+  (specs/Live-Upgrades.md § Daemon replacement, "A displaced daemon leaves";
+  =crates/ah-cli/src/daemon/displacement.rs=):
+  - Every 30 s a daemon checks that the instance-lock file at its path is
+    still the one it holds the lock on (=DaemonInstanceLock::still_at=, by
+    device and inode), and that its PID file names no other live process.
+  - When either check fails, it logs who displaced it. It waits until it has
+    no live child process left, which on Linux it reads from =/proc=, and
+    then runs its ordinary shutdown.
+  - That shutdown releases only what it still owns. The PID file is removed
+    only while it names this daemon, and the socket files only while they
+    are the inodes this daemon bound (=SocketCleanup=). So the successor's
+    coordinates are left alone.
+
+  Regression tests (=crates/ah-cli/tests/daemon_live_upgrade_m2.rs=):
+  - =a_displaced_daemon_without_children_exits=: the scenario above. Daemon
+    A runs, its PID and lock files are removed, and daemon B starts on the
+    same paths. A leaves within seconds, and B keeps its PID file, socket and
+    process.
+  - =a_displaced_daemon_waits_for_its_children=: the same displacement while
+    A still has a child.
+
+  How the coordinates were taken over on that host is still not proven. The
+  candidate above (a missing lock file read as "no daemon") stands. The
+  status stays open until the next rollout shows no replaced primary
+  outliving its successor.
+
 * Expected
 
   specs/Auto-Daemonization.md: one per-user daemon. specs/Live-Upgrades.md

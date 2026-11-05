@@ -1,0 +1,163 @@
+#+TITLE: Cargo Target Lifetime Milestones
+
+* Document
+  :PROPERTIES:
+  :status: in_progress
+  :current_milestone: CTL-M2
+  :last_updated: 2026-11-05
+  :executive_summary: Bound the Cargo build output that the dev shell shares across checkouts and sessions, so a host's /home cannot fill with it. CTL-M1 bounds the whole shared root by evicting least-recently-built per-workspace directories (landed). CTL-M2 bounds a single directory that several sessions build into at different revisions, by pruning least-recently-used artifacts inside it. Neither sweep ever removes anything a live build, test or session holds.
+  :next_steps: CTL-M2: write the failing scenario tests first (two revisions sharing one target; a held artifact; a held target of another session), then the in-target pruning, run from run-test-suite.sh before and after a suite.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: CTL-AREQ1 to CTL-AREQ5 in specs/Cargo-Target-Lifetime.md. Operator request ledger row R25 (2026-11-05).
+  :related_specs: [[file:../specs/Cargo-Target-Lifetime.md][Cargo-Target-Lifetime.md]], [[file:../docs/contributors/Cargo-Target-Disk-Policy.md][Cargo-Target-Disk-Policy.md]]
+  :related_issues: issues/2026-10-17-nothing-bounds-the-shared-cargo-target-root-on-dev-hosts.org, issues/2026-10-20-neither-cargo-target-sweep-reclaims-the-space-the-fleet-loses.org, issues/2026-10-21-cargo-target-sweep-cannot-see-repro-sibling-workspaces-so-owned-only-reaches-one-checkout.org
+  :END:
+
+  Every milestone lands on =agents= with a failing test first, proven by
+  running it against the unfixed code. A separate adversarial reviewer
+  session reads it before it is pushed.
+
+  The fleet hosts are ZFS, and every workspace on a host shares reprobuild's
+  clones cache. Nothing in this initiative deletes outside the target root,
+  follows a symlink or mount out of it, or touches a git object store
+  (AGENTS.md, Migration tail caution). Tests use a fake root in a temporary
+  directory and never touch a real one.
+
+** Dependency Graph
+
+   #+begin_example
+   CTL-M1 (whole-root LRU; landed) ── CTL-M2 (pruning inside one directory)
+   #+end_example
+
+   - CTL-M2 reuses CTL-M1's held-detection and lock library
+     (=scripts/lib/cargo-target-root.sh=), so it follows CTL-M1.
+
+* Milestones
+
+** CTL-M1: The shared root is bounded by whole-directory LRU eviction
+   :PROPERTIES:
+   :status: completed
+   :completed: 2026-11-05
+   :commit: b2008c1acb
+   :implementer: the zfs-snapshot-leak session on nixos-ci-bare-002
+   :reviewer: a separate adversarial reviewer session
+   :parallel: no
+   :END:
+
+   Spec: CTL-AREQ1, CTL-AREQ3, CTL-AREQ5.
+
+*** Deliverables
+    - [X] =scripts/sweep-cargo-target-lru.sh=: evicts whole directories,
+      least recently built first, until the root is within 40 % of its volume
+      and 100 GiB is free; minimum idle age 6 h above the floor.
+    - [X] Held directories are never evicted (cwd, executable, open files,
+      mappings, =CARGO_TARGET_DIR=, a held =.cargo-lock=, a mount below);
+      a second check runs at deletion time; refuses to run outside the host
+      PID namespace.
+    - [X] The dev shell starts it detached on entry, rate-limited (hourly;
+      every 5 min below the floor); skipped on GitHub Actions or with
+      =AH_CARGO_TARGET_LRU=0=.
+    - [X] Below the floor on a volume where deleting frees nothing, it stops
+      chasing the floor.
+
+*** Verification
+    - test_name: lru_dirs_go_first_until_the_cap_holds
+      file: tests/sweep-cargo-target-lru-test
+      description: Over the cap, the least-recently-built directories that are not held go first, and eviction stops when the cap holds.
+      status: passing (failed before the script existed, 2026-11-05)
+    - test_name: held_dirs_stay_below_the_floor_at_any_age
+      file: tests/sweep-cargo-target-lru-test
+      description: A directory held through cwd, an open file, a mapping, its executable or CARGO_TARGET_DIR is never evicted, even below the floor.
+      status: passing (failed before the script existed, 2026-11-05)
+    - test_name: second_held_check_at_deletion_time
+      file: tests/sweep-cargo-target-lru-test
+      description: A directory that becomes held after the plan is made is not evicted.
+      status: passing (failed before the script existed, 2026-11-05)
+    - test_name: dir_held_during_the_rename_is_restored
+      file: tests/sweep-cargo-target-lru-test
+      description: A build that takes hold of a directory while it is being renamed out gets it back.
+      status: passing (failed before the script existed, 2026-11-05)
+    - test_name: below_floor_eviction_stops_when_it_frees_nothing
+      file: tests/sweep-cargo-target-lru-test
+      description: Below the floor on a volume where deleting frees nothing, eviction falls back to the cap alone.
+      status: passing (failed before the script existed, 2026-11-05)
+    - test_name: a_root_not_named_cargo_target_is_refused
+      file: tests/sweep-cargo-target-lru-test
+      description: The sweep refuses a root that is not a cargo-target root.
+      status: passing (failed before the script existed, 2026-11-05)
+
+** CTL-M2: One directory shared across revisions is bounded by pruning inside it
+   :PROPERTIES:
+   :status: planned
+   :implementer: the zfs-snapshot-leak session on nixos-ci-bare-002
+   :reviewer: a separate adversarial reviewer session
+   :parallel: no
+   :depends_on: CTL-M1
+   :ledger: R25
+   :END:
+
+   Spec: CTL-AREQ2, CTL-AREQ3, CTL-AREQ4, CTL-AREQ5. Observed on
+   gpu-server-001 (2026-11-05): one directory shared by four sessions grew
+   142 → 296 GB in 12 h, mostly per-revision test binaries in =debug/deps=.
+
+   Design:
+
+    - *What is pruned:* the per-profile artifact sets (=deps/=, =build/=,
+      =.fingerprint/=, =incremental/= sessions) inside one target directory.
+      An artifact is a crate unit, meaning the files that share the unit's
+      hash suffix. A unit is pruned as a whole, so Cargo never sees half of
+      one and rebuilds it cleanly.
+    - *What "used" means:* =run-test-suite.sh= writes a use-stamp before each
+      suite. After the build, every unit whose files were read or written
+      since the stamp is recorded as used by that revision. Access time is not
+      relied on (=relatime=, ZFS =atime=off=); the mtime of fingerprints and
+      the dep-info files Cargo rewrites on each build is used instead. This is
+      the cargo-sweep "files the current build used" idea, adapted to
+      concurrent builds.
+    - *The cap:* per profile, a size cap on the directory (default derived in
+      Cargo-Target-Disk-Policy.md from measured single-revision footprints).
+      Units are pruned least recently used first until the cap holds. Units
+      used by any revision within the last hour, and every unit of a revision
+      whose suite is still running, are never pruned.
+    - *Held:* the same detector as CTL-M1, applied to files rather than
+      directories: open files, mappings, executables and cwd under the
+      directory. A held file keeps its whole unit. A held =.cargo-lock=
+      defers pruning of that profile to the next run instead of blocking.
+    - *Trigger:* =run-test-suite.sh= before and after each suite, and the
+      dev-shell sweep. Rate-limited per directory, with a lock per directory;
+      never blocks a suite (it runs with a time bound and is skipped when the
+      lock is busy).
+
+*** Deliverables
+    - [ ] =scripts/prune-cargo-target-units.sh= (or an extension of the
+      LRU sweep) implementing the design, with =--dry-run=.
+    - [ ] =run-test-suite.sh= writes the use-stamp and runs the pruning
+      before and after a suite.
+    - [ ] Cargo-Target-Disk-Policy.md: the per-profile cap with the
+      measurements behind it.
+    - [ ] Issue 2026-10-20 records the decision and is resolved.
+
+*** Verification
+    - test_name: a_target_shared_by_two_revisions_stays_within_its_cap
+      file: tests/prune-cargo-target-units-test
+      description: Two revisions of a small fixture workspace build and test alternately in one target directory for several rounds; with pruning, the directory stays within its cap; without it, it grows each round.
+      status: pending (CTL-M2 not started)
+    - test_name: the_current_revisions_artifacts_survive_pruning
+      file: tests/prune-cargo-target-units-test
+      description: After pruning, the revision whose suite just ran rebuilds nothing (cargo reports every unit fresh).
+      status: pending (CTL-M2 not started)
+    - test_name: pruning_never_removes_an_artifact_a_live_process_holds
+      file: tests/prune-cargo-target-units-test
+      description: A test binary that a live process executes, and a file a process holds open, survive pruning together with their units, even when they are least recently used.
+      status: pending (CTL-M2 not started)
+    - test_name: pruning_never_removes_a_target_another_live_session_uses
+      file: tests/prune-cargo-target-units-test
+      description: Units of a second session whose suite is running in the same directory, and a directory named by a live process's CARGO_TARGET_DIR, are kept.
+      status: pending (CTL-M2 not started)
+    - test_name: pruning_stays_inside_the_target_root
+      file: tests/prune-cargo-target-units-test
+      description: A symlink inside the target that points outside the root, and a path with .. components, are never followed or removed.
+      status: pending (CTL-M2 not started)

@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open -- needs a decision, with numbers now attached
+  :status: decided 2026-11-05 (operator); implemented as scripts/sweep-cargo-target-lru.sh
   :recorded: 2026-10-20
   :area: ~/.cache/ah/cargo-target on every host that runs these suites
   :END:
@@ -66,3 +66,30 @@
   Also measured while looking: =nix= ran an auto-GC for ~91 GiB during this investigation, so
   the Nix store is under the same pressure on this host, and a cargo-only remedy will not
   settle it.
+
+* Decision (operator, 2026-11-05)
+
+  None of the four options above. Add an automatic, size-capped LRU sweep of
+  whole per-workspace directories under the shared root. It skips any
+  directory held by a running cargo, rustc or test process, and runs at
+  dev-shell entry or from a timer.
+
+  This answers the finding above. That finding was that the space is live
+  duplication, not age, so no age-gated sweep reclaims it. An LRU sweep
+  removes whole duplicate directories in order of last build, regardless of
+  how fresh their artifacts are. It keeps only what a running process holds,
+  what the current shell uses, and above the floor what was built in the last
+  6 h.
+
+  The trigger was the 2026-11-05 incident on nixos-ci-bare-002: 2.5 TB in 74
+  directories, cleared by hand
+  ([[file:2026-10-17-nothing-bounds-the-shared-cargo-target-root-on-dev-hosts.org][2026-10-17]],
+  "Recurrence").
+
+  Implemented as =scripts/sweep-cargo-target-lru.sh= (=just
+  sweep-cargo-target-lru=), launched detached from =nix/devshell.nix=, and
+  tested by =tests/sweep-cargo-target-lru-test= (=just
+  test-sweep-cargo-target=). =docs/contributors/Cargo-Target-Disk-Policy.md=
+  § 6 has the rule and the measured reasons for each default: cap 40 % of the
+  volume, 100 GiB floor, 6 h minimum idle above the floor, hourly (5 min below
+  the floor). A host-level timer belongs in infra and is not done.

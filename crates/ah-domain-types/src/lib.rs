@@ -14,6 +14,7 @@ pub mod active_proxy;
 pub mod agent;
 pub mod agent_harbor_state;
 pub mod agent_version;
+pub mod auto_answer_timing;
 pub mod browser_profile;
 pub mod build_channel;
 pub mod canonical_json;
@@ -73,6 +74,7 @@ pub use agent::{
     remote_proxy_all_routed_hosts, remote_proxy_intercept_hosts, remote_proxy_optional_ca_hosts,
     remote_proxy_provider_hosts, remote_proxy_relay_hosts, remote_proxy_second_ca_hosts,
 };
+pub use auto_answer_timing::{AutoAnswerTiming, UnknownAutoAnswerTiming};
 pub use build_channel::{BUILD_CHANNEL, BuildChannel, BuildIdentity, CHECKOUT_ID};
 pub use command_diagnostics::redact_cli_args_for_diagnostics;
 pub use convergence::{
@@ -131,9 +133,9 @@ pub use task::{
 // Re-export workspace utilities
 pub use workspace::{
     DaemonPaths, LINUX_SYSTEM_SOCKET_DIR, ah_run_dir, ah_state_base_dir, detect_workspace_root,
-    get_default_fuse_runtime_dir, get_default_log_dir, get_default_mount_point,
-    get_default_socket_path, get_worktree_suffix, is_dev_mode, path_hash, workspace_identifier,
-    zfs_clone_mount_component,
+    dev_mode_applies, dev_mode_for, get_default_fuse_runtime_dir, get_default_log_dir,
+    get_default_mount_point, get_default_socket_path, get_worktree_suffix, is_dev_mode, path_hash,
+    workspace_identifier, zfs_clone_mount_component,
 };
 // Only Linux resolves the machine-wide socket, so the selector is Linux-only;
 // the directory it selects from is not (see `LINUX_SYSTEM_SOCKET_DIR`: every

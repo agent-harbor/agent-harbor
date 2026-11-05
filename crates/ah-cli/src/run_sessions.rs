@@ -152,6 +152,23 @@ pub struct LaunchRunDescriptor<'a> {
     pub description: Option<&'a str>,
 }
 
+/// How long a launch waits for another process's migration of the daemon
+/// database before going on without what it was opening (its session row,
+/// its workspace-feed mirror). The wait is otherwise unbounded, and a holder
+/// stuck behind a busy database kept fleet launches blank for minutes
+/// (issue `2026-11-03-an-ah-agent-launch-hangs-blank-after-its-daemon-is-replaced`).
+///
+/// Five seconds per open. Before its recorder starts, a launch makes three
+/// bounded opens (the feed mirror twice, the session row once), and the
+/// recorded `ah <agent> --no-record` two more before it starts the agent
+/// (account affinity, the prompt snapshot); the limit check runs after the
+/// agent exits. These wait only when the database has work to do under a
+/// held lock: an open of a database already migrated by this build takes no
+/// lock (`docs/Database-Migrations.md` § Concurrent SQLite opens). Every
+/// `RunSessions::open` is bounded, `ah review`'s included: a first open whose
+/// genesis migration outlasts it goes on without the row and says so.
+pub(crate) const LAUNCH_DATABASE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl RunSessions {
     /// Open the caller's daemon database, creating and migrating it if needed.
     ///
@@ -183,7 +200,14 @@ impl RunSessions {
             }
         }
         let url = format!("sqlite:{}", path.display());
-        match DatabaseManager::with_path(&url).await {
+        // Bounded: the run goes on without its row rather than wait on another
+        // process's migration (`LAUNCH_DATABASE_LOCK_WAIT`).
+        match DatabaseManager::with_path_and_migration_lock_wait(
+            &url,
+            ah_local_db::MigrationLockWait::AtMost(LAUNCH_DATABASE_LOCK_WAIT),
+        )
+        .await
+        {
             Ok(db) => Some(Self {
                 db,
                 database_path: path.clone(),
@@ -1036,6 +1060,37 @@ impl RunSessions {
         }
     }
 
+    /// Append the badge attribution events a session's Git finalization
+    /// produced (`specs/Public-Telemetry-Badges.md`) to its durable event log,
+    /// in the canonical durable form every other session event uses, where
+    /// the analytics replay reads them.
+    async fn record_badge_attribution(
+        &self,
+        tenant: &TenantContext,
+        session_id: &str,
+        events: Vec<ah_rest_api_contract::SessionEvent>,
+    ) {
+        let log = ah_local_db::SessionEventStore::for_database(
+            self.db.database(),
+            tenant.org_id().as_str(),
+        );
+        for event in events {
+            let appended = match ah_rest_api_contract::durable_session_event(&event) {
+                Ok((kind, payload)) => log
+                    .append(session_id, &kind, Some(&payload))
+                    .await
+                    .map(|_| ())
+                    .map_err(anyhow::Error::from),
+                Err(error) => Err(error.into()),
+            };
+            if let Err(error) = appended {
+                Self::complain(format_args!(
+                    "could not record the session's Git attribution: {error:#}"
+                ));
+            }
+        }
+    }
+
     async fn set_status(&self, session_id: &str, status: &str, ended: bool) {
         let tenant = match self.session_tenant(session_id).await {
             Ok(tenant) => tenant,
@@ -1048,16 +1103,19 @@ impl RunSessions {
         if ended {
             if let Ok(Some(record)) = store.get(session_id).await {
                 if let Some(workspace) = record.workspace_path.as_deref() {
-                    if let Err(error) = ah_rest_server::session_git::record_end(
+                    match ah_rest_server::session_git::record_end(
                         &store,
                         Path::new(workspace),
                         session_id,
                     )
                     .await
                     {
-                        Self::complain(format_args!(
+                        Ok(events) => {
+                            self.record_badge_attribution(&tenant, session_id, events).await
+                        }
+                        Err(error) => Self::complain(format_args!(
                             "could not freeze the session's Git diff: {error:#}"
-                        ));
+                        )),
                     }
                 }
             }
@@ -1599,6 +1657,100 @@ mod tests {
         let state: serde_json::Value = serde_json::from_str(&saved).unwrap();
         assert_eq!(state["finalized"], true);
         assert!(state["repositories"][0]["end"].is_string());
+    }
+
+    /// Issue 2026-11-04 (an in-place launch's Git baseline re-hashes every
+    /// file), at the launch boundary `ah claude --working-copy in-place`
+    /// goes through: registering the launch logs that it captures the
+    /// baseline and hashes only what differs from the index, and the end
+    /// capture still records the agent's work.
+    ///
+    /// Real SQLite, Git and logging; nothing is mocked.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn in_place_launch_baseline_hashes_only_changed_files_and_logs_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = directory.path().join("launch-baseline.log");
+        let writer = std::sync::Mutex::new(std::fs::File::create(&log).unwrap());
+        // Nextest runs each test in its own process, so this is the only
+        // subscriber; the capture logs from the blocking pool, not this thread.
+        tracing_subscriber::fmt()
+            .with_writer(writer)
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .try_init()
+            .unwrap();
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&workspace)
+                .args(["-c", "user.email=test@example.org", "-c", "user.name=Test"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}: {output:?}");
+        };
+        git(&["init", "-q"]);
+        for index in 0..100 {
+            std::fs::write(workspace.join(format!("tracked-{index}")), "tracked\n").unwrap();
+        }
+        git(&["add", "."]);
+        git(&["commit", "-qm", "tracked"]);
+        // Host fingerprints refuse files changed within the last second.
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        std::fs::write(workspace.join("tracked-0"), "dirty at launch\n").unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let runs = RunSessions::with_database_path(&directory.path().join("db.sqlite"), &id)
+            .await
+            .unwrap();
+        runs.register_launch(&LaunchRunDescriptor {
+            unit: "claude",
+            role: "agent",
+            worker_noun: "workers",
+            prompt: "in-place launch".to_string(),
+            workspace_path: &workspace,
+            workspace_provider: None,
+            agent: Some(AgentSoftware::Claude),
+            workers: &[],
+            priority: ah_domain_types::SessionPriority::default(),
+            description: None,
+        })
+        .await;
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            logged.contains("capturing the session's Git baseline"),
+            "{}",
+            log.display()
+        );
+        let captured = logged
+            .lines()
+            .find(|line| line.contains("captured the session's Git baseline"))
+            .unwrap_or_else(|| panic!("no capture summary in {}", log.display()));
+        assert!(
+            captured.contains("hashed_files=1 "),
+            "the launch hashed more than the one dirty file: {captured}"
+        );
+        std::fs::write(workspace.join("tracked-1"), "agent work\n").unwrap();
+        runs.set_status(&id, "completed", true).await;
+        use ah_local_db::session_git_state::Store;
+        let saved =
+            ah_local_db::SessionStore::new(runs.db.database().pool(), &TenantContext::default())
+                .inspection_load(&id)
+                .await
+                .unwrap()
+                .unwrap();
+        let state: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(state["finalized"], true);
+        let end = state["repositories"][0]["end"].as_str().unwrap();
+        let shown = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&workspace)
+            .args(["show", &format!("{end}:tracked-1")])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&shown.stdout), "agent work\n");
     }
 
     /// `RunSessions` registration calls the shared parentage helper

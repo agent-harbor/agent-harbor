@@ -1039,8 +1039,9 @@ Examples:
 - `chatgpt-username`: string — optional default ChatGPT username used for profile discovery.
 - `codex-workspace`: string — default Codex workspace to select before pressing "Code".
 - `remote-server`: string — either a known server `name` (from `[[server]]`) or a raw URL. If set, AH uses REST; otherwise it uses local SQLite state. Also names the **central control plane** this machine connects to: when a platform session exists for it (`ah login`), the per-user daemon automatically enrolls this host as an executor of that server for as long as the daemon runs (see [Executor-Enrollment.md §2.4](Executor-Enrollment.md#24-automatic-enrollment--the-default-path-for-a-users-own-machine)). Onboarding and `ah login` set this key only when it is unset; neither silently overwrites an existing value.
-- `daemon.autostart`: boolean (default `true` after onboarding, `false` on a machine that never ran onboarding) — whether the per-user daemon starts when the computer starts. Records the user's **intent**; the platform supervisor's own registration is the source of truth for whether it is in effect, reported by `ah server autostart status`. The mechanism is a per-user LaunchAgent / `systemd --user` unit / logon task and never requires elevation. See [Auto-Daemonization.md](Auto-Daemonization.md) §_Autostart_.
+- `daemon.autostart`: boolean (default `true` after onboarding, `false` on a machine that never ran onboarding) — the **run at startup** setting: whether the per-user daemon starts when the computer starts. The per-user startup service (a LaunchAgent / `systemd --user` unit / `HKCU\…\Run` value, never requiring elevation) is always registered at install; at login it runs `ah server start --at-startup`, which reads this key and, unless it is `true`, exits with status 0 without starting a daemon or enrolling the machine (product-owner decision of 2026-11-04). Only a boolean `true` turns it on: a string `"true"` reads as off, and so does a configuration that cannot be loaded at all. Set by onboarding, the settings screens and `ah server autostart enable|disable`; never by `ah login`. A change takes effect at the next login without reinstalling; `enable` also starts the service at once when no daemon is running. `ah server autostart status` reports the key together with the registration the supervisor holds. See [Auto-Daemonization.md](Auto-Daemonization.md) §_Toggling afterwards_.
 - `daemon.accept-remote-tasks`: boolean (default `true` after onboarding) — the "Let me start tasks on this computer from anywhere" mode. When true and a platform session exists, the daemon keeps an automatic executor enrollment live so work can be placed on this machine. When false, the platform session, credential sync, and remote-fleet access (including attaching to sessions on other machines) all keep working; this machine simply contributes no capacity. It does not affect `ah enroll install` rows. Toggled with `ah server remote-tasks`. See [Auto-Daemonization.md](Auto-Daemonization.md) §_Resident modes_.
+- `daemon.idle-timeout-secs`: integer, seconds (default `86400`, 24 h) — how long the per-user daemon (`ah server start --no-access-point-loop`) may stay idle before it shuts itself down; `0` disables idle shutdown. "Idle" means no open IPC connection, no REST request, open response stream or upgraded WebSocket, no executor tracked by its fleet listener, and no running session launched by the daemon's REST executor, as defined in [Auto-Daemonization.md](Auto-Daemonization.md) §_Activity and idle shutdown_. **A daemon with an active fleet enrollment never idles out, whatever this key says**: while "accept remote tasks" keeps an `auto` enrollment's connection loop running (and not paused), the enrollment is the activity (product owner decision, 2026-11-04). An enrollment whose loop has ended for good (identity refused with no recovery, self-enrollment withheld by policy) does not hold. Read once, when the daemon starts, from the host's own layers (system, user, environment), never a workspace's; a change takes effect at the next daemon start. A string holding a non-negative integer (what `ah config set` writes for a key the schema does not describe) is accepted; any other value is logged and the default applies. The hidden `ah server start --idle-timeout <SECS>` flag overrides it for one process. The per-user daemon started with `--fleet-listen` (the VM-session path) reads it too, and is held up only while an executor on its fleet listener is connected or inside its reattach window. Only the full `ah server start` (without `--no-access-point-loop`) never idles out and does not read this key. Earlier drafts of Auto-Daemonization.md spelled the key `daemon.idleTimeoutSecs`; that spelling was never read and is not accepted, and the daemon logs a warning naming the right key when it finds it.
 - `enrollment.state-dir`: string (absolute path; default `$STATE/agent-harbor/enrollment-daemon`) — the host's enrollment state directory: `enrollments.toml`, the per-enrollment identity subdirectories, and the daemon's `config.toml`. Declared here rather than only as a `--state-dir` flag because two processes share that directory: the per-host enrollment daemon owns the `operator` rows in it and the per-user daemon owns the `auto` rows (see [Executor-Enrollment.md §2.2](Executor-Enrollment.md#22-multi-server-enrollment-per-executor-multiplexed-inside-one-daemon)), and a per-invocation flag leaves no record the other process can read. `ah enroll --state-dir` and `ah server enrollment-agent --state-dir` still override it for one invocation; an enrollment daemon started with a `--state-dir` that disagrees with this key logs a warning naming both paths, because the result is two registries rather than one. The value must be absolute: a relative path would resolve against each reading process's working directory, which is the divergence this key exists to prevent, so a relative value is logged and ignored.
 - `enrollment.workspace-roots`: array of strings (absolute paths; default: unset) — the directories an enrolled executor serves hosted session workspaces from: a hosted workspace root, and an `ExecuteAgent` `cwd`, is served only inside one of them, and never when it is, is inside, or contains one of the daemon's own directories ([Executor-Enrollment.md §6.9](Executor-Enrollment.md#69-hosted-workspace-operations), "Workspace roots"). Unset, the executor serves the home of the account its agent sessions run as (`/home/agent` for the built-in account; the user's home for a user's own daemon, whose sessions run as that user; nothing for a service daemon whose sessions' identities are resolved per session: a Windows service, or a Unix one with neither `agent-session-user` nor the `agent` account) and its default agent workspace — never the directory holding every user's home, which on a multi-user executor would let one session's operations reach another user's. An empty array serves only the default agent workspace; a relative entry is logged and ignored. Read from the host's own layers (system, user, environment), never a workspace's. `AH_EXECUTOR_WORKSPACE_ROOTS` (an OS path list) overrides it for the daemon process; the NixOS module's `services.agent-harbor.enrollment-daemon.workspaceRoots` sets that variable for the unit.
 - `ui-default`: string — back-compat alias for `ui`.
@@ -1514,6 +1515,25 @@ The `manager.auto-answer` knob is the **hard capability gate**; the Manager's au
 (the timing bias in [Manager-Agent.md](Manager-Agent.md#autonomy-bias)) is an orthogonal
 refinement that may still defer an enabled category early.
 
+`manager.auto-answer-timing` chooses **when** the Manager evaluates a waiting item, where
+`auto-answer` chooses whether it may answer:
+
+```toml
+[manager]
+auto-answer-timing = "cache-deadline"   # elapsed (default) | cache-deadline | earliest
+```
+
+- **Flag**: `--auto-answer-timing <MODE>` on `ah task`. Declared as an `Option` with no clap
+  default.
+- **ENV**: `AH_AUTO_ANSWER_TIMING`.
+- **REST**: `manager.autoAnswerTiming` on `CreateTaskRequest`.
+
+**Precedence**: the standard chain, as for `auto-answer`. The default, `elapsed`, is applied
+after the layers merge. An invalid value in any layer is an error naming that layer, even when a
+higher layer overrides it. The modes, the fire margin and what the Manager may do at the
+deadline are specified in
+[Inbox-Prioritization.md → Deadline-anchored timing](Inbox-Prioritization.md#deadline-anchored-timing).
+
 ☐ Proposed: the answering timeline adds four keys beside `auto-answer`, specified in
 [Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline):
 
@@ -1527,15 +1547,30 @@ drafter = "campaign-manager"       # campaign-manager | fresh-agent
 
 ### `[inbox]` Section
 
-How the inbox orders the items waiting for the user. The key defined today is
-`default-priority`, the level of a session created without one. The behavior is
-specified in [Inbox-Prioritization.md](Inbox-Prioritization.md#session-priority);
-the inbox ordering keys listed there arrive with the next-item selector.
+How the inbox orders the items waiting for the user. `default-priority` is the
+level of a session created without one; the other keys tune the next-item
+selector that orders `GET /api/v1/inbox`. The behavior is specified in
+[Inbox-Prioritization.md](Inbox-Prioritization.md#next-item-selector).
 
 ```toml
 [inbox]
-default-priority = "normal"   # urgent | high | normal | low
+default-priority = "normal"     # urgent | high | normal | low
+cache-boost = true              # apply the cache-warm boost
+boost-threshold = 25000         # minimum stake (token equivalents) for it
+local-boost-threshold = "10s"   # minimum prefill time for it on local inference
+recency-window = "10m"          # a duration, or "off"
+reach-margin = "auto"           # "auto" (60 s / 3 min), or a duration
+notify-before = "off"           # a duration, or "off"
 ```
+
+- `inbox.cache-boost`, `inbox.boost-threshold`, `inbox.local-boost-threshold`,
+  `inbox.recency-window`, `inbox.reach-margin`, `inbox.notify-before`: read by
+  the server that orders the inbox (the local daemon, `ah server`), at its
+  start. Durations use the duration syntax of `[notifications]` (`45s`, `30m`,
+  `2h`). A value the server cannot use is logged, naming the key, and the
+  section's defaults apply; the server still starts. The defaults and meanings
+  are in [Inbox-Prioritization.md § Configuration](Inbox-Prioritization.md#configuration).
+  No CLI flag or environment variable maps to them.
 
 - `inbox.default-priority`: one of `urgent`, `high`, `normal`, `low`. A session
   started without an explicit level gets this one; a fork or a child session
@@ -1796,6 +1831,17 @@ auth-failure-min-count = 2
 # Hard cap on the live sessions one account serves under SelectionStrategy::Auto.
 # The remote LLM proxy host applies it across every device's capture sessions.
 max-concurrent-per-account = 2
+
+[credentials.interventions]
+# Where the proxies may change an agent's credential or identity (ACS-AREQ1).
+# The first three keys are read by the remote LLM proxy host; an unset key keeps
+# today's behaviour.
+substitution = "unrestricted"    # unrestricted | recorded (only versions with a study or blessing)
+borrowed-logins = true           # OpenCode and Goose on held Codex and grok logins
+answer-auth = true               # answer the agent's own auth requests for held/served logins
+# The device (planned, ACS-M2): the local base-URL proxy's cloaking, off by default.
+cloaking = "off"                 # off | on
+cloaking-risk-acknowledged = false
 ```
 
 - **Types.** `ah_config_types::repo::RepoLlmPolicyConfig` (`[repo.llm-policy]`, also the
@@ -1835,6 +1881,15 @@ RoutingRuleMatch, DefaultUnmatchedPolicy}` (`[credentials.routing]`, carried by
   (`ah_cli::agent::wait_out::resolve_wait_out_threshold`); a malformed flag or variable
   fails the launch naming its origin. The resolved value reaches the LLM API proxy's
   automated credential switcher in `/prepare-session` (`RAR5`).
+- **`[credentials.interventions]`** (`ah_config_types::llm_policy::CredentialInterventionsConfig`)
+  is specified in
+  [3rd-Party-Agents/Credential-Switching.md § Configuration flags (ACS-M2)](3rd-Party-Agents/Credential-Switching.md#configuration-flags-acs-m2).
+  The remote LLM proxy reads `substitution`, `borrowed-logins` and `answer-auth` from
+  the file given to `serve-remote --credentials-config`, at every capture session and
+  request, so an edit applies to open tunnels without a restart. A file it cannot
+  read or parse, or a table that does not parse (an unknown key, a misspelt value), is
+  read as the strictest setting: `recorded`, no borrowed logins, no auth answers.
+  `cloaking` and `cloaking-risk-acknowledged` are read by no component yet.
 - **`auth-failure-persists-for`** and **`auth-failure-min-count`**
   (`[credentials.switching]`) are read by the remote LLM proxy host only, from the
   configuration file given to `serve-remote --credentials-config`, like the cap and the

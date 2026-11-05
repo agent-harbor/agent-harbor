@@ -11,6 +11,22 @@ view of the same history going forward.
 
 ### Changed
 
+- **Run at startup is now a setting.** Installing Agent Harbor registers the
+  per-user startup service. That service starts the daemon at login only
+  when `daemon.autostart` is `true` (`ah server autostart enable`), and
+  otherwise exits without starting anything. `ah server autostart disable`
+  turns the setting off and leaves the service installed. `ah login` does
+  not change the setting. `ah server autostart status` reports the setting,
+  the registration, who installed it, and the service's last run.
+  `enable` no longer starts the service beside a daemon that is already
+  running.
+- The Home Manager, NixOS and nix-darwin modules now install that same
+  service under the CLI's names, `agent-harbor-daemon.service` and
+  `com.agent-harbor.daemon`, replacing `agent-harbor.service` and
+  `org.nixos.agent-harbor`. If you never turned run at startup on, the
+  daemon no longer starts at login after the upgrade: run
+  `ah server autostart enable` once to keep that behaviour. See
+  [Installing and Upgrading](docs/Installing-And-Upgrading.md#run-at-startup-and-the-renamed-startup-service).
 - Continuous filesystem snapshots (one after every file-changing tool call,
   and the REST server's automatic per-event snapshots) are now **opt-in** on
   every launch path: they run only when `--fs-snapshots` or the
@@ -24,6 +40,10 @@ view of the same history going forward.
   per-user `ah` daemon; and `ah gc zfs-snapshots --apply` destroys through
   the snapshots daemon and exits non-zero when any destroy fails. See
   [specs/FS-Snapshots/FS-Snapshots-Overview.md](specs/FS-Snapshots/FS-Snapshots-Overview.md#continuous-snapshots-are-opt-in).
+- A provider set in the `fs-snapshots` configuration key (or
+  `AH_FS_SNAPSHOTS`) now does opt a launch into continuous snapshots. Until
+  now the launcher's own `--fs-snapshots auto` default masked it, so only
+  the flag could turn them on.
 
 ### Added
 

@@ -426,6 +426,27 @@ mod tests {
         assert_eq!(daemon_log_file_from_args(&dangling), None);
     }
 
+    /// The test-suite identity reaches the daemon: it is what binds a daemon a
+    /// test auto-starts to the test run (`ah_cli::daemon::test_run_binding`,
+    /// `specs/Auto-Daemonization.md` § "Test-run binding"), and what the
+    /// suite's guard finds it by (`scripts/check-test-daemons.sh`).
+    #[test]
+    fn detached_daemon_spawn_keeps_the_test_suite_identity() {
+        let identity = [
+            os_pair("AH_TEST_SUITE_RUN_ID", "0123456789abcdef"),
+            os_pair("AH_TEST_SUITE_OWNER_PID", "4242"),
+            os_pair("AH_TEST_SUITE_OWNER_START_TIME", "987654"),
+            os_pair("AH_TEST_HARNESS", "1"),
+            os_pair("NEXTEST", "1"),
+        ];
+        let env = sanitized_detached_daemon_env(identity.clone(), [])
+            .into_iter()
+            .collect::<HashMap<_, _>>();
+        for (key, value) in identity {
+            assert_eq!(env.get(&key), Some(&value), "{key:?} must reach the daemon");
+        }
+    }
+
     #[test]
     fn detached_daemon_spawn_strips_recorder_trace_environment() {
         let env = sanitized_detached_daemon_env(

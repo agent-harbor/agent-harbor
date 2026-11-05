@@ -411,8 +411,8 @@ const _mockTaskSessions: SessionInfo[] = [
   },
 ];
 
-// Mock feedback requests
-// Used by InputRequiredModal stories (not directly in page layout)
+// Mock feedback requests, kept for page stories that show feedback (the Input
+// Required Modal that used them was retired by Inbox Prioritization M5)
 const _mockFeedbackRequests: FeedbackRequest[] = [
   {
     id: 'fb-1',
@@ -464,9 +464,7 @@ const AppPageLayout = (props: {
               <InputRequiredIndicator
                 blockedCount={1}
                 feedbackCount={1}
-                isWatching={false}
-                onToggleWatching={() => {}}
-                onOpenModal={() => console.log('Open inbox')}
+                onActivate={() => console.log('Open the top inbox item')}
               />
               {/* Search box (right-aligned) */}
               <div class="relative">
@@ -877,8 +875,6 @@ const TaskFeedContent = (props: {
         selectedStatus: statusFilter(),
         onStatusChange: setStatusFilter,
       }}
-      autoInbox={false}
-      onToggleAutoInbox={() => console.log('Toggle auto-inbox')}
       onNewDraft={() => console.log('New draft')}
     />
   );

@@ -666,6 +666,7 @@ pub fn plan_workspace_template(
     if root_exists && !root.is_dir() {
         bail!("{} exists and is not a directory", root.display());
     }
+    check_managed_paths(&root)?;
     let config_path = root.join(WORKSPACE_FILE_PATH);
     let base_text = match std::fs::read_to_string(&config_path) {
         Ok(text) => text,
@@ -943,6 +944,49 @@ pub fn plan_workspace_template(
     })
 }
 
+/// The `--with` names to plan: the requested ones in order, followed by the
+/// transitive `depends_on` Extensions of every requested SaaS connector or
+/// department preset that resolves (`--with finance-suite` plans the preset's
+/// whole stack), by the same expansion every other `--with` surface applies
+/// ([`crate::extras_resolve::expand_connector_selection`]).
+///
+/// A requested name that does not resolve is left in place untouched: whether
+/// it is a recommended-but-not-yet-installed connector or a typo is
+/// [`plan_connectors`]'s decision. A dependency that does not resolve is an
+/// error naming the preset that needs it.
+fn with_dependencies_expanded(
+    context: &PlanContext<'_>,
+    requested: &[String],
+) -> Result<Vec<String>> {
+    let layered = context.store.layered();
+    let mut resolvable: Vec<String> = Vec::new();
+    for name in requested {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let resolves = layered
+            .manifest(name)
+            .map_err(|error| anyhow::anyhow!("--with {name}: {error:#}"))?
+            .is_some();
+        if resolves {
+            resolvable.push(name.to_string());
+        }
+    }
+    let expanded = crate::extras_resolve::expand_connector_selection(
+        &resolvable,
+        |name| layered.manifest(name).map_err(|error| format!("{error:#}")),
+        || ah_extras::store::ExtensionStore::extension_names(&layered),
+    )?;
+    let mut names: Vec<String> = requested.to_vec();
+    for name in expanded {
+        if !names.iter().any(|existing| existing.trim() == name) {
+            names.push(name);
+        }
+    }
+    Ok(names)
+}
+
 /// Resolve the `--with` connectors: an Extension that resolves is enabled and
 /// its vault credentials are checked; one that does not is accepted only when
 /// the template recommends it (those are not all shipped yet) and is then only
@@ -953,8 +997,9 @@ fn plan_connectors(
     requested: &[String],
     hints: &mut Vec<String>,
 ) -> Result<Vec<ConnectorPlan>> {
+    let requested = with_dependencies_expanded(context, requested)?;
     let mut plans: Vec<ConnectorPlan> = Vec::new();
-    for name in requested {
+    for name in &requested {
         let name = name.trim();
         if name.is_empty() {
             bail!("--with expects a connector Extension name");
@@ -1062,6 +1107,47 @@ fn check_directory_path(root: &Path, rel: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Refuse `rel` (a file the template manages) when it is a symlink that leaves
+/// `root` or dangles. A symlink that stays inside the workspace is accepted,
+/// exactly as [`check_directory_path`] accepts one for a directory; a symlink
+/// to a directory where a file is needed is refused.
+fn check_file_path(root: &Path, rel: &str) -> Result<()> {
+    let path = root.join(rel);
+    match path.symlink_metadata() {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            let target = path
+                .canonicalize()
+                .with_context(|| format!("{} is a broken symlink", path.display()))?;
+            if !target.starts_with(root.canonicalize()?) {
+                bail!(
+                    "{} is a symlink that leaves the workspace; refusing to write through it",
+                    path.display()
+                );
+            }
+            if target.is_dir() {
+                bail!("{} exists and is a directory, not a file", path.display());
+            }
+            Ok(())
+        }
+        Ok(metadata) if metadata.is_dir() => {
+            bail!("{} exists and is a directory, not a file", path.display())
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("cannot inspect {}", path.display())),
+    }
+}
+
+/// Refuse the paths the template writes outside its own directories: the
+/// `.agents` directory, `.agents/workspace.toml` and `.ah-workspace`. Pure
+/// validation; it runs before anything is read through, or written to, them,
+/// at plan time and again at apply time.
+fn check_managed_paths(root: &Path) -> Result<()> {
+    check_directory_path(root, ".agents")?;
+    check_file_path(root, WORKSPACE_FILE_PATH)?;
+    check_file_path(root, workspace::WORKSPACE_MARKER)
 }
 
 fn plan_directories(root: &Path, spec: &WorkspaceTemplateSpec) -> Result<Vec<DirectoryPlan>> {
@@ -1345,6 +1431,8 @@ pub struct ApplyReport {
 /// last.
 pub fn apply_plan(plan: &WorkspaceTemplatePlan, pins: &Provenance) -> Result<ApplyReport> {
     let mut report = ApplyReport::default();
+    // Validate everything before the first write.
+    check_managed_paths(&plan.root)?;
     std::fs::create_dir_all(&plan.root)
         .with_context(|| format!("cannot create {}", plan.root.display()))?;
 

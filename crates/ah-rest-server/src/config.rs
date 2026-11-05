@@ -605,6 +605,17 @@ pub struct ServerConfig {
     /// When `None`, AHR event writing is disabled.
     pub recordings_dir: Option<PathBuf>,
 
+    /// Where this server's own sessions' recorders write their
+    /// `{session_id}/recording.ahr`
+    /// ([`ah_core::AgentExecutor::get_recordings_dir`]): `AH_HOME/recordings`,
+    /// else the platform state directory. It is resolved separately from
+    /// [`Self::recordings_dir`] (whose default is the platform *data*
+    /// directory), so the two differ on a daemon without `AH_HOME`; readers of
+    /// a session's terminal recording look in `recordings_dir` first, then
+    /// here ([`crate::handlers::recording_rpc::session_recording_on`]). `None`
+    /// on a server that launches no sessions of its own.
+    pub local_recordings_dir: Option<PathBuf>,
+
     /// Index recordings into the session index as they are uploaded
     /// (`specs/Fleet-Session-Archive.md` §4): each append of a live session
     /// adds its events, and each finalize rebuilds the session's entry. The
@@ -1103,6 +1114,11 @@ pub struct ServerConfig {
     #[doc(hidden)]
     pub feedback_respond_probe:
         Option<std::sync::Arc<dyn crate::handlers::feedback::FeedbackRespondProbe>>,
+
+    /// The `[inbox]` options the next-item selector orders with
+    /// (`specs/Inbox-Prioritization.md` § "Configuration"); the embedding
+    /// daemon resolves them from its configuration layers.
+    pub inbox: crate::inbox::InboxSettings,
 }
 
 impl ServerConfig {
@@ -1280,6 +1296,7 @@ impl Default for ServerConfig {
             webui_sign_in: Default::default(),
             event_storage_policy: EventStoragePolicy::default(),
             recordings_dir: None,
+            local_recordings_dir: None,
             index_recordings_on_upload: false,
             credential_registry: None,
             account_limits_device_id: None,
@@ -1368,6 +1385,7 @@ impl Default for ServerConfig {
             workflow_run_probe: None,
             #[cfg(feature = "test-support")]
             feedback_respond_probe: None,
+            inbox: crate::inbox::InboxSettings::default(),
         }
     }
 }

@@ -6708,6 +6708,17 @@ fn pin_runner_runtime_root_if_configured(
         "runner_protocol_version".to_string(),
         runner_protocol_version.to_string(),
     );
+    // This process's start time (Linux), so a later reader can tell this
+    // runner from a process that reuses its pid after it is killed
+    // (`specs/Live-Upgrades.md` § Defects, "Stale runner references").
+    if let Some(ticks) =
+        ah_server::session_adoption::RecorderProcess::of(std::process::id()).start_ticks
+    {
+        metadata.insert(
+            ah_server::session_adoption::RUNNER_PROCESS_START_TICKS.to_string(),
+            ticks.to_string(),
+        );
+    }
 
     let store = ah_activation_store::ActivationStore::open(&activation_store)
         .with_context(|| format!("opening activation store {}", activation_store.display()))?;
@@ -8699,6 +8710,28 @@ async fn record_anti_halting_event(
     }
 }
 
+/// The `SessionDeepResearchCompleted` event a recorder IPC notification
+/// records (`specs/Public-Telemetry-Badges.md` § "Deep research briefs"),
+/// attributed to the recording's own session. A recording without a session
+/// id has no session to attribute the brief to, so the notification is
+/// refused rather than recorded under an invented one.
+fn deep_research_event(
+    session_id: Option<&str>,
+    provider: ah_rest_api_contract::DeepResearchProvider,
+    brief_id: &str,
+    completed_at: u64,
+) -> std::result::Result<SessionEvent, String> {
+    let session_id = session_id
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| "this recording has no session to attribute the brief to".to_string())?;
+    Ok(SessionEvent::session_deep_research_completed(
+        session_id,
+        provider,
+        brief_id,
+        completed_at,
+    ))
+}
+
 async fn forward_passthrough_activity(
     feed: &mpsc::Sender<ah_recorder::passthrough_recorder::SessionEventFeed>,
     events: Option<&mpsc::Sender<SessionEvent>>,
@@ -9010,6 +9043,25 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             None => (args.command, args.args),
         };
 
+    // The recording's control connection to the task manager, which carries
+    // its terminal to the task manager's followers (the WebUI terminal panel,
+    // `/pty`) and their input back (`passthrough_control_bridge`).
+    let control_bridge = match (
+        args.task_manager_socket.as_ref(),
+        args.session_id.as_ref(),
+        args.session_socket.as_ref(),
+    ) {
+        (Some(task_manager_socket), Some(session_id), Some(session_socket)) => {
+            Some(crate::passthrough_control_bridge::BridgeConfig {
+                task_manager_socket: PathBuf::from(task_manager_socket),
+                session_id: session_id.clone(),
+                session_socket: PathBuf::from(session_socket),
+                pty_size: (pty_cols, pty_rows),
+            })
+        }
+        _ => None,
+    };
+
     // Configure the passthrough recorder
     let config = ah_recorder::passthrough_recorder::PassthroughRecorderConfig {
         before_teardown: args.session_id.clone().zip(args.before_teardown.clone()),
@@ -9134,6 +9186,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         ah_agent_activity::ActivityTracker::new(hook_observability),
     ));
     let hook_activity = activity.clone();
+    let hook_session_id = args.session_id.clone();
     let hook_task = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         let activity = hook_activity;
@@ -9182,6 +9235,22 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                         let _ = response_tx.send(ah_recorder::ipc::Response::error(
                             "the passthrough recorder hosts no TUI injection; queued events stay queued".into(),
                         ));
+                    }
+                    Some(ah_recorder::ipc::IpcCommand::DeepResearchCompleted { provider, brief_id, completed_at, response_tx }) => {
+                        // A deep-research brief of this session
+                        // (Public-Telemetry-Badges), under the recorder's own
+                        // session id.
+                        let result = match deep_research_event(hook_session_id.as_deref(), provider, &brief_id, completed_at) {
+                            Ok(event) => forward_passthrough_session_event(&hook_feed, hook_events.as_ref(), event, EVENT_TAG_SESSION_INFO)
+                                .await
+                                .map_err(|error| error.to_string()),
+                            Err(reason) => Err(reason),
+                        };
+                        let response = match result {
+                            Ok(()) => ah_recorder::ipc::Response::success(0, 0, ah_recorder::now_ns()),
+                            Err(reason) => ah_recorder::ipc::Response::error(reason),
+                        };
+                        let _ = response_tx.send(response);
                     }
                     Some(ah_recorder::ipc::IpcCommand::Shutdown) | None => break,
                 }
@@ -9385,8 +9454,15 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
 
     // Only the producers retain feed senders during finalization.
     drop(feed_tx);
+    let control_bridge_task =
+        control_bridge.map(|config| tokio::spawn(crate::passthrough_control_bridge::run(config)));
     // Run until completion.
     let recorder_result = recorder.run().await;
+    // The bridge ends with the session socket; give its link the time to
+    // deliver what is queued, but never hold the recording's exit for it.
+    if let Some(task) = control_bridge_task {
+        let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
+    }
     session_watcher_stop.store(true, std::sync::atomic::Ordering::SeqCst);
     hook_server.shutdown().await;
     let _ = hook_task.await;
@@ -10586,6 +10662,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         session_socket: args.session_socket.as_ref().map(PathBuf::from),
                         capability,
                         start_offset: 0,
+                        initial_size: Some((pty_cols, pty_rows)),
                     },
                     crate::recorder_control_link::InboundRoutes {
                         inject: tm_inject_tx.clone(),
@@ -13593,6 +13670,27 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 warn!(component = "ah-tui", operation = "tui_inject", %reason, "refused a TUI injection decision");
                                 ah_recorder::ipc::Response::error(reason)
                             }
+                        };
+                        let _ = response_tx.send(response);
+                    }
+                    Some(ah_recorder::ipc::IpcCommand::DeepResearchCompleted { provider, brief_id, completed_at, response_tx }) => {
+                        // A deep-research brief of this session
+                        // (Public-Telemetry-Badges): recorded with the
+                        // recorder's own session id, never one the sender
+                        // supplied.
+                        let response = match deep_research_event(args.session_id.as_deref(), provider, &brief_id, completed_at) {
+                            Ok(event) => {
+                                let written = write_session_event_record(&session, &event, agent_event_idx, EVENT_TAG_SESSION_INFO);
+                                agent_event_idx = agent_event_idx.saturating_add(1);
+                                match written {
+                                    Ok(()) => match send_sse_event(&mut daemon_client, event).await {
+                                        Ok(()) => ah_recorder::ipc::Response::success(0, session.current_byte_offset(), ah_recorder::now_ns()),
+                                        Err(error) => ah_recorder::ipc::Response::error(error.to_string()),
+                                    },
+                                    Err(error) => ah_recorder::ipc::Response::error(error.to_string()),
+                                }
+                            }
+                            Err(reason) => ah_recorder::ipc::Response::error(reason),
                         };
                         let _ = response_tx.send(response);
                     }
@@ -18333,5 +18431,41 @@ mod activity_wiring_tests {
     fn other_pipe_events_send_no_signal() {
         let legacy = SessionEvent::session_awaiting_input("native-question:1", 1_000);
         assert!(signal_for_pipe_event(&legacy).is_none());
+    }
+}
+
+#[cfg(test)]
+mod deep_research_event_tests {
+    use super::deep_research_event;
+    use ah_rest_api_contract::{DeepResearchProvider, SessionEvent};
+
+    /// A recorder IPC brief notification is recorded under the recording's
+    /// own session id, with the provider, the blinded id and the completion
+    /// time it carried; a recording with no session id refuses it.
+    #[test]
+    fn briefs_are_attributed_to_the_recordings_own_session() {
+        let brief_id = "c".repeat(64);
+        let event = deep_research_event(
+            Some("ses-recorded"),
+            DeepResearchProvider::ClaudeResearch,
+            &brief_id,
+            1_700_000_000,
+        )
+        .expect("an event for a recorded session");
+        let SessionEvent::SessionDeepResearchCompleted(event) = event else {
+            panic!("expected a deep-research event, got {event:?}");
+        };
+        assert_eq!(event.session_id, b"ses-recorded");
+        assert_eq!(event.provider, DeepResearchProvider::ClaudeResearch);
+        assert_eq!(event.brief_id, brief_id.as_bytes());
+        assert_eq!(event.completed_at, b"2023-11-14T22:13:20Z");
+        assert_eq!(event.timestamp, 1_700_000_000);
+
+        for missing in [None, Some("")] {
+            assert!(
+                deep_research_event(missing, DeepResearchProvider::Other, &brief_id, 1).is_err(),
+                "{missing:?}"
+            );
+        }
     }
 }

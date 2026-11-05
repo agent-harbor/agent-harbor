@@ -239,6 +239,27 @@ pub fn session_event_to_notification(
             bytes_to_string(&evt.name),
             bytes_to_string(&evt.payload)
         )),
+        // Badge attribution facts: counts only, never names or fingerprints.
+        ApiSessionEvent::SessionGitCommitAttributed(evt) => agent_chunk(&format!(
+            "[commit attributed] +{} / -{} lines",
+            evt.lines_added, evt.lines_removed
+        )),
+        ApiSessionEvent::SessionPullRequestAttributed(evt) => agent_chunk(&format!(
+            "[pull request attributed] {} #{} {}",
+            evt.forge_kind.as_str(),
+            evt.pr_number,
+            evt.state.as_str()
+        )),
+        ApiSessionEvent::SessionRepoInventorySample(evt) => agent_chunk(&format!(
+            "[repository inventory] {} code lines, {} doc lines, {}",
+            evt.tracked_code_loc,
+            evt.tracked_doc_loc,
+            evt.test_count_label()
+        )),
+        ApiSessionEvent::SessionDeepResearchCompleted(evt) => agent_chunk(&format!(
+            "[deep research completed] {}",
+            evt.provider.as_str()
+        )),
         ApiSessionEvent::InvestigationVerdict(evt) => agent_chunk(&format!(
             "[silence investigation] {} {}",
             bytes_to_string(&evt.verdict),
@@ -1309,6 +1330,37 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "type": "session_activity_observation",
             "name": bytes_to_string(&evt.name),
             "payload": bytes_to_string(&evt.payload),
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::SessionGitCommitAttributed(evt) => json!({
+            "type": "session_git_commit_attributed",
+            "repo_fingerprint": bytes_to_string(&evt.repo_fingerprint),
+            "commit_sha": bytes_to_string(&evt.commit_sha),
+            "lines_added": evt.lines_added,
+            "lines_removed": evt.lines_removed,
+            "doc_lines_delta": evt.doc_lines_delta,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::SessionPullRequestAttributed(evt) => json!({
+            "type": "session_pull_request_attributed",
+            "repo_fingerprint": bytes_to_string(&evt.repo_fingerprint),
+            "forge_kind": evt.forge_kind,
+            "pr_number": evt.pr_number,
+            "state": evt.state,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::SessionRepoInventorySample(evt) => json!({
+            "type": "session_repo_inventory_sample",
+            "repo_fingerprint": bytes_to_string(&evt.repo_fingerprint),
+            "tracked_code_loc": evt.tracked_code_loc,
+            "tracked_doc_loc": evt.tracked_doc_loc,
+            "tracked_test_count": evt.tracked_test_count,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::SessionDeepResearchCompleted(evt) => json!({
+            "type": "session_deep_research_completed",
+            "provider": evt.provider,
+            "brief_id": bytes_to_string(&evt.brief_id),
             "timestamp": evt.timestamp,
         }),
         ApiSessionEvent::LoginRequired(evt) => json!({

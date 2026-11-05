@@ -58,7 +58,13 @@ static mut __STACKABLE_PROPAGATION_REGISTRY: PropagationRegistry = PropagationRe
 ///
 /// Each library that links stackable-hooks gets its own static instance of this node.
 /// It's registered in the global registry during library initialization.
-#[no_mangle]
+///
+/// It is deliberately **not** exported (`#[no_mangle]`): an exported node is
+/// interposed like any other exported symbol, so a second copy of the library
+/// (a shim preloaded on top of another copy of itself) registered the first
+/// copy's node again, linking it to itself, and every walk of the registry
+/// looped forever (each `execve` then grew the process until the host ran out
+/// of memory). The registry itself stays exported: it is meant to be shared.
 static mut __STACKABLE_PROPAGATION_NODE: PropagationNode = PropagationNode {
     next: std::ptr::null_mut(),
     library_path: std::ptr::null(),
@@ -105,6 +111,30 @@ unsafe fn get_propagation_registry() -> *mut PropagationRegistry {
     }
 }
 
+/// The most nodes a walk of the registry visits: far more libraries than any
+/// process preloads. Two older copies (which still export their node) loaded
+/// together can link the registry into a loop; this bound keeps this copy's
+/// walks finite, though the older copies' own walks still loop.
+const MAX_REGISTRY_NODES: usize = 64;
+
+/// Whether `node` is already linked into `registry` (the caller holds its
+/// lock).
+unsafe fn registry_contains(
+    registry: *mut PropagationRegistry,
+    node: *mut PropagationNode,
+) -> bool {
+    let mut current = (*registry).head;
+    let mut visited = 0;
+    while !current.is_null() && visited < MAX_REGISTRY_NODES {
+        if current == node {
+            return true;
+        }
+        visited += 1;
+        current = (*current).next;
+    }
+    false
+}
+
 /// Register this library's propagation node in the global registry.
 ///
 /// This captures the library path using dladdr and adds the node to the registry.
@@ -128,9 +158,12 @@ unsafe fn register_propagation_node() {
             return;
         }
 
-        // Add to front of list
-        (*node_ptr).next = (*registry).head;
-        (*registry).head = node_ptr;
+        // Add to front of list. The check is defensive: no other copy can
+        // name this node now that it is private.
+        if !registry_contains(registry, node_ptr) {
+            (*node_ptr).next = (*registry).head;
+            (*registry).head = node_ptr;
+        }
 
         libc::pthread_mutex_unlock(&mut (*registry).lock as *mut _);
     }
@@ -176,7 +209,9 @@ fn get_libraries_to_propagate() -> Option<CString> {
         let mut paths: Vec<&[u8]> = Vec::new();
         let mut current = (*registry).head;
 
-        while !current.is_null() {
+        let mut visited = 0;
+        while !current.is_null() && visited < MAX_REGISTRY_NODES {
+            visited += 1;
             if (*current).enabled.load(Ordering::Acquire) && !(*current).library_path.is_null() {
                 let path = CStr::from_ptr((*current).library_path);
                 paths.push(path.to_bytes());
@@ -216,7 +251,9 @@ fn get_registered_libraries() -> Vec<Vec<u8>> {
 
         let mut paths = Vec::new();
         let mut current = (*registry).head;
-        while !current.is_null() {
+        let mut visited = 0;
+        while !current.is_null() && visited < MAX_REGISTRY_NODES {
+            visited += 1;
             if !(*current).library_path.is_null() {
                 let path = CStr::from_ptr((*current).library_path);
                 push_library_path_variants(&mut paths, path.to_bytes());

@@ -995,6 +995,10 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::InvestigationVerdict(_) => "investigation_verdict",
         SessionEvent::SessionActivityObservation(_) => "session_activity_observation",
         SessionEvent::SessionAwaitingInputKind(_) => "session_awaiting_input_kind",
+        SessionEvent::SessionGitCommitAttributed(_) => "session_git_commit_attributed",
+        SessionEvent::SessionPullRequestAttributed(_) => "session_pull_request_attributed",
+        SessionEvent::SessionRepoInventorySample(_) => "session_repo_inventory_sample",
+        SessionEvent::SessionDeepResearchCompleted(_) => "session_deep_research_completed",
     }
 }
 
@@ -3705,6 +3709,19 @@ impl TaskExecutor {
         }
     }
 
+    /// How many sessions this executor launched whose agent process is still
+    /// running. An owner that has finished (or panicked) stays registered
+    /// until the completion sweep or an explicit stop claims it, so being
+    /// registered is not enough; its task must not have finished.
+    pub async fn running_session_count(&self) -> usize {
+        self.running_tasks
+            .read()
+            .await
+            .values()
+            .filter(|handle| !handle.is_finished())
+            .count()
+    }
+
     /// Pause a running task through the runtime controller boundary.
     pub async fn pause_task(&self, session_id: &str) -> anyhow::Result<()> {
         pause_session_core(
@@ -3950,7 +3967,7 @@ impl TaskExecutor {
             .org_id
             .clone()
             .unwrap_or_else(|| ah_local_db::DEFAULT_TENANT_ID.to_string());
-        if let Some(recorded) = ah_local_db::PromptSnapshotStore::new(self.db.pool())
+        if let Some(recorded) = ah_local_db::PromptSnapshotStore::for_database(&self.db)
             .get(&org_id, session_id)
             .await?
         {
@@ -3958,14 +3975,12 @@ impl TaskExecutor {
                 .with_context(|| {
                     format!("refusing to relaunch session {session_id}: its prompt snapshot")
                 })?;
-            if agent_type != "acp" {
-                let path = crate::session_prompt::write_snapshot_file(
-                    &rest_child_socket_dir(session_id),
-                    &snapshot,
-                )?;
-                extra_cli_args.push("--prompt-snapshot".to_string());
-                extra_cli_args.push(path.to_string_lossy().into_owned());
-            }
+            let path = crate::session_prompt::write_snapshot_file(
+                &rest_child_socket_dir(session_id),
+                &snapshot,
+            )?;
+            extra_cli_args.push("--prompt-snapshot".to_string());
+            extra_cli_args.push(path.to_string_lossy().into_owned());
         }
         extra_cli_args.extend(resumed_agent_cli_args(launch_config));
         Ok(ResumedLaunchInputs {
@@ -4274,6 +4289,15 @@ impl TaskExecutor {
         session_id: &str,
     ) -> crate::task_socket::TerminalSubscription {
         self.task_socket_hub.subscribe_from_floor(session_id).await
+    }
+
+    /// [`Self::subscribe_pty_from_floor`] with the hub's screen snapshot
+    /// ([`crate::task_socket::TaskSocketHub::subscribe_screen`]).
+    pub async fn subscribe_pty_screen(
+        &self,
+        session_id: &str,
+    ) -> crate::task_socket::ScreenSubscription {
+        self.task_socket_hub.subscribe_screen(session_id).await
     }
 
     /// Start the task executor
@@ -5704,9 +5728,11 @@ impl TaskExecutor {
         );
 
         // The assembled prompt travels to the launcher as a file, delivered
-        // verbatim (`--prompt-snapshot`). `ah acp client` launches an external
-        // ACP agent and takes no launcher flags of this kind.
-        if let Some(snapshot) = prompt_snapshot.as_ref().filter(|_| agent_type != "acp") {
+        // verbatim (`--prompt-snapshot`). Every launcher takes it, `ah acp
+        // client` included: an external ACP agent has no system-prompt
+        // channel, so the launcher puts the system text in front of the first
+        // user turn (the `assembly` delivery the snapshot records for it).
+        if let Some(snapshot) = prompt_snapshot.as_ref() {
             let path = crate::session_prompt::write_snapshot_file(&child_socket_dir, snapshot)?;
             extra_cli_args.push("--prompt-snapshot".to_string());
             extra_cli_args.push(path.to_string_lossy().into_owned());

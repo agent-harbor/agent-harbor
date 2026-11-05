@@ -75,6 +75,12 @@ pub enum SessionCommands {
     /// have been hits, and subscription traffic's API-equivalent cost beside
     /// the plan quota it consumed (EP14).
     Cost(crate::session_cost::SessionCostArgs),
+    /// A session's LLM traffic: every request and response the agent
+    /// exchanged with its provider, in time order, sub-agents branching off
+    /// and rejoining, each one open for inspection. Opens a live terminal
+    /// view; `--list`, `--export har|jsonl`, `--url` and `--open` print or
+    /// open instead (`specs/LLM-Traffic-Visualizer.md`).
+    Traffic(crate::session_traffic::SessionTrafficArgs),
     /// Tail or fetch session logs.
     Logs(SessionLogsArgs),
     /// Follow running sessions in terminal-multiplexer panes, one each.
@@ -1208,6 +1214,7 @@ pub async fn handle_session_command(
                 print_json_value(value)
             } else {
                 let mut rendered = format_session_detail(&response.session);
+                rendered.push_str(&format_session_origin(response.origin.as_ref()));
                 rendered.push_str(&format_session_account_affinity(
                     response.account_affinity.as_ref(),
                 ));
@@ -1225,6 +1232,7 @@ pub async fn handle_session_command(
         // answers after every worker workspace is gone.
         SessionCommands::Report(args) => crate::session_report::run(args, json).await,
         SessionCommands::Cost(args) => crate::session_cost::run(args, json).await,
+        SessionCommands::Traffic(args) => crate::session_traffic::run(config, args, json).await,
         SessionCommands::Watch(args) => crate::session_watch::run(args),
         SessionCommands::Logs(args) | SessionCommands::Tail(args) => {
             if args.follow {
@@ -1982,6 +1990,15 @@ fn session_id_slots(
         SessionCommands::View(a) => {
             if a.session_socket.is_none() && !a.remote_via_daemon {
                 slots.push((a.rest.clone(), LocalFirst, &mut a.session_id));
+            }
+        }
+        // A recording named with `--ahr` is read by path; only a session id
+        // is looked up.
+        SessionCommands::Traffic(a) => {
+            if a.ahr.is_none() {
+                if let Some(session_id) = a.session_id.as_mut() {
+                    slots.push((a.rest.clone(), Rest { spawn: true }, session_id));
+                }
             }
         }
         SessionCommands::Attach(a) => {
@@ -4964,6 +4981,35 @@ async fn handle_session_children(
     Ok(())
 }
 
+/// The `Daemon:` line of a session another machine registered
+/// (`specs/CLI/session.md`, `specs/Fleet-Observability.md` D6): which build
+/// and which daemon of that machine records it, so a session recorded by an
+/// old or isolated daemon stands out. A field the daemon did not report is
+/// printed as such; a daemon that reported none predates the fields. Empty
+/// for a session with no origin.
+fn format_session_origin(origin: Option<&ah_rest_api_contract::DirectSessionOrigin>) -> String {
+    let Some(origin) = origin else {
+        return String::new();
+    };
+    // Checked here as well as on the server: an older or hostile server
+    // could send anything, and what breaks the rules is not printed.
+    let daemon = origin.daemon.clone().sanitized();
+    if origin.daemon.is_empty() {
+        return "Daemon:    not reported (registered by a daemon older than this field)\n"
+            .to_string();
+    }
+    const NOT_REPORTED: &str = "not reported";
+    let commit = daemon
+        .commit
+        .as_deref()
+        .map_or(NOT_REPORTED, |commit| commit.get(..12).unwrap_or(commit));
+    format!(
+        "Daemon:    {}, commit {commit}, instance {}\n",
+        daemon.version.as_deref().unwrap_or(NOT_REPORTED),
+        daemon.instance.as_deref().unwrap_or(NOT_REPORTED),
+    )
+}
+
 /// The `Children:` line `ah session show` appends (milestone M2).
 ///
 /// Rendered unconditionally, zero included: a reader who did not know to ask is
@@ -5290,8 +5336,9 @@ fn fold_session_list(sessions: &[Session]) -> Vec<(usize, &Session)> {
     rows
 }
 
-/// One `ah session list` row: id, status, the agent's reported `outcome:`
-/// once its report states one, and whether it awaits input.
+/// One `ah session list` row: id, status, `reconnecting` while the daemon
+/// awaits the session's recorder, the agent's reported `outcome:` once its
+/// report states one, and whether it awaits input.
 ///
 /// The status is the `Display` word (`running`, not `Running`): the one
 /// `ah session show` prints, the JSON `status` field carries and
@@ -5309,9 +5356,16 @@ fn fold_session_list(sessions: &[Session]) -> Vec<(usize, &Session)> {
 /// the rows shown. `--json` carries the full id.
 fn format_session_list_row(session: &Session, listed: &[&str]) -> String {
     format!(
-        "{}\t{}{}{}{}",
+        "{}\t{}{}{}{}{}",
         listed_session_id(&session.id, listed),
         session.status,
+        // Beside the status, never in place of it (`specs/Live-Upgrades.md`
+        // § Display, OD-5).
+        if session.activity.reconnecting {
+            "\treconnecting"
+        } else {
+            ""
+        },
         session
             .activity
             .reported_outcome
@@ -5492,6 +5546,14 @@ fn format_session_detail(session: &Session) -> String {
     let mut out = String::new();
     out.push_str(&format!("ID:        {}\n", session.id));
     out.push_str(&format!("Status:    {}\n", session.status));
+    // The daemon restarted and the session's recorder has not reconnected yet
+    // (`specs/Live-Upgrades.md` § Display, OD-5).
+    if session.activity.reconnecting {
+        out.push_str(
+            "Recorder:  reconnecting (the daemon restarted; the session's recorder has not \
+             reconnected yet)\n",
+        );
+    }
     // The user-set priority (`specs/Inbox-Prioritization.md`), shown for every
     // level so `ah session show` answers what `ah session priority` changed.
     out.push_str(&format!("Priority:  {}\n", session.priority));
@@ -5741,7 +5803,7 @@ mod watch_server_slot_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     //! Unit tests for the human-readable session formatters.
     //!
     //! These tests pin the bug fix for Issue B (`ah session show / logs /
@@ -6263,7 +6325,7 @@ mod tests {
         );
     }
 
-    fn sample_session() -> Session {
+    pub(crate) fn sample_session() -> Session {
         Session {
             id: "demo-repo/feature".to_string(),
             org_id: Some("tenant-alpha".to_string()),
@@ -6351,6 +6413,58 @@ mod tests {
             "demo-repo/feature\trunning\toutcome: partial\thost: executor-7"
         );
         assert!(format_session_detail(&session).contains("Reported:  outcome partial"));
+    }
+
+    /// A session another machine registered shows the daemon that records it
+    /// (`specs/CLI/session.md`, Fleet-Observability.md D6), with what that
+    /// daemon did not report said to be unreported; a value an older or
+    /// hostile server sends that breaks the registration rules is not
+    /// printed.
+    #[test]
+    fn a_direct_sessions_daemon_is_shown_with_what_it_did_not_report() {
+        use ah_rest_api_contract::{DirectSessionDaemon, DirectSessionOrigin};
+        let origin = |version: Option<&str>, commit: Option<&str>, instance: Option<&str>| {
+            DirectSessionOrigin {
+                daemon: DirectSessionDaemon {
+                    version: version.map(str::to_string),
+                    commit: commit.map(str::to_string),
+                    instance: instance.map(str::to_string),
+                },
+            }
+        };
+        assert_eq!(
+            format_session_origin(Some(&origin(
+                Some("0.6.16"),
+                Some("3c6591578f8a0e2b9d1c4f7a6e5b3d2c1a0f9e8d"),
+                Some("primary"),
+            ))),
+            "Daemon:    0.6.16, commit 3c6591578f8a, instance primary\n"
+        );
+        assert_eq!(
+            format_session_origin(Some(&origin(
+                Some("0.6.16"),
+                None,
+                Some("agent-harbor-db613607"),
+            ))),
+            "Daemon:    0.6.16, commit not reported, instance agent-harbor-db613607\n"
+        );
+        assert_eq!(
+            format_session_origin(Some(&DirectSessionOrigin::default())),
+            "Daemon:    not reported (registered by a daemon older than this field)\n"
+        );
+        // What breaks the registration rules is not printed: neither a
+        // terminal escape nor a multi-byte commit that a byte slice would
+        // split.
+        assert_eq!(
+            format_session_origin(Some(&origin(
+                Some("0.6.16\u{1b}[2J"),
+                Some(&format!("a{}", "\u{e9}".repeat(10))),
+                Some("primary"),
+            ))),
+            "Daemon:    not reported, commit not reported, instance primary\n"
+        );
+        // A session no other machine registered has no origin.
+        assert_eq!(format_session_origin(None), "");
     }
 
     /// A session another machine registered with the server (its working
@@ -6628,6 +6742,41 @@ mod tests {
         assert!(!format_session_list_row(&session, &[]).contains("awaiting input"));
         assert!(!format_session_detail(&session).contains("awaiting input"));
         assert!(!format_session_detail(&session).contains("Awaiting input:"));
+    }
+
+    /// A `running` session whose recorder has not reconnected since the daemon
+    /// restarted reads `reconnecting` in `ah session list` and `show`
+    /// (`specs/Live-Upgrades.md` § Display, OD-5), beside its status, which
+    /// stays the `--status` word. A session that is not reconnecting says
+    /// nothing about it.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn session_list_and_show_render_a_reconnecting_session() {
+        let mut session = sample_session();
+        session.status = SessionStatus::Running;
+        session.activity.reconnecting = true;
+
+        let row = format_session_list_row(&session, &[]);
+        let columns: Vec<&str> = row.split('\t').collect();
+        assert_eq!(
+            columns[1], "running",
+            "the status column stays the status: {row}"
+        );
+        assert_eq!(columns[2], "reconnecting", "{row}");
+
+        let detail = format_session_detail(&session);
+        assert!(detail.contains("Status:    running\n"), "{detail}");
+        let shown = detail
+            .lines()
+            .find_map(|line| line.strip_prefix("Recorder:"))
+            .map(str::trim)
+            .expect("the detail has a Recorder: line");
+        assert!(shown.starts_with("reconnecting"), "{detail}");
+        assert!(!detail.contains("stopped"), "{detail}");
+
+        session.activity.reconnecting = false;
+        assert!(!format_session_list_row(&session, &[]).contains("reconnecting"));
+        assert!(!format_session_detail(&session).contains("Recorder:"));
     }
 
     /// `ah session show` surfaces a restore by prompt replay with its

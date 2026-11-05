@@ -7,7 +7,7 @@
 ---
 
 > **Status:** ⚠ Implemented (milestone AL42 in
-> [2026-10-21-Account-Limits-Dashboard.milestones.org](../../milestones/2026-10-21-Account-Limits-Dashboard.milestones.org),
+> [2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org](../../milestones/2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org),
 > operator decision of 2026-10-30; the verb itself is AL34's): the hub as the
 > source, the hub options, the exit statuses, `view`, and the dense table. Its
 > tests pass; the live check on the operator's workstation has not run yet.
@@ -208,7 +208,9 @@ amp:main            -          -          -             -             no limit s
   the used share and how it compares with the ideal-burn marker
   (`expected_pct`): `under` at or below it, `over` above it, `full` for a
   depleted window (limited, or 100 % used). A window whose reset passed since it
-  was observed reads `0% (reset, not observed since)`. `—` is no data yet, `-` a
+  was observed reads its reset time only, `reset at 14:05` (the friendly local
+  clock), with no share or pace word (milestone AL51); the order still reads it
+  as freshly reset. `—` is no data yet, `-` a
   window the account does not have. An account whose 5-hour limit is absent
   (a verified Ultra account, AL48) reads `no 5h cap` in 5H.
 - **RESETS IN** is the time to the 5-hour reset, then to the weekly one (the

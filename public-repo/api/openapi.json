@@ -4318,6 +4318,15 @@
           "none"
         ]
       },
+      "AutoAnswerTiming": {
+        "type": "string",
+        "description": "When the Manager's decision for a waiting item is evaluated.",
+        "enum": [
+          "elapsed",
+          "cache-deadline",
+          "earliest"
+        ]
+      },
       "AutocompleteCommand": {
         "type": "object",
         "description": "Shell command match for the command palette (prefix-matched, case-sensitive).",
@@ -4588,6 +4597,25 @@
           "turn_ended",
           "question_pending",
           "unknown"
+        ]
+      },
+      "BadgeForgeKind": {
+        "type": "string",
+        "description": "The forge a session-attributed pull/merge request lives on\n(`specs/Public-Telemetry-Badges.md` § \"Recorded `.ahr` Event Payloads\").",
+        "enum": [
+          "github",
+          "gitlab",
+          "gitea",
+          "other"
+        ]
+      },
+      "BadgePullRequestState": {
+        "type": "string",
+        "description": "What a session did to a pull/merge request.",
+        "enum": [
+          "opened",
+          "updated",
+          "merged"
         ]
       },
       "BatchFailure": {
@@ -4941,6 +4969,51 @@
           "name": {
             "type": "string",
             "description": "Branch name"
+          }
+        }
+      },
+      "BreakerWindowStatus": {
+        "type": "object",
+        "description": "One spend window (daily or monthly) of the circuit-breaker.",
+        "properties": {
+          "ceilingUsd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The configured ceiling in USD; absent when the window has none."
+          },
+          "exhausted": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "The ceiling was reached; absent when it cannot be told."
+          },
+          "remainingUsd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "`ceiling - spent` floored at zero; absent without both."
+          },
+          "spentUsd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Spend observed in the window; absent when no reading was available."
+          },
+          "usedPercent": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "`spent / ceiling * 100`; absent without both."
           }
         }
       },
@@ -5370,6 +5443,79 @@
           }
         },
         "additionalProperties": false
+      },
+      "CircuitBreakerStateNode": {
+        "type": "string",
+        "description": "The state of the spend circuit-breaker.",
+        "enum": [
+          "unlimited",
+          "armed",
+          "tripped",
+          "unobserved"
+        ]
+      },
+      "CircuitBreakerStatus": {
+        "type": "object",
+        "description": "The workspace's spend circuit-breaker (`Workspace-Templates.md` \"Hard\nCircuit-Breakers\"): ceilings from the configuration, spend from the ledger\nwhen one was consulted.",
+        "required": [
+          "state",
+          "spentKnown",
+          "daily",
+          "monthly",
+          "trippedWindows",
+          "invalidObservation",
+          "minConsensusVendors",
+          "escalationPeople"
+        ],
+        "properties": {
+          "daily": {
+            "$ref": "#/components/schemas/BreakerWindowStatus",
+            "description": "The daily window."
+          },
+          "escalationPeople": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The people paged on a trip (`OrgContext::circuit_breaker_escalation_people`)."
+          },
+          "escalationTargetRole": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The role paged when the breaker trips."
+          },
+          "invalidObservation": {
+            "type": "boolean",
+            "description": "The supplied spend was negative or not finite and the breaker tripped\nfail-closed."
+          },
+          "minConsensusVendors": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Independent model families that must agree on an oracle-consensus\nanswer or a promotion (`min_review_vendors`).",
+            "minimum": 0
+          },
+          "monthly": {
+            "$ref": "#/components/schemas/BreakerWindowStatus",
+            "description": "The monthly window."
+          },
+          "spentKnown": {
+            "type": "boolean",
+            "description": "Whether a spend reading was available. `false` makes every `spentUsd`,\n`remainingUsd`, `usedPercent` and `exhausted` absent and the state\n`unobserved` (or `unlimited` when no ceiling is configured)."
+          },
+          "state": {
+            "$ref": "#/components/schemas/CircuitBreakerStateNode",
+            "description": "The breaker's state."
+          },
+          "trippedWindows": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The windows that reached their ceiling (`daily`, `monthly`)."
+          }
+        }
       },
       "ClosureCredential": {
         "type": "object",
@@ -7147,6 +7293,17 @@
           }
         }
       },
+      "DeepResearchProvider": {
+        "type": "string",
+        "description": "The deep-research provider that produced a research brief.",
+        "enum": [
+          "chatgpt_pro",
+          "gemini_deep_research",
+          "claude_research",
+          "perplexity",
+          "other"
+        ]
+      },
       "DeleteAgentHarborFsBranchResponse": {
         "type": "object",
         "description": "Response for `DELETE /api/v1/branches/{id}`.",
@@ -7265,6 +7422,89 @@
           "branch",
           "patch"
         ]
+      },
+      "DepartmentScheduleHeartbeat": {
+        "type": "object",
+        "description": "One recurring heartbeat: a declared schedule or trigger binding, with its\nlive run state when a scheduler source was consulted and matched it.",
+        "required": [
+          "id",
+          "kind",
+          "enabled"
+        ],
+        "properties": {
+          "cron": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The cron expression of a schedule."
+          },
+          "department": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The department served: the entry's own tag, else the owner role's."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "The entry's `enabled` flag."
+          },
+          "id": {
+            "type": "string",
+            "description": "The schedule or trigger id."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/HeartbeatKind",
+            "description": "Schedule or trigger."
+          },
+          "live": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/HeartbeatLiveStatus",
+                "description": "Run state from the scheduler; absent when none was consulted or none\nmatched this entry."
+              }
+            ]
+          },
+          "mode": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The delivery mode of a trigger (`per-event`)."
+          },
+          "ownerRole": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The role accountable for it."
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The source adapter of a trigger (`http-webhook`)."
+          },
+          "target": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What runs it (`@coordinator`, `@fleet-manager`)."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Human-readable title."
+          }
+        }
       },
       "DerivedMockup": {
         "type": "object",
@@ -8029,6 +8269,48 @@
         },
         "additionalProperties": false
       },
+      "EscalationChainProjection": {
+        "type": "object",
+        "description": "The escalation chain that handles one request category (or the `default`\nchain itself, `category = \"default\"`).",
+        "required": [
+          "category",
+          "source",
+          "roles",
+          "people"
+        ],
+        "properties": {
+          "category": {
+            "type": "string",
+            "description": "A dotted request category, or `default`."
+          },
+          "people": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The people holding those roles, de-duplicated, in priority order\n(`OrgContext::escalation_people`)."
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The role ids to ask, in priority order (first reachable wins)."
+          },
+          "source": {
+            "$ref": "#/components/schemas/EscalationChainSource",
+            "description": "Whether the chain is the category's own or the fallback."
+          }
+        }
+      },
+      "EscalationChainSource": {
+        "type": "string",
+        "description": "Where an escalation chain came from.",
+        "enum": [
+          "category",
+          "default"
+        ]
+      },
       "EventType": {
         "type": "string",
         "description": "Session event types for SSE streaming",
@@ -8664,6 +8946,14 @@
           }
         },
         "additionalProperties": false
+      },
+      "ExtensionCatalogSource": {
+        "type": "string",
+        "description": "Where a Workspace Template Extension was found.",
+        "enum": [
+          "built-in",
+          "installed"
+        ]
       },
       "ExtraCredentialInfo": {
         "type": "object",
@@ -10480,6 +10770,78 @@
           }
         }
       },
+      "HeartbeatKind": {
+        "type": "string",
+        "description": "Whether a heartbeat is a schedule or an event trigger.",
+        "enum": [
+          "schedule",
+          "trigger"
+        ]
+      },
+      "HeartbeatLiveStatus": {
+        "type": "object",
+        "description": "What the scheduler reports about a heartbeat.",
+        "required": [
+          "paused"
+        ],
+        "properties": {
+          "lastRunAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the latest run was due or started (RFC 3339)."
+          },
+          "lastRunStatus": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/HeartbeatRunStatus",
+                "description": "The latest run's outcome."
+              }
+            ]
+          },
+          "latestSessionId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session the latest run reached."
+          },
+          "latestTaskId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The task the latest run created."
+          },
+          "nextRunAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the next run is due (RFC 3339)."
+          },
+          "paused": {
+            "type": "boolean",
+            "description": "The scheduled task is paused."
+          }
+        }
+      },
+      "HeartbeatRunStatus": {
+        "type": "string",
+        "description": "The outcome of a heartbeat's latest run.",
+        "enum": [
+          "succeeded",
+          "running",
+          "failed",
+          "misfired",
+          "skipped",
+          "cancelled"
+        ]
+      },
       "HostAssignment": {
         "type": "object",
         "description": "Assignment of a specific host to the fleet.\n\nRecords which host was selected, its OS, and why it was chosen.",
@@ -10524,6 +10886,200 @@
       "IdempotencyKey": {
         "type": "string",
         "description": "Idempotency key for POST requests (ULID format)"
+      },
+      "InboxBoost": {
+        "type": "object",
+        "description": "An item's boost: every reason that applies and when the boost ends.",
+        "required": [
+          "reason",
+          "reasons"
+        ],
+        "properties": {
+          "deadline": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the boost ends: the cache deadline minus the reach margin, or\nthe stop time plus the recency window, whichever is later. Absent for\na cache boost on local inference, which has no deadline."
+          },
+          "reason": {
+            "$ref": "#/components/schemas/InboxBoostReason",
+            "description": "The reason whose end is [`Self::deadline`] (the later one, when both\napply)."
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InboxBoostReason"
+            },
+            "description": "Every reason that applies, cache first."
+          }
+        }
+      },
+      "InboxBoostReason": {
+        "type": "string",
+        "description": "Why an inbox item is boosted one priority level\n(`specs/Inbox-Prioritization.md` § \"Order\").",
+        "enum": [
+          "cache_warm",
+          "recent"
+        ]
+      },
+      "InboxItem": {
+        "type": "object",
+        "description": "One item of `GET /api/v1/inbox`, in the next-item selector's order\n(`specs/Inbox-Prioritization.md` § \"Next-Item Selector\"). Carries no\nstake: the ranking weight is internal and never leaves the server.",
+        "required": [
+          "id",
+          "kind",
+          "session",
+          "priority",
+          "effectivePriority",
+          "position",
+          "explanation",
+          "enteredAt"
+        ],
+        "properties": {
+          "boost": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxBoost",
+                "description": "Present while the item is boosted."
+              }
+            ]
+          },
+          "cacheWarmth": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SessionCacheWarmth",
+                "description": "The session's warmth estimate, as on the session list."
+              }
+            ]
+          },
+          "effectivePriority": {
+            "$ref": "#/components/schemas/SessionPriority",
+            "description": "The level the item is ordered at: its priority, raised one step while\nboosted, never to `urgent`."
+          },
+          "enteredAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the item entered the inbox: when its agent stopped, or when the\nfeedback was requested."
+          },
+          "explanation": {
+            "type": "string",
+            "description": "Why the item is where it is, in one line (\"High priority · cache\nwarm, 3:12 left\"). Never mentions money."
+          },
+          "id": {
+            "type": "string",
+            "description": "The item's id, stable while it waits."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/InboxItemKind"
+          },
+          "position": {
+            "type": "integer",
+            "format": "int32",
+            "description": "1-based position in the order.",
+            "minimum": 0
+          },
+          "priority": {
+            "$ref": "#/components/schemas/SessionPriority",
+            "description": "The session's user-set level."
+          },
+          "question": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The question's text, for a blocked question."
+          },
+          "session": {
+            "$ref": "#/components/schemas/InboxSessionSummary"
+          }
+        }
+      },
+      "InboxItemKind": {
+        "type": "string",
+        "description": "What an inbox item waits on (`specs/Inbox-Prioritization.md`\n§ \"Inbox Items\"). The spelling of `ah inbox list --kind`.",
+        "enum": [
+          "blocked_question",
+          "ended_turn",
+          "permission_gate",
+          "login_request",
+          "async_feedback"
+        ]
+      },
+      "InboxResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/inbox`: every item waiting for the operator, in order.",
+        "required": [
+          "items",
+          "generatedAt"
+        ],
+        "properties": {
+          "generatedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "The server time the order was computed at; clients count down from\neach deadline relative to it."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InboxItem"
+            }
+          },
+          "nextChangeAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "The next instant the order or an explanation changes on its own (a\nboost ends, a cache starts expiring or goes cold), so a client knows\nwhen to fetch again without polling. Absent when nothing is timed."
+          }
+        }
+      },
+      "InboxSessionSummary": {
+        "type": "object",
+        "description": "The session an inbox item belongs to, as much of it as a client needs to\nlabel the item and open the session's page.",
+        "required": [
+          "id",
+          "agent",
+          "status"
+        ],
+        "properties": {
+          "agent": {
+            "$ref": "#/components/schemas/AgentSoftware",
+            "description": "The agent software (`agent.agent.software`)."
+          },
+          "host": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The host the session runs on (`workspace.host`), when known."
+          },
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string",
+            "description": "How clients name the session, filled by the server from the fields\nabove ([`InboxSessionSummary::label`]), so every client shows the same\nwords. Absent from a server that predates it."
+          },
+          "status": {
+            "$ref": "#/components/schemas/SessionStatus"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The task's title (its prompt's first line), when the server knows it."
+          }
+        }
       },
       "IssueDeviceTokenRequest": {
         "type": "object",
@@ -12164,6 +12720,28 @@
               "$ref": "#/components/schemas/AutoAnswerCategory"
             },
             "description": "The set of categories Agent Harbor may auto-answer for this task."
+          },
+          "autoAnswerTiming": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AutoAnswerTiming",
+                "description": "When the Manager evaluates a waiting item (`--auto-answer-timing`,\n`specs/Inbox-Prioritization.md` § \"Deadline-anchored timing\").\nOmitted means the default `elapsed`."
+              }
+            ]
+          },
+          "questionAutomation": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/QuestionAutomationMode",
+                "description": "Who answers a blocking question when its category is auto-answerable\n(`question_automation.mode`). `oracle-consensus` (the zero-human mode)\nforces `questions` into the answerable set server-side so no clarifying\nquestion waits in the human Inbox. Omitted means the default `manager`."
+              }
+            ]
           }
         }
       },
@@ -12706,6 +13284,230 @@
           "macos",
           "windows"
         ]
+      },
+      "OracleHeartbeatNode": {
+        "type": "object",
+        "description": "A persistent agent the workspace declares: an oracle or the Manager Agent.",
+        "required": [
+          "name",
+          "kind",
+          "consensusVoter",
+          "declaredBy"
+        ],
+        "properties": {
+          "consensusVoter": {
+            "type": "boolean",
+            "description": "The agent is forked to vote under `question_automation.mode =\n\"oracle-consensus\"`."
+          },
+          "declaredBy": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Why the agent is on the chart: `practice:<id>`, `schedule:<id>`,\n`trigger:<id>` or `question-automation:oracle-consensus`."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/OracleKind",
+            "description": "Oracle or Manager Agent."
+          },
+          "live": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/OracleLiveStatus",
+                "description": "The live session, when a session source was consulted and found one."
+              }
+            ]
+          },
+          "name": {
+            "type": "string",
+            "description": "The agent's handle (`@coordinator`)."
+          }
+        }
+      },
+      "OracleKind": {
+        "type": "string",
+        "description": "The kind of a persistent agent session.",
+        "enum": [
+          "oracle",
+          "manager"
+        ]
+      },
+      "OracleLiveStatus": {
+        "type": "object",
+        "description": "What a live session source reports about a persistent agent.",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "forkCacheHitRate": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The fraction (0..=1) of forks served from the prompt cache."
+          },
+          "lastEventCursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The cursor of the last event the session consumed."
+          },
+          "sessionId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session's id."
+          },
+          "status": {
+            "$ref": "#/components/schemas/OracleSessionStatus",
+            "description": "The session's lifecycle state."
+          }
+        }
+      },
+      "OracleSessionStatus": {
+        "type": "string",
+        "description": "The lifecycle state of a live persistent session.",
+        "enum": [
+          "active",
+          "idle",
+          "compacting",
+          "hibernated"
+        ]
+      },
+      "OrgAutonomyMode": {
+        "type": "string",
+        "description": "How a workspace is operated (`workspace_template.autonomy_mode`).\n\nThe wire twin of `ah_org_context::AutonomyMode`, which this leaf crate\ncannot name (`ah-org-context` depends on it); the projection builder maps\none to the other.",
+        "enum": [
+          "department-owner",
+          "zero-human"
+        ]
+      },
+      "OrgChartLiveSources": {
+        "type": "object",
+        "description": "Which live sources the projection consulted. `false` means the source was\nnot consulted (offline, or not built yet), so the matching `live` and spend\nfields are absent for that reason and not because the source reported\nnothing.",
+        "required": [
+          "scheduledTasks",
+          "oracleSessions",
+          "spendLedger"
+        ],
+        "properties": {
+          "oracleSessions": {
+            "type": "boolean",
+            "description": "Persistent agent sessions (`oracles[].live`)."
+          },
+          "scheduledTasks": {
+            "type": "boolean",
+            "description": "Scheduler rows and runs (`heartbeats[].live`)."
+          },
+          "spendLedger": {
+            "type": "boolean",
+            "description": "The spend ledger (`circuitBreaker` spend fields)."
+          }
+        }
+      },
+      "OrgPersonNode": {
+        "type": "object",
+        "description": "One person of the topology (`[[org.people]]`).",
+        "required": [
+          "id",
+          "roles",
+          "channels"
+        ],
+        "properties": {
+          "channels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The chat channels the person is bound on (`slack`, `telegram`, …), by\nname only: the handles are not part of the projection."
+          },
+          "id": {
+            "type": "string",
+            "description": "The person id."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Display name."
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The role ids the person holds."
+          },
+          "spendEnvelope": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SpendEnvelopeNode",
+                "description": "The effective spend envelope (`OrgContext::spend_envelope`): the most\npermissive of the person's roles. Absent when none of the person's\nroles has one (no authority to approve spend)."
+              }
+            ]
+          }
+        }
+      },
+      "OrgRoleNode": {
+        "type": "object",
+        "description": "One role of the topology (`[[org.roles]]`).",
+        "required": [
+          "id",
+          "grants",
+          "grantsAll"
+        ],
+        "properties": {
+          "department": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The department the role owns. `[[org.roles]]` has no such field; it is\nthe applied template's tag for the role, so it is absent for a role the\ntemplate does not declare and for a workspace with no template."
+          },
+          "grants": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The granted request categories, dotted (`task.create`), in vocabulary\norder. A `\"*\"` grant lists every category and sets `grantsAll`."
+          },
+          "grantsAll": {
+            "type": "boolean",
+            "description": "The role grants every category (`\"*\"`)."
+          },
+          "id": {
+            "type": "string",
+            "description": "The role id."
+          },
+          "spendEnvelope": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SpendEnvelopeNode",
+                "description": "The role's `[org.spend]` envelope, if it has one."
+              }
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Human-readable title: the applied template's title for the role, else\nthe role's configured description."
+          }
+        }
       },
       "OsAvailability": {
         "type": "object",
@@ -13477,6 +14279,14 @@
         },
         "additionalProperties": false
       },
+      "QuestionAutomationMode": {
+        "type": "string",
+        "description": "Who answers a blocking clarifying question when its category is\nauto-answerable (`question_automation.mode`,\n`specs/Workspace-Templates.md` § \"How `zero-human` Mode Adapts the Workspace\nLifecycle\").\n\nThis is orthogonal to the `--auto-answer` knob: the knob decides **whether**\nAgent Harbor may answer a category instead of a human\n([`AutoAnswerCategory`]); the mode decides **who** answers when it may.\n\n- [`Manager`](Self::Manager): the default. The Manager Agent answers when the\n  knob allows it, otherwise the question waits in the human Inbox.\n- [`OracleConsensus`](Self::OracleConsensus): the zero-human mode. The\n  question is answered from existing textual artifacts by the persistent\n  oracles ([`ORACLE_CONSENSUS_ORACLES`]) and never waits in the human Inbox,\n  so [`apply_to`](Self::apply_to) forces `questions` into the answerable set.",
+        "enum": [
+          "manager",
+          "oracle-consensus"
+        ]
+      },
       "ReclaimSessionFsSnapshotsRequest": {
         "type": "object",
         "description": "Request body for `POST /api/v1/sessions/{id}/fs-snapshots/reclaim`.",
@@ -13906,6 +14716,11 @@
             },
             "description": "Minimal AHR `Data`/`Resize` event range needed to render the state,\nwhen requested."
           },
+          "firstLineIndex": {
+            "type": "integer",
+            "description": "Absolute line index (the numbering of [`RecordingMoment::terminal_line`])\nof `grid[0]`: 0 until the replay passes its scrollback cap, then the\nnumber of lines that have dropped off the top. Absolute line `n` is\n`grid[n - firstLineIndex]` (specs/ah-agent-record.md section 7.7).\nServers that predate the field omit it, which reads as 0.",
+            "minimum": 0
+          },
           "grid": {
             "type": [
               "array",
@@ -13914,7 +14729,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Rendered plain-text grid lines (scrollback + screen), when requested."
+            "description": "Rendered plain-text grid lines (scrollback + screen), when requested:\nthe lines the replay still holds, oldest to newest."
           },
           "moment": {
             "oneOf": [
@@ -15473,6 +16288,10 @@
             "items": {},
             "description": "Last three public events, oldest first, for initial activity rendering."
           },
+          "reconnecting": {
+            "type": "boolean",
+            "description": "The session is `running`, but the daemon that answered restarted and\nhas not heard from the session's recorder since: the recorder still\nruns and is expected to reconnect (`specs/Live-Upgrades.md` § Display,\nOD-5). Clients show it as `reconnecting`, never as `stopped`. It is a\nfield beside the status rather than a `SessionStatus`, because older\nclients and servers reject a status they do not know. Absent (false)\notherwise, and from servers that predate it."
+          },
           "reported_outcome": {
             "type": [
               "string",
@@ -16279,6 +17098,56 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "SessionDeepResearchCompletedEvent": {
+        "type": "object",
+        "description": "Badge attribution: a deep-research run of the session produced a brief.",
+        "required": [
+          "session_id",
+          "provider",
+          "brief_id",
+          "completed_at",
+          "timestamp"
+        ],
+        "properties": {
+          "brief_id": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Stable hash of the produced brief artifact (never its content)."
+          },
+          "completed_at": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "When the research completed, RFC 3339."
+          },
+          "provider": {
+            "$ref": "#/components/schemas/DeepResearchProvider",
+            "description": "The research provider."
+          },
+          "session_id": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The session that ran the research. UTF-8 encoded."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp (seconds).",
+            "minimum": 0
           }
         }
       },
@@ -17738,6 +18607,98 @@
               }
             ],
             "description": "An activity observation the runner records for a restart or a\ndiscrepancy (LU-M5, `specs/Live-Upgrades.md` § The restart capture and\n§ The agent's own report). Appended last, like every LU-M5 variant, so\nan older peer drops it and keeps the stream."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionGitCommitAttributedEvent",
+                "description": "Badge attribution: a Git commit the session created\n(`specs/Public-Telemetry-Badges.md`). This and the three variants after\nit are appended after every earlier variant so their SSZ union indices\nare unchanged."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "session_git_commit_attributed"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Badge attribution: a Git commit the session created\n(`specs/Public-Telemetry-Badges.md`). This and the three variants after\nit are appended after every earlier variant so their SSZ union indices\nare unchanged."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionPullRequestAttributedEvent",
+                "description": "Badge attribution: a pull/merge request the session opened, updated or\nmerged through the forge CLI."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "session_pull_request_attributed"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Badge attribution: a pull/merge request the session opened, updated or\nmerged through the forge CLI."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionRepoInventorySampleEvent",
+                "description": "Badge attribution: a workspace repository's tracked size at session end."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "session_repo_inventory_sample"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Badge attribution: a workspace repository's tracked size at session end."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionDeepResearchCompletedEvent",
+                "description": "Badge attribution: a deep-research brief the session produced."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "session_deep_research_completed"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Badge attribution: a deep-research brief the session produced."
           }
         ]
       },
@@ -18349,6 +19310,99 @@
             "type": "integer",
             "format": "int64",
             "description": "Total bytes hashed for file and symlink payloads.",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionGitCommitAttributedEvent": {
+        "type": "object",
+        "description": "Badge attribution: a Git commit created **inside** an Agent Harbor session\n(`specs/Public-Telemetry-Badges.md` § \"Session-Level Git & PR Attribution\").\n\nEmitted at session finalization for the commits of the session's\n`start..end` range, and by the command-trace observer for commits a traced\n`git` process of the session created. The repository is identified only by\nits blinded `repo_fingerprint`: no repository name, URL, path, branch or\ncommit message is ever carried.",
+        "required": [
+          "session_id",
+          "repo_fingerprint",
+          "project_fingerprint",
+          "commit_sha",
+          "parent_shas",
+          "authored_at",
+          "lines_added",
+          "lines_removed",
+          "doc_lines_delta",
+          "timestamp"
+        ],
+        "properties": {
+          "authored_at": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The commit's author date, RFC 3339."
+          },
+          "commit_sha": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The created commit's object id (40 or 64 lowercase hex chars)."
+          },
+          "doc_lines_delta": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Net line delta in documentation paths (`*.md`, `*.org`, `*.rst`,\n`docs/**`, `specs/**`)."
+          },
+          "lines_added": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Added lines (`git diff-tree --numstat`, binary files excluded).",
+            "minimum": 0
+          },
+          "lines_removed": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Removed lines (`git diff-tree --numstat`, binary files excluded).",
+            "minimum": 0
+          },
+          "parent_shas": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The commit's parent object ids, in parent order."
+          },
+          "project_fingerprint": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "64 lowercase hex chars: `SHA256(\"ah-badge-project-v1:\" || identity)`."
+          },
+          "repo_fingerprint": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "64 lowercase hex chars: `SHA256(\"ah-badge-repo-v1:\" || identity)`."
+          },
+          "session_id": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The Agent Harbor session that created the commit. UTF-8 encoded."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp (seconds) at which the commit was observed.",
             "minimum": 0
           }
         }
@@ -19688,6 +20742,78 @@
           }
         }
       },
+      "SessionPullRequestAttributedEvent": {
+        "type": "object",
+        "description": "Badge attribution: a pull/merge request a session created, updated or\nmerged through the forge CLI (`gh pr …`, `glab mr …`).",
+        "required": [
+          "session_id",
+          "repo_fingerprint",
+          "forge_kind",
+          "pr_number",
+          "head_sha",
+          "state",
+          "observed_at",
+          "timestamp"
+        ],
+        "properties": {
+          "forge_kind": {
+            "$ref": "#/components/schemas/BadgeForgeKind",
+            "description": "The forge the request lives on."
+          },
+          "head_sha": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The commit at the tip of the request's branch, when the session's\ncheckout shows it; empty when it is not known (a request merged by\nnumber from another branch)."
+          },
+          "observed_at": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "When the forge CLI command completed, RFC 3339."
+          },
+          "pr_number": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The request's number on its forge.",
+            "minimum": 0
+          },
+          "repo_fingerprint": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "64 lowercase hex chars (see [`SessionGitCommitAttributedEvent`])."
+          },
+          "session_id": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The Agent Harbor session that acted on the request. UTF-8 encoded."
+          },
+          "state": {
+            "$ref": "#/components/schemas/BadgePullRequestState",
+            "description": "What the session did to the request."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp (seconds).",
+            "minimum": 0
+          }
+        }
+      },
       "SessionRateLimitWaitCompletedEvent": {
         "type": "object",
         "description": "Session-lifecycle event: a rate/usage-limit wait-out **finished**\n(`RAR-AREQ8`; emitted by `RAR5`), unpausing the session watchdogs.",
@@ -19826,6 +20952,64 @@
           "kind": {
             "type": "string",
             "description": "Reference kind. Always `session`."
+          }
+        }
+      },
+      "SessionRepoInventorySampleEvent": {
+        "type": "object",
+        "description": "Badge attribution: the tracked size of one workspace repository at\nsession end.",
+        "required": [
+          "session_id",
+          "repo_fingerprint",
+          "tracked_code_loc",
+          "tracked_doc_loc",
+          "timestamp"
+        ],
+        "properties": {
+          "repo_fingerprint": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "64 lowercase hex chars (see [`SessionGitCommitAttributedEvent`])."
+          },
+          "session_id": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The session whose end state was sampled. UTF-8 encoded."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp (seconds) of the sample.",
+            "minimum": 0
+          },
+          "tracked_code_loc": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Tracked non-blank, non-vendored, non-documentation lines.",
+            "minimum": 0
+          },
+          "tracked_doc_loc": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Tracked non-blank documentation lines (`docs/`, `specs/`,\n`milestones/`, `*.md`, `*.org`).",
+            "minimum": 0
+          },
+          "tracked_test_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The repository's test count as a test catalog or the session's test\nrunner reported it; `None` when neither reported one. Unknown is not\nzero: a reader shows no test count for it rather than `0`, and JSON\nomits the field. SSZ carries it as `Union[None, uint64]`, the\nencoding every other optional field of this crate uses.",
+            "minimum": 0
           }
         }
       },
@@ -21167,6 +22351,27 @@
           }
         },
         "additionalProperties": false
+      },
+      "SpendEnvelopeNode": {
+        "type": "object",
+        "description": "A role's (or person's) spend envelope, from `[org.spend]`.",
+        "required": [
+          "unlimited"
+        ],
+        "properties": {
+          "monthlyUsd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The monthly cap in USD; absent when the envelope is unlimited."
+          },
+          "unlimited": {
+            "type": "boolean",
+            "description": "`true` for `monthly-usd = \"unlimited\"`; `monthlyUsd` is then absent."
+          }
+        }
       },
       "StartingPointBuildMetadata": {
         "type": "object",
@@ -22683,6 +23888,228 @@
           "cancelled"
         ]
       },
+      "TemplateDirectoryNode": {
+        "type": "object",
+        "description": "A directory the template scaffolds.",
+        "required": [
+          "path",
+          "hasReadme"
+        ],
+        "properties": {
+          "hasReadme": {
+            "type": "boolean",
+            "description": "Whether a starter `README.md` is written when none exists."
+          },
+          "path": {
+            "type": "string",
+            "description": "Workspace-relative path."
+          }
+        }
+      },
+      "TemplateEscalationNode": {
+        "type": "object",
+        "description": "One escalation chain of a template.",
+        "required": [
+          "category",
+          "roles"
+        ],
+        "properties": {
+          "category": {
+            "type": "string",
+            "description": "A dotted request category, or `default`."
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The role ids, in priority order."
+          }
+        }
+      },
+      "TemplateOptionNode": {
+        "type": "object",
+        "description": "One declared `[[options]]` entry of a template (`--set <key>=<value>`).",
+        "required": [
+          "key",
+          "type",
+          "required"
+        ],
+        "properties": {
+          "default": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The default, spelled as `--set` takes it (`true`, `2500`, `ask`)."
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Help text."
+          },
+          "enumValues": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The allowed values of an `enum` option."
+          },
+          "key": {
+            "type": "string",
+            "description": "The option key."
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Form label."
+          },
+          "required": {
+            "type": "boolean",
+            "description": "The template does not resolve without a value."
+          },
+          "type": {
+            "type": "string",
+            "description": "`string`, `bool`, `int`, `enum`, `secret-ref` or `duration`."
+          }
+        }
+      },
+      "TemplateRoleNode": {
+        "type": "object",
+        "description": "A role the template contributes to `[org.roles]`.",
+        "required": [
+          "id",
+          "grants"
+        ],
+        "properties": {
+          "department": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The department the role owns."
+          },
+          "grants": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Granted request categories (dotted), or `*`."
+          },
+          "id": {
+            "type": "string",
+            "description": "The role id."
+          },
+          "monthlySpendUsd": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The monthly spend envelope as written in the manifest: a USD integer,\n`unlimited`, or a `${options.<key>}` reference."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Human-readable title."
+          }
+        }
+      },
+      "TemplateScheduleNode": {
+        "type": "object",
+        "description": "A recurring heartbeat the template installs.",
+        "required": [
+          "id",
+          "cron",
+          "target"
+        ],
+        "properties": {
+          "cron": {
+            "type": "string",
+            "description": "The cron expression as written (may hold a `${options.<key>}`)."
+          },
+          "department": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The department served."
+          },
+          "id": {
+            "type": "string",
+            "description": "The schedule id."
+          },
+          "ownerRole": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The accountable role."
+          },
+          "target": {
+            "type": "string",
+            "description": "What runs it (`@coordinator`)."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Human-readable title."
+          }
+        }
+      },
+      "TemplateTriggerNode": {
+        "type": "object",
+        "description": "An event trigger the template installs.",
+        "required": [
+          "id",
+          "source"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The trigger id."
+          },
+          "mode": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The delivery mode."
+          },
+          "ownerRole": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The accountable role."
+          },
+          "source": {
+            "type": "string",
+            "description": "The source adapter (`http-webhook`)."
+          },
+          "target": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What handles the event."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Human-readable title."
+          }
+        }
+      },
       "TokenUsage": {
         "type": "object",
         "description": "Provider-token-usage superset captured for an LLM API exchange.",
@@ -23433,6 +24860,102 @@
           }
         }
       },
+      "WorkspaceOrgChartResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/workspaces/{id}/org-chart`: the workspace's organizational\ntopology, persistent agents, recurring heartbeats and circuit-breaker.",
+        "required": [
+          "autonomyMode",
+          "questionAutomation",
+          "roles",
+          "people",
+          "escalationChains",
+          "oracles",
+          "heartbeats",
+          "circuitBreaker",
+          "liveSources"
+        ],
+        "properties": {
+          "autonomyMode": {
+            "$ref": "#/components/schemas/OrgAutonomyMode",
+            "description": "How the workspace is operated."
+          },
+          "circuitBreaker": {
+            "$ref": "#/components/schemas/CircuitBreakerStatus",
+            "description": "The spend circuit-breaker."
+          },
+          "escalationChains": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EscalationChainProjection"
+            },
+            "description": "One chain per request category (vocabulary order) followed by\n`default`; empty when the workspace declares no `[org.escalation]`."
+          },
+          "heartbeats": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DepartmentScheduleHeartbeat"
+            },
+            "description": "The declared schedules (by id), then the triggers (by id)."
+          },
+          "liveSources": {
+            "$ref": "#/components/schemas/OrgChartLiveSources",
+            "description": "Which live sources were consulted."
+          },
+          "oracles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OracleHeartbeatNode"
+            },
+            "description": "The persistent agents the workspace declares."
+          },
+          "orgName": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The organization's display name (`[org] name`)."
+          },
+          "people": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OrgPersonNode"
+            },
+            "description": "The people, in configuration order."
+          },
+          "questionAutomation": {
+            "$ref": "#/components/schemas/QuestionAutomationMode",
+            "description": "Who answers blocking questions."
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OrgRoleNode"
+            },
+            "description": "The role topology, in configuration order."
+          },
+          "templateName": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The applied Workspace Template (`workspace_template.name`)."
+          },
+          "templateTitle": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The template's title, when its manifest could be read."
+          },
+          "workspaceId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The workspace's `ws_<ULID>` identity; absent for a projection of a\nlocal, not-yet-enrolled workspace."
+          }
+        }
+      },
       "WorkspaceRole": {
         "type": "string",
         "description": "A workspace role, ordered by authority. Minting a share requires **at least\n`operator`** on the session's workspace — a `viewer` cannot re-share\n(`Session-Sharing.md` §\"Access Control\" baseline).\n\nNote: the OSS server has no owner-vs-grantee RBAC identity yet\n(`TenantContext` is tenant-only). The role is resolved by the server from a\npluggable seam; this enum + [`WorkspaceRole::can_mint_share`] is the real,\nunit-tested decision the seam feeds.",
@@ -23478,6 +25001,142 @@
           "ready",
           "error"
         ]
+      },
+      "WorkspaceTemplateCatalogResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/extensions?category=workspace-template`.",
+        "required": [
+          "extensions",
+          "problems"
+        ],
+        "properties": {
+          "extensions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceTemplateExtension"
+            },
+            "description": "The usable templates, sorted by name."
+          },
+          "problems": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "One line per Extension whose manifest could not be read (reported,\nnever dropped)."
+          }
+        }
+      },
+      "WorkspaceTemplateExtension": {
+        "type": "object",
+        "description": "A Workspace Template Extension (`categories = [\"workspace-template\"]`).",
+        "required": [
+          "name",
+          "version",
+          "description",
+          "categories",
+          "source",
+          "autonomyMode",
+          "enabledPractices",
+          "recommendedConnectors",
+          "options",
+          "directories",
+          "roles",
+          "escalation",
+          "schedules",
+          "triggers"
+        ],
+        "properties": {
+          "autonomyMode": {
+            "$ref": "#/components/schemas/OrgAutonomyMode",
+            "description": "The operating model."
+          },
+          "categories": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The Extension's categories."
+          },
+          "description": {
+            "type": "string",
+            "description": "One-line description."
+          },
+          "directories": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TemplateDirectoryNode"
+            },
+            "description": "Directories scaffolded."
+          },
+          "enabledPractices": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Practices the template enables."
+          },
+          "escalation": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TemplateEscalationNode"
+            },
+            "description": "Escalation chains, sorted by category."
+          },
+          "name": {
+            "type": "string",
+            "description": "The Extension name (`--template <name>`)."
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TemplateOptionNode"
+            },
+            "description": "The `--set` options."
+          },
+          "recommendedConnectors": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Connectors suggested for `--with`."
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TemplateRoleNode"
+            },
+            "description": "Roles contributed."
+          },
+          "schedules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TemplateScheduleNode"
+            },
+            "description": "Recurring heartbeats."
+          },
+          "source": {
+            "$ref": "#/components/schemas/ExtensionCatalogSource",
+            "description": "Built in or installed."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Display title."
+          },
+          "triggers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TemplateTriggerNode"
+            },
+            "description": "Event triggers."
+          },
+          "version": {
+            "type": "string",
+            "description": "Extension version."
+          }
+        }
       }
     }
   }

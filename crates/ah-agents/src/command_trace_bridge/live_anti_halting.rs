@@ -557,6 +557,18 @@ impl LiveAntiHaltingSetup {
         self
     }
 
+    /// The session id and recorded-event sender this setup records with, for
+    /// another observer of the same session's commands that records session
+    /// events too (the bridge's badge attribution,
+    /// [`super::CommandTraceBridgeConfig::with_badge_attribution`]). `None`
+    /// when the setup records no session events.
+    #[must_use]
+    pub fn session_event_sink(
+        &self,
+    ) -> Option<(String, mpsc::UnboundedSender<RecordedSessionEvent>)> {
+        self.session_events.clone().map(|events| (self.session_id.clone(), events))
+    }
+
     /// The process hosting the agent — the recorder. A shell that is the
     /// recorded command (started by it, or by the command supervisor it
     /// started) is the agent, not a command.

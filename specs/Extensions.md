@@ -1510,11 +1510,20 @@ cache_lifetime = "long"               # long | short; optional, default long
 
 ### Categories
 
-✓ `categories` is a list of presentation labels. The registered category is
-`practice`; the WebUI and TUI list `practice` Extensions in their Practices view
-and the CLI filters with `ah extensions list --category <c>`. A category grants no
-authority and changes no resolution rule. Unknown categories are rejected at
-manifest validation, so the set stays curated; a list may not repeat a category.
+✓ `categories` is a list of presentation labels. The registered categories are
+`practice`, `workspace-template`
+([Workspace Templates](Workspace-Templates.md)), `saas-connector` and
+`department-preset`
+([Department SaaS Connectors](Department-SaaS-Connectors.md)). The WebUI and TUI
+list `practice` Extensions in their Practices view and the CLI filters with
+`ah extensions list --category <c>`. A category grants no authority and changes
+no enablement rule, with one launch-time exception: naming a `saas-connector` or
+`department-preset` Extension with `--with` also selects its transitive
+`depends_on` Extensions (see
+[Department SaaS Connectors → `--with`](Department-SaaS-Connectors.md#with-selection)),
+whereas `--with` of any other Extension leaves an unmet `depends_on` to the final
+enablement-resolution step below. Unknown categories are rejected at manifest
+validation, so the set stays curated; a list may not repeat a category.
 
 ### Slots
 
@@ -1587,12 +1596,13 @@ specified in
 exactly one of `path` and `program` is set. A plain `path` and a `program` are
 payload files, captured with the Extension's content address and checked at
 install (a fragment file must be UTF-8 and carry no include marker); `ah-lib://`
-and `ah-db://` paths are resolved at assembly. The REST server's spawn paths
-read an `ah-db://` fragment from the virtual-files store at the session's
-scope, and the session's snapshot records the content it read. Not yet
-implemented: reading an `ah-db://` fragment on a local CLI launch, which has no
-organization context to read one with; until then it refuses the launch naming
-the server route (`--server`) (see
+and `ah-db://` paths are resolved at assembly. An `ah-db://` fragment is read
+from the virtual-files store at the session's scope: the REST server's spawn
+paths read the organization's `config_files`, and a local CLI launch with no
+server configured reads the local deployment's (tenant zero's) in this
+machine's database; the session's snapshot records the content it read. A local
+launch configured to use a remote server refuses the fragment, naming the
+server route (`--server`) (see
 [Enabled Practices → Prompt assembly](Enabled-Practices.md#prompt-assembly)). A missing virtual
 file fails assembly.
 `${options.<key>}` interpolates into fragment file text, and an option a

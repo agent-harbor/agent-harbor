@@ -24,6 +24,38 @@ The PTY passthrough mode is simpler but provides the native terminal experience 
 
 **Fork support**: The `agent_session_model.rs` includes fork point tracking and instructions card positioning infrastructure, but full fork-and-replay functionality (creating a new session branch from a historical point) is not yet connected to the backend. The UI elements (fork tooltips, instructions card positioning) are implemented.
 
+## Fidelity Requirements
+
+Authoritative requirements, operator request R19 (2026-11-05), `[status:proposed]`
+until a human confirms the wording. The full text, the per-state design tables
+and the checklist format are in [Activity-View-Fidelity.md](Activity-View-Fidelity.md).
+They bind this view as follows:
+
+- **AFID-AREQ1 (preservation).** At every moment, the Agent Activity view carries
+  every fact the agent's native TUI shows at that moment: header (model, plan,
+  cwd), user prompt, thinking, status line (elapsed, tokens), tool calls,
+  outputs, diffs, sub-agents, questions, permission prompts, errors, compaction,
+  plan, todos, cost/context, idle.
+- **AFID-AREQ2 (power-user posture).** Full tool arguments for every tool, full
+  output behind the card's expand control and the Output Inspection Modal, exact
+  durations and token counts. Compact first, complete one gesture away.
+- **AFID-AREQ3 (no silent drops).** Cards that do not fit the viewport show an
+  "N more above/below" marker; the Instructions Card must not displace the
+  timeline until nothing is left to show. Truncated lines wrap or carry an
+  expand marker.
+- **AFID-AREQ4 (order and attribution).** Native order; user prompts stay in the
+  timeline; the final reply is an assistant reply, not a THOUGHT; sub-agent
+  events appear under their sub-agent; a tool result sits in its call's card.
+- **AFID-AREQ5 (goldens assert preservation).** Every golden under
+  `crates/ah-tui/tests/__goldens__/` and `agent_session/` that corresponds to a
+  native state is paired with a checklist; matching the last accepted output is
+  not a pass; missing goldens fail in CI.
+- **AFID-AREQ6 (coverage).** Each native state has a scenario for each supported
+  agent or a dated waiver in the coverage table.
+- **AFID-AREQ7 (truthful indicators).** Card timestamps come from event times;
+  unknown context or cost is shown as unknown; a finished command is not
+  `RUNNING`.
+
 ## Timeline Activity Layout
 
 The Agent Activity interface moves beyond a simple log stream to a structured **Timeline View**. This design uses a vertical line metaphor to connect related events, providing a clear visual narrative of the agent's execution path.
@@ -216,6 +248,13 @@ content as the status bar's `N% ctx` popup.
 - "Hero Status" (current action) can stick to the bottom of the view if the user scrolls up to review history.
 
 ### Inline Blocking-Question Card
+
+> **Fidelity (AFID-AREQ1, AFID-AREQ4):** the card must carry everything the native
+> question screen shows: question text, every option with its description and
+> preview, the recommended option, single/multi-select, and the free-text
+> field. Permission prompts get the same treatment (action, command or path,
+> choices, and the recorded decision). See
+> [Activity-View-Fidelity.md](Activity-View-Fidelity.md#native-states).
 
 A synchronous, blocking `agentQuestion` (the third-party agent asked the user a question through
 its own mechanism and **blocked its own turn** until answered — see

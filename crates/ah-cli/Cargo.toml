@@ -297,6 +297,9 @@ name = "milestone_lint_deployed_version_activation_docs"
 path = "tests/milestone_lint_installed_version_activation_docs.rs"
 
 [features]
+# The attached viewer's `Ctrl+^ F4` program seam (AH_ATTACH_TUI_COMMAND), for
+# the test suite only: a production build ignores the variable.
+attach-tui-seam = []
 # All snapshot providers enabled by default. Runtime availability checks
 # determine which providers can actually be used on each platform:
 # - git: all platforms
@@ -407,6 +410,9 @@ ah-authenticator = { workspace = true }
 # and the account-limits browser collector's run pacing (milestone AL13).
 ah-automation-pacing = { workspace = true }
 ah-automation-sessions = { workspace = true }
+# `ah ask --deep-research` identifies the briefs it records with its session
+# (Public-Telemetry-Badges).
+ah-badge-attribution = { workspace = true }
 ah-bot-manager = { workspace = true }
 # Breakage Ingestion BI5b: `ah breakage-reports` and the device daemon's
 # outbox and sender run the client runtime (`breakage_reports_cmd`).
@@ -502,6 +508,8 @@ ah-git-materializer = { workspace = true }
 # SDS9: `ah history sync` reports and the Apple Messages store reader.
 ah-history-adapters = { workspace = true }
 ah-llm-cost = { workspace = true }
+# `ah session traffic` (`specs/LLM-Traffic-Visualizer.md`).
+ah-llm-traffic = { workspace = true }
 ah-mux = { workspace = true, features = ["ah-native"] }
 ah-mux-core = { workspace = true }
 # TPWI M23: the native root of trust that gates credential unwrap on a local
@@ -572,6 +580,7 @@ blake3 = "1.8"
 browser-credentials-migration = { workspace = true }
 cap-fs-ext = { workspace = true }
 cap-std = { workspace = true }
+urlencoding = "2.1"
 
 # Time handling
 chrono = { workspace = true }
@@ -879,3 +888,10 @@ x509-parser = "0.16"
 unexpected_cfgs = { level = "warn", check-cfg = [
   'cfg(feature, values("clap"))',
 ] }
+
+# The LU-M3 viewer tests drive `AH_ATTACH_TUI_COMMAND`, which only a build with
+# this feature reads, so they build only with it.
+[[test]]
+name = "live_upgrades_m3"
+path = "tests/live_upgrades_m3.rs"
+required-features = ["attach-tui-seam"]

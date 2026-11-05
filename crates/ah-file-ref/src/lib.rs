@@ -381,6 +381,11 @@ pub struct ResolvedFile {
 /// borrows its inputs; construct one per request/scope.
 pub struct FileRefResolver<'a> {
     pool: Option<&'a AnyPool>,
+    /// The database the pool belongs to, when the caller handed one: virtual
+    /// files are then read in the organization's signed tenant transaction,
+    /// which hosted PostgreSQL's forced row-level security on `config_files`
+    /// requires ([`Self::for_database`]).
+    database: Option<&'a ah_local_db::Database>,
     scope: ScopeContext,
     ah_lib: &'a AhLib,
     /// Base directory a *relative* plain path is resolved against (typically the
@@ -401,6 +406,26 @@ impl<'a> FileRefResolver<'a> {
     ) -> Self {
         FileRefResolver {
             pool,
+            database: None,
+            scope,
+            ah_lib,
+            host_base: host_base.as_ref().to_path_buf(),
+        }
+    }
+
+    /// A resolver whose `ah-db://` reads run in the scope organization's
+    /// signed tenant transaction on `database` — the form a hosted server
+    /// needs, where an unsigned read of `config_files` sees no row. On SQLite
+    /// it reads exactly as [`Self::new`] with the database's pool.
+    pub fn for_database(
+        database: &'a ah_local_db::Database,
+        scope: ScopeContext,
+        ah_lib: &'a AhLib,
+        host_base: impl AsRef<Path>,
+    ) -> Self {
+        FileRefResolver {
+            pool: Some(database.pool()),
+            database: Some(database),
             scope,
             ah_lib,
             host_base: host_base.as_ref().to_path_buf(),
@@ -505,7 +530,10 @@ impl<'a> FileRefResolver<'a> {
         let Some((scope, scope_key)) = self.scope.resolve_selector(selector) else {
             return Ok(None);
         };
-        let store = ConfigFilesStore::new(pool);
+        let store = match self.database {
+            Some(database) => ConfigFilesStore::for_database(database),
+            None => ConfigFilesStore::new(pool),
+        };
         let content = store
             .read_content(&self.scope.org_id, scope, &scope_key, name)
             .await

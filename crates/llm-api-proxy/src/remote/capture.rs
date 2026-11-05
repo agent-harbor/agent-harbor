@@ -337,7 +337,7 @@ pub struct AccountEventLine {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_account: Option<String>,
     /// Why (a [`SelectionReason`] spelling, `rate_limit`, `auth_failure`,
-    /// `known_limited`, `within_threshold`, `no_permitted_alternate`,
+    /// `known_limited`, `within_threshold`, `no_permitted_alternate`, `named`,
     /// `resumed_same_account`).
     pub reason: String,
     /// The limit's reset, Unix ms, for a wait.

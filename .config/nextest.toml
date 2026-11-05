@@ -159,8 +159,9 @@ slow-timeout = { period = "120s", terminate-after = 10 }
 # `ah-safety-harness` itself now needs the shim: layer 3 of
 # specs/Agent-Safety-Prompts.md § Testing is the exec-time veto refusing the
 # session's enforcement canary, which only the real `LD_PRELOAD` artifact can
-# do. So does M-S4's layered scenario test, which establishes all seven layers.
-filter = 'binary(exec_check) | binary(enforcement_self_test) | package(=ah-safety-harness) | binary(claude_safety_prompts_layered)'
+# do. So does M-S4's layered scenario test, which establishes all seven layers,
+# and the shim's descriptor-ownership test, which runs a program under it.
+filter = 'binary(exec_check) | binary(recorder_fd_ownership) | binary(enforcement_self_test) | package(=ah-safety-harness) | binary(claude_safety_prompts_layered)'
 setup = 'build-cmdtrace-shim'
 
 # ── standalone CLI binaries (ah-cli parity tests) ────────────────────────
@@ -218,6 +219,30 @@ slow-timeout = { period = "120s", terminate-after = 10 }
 [[profile.default.scripts]]
 filter = 'package(=ah-tui) & binary(=account_limits_page_hub)'
 setup = 'build-ah-for-account-limits-tests'
+
+# ── ah-source-snapshot's real-Git recursive fixture ──────────────────────
+# `builds_deterministic_recursive_snapshot_without_host_metadata_or_untracked_files`
+# builds three real repositories and wires submodules between them before it
+# snapshots anything: 5 `init_test_repository`, 9 `commit_all` and 34 bare
+# `run_git` calls in a 697-line body, so fifty-odd `git` processes, each one
+# spawned. That is the work, not a spin.
+#
+# The default budget is `period = "30s", terminate-after = 2` -- killed at 60s
+# -- and this test sits just under it: `SLOW [> 30.000s]` on a healthy
+# aarch64-darwin run (41362274436), then `TIMEOUT [ 60.022s]` on a loaded one
+# (41826591051), 22 ms past the line. Process spawn costs more on macOS than
+# on Linux, which is why darwin is where it crossed.
+#
+# 120s x 2 gives four times the room it needs on a quiet runner without
+# removing the bound: a genuine hang still ends, at 240s. The selector is a
+# name pattern rather than the one test that failed, so a sibling
+# recursive-fixture test inherits the budget instead of rediscovering it.
+# Verified with `cargo nextest list -p ah-source-snapshot`: this is currently
+# the only test in the package whose name carries `recursive` (the other
+# `recursive_*` identifiers there are helpers, not tests).
+[[profile.default.overrides]]
+filter = 'package(=ah-source-snapshot) & test(/recursive/)'
+slow-timeout = { period = "120s", terminate-after = 2, grace-period = "10s" }
 
 [profile.default]
 fail-fast = false
@@ -2256,7 +2281,7 @@ slow-timeout = { period = "120s", terminate-after = 6, grace-period = "30s" }
 
 [[profile.default.overrides]]
 filter = '''
-package(ah-cli) & binary(/^(daemon_lifecycle|daemon_discovery|daemon_recording|daemon_acp|daemon_reconnect|daemon_upstream|daemon_rest|daemon_metrics|daemon_footprint|daemon_rpc|daemon_workspace|daemon_hot_upgrade_m3|daemon_hot_upgrade_handover|daemon_installed_version_activation|daemon_serves_on_every_platform|fleet_connect_m2_e2e|enrollment_pool_multiplexer|enrollment_daemon_reconnect|enrollment_daemon_control_socket|acp_record_smoke|acp_models_merge|m13c_tray_feed|show_execution_remote_via_daemon|ah_daemon_serve_alias_warns_and_redispatches|sandbox_jobs_rest|sandbox_jobs_cloud_vm|credentials_status|daemon_server_pool|account_limits_sync|account_limits_hub_view|direct_session_activity|private_daemon_owner_death|daemon_reconcilers_without_substrates|daemon_rest_port_under_the_test_runner)$/)
+package(ah-cli) & binary(/^(daemon_lifecycle|daemon_discovery|daemon_recording|daemon_acp|daemon_reconnect|daemon_upstream|daemon_rest|daemon_metrics|daemon_footprint|daemon_rpc|daemon_workspace|daemon_hot_upgrade_m3|daemon_hot_upgrade_handover|daemon_installed_version_activation|daemon_serves_on_every_platform|fleet_connect_m2_e2e|daemon_idle_timeout_e2e|enrollment_pool_multiplexer|enrollment_daemon_reconnect|enrollment_daemon_control_socket|acp_record_smoke|acp_models_merge|m13c_tray_feed|show_execution_remote_via_daemon|ah_daemon_serve_alias_warns_and_redispatches|sandbox_jobs_rest|sandbox_jobs_cloud_vm|credentials_status|daemon_server_pool|account_limits_sync|account_limits_hub_view|direct_session_activity|private_daemon_owner_death|daemon_reconcilers_without_substrates|daemon_rest_port_under_the_test_runner|daemon_test_run_binding)$/)
 '''
 test-group = 'daemon-spawn-heavy'
 slow-timeout = { period = "90s", terminate-after = 5, grace-period = "10s" }

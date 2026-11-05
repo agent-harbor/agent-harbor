@@ -1,0 +1,40 @@
+#+TITLE: A direct Claude Code session registers no model on the hub unless ah itself is given --model
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-05
+  :observed_in: agent-harbor @ b69192bfa2 (agents)
+  :area: crates/ah-cli/src/agent_launchers.rs (session metadata model), crates/ah-tui/src/record.rs (session_metadata), crates/ah-agents/src/claude_code.rs (watcher), crates/ah-server/src/direct_upstream.rs (registration_of)
+  :END:
+
+* Observed
+
+  Every fleet session launched as =ah claude ... -- <claude args>= (the
+  shape a launcher wrapper uses) reaches the hub with an empty
+  =agent.model=. The hub's cache-warmth estimate then has no model to
+  identify a surface by, so it stays =unknown= for all of them
+  (specs/Inbox-Prioritization.md § Cache Warmth, "Surface identification
+  inputs").
+
+* Cause
+
+  The registration's =model= is documented as present "when the launch
+  named one or the agent reported its selection". For a native Claude Code
+  launch, neither path delivers it:
+
+  - Launch: the recorder's session metadata takes its model from
+    =ah='s own =--model= only. If that flag is absent it records
+    =default=. A =--model= given after =--= stops =ah= adding its own
+    flag, but it is never recorded. =reported_agent_detail= drops
+    =default=, so the registration sends no model.
+  - Agent report: =model_selected= is emitted only by the ACP client and
+    session paths. The Claude Code watcher drops the =model= attachment,
+    and the model on each assistant message reaches only chat history.
+
+* Expected
+
+  - A model named in the passthrough arguments is the launch's model.
+  - A session that names none registers the model Claude Code reports on
+    its first assistant message. Under the RegistrationKey rule this is a
+    change of identity, so the session is registered again.

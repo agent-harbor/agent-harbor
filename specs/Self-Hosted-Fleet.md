@@ -187,6 +187,108 @@ and listener binding, and an API key read from a file.
   which runs `ah enroll install --bootstrap-token-file … --unless-enrolled`
   before the daemon starts (§3.2).
 
+### 3.3.1 HTTPS for the hub
+
+#### Authoritative Requirements
+
+Decisions of the operator, 2026-11-05, on how clients reach the hub. They
+change only by the operator's decision
+([Spec-Driven-Development.md § Authoritative Requirements vs. Design](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design)).
+The operator's words:
+
+> can we run the hub on port 80 (or 443 by using the metacraft-labs trusted
+> root certificates from the infra repo)?
+>
+> nginx in front of the hub is fine. the metacraft dev root can sign my home
+> arpa addresses
+
+Asked whether that also covers the hub's home and NetBird IP addresses, the
+operator answered yes, keeping the address-range limits of the development
+certificates policy (`metacraft-dev-guidelines` repository,
+`policies/environment-domains-and-dev-certificates.md` §2.1 and §4).
+
+##### SHF-AREQ1: Clients reach the hub over HTTPS on port 443
+
+✗ Not met.
+
+The hub is reached at `https://<name>.home.arpa` on port 443, and from away
+from home at `https://<NetBird address>`. Its certificate is signed by the
+metacraft-labs development root that infra already distributes, and names the
+hub's `home.arpa` name, its home address and its NetBird address. `ah`, the
+LLM proxy and browsers verify it through the system trust store, with no
+per-client exception and no `--insecure`.
+
+- _Rationale:_ the API key and the WebUI password stop travelling in plain
+  HTTP on the LAN (§3.9 "Secure-context constraint"), and the WebUI gets the
+  secure context that passkey sign-in needs (OQ-PWL1).
+- _Observed:_ from every fleet host, both of these succeed against the
+  system trust store:
+  `curl --fail https://<name>.home.arpa/api/v1/version` and
+  `ah executor list --server <hub>`. So does the NetBird address from a host
+  away from home. A certificate for any other name or address is refused.
+
+##### SHF-AREQ2: Port 80 redirects to HTTPS and carries no credentials
+
+✗ Not met.
+
+A request to `http://<name>.home.arpa/` (port 80) is answered with a permanent
+redirect to the same path over HTTPS. No client configured by the fleet sends
+an API key or a session to port 80: client entries name `https` only, and §3.10
+already refuses mixing `http` and `https` addresses in one entry.
+
+- _Rationale:_ a browser typing the bare name lands on the secure origin; an
+  API client never relies on a redirect that would have sent its key in clear
+  first.
+- _Observed:_ `curl -sI http://<name>.home.arpa/` answers 301 or 308 with an
+  `https://` `Location`; no `[servers.*]` entry on any host names `http://`
+  for the hub.
+
+##### SHF-AREQ3: The move to HTTPS is one rollout, and the old port stays until the operator closes it
+
+✗ Not met.
+
+Every place that names the hub's URL moves to the HTTPS URL in one rollout: the
+client server entries, the LLM proxy's hub registration and the hub-address
+helpers. The fleet QUIC listener (4433) does not change. The plain-HTTP
+listener on 39030 stays reachable until the operator approves closing it, so
+rolling back is reverting the rollout.
+
+- _Rationale:_ every host config, executor enrollment and the LLM proxy name
+  39030 today; a partial move leaves hosts on two URLs for one hub.
+- _Observed:_ after the rollout, every enrolled executor is listed connected
+  through the HTTPS URL, and nothing outside the hub's own host names `:39030`.
+
+#### Design
+
+The hub serves plain HTTP and has no TLS configuration (§3.9), so TLS is
+terminated in front of it, as §3.9 already anticipates:
+
+- **Terminator.** nginx on the hub's host listens on 443 with the
+  certificate, and proxies to the hub's REST listener. It passes WebSocket
+  upgrades (ACP, terminal attach, noVNC) and long-lived SSE responses through
+  without buffering or a read timeout. It redirects 80 to 443. It runs as its own
+  user with `CAP_NET_BIND_SERVICE`, never as root, and is the only process
+  that can read the certificate's key.
+- **Certificate.** A home-network host leaf of infra's development
+  certificates (policy §2.1): one row for `<name>.home.arpa` with the host's
+  inventory addresses, minted by an org administrator holding the root key. Its key is sealed only to the
+  hub's host and installed only there. It expires like every development leaf
+  (`leafValidityDays`), and the hub's host runs the daily
+  `mcl-dev-certs-health` check, which fails below the threshold.
+- **Trust.** Every client host installs the development root into its
+  system trust store (infra's dev-certificates module; dotfiles' import of it
+  on the operator's own machines). `ah` reads the platform store
+  (`rustls-native-certs`), so no client change is needed beyond the URL.
+- **Client entries.** `url = "https://<name>.home.arpa"` and
+  `fallback_urls = ["https://<NetBird address>"]`: one scheme and port for every
+  address of the entry, as §3.10 requires.
+- **The hub itself** keeps its REST listener on 39030 during the transition,
+  and is later bound to loopback only, behind the terminator, when the
+  operator approves.
+
+The NixOS fleet-hub module is unchanged. The terminator, the certificate and
+the firewall are host configuration in infra, next to the module's use.
+
 ### 3.4 Placement on a SingleUser server
 
 Daemon-enrolled executors advertise the executor-feature catalog
@@ -926,9 +1028,9 @@ proceed. Neither default is confirmed.
   the hub does not offer passkey sign-in on a plain-HTTP origin.
   **Still pending, not decided:** (a) the source that renders
   `webui.assigned-name` (the inventory owns the name; no reader in the hub yet);
-  (b) the browser-trusted certificate for the name (no `home.arpa` name has one
-  today, so the trust path is an operator choice, not made here). Status:
-  **DECIDED; inputs (a) and (b) PENDING OPERATOR**.
+  (b) the browser-trusted certificate for the name: **decided 2026-11-05**, the
+  metacraft-labs development root signs `<name>.home.arpa` (§3.3.1), with no
+  certificate yet issued. Status: **DECIDED; input (a) PENDING OPERATOR**.
 - **OQ-PWL2 (operator): a password alongside a passkey, or either alone.**
   **DECIDED** by the operator: the hub supports the password and the passkey,
   each alone or both together, and whether both are required is the user's
@@ -1025,10 +1127,10 @@ proxy and the home hub, because it travels off the home network. Its entry lists
 
 **Open questions.**
 
-- <a id="oq-sf1"></a>**OQ-SF1 (operator), DECIDED:** the re-probe interval is 60 s. The
-  operator confirmed the recommended value.
-- <a id="oq-sf2"></a>**OQ-SF2 (operator), DECIDED:** the per-address cap is 1000 ms and bounds
-  connection establishment only. The operator confirmed the recommended value. It is
+- <a id="oq-sf1"></a>**OQ-SF1, DECIDED (operator, 2026-11-04):** the re-probe interval is 60 s.
+  The operator confirmed the recommended value.
+- <a id="oq-sf2"></a>**OQ-SF2, DECIDED (operator, 2026-11-04):** the per-address cap is 1000 ms
+  and bounds connection establishment only. The operator confirmed the recommended value. It is
   measured against the 3 s budget of the account-limits reader.
   Input from account-limits AL49 (2026-11-03): its readers apply the cap to
   connection establishment only (name resolution, TCP, TLS), which is what

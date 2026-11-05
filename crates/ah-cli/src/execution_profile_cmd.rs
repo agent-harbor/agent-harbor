@@ -739,6 +739,7 @@ mod tests {
             &agents,
             &[("owner".to_string(), "cli".to_string())],
             ah_domain_types::SessionPriority::default(),
+            ah_domain_types::AutoAnswerTiming::default(),
         )
     }
 

@@ -70,6 +70,112 @@ pub const TASK_COMMAND_DEFAULT_ENGINE: TaskExecutorEngine = TaskExecutorEngine::
 /// none`, unless `--task-executor` is given.
 pub const AGENT_LAUNCHER_DEFAULT_ENGINE: TaskExecutorEngine = TaskExecutorEngine::Native;
 
+// ── Question routing under `question_automation.mode` ───────────────────────────
+//
+// `--auto-answer` decides WHETHER a category may be answered without a human;
+// `question_automation.mode` decides WHO answers. `ah workspace init --template
+// zero-human-company` writes `question_automation.mode = "oracle-consensus"`
+// (specs/Workspace-Templates.md, "Materialization Details"); this is its
+// consumer. The pure functions below are shared by every task-submission
+// command, and the server applies the same `QuestionAutomationMode::apply_to`
+// to `CreateTaskRequest.manager` so a REST client cannot route a question to the
+// human Inbox in a zero-human workspace.
+
+use ah_domain_types::{ORACLE_CONSENSUS_ORACLES, QuestionAutomationMode};
+
+/// Where a blocking clarifying question goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuestionRoute {
+    /// The human Inbox: nothing may answer it automatically.
+    HumanInbox,
+    /// The Manager Agent answers (`--auto-answer` allows `questions`).
+    Manager,
+    /// The persistent oracles answer from existing textual artifacts, and at
+    /// least `min_vendors` independent model families must agree. The question
+    /// never waits in the human Inbox.
+    OracleConsensus {
+        /// The oracles forked to answer (`@spec-index`, `@coordinator`).
+        oracles: [&'static str; 2],
+        /// Independent model families required for consensus.
+        min_vendors: u32,
+    },
+}
+
+/// Decide where a blocking clarifying question goes.
+///
+/// `auto_answer` is the resolved `--auto-answer` set (see
+/// [`resolve_auto_answer`]); `min_vendors` is the workspace's
+/// `min_review_vendors` (`OrgContext::circuit_breaker_policy`'s
+/// `min_consensus_vendors`).
+///
+/// Under [`QuestionAutomationMode::OracleConsensus`] the answer is always the
+/// oracles: the mode forces `questions` into the answerable set
+/// ([`QuestionAutomationMode::apply_to`]), so even an explicit `--auto-answer
+/// none` cannot send a question to a human in a zero-human workspace.
+pub fn route_blocking_question(
+    auto_answer: &[AutoAnswerCategory],
+    mode: QuestionAutomationMode,
+    min_vendors: u32,
+) -> QuestionRoute {
+    match mode {
+        QuestionAutomationMode::OracleConsensus => QuestionRoute::OracleConsensus {
+            oracles: ORACLE_CONSENSUS_ORACLES,
+            min_vendors: min_vendors.max(1),
+        },
+        QuestionAutomationMode::Manager => {
+            if auto_answer
+                .iter()
+                .any(|c| matches!(c, AutoAnswerCategory::Questions | AutoAnswerCategory::All))
+            {
+                QuestionRoute::Manager
+            } else {
+                QuestionRoute::HumanInbox
+            }
+        }
+    }
+}
+
+/// A warning for the operator when `question_automation.mode` overrides an
+/// explicit `--auto-answer` choice that would have left clarifying questions
+/// for a human (for example `--auto-answer none`). `None` when nothing is
+/// overridden: no explicit choice was made, the mode is `manager`, or the
+/// explicit set already covers `questions`.
+pub fn question_mode_override_notice(
+    explicit: Option<&[AutoAnswerCategory]>,
+    mode: QuestionAutomationMode,
+) -> Option<String> {
+    let explicit = explicit?;
+    if explicit.is_empty() || mode.apply_to(explicit.to_vec()) == explicit {
+        return None;
+    }
+    let named: Vec<String> = explicit.iter().map(|c| c.to_string()).collect();
+    Some(format!(
+        "question_automation.mode = \"{mode}\" overrides --auto-answer {}: clarifying \
+         questions are answered by oracle consensus and never wait in the human Inbox",
+        named.join(",")
+    ))
+}
+
+/// Read `question_automation.mode` from the merged configuration (JSON).
+///
+/// Absent means the default [`QuestionAutomationMode::Manager`]. Accepts the
+/// snake_case key the template materializer writes and its kebab-case spelling.
+/// An unrecognised mode is an error, never a silent fallback to the human
+/// Inbox path.
+pub fn question_automation_mode_from_config(
+    resolved_config: &serde_json::Value,
+) -> Result<QuestionAutomationMode, String> {
+    let section = resolved_config
+        .get("question_automation")
+        .or_else(|| resolved_config.get("question-automation"));
+    let Some(mode) = section.and_then(|s| s.get("mode")) else {
+        return Ok(QuestionAutomationMode::default());
+    };
+    mode.as_str()
+        .ok_or_else(|| "question_automation.mode must be a string".to_string())?
+        .parse()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,5 +241,87 @@ mod tests {
         assert!(!b.allow_async_feedback);
         assert!(!b.allow_answer_blocking);
         assert!(!b.allow_product_decision);
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn oracle_consensus_never_routes_to_the_human_inbox() {
+        use AutoAnswerCategory as C;
+        for set in [
+            vec![],
+            vec![C::None],
+            vec![C::Feedback],
+            vec![C::Questions],
+            vec![C::All],
+        ] {
+            assert_eq!(
+                route_blocking_question(&set, QuestionAutomationMode::OracleConsensus, 3),
+                QuestionRoute::OracleConsensus {
+                    oracles: ["@spec-index", "@coordinator"],
+                    min_vendors: 3
+                },
+                "{set:?}"
+            );
+        }
+        // A zero vendor count cannot make a consensus of nobody.
+        assert!(matches!(
+            route_blocking_question(&[], QuestionAutomationMode::OracleConsensus, 0),
+            QuestionRoute::OracleConsensus { min_vendors: 1, .. }
+        ));
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn overriding_an_explicit_auto_answer_choice_is_announced() {
+        use AutoAnswerCategory as C;
+        let oc = QuestionAutomationMode::OracleConsensus;
+        let notice = question_mode_override_notice(Some(&[C::None]), oc).expect("notice");
+        assert!(notice.contains("--auto-answer none"), "{notice}");
+        assert!(question_mode_override_notice(Some(&[C::Feedback]), oc).is_some());
+        // Nothing overridden: no explicit choice, covered set, or manager mode.
+        assert_eq!(question_mode_override_notice(None, oc), None);
+        assert_eq!(question_mode_override_notice(Some(&[]), oc), None);
+        assert_eq!(question_mode_override_notice(Some(&[C::All]), oc), None);
+        assert_eq!(
+            question_mode_override_notice(Some(&[C::Questions]), oc),
+            None
+        );
+        assert_eq!(
+            question_mode_override_notice(Some(&[C::None]), QuestionAutomationMode::Manager),
+            None
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn manager_mode_follows_the_auto_answer_set() {
+        use AutoAnswerCategory as C;
+        let route = |set: &[C]| route_blocking_question(set, QuestionAutomationMode::Manager, 1);
+        assert_eq!(route(&[C::Questions]), QuestionRoute::Manager);
+        assert_eq!(route(&[C::All]), QuestionRoute::Manager);
+        assert_eq!(route(&[C::None]), QuestionRoute::HumanInbox);
+        assert_eq!(
+            route(&[C::Permissions, C::Feedback]),
+            QuestionRoute::HumanInbox
+        );
+        assert_eq!(route(&[]), QuestionRoute::HumanInbox);
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn question_automation_mode_reads_both_key_spellings_and_rejects_unknowns() {
+        use serde_json::json;
+        let read = question_automation_mode_from_config;
+        assert_eq!(read(&json!({})), Ok(QuestionAutomationMode::Manager));
+        assert_eq!(
+            read(&json!({ "question_automation": { "mode": "oracle-consensus" } })),
+            Ok(QuestionAutomationMode::OracleConsensus)
+        );
+        assert_eq!(
+            read(&json!({ "question-automation": { "mode": "oracle_consensus" } })),
+            Ok(QuestionAutomationMode::OracleConsensus)
+        );
+        assert!(read(&json!({ "question_automation": { "mode": "telepathy" } })).is_err());
+        assert!(read(&json!({ "question_automation": { "mode": 3 } })).is_err());
     }
 }

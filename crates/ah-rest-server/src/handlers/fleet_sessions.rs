@@ -41,6 +41,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(test)]
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
@@ -57,11 +58,11 @@ use crate::config::DeploymentMode;
 use crate::error::{ServerError, ServerResult};
 use crate::fleet_upstream::{
     FleetPtyFrame, FleetSession, FleetSessionChange, FleetTerminal, FleetTerminalOptions,
-    FleetUpstream,
+    FleetUpstream, FleetUpstreamError,
 };
 use crate::handlers::sessions::{
-    SessionSseStream, TerminalWsInput, TerminalWsQuery, decode_framed, parse_terminal_ws_text,
-    pty_to_ws_message, public_session_event_json, take_leading_frame,
+    AUTO_READ_ONLY_REASON, SessionSseStream, TerminalWsQuery, UpstreamStep, downstream_message,
+    public_session_event_json, take_leading_frame, terminal_hello, upstream_step,
 };
 use crate::state::AppState;
 
@@ -427,27 +428,53 @@ fn terminal_options(query: &TerminalWsQuery) -> FleetTerminalOptions {
 /// on its server (raising it to its full stream) and bridge the WebSocket to
 /// it. A failure to open is answered before the upgrade, as the server's or
 /// the connection's error.
+///
+/// `auto` is the panel's `mode=auto`. The daemon attaches with the user's own
+/// credential for that server, so it asks to type; when that server refuses
+/// typing (`403`) it attaches to watch instead and says why in the `hello`.
 pub(crate) async fn fleet_terminal_response(
     upstream: &dyn FleetUpstream,
     entry: &FleetSession,
     query: &TerminalWsQuery,
+    auto: bool,
     ws: WebSocketUpgrade,
+    held: Option<crate::request_activity::ActivityToken>,
 ) -> ServerResult<Response> {
-    let options = terminal_options(query);
-    let can_inject = !options.read_only;
+    let mut options = terminal_options(query);
+    let mut reason = None;
     tracing::info!(
         server = %entry.server,
         session_id = %entry.session_id,
         read_only = options.read_only,
         "attaching the local WebUI terminal to a fleet session"
     );
-    let terminal = upstream
-        .open_terminal(&entry.server, &entry.session_id, options)
-        .await
-        .map_err(ServerError::from)?;
+    let terminal =
+        match upstream.open_terminal(&entry.server, &entry.session_id, options.clone()).await {
+            Ok(terminal) => terminal,
+            Err(FleetUpstreamError::Refused { status: 403, .. }) if auto && !options.read_only => {
+                options.read_only = true;
+                reason = Some(AUTO_READ_ONLY_REASON);
+                upstream
+                    .open_terminal(&entry.server, &entry.session_id, options.clone())
+                    .await
+                    .map_err(ServerError::from)?
+            }
+            Err(error) => return Err(error.into()),
+        };
+    let can_inject = !options.read_only;
     let binary = query.is_binary_framing();
+    let hello = (!binary).then(|| terminal_hello(!can_inject, reason));
     Ok(ws
-        .on_upgrade(move |socket| relay_fleet_terminal(socket, terminal, can_inject, binary))
+        .on_upgrade(move |mut socket| async move {
+            // Activity for as long as the relay runs (`crate::request_activity`).
+            let _held = held;
+            if let Some(hello) = hello {
+                if socket.send(hello).await.is_err() {
+                    return;
+                }
+            }
+            relay_fleet_terminal(socket, terminal, can_inject, binary).await;
+        })
         .into_response())
 }
 
@@ -480,12 +507,7 @@ async fn relay_fleet_terminal(
         let mut chunk = vec![0u8; 8192];
         loop {
             while let Some(frame) = take_leading_frame(&mut carried) {
-                let message = if binary {
-                    Some(WsMessage::Binary(frame))
-                } else {
-                    decode_framed(&frame).as_ref().and_then(pty_to_ws_message)
-                };
-                if let Some(message) = message {
+                if let Some(message) = downstream_message(frame, binary) {
                     if ws_tx.send(message).await.is_err() {
                         return;
                     }
@@ -521,43 +543,6 @@ async fn relay_fleet_terminal(
     }
     drop(elevation);
     tracing::info!(server = %server, "the local WebUI terminal of a fleet session closed");
-}
-
-/// What the fleet relay does with one WebSocket message from the panel.
-#[derive(Debug, PartialEq, Eq)]
-enum UpstreamStep {
-    /// The panel closed the socket: end the relay.
-    Close,
-    /// Nothing reaches the session.
-    Skip,
-    /// Write these session-socket bytes (one length-prefixed frame).
-    Write(Vec<u8>),
-}
-
-/// Decide what one panel message sends up the session socket.
-///
-/// A read-only viewer (`can_inject == false`, `mode=observer`) sends nothing
-/// at all: the daemon drops its input and resizes here, whatever the server
-/// and the executor would do with them. With `binary` framing a binary
-/// message is a whole frame, passed on; otherwise a text message is the JSON
-/// envelope (`input`, `resize`). A message of the other framing is skipped:
-/// guessing would corrupt the stream.
-fn upstream_step(message: WsMessage, can_inject: bool, binary: bool) -> UpstreamStep {
-    match message {
-        WsMessage::Close(_) => UpstreamStep::Close,
-        _ if !can_inject => UpstreamStep::Skip,
-        WsMessage::Binary(bytes) if binary => UpstreamStep::Write(bytes),
-        WsMessage::Text(text) if !binary => match parse_terminal_ws_text(&text) {
-            Some(TerminalWsInput::Input(bytes)) => UpstreamStep::Write(
-                TaskManagerMessage::InjectInput(bytes).to_length_prefixed_bytes(),
-            ),
-            Some(TerminalWsInput::Resize { cols, rows }) => UpstreamStep::Write(
-                TaskManagerMessage::PtyResize((cols, rows)).to_length_prefixed_bytes(),
-            ),
-            None => UpstreamStep::Skip,
-        },
-        _ => UpstreamStep::Skip,
-    }
 }
 
 #[cfg(test)]

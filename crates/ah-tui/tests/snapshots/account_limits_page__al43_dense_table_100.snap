@@ -5,8 +5,8 @@ expression: text
 ┌ Account limits ──────────────────────────────────────────────────────────────────────────────────┐
 │Fleet view from hub hub-al43 · live                                      Sort: 5h underutilization│
 │  Account                5h limit          Weekly limit      Resets in  Resets    Data            │
-│▶ claude:v11             ░░░░░░░░░│ reset  -                 5h -       —         reset since · 2h│
-│  anthropic              idle                                wk -                                 │
+│▶ claude:v11             reset at 11:50    -                 5h -       —         reset since · 2h│
+│  anthropic                                                  wk -                                 │
 │  claude:v01             ██░░░│░░░░ under  ████░│░░░░ under  5h 2h30m   —         fresh · 2m      │
 │  anthropic              ok until reset    ok until reset    wk 3d                                │
 │  claude:stale           █▎│░░░░░░░ under  -                 5h 4h      —         stale · 3h      │

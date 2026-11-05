@@ -4,6 +4,64 @@
 
 ---
 
+## Planned Changes
+
+☐ Planned. Operator decisions of 2026-11-04
+([Fleet-Observability.md](../Fleet-Observability.md) FOBS-AREQ7, FOBS-AREQ8,
+FOBS-AREQ16; plan
+[2026-11-04-Fleet-Observability.milestones.org](../../milestones/2026-11-04-Fleet-Observability.milestones.org)).
+The rest of this page describes the commands as they are today.
+
+`ah daemon` names this machine's own per-user daemon, and `ah hub` runs a
+hub, the central Agent Harbor server machines connect to. Both run the one
+consolidated process described below (§ 10); the command says which role the
+machine plays. This reverses the direction of SC2, which made
+`ah server start` the canonical spelling and `ah daemon serve` the deprecated
+one. The `ah server` group is removed, and no subcommand exists under both
+`ah daemon` and `ah hub`. This resolves issue
+`2026-11-02-resident-mode-commands-exist-as-ah-daemon-and-ah-server-but-specs-name-only-ah-server`.
+
+| Today                                                                                                                                                               | Planned                                                              |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| `ah server start` on a workstation (loopback, no fleet port)                                                                                                        | `ah daemon start`                                                    |
+| `ah daemon serve` (the on-demand spawn)                                                                                                                             | `ah daemon start` (hidden `serve` kept for the spawn)                |
+| `ah server autostart`, `ah daemon autostart`                                                                                                                        | `ah daemon autostart`                                                |
+| `ah server remote-tasks`, `ah daemon remote-tasks`                                                                                                                  | `ah daemon remote-tasks`                                             |
+| `ah server status`, `ah daemon status`                                                                                                                              | `ah daemon status` (adds `version`, `commit`, `log_file`)            |
+| —                                                                                                                                                                   | `ah daemon logs [--follow] [--since <DURATION>]`                     |
+| —                                                                                                                                                                   | `ah daemon metrics`                                                  |
+| `ah server footprint`, `ah daemon footprint`                                                                                                                        | `ah daemon footprint`                                                |
+| `ah server activate-installed-version` / `cleanup-installed-version` and the `ah daemon` duplicates                                                                 | `ah daemon activate-installed-version` / `cleanup-installed-version` |
+| `ah server install` (macOS LaunchAgent/LaunchDaemon)                                                                                                                | `ah daemon install`                                                  |
+| `ah server enrollment-agent` (the per-host enrollment daemon)                                                                                                       | `ah daemon enrollment-agent`                                         |
+| hidden `ah server drop-privs-exec`, `run-as-user`, `native-session-events`, `collect-output-files`, `read-workspace-file`, `workspace-op`, `bootstrap-from-carrier` | the same, hidden, under `ah daemon`                                  |
+| `ah server start` with the fleet or public listeners (a hub)                                                                                                        | `ah hub start`                                                       |
+| `ah server executor-gateway`, `ah server set-password`                                                                                                              | `ah hub executor-gateway`, `ah hub set-password`                     |
+| `ah servers …` (the hubs this machine connects to)                                                                                                                  | `ah hubs …`                                                          |
+| `ah servers proxy`                                                                                                                                                  | `ah hubs proxy`                                                      |
+| `--server <NAME\|URL>` on every command                                                                                                                             | `--hub <NAME\|URL>`                                                  |
+| `[servers.<name>]` in the configuration                                                                                                                             | `[hubs.<name>]`, old entries migrated when loaded                    |
+
+The commands that act on this machine (its daemon, its service units, its
+enrollment daemon, the in-VM helpers) are under `ah daemon` whatever role the
+machine plays, executor host and VM included (operator decision, 2026-11-04).
+
+Service units and package hooks that start a workstation daemon (the
+home-manager and nix-darwin modules, the macOS LaunchAgent) move to
+`ah daemon start`; those that run a hub move to `ah hub start`; the
+enrollment and carrier units move to `ah daemon enrollment-agent` and
+`ah daemon bootstrap-from-carrier`.
+
+`ah hubs` gains `ah hubs origins <NAME>` and `ah hubs metrics <NAME>` and
+shows no per-session state ([Fleet-Observability.md](../Fleet-Observability.md)
+§ 4). The LLM proxy's state is read by a new `ah proxy status [--hub <NAME>]`
+(FOBS-AREQ13).
+
+The decisions name the split, the `hub` term and where the machine's own
+commands go; the mapping of each remaining subcommand in the table,
+`ah daemon metrics`, `ah hubs origins`, `ah hubs metrics` and the `--hub`
+option of `ah proxy status` are this spec's proposal.
+
 ## 10) Server & Executor
 
 The `ah server` command group hosts the single per-host long-lived Agent
@@ -369,13 +427,27 @@ OPTIONS (hidden / internal — used by the auto-daemonization spawner)
                               auto-daemonization spawn target so the
                               spawned process behaves identically to
                               the pre-SC2 `ah daemon serve`.
-  --idle-timeout <SECS>       Idle-shutdown timer forwarded to the
-                              unified server's accept loop.
-                              Default: 86400 (24 h).
+  --idle-timeout <SECS>       Idle-shutdown timer of the per-user
+                              daemon (`--no-access-point-loop`);
+                              overrides `daemon.idle-timeout-secs`
+                              for this process. `0` disables it.
+                              Default: the key, else 86400 (24 h).
+                              Ignored, with a warning, without
+                              `--no-access-point-loop`: only the full
+                              server never idles out.
   --remote-server <URL>       Upstream URL the daemon's ACP gateway
                               forwards to when `--no-access-point-loop`
                               is set. Matches `ah daemon serve
                               --remote-server`.
+  --at-startup                Set only by the per-user startup service
+                              (`ah server autostart`). Reads the "run at
+                              startup" setting (`daemon.autostart`) first:
+                              unless it is true, exits with status 0 at
+                              once, without taking the instance lock or
+                              starting a daemon. Beside a daemon that holds
+                              the instance lock it also exits 0, not 3.
+                              On-demand spawns and hot-upgrade successors
+                              never pass it.
 ```
 
 BEHAVIOR:
@@ -404,9 +476,39 @@ BEHAVIOR:
   predecessor drained exits the same way. A start that fails with any other
   error exits with status 1. The distinct status lets a
   supervisor tell "a daemon is already serving" from "the daemon could not
-  start": the per-user login unit `ah server autostart enable` writes on Linux
-  lists 3 in `SuccessExitStatus=`, so its `Restart=on-failure` does not start
-  it again, every few seconds, beside a daemon that is already running.
+  start". **Under `--at-startup` the same condition exits with status 0**,
+  after the same message: the startup service has nothing left to start, and
+  exit 0 is the only status launchd's `KeepAlive = { SuccessfulExit = false; }`
+  leaves alone, as launchd has no counterpart of systemd's
+  `SuccessExitStatus=`. Every deliberate end of the startup service is
+  therefore 0, and its supervisor restarts it only after a failure: a crash,
+  or a start that could not complete. The systemd
+  unit still lists 3 in `SuccessExitStatus=`, for units an earlier release
+  wrote, whose `ExecStart` lacks `--at-startup`.
+- With `--at-startup` and the "run at startup" setting off
+  (`daemon.autostart` unset or not `true`), `ah server start` prints
+  "run at startup is off" to standard error and exits with status **0**
+  before it takes the instance lock (product-owner decision of 2026-11-04).
+  The supervisor counts that exit as a success and does not restart the
+  service; on Linux the unit ends `inactive`. The setting is read from the
+  same configuration every `ah` command resolves.
+- With `--at-startup` and a configuration that cannot be loaded at all (a
+  value the typed configuration refuses; a malformed file is only dropped
+  with a warning, which leaves the setting unset), the setting is unknown and
+  is read as **off**: `ah server start` prints that run at startup is treated
+  as off and why, and exits with status **0**, before anything else. Only the
+  user can fix the file, so a failing exit would only make the supervisor
+  retry a start that cannot succeed.
+- With `--at-startup` and the setting on, a start that then fails (a
+  configured REST port that is already taken, for example) is a
+  real failure and exits with status 1, so `status` reports it. The startup
+  service bounds the retries it causes: the `systemd --user` unit sets
+  `StartLimitIntervalSec=300` and `StartLimitBurst=5`, after which systemd
+  stops restarting it (`Result=start-limit-hit`), and the LaunchAgent sets
+  `ThrottleInterval` to 300 seconds. launchd has no start limit, so a start
+  that keeps failing is retried every five minutes instead of every ten
+  seconds, while a crash of a daemon that ran longer than that is restarted
+  at once.
 - When `--server-identity dev` is in effect, dev-mode TLS bypass on the
   client side is gated by `AH_INSECURE_TLS=1` (see ENVIRONMENT below).
 
@@ -514,8 +616,9 @@ DESCRIPTION
   Neither command installs software. Service artifacts are laid down once by
   the installer or the OS package, with the privileges that step already has
   (see Packaging.md). These commands activate *modes* of already-installed
-  software: `autostart` writes a per-user login registration, `remote-tasks`
-  writes a config key and reconciles a data row. Neither prompts for a
+  software: `autostart` writes a config key (and the per-user startup service
+  registration where no installer wrote one), `remote-tasks` writes a config
+  key and reconciles a data row. Neither prompts for a
   password. The full mode model — including the modes onboarding does not ask
   about, quick-launch shortcuts and always-on voice — is in Auto-Daemonization.md
   §"Resident modes".
@@ -523,20 +626,61 @@ DESCRIPTION
 ah server autostart
   "Start Agent Harbor automatically when this computer starts."
 
-  Activates the per-user login registration so the server, and the Tier-1
-  launcher and tray it hosts, come up without the user asking. With it off,
-  every `ah` command still spawns the server on demand — that is the floor, not
-  a degraded mode.
+  The "run at startup" setting, `daemon.autostart`. The per-user startup
+  service is always registered (by the installer, or by the first `enable` or
+  `disable` where no installer did); the setting decides whether that service
+  starts the server, and the Tier-1 launcher and tray it hosts, at login, or
+  exits at once (product-owner decision of 2026-11-04). With it off, every
+  `ah` command still spawns the server on demand — that is the floor, not a
+  degraded mode. Signing in (`ah login`) does not change it.
 
-  Registration per platform, through the same three backends
-  `crates/ah-background/src/autostart.rs` already implements:
-    macOS    ~/Library/LaunchAgents/<label>.plist + launchctl bootstrap gui/<uid>
-    Linux    $XDG_CONFIG_HOME/systemd/user/<unit> + systemctl --user enable --now
-    Windows  HKCU\Software\Microsoft\Windows\CurrentVersion\Run
+  enable   Sets `daemon.autostart = true` in the user configuration.
+           Registers the startup service if there is no registration, or
+           rewrites in place one AH registered that has gone stale. Starts it
+           now only when no daemon is running; beside a running daemon it
+           leaves that daemon serving and the service starts at the next login.
+  disable  Sets `daemon.autostart = false`. Registers the service the same way
+           if there is no registration, and leaves it registered; it does not
+           stop a running daemon. At the next login the service exits with
+           status 0 without starting one.
+  status   Reports the setting and the registration separately.
+
+  A write the configuration pins forbid (a system-scope pin on
+  `daemon.autostart` or on `[daemon]`) is refused with the pin's message, and
+  nothing is registered or written.
+
+  Registration per platform, one identity on every channel, through the same
+  backends `crates/ah-background/src/autostart.rs` already implements:
+    macOS    ~/Library/LaunchAgents/com.agent-harbor.daemon.plist
+             + launchctl bootstrap gui/<uid>
+    Linux    $XDG_CONFIG_HOME/systemd/user/agent-harbor-daemon.service
+             + systemctl --user enable --now (or the system-wide user unit of
+             the same name the NixOS module installs)
+    Windows  HKCU\Software\Microsoft\Windows\CurrentVersion\Run, value
+             "Agent Harbor"
+
+  A registration whose environment carries `AH_STARTUP_SERVICE_MANAGER`
+  (the Nix modules set `home-manager`, `nixos` or `nix-darwin`) belongs to
+  that installer: `enable` and `disable` change only the setting, and report
+  `managed_by` instead of rewriting or removing it.
 
   On Linux with user lingering disabled the command reports that Agent Harbor
   will start at login rather than at boot and prints the `loginctl enable-linger`
   command; it never runs it, because lingering is a system-level policy change.
+
+  The JSON report carries `run_at_startup` (the setting), `state` (the
+  registration: enabled | disabled | unmanaged | unsupported), `registration`,
+  `managed_by` (absent when AH owns the registration), `stale`, `last_run`
+  (what the supervisor last recorded for the service, when it answers: on
+  Linux `systemctl --user show`'s `ActiveState`, `Result` and
+  `ExecMainStatus`, omitted unless `LoadState` is `loaded`, since systemd
+  reports a unit it never loaded as inactive with result success; on macOS
+  `launchctl print`'s state and last exit code, whose leading integer is read
+  from forms such as `78: EX_CONFIG`, with a `last terminating signal`
+  reported as a failed run)
+  and `mode_status`, whose `enabled` is true only when the setting is on and
+  the registration is enabled. When the last run failed, the text output and
+  `notes` say so, with the result and exit status.
 
 ah server remote-tasks
   "Let me start tasks on this computer from anywhere."
@@ -571,12 +715,14 @@ SHARED NOTES
     place on the next `enable` or daemon start.
   - `status` reports what the platform supervisor and the daemon actually say,
     not what AH last wrote — a registration removed behind AH's back reads
-    `disabled`, and a build whose package ships no resident unit reads
-    `unmanaged`.
+    `disabled`, a build whose package ships no resident unit reads
+    `unmanaged`, and a service whose last run failed is reported as failed.
   - Both off is a supported configuration. Nothing in the product treats it as
     an error state to nag about.
-  - `autostart` is orthogonal to `daemon.idleTimeoutSecs`: a machine may start
-    the daemon at login and still let it idle out.
+  - `autostart` is orthogonal to `daemon.idle-timeout-secs`: a machine may
+    start the daemon at login and still let it idle out once it holds no
+    active fleet enrollment. An enrolled daemon does not idle out
+    (Auto-Daemonization.md § Activity and idle shutdown).
 ```
 
 ### ah server enrollment-agent

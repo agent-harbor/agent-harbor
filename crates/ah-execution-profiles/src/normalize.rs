@@ -576,6 +576,8 @@ pub fn launch_request(
                 )
             })
             .collect(),
+        question_automation: None,
+        auto_answer_timing: None,
     });
     let extras = profile
         .extras

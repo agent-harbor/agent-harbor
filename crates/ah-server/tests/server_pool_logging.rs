@@ -290,3 +290,85 @@ async fn a_first_connection_is_not_a_recovery() {
     assert!(log.lines("WARN", "upstream_server_reconnect_failed").is_empty());
     pool.shutdown();
 }
+
+/// The stand-in for macOS Local Network privacy's refusal: a connect refused
+/// outright. The real one (the kernel's NECP answering `EHOSTUNREACH`) cannot
+/// be produced on a Linux test host; the pool's detection of it is unit-tested
+/// in `server_pool.rs`, and this replaces only that predicate
+/// (`ServerPoolConfig::local_network_refusal`), so the walk, the outage and the
+/// logging under test are the production ones.
+fn connection_refused(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cause = Some(err);
+    while let Some(error) = cause {
+        if error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::ConnectionRefused)
+        {
+            return true;
+        }
+        cause = error.source();
+    }
+    false
+}
+
+/// The 2026-11-05 m3 outage (issue
+/// `2026-11-05-a-mac-daemon-handed-over-over-ssh-loses-the-lan-hub-when-the-session-ends`):
+/// every reconnect was refused by Local Network privacy, and the pool said so
+/// only in one WARN about a broken pipe and DEBUG repeats. A refused reconnect
+/// that reads as that refusal is reported once per outage at ERROR, with the
+/// remedy, and named in the server's `last_error`.
+#[tokio::test(flavor = "current_thread")]
+async fn a_local_network_refusal_is_reported_once_at_error_with_its_remedy() {
+    let log = TestLog::new("local-network");
+    // A port nothing listens on: every connect is refused.
+    let url = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        format!("http://{}", listener.local_addr().expect("addr"))
+    };
+    let config = ServerPoolConfig {
+        backoff: BackoffPolicy {
+            initial: Duration::from_millis(20),
+            max: Duration::from_millis(40),
+            jitter: 0.0,
+        },
+        local_network_refusal: connection_refused,
+        ..ServerPoolConfig::default()
+    };
+    let pool = ServerConnectionPool::new(config, Arc::new(CatalogOnlyResolver));
+    pool.reconcile(&BTreeMap::from([(
+        "hub".to_string(),
+        ServerEntry {
+            url: url.clone(),
+            auth_mode: ServerAuthMode::Header,
+            fallback_urls: Vec::new(),
+            api_key: None,
+            api_key_file: None,
+            user_id: None,
+            enabled: true,
+        },
+    )]));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while log.lines("DEBUG", "upstream_server_reconnect_failed").len() < 3 {
+        assert!(tokio::time::Instant::now() < deadline, "the pool retries");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let status = pool.status_of("hub").expect("the server's status");
+    pool.shutdown();
+
+    let alerts = log.lines("ERROR", "upstream_server_local_network_refused");
+    assert_eq!(alerts.len(), 1, "one ERROR per outage: {alerts:?}");
+    assert_fields(
+        &alerts[0],
+        &[
+            "server=hub",
+            "error=",
+            "terminal window in the Mac's GUI session",
+        ],
+    );
+    let last_error = status.last_error.unwrap_or_default();
+    assert!(
+        last_error.contains("probably refused by macOS Local Network privacy"),
+        "the server list names the cause: {last_error}"
+    );
+}

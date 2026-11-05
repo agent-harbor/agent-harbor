@@ -868,6 +868,25 @@ impl EnrollmentPool {
         out
     }
 
+    /// Whether any enrollment in this pool keeps the per-user daemon up past
+    /// its idle timer (Auto-Daemonization.md §_Activity and idle shutdown_):
+    /// its connection loop is still running and it is not paused. A loop that
+    /// has ended for good (an identity refused with no recovery, a self-enroll
+    /// withheld by policy) leaves its handle in the map with its last state,
+    /// so the state alone cannot answer this; whether the task has finished
+    /// can.
+    pub async fn has_active_enrollment(&self) -> bool {
+        for (_, handle) in self.list().await {
+            if handle.abort.is_finished() {
+                continue;
+            }
+            if handle.current_status().await.state != RuntimeState::Paused {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Current default enrollment name. The IPC router consults this
     /// when an incoming record has no `X-AH-Enrollment` header.
     pub async fn current_default(&self) -> Option<String> {
@@ -2197,6 +2216,14 @@ async fn advertised_features(
     let resume_feature = crate::server::archived_resume_executor::session_resume_feature();
     probed_features.retain(|feature| feature.name != resume_feature.name);
     probed_features.push(resume_feature);
+    // It also delivers an `ExecuteAgent`'s assembled prompt
+    // (Enabled-Practices EP2, `sessions.prompt_snapshot`), so the hub places a
+    // session whose prompt it assembles here and never on an executor built
+    // before the field, which would run the agent without it. Added the same
+    // way, so a manifest override can withdraw it too.
+    let prompt_feature = crate::server::in_vm_local_services::prompt_snapshot_feature();
+    probed_features.retain(|feature| feature.name != prompt_feature.name);
+    probed_features.push(prompt_feature);
     let merged = merge_with_manifest(probed_features, &manifest);
     if !merged.unmatched_overrides.is_empty() {
         warn!(

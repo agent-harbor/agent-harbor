@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: PMON-M1 on high-mem-server (phase model over recorded forge fixtures). In parallel, the operator reviews PMON-M0's spec entries.
-  :last_updated: 2026-11-04
-  :current_milestone: PMON-M1
-  :executive_summary: Planned. A Plugin-Framework UI plugin that shows, per repository, where its agents -> dev promotion stands and which session owns it; later contributed by the agents-branch-workflow practice.
+  :next_steps: The operator reviews the PMON-P1 prototypes (StoryBook at http://192.168.100.171:6107/ in tmux window promotion-monitor-storybook on high-mem-server; captures in ~/ah/promotion-monitor/captures/pmon-p1/) and comments; the comments are recorded and applied in PMON-P1 until approval, and PMON-M2 waits for that. Decide PMON-M1's open question on how plugin options (repository list, poll interval) reach a worker, and PMON-P1's on the TUI box size reaching the worker, before PMON-M2. PMON-M0's spec entries go to the operator with the prototypes.
+  :last_updated: 2026-11-05
+  :current_milestone: PMON-P1
+  :executive_summary: PMON-M1 done (phase model and batched GitHub GraphQL reader). PMON-P1 awaits the operator's review: the plugin renders its own web panel, TUI band frames and inbox texts, shown in 22 StoryBook stories over the real 83-repository snapshot of 2026-11-04 and hand-made states, served on the LAN with a 176-image capture matrix.
   :END:
 
 * Introduction
@@ -70,12 +70,15 @@
   =fleet-campaign capacity <host>= and free disk first):
   | Host            | Milestones, in order                     | Why                                                        |
   |-----------------+------------------------------------------+------------------------------------------------------------|
-  | high-mem-server | PMON-M1, PMON-M2, PMON-M3, PMON-M4       | Linux, disk for the Rust TUI tests; reaches the fleet hub  |
+  | high-mem-server | PMON-M1, PMON-P1, PMON-M2, PMON-M3, PMON-M4 | Linux, disk for the Rust TUI tests; reaches the fleet hub  |
 
   Cross-host ordering: before starting a milestone, pull this file and check
   that its =:depends_on:= milestones are =completed=.
 
   External steps, named in advance:
+  - The operator approved the development on 2026-11-04 and gives detailed
+    feedback on the first prototypes (PMON-P1). PMON-M2 does not start until
+    that feedback is recorded in PMON-P1.
   - The operator approves PMON-M0's Spec Changes entries. PMON-M1 to PMON-M4
     build the ad-hoc plugin and do not wait for that approval (operator
     direction above). PMON-M5 does.
@@ -115,24 +118,54 @@
 
 ** PMON-M1: Phase model over recorded forge facts
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] A =promotion-monitor= plugin under =js-libs/plugin-host/plugins/promotion-monitor/= (=ah-plugin.json= + module), modelled on =hello-panel= and the repo-stats fixture, off by default like every plugin.
-    - [ ] A pure function from one repository's forge facts (dev...agents ahead/behind, =agents-to-dev-*= branches with their tips and containment in dev, the latest pull requests into dev with their state and check rollup) to its phase. Phases, as dotfiles =bin/promotion-status= defines them: =in-sync=, =to-promote=, =step5-owed=, =stabilising=, =stale-stabilising= (tip and name date both older than 48 h), =pr-pending=, =pr-red=, =pr-green=, =pr-closed-unmerged=, =anomaly-several-open=.
-    - [ ] Forge access: either =consumes: forge.provider@1 / ci.provider@1= (if X9c's providers can answer these facts) or a GitHub GraphQL reader under the =network= and =secrets= capabilities, batched and halving its batch on HTTP 502. The choice and its reason go in this milestone's Implementation Details.
-    - [ ] Recorded GraphQL responses as fixtures, captured once from the real repositories of the 2026-11-04 campaign, covering every phase.
+    - [x] A =promotion-monitor= plugin under =js-libs/plugin-host/plugins/promotion-monitor/= (=ah-plugin.json= + module), modelled on =hello-panel= and the repo-stats fixture, off by default like every plugin.
+    - [x] A pure function from one repository's forge facts (dev...agents ahead/behind, =agents-to-dev-*= branches with their tips and containment in dev, the latest pull requests into dev with their state and check rollup) to its phase. Phases, as dotfiles =bin/promotion-status= defines them: =in-sync=, =to-promote=, =step5-owed=, =stabilising=, =stale-stabilising= (tip and name date both older than 48 h), =pr-pending=, =pr-red=, =pr-green=, =pr-closed-unmerged=, =anomaly-several-open=.
+    - [x] Forge access: either =consumes: forge.provider@1 / ci.provider@1= (if X9c's providers can answer these facts) or a GitHub GraphQL reader under the =network= and =secrets= capabilities, batched and halving its batch on HTTP 502. The choice and its reason go in this milestone's Implementation Details.
+    - [x] Recorded GraphQL responses as fixtures, captured once from the real repositories of the 2026-11-04 campaign, covering every phase.
 
 *** Verification
     - test_name: promotion-monitor phase model
       file: js-libs/plugin-host/tests/promotion-monitor-phases.test.ts
       description: Each fixture yields its recorded phase; a branch cut today from an old agents tip is stabilising, not stale; an open pull request on a branch contained in dev keeps it unlanded.
-      status: pending
-      falsifying_mutation: Deriving staleness from the tip commit date alone turns the fresh-branch fixture stale.
-      negative_control: A repository with agents == dev is in-sync with no branch listed.
+      status: passing 2026-11-04; the file's 14 tests pass, 7 of them in this describe
+      vacuity_guard: All 99 captured repositories are checked against phases promotion-status computed at capture time, and the test fails unless the fixtures together yield all ten phases; the fresh-branch case first asserts that its tip alone is older than 48 h and its name date is not.
+      falsifying_mutation: Deriving staleness from the tip commit date alone turns the fresh-branch fixture stale. Applied 2026-11-04 (name-date term removed from tipAgeHours in phases.mjs): 2 tests went red (codetracer-ruby-recorder recorded stabilising, got stale-stabilising; and the fresh-branch test), then reverted.
+      negative_control: A repository with agents == dev is in-sync with no branch listed (three captured repositories: codetracer-native-test-programs, codetracer-test-mirror, nim-faststreams).
+    - test_name: promotion-monitor GitHub GraphQL reader
+      file: js-libs/plugin-host/tests/promotion-monitor-phases.test.ts
+      description: Reads a recorded batch of 8 in one query with the token only in the Authorization header; on HTTP 502 halves the batch (8, 4, 2, 2, 2, 2) and still returns every recorded node; a repository whose single query answers 502 gets no facts; NOT_FOUND errors are reported per repository; other HTTP errors fail without retry; repository names travel as GraphQL variables.
+      status: passing 2026-11-04; 7 tests
+      allowed_mocks: An injected fetch replays the recorded GraphQL responses (and answers 502 on demand), because GitHub's 502 on an expensive query cannot be provoked on purpose and the suite must not touch the network.
+    - test_name: yarn workspace @agent-harbor/plugin-host run test
+      description: The whole plugin-host suite, to show the plugin added to the reference plugins directory breaks no other test.
+      status: passing 2026-11-04; 14 files, 111 tests passed, 0 failed. An earlier run at load average ~200 timed out 2 worker tests at vitest's 5 s default (repo-stats-live, x9c-live-providers; neither uses the changed directory), and both files then passed alone (46/46). Independent review rerun 2026-11-04: 14 files, 111 passed, 0 failed; prek on every changed and new file passed, milestone-lint included.
+
+*** Implementation Details
+    - Forge access: a GitHub GraphQL reader (=github-graphql.mjs=) under the =network: ["api.github.com"]= and =secrets: ["github_token"]= capabilities, not =consumes: forge.provider@1 / ci.provider@1=. The frozen contracts (specs/Forge-CI-Provider-Contracts.md) and X9c's =github= / =github-actions= providers expose repositories, commits, pull requests, reviews, CI runs and jobs, but no branch listing, no ref comparison (=dev...agents= ahead/behind, a branch's containment in =dev=) and no per-commit check rollup, and they read REST one call per resource rather than one query per 8 repositories. Answering the phase facts through them would need a contract change (a spec change), so PMON-M1 reads GraphQL directly. If the contracts later gain refs and comparisons, the reader is the one module to swap.
+    - The reader sends promotion-status's =REPO_FIELDS= selection verbatim, 8 repositories per query under aliases =r<j>=, with owners and names as GraphQL variables (promotion-status splices them into the query text). On HTTP 502 it halves the batch and retries, and keeps the smaller batch for the rest of that call, as promotion-status does; at a batch of 1 the repository gets null facts and an error. Unlike promotion-status, which treats any unparsable or data-less answer as a 502, the reader halves only on 502 and throws =GithubGraphqlError= on any other HTTP error or a body with no =data=, so a bad token is not retried 15 times. Per-alias GraphQL errors (NOT_FOUND repository, missing =agents= head ref) are returned with the repository.
+    - Phase model (=phases.mjs=, pure): =classify(repo, facts, nowMs)= ports promotion-status =classify=. Staleness: a branch is =stale-stabilising= when min(tip age, name-date age) > 48 h, i.e. when tip AND name date are both older than 48 h. promotion-status implements exactly the plan's rule (=min(...) > STALE_HOURS=); no difference to follow. A branch name without a date falls back to the tip alone, and a missing tip date counts as infinitely old, as in promotion-status. The comparison uses the unrounded age (promotion-status compares the value rounded to 0.1 h, a 3-minute window at the boundary).
+    - Two deliberate deviations from promotion-status, both covered by tests: (1) when several of the last 5 pull requests share a head branch, the newest is that branch's pull request (promotion-status builds a dict over the newest-first list, so the oldest wins; the capture has such heads, e.g. metacraft-github-actions has four pull requests from agents-to-dev-2026-10-29); (2) only names starting with =agents-to-dev-= are branches (GitHub's =refs(query:)= is a substring filter). Neither changes any captured repository's phase.
+    - The two states promotion-status prints in its phase column but which are not phases, =unknown= (no repository returned) and =no-agents-branch=, are returned as =phase: null= with =unclassified= set, so =phase= is always one of the ten.
+    - Fixture provenance (=js-libs/plugin-host/tests/fixtures/promotion-monitor/README.md=): no =campaigns.json= existed on high-mem-server, so the 99 repositories are those the 2026-11-04 campaign's cut log (=~/.local/state/promotions/cut.log=) lists with =unstable=dev=. Captured once at 2026-11-04T13:06-13:07Z with =gh api graphql= in 13 batches of 8; bodies kept unedited (pretty-printed), headers dropped; no credential appears in them. Expected phases come from promotion-status =classify= with its clock frozen at each batch's capture time. Real coverage: in-sync 4 (codetracer-native-test-programs, ...), to-promote 22, step5-owed 5 (io-mon, nim-shm-gset, ...), stabilising 13 (nim-shm-queue, codetracer-vscode-extension and codetracer-ruby-recorder are branches cut today from tips 2-5 days old), stale-stabilising 35, pr-pending 1 (reprobuild-test-adapters), pr-red 14, anomaly-several-open 1 (nixos-modules), plus no-agents-branch 3 and unknown 1. Derived by one documented field edit, because no campaign repository had them: =pr-green= (nim-everywhere, PR #14 rollup FAILURE -> SUCCESS) and =pr-closed-unmerged= (nim-libvterm, PR #12 OPEN -> CLOSED). A GitHub search of metacraft-labs found no open green promotion pull request and no closed one whose branch still exists. The "open pull request on a branch contained in dev" case is derived in the test from io-mon (PR #58 MERGED -> OPEN).
+    - The plugin (=index.mjs=) registers one =promotions= panel and pushes a minimal one-line-per-repository frame on each surface; the PMON-M2 panel replaces it. It reads its repository list from =ctx.options.repos=, which no host provides yet, so today it renders "No repositories configured." and makes no network call. It is off by default like every plugin: nothing loads unless =experimental.plugins= is on and the plugin is installed with its capabilities granted.
+    - Adding the plugin to =js-libs/plugin-host/plugins/= changes what a host loading that directory sees, so the tests whose goldens describe a host with exactly =hello-panel= (=host.test.ts=, =budget.test.ts=) now use =helloPanelPluginsDir()= (=tests/helpers.ts=): a temporary directory linking only =hello-panel=. =eslint.config.mjs= gains =js-libs/plugin-host/plugins/*/*.mjs= in =allowDefaultProject=; without it ESLint could not parse any reference plugin (hello-panel included, before this change). =.cspell.json= gains PMON, stabilisation and stabilising (the phase names) for the fixtures README.
+    - Defects observed in promotion-status (not fixed there): the oldest-wins pull request per head above; any non-JSON or data-less answer (bad credentials, rate limit) is treated as a 502 and halved down to single-repository queries, after which those repositories silently show =unknown=; and a branch whose pull request is MERGED but whose tip is not in =dev= (a squash or rebase merge, or commits pushed after the merge) stays =stabilising= / =stale-stabilising= until someone deletes it (codetracer-example-recordings: PR #2 MERGED, its branch holds 8 commits =dev= lacks). The last follows the guide's definition of "not landed" and is kept; it is reported, not changed.
+    - Open questions: (1) How plugin options (the repository list, PMON-M3's campaign map, PMON-M2's poll interval) reach a plugin worker; the plugin host has no options channel, and =ctx.options= is a placeholder (Plugin-Framework spec decision). (2) Whether =forge.provider@1= should gain refs and comparisons so this plugin can consume it instead of owning a GitHub reader (Forge-CI-Provider-Contracts spec decision). (3) The capture names =agent-harbor= bare, so it resolves to metacraft-labs/agent-harbor, which does not exist (the repository is agent-harbor/agent-harbor); a campaign map should carry owners.
+
+*** Key Source Files
+    - js-libs/plugin-host/plugins/promotion-monitor/ah-plugin.json - Manifest: panel, =network= and =secrets= capabilities, experimental.
+    - js-libs/plugin-host/plugins/promotion-monitor/phases.mjs - Pure phase model (=classify=, =byUrgency=, =nameDate=, =PHASES=).
+    - js-libs/plugin-host/plugins/promotion-monitor/github-graphql.mjs - Batched GitHub GraphQL reader with 502 halving and an injectable fetch.
+    - js-libs/plugin-host/plugins/promotion-monitor/index.mjs - Plugin entry: =activate=, =collectRows=, minimal panel frames.
+    - js-libs/plugin-host/tests/promotion-monitor-phases.test.ts - Phase-model and reader tests over the recorded fixtures.
+    - js-libs/plugin-host/tests/fixtures/promotion-monitor/ - Captured responses, expected phases, derived fixtures, README with provenance.
+    - js-libs/plugin-host/tests/helpers.ts - =helloPanelPluginsDir()= for the hello-panel goldens.
 
 *** Modules to Study & Entry Points
     - =js-libs/plugin-host/plugins/hello-panel/=, =js-libs/plugin-host/tests/fixtures/plugins-live-x5/repo-stats/=, =tests/repo-stats-live.test.ts=.
@@ -140,10 +173,98 @@
     - dotfiles =bin/promotion-status= (=classify=, =REPO_FIELDS=): the reference.
     - =metacraft-dev-guidelines/policies/how-to-promote-agents-to-dev.md=: the procedure the phases follow.
 
+** PMON-P1: StoryBook prototypes for the operator's review
+   :PROPERTIES:
+   :status: partially_completed
+   :depends_on: PMON-M1
+   :complexity: medium
+   :END:
+
+   Operator direction (2026-11-04): schedule the first prototypes early, as
+   StoryBook stories the operator can comment on, and refine from that
+   feedback before the live panel is built.
+
+*** Deliverables
+    - [x] Stories under =webui/app/src/stories/promotion-monitor/= that mount the plugin's real web rendering (the HTML its =renderWeb= produces, inside the same box =LivePluginPanels= gives a panel) over fixture state, never a re-implementation of the panel in the story.
+    - [x] Stories of the TUI rendering: the plugin's ANSI frames for the Analytics band, shown through =@xterm/xterm= at the band's sizes (narrow, wide).
+    - [x] Fixture state from the real campaign: the =promotion-status --json= snapshot of 2026-11-04 (83 repositories, every phase present), plus hand-made states only where no capture shows one: empty, loading, forge error, a hub that is unreachable, and an 80+ repository overflow.
+    - [x] Inbox item cards (PMON-M3's conditions) as stories, with their texts.
+    - [x] Both colour themes the WebUI has, and the existing design tokens and panel styles; no hard-coded colours or sizes.
+    - [x] StoryBook served from high-mem-server on a fixed LAN port in its own tmux window (=promotion-monitor-storybook=), and a capture matrix from =just webui-screenshot-stories= for the stories, for the operator's comments.
+    - [ ] The operator's feedback recorded in this milestone's Implementation Details, each item applied or answered, and the review repeated until the operator approves. The milestone stays =partially_completed= until then.
+
+*** Verification
+    - test_name: just webui-storybook-build
+      file: Justfile
+      description: The static StoryBook build succeeds with the new stories.
+      status: passing 2026-11-05; "Storybook build completed successfully" into webui/app/storybook-static/, whose index.json lists the 22 promotion-monitor stories.
+    - test_name: promotion-monitor stories render the plugin's own output
+      file: webui/app/src/stories/promotion-monitor/promotion-monitor-stories.test.tsx
+      description: Each story's DOM comes from the plugin's renderWeb output for its fixture (a test renders a story and compares it with renderWeb's HTML for the same state). Each story is mounted as Storybook mounts it (the story's render, else the meta's component, with its args). Web panel stories: the runtime-created =.ah-plugin-box= inside =PluginPanelGrid= holds exactly =renderWeb(args.state)=, and a phase chip click re-renders through the plugin's =reduceEvent= to =renderWeb(withFilter(state, 'pr-red'))=. TUI stories: the terminal receives exactly =renderTui(state, box)=. Inbox stories: the card titles are the plugin's =inboxItems= titles, in the host model's urgency order computed in the test independently of the story's card mapping.
+      status: passing 2026-11-05; 24 tests (8 web panel, 7 TUI band, 7 inbox stories, the story count and the chip round trip); with src/components/plugins (tenant wiring of the two refactored components) 2 files, 34 tests passed.
+      vacuity_guard: The test first asserts the story counts (8, 7, 7); each web story's box must hold one table row per visible repository (83 for the real snapshot, 10 after the chip), each TUI story must have written exactly one non-empty frame, each inbox story must show at least one card.
+      allowed_mocks: =@xterm/xterm= is replaced by a recorder of what the story writes, because xterm.js needs a canvas jsdom lacks; what is compared is the bytes written into the terminal.
+      falsifying_mutation: A story that hard-codes its table instead of calling renderWeb fails the comparison. Applied 2026-11-05: the RealSnapshot story given a =render= drawing its own =<table>= of phase and repository inside a =data-testid="plugin-panel-container"= / =.ah-plugin-box= look-alike; 2 tests went red (the RealSnapshot comparison, "expected '<table><tbody><tr data-repo=\"nixos-mo…' to be '<section class=\"ahpm\" …'", and the chip round trip), 22 passed; reverted (file restored from a copy). Independent review 2026-11-05, three mutations at once, then reverted (files compared with their copies): the same RealSnapshot look-alike, the HandLoading story given a =render= mounting HAND_EMPTY instead, and PromotionTuiBand writing =renderTui= for 78 columns whatever the box; 8 tests went red (RealSnapshot, HandLoading, the chip round trip, and the 5 TUI stories not 78 columns wide or not width-independent), 16 passed. Separately, =hostCards= sorting by ascending urgency turned the mixed-urgency inbox story (every item of the real snapshot) red.
+    - test_name: promotion-monitor panel state
+      file: js-libs/plugin-host/tests/promotion-monitor-render.test.ts
+      description: The promotion-status snapshot becomes 83 rows in promotion-status's order with the snapshot's own count per phase (computed from the file, not by the adapter); unknown, no-agents-branch and unrecognised phases; malformed snapshots throw; a state from =classify= output (the derived pr-closed-unmerged fixture); the phase filter.
+      status: passing 2026-11-05; the file's 21 tests pass (4 in this describe), with the PMON-M1 phase tests 35 of 35 (rerun by the independent review).
+    - test_name: promotion-monitor web rendering
+      file: js-libs/plugin-host/tests/promotion-monitor-render.test.ts
+      description: One table row per repository in urgency order; every pull request link is =<a href=… data-ah-action="open-pr:<repo>">=; a known session links to =/tasks/<id>= with =data-ah-action="open-session:<repo>"= and shows awaiting input; phase chips with counts, the pressed one and only its rows; repository, branch, session and message text escaped (=<img onerror>=, =<script>=, quotes); a pull request becomes a link only when its address is https (=javascript:=, mixed-case and space-prefixed =javascript:=, =data:=, =http:=, relative and unparsable addresses show the number as text, and their inbox items get no open action), and an https href and an =open-pr= action naming a hostile repository stay inside their quotes; the style block holds no literal colour or size except the compact layout's container query and every rule is scoped to =.ahpm=; loading, forge error, hub unreachable and empty states.
+      status: passing 2026-11-05; 7 tests (the https-only link test added by the independent review; turning =httpsUrl= into the identity turns it red)
+    - test_name: promotion-monitor TUI rendering
+      file: js-libs/plugin-host/tests/promotion-monitor-render.test.ts
+      description: Wide band (118 x 6): title, counts, the three most urgent rows, "+80 more"; narrow band (40 x 6): no repository line, the counts add up to 83; every line within the box width; only standard SGR parameters (0, 1, 31-36, 39, 90) and no escape sequence injected through a repository name or message; short boxes, loading and hub-unreachable lines.
+      status: passing 2026-11-05; 4 tests
+    - test_name: promotion-monitor inbox-item texts
+      file: js-libs/plugin-host/tests/promotion-monitor-render.test.ts
+      description: The real snapshot raises anomaly 1, pr-red 6 (red and no push for 6 h; counted from the file), step5-owed 3, stale-stabilising 40 (no session is on the hub) and nothing else; titles at most 120 characters with no character the host would escape; the host's =InboxModel= keeps every title and orders by urgency; pr-red follows the configured quiet time (0 h: 10, 1 h: 9, 24 h: 0); an awaiting session raises one critical item and its stale repositories none; a healthy campaign, a loading state and an unreachable hub raise nothing they should not.
+      status: passing 2026-11-05; 5 tests
+    - test_name: yarn workspace @agent-harbor/plugin-host run test
+      description: The whole plugin-host suite, to show the new modules and the rewired =index.mjs= break no other test.
+      status: passing 2026-11-05; 15 files, 131 tests passed, 0 failed (PMON-M1 left 111; +20 in promotion-monitor-render.test.ts). Independent review rerun 2026-11-05 after its fixes: 15 files, 132 passed, 0 failed (+1 https-only link test). An earlier run at load average ~150-300 timed out 4 worker tests at vitest's 5 s default (budget, repo-stats-live x2, x6-conformance; none uses the changed modules); the rerun passed them all.
+
+*** Manual steps required
+    - The operator reviews the stories and the capture matrix and comments; the manager relays the comments into the session.
+
+*** Implementation Details
+    - Rendering lives in the plugin, as pure modules beside =phases.mjs= that the worker, the plugin-host tests and the WebUI stories import unchanged: =panel-state.mjs= (the state: rows in urgency order, status =ready= / =loading= / =forge-error=, hub reachability and name, last refresh, phase filter; =fromPromotionStatus= adapts a =promotion-status --json= snapshot, =withSessions= attaches owning sessions to =classify= rows, =reduceEvent= turns a chip's =contribution/event= into the next state), =render-web.mjs= (=renderWeb(state)=), =render-tui.mjs= (=renderTui(state, {cols, rows})=) and =inbox-items.mjs= (=inboxItems(state, {redQuietHours})=). =index.mjs= now pushes =renderWeb= and =renderTui= frames for that state (loading, then rows or a forge error, or "No repositories configured." as before) and re-renders on a phase chip.
+    - Web panel: one row per repository (phase badge, repository linked to GitHub, agents ahead, dev ahead, stabilisation branch with its age, pull request with =data-ah-action="open-pr:<repo>"= and its state when not open, checks as passing / failing / running / no checks, owning session with =data-ah-action="open-session:<repo>"= to =/tasks/<id>= when the hub knows it, "awaiting input" and idle time, else "(not on hub)" or "(hub unreachable)"); a chip per phase present with its count (=data-ah-action="filter:<phase>"=, =aria-pressed=), "Showing N of M" when filtered; header with repository count, hub, and last refresh as =<time datetime>=; banners for loading, forge error, a message, and an unreachable hub; the table scrolls inside the panel (overflow). The link =href= opens the page; =data-ah-action= only tells the plugin, so the plugin needs no browser capability. A pull request address becomes a link (and an inbox item's open action) only when it parses as an absolute https URL (=httpsUrl= in =panel-state.mjs=); anything else shows the number as text, because the address comes from the forge or a snapshot file. Every interpolated value is HTML-escaped, attribute values included, and repository and branch path segments are URL-encoded.
+    - Styling: the WebUI compiles Tailwind classes from its own sources only, so a plugin's HTML cannot count on a utility class. The frame carries one =<style>= block scoped under =.ahpm= that uses only the WebUI's semantic tokens (=--surface-*=, =--text-*=, =--border-*=, =--status-*=, =--brand-primary=, which =:root.light= redefines) and Tailwind's theme variables (=--spacing=, =--text-xs=/=-sm=, =--radius-*=, =--font-mono=; all present in the built CSS). The CSP allows inline styles (=style-src 'self' 'unsafe-inline'=, =crates/ah-rest-server/src/webui_assets.rs=). Tones: error (anomaly, pr-red) =--status-error=, attention (pr-closed-unmerged) =--status-active=, warning (step5-owed, stale) =--status-warning=, active (pr-pending) =--brand-primary=, stabilising =--text-secondary=, pr-green =--status-success=, to-promote =--text-primary=, in-sync and unclassified =--status-neutral=.
+    - Compact layout: the Analytics grid (=md:grid-cols-2 xl:grid-cols-3=) gives a panel a third of the screen at 1280 px and above, where eight columns do not fit (the first capture round showed only Phase, Repository and Agents ahead). A container query below 48rem (Tailwind's =md=; a query cannot read =--breakpoint-md=) turns each row into a wrapped line of labelled values and drops empty ones. This is the one literal length in the style block; the test allows only it.
+    - TUI band: =analytics_view.rs= gives the plugin band 7 rows, the first the container's tab strip, so a panel box is 6 rows by the screen width minus 2. Wide box (>= 60 columns): title with repository count and refresh time, counts per phase on one line, the most urgent repositories one per line (phase, name, ahead/dev, =#PR= and checks or the branch age, session, AWAITING INPUT), then "+N more; the web panel lists every repository". Narrow box (< 60): title and counts per phase wrapped over the remaining lines. Colours are SGR 31-36, 39 and 90 only (ECMA-48 standard indices); text from the state is stripped of control characters; no line exceeds the box. The worker is not told its TUI box size (see open questions), so =index.mjs= lays the frame out for 78 x 6 (an 80-column terminal).
+    - Inbox texts (PMON-M3 wires upsert and retract): one item per condition and repository, id =<condition>:<repo>= (or =awaiting-input:<session id>=, one per session listing its repositories), urgency critical (awaiting input), high (anomaly, pr-red, pr-closed-unmerged), normal (step5-owed, stale-stabilising); one =open= action to the pull request, the session, the stabilisation branch list (anomaly), the =agents...dev= comparison (step5-owed) or the branch (stale). pr-red needs the branch untouched for =redQuietHours= (default 6 h; the stabilisation branch's =tipAgeHours=). stale-stabilising raises only when no hub session owns the repository and the hub was reachable; a non-ready state raises nothing. Titles avoid =&<>"'= because the host HTML-escapes titles and the card shows them as text (an apostrophe would show as =&#39;=), and keep the essential words within the host's 120-character cut.
+    - WebUI changes, behaviour unchanged: =LivePluginPanels.tsx= exports =PluginPanelGrid= (the panel-container grid it already rendered); =LivePluginInbox.tsx= exports =PluginInboxList= (the "Input Required" list it already rendered) and the =InboxCard= types. =.storybook/main.ts= gains the =@agent-harbor/plugin-host/client-runtime= alias that =app.config.ts= and =vitest.config.ts= already had. The panel stories create the real client runtime (=createRuntime=) on that grid and =applyWebFrame= the plugin's HTML with the =outer= morph, exactly as the SSE path does; a chip click goes through the runtime's delegated =data-ah-action= handler to =reduceEvent= and the next =renderWeb= frame, standing in for the worker round trip. The TUI stories write =renderTui= into an =@xterm/xterm= terminal of the box's size, themed from =--surface-inset=, =--text-primary= and =--font-mono=. The inbox stories map the plugin's items to the host's cards (attribution, urgency order) and render them with =PluginInboxList=; the host's =InboxModel= is not imported there because its module pulls the host's Node-only protocol types into the WebUI type check (=protocol.ts= Ajv interop errors), and the plugin-host test checks that the real model yields the same cards.
+    - Stories (22, title "Promotion Monitor/…"): Web panel: Real snapshot (83 repos), Real filtered to pr-red, Hand-made sessions on the hub with one awaiting input, Hand-made empty, loading, forge error, hub unreachable (real rows), 166-repository overflow. TUI band: Real wide (118 x 6), 80 columns (78 x 6), narrow (40 x 6); Hand-made session awaiting input (wide), loading (wide), forge error (narrow), hub unreachable (wide). Inbox items: Real anomaly-several-open, step5-owed, pr-red with no push for 6 h (a control for the quiet time), stale-stabilising with no owning session (5 of 40); Derived pr-closed-unmerged; Hand-made owning session awaiting input; Real every item the snapshot raises (50).
+    - Fixture provenance: =js-libs/plugin-host/tests/fixtures/promotion-monitor/promotion-status-2026-11-04.json= is the operator's snapshot copied unedited (SHA-256 98e7610a…63ba3; README section added). 83 repositories, nine phases (stale-stabilising 40, to-promote 13, stabilising 12, pr-red 10, step5-owed 3, pr-green 2, anomaly-several-open 1, pr-pending 1, in-sync 1); no pr-closed-unmerged, so that card uses PMON-M1's derived nim-libvterm fixture classified by =classify=. Every session has =id: null= (no running hub session carried its description). The snapshot has no capture time; the stories show 2026-11-04 21:17 UTC, the input file's modification time, consistent with the oldest age of a branch named 2026-11-04 (21.3 h). Hand-made states (named =HAND_*= in =fixtures.ts=, "Hand-made" in the story names): empty, loading, forge error (HTTP 401), hub unreachable (the real rows), 166-repository overflow (the real 83 twice, the copy suffixed =-b=), and sessions on the hub (the GuiAssert window awaiting input, idle 9 h; the recorders window working). The last is not in the deliverable's list of hand-made states: no session of the snapshot is on the hub, and without one neither a session link nor the awaiting-input inbox condition (PMON-M3) can be shown.
+    - Review setup: StoryBook dev server in tmux window =ai:promotion-monitor-storybook= on high-mem-server, port 6107 bound to 0.0.0.0: http://192.168.100.171:6107/ (also http://high-mem-server:6107/; verified with curl, HTTP 200, index.json with the 22 stories). =scripts/webui-storybook-dev.sh= gains optional =AH_STORYBOOK_PORT= and =AH_STORYBOOK_HOST= (unset: a random port, Storybook's default address, as before; the empty argument array is expanded so that =set -u= under bash before 4.4, as on macOS, does not fail). Capture matrix: 176 PNGs (22 stories x 4 viewports (wide, desktop, tablet, mobile) x 2 themes) in =~/ah/promotion-monitor/captures/pmon-p1/= on high-mem-server, from =just webui-screenshot-stories --view promotion-monitor --theme both --storybook-url http://localhost:6107 --output-dir ~/ah/promotion-monitor/captures/pmon-p1=; 0 skipped. =capture-storybook-screenshots.ts= gains =--theme dark|light|both= (passes Storybook's =globals=theme:…=, suffixes the file name) and waits while a story marks itself =data-story-loading= (the xterm stories).
+    - Operator feedback: to be recorded here, one entry per comment with what was applied or answered, under a sub-list "Operator feedback (round N, date)". None received yet.
+    - Open questions: (1) The JS plugin host does not forward =contribution/resize= or the open box size to the worker, so the TUI frame is laid out for a fixed 78 x 6; the narrow and wide renderings exist but the worker cannot choose between them yet (Plugin-Framework spec decision). (2) A panel has no way to ask the Analytics grid for a wider cell (=minSize= only); the panel adapts with the compact layout, but a full-width placement hint would show the table (Plugin-Framework spec decision; for the operator: is the compact layout acceptable?). (3) The plugin's CSS depends on Tailwind theme variables (=--spacing=, =--text-xs=, =--radius-*=, =--font-mono=) that Tailwind emits only because the WebUI's own classes use them; a documented token set for plugin HTML would make that a contract (Plugin-Framework spec decision). (4) The dashboard card draws an item's title only, not its =body=, so detail (the unlanded branch names, the repositories of a waiting session) is invisible; the stories list bodies below the cards. (5) With no hub session matched (as on 2026-11-04), every stale branch raises an item: 40 of the 50 items from the real snapshot. Should stale-without-session wait until PMON-M3's campaign map can tell "no owner" from "owner not on the hub", or be one summary item? (6) pr-red's "no push for" uses the stabilisation branch's age (younger of tip commit date and name date); the commit date is not the push time. (7) promotion-status truncates session ids to 8 characters, so a link built from its snapshot would not resolve; PMON-M3 reads full ids.
+
+*** Key Source Files
+    - js-libs/plugin-host/plugins/promotion-monitor/panel-state.mjs - Panel state, =fromPromotionStatus= adapter, filter, =reduceEvent=, shared formatting.
+    - js-libs/plugin-host/plugins/promotion-monitor/render-web.mjs - =renderWeb(state)=: the panel HTML with its token-only scoped style.
+    - js-libs/plugin-host/plugins/promotion-monitor/render-tui.mjs - =renderTui(state, box)=: wide and narrow ANSI frames.
+    - js-libs/plugin-host/plugins/promotion-monitor/inbox-items.mjs - =inboxItems(state, options)=: PMON-M3's conditions as inbox item data.
+    - js-libs/plugin-host/plugins/promotion-monitor/index.mjs - Plugin entry pushing the renderers' frames; chip events.
+    - js-libs/plugin-host/tests/promotion-monitor-render.test.ts - State, renderer and inbox-text tests over the real snapshot.
+    - js-libs/plugin-host/tests/fixtures/promotion-monitor/promotion-status-2026-11-04.json - The operator's snapshot, unedited.
+    - webui/app/src/stories/promotion-monitor/ - Fixture states, the three story files, their mount components, and the story test.
+    - webui/app/src/components/plugins/LivePluginPanels.tsx - Exports =PluginPanelGrid=.
+    - webui/app/src/components/plugins/LivePluginInbox.tsx - Exports =PluginInboxList= and the card types.
+    - webui/app/.storybook/main.ts - Client-runtime alias for the stories.
+    - webui/app/scripts/capture-storybook-screenshots.ts - =--theme= and =data-story-loading=.
+    - scripts/webui-storybook-dev.sh - =AH_STORYBOOK_PORT= / =AH_STORYBOOK_HOST=.
+
+*** Modules to Study & Entry Points
+    - =webui/app/.storybook/=, =webui/app/src/stories/= (existing stories), =scripts/webui-storybook-dev.sh=, =webui/app/scripts/capture-storybook-screenshots.ts=.
+    - =webui/app/src/components/plugins/LivePluginPanels.tsx=: the panel box the stories reuse.
+
 ** PMON-M2: Panel on the WebUI and the TUI
    :PROPERTIES:
    :status: planned
-   :depends_on: PMON-M1
+   :depends_on: PMON-M1 PMON-P1
    :complexity: medium
    :END:
 

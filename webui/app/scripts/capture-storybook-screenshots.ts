@@ -15,6 +15,9 @@
  *   --storybook-url     Storybook URL (default: http://localhost:6006)
  *   --output-dir        Output directory (default: screenshots/)
  *   --list              List available views and exit
+ *   --theme <name>      Capture in this WebUI theme (dark|light|both); each
+ *                       screenshot name then ends in the theme. Without it
+ *                       stories render in the Storybook default theme.
  */
 
 import { chromium, type Browser, type Page } from 'playwright';
@@ -31,6 +34,9 @@ const SIZES: Record<string, { width: number; height: number }> = {
   tablet: { width: 768, height: 1024 },
   mobile: { width: 390, height: 844 },
 };
+
+/** The WebUI themes, as the Storybook `theme` toolbar global names them (.storybook/preview.tsx). */
+const THEMES = ['dark', 'light'];
 
 const platformExists = existsSync(resolve(__dirname, '../../../platform/src'));
 
@@ -60,6 +66,7 @@ function parseArgs(argv: string[]): {
   storybookUrl: string;
   outputDir: string;
   list: boolean;
+  themes: string[];
 } {
   const args = argv.slice(2);
   let view: string | undefined;
@@ -67,6 +74,7 @@ function parseArgs(argv: string[]): {
   let storybookUrl = 'http://localhost:6006';
   let outputDir = resolve(__dirname, '../screenshots');
   let list = false;
+  let themes: string[] = [];
 
   for (let i = 0; i < args.length; i++) {
     switch (args[i]) {
@@ -85,8 +93,20 @@ function parseArgs(argv: string[]): {
       case '--list':
         list = true;
         break;
+      case '--theme': {
+        const t = args[++i];
+        themes = t === 'both' ? [...THEMES] : t ? [t] : [];
+        break;
+      }
       default:
         console.warn(`Unknown argument: ${args[i]}`);
+    }
+  }
+
+  for (const t of themes) {
+    if (!THEMES.includes(t)) {
+      console.error(`Unknown theme "${t}". Available: ${THEMES.join(', ')}, both`);
+      process.exit(1);
     }
   }
 
@@ -101,6 +121,7 @@ function parseArgs(argv: string[]): {
     storybookUrl,
     outputDir,
     list,
+    themes,
   };
 }
 
@@ -163,6 +184,12 @@ async function waitForStoryReady(page: Page): Promise<void> {
     { timeout: 10000 },
   );
 
+  // A story that renders asynchronously (e.g. an xterm.js terminal it imports
+  // on mount) marks an element `data-story-loading` until it has drawn.
+  await page.waitForFunction(() => !document.querySelector('[data-story-loading]'), {
+    timeout: 15000,
+  });
+
   // Wait for web fonts to load
   await page.evaluate(() => document.fonts.ready);
 
@@ -180,8 +207,11 @@ async function captureStory(
   sizeName: string,
   size: { width: number; height: number },
   outputDir: string,
+  theme: string | null,
 ): Promise<string | null> {
-  const url = `${storybookUrl}/iframe.html?id=${encodeURIComponent(storyId)}&viewMode=story`;
+  // Storybook reads story globals from the iframe URL (`globals=<name>:<value>`).
+  const globals = theme ? `&globals=theme:${theme}` : '';
+  const url = `${storybookUrl}/iframe.html?id=${encodeURIComponent(storyId)}&viewMode=story${globals}`;
 
   try {
     await page.setViewportSize(size);
@@ -189,13 +219,13 @@ async function captureStory(
     await waitForStoryReady(page);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    console.warn(`  SKIP ${storyId} @ ${sizeName}: ${msg}`);
+    console.warn(`  SKIP ${storyId} @ ${sizeName}${theme ? ` (${theme})` : ''}: ${msg}`);
     return null;
   }
 
   // Sanitize story ID for use as filename (replace -- and special chars)
   const safeId = storyId.replace(/[^a-zA-Z0-9-]/g, '_');
-  const filename = `${safeId}-${sizeName}.png`;
+  const filename = `${safeId}-${sizeName}${theme ? `-${theme}` : ''}.png`;
   const filepath = join(outputDir, filename);
 
   await page.screenshot({ path: filepath, fullPage: true });
@@ -278,11 +308,12 @@ async function main(): Promise<void> {
     (sum, g) => sum + (g?.storyIds.length ?? 0),
     0,
   );
-  const totalScreenshots = totalStories * Object.keys(targetSizes).length;
+  const targetThemes: (string | null)[] = opts.themes.length > 0 ? opts.themes : [null];
+  const totalScreenshots = totalStories * Object.keys(targetSizes).length * targetThemes.length;
 
   console.log(
     `Capturing ${totalScreenshots} screenshots ` +
-      `(${totalStories} stories x ${Object.keys(targetSizes).length} sizes)...\n`,
+      `(${totalStories} stories x ${Object.keys(targetSizes).length} sizes x ${targetThemes.length} themes)...\n`,
   );
 
   for (const [groupName, groupEntry] of Object.entries(targetGroups)) {
@@ -292,19 +323,22 @@ async function main(): Promise<void> {
     for (const storyId of group.storyIds) {
       for (const [sizeName, sizeEntry] of Object.entries(targetSizes)) {
         const size = sizeEntry!;
-        const result = await captureStory(
-          page,
-          opts.storybookUrl,
-          storyId,
-          sizeName,
-          size,
-          opts.outputDir,
-        );
-        if (result) {
-          captured++;
-          process.stdout.write(`  ${captured}/${totalScreenshots} ${storyId} @ ${sizeName}\r`);
-        } else {
-          skipped++;
+        for (const theme of targetThemes) {
+          const result = await captureStory(
+            page,
+            opts.storybookUrl,
+            storyId,
+            sizeName,
+            size,
+            opts.outputDir,
+            theme,
+          );
+          if (result) {
+            captured++;
+            process.stdout.write(`  ${captured}/${totalScreenshots} ${storyId} @ ${sizeName}\r`);
+          } else {
+            skipped++;
+          }
         }
       }
     }

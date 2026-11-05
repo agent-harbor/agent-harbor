@@ -109,10 +109,13 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// sequence). Imported sessions are registered, read and given new
 /// native-file values by the import route and read by the recording routes
 /// (no DELETE: only their session's deletion cascades to them; no sequence).
-/// The session index's entries are written, read and deleted (a re-import)
-/// and their blind-index tokens inserted, read and deleted, never updated
-/// (Fleet-Session-Archive.md §4; no sequence).
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 18] = [
+/// Session prompt snapshots (Enabled-Practices EP2) are recorded once and read
+/// back by the dispatch of a session placed on an organization's executor,
+/// signed for the session's organization: SELECT and INSERT only, no
+/// sequence. The session index's entries are written, read and deleted (a
+/// re-import) and their blind-index tokens inserted, read and deleted, never
+/// updated (Fleet-Session-Archive.md §4; no sequence).
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 19] = [
     ("binding_budgets", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_blind_index", "DELETE,INSERT,SELECT", ""),
     ("chat_sessions", "DELETE,INSERT,SELECT,UPDATE", ""),
@@ -135,6 +138,7 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 18] = [
     ("login_requests", "INSERT,SELECT,UPDATE", "SELECT,USAGE"),
     ("org_executor_policies", "SELECT", ""),
     ("policy_decision_log", "INSERT,SELECT", ""),
+    ("session_prompt_snapshots", "INSERT,SELECT", ""),
 ];
 
 /// Genesis tenant relations that no hosted serving path touches: the
@@ -152,15 +156,13 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 18] = [
 /// dashboard's tables (`20261021000100_account_limits`), which only the local
 /// daemon and the open server use. So are the learned prompt-cache lifetime
 /// samples (`20261024000600_cache_gap_samples`), which the cache-warmth
-/// tracker persists only off the real-hosted plane, and the per-session prompt
-/// snapshots (`20261027000100_session_prompt_snapshots`, Enabled-Practices
-/// EP2), which the local task executor writes and a hosted deployment does not
-/// run, and the direct sessions' origins (`20261029000100_direct_sessions`),
-/// whose registration route single-user servers alone serve. The feed log itself has hosted
+/// tracker persists only off the real-hosted plane, and the direct sessions'
+/// origins (`20261029000100_direct_sessions`), whose registration route
+/// single-user servers alone serve. The feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 22] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 21] = [
     "agents",
     "runtimes",
     "operations",
@@ -181,7 +183,6 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 22] = [
     "account_limit_device_rosters",
     "account_limit_device_status",
     "cache_gap_samples",
-    "session_prompt_snapshots",
     "direct_sessions",
 ];
 
@@ -377,6 +378,14 @@ pub trait TaskController: Send + Sync {
     /// [`AgentProcessOwnership::NotRunning`].
     async fn agent_process_ownership(&self, _session_id: &str) -> AgentProcessOwnership {
         AgentProcessOwnership::NotRunning
+    }
+
+    /// How many sessions this controller launched whose agent process it still
+    /// runs. The per-user daemon does not idle out while any does, because its
+    /// sessions end with it (Auto-Daemonization.md §_Activity and idle
+    /// shutdown_). Controllers that own no processes run none.
+    async fn running_session_count(&self) -> usize {
+        0
     }
 
     /// Reserve the complete dormant-resume recipe before it can allocate a
@@ -597,6 +606,22 @@ pub trait TaskController: Send + Sync {
         })
     }
 
+    /// [`Self::subscribe_pty_from_floor`] with a screen snapshot of the
+    /// session to paint an attaching terminal from
+    /// ([`crate::terminal_snapshot`]). The default keeps no terminal model,
+    /// so it offers none and the follower is sent the retained frames.
+    async fn subscribe_pty_screen(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<crate::task_socket::ScreenSubscription> {
+        Ok(crate::task_socket::ScreenSubscription {
+            snapshot: None,
+            offset: None,
+            skip: 0,
+            raw: self.subscribe_pty_from_floor(session_id).await?,
+        })
+    }
+
     /// Forward an answer given on a relayed feedback request to the server
     /// the task was handed off to (`crate::feedback_relay`).
     ///
@@ -654,6 +679,10 @@ impl TaskController for TaskExecutor {
 
     async fn agent_process_ownership(&self, session_id: &str) -> AgentProcessOwnership {
         self.agent_process_ownership(session_id).await
+    }
+
+    async fn running_session_count(&self) -> usize {
+        self.running_session_count().await
     }
 
     async fn reserve_resumed_task(
@@ -771,6 +800,13 @@ impl TaskController for TaskExecutor {
         session_id: &str,
     ) -> anyhow::Result<crate::task_socket::TerminalSubscription> {
         Ok(TaskExecutor::subscribe_pty_from_floor(self, session_id).await)
+    }
+
+    async fn subscribe_pty_screen(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<crate::task_socket::ScreenSubscription> {
+        Ok(TaskExecutor::subscribe_pty_screen(self, session_id).await)
     }
 
     async fn respond_to_relayed_feedback(
@@ -4841,7 +4877,9 @@ impl DefaultServerDependencies {
                         .iter()
                         .map(|(key, value)| (key.as_str(), value.as_str())),
                 )
-                .recordings_dir(config.recordings_dir.clone());
+                .recordings_dir(config.recordings_dir.clone())
+                // The estimate's warm / expiring boundary is the inbox's.
+                .reach_margin(config.inbox.selector.reach_margin);
             if !real_hosted {
                 builder = builder
                     .gap_samples(Arc::new(crate::cache_warmth::DatabaseGapSamples::new(
@@ -4854,14 +4892,31 @@ impl DefaultServerDependencies {
                         Some(Arc::clone(db.account_limit_changes())),
                     );
             }
+            // An account's auth mode: this server's own credential registry
+            // first, then the limit provider its account limits name, which
+            // on a hub covers the accounts a remote proxy host pushed (a
+            // remote-mode fleet session's serving account is one of those).
+            let mut auth_modes: Vec<Arc<dyn crate::cache_warmth::AccountAuthModes>> = Vec::new();
             if let Some(registry) = config.credential_registry.clone() {
-                builder = builder.auth_modes(Arc::new(
-                    crate::cache_warmth::RegistryAuthModes::new(registry),
-                ));
+                auth_modes.push(Arc::new(crate::cache_warmth::RegistryAuthModes::new(
+                    registry,
+                )));
+            }
+            if !real_hosted {
+                auth_modes.push(Arc::new(crate::cache_warmth::DatabaseAuthModes::new(
+                    Arc::clone(&db),
+                )));
+            }
+            if !auth_modes.is_empty() {
+                builder =
+                    builder.auth_modes(Arc::new(crate::cache_warmth::ChainedAuthModes(auth_modes)));
             }
             builder.build()
         };
         cache_warmth.watch_store(&session_store_trait);
+        // What each session waits on, for the inbox (Inbox Prioritization M4).
+        let inbox = crate::inbox::InboxTracker::new(config.inbox.clone());
+        inbox.watch_store(&session_store_trait);
         // Milestone AL19b: the passive agent-output collector records the
         // agents' limit messages from session output, on a device daemon
         // only (it has a device id to record them under) and never on the
@@ -4936,6 +4991,8 @@ impl DefaultServerDependencies {
             workspace_events: Default::default(),
             side_effects,
             cache_warmth,
+            inbox,
+            reconnect_window: Default::default(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
             manager_thinking_assistants: Arc::new(
@@ -5252,11 +5309,7 @@ fn build_default_task_executor(
     // with an optional `AH_PLATFORM_TOKEN` bearer. When no platform is configured
     // (OSS/local), every paid-Extra query is fail-closed `Unknown` (refused);
     // free Extras never consult it.
-    let entitlement_source: Arc<dyn ah_extras::EntitlementSource + Send + Sync> =
-        Arc::new(crate::extras_entitlement::PlatformEntitlementSource::new(
-            config.platform.billing_service_url.clone(),
-            crate::extras_entitlement::platform_token_from_env(),
-        ));
+    let entitlement_source = crate::extras_entitlement::platform_entitlement_source(config);
 
     let executor = TaskExecutor::with_agent_env_overrides(
         db,

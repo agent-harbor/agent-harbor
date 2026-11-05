@@ -286,9 +286,10 @@ pub use crate::routing::{
     RuleEvaluationError,
 };
 pub use ah_config_types::llm_policy::{
-    CredentialRoutingConfig, CredentialRoutingRule, CredentialSelectionConfig,
-    CredentialSwitchingConfig, DefaultUnmatchedPolicy, ManagerAgentConfig, ManagerLlmPolicyConfig,
-    RoutingMatchValue, RoutingRuleMatch, TriageMode, UpstreamLlmProvider, WaitOutThreshold,
+    CloakingMode, CredentialInterventionsConfig, CredentialRoutingConfig, CredentialRoutingRule,
+    CredentialSelectionConfig, CredentialSwitchingConfig, DefaultUnmatchedPolicy,
+    ManagerAgentConfig, ManagerLlmPolicyConfig, RoutingMatchValue, RoutingRuleMatch,
+    SubstitutionPolicy, TriageMode, UpstreamLlmProvider, WaitOutThreshold,
 };
 pub use ah_config_types::repo::RepoLlmPolicyConfig;
 

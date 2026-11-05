@@ -43,7 +43,7 @@ and refinement are different problems and get different loop modes.
   (bundle / review / triage / apply / lint / commit) for every mechanical step.
 - Reuse existing machinery rather than reinvent it: **named bundles**
   (`ah bundle` + the `[bundles.*]` config, see [Configuration.md](Configuration.md)),
-  `ah ask` (with `--attach-bundle`, `--incognito` isolation, and `--browser`
+  `ah ask` (with `--attach-bundle`, `--private` isolation, and `--browser`
   real-Chromium), the `ah implement --loop` runtime + loop driver, its workspace
   isolation modes, and sub-agents.
 - Bake in the scaffolding that agentic loops need (checkpoint-per-round, external
@@ -104,7 +104,7 @@ supervisor makes and verifies:
    via `ah ask --include chatgpt,gemini`, distinct personas via the
    `{{REVIEWER_PERSONA}}` slot: security / SRE / cost, and/or **local agents**
    fed the same prompt and told to use web research via `ah ask --with-agents` /
-   `--only-agents`), each in an **isolated fresh session** (browser `--incognito`
+   `--only-agents`), each in an **isolated fresh session** (browser `--private`
    temporary chat, or a fresh local-agent session), using the open-ended
    [External Design Review Prompt](#external-design-review-prompt). The
    **query modality is a knob** (see below): each review can run as a
@@ -137,7 +137,7 @@ supervisor makes and verifies:
   and told to use web research). Default is **≥2 distinct** perspectives; a
   single-reviewer run is refused for a convergence claim (correlated blind spots
   — see the insights doc). Reviews always run in an isolated session
-  (browser `--incognito` temporary chat, or a fresh agent session).
+  (browser `--private` temporary chat, or a fresh agent session).
 - **Query modality.** A review is an **ask**, and inherits the modality
   vocabulary of `ah ask` — `deep-research` (default for the deepest passes),
   `deep-think` (extended thinking), or `instant` — chosen per campaign or per
@@ -721,7 +721,7 @@ Distinguish two review kinds and do not conflate them:
   in one automated session, cross-conversation memory/history can bleed one
   subsystem's context into the next (a later pack gets reviewed "against the
   previous bundle"). Run each review in a **no-memory / temporary** conversation
-  (e.g. `ah ask --incognito`) and **verify each output is on-topic** before
+  (e.g. `ah ask --private`) and **verify each output is on-topic** before
   accepting it; reject and retry any review that references the wrong subsystem.
 
 ### On-topic reviews

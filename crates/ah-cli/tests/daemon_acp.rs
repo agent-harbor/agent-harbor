@@ -120,7 +120,7 @@ impl TestEnv {
 
     fn serve_args_with_acp(&self, idle_timeout: u64, remote_server: Option<String>) -> ServeArgs {
         ServeArgs {
-            idle_timeout,
+            idle_timeout: Some(idle_timeout),
             daemon_child: false,
             pid_file: Some(self.pid_file.clone()),
             control_sock: Some(self.control_sock.clone()),
@@ -270,7 +270,7 @@ async fn acp_thin_client_uses_unified_daemon() {
         Box::pin(async move {
             counter.fetch_add(1, Ordering::SeqCst);
             ServeArgs {
-                idle_timeout: 30,
+                idle_timeout: Some(30),
                 daemon_child: false,
                 pid_file: Some(pid_file),
                 control_sock: Some(control_sock),

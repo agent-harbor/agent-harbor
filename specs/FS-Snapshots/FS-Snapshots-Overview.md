@@ -175,7 +175,7 @@ filled a fleet host: an `ah claude --fs-snapshots disable` launch still
 installed the hook, which auto-detected ZFS and took a retained snapshot of
 the user's whole home dataset after every Bash or Edit call — 6,685 snapshots,
 2.9 TB
-([issue](../../issues/2026-10-31-a-launch-with-fs-snapshots-disable-snapshots-the-whole-home-dataset-on-every-tool-call.org)).
+([milestone HSL1](../../milestones/2026-11-02-Host-Home-Snapshot-Leak.milestones.org)).
 
 ### What a retained ZFS snapshot may capture
 
@@ -409,16 +409,18 @@ During development, different git worktrees may contain incompatible modificatio
 - Workspace ID format: `{dirname}-{hash}` (e.g., `release-management-583df8bb`)
 - Linux socket: `/run/user/{uid}/agentharborfsd/{workspace-id}/ah-fs-snapshots-daemon`
 - Linux mount: `/run/user/{uid}/agentharborfs-{workspace-id}`
-- macOS socket: `/var/run/agent-harbor/ah-fs-snapshots-daemon`
+- macOS socket: `~/Library/Caches/agent-harbor/run/{workspace-id}/ah-fs-snapshots-daemon`
 - macOS mount: `/tmp/agentharborfs-fuse-{workspace-id}`
 
 This ensures tests and CLI commands only interact with their worktree's daemon. Dev
 mode never resolves to the Linux system socket.
 
-A `release` build never inserts the workspace identifier
-([Local-State-Channels.md § Build channels](../Local-State-Channels.md#build-channels)).
-In dev mode it still skips the Linux system socket, so it uses the
-user-started daemon's socket.
+A `release` build resolves these paths as if `AH_DEV_MODE` were unset
+([Local-State-Channels.md § Build channels](../Local-State-Channels.md#build-channels)):
+no workspace identifier, and the production socket above. `AH_DEV_MODE` still
+sets the daemon's `--unrestricted` default in both channels, but only for a
+daemon serving a per-user socket: on the Linux or macOS system-wide socket it
+opens nothing, and only an explicit `--unrestricted` does.
 
 #### Tests never reach a real dataset
 
@@ -446,6 +448,28 @@ validated by `ah_domain_types::test_harness::isolated_snapshots_socket`), and
 tests that only need snapshots to exist name `--fs-snapshots git`. A test that
 clears its child's environment clears the markers too, and must pin the socket
 and dataset itself.
+
+Reads that sweep the whole host are restricted too. The `ah` daemon runs two
+**host-wide periodic ZFS passes**: the leak GC's ZFS half (a `zfs get -s local`
+and a `zfs list` over every dataset and snapshot, every
+`AH_LEAK_GC_INTERVAL_SECS`, default 10 minutes; also run opportunistically after
+a retained-snapshot allocation) and the local resource reconciler's ZFS full
+inventory (a `zfs list -t filesystem,snapshot` over the host plus two `zfs get`
+per Agent Harbor object, every `AH_FS_RECONCILE_INTERVAL_SECS`, default 5
+minutes). Under the test harness each runs only when the test turned its switch
+on **explicitly** — `AH_LEAK_GC_ENABLED=1`, `AH_FS_RECONCILE_ENABLED=1` — and
+an unset switch means off
+(`ah_domain_types::test_harness::host_wide_zfs_pass_allowed`). The reconciler's
+ledger-scoped startup passes, which ask only about the substrate names the
+ledger records, still run, so a test's own ZFS intents are still re-established
+and reconciled at startup. Outside the harness both passes keep their default
+(on). The rule exists because leaked test daemons each ran both passes for as
+long as they lived: on 2026-11-05 133 of them on one host left 601 `zfs`
+processes in uninterruptible sleep (load ~11 700) until the OOM killer took the
+user's session
+(`issues/2026-11-05-leaked-test-daemons-poll-host-zfs-and-melt-the-host.org`;
+the daemons' own lifetime is bound to their test run, see
+[Auto-Daemonization.md § Test-run binding](../Auto-Daemonization.md#test-run-binding)).
 
 #### Mount Visibility
 

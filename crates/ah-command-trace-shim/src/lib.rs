@@ -46,6 +46,9 @@ pub mod command_relay;
 /// @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod exec_veto;
+/// `close_range`/`closefrom` for the hooks when the C library has neither.
+#[cfg(target_os = "linux")]
+mod fd_range_close;
 /// Process-scoped TCP connect redirection.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod net_redirect;
