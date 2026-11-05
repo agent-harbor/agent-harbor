@@ -1309,10 +1309,14 @@ async fn dispatch_request(
     let task_id = session
         .task_id
         .ok_or_else(|| anyhow::anyhow!("the manager-harness session belongs to no task"))?;
+    // Minted for this session's launch, so it carries the session claim
+    // (`specs/Task-Orchestration-SDK.md` § "Authentication and scope", "The
+    // session claim") and a deep-research ask the harness makes is
+    // attributed to the session.
     let token = state
         .sdk_tokens
         .expiring_in(crate::executor_routing::EXECUTE_AGENT_TIMEOUT)
-        .mint_manager_token_for_tenant(&task_id, Some(tenant.org_id().as_ref()))
+        .mint_session_launch_token(&task_id, Some(tenant.org_id().as_ref()), &job.session_id)
         .map_err(|err| anyhow::anyhow!("mint the manager harness SDK token: {err}"))?;
     credential_env.insert(
         0,
