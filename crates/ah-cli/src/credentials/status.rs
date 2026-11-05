@@ -1778,6 +1778,64 @@ impl DaemonConnection {
     }
 }
 
+/// Refresh, through the running local daemon, the accounts `account_ids`
+/// (`<agent>:<name>`) before a launch chooses among them
+/// (`specs/Credentials-Management.md` § Accounts known to be at a limit,
+/// "Stale readings are refreshed first"). Everything ends by `timeout`; no
+/// daemon is started for it. Returns, per account the daemon lists, a short
+/// outcome (`refreshed`, `still running`, or why not) for the launch's
+/// account notice and log. An unreachable daemon refreshes nothing and is
+/// an empty answer: the launch then chooses on the readings it has.
+pub async fn refresh_before_selection(
+    account_ids: &[String],
+    timeout: Duration,
+) -> Vec<(String, String)> {
+    if account_ids.is_empty() {
+        return Vec::new();
+    }
+    // Everything, the connection and the listing included, ends by
+    // `deadline`; the refreshes get what is left, less a moment for their
+    // outcomes to be reported.
+    let deadline = tokio::time::Instant::now() + timeout;
+    let attempt = async {
+        let connection =
+            DaemonConnection::connect_running().await.map_err(|error| match error {
+                ConnectError::Unreachable(error) | ConnectError::Refused(error) => error,
+            })?;
+        let mut list = connection.list_local(&AccountLimitsQuery::default()).await?;
+        list.accounts.retain(|account| account_ids.contains(&account.account_id));
+        if list.accounts.is_empty() {
+            return Ok::<_, anyhow::Error>(Vec::new());
+        }
+        let left = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .saturating_sub(Duration::from_millis(250));
+        let outcomes = refresh_accounts(&connection, &list, left).await?;
+        Ok(outcomes
+            .into_iter()
+            .map(|(id, result)| {
+                let outcome = match result {
+                    RefreshResult::Ended { outcome, .. } => outcome,
+                    RefreshResult::StillRunning => "still running".to_string(),
+                    RefreshResult::Failed(error) => format!("failed: {error}"),
+                };
+                (id, outcome)
+            })
+            .collect())
+    };
+    match tokio::time::timeout_at(deadline, attempt).await {
+        Ok(Ok(outcomes)) => outcomes,
+        Ok(Err(error)) => {
+            tracing::debug!(error = %format!("{error:#}"), "no refresh before account selection");
+            Vec::new()
+        }
+        Err(_) => {
+            tracing::debug!("the refresh before account selection ran out of time");
+            Vec::new()
+        }
+    }
+}
+
 /// Refresh every account of `list` through the daemon and wait (at most
 /// `timeout`) for each one's `refresh_finished`. The event stream is opened
 /// before the first POST, so no event can be missed. Everything, the POSTs

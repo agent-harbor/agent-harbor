@@ -1,0 +1,236 @@
+#+TITLE: A launch starts on a full Claude account while others have room, and never says which accounts it considered or why
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-04
+  :observed_in: high-mem-server (reproos and dev-infra windows), gpu-server-001 (isonim-codex-web, twice, and at 19:48), nixos-ci-bare-002; =ai --ah-lite claude --resume <id>= (=ah claude --no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation host -- --resume <id>=); remote LLM proxy by default on all three hosts
+  :area: crates/ah-cli/src/agent/account_resolution.rs (implicit selection and its notice), crates/ah-cli/src/agent/start.rs (refresh before selection, recording the notice), crates/ah-cli/src/agent/session_affinity.rs, crates/ah-cli/src/credentials/status.rs, crates/llm-api-proxy/src/remote/selection.rs (the proxy host's order)
+  :related: [[file:2026-11-03-an-ah-agent-launch-hangs-blank-after-its-daemon-is-replaced.org][2026-11-03-an-ah-agent-launch-hangs-blank-after-its-daemon-is-replaced]] (the blank hang, owned there and by ah-live-upgrades); the account-limits sync quiet since midnight UTC (hub-device-keys on nixos-ci-bare-001, which also owns the stale-refresh turn)
+  :END:
+
+* Observed
+
+  Reported by the fleet manager; account names are left out (they derive
+  from email addresses).
+
+  - Earlier on 2026-11-04 (16:5x): 8 Claude accounts at 100 % weekly, with
+    resets 3h07m to 18h07m away, and 8 more "no data yet". =ah
+    account-limits= at 19:41: an account at 2 % weekly (stale, 2h39m), an
+    account at 0 % weekly and 1 % 5-hour (stale), every full account
+    "held · 21h48m", six max_20x accounts with no data.
+  - At 19:48 on gpu-server-001, =ai --ah-lite claude --resume <id>= started
+    on an account at 100 % weekly and went straight to Claude Code's limit
+    menu. The same happened earlier on nixos-ci-bare-002. A relaunch with
+    =--no-ah= landed on the same exhausted account.
+  - Nothing the launch printed named the accounts it considered, their
+    limits or resets, or why the accounts with room were not taken.
+  - hub-device-keys (nixos-ci-bare-001) found that the 8 max_20x accounts
+    with no data are *signed out*, their refresh tokens expired (one on
+    2026-10-14), and that the stale readings of at least one active account
+    do not advance although the sync runs.
+
+  The blank-screen hang first reported with this was seen at 20:05 while
+  accounts with room existed, so it is a separate bug (2026-11-03 issue,
+  owned by ah-live-upgrades).
+
+* Expected
+
+  A launch or resume never starts on an account known to be full while
+  another usable account has room or is unknown (stale or no data); a stale
+  reading is unknown, not full, and is refreshed first when it can be; a
+  signed-out account is never used. Within seconds the launch states the
+  accounts it considered, each with its state (room, full and reset, stale
+  and the age of the reading, signed out), and which it picked, and the
+  reason is on the session for =ah session show=, the hub and the monitor.
+
+* What the code did (agents f7a9be15d9)
+
+  1. *Selection never waits.* =credential_selection::select_credential_with_load=
+     removes accounts known to be at a limit (FC10) before every strategy and,
+     when none is left, returns the one whose limit lifts first
+     (=SelectionReason::AllAtLimit=) at once. Nothing in launch-time
+     selection sleeps or polls. In an =ah claude= launch the selection runs
+     in the recorded =--no-record= child, after the recorder has started, so
+     it cannot be the wait the 2026-11-03 issue places before the recorder.
+  2. *The ranking of free over full is right, locally and on the proxy.*
+     With full (held), stale and no-data accounts all launchable, no strategy
+     chooses a full one; the proxy host's =candidate_order= ranks the
+     accounts it holds as limited last, also when the unknown accounts are at
+     the per-account cap or past their recorded access-token expiry (the
+     scored policy's hard exclusions). So a launch lands on a full account
+     only when the accounts with room are not *usable* where the choice is
+     made.
+  3. *Signed-out accounts counted as usable.* The launch-readability check
+     only asked whether the credential file reads; a Claude login whose
+     refresh token expired passed, ranked as "no data", and was chosen ahead
+     of the full accounts; the launch then died preparing its credential
+     ("Claude OAuth access and refresh tokens are expired"), reproduced by the
+     integration test against the pre-fix build (* Tests).
+  4. *Silence.* The only line on the terminal was the one-line FC10 notice of
+     =AllAtLimit=, and only for a choice among several usable accounts. A
+     launch with one usable account (the full one) and the others unusable
+     here took the single-account shortcut and said nothing; the accounts it
+     skipped (no credential on the host, other devices' only, encrypted) were
+     in the log alone. Nothing was recorded on the session.
+  5. *Stale readings were used as they were.* No refresh ran before choosing.
+  6. *Remote mode.* On the three hosts, =ah claude= routes through the remote
+     LLM proxy (=remoteByDefault=), so the account is chosen on the proxy
+     host (=remote/selection.rs=, =remote/injection.rs=), over the proxy
+     host's registry and limit book. There, an account whose credential the
+     host cannot present (a signed-out login, a login it does not hold, a
+     metadata entry) is set aside and the next is tried, which ends on the
+     full ones when every account with room is such an account. Which of
+     those the room accounts were cannot be read from here (the client log
+     is on gpu-server-001); the proxy's =capture-sessions/<id>/events.jsonl=
+     =account_selected= entries name the reason.
+
+* What the specs say, and the decisions left open
+
+  - =specs/Credentials-Management.md= § Accounts known to be at a limit
+    (FC10, decision Q98), rule 1: with every permitted account at a limit
+    "the launch is not refused: the account whose limit lifts first is
+    chosen". § A limit met at start: an interactive launch is *not* moved
+    ("the agent shows the limit to the person at it and keeps running"); a
+    one-shot launch is made again on the next account. So launch-time
+    selection neither fails fast nor waits; the spec is not silent on this.
+  - The countdown =Waiting for <account> limit reset in Mm Ss= and
+    =SessionWaitingForRateLimitReset= (§ Decision Rule on Rate/Usage-Limit
+    Faults) belong to the runtime switcher of a proxied session meeting a
+    limit with a known reset, not to launch-time selection.
+  - =specs/Account-Selection-Test-Strategy.md= SC-FT-18 ("all accounts but
+    one limited ... the interactive fail-open picks it with a warning")
+    agrees with "start anyway, say so".
+  - *Open (product decision):* whether an interactive launch with every
+    usable account full should instead wait with a visible countdown, or
+    refuse with an exit code, rather than start the agent on its limit menu.
+    Not implemented; the specs prescribe starting.
+  - The spec said nothing about signed-out accounts at selection, about what
+    the notice lists, about recording it on the session, or about refreshing
+    before choosing; rules 5 to 7 now say it (below).
+
+* Resolution (selection side)
+
+  - *Signed-out accounts are unusable.* =account_resolution::launch_unreadable_reason=
+    reads the stored credential's non-secret metadata
+    (=StoredCredentialMetadata=): a refresh token past its expiry, an issued
+    token past its expiry, an expired access token with no refresh token, or
+    a last verification that found the login expired make the account
+    unusable, named "signed out: refresh token expired on <date>" (and so on).
+  - *Stale is unknown, not full.* Selection keeps ranking an account with a
+    stale reading or none as usable, ahead of every account known to be full
+    (FC10 is unchanged and now tested with the fleet's mix).
+  - *Refresh first.* Before a launch without =--account= chooses (and before
+    a continuation re-binds), the active accounts whose readings are missing
+    or older than 15 minutes (decision Q86's budget), and not held, are
+    refreshed through the running daemon's manual refresh, within 6 s in all
+    (=credentials::status::refresh_before_selection=,
+    =AgentStartArgs::refresh_stale_readings_before_selection=); the launch
+    then reloads the store. No daemon is started for it; a refresh that fails
+    or runs out of time leaves the reading unknown. Why some readings never
+    advance is hub-device-keys' turn.
+  - *The notice.* Every implicit choice among stored accounts prints, before
+    the agent starts, an account notice: =ah: claude accounts: starting on
+    '<account>' (<state>).= (or, on a full account, =every usable account is
+    at a usage limit; starting on '<account>', whose limit lifts first, in
+    3h27m (at <time>)=), then one line per usable account with its state
+    (=full: weekly 100%, resets in 3h27m, read 10m ago=, =stale, unknown:
+    weekly 2%, ..., read 2h39m ago=, =room: ...=, =unknown: no data=), then
+    one per account not usable here with why. A launch with no usable stored
+    account says so too.
+  - *Recorded.* The notice is appended to the session's durable event log as
+    a log event tagged =account_selection:= (=account_selection:
+    every_account_at_limit:= and level =warn= on a full account, =info=
+    otherwise), which =ah session show=, the hub and the monitor read.
+  - *Resume.* A continuation's re-binding
+    (=LaunchAccountAffinity::rebind_continuation=) counts only the accounts
+    this host can launch: it never falls back to a signed-out account or one
+    whose credential is not stored here, and such an account does not count
+    as free when it decides whether to leave a full account. The resume
+    prints the same notice (=account_resolution::notice_for_rebound=).
+  - *Quiet when routine.* One usable account, not at a limit, nothing passed
+    over: the notice is recorded on the session (level =info=) but not
+    printed, and nothing is refreshed (there is no choice to inform). The
+    refresh also skips accounts the host cannot launch (a signed-out login's
+    reading never comes back), and its 6 s bound covers connecting to the
+    daemon too.
+  - Specs: =specs/Credentials-Management.md= § Accounts known to be at a
+    limit, rules 5 (the notice and its record), 6 (signed out is unusable;
+    stale is unknown, not full) and 7 (refresh first).
+
+* Sessions that sit on an exhausted account (ACS-AREQ1)
+
+  =specs/3rd-Party-Agents/Credential-Switching.md= ACS-AREQ1 orders the ways
+  a running session changes account: through the agent (M1-M4), source study
+  (open-source), blessed versions, else stop and resume. For Claude Code the
+  strategy table selects M1′ in the pending turn and M2 from the next turn,
+  and the status block says what runs: M1′ *in remote mode only*; "local
+  mode, a switch without a pending request ... are deferred". So:
+
+  - A remote-mode Claude session (the three hosts) moves when its request
+    meets a limit, through the proxy's switcher (Q94 roll-over, RAR5), but
+    only to an alternate the proxy host can present and does not hold as
+    limited. With none, the agent gets one =429= naming the earliest reset
+    and the session sits. That is what happened if the accounts with room
+    were not presentable on the proxy host (see point 6 above); no move was
+    possible, rather than a move that failed.
+  - A local (capture-path) interactive Claude session has no runtime switch
+    at all: the credential-switching shim's local mode is deferred, and
+    § A limit met at start leaves an interactive launch where it is.
+  - Rule 4 (stop and resume through the Live-Upgrades checkpoint and resume
+    path) is not implemented for any agent (ACS-M3 lists it among the gaps);
+    nothing triggers a stop-and-resume on a limit, and Claude Code's row
+    names M1′/M2, not rule 4. Moving a sitting session therefore needs
+    either the local mode of the shim or a limit-triggered rule-4 path that
+    waits for a =checkpoint= (=specs/Live-Upgrades.md= § Stop and resume)
+    and restarts the agent on a free account. Neither is a small,
+    unambiguous change; recorded here as a follow-up.
+
+* Tests
+
+  - =crates/ah-cli/tests/launch_with_every_account_at_its_limit.rs= (private
+    tmux, isolated HOME/AH_HOME/XDG_*/AH_SOCKET_DIR/AH_LOG_FILE, stand-in
+    =claude=, a daemon database seeded with the fleet's mix):
+    =a_resume_never_starts_on_a_full_or_signed_out_account_and_says_what_it_considered=
+    and =a_launch_with_every_usable_account_full_says_so_within_seconds=.
+  - =account_resolution= unit tests over the same mix:
+    =test_the_fleet_mix_never_starts_on_a_full_or_signed_out_account=,
+    =test_a_launch_on_a_full_account_names_every_account_and_why=,
+    =test_a_single_account_with_room_is_a_routine_notice=, and the refresh
+    candidate rule =test_stale_for_selection=.
+  - =session_affinity= unit test
+    =test_a_continuation_never_falls_back_to_a_signed_out_or_absent_account=.
+  - =llm-api-proxy= =remote::selection= unit test
+    =a_full_account_never_ranks_ahead_of_a_stale_or_unobserved_one=.
+
+  Run with:
+
+  #+begin_src sh
+  just test-rust-package-focused ah-cli -E 'binary(launch_with_every_account_at_its_limit) | test(/account_resolution|session_affinity|credentials::status|fleet_mix|names_every_account|stale_for_selection/)'
+  just test-rust-package-focused llm-api-proxy -E 'test(/remote::selection::/)'
+  #+end_src
+
+  Before the fix (=ah= built at f7a9be15d9, run against the same test
+  binary), both integration tests fail, and the way they fail is a finding of
+  its own: the launch *chose the signed-out account* (it ranked as "no data",
+  and it was the most recently used of the free ones) and then died before
+  the agent started, printing only
+
+  #+begin_example
+  Error: Credential copy failed: Selected Claude OAuth credential could not be prepared: Claude OAuth access and refresh tokens are expired. Re-authenticate Claude and re-import the credential, or select another Agent Harbor account, then retry.
+  #+end_example
+
+  with no account notice. With the fix both pass (the stale 2 % account is
+  chosen in the mix, =full-soon= when only full accounts are usable, within
+  about 6 s, the notice on the pane and in =ah session show=).
+
+* What is left open
+
+  - The product decision above (wait or refuse instead of starting on a full
+    account).
+  - Remote mode: the device prints nothing about the proxy host's choice, and
+    the proxy host's set-aside accounts are named only in its events log. The
+    same notice for a remote launch needs the proxy to return what it tried.
+  - Moving a session that sits on an exhausted account (ACS-AREQ1 rule 4 or
+    the shim's local mode), above.
+  - Stale readings that do not advance, and the quiet sync: hub-device-keys.

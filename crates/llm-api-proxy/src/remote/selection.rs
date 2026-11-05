@@ -778,6 +778,47 @@ mod tests {
         );
     }
 
+    /// The fleet's mix of 2026-11-04 (issue
+    /// `2026-11-04-a-launch-with-every-account-at-its-limit-hangs-blank-and-never-says-why`)
+    /// on the proxy host: two accounts the limit book or the custodian's view
+    /// holds as limited (full), an account at 2 % of its week read hours ago
+    /// (stale: unknown) and one with no data. A capture session never ranks a
+    /// full account ahead of an unknown one: not when the unknown accounts
+    /// are at the per-account cap, not when their access token's recorded
+    /// expiry has passed (both hard exclusions of the scored policy), and not
+    /// when the full accounts are the less loaded.
+    #[test]
+    fn a_full_account_never_ranks_ahead_of_a_stale_or_unobserved_one() {
+        let mut fixture = Fixture::new(&["full-soon", "full-late", "stale-2pct", "no-data"], 2);
+        fixture.limited.extend(["full-soon".to_string(), "full-late".to_string()]);
+        let first_two = |fixture: &Fixture| {
+            let order = candidate_order(&fixture.inputs(None, None)).expect("order");
+            let mut first: Vec<String> = order.iter().take(2).map(|(n, _)| n.clone()).collect();
+            first.sort();
+            (first, order)
+        };
+        let unknown = vec!["no-data".to_string(), "stale-2pct".to_string()];
+
+        let (first, order) = first_two(&fixture);
+        assert_eq!(first, unknown, "{order:?}");
+
+        // The unknown accounts at the cap, the full ones idle.
+        fixture.live.insert("stale-2pct".into(), 3);
+        fixture.live.insert("no-data".into(), 2);
+        let (first, order) = first_two(&fixture);
+        assert_eq!(first, unknown, "at the cap: {order:?}");
+
+        // Their recorded access-token expiry passed (unused for hours).
+        fixture.live.clear();
+        for account in &mut fixture.accounts {
+            if !account.name.starts_with("full-") {
+                account.telemetry.expires_at = Some(now() - chrono::Duration::hours(1));
+            }
+        }
+        let (first, order) = first_two(&fixture);
+        assert_eq!(first, unknown, "past the recorded expiry: {order:?}");
+    }
+
     #[test]
     fn the_policy_filters_before_everything_and_ranks_preferred_first() {
         let fixture = Fixture::new(&["a", "b", "c"], 2);

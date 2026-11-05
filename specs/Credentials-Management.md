@@ -1497,8 +1497,7 @@ direct launchers, the host-home launch of the dotfiles `ai --ah-lite`) and the r
    policy applies the same rule inside `select_assignments` (`ah_credentials::selection`), so
    `ah review`, session forks, the resume fallback and the remote proxy's ranking follow it too.
    When **every** permitted account is at a limit, the launch is not refused: the account whose
-   limit lifts first is chosen (`SelectionReason::AllAtLimit`), and a line on stderr says so and
-   names when its limit lifts.
+   limit lifts first is chosen (`SelectionReason::AllAtLimit`), and the launch says so (rule 5).
 2. **A pin is a preference, not an override.** A configured default
    (`[credentials] default-accounts`), a task's account hint, and a continuation's session affinity
    (its persisted `associated_account`, re-bound by
@@ -1514,6 +1513,60 @@ direct launchers, the host-home launch of the dotfiles `ai --ah-lite`) and the r
 4. **The local proxy's alternates** (`--llm-api-proxy-url` sessions, the automated switcher of
    `RAR5`) are ordered with every free account before those at a limit, so the switcher, which
    takes alternates in order, tries free accounts first.
+5. **A launch says which account it chose and why, at once** (issue
+   `2026-11-04-a-launch-with-every-account-at-its-limit-hangs-blank-and-never-says-why`). Every
+   implicit choice among stored accounts (no `--account`, no prompt), and every continuation that
+   re-binds its persisted account (or a permitted fallback), prints on stderr, before the agent
+   starts (a recorded launch's terminal shows it), an **account notice**, one line per entry,
+   each prefixed `ah: <agent> accounts:`. Its first line names the account it starts on and that
+   account's state; on an account known to be at a limit it says that every usable account is at
+   a usage limit, and in how long and when the chosen one's limit lifts. Then one line per usable
+   account considered, with its state: `room` (a reading within the freshness budget of decision
+   Q86, 15 minutes), `full` (known to be at a limit), `stale, unknown` (an older reading) or
+   `unknown: no data`, each with its windows' shares (`weekly 2%`, `5h 1%`), resets and the age of
+   the reading (`read 2h39m ago`). Then one line per registry account of the agent the launch
+   could not use, with why (`signed out: refresh token expired on <date>`, `no credential is
+stored on this host`, `its credential is on other devices only`, `it is encrypted, and a launch
+has no passphrase`, its status, the repository LLM policy) and that account's windows when
+   known. A launch with no usable stored account says so and that the agent keeps its own login.
+   A **routine** choice — one usable account, not at a limit, no account passed over and no
+   refresh made — has nothing to explain and is not printed, so the ordinary single-account launch
+   stays quiet. Every notice, routine or not, is appended to the session's durable event log as a
+   log event whose message begins `account_selection:` (`account_selection:
+every_account_at_limit:` and level `warn` when the launch starts on an account at its limit,
+   level `info` otherwise), which `ah session show`, the hub and the monitor read. A launch never
+   waits for a limit to lift: an interactive agent shows the limit itself, and a one-shot launch
+   moves ([§ A limit met at start](#a-limit-met-at-start)). Whether an interactive launch with
+   every usable account full should wait with a countdown or refuse instead is an open product
+   decision; until it is made, it starts. An explicit `--account` prints no notice: the person
+   chose. Implementation: `account_resolution::AccountNotice`,
+   `account_resolution::notice_for_rebound`, `LaunchAccountAffinity::record_account_notice`.
+6. **A signed-out account is not usable; a stale one is unknown, not full.** An account whose
+   stored login is signed out — its refresh token, or its issued token, past its expiry; an
+   expired access token with no refresh token; or a last verification that found the login
+   expired — is never chosen implicitly, never re-bound by a continuation, and does not count as
+   free when a continuation decides whether to leave an account at its limit; the notice names
+   it. The same holds for every account this host cannot launch (no credential stored here, held
+   by the remote proxy, encrypted). A stale reading (or none) makes an account unknown: it stays
+   usable and ranks ahead of every account known to be at a limit (rule 1); it is never taken
+   for full.
+7. **Stale readings are refreshed first.** Before a launch without `--account` chooses among two
+   or more accounts this host can launch (and before a continuation re-binds), the readings of
+   those accounts that are missing or older than the freshness budget of decision Q86 (15
+   minutes) are refreshed through the running local daemon's manual refresh (the path
+   `ah credentials status --refresh` takes), within 6 s in total, connecting to the daemon
+   included; the launch then chooses on the reloaded store, and the first line of its notice says
+   how many of those readings came back (`refreshed 1 of 3 stale or missing readings before
+choosing (within 6s); the others count as unknown, not full`). An account known to be at a
+   limit is not refreshed (a held limit does not age), nor is one the host cannot launch (a
+   signed-out login's reading never comes back). With a single launchable account there is no
+   choice and nothing is refreshed. No daemon is started for it, and a refresh that fails or runs
+   out of time is not a launch failure: the launch chooses on the readings it has, and the notice
+   of rule 5 shows their age. Implementation: `account_resolution::stale_for_selection`,
+   `credentials::status::refresh_before_selection`,
+   `AgentStartArgs::refresh_stale_readings_before_selection`. Remote-mode launches choose on the
+   proxy host and are not refreshed here, nor are host-home launches that keep the agent's own
+   login.
 
 The window component is consistent with this: a spent weekly quota is the floor of
 `weekly_pressure` (`log2` of zero clamped to −2), never the neutral 0 of "no telemetry".
