@@ -20,13 +20,19 @@ accepted output".
   compaction, plan mode, todos, errors and cost have no native reference at all.
 - Accepted goldens that lose information are bugs. They are listed below.
 
-**Open verification item (WebUI "F0").** The server contract serializes
-`thought`/`tool_use`/`tool_result`/`error` (serde, no renaming), while the
-timeline's guards accept only `thinking`/`tool_execution`, and every fixture
-uses the latter. Real session-file events also reach the stream as `log`
-events with `[session-file:thinking]`-style prefixes, which may be what the UI
-actually renders. Unverified until one live stream is inspected; the
-`webui-qa` session is asked to do that.
+**WebUI "F0" — live finding (2026-11-05, `webui-qa`).** A read-only capture of
+the first 50 sessions' event streams on one hub (3599 payloads, including
+interactive Claude `ah-lite` sessions) contains no `thought`, `tool_use`,
+`tool_result`, `thinking` or `tool_execution` events, and no
+`[session-file:thinking]` log prefixes. The streams carry lifecycle,
+anti-halting, inbox, `agent_question`, `orchestration`, `status` and `error`
+events only. For those sessions the WebUI cannot render thought or tool cards
+at all, so the event-name mismatch (`thought`/`tool_use` vs
+`thinking`/`tool_execution`) is secondary: the content never reaches the
+hub, or is not ingested. Scope: one hub, 50 sessions; other launchers and
+sessions with a recorder-fed stream are unchecked. This makes content
+delivery the first WebUI fidelity defect (milestone AF-M8, now ahead of the
+card work for hub-hosted sessions).
 
 ---
 
