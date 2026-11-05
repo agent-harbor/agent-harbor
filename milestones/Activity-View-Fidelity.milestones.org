@@ -130,7 +130,9 @@
    :complexity: medium
    :END:
 *** Deliverables
-    - Resolve the open audit item F0 (wire =thought=/=tool_use=/=tool_result= vs the timeline's =thinking=/=tool_execution=): one live-stream capture by =webui-qa=, then a contract test feeding real server-serialized events to the timeline.
+    - Live finding (=webui-qa=, 2026-11-05): 50 hub sessions emitted no thought or tool content events at all. First find why session-file content is not forwarded to or ingested by the hub for direct =ah-lite= sessions (owner and fix location to be determined; fix it where it lives), and cover every launcher.
+    - Then resolve the vocabulary question (wire =thought=/=tool_use=/=tool_result= vs the timeline's =thinking=/=tool_execution=) with a contract test feeding real server-serialized events to the timeline.
     - Electron integration check of the same scenarios.
 *** Verification
+    - =hub_stream_carries_thought_and_tool_content= (a real session through the daemon; asserts content event types appear on =GET /sessions/{id}/events=).
     - =timeline_renders_server_serialized_events= (fixtures produced by the Rust serializer, not hand-written), Playwright =activity-fidelity.spec.ts=.
