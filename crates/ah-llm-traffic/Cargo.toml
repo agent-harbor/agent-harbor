@@ -20,3 +20,9 @@ ah-rest-api-contract = { workspace = true }
 chrono = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+# The OpenAPI schemas of the wire model, which the REST server documents
+# (`/api/v1/openapi.json`); off for the CLI and the terminal UI.
+utoipa = { version = "5", optional = true }
+
+[features]
+utoipa = ["dep:utoipa"]

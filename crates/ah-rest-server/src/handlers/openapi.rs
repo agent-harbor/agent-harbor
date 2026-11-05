@@ -129,6 +129,10 @@ use utoipa::OpenApi;
         crate::handlers::login_mailboxes::close_pending_login,
         crate::handlers::login_mailboxes::list_login_mailbox_arrivals,
         crate::handlers::login_mailboxes::activate_login_mailbox,
+        crate::handlers::session_llm_traffic::get_llm_traffic,
+        crate::handlers::session_llm_traffic::get_llm_traffic_exchange,
+        crate::handlers::session_llm_traffic::stream_llm_traffic,
+        crate::handlers::session_llm_traffic::export_llm_traffic,
     ),
     components(
         schemas(
@@ -299,6 +303,7 @@ use utoipa::OpenApi;
     ),
     tags(
         (name = "health", description = "Health check and status endpoints (no authentication required)"),
+        (name = "llm-traffic", description = "A session's captured LLM traffic: the exchanges, their detail, a live stream and exports (specs/LLM-Traffic-Visualizer.md)"),
         (name = "tasks", description = "Task management endpoints"),
         (name = "extras", description = "Extras management endpoints (list/info/add/remove/install/publish)"),
         (name = "sessions", description = "Session management endpoints"),

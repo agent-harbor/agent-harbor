@@ -19,15 +19,13 @@
 //! detector existed still holds. The proxy and the recorder redacted it
 //! already; this is the serve-time pass of the spec's § "Redaction".
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use ah_credentials::traffic_redaction::{
     TrafficRedactor, is_sensitive_header_name, redaction_marker,
 };
-use ah_rest_api_contract::{
-    LLM_TRAFFIC_PART_REQUEST, LLM_TRAFFIC_PART_RESPONSE, LlmTrafficHead, SessionEvent,
-    SessionLlmRequestEvent,
-};
+use ah_rest_api_contract::llm_traffic_chunks::{LlmTrafficExchangeChunks, LlmTrafficPartChunks};
+use ah_rest_api_contract::{SessionEvent, SessionLlmRequestEvent};
 
 use crate::filter::TrafficFilter;
 use crate::model::{
@@ -39,24 +37,6 @@ use crate::threads::{self, ThreadInput, ThreadKey};
 
 /// Longest preview, in characters.
 pub const PREVIEW_CHARS: usize = 200;
-
-/// The chunks of one part, as they arrive.
-#[derive(Debug, Clone, Default)]
-struct RawPart {
-    head: Option<LlmTrafficHead>,
-    chunk_count: u32,
-    chunks: BTreeMap<u32, String>,
-}
-
-impl RawPart {
-    fn missing_chunks(&self) -> Vec<u32> {
-        (0..self.chunk_count).filter(|index| !self.chunks.contains_key(index)).collect()
-    }
-
-    fn body(&self) -> String {
-        self.chunks.values().map(String::as_str).collect()
-    }
-}
 
 /// What is derived from an exchange's raw parts, recomputed when they change.
 #[derive(Debug, Clone, Default)]
@@ -72,8 +52,9 @@ struct Entry {
     cursor: u64,
     first_ts: u64,
     last_ts: u64,
-    request: Option<RawPart>,
-    response: Option<RawPart>,
+    /// The exchange's chunks, joined by the shared reassembly
+    /// ([`ah_rest_api_contract::llm_traffic_chunks`]).
+    chunks: LlmTrafficExchangeChunks,
     llm: Option<SessionLlmRequestEvent>,
     derived: Option<Derived>,
 }
@@ -189,19 +170,9 @@ impl TrafficView {
                 self.captured = true;
                 let id = utf8(&chunk.exchange_id);
                 let index = self.entry_for(&id, cursor, chunk.timestamp);
-                let entry = &mut self.entries[index];
-                let part = match utf8(&chunk.part).as_str() {
-                    LLM_TRAFFIC_PART_REQUEST => entry.request.get_or_insert_with(RawPart::default),
-                    LLM_TRAFFIC_PART_RESPONSE => {
-                        entry.response.get_or_insert_with(RawPart::default)
-                    }
-                    _ => return None,
-                };
-                part.chunk_count = part.chunk_count.max(chunk.chunk_count);
-                if chunk.chunk_index == 0 && !chunk.head.is_empty() {
-                    part.head = serde_json::from_slice(&chunk.head).ok();
+                if !self.entries[index].chunks.push(chunk) {
+                    return None;
                 }
-                part.chunks.insert(chunk.chunk_index, utf8(&chunk.body));
                 Some(index)
             }
             SessionEvent::LlmRequest(request) => {
@@ -410,8 +381,12 @@ fn redact_path(redactor: &TrafficRedactor, path: &str, redactions: &mut u32) -> 
 
 /// Redact one stored part: its headers (a credential-bearing name loses its
 /// whole value, whatever the stored value looks like) and its body.
-fn part_view(redactor: &TrafficRedactor, part: &RawPart, redactions: &mut u32) -> PartView {
-    let head = part.head.clone().unwrap_or_default();
+fn part_view(
+    redactor: &TrafficRedactor,
+    part: &LlmTrafficPartChunks,
+    redactions: &mut u32,
+) -> PartView {
+    let head = part.head().cloned().unwrap_or_default();
     let headers = head
         .headers
         .iter()
@@ -460,14 +435,14 @@ fn launch_texts(input: &str) -> Vec<String> {
 
 fn derive(redactor: &TrafficRedactor, entry: &Entry) -> Derived {
     let mut redactions = 0_u32;
-    let request_head = entry.request.as_ref().and_then(|part| part.head.clone());
-    let response_head = entry.response.as_ref().and_then(|part| part.head.clone());
+    let request_head = entry.chunks.request().and_then(|part| part.head().cloned());
+    let response_head = entry.chunks.response().and_then(|part| part.head().cloned());
     let any_head = request_head.as_ref().or(response_head.as_ref());
     let upstream_redactions = request_head.as_ref().map_or(0, |head| head.redactions)
         + response_head.as_ref().map_or(0, |head| head.redactions);
 
-    let request = entry.request.as_ref().map(|part| part_view(redactor, part, &mut redactions));
-    let response = entry.response.as_ref().map(|part| part_view(redactor, part, &mut redactions));
+    let request = entry.chunks.request().map(|part| part_view(redactor, part, &mut redactions));
+    let response = entry.chunks.response().map(|part| part_view(redactor, part, &mut redactions));
 
     // The request target can carry a credential in its query string (a
     // Gemini `?key=`), so it is redacted like a header value.
@@ -511,14 +486,14 @@ fn derive(redactor: &TrafficRedactor, entry: &Entry) -> Derived {
     {
         ExchangeState::Error
     } else if response.as_ref().is_some_and(|part| part.incomplete)
-        || (entry.request.is_some() && entry.response.is_none())
+        || (entry.chunks.request().is_some() && entry.chunks.response().is_none())
     {
         ExchangeState::Incomplete
     } else {
         ExchangeState::Complete
     };
 
-    let bodies = if entry.request.is_none() && entry.response.is_none() {
+    let bodies = if entry.chunks.request().is_none() && entry.chunks.response().is_none() {
         BodiesState::Absent
     } else if request.as_ref().is_some_and(|part| part.body_omitted)
         || response.as_ref().is_some_and(|part| part.body_omitted)
@@ -546,7 +521,7 @@ fn derive(redactor: &TrafficRedactor, entry: &Entry) -> Derived {
         ),
         None => {
             let started = timestamp_ms(entry.first_ts);
-            let ended = (entry.response.is_some() || entry.request.is_some())
+            let ended = (entry.chunks.response().is_some() || entry.chunks.request().is_some())
                 .then(|| timestamp_ms(entry.last_ts));
             (Some(started), None, ended, TimingPrecision::S)
         }

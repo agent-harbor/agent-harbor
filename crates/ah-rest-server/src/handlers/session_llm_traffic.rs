@@ -61,13 +61,23 @@ fn shared_scope_refusal(scope: &HashMap<String, String>) -> Option<Response> {
     shared.then(|| {
         (
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!({
-                "code": OWNER_ONLY_CODE,
-                "detail": "a session's LLM traffic is shown only to its owner, never under a share",
-            })),
+            Json(LlmTrafficOwnerOnly {
+                code: OWNER_ONLY_CODE.to_string(),
+                detail: "a session's LLM traffic is shown only to its owner, never under a share"
+                    .to_string(),
+            }),
         )
             .into_response()
     })
+}
+
+/// The `403` body of a traffic route under a shared-viewer scope.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct LlmTrafficOwnerOnly {
+    /// Always `llm_traffic_owner_only`.
+    pub code: String,
+    /// One sentence saying why.
+    pub detail: String,
 }
 
 /// Authorize the caller for `session_id` and load its traffic view.
@@ -99,6 +109,18 @@ fn links(state: &AppState, session_id: &str) -> TrafficLinks {
 }
 
 /// `GET /api/v1/sessions/{id}/llm-traffic`
+#[utoipa::path(
+    get,
+    path = "/api/v1/sessions/{id}/llm-traffic",
+    params(("id" = String, Path, description = "The session"), TrafficFilter),
+    responses(
+        (status = 200, description = "The exchanges that pass the filter, in time order, and every thread", body = ah_llm_traffic::TrafficList),
+        (status = 400, description = "A malformed filter (for example `inference=yes`)"),
+        (status = 403, description = "A shared-viewer scope (`view=shared`, `st=`)", body = LlmTrafficOwnerOnly),
+        (status = 404, description = "No such session for the caller")
+    ),
+    tag = "llm-traffic"
+)]
 pub async fn get_llm_traffic(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
@@ -115,6 +137,20 @@ pub async fn get_llm_traffic(
 }
 
 /// `GET /api/v1/sessions/{id}/llm-traffic/exchanges/{exchangeId}`
+#[utoipa::path(
+    get,
+    path = "/api/v1/sessions/{id}/llm-traffic/exchanges/{exchangeId}",
+    params(
+        ("id" = String, Path, description = "The session"),
+        ("exchangeId" = String, Path, description = "The exchange (`exchangeId`, or `llm-<hash>` for a metadata-only call)")
+    ),
+    responses(
+        (status = 200, description = "The exchange's headers, redacted bodies and parsed conversation", body = ah_llm_traffic::ExchangeDetail),
+        (status = 403, description = "A shared-viewer scope", body = LlmTrafficOwnerOnly),
+        (status = 404, description = "No such session, or no such exchange in it")
+    ),
+    tag = "llm-traffic"
+)]
 pub async fn get_llm_traffic_exchange(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
@@ -134,6 +170,25 @@ pub async fn get_llm_traffic_exchange(
 }
 
 /// `GET /api/v1/sessions/{id}/llm-traffic/export?format=har|jsonl`
+#[utoipa::path(
+    get,
+    path = "/api/v1/sessions/{id}/llm-traffic/export",
+    params(
+        ("id" = String, Path, description = "The session"),
+        ("format" = Option<String>, Query, description = "`har` (HAR 1.2, the default) or `jsonl` (claude-trace's request/response pairs)"),
+        TrafficFilter
+    ),
+    responses(
+        (status = 200, description = "A download of the exchanges that pass the filter, bodies redacted", content(
+            (String = "application/json"),
+            (String = "application/x-ndjson")
+        )),
+        (status = 400, description = "An unknown format, or a malformed filter"),
+        (status = 403, description = "A shared-viewer scope", body = LlmTrafficOwnerOnly),
+        (status = 404, description = "No such session for the caller")
+    ),
+    tag = "llm-traffic"
+)]
 pub async fn export_llm_traffic(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
@@ -230,6 +285,19 @@ fn recording_tail(
 }
 
 /// `GET /api/v1/sessions/{id}/llm-traffic/stream`
+#[utoipa::path(
+    get,
+    path = "/api/v1/sessions/{id}/llm-traffic/stream",
+    params(("id" = String, Path, description = "The session")),
+    responses(
+        (status = 200, description = "Server-sent events: one `snapshot` (a TrafficList with no filter), then `exchange` (an ExchangeSummary upsert), `threads` (the TrafficThread list), `cap_reached` (a CapNotice) and, once the session has ended, `end`", content(
+            (String = "text/event-stream")
+        )),
+        (status = 403, description = "A shared-viewer scope", body = LlmTrafficOwnerOnly),
+        (status = 404, description = "No such session for the caller")
+    ),
+    tag = "llm-traffic"
+)]
 pub async fn stream_llm_traffic(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,

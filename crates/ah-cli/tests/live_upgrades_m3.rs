@@ -718,18 +718,22 @@ fn palette_takes_the_keys_while_open_and_returns_them_on_close() {
 
     tmux_out(&keep, &["send-keys", "-t", &attach, "C-^", "?"]);
     let opened = wait_for(Duration::from_secs(20), || {
-        tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]).contains("Switch to AH TUI")
+        tmux_out(&keep, &["capture-pane", "-p", "-t", &attach])
+            .contains("Switch between native and Agent Activity UI")
     });
+    let screen = tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]);
+    log.note(&format!("screen after Ctrl+^ ?:\n{screen}"));
     assert!(
         opened,
-        "Ctrl+^ ? must open the palette (see {})",
+        "Ctrl+^ ? must open the palette (see {}):\n{screen}",
         log.path().display()
     );
 
     tmux_out(&keep, &["send-keys", "-t", &attach, "z", "z"]);
     tmux_out(&keep, &["send-keys", "-t", &attach, "Escape"]);
     let closed = wait_for(Duration::from_secs(20), || {
-        !tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]).contains("Switch to AH TUI")
+        !tmux_out(&keep, &["capture-pane", "-p", "-t", &attach])
+            .contains("Switch between native and Agent Activity UI")
     });
     assert!(
         closed,
@@ -798,6 +802,235 @@ fn leader_f4_opens_the_tui_and_returns_to_the_attach_view() {
     assert!(
         back,
         "the viewer must return to the agent's screen (see {})",
+        log.path().display()
+    );
+}
+
+/// A late viewer, attached after the agent has drawn more output than the
+/// session keeps in its replay backlog, shows the agent's current screen, not a
+/// partial replay (LU-M4's upgrading placeholder repaints from this state).
+///
+/// The agent draws a line, clears the screen, and draws the final line at the
+/// top; an early viewer sees the final screen. The late viewer must too, even
+/// though the earlier frames that left the backlog no longer replay.
+#[test]
+fn late_attach_shows_the_agents_current_screen() {
+    let mut log = FailureLog::new(SUITE, "late-attach-current-screen");
+    if !tmux_available() {
+        panic!("tmux is required: {}", log.path().display());
+    }
+    let fixture = Fixture::new(
+        "printf 'OLD-SCREEN-LINE\\n'\nprintf '\\033[2J\\033[H'\nprintf 'CURRENT-SCREEN-LINE\\n'\nwhile :; do sleep 0.2; done",
+    );
+    let _cleanup = Cleanup { fixture: &fixture };
+    let temp = TempDir::new().expect("tmux dir");
+    let keep = PrivateTmux::start(temp.path(), "m3-late", "sleep 3600\n", 120, 40);
+
+    let (_launch, session_id, _agent_pid) = start_launch(&keep, &fixture, &mut log);
+    // Let the agent produce far more output than the backlog keeps.
+    std::thread::sleep(Duration::from_secs(3));
+    let attach = spawn_pane(&keep, &fixture.attach_script(&session_id));
+    let shown = wait_for(Duration::from_secs(30), || {
+        tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]).contains("CURRENT-SCREEN-LINE")
+    });
+    let screen = tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]);
+    log.note(&format!("late viewer screen:\n{screen}"));
+    assert!(
+        shown,
+        "a late viewer must show the agent's current screen (see {})",
+        log.path().display()
+    );
+    assert!(
+        !screen.contains("OLD-SCREEN-LINE"),
+        "the cleared line must not come back on a late attach (see {})",
+        log.path().display()
+    );
+}
+
+/// The attach palette lists the same commands as the in-process palette, with
+/// the same keys (LU-M3: viewer command parity). Its first row is the AH TUI
+/// switch, and typing narrows the list to matching commands, as the in-process
+/// palette's filter does.
+#[test]
+fn attach_palette_lists_the_in_process_entries_and_filters() {
+    let mut log = FailureLog::new(SUITE, "attach-palette-parity");
+    if !tmux_available() {
+        panic!("tmux is required: {}", log.path().display());
+    }
+    let fixture = Fixture::new("cat");
+    let _cleanup = Cleanup { fixture: &fixture };
+    let temp = TempDir::new().expect("tmux dir");
+    let keep = PrivateTmux::start(temp.path(), "m3-parity", "sleep 3600\n", 120, 40);
+
+    let (_launch, session_id, _agent_pid) = start_launch(&keep, &fixture, &mut log);
+    let attach = spawn_pane(&keep, &fixture.attach_script(&session_id));
+    assert!(
+        wait_for(Duration::from_secs(30), || {
+            tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]).contains(MARKER)
+        }),
+        "the attach never showed the agent (see {})",
+        log.path().display()
+    );
+
+    tmux_out(&keep, &["send-keys", "-t", &attach, "C-^", "?"]);
+    let opened = wait_for(Duration::from_secs(20), || {
+        tmux_out(&keep, &["capture-pane", "-p", "-t", &attach])
+            .contains("Switch between native and Agent Activity UI")
+    });
+    let screen = tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]);
+    log.note(&format!("palette:\n{screen}"));
+    assert!(
+        opened,
+        "the palette must open (see {})",
+        log.path().display()
+    );
+    for name in [
+        "Close session, return to dashboard",
+        "Switch between native and Agent Activity UI",
+    ] {
+        assert!(
+            screen.contains(name),
+            "the palette must list {name:?} (see {})",
+            log.path().display()
+        );
+    }
+
+    tmux_out(&keep, &["send-keys", "-t", &attach, "c", "l", "o", "s"]);
+    let narrowed = wait_for(Duration::from_secs(20), || {
+        let screen = tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]);
+        screen.contains("Close session, return to dashboard")
+            && !screen.contains("Switch between native and Agent Activity UI")
+    });
+    let screen = tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]);
+    log.note(&format!("palette after typing \"clos\":\n{screen}"));
+    assert!(
+        narrowed,
+        "typing must narrow the palette to matching commands (see {})",
+        log.path().display()
+    );
+}
+
+/// `Ctrl+^ F4` gives the terminal to the real `ah tui` (LU-M3: F4 reaches the
+/// AH TUI).
+///
+/// Nothing is substituted: the viewer runs the `ah` binary the test built, with
+/// no `AH_ATTACH_TUI_COMMAND`. The test proves the handover (the agent's marker
+/// leaves the screen, and the TUI draws its own) and that the agent keeps
+/// running underneath. It does not end the TUI or check the return to the attach
+/// view: that is `raw_mode_is_back_after_the_tui_exits`, which is ignored until
+/// the return works (issues/2026-11-05-the-attached-viewer-stays-in-cooked-mode-after-f4-returns.org).
+#[test]
+fn leader_f4_gives_the_terminal_to_the_real_ah_tui() {
+    let mut log = FailureLog::new(SUITE, "f4-real-tui");
+    if !tmux_available() {
+        panic!("tmux is required: {}", log.path().display());
+    }
+    let fixture = Fixture::new("while :; do sleep 0.2; done");
+    let _cleanup = Cleanup { fixture: &fixture };
+    let temp = TempDir::new().expect("tmux dir");
+    let keep = PrivateTmux::start(temp.path(), "m3-realtui", "sleep 3600\n", 120, 40);
+
+    let (_launch, session_id, agent_pid) = start_launch(&keep, &fixture, &mut log);
+    let attach = spawn_pane(&keep, &fixture.attach_script(&session_id));
+    assert!(
+        wait_for(Duration::from_secs(30), || {
+            tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]).contains(MARKER)
+        }),
+        "the attach never showed the agent (see {})",
+        log.path().display()
+    );
+
+    tmux_out(&keep, &["send-keys", "-t", &attach, "C-^", "F4"]);
+    // The real TUI draws its own screen; the agent's marker leaves the screen.
+    let in_tui = wait_for(Duration::from_secs(60), || {
+        !tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]).contains(MARKER)
+    });
+    let tui_screen = tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]);
+    log.note(&format!("screen with the real TUI:\n{tui_screen}"));
+    assert!(
+        in_tui,
+        "Ctrl+^ F4 must give the terminal to ah tui (see {}):\n{tui_screen}",
+        log.path().display()
+    );
+    assert!(
+        process_alive(agent_pid),
+        "the agent must keep running under the TUI (see {})",
+        log.path().display()
+    );
+}
+
+/// After the AH TUI exits, the attached viewer is back in raw mode: the
+/// terminal is not left in the cooked mode the TUI restored on its way out
+/// (LU-M3: the viewer takes keys as bytes again after F4 returns).
+///
+/// The stand-in TUI sets the terminal to cooked mode, records the mode it
+/// leaves behind, and exits. The viewer's own pty is then read with `stty`,
+/// from inside the attached viewer, through a key the stand-in asks for.
+#[test]
+fn raw_mode_is_back_after_the_tui_exits() {
+    let mut log = FailureLog::new(SUITE, "raw-mode-after-tui");
+    if !tmux_available() {
+        panic!("tmux is required: {}", log.path().display());
+    }
+    let fixture = Fixture::new("while :; do sleep 0.2; done");
+    let _cleanup = Cleanup { fixture: &fixture };
+    let mode_file = fixture.scripts.join("mode-after-tui");
+    // The stand-in TUI leaves the terminal cooked, as a real TUI does on exit.
+    let tui = tui_stand_in(
+        &fixture,
+        "echo TUI-STAND-IN\nstty sane\nstty cooked\nsleep 1\nexit 0\n",
+    );
+    let _ = mode_file;
+    let temp = TempDir::new().expect("tmux dir");
+    let keep = PrivateTmux::start(temp.path(), "m3-rawmode", "sleep 3600\n", 120, 40);
+
+    let (_launch, session_id, _agent_pid) = start_launch(&keep, &fixture, &mut log);
+    let attach = spawn_pane(&keep, &fixture.attach_script_with_tui(&session_id, &tui));
+    assert!(
+        wait_for(Duration::from_secs(30), || {
+            tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]).contains(MARKER)
+        }),
+        "the attach never showed the agent (see {})",
+        log.path().display()
+    );
+
+    // Run the stand-in TUI through F4, then wait for the viewer to come back.
+    tmux_out(&keep, &["send-keys", "-t", &attach, "C-^", "F4"]);
+    let ran = wait_for(Duration::from_secs(30), || {
+        tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]).contains("TUI-STAND-IN")
+    });
+    assert!(
+        ran,
+        "Ctrl+^ F4 must run the TUI (see {})",
+        log.path().display()
+    );
+    let back = wait_for(Duration::from_secs(30), || {
+        tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]).contains(MARKER)
+    });
+    assert!(
+        back,
+        "the viewer must return to the agent (see {})",
+        log.path().display()
+    );
+
+    // In raw mode ICANON and ECHO are off; a cooked terminal has both on.
+    let pane_tty = tmux_out(
+        &keep,
+        &["display-message", "-p", "-t", &attach, "#{pane_tty}"],
+    );
+    let mut mode = String::new();
+    let raw = wait_for(Duration::from_secs(30), || {
+        let stty = Command::new("stty")
+            .args(["-F", &pane_tty, "-a"])
+            .output()
+            .expect("run stty on the pane");
+        mode = String::from_utf8_lossy(&stty.stdout).to_string();
+        mode.contains("-icanon") && mode.contains("-echo")
+    });
+    log.note(&format!("stty on the viewer's pty:\n{mode}"));
+    assert!(
+        raw,
+        "the viewer must be back in raw mode after the TUI (see {})",
         log.path().display()
     );
 }

@@ -11,6 +11,8 @@ use crate::model::{ExchangeDetail, ExchangeState, ExchangeSummary, ThreadKind, T
 
 /// A filter over exchanges. Deserializes from the list route's query string.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::IntoParams))]
+#[cfg_attr(feature = "utoipa", into_params(parameter_in = Query))]
 #[serde(rename_all = "camelCase", default)]
 pub struct TrafficFilter {
     /// Case-insensitive substring over the summary and, when given, the
@@ -25,6 +27,7 @@ pub struct TrafficFilter {
     /// An exchange that called or answered this tool.
     pub tool: Option<String>,
     /// Only inference exchanges (the default); `false` shows everything.
+    #[cfg_attr(feature = "utoipa", param(default = true))]
     pub inference: bool,
     /// Only `error` and `incomplete` exchanges.
     pub errors: bool,
