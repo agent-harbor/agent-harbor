@@ -40,10 +40,18 @@ import { Show, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 import { isServer } from 'solid-js/web';
 
 import type { LinkSpan, LinkTarget } from '@agent-harbor/webui-shared/lib/hit-test';
+import type { BufferLike, CellRange } from '@agent-harbor/webui-shared/lib/terminal-buffer-text';
 import {
   TerminalAnchorTracker,
   terminalGridLinksForBufferLine,
 } from '@agent-harbor/webui-shared/lib/terminal-links';
+
+import {
+  describeTerminalLink,
+  type ResolvedTerminalLink,
+  type TerminalLinkResolver,
+} from '../../lib/terminal-smart-links';
+import { TerminalLinksMenu, type TerminalLinksMenuItem } from './TerminalLinksMenu';
 
 // NOTE: `@xterm/xterm` and `@xterm/addon-fit` are CommonJS packages and must
 // never be evaluated during SSR (a top-level named import breaks the SSR module
@@ -67,6 +75,8 @@ interface XtermLink {
   text: string;
   decorations?: { pointerCursor: boolean; underline: boolean };
   activate(event: MouseEvent, text: string): void;
+  hover?(event: MouseEvent, text: string): void;
+  leave?(event: MouseEvent, text: string): void;
 }
 
 /** xterm `ILinkProvider`: asked to provide links for one absolute buffer line. */
@@ -86,8 +96,13 @@ interface TerminalInstance {
   dispose(): void;
   /** Registers a link provider; present on real xterm (absent in test mocks). */
   registerLinkProvider?(provider: XtermLinkProvider): { dispose(): void };
-  /** The live buffer, used to read the cursor's absolute line. */
-  buffer?: { active: { baseY: number; cursorY: number } };
+  /**
+   * The active buffer (main or alternate screen): the cursor's absolute line
+   * for the anchor tracker, and the rows the smart links read.
+   */
+  buffer?: { active: { baseY: number; cursorY: number; viewportY?: number } & Partial<BufferLike> };
+  /** Visible rows; present on real xterm. */
+  rows?: number;
 }
 
 /** Minimal `EventSource` surface for the recorded-terminal playback. */
@@ -153,6 +168,39 @@ export interface TerminalPanelProps {
    * Activity instead.
    */
   onRecordingWithoutTerminal?: () => void;
+  /**
+   * Smart links (specs/WebUI-Terminal-Links.md): resolves the session ids,
+   * session names, paths and URLs of a hovered row. Without it the terminal
+   * shows only the executor spans above.
+   */
+  linkResolver?: TerminalLinkResolver;
+  /** Switch the page to another session (a session link was followed). */
+  onOpenSession?: (sessionId: string) => void;
+  /** A session link is hovered: warm that session so switching is instant. */
+  onWarmSession?: (sessionId: string) => void;
+  /** Open a URL; a new tab without opener or referrer by default. */
+  onOpenUrl?: (url: string) => void;
+}
+
+/** The chord that opens the link list (TLINK-AREQ5): Ctrl+Shift+L. */
+export function isLinkListChord(event: KeyboardEvent): boolean {
+  return (
+    event.ctrlKey &&
+    event.shiftKey &&
+    !event.altKey &&
+    !event.metaKey &&
+    event.key.toLowerCase() === 'l'
+  );
+}
+
+/** Open `url` in a new tab that cannot reach back to this page. */
+function openInNewTab(url: string): void {
+  window.open(url, '_blank', 'noopener,noreferrer');
+}
+
+/** A cell range in the order the list shows links: top to bottom, left to right. */
+function compareRanges(a: CellRange, b: CellRange): number {
+  return a.start.y - b.start.y || a.start.x - b.start.x;
 }
 
 /** The fit addon's sizing, used by "Fit agent to window". */
@@ -287,8 +335,87 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
   // Set once the socket is wired: sends "Fit agent to window".
   const [fitAgent, setFitAgent] = createSignal<(() => void) | null>(null);
 
+  // Terminal links (specs/WebUI-Terminal-Links.md): the hovered link's
+  // tooltip, the open menu (the keyboard list, or the files a path matches),
+  // and the list's opener, set once the terminal exists.
+  let frame: HTMLDivElement | undefined;
+  let focusTerminal = () => {};
+  const [linkTip, setLinkTip] = createSignal<{ text: string; x: number; y: number } | null>(null);
+  const [linkMenu, setLinkMenu] = createSignal<{
+    title: string;
+    items: TerminalLinksMenuItem[];
+    anchor?: { x: number; y: number };
+    emptyText?: string;
+  } | null>(null);
+  const [openLinkList, setOpenLinkList] = createSignal<(() => Promise<void>) | null>(null);
+
+  /** A pointer position relative to the panel, for the tooltip and menu. */
+  const panelPoint = (event: MouseEvent | undefined): { x: number; y: number } | undefined => {
+    if (!event || !frame) return undefined;
+    const box = frame.getBoundingClientRect();
+    return {
+      x: Math.max(0, event.clientX - box.left),
+      y: Math.max(0, event.clientY - box.top + 16),
+    };
+  };
+
+  const showLinkTip = (link: ResolvedTerminalLink, event: MouseEvent) => {
+    const point = panelPoint(event) ?? { x: 0, y: 0 };
+    setLinkTip({ text: describeTerminalLink(link), ...point });
+  };
+
+  /** Follow a link (TLINK-AREQ3). It never sends input to the session (TLINK-AREQ6). */
+  const followLink = (link: ResolvedTerminalLink, event?: MouseEvent) => {
+    setLinkTip(null);
+    const action = link.action;
+    switch (action.kind) {
+      case 'file': {
+        if (action.targets.length === 1) {
+          props.onOpenFileLink?.(action.targets[0]!);
+          return;
+        }
+        const anchor = panelPoint(event);
+        setLinkMenu({
+          title: `Choose a file for ${link.text}`,
+          items: action.targets.map(target => ({
+            label: target.path,
+            description: `Open ${target.path} in the sidebar`,
+            choose: () => props.onOpenFileLink?.(target),
+          })),
+          ...(anchor ? { anchor } : {}),
+        });
+        return;
+      }
+      case 'session':
+        props.onOpenSession?.(action.sessionId);
+        return;
+      case 'url':
+        (props.onOpenUrl ?? openInNewTab)(action.url);
+        return;
+    }
+  };
+
+  const closeLinkMenu = () => {
+    setLinkMenu(null);
+    focusTerminal();
+  };
+
+  // Ctrl+Shift+L opens the link list. Taken in the capture phase, before
+  // xterm.js's own input element sees the key, so it is never sent to the
+  // agent; Ctrl+L alone still is (TLINK-AREQ5).
+  const onLinkListChord = (event: KeyboardEvent) => {
+    if (!isLinkListChord(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    void openLinkList()?.();
+  };
+
   onMount(() => {
     if (isServer || container === undefined) return;
+
+    // Capture phase: the chord is seen before xterm.js's input element.
+    frame?.addEventListener('keydown', onLinkListChord, true);
+    onCleanup(() => frame?.removeEventListener('keydown', onLinkListChord, true));
 
     const cols = props.initialCols ?? DEFAULT_COLS;
     const rows = props.initialRows ?? DEFAULT_ROWS;
@@ -355,42 +482,100 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
         return active ? active.baseY + active.cursorY : 0;
       });
 
-      // Register the clickable-link overlay: for each buffer line under the
-      // cursor, position the server-provided terminal spans (no client-side
-      // detection) and, on activation, open the file in the sidebar via the M6
-      // path. Real xterm exposes `registerLinkProvider`; test mocks may not.
+      // The links overlay (specs/WebUI-Terminal-Links.md). Two sources feed
+      // one provider: the executor's terminal link spans (FM4), positioned by
+      // `anchor_byte`, and — when the page supplies a resolver — the smart
+      // links the resolver finds in the row's own text, which never cover a
+      // span. Links are only ever an overlay: nothing here writes to the
+      // terminal (TLINK-AREQ8). Real xterm exposes `registerLinkProvider`;
+      // test mocks may not.
+      const spanLinksOn = (absoluteLine: number): ResolvedTerminalLink[] =>
+        terminalGridLinksForBufferLine(props.spans ?? [], absoluteLine, anchorByte =>
+          anchorTracker.lineFor(anchorByte),
+        ).map(link => ({
+          range: {
+            start: { x: link.startCol, y: absoluteLine + 1 },
+            end: { x: link.endCol, y: absoluteLine + 1 },
+          },
+          text: link.text,
+          action: { kind: 'file', targets: link.targets },
+        }));
+      // The buffer xterm shows now — main or alternate screen (TLINK-AREQ7).
+      const activeBuffer = (): BufferLike | undefined => {
+        const active = term.buffer?.active;
+        return active && typeof active.getLine === 'function' && typeof active.length === 'number'
+          ? (active as BufferLike)
+          : undefined;
+      };
+      const smartLinks = async (
+        top: number,
+        rows: number,
+        spans: ResolvedTerminalLink[],
+      ): Promise<ResolvedTerminalLink[]> => {
+        const resolver = props.linkResolver;
+        const buffer = activeBuffer();
+        const occupied = spans.map(link => link.range);
+        const found =
+          resolver && buffer
+            ? await (
+                rows === 1
+                  ? resolver.linksForRow(buffer, top, occupied)
+                  : resolver.linksForRows(buffer, top, rows, occupied)
+              ).catch(() => [])
+            : [];
+        return [...spans, ...found].sort((a, b) => compareRanges(a.range, b.range));
+      };
+      const toXtermLink = (link: ResolvedTerminalLink): XtermLink => ({
+        range: link.range,
+        text: link.text,
+        decorations: { pointerCursor: true, underline: true },
+        activate: event => followLink(link, event),
+        hover: event => {
+          showLinkTip(link, event);
+          // Warm the session the link names, so following it is instant
+          // (TLINK-AREQ3, TDP-AREQ1).
+          if (link.action.kind === 'session') props.onWarmSession?.(link.action.sessionId);
+        },
+        leave: () => setLinkTip(null),
+      });
+
       let linkDisposable: { dispose(): void } | undefined;
       if (typeof term.registerLinkProvider === 'function') {
         linkDisposable = term.registerLinkProvider({
           provideLinks: (bufferLineNumber, callback) => {
             // `bufferLineNumber` is a 1-based absolute buffer line index.
             const absoluteLine = bufferLineNumber - 1;
-            const gridLinks = terminalGridLinksForBufferLine(
-              props.spans ?? [],
-              absoluteLine,
-              anchorByte => anchorTracker.lineFor(anchorByte),
-            );
-            if (gridLinks.length === 0) {
-              callback(undefined);
+            const spans = spanLinksOn(absoluteLine);
+            const answer = (links: ResolvedTerminalLink[]) =>
+              callback(links.length > 0 ? links.map(toXtermLink) : undefined);
+            if (!props.linkResolver) {
+              answer(spans);
               return;
             }
-            callback(
-              gridLinks.map(link => ({
-                range: {
-                  start: { x: link.startCol, y: bufferLineNumber },
-                  end: { x: link.endCol, y: bufferLineNumber },
-                },
-                text: link.text,
-                decorations: { pointerCursor: true, underline: true },
-                activate: () => {
-                  const target = link.targets[0];
-                  if (target) props.onOpenFileLink?.(target);
-                },
-              })),
-            );
+            void smartLinks(absoluteLine, 1, spans).then(answer);
           },
         });
       }
+
+      // The keyboard list of the links on screen (TLINK-AREQ5).
+      focusTerminal = () => term.focus?.();
+      setOpenLinkList(() => async () => {
+        const top = term.buffer?.active.viewportY ?? term.buffer?.active.baseY ?? 0;
+        const rows = term.rows ?? DEFAULT_ROWS;
+        const spans: ResolvedTerminalLink[] = [];
+        for (let row = top; row < top + rows; row += 1) spans.push(...spanLinksOn(row));
+        const links = await smartLinks(top, rows, spans);
+        if (disposed) return;
+        setLinkMenu({
+          title: 'Links on screen',
+          emptyText: 'No links on the screen',
+          items: links.map(link => ({
+            label: link.text,
+            description: describeTerminalLink(link),
+            choose: () => followLink(link),
+          })),
+        });
+      });
 
       const recordingUrl = props.recordingUrl;
       if (recordingUrl) {
@@ -577,7 +762,7 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
   });
 
   return (
-    <div class={`flex h-full min-h-0 w-full flex-col ${props.class ?? ''}`}>
+    <div ref={frame} class={`relative flex h-full min-h-0 w-full flex-col ${props.class ?? ''}`}>
       <Show when={readOnly() && readOnlyReason()}>
         <div
           class="shrink-0 border-b border-amber-700/40 bg-amber-950/40 px-3 py-1.5 text-xs text-amber-200"
@@ -609,6 +794,53 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
         data-session-id={props.sessionId}
         data-readonly={readOnly() ? 'true' : 'false'}
       />
+      {/* Terminal links. Absolutely placed, so none of them changes the
+          terminal's size; the tooltip never takes the pointer, so a click
+          always reaches the link under it. */}
+      <Show when={linkTip()}>
+        {tip => (
+          <div
+            role="tooltip"
+            data-testid="terminal-link-tooltip"
+            class={`
+              pointer-events-none absolute z-20 max-w-[32rem] truncate rounded border border-bdr
+              bg-surface-overlay px-2 py-1 text-xs text-heading shadow-lg
+            `}
+            style={{ left: `${tip().x}px`, top: `${tip().y}px` }}
+          >
+            {tip().text}
+          </div>
+        )}
+      </Show>
+      <Show when={openLinkList()}>
+        {open => (
+          <button
+            type="button"
+            data-testid="terminal-links-button"
+            aria-keyshortcuts="Control+Shift+L"
+            title="Links on screen (Ctrl+Shift+L)"
+            onClick={() => void open()()}
+            class={`
+              absolute bottom-2 right-3 z-10 rounded border border-bdr bg-surface-card/80 px-2 py-0.5
+              text-xs text-secondary opacity-60 transition-opacity hover:text-primary
+              hover:opacity-100 focus:opacity-100
+            `}
+          >
+            Links…
+          </button>
+        )}
+      </Show>
+      <Show when={linkMenu()}>
+        {menu => (
+          <TerminalLinksMenu
+            title={menu().title}
+            items={menu().items}
+            anchor={menu().anchor}
+            {...(menu().emptyText ? { emptyText: menu().emptyText } : {})}
+            onClose={closeLinkMenu}
+          />
+        )}
+      </Show>
     </div>
   );
 }

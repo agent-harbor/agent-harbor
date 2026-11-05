@@ -1,0 +1,264 @@
+# WebUI Terminal Links: Session Ids, Session Names, File Paths and URLs
+
+> **Status:** Operator decision of 2026-11-05 (request R24, relayed by the
+> `agent-upgrades` manager). The request is quoted verbatim under
+> [Source](#source); the requirements below were drafted from it by the
+> implementing agent and carry `[status:proposed]` until a human confirms
+> their wording.
+> Milestones: [`2026-11-05-WebUI-Terminal-Links.milestones.org`](../milestones/2026-11-05-WebUI-Terminal-Links.milestones.org).
+> Parent spec: [WebUI-PRD.md § Live Terminal panel](WebUI-PRD.md#task-details-page),
+> "Smart links".
+> Related: [Click-To-Open-File.md](Click-To-Open-File.md) (the file-open
+> target and the executor source map),
+> [WebUI-Task-Details-Page.md](WebUI-Task-Details-Page.md) (TDP-AREQ1 warm
+> items, TDP-AREQ14 client-side route change),
+> [CLI/session.md § Session id prefixes](CLI/session.md#session-id-prefixes).
+
+The task details page shows a session's native TUI in an xterm.js terminal.
+Agents and `ah` print session ids, session names, file paths and URLs into
+that terminal all the time. This spec makes them links: a session id or name
+switches to that session's page, a file path opens the file in the page's
+files sidebar, and a URL opens in a new tab.
+
+## Source
+
+Operator, 2026-11-05: "Smart processing of the terminal output in the WebUI
+such that certain things like session identifiers and file paths are
+automatically turned into clickable links. File paths are loaded in the
+sidebar. Session names switch to other sessions."
+
+## Design overview
+
+The links are an **overlay**: an xterm.js link provider
+(`Terminal.registerLinkProvider`) reads the terminal's own buffer when the
+pointer reaches a line, and nothing is ever written into the byte stream.
+xterm.js asks a provider for the links of one buffer line when the mouse
+moves onto it, and accepts the answer asynchronously, so a candidate token
+can be resolved before it is shown as a link.
+
+Two sources feed the one provider:
+
+1. **Executor link spans** (Click-To-Open-File.md, FM4): file links the
+   executor resolved against its workspace index and sent as `link_spans`
+   events. Where a span covers a token, the span wins.
+2. **Smart links** (this spec): the provider recognizes candidate tokens in
+   the line's text with pure matchers, then resolves each one. A token that
+   does not resolve is not a link.
+
+| Piece                                          | Where                                                         |
+| ---------------------------------------------- | ------------------------------------------------------------- |
+| Token matchers (pure)                          | `webui/shared/src/lib/terminal-link-tokens.ts`                |
+| Logical-line reader (wrapped rows, wide cells) | `webui/shared/src/lib/terminal-buffer-text.ts`                |
+| Session directory (ids, prefixes, names)       | `webui/shared/src/lib/session-link-directory.ts`              |
+| Resolution, caching, provider glue             | `webui/app/src/lib/terminal-smart-links.ts`                   |
+| Keyboard link list                             | `webui/app/src/components/task-details/TerminalLinksMenu.tsx` |
+| Wiring (sidebar, navigation, warm-up)          | `webui/app/src/routes/(app)/tasks/[id].tsx`                   |
+
+## Authoritative Requirements
+
+Namespace `TLINK`. They apply to the terminal panel of the task details page
+in the browser and in Electron, which loads the same WebUI.
+
+### TLINK-AREQ1: The recognized tokens `[status:proposed]`
+
+The terminal recognizes these tokens, and only these:
+
+- **Session ids**: a canonical UUID (`8-4-4-4-12` hex, any case), optionally
+  followed by a child suffix (`<uuid>.<suffix>`, as `ah review` names its
+  reviewers), and a **short id**: a run of 8 to 35 hex digits and `-`, which
+  is how `ah session list` and the task feed print a session (its first
+  eight characters).
+- **Session names**: the label the hub knows for a session — its
+  `description` (`ah --description`, which `ai --ah-lite` sets from `--as`
+  or `-w`, e.g. `webui-term@agent-upgrades`) — in three spellings: the label
+  itself, `@<label>` (how managers address a session) and
+  `<host>:<label>` (`workspace.host`, e.g.
+  `nixos-ci-bare-003:webui-term@agent-upgrades`).
+- **File paths**: absolute (`/…`), home-relative (`~/…`), relative with a
+  directory (`src/lib.rs`, `./x`, `../x`) and bare file names with an
+  extension (`Cargo.toml`), each optionally followed by `:line` or
+  `:line:col`. In a unified-diff header (`--- a/x`, `+++ b/x`,
+  `diff --git a/x b/x`) the `a/` and `b/` prefixes are not part of the path.
+- **URLs**: `http://` and `https://` URLs. Trailing sentence punctuation is
+  not part of a URL, and a closing parenthesis is only when the URL opened
+  one.
+
+A token is bounded: the characters on either side cannot continue it, so a
+token is never carved out of a longer word. A hex run inside a longer hex run
+or word, and a URL scheme inside a word (`xhttps://…`), are not recognized,
+and a path inside a URL is part of the URL. Box-drawing frame
+characters and the glyphs agents prefix lines with (`⏺`, `●`, `⎿`, `└`,
+`•`, `│`) are boundaries.
+
+_Why:_ these are what the operator named — "session identifiers and file
+paths", "session names" — plus the `path:line[:col]` and URL forms the
+manager's brief adds. _Observed by:_ the matcher unit tests on Claude Code,
+Codex and `ah` output fixtures (`tlink_areq1_*`).
+
+### TLINK-AREQ2: A token links only when it resolves `[status:proposed]`
+
+Recognition proposes; resolution decides. A token is shown as a link only
+after it resolved, and the resolution is what the click acts on:
+
+- **Session ids and names resolve against the hub's session list** — the
+  sessions `GET /api/v1/sessions` returns to this viewer (the
+  [session directory](#session-directory)).
+  - A full UUID the list does not hold is asked of the hub
+    (`GET /api/v1/sessions/{id}`); it links when the hub answers with it.
+  - A short id links when it is a prefix of exactly one listed id, matched
+    as [CLI/session.md § Session id prefixes](CLI/session.md#session-id-prefixes)
+    does (hex case-insensitively, a `.` matched segment-wise, top-level
+    sessions first). The terminal asks for 8 characters, where the CLI asks
+    for 4, because the text was not typed as an id. An ambiguous prefix is
+    not a link.
+  - A name links when it is exactly one listed session's label,
+    case-sensitively. A label made only of letters (`review`) links only in
+    its `@review` and `<host>:review` spellings, so an ordinary word the
+    agent prints never becomes a link because a session happens to be named
+    after it. Two sessions with the same label make that label not a link.
+  - The session the page shows is not linked to itself.
+- **File paths resolve against the viewed session's workspace**, in this
+  order:
+  1. an executor link span covering the token (Click-To-Open-File.md);
+  2. `POST /api/v1/sessions/{id}/resolve-path` with the token, when the
+     server can answer it for this session (it holds or reaches the
+     session's workspace: the session's `withheld` does not name
+     `workspace`). Zero candidates is not a link, one is a direct link, more
+     than one is a link that opens a candidate menu;
+  3. when it cannot (a session another machine registered, whose working
+     directory the hub never learns), or when the request fails, a
+     workspace-relative token is checked with
+     `GET /api/v1/sessions/{id}/files/{path}` metadata, which the hub relays
+     to the session's machine; it links when that file exists. An absolute
+     token, or one that climbs out with `..`, is then not resolvable, since
+     the workspace root is withheld. Only a file links: a candidate that is a
+     directory or no longer exists is dropped.
+- **URLs** resolve when the browser's `URL` parser accepts them with an
+  `http:` or `https:` scheme.
+
+Each answer the server gives is cached for the page by `(kind, token)`, an
+answer that names nothing as well as one that names something, so moving
+the mouse back over a line issues no request. A request that fails (a
+network error, a `5xx`) is not cached and is asked again on the next hover.
+Path answers are also keyed by the time-travel snapshot, and a request in
+flight is shared by every line that shows the same token. Short ids and
+names are matched against the directory on every hover: that is local, and
+it lets a session started after the page opened link once the directory has
+refreshed.
+
+_Why:_ the brief: "no false positives on arbitrary words: a name links only
+when the hub knows it". A path that looks right but names nothing in the
+workspace would open an error in the sidebar. _Observed by:_ the resolver
+unit tests and the near-miss tests (`tlink_areq2_*`).
+
+### TLINK-AREQ3: What a click does `[status:proposed]`
+
+- **A file** opens in the task details files sidebar through the page's
+  existing opener (`createFileLinkOpener`): a file the session modified opens
+  as its diff, any other file read-only, at the line when the token gave
+  one. A path with several candidates opens a menu of them at the pointer;
+  choosing one opens it, Escape dismisses it. When the files sidebar is
+  hidden (the Terminal view hides it to make room for the grid), opening a
+  file shows it, which resizes the terminal and hides none of it
+  (TDP-AREQ10).
+- **A session** switches the page to that session: a client-side route
+  change to `/tasks/<id>` (TDP-AREQ14), never a document load. Hovering a
+  session link warms that session through the page's warm-item cache
+  (TDP-AREQ1), so that when the cache holds it the switch is the visibility
+  swap TDP-AREQ1 describes. Until TDP-AREQ1 lands the hover warms nothing and
+  the switch is the client-side route change alone.
+- **A URL** opens in a new tab, with `noopener` and `noreferrer`.
+
+_Why:_ the operator: "File paths are loaded in the sidebar. Session names
+switch to other sessions." The brief adds "instantly, using the preloading
+design" and "URLs open in a new tab". _Observed by:_ the Playwright test
+(`tlink_areq3_*`) and the panel unit tests.
+
+### TLINK-AREQ4: Hovering shows what a link does `[status:proposed]`
+
+A resolved link is underlined and shows a pointer cursor while hovered, and a
+small tooltip inside the terminal (`xterm-hover`, so it never reaches the
+agent as a click) names the action: "Open `src/lib.rs:12` in the sidebar",
+"Switch to session `webui-term@agent-upgrades` (`1b2c3d4e`)", "Open
+`https://…` in a new tab", or "`3` files match — click to choose". Text that
+is not a link changes nothing on hover.
+
+_Why:_ a link that does not say what it will do is a surprise, above all one
+that leaves the page. _Observed by:_ panel unit test (`tlink_areq4_*`).
+
+### TLINK-AREQ5: Every link is reachable from the keyboard `[status:proposed]`
+
+**Links…** in the terminal's toolbar, and **Ctrl+Shift+L** while the terminal
+has focus, open a list of the links on the visible screen, top to bottom.
+Arrow keys move, Enter follows, Escape closes and returns focus to the
+terminal. The chord is taken by the panel before xterm.js sees it, so it is
+never sent to the agent; Ctrl+L without Shift still is.
+
+_Why:_ the brief asks for keyboard access; a link only the mouse can follow
+excludes keyboard users, and an agent that turned mouse reporting on takes
+mouse clicks for itself. _Observed by:_ component test (`tlink_areq5_*`).
+
+### TLINK-AREQ6: Read-only viewers follow links too `[status:proposed]`
+
+Links work the same in a read-write terminal, a read-only one (an observer, a
+viewer without `executor.attach_terminal`, "Watch only") and an ended
+session's recording. Following a link never sends input to the session.
+
+_Why:_ following a link reads the page; it does not drive the agent. _Observed
+by:_ panel unit test with a read-only terminal (`tlink_areq6_*`).
+
+### TLINK-AREQ7: Wrapped lines, wide characters and the alternate screen `[status:proposed]`
+
+- A token the terminal wrapped onto the next row is one link whose range
+  spans both rows, whichever row the pointer is on.
+- Columns are counted in cells, so a wide character (CJK, most emoji) before
+  a token does not shift its range.
+- The provider reads the active buffer when it is asked, so links work on the
+  alternate screen (full-screen TUIs) as on the main one, and a screen
+  redrawn under the pointer is read afresh. Resolutions are cached by token,
+  never by buffer line.
+
+_Why:_ agents print long paths that wrap at the grid width, and full-screen
+agents draw on the alternate screen. _Observed by:_ the logical-line unit
+tests and the wrapped path in the Playwright test (`tlink_areq7_*`).
+
+### TLINK-AREQ8: The byte stream is not rewritten `[status:proposed]`
+
+The bytes written to xterm.js are exactly the bytes the session produced.
+Links exist only in the link provider; no escape sequence (OSC 8 or other)
+is inserted, and copying text from the terminal copies the agent's text.
+
+_Why:_ the terminal bridge's guarantee that the panel paints what the agent
+drew (WebUI-PRD.md, "Terminal bridge decisions") would otherwise no longer
+hold, and the FM4 `anchor_byte` mapping depends on the byte count. _Observed
+by:_ panel unit test comparing written and received bytes (`tlink_areq8_*`).
+
+## Session directory
+
+The directory is an app-level store (it survives task-page navigation, as the
+sidebar's list does under TDP-AREQ14) built from `GET /api/v1/sessions`
+(`perPage` 200, newest first). It is read when a terminal first asks for a
+session token, then at most once every 30 s, and only when a token missed —
+a session started after the last read is found on the next miss. A failed
+read keeps the last good directory. Each entry is the session id, its
+`description` and its `workspace.host`. Matching is pure
+(`session-link-directory.ts`) and is tested without a network.
+
+## Non-goals
+
+- Paths in the activity timeline already come from the executor's source map
+  (Click-To-Open-File.md) and are unchanged.
+- OSC 8 hyperlinks the agent itself emits keep xterm.js's own handling.
+- The terminal SessionViewer (TUI) is unchanged. Its links stay
+  executor-span only.
+
+## Tests
+
+| Layer     | Test                                                                                                                                    | File                                                                 |
+| --------- | --------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| Unit      | matchers on Claude Code, Codex and `ah` output fixtures; near-misses                                                                    | `webui/shared/src/lib/terminal-link-tokens.test.ts`                  |
+| Unit      | logical lines across wraps and wide cells                                                                                               | `webui/shared/src/lib/terminal-buffer-text.test.ts`                  |
+| Unit      | directory: ids, prefixes, names, ambiguity, self                                                                                        | `webui/shared/src/lib/session-link-directory.test.ts`                |
+| Unit      | resolution order, caching, provider ranges, span precedence                                                                             | `webui/app/src/lib/__tests__/terminal-smart-links.test.ts`           |
+| Component | panel: hover text, read-only, bytes unchanged, keyboard list                                                                            | `webui/app/src/__tests__/terminal-smart-links-panel.test.tsx`        |
+| Browser   | real daemon, real session: click a path → sidebar shows the file; click a session id → route change without document load; wrapped path | `webui/e2e-tests/webui-term/test_webui_terminal_smart_links.spec.ts` |

@@ -159,6 +159,8 @@ export type {
   LinkSpansEvent,
   LinkSpanWire,
   LinkTargetWire,
+  ResolvePathRequest,
+  ResolvePathResponse,
   SessionAgentQuestionKind,
   SessionAgentQuestionOption,
   AgentQuestionAnswer,

@@ -1,0 +1,159 @@
+#+TITLE: WebUI Terminal Links: Session Ids, Session Names, File Paths and URLs
+
+* Document
+  :PROPERTIES:
+  :next_steps: M1 failing matcher and directory tests, then M2 resolution and provider, M3 panel and route wiring, M4 browser test against a real daemon.
+  :last_updated: 2026-11-05
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Turn session ids, session names, file paths and URLs in the WebUI terminal into links (operator request R24, 2026-11-05): files open in the task details sidebar, sessions switch the page, URLs open in a new tab.
+  :related_specs: [[file:../specs/WebUI-Terminal-Links.md][WebUI-Terminal-Links.md]], [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]], [[file:../specs/Click-To-Open-File.md][Click-To-Open-File.md]], [[file:../specs/WebUI-Task-Details-Page.md][WebUI-Task-Details-Page.md]]
+  :END:
+
+  Each milestone cites the TLINK-AREQn it delivers. Order of work per
+  milestone: failing tests, implementation, adversarial review, push to
+  agents. Tests are named =tlink_areqN_*= so they can be found with grep.
+
+  Ownership: the terminal bridge and sizing (TerminalPanel's socket,
+  snapshot, input and resize paths) belong to webui-term; the page layout,
+  the sidebar and the warm-item cache (TDP-AREQ1) to webui-taskpage. This
+  initiative changes only the panel's link-provider registration, adds the
+  keyboard link list beside it, and calls the page's existing file opener
+  and router.
+
+* Milestones
+
+** M0: Spec
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [x] TLINK-AREQ1 to TLINK-AREQ8 with design and checks in WebUI-Terminal-Links.md
+    - [x] WebUI-PRD.md terminal panel "Smart links" bullet, with the operator's words
+    - [x] Click-To-Open-File.md amendment: the WebUI terminal is the one client that scans for paths
+
+*** Verification
+    - test_name: just lint-specs
+      description: Markdown, spelling and prose lint of the changed specs passes
+      status: pending
+
+** M1: Matchers and session directory (TLINK-AREQ1, TLINK-AREQ2, TLINK-AREQ7)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [ ] terminal-link-tokens.ts: URL, path (with :line[:col], diff prefixes) and session-id matchers
+    - [ ] session-link-directory.ts: full ids, short-id prefixes, names in three spellings
+    - [ ] terminal-buffer-text.ts: logical lines across wrapped rows, cell-accurate columns
+
+*** Verification
+    - test_name: tlink_areq1_claude_code_tool_output_paths
+      description: Paths in Claude Code Read/Update/Write lines, their diff bodies and the real dual-UI golden are found with their line suffixes
+      status: pending
+      file: webui/shared/src/lib/terminal-link-tokens.test.ts
+    - test_name: tlink_areq1_codex_output_paths
+      description: Paths in Codex Edited/Explored/Ran output and the real Codex golden are found
+      status: pending
+      file: webui/shared/src/lib/terminal-link-tokens.test.ts
+    - test_name: tlink_areq1_unified_diff_headers_drop_a_b_prefixes
+      description: --- a/x, +++ b/x and diff --git a/x b/x yield x
+      status: pending
+      file: webui/shared/src/lib/terminal-link-tokens.test.ts
+    - test_name: tlink_areq1_ah_session_list_short_ids_and_uuids
+      description: ah session list rows (folded children too) and full UUIDs with child suffixes are session-id tokens
+      status: pending
+      file: webui/shared/src/lib/terminal-link-tokens.test.ts
+    - test_name: tlink_areq1_urls_trim_punctuation_and_balance_parens
+      description: Trailing punctuation dropped; a closing paren kept only when the URL opened one
+      status: pending
+      file: webui/shared/src/lib/terminal-link-tokens.test.ts
+    - test_name: tlink_areq2_near_misses_are_not_tokens
+      description: Versions, dates, times, flags, ratios, hex inside longer runs, words with dots, schemes inside words are not tokens
+      status: pending
+      file: webui/shared/src/lib/terminal-link-tokens.test.ts
+    - test_name: tlink_areq2_directory_links_only_known_sessions
+      description: Unique prefix links, ambiguous and unknown do not, 8-char floor, letters-only label needs @ or host:, duplicate labels and the viewed session never link
+      status: pending
+      file: webui/shared/src/lib/session-link-directory.test.ts
+    - test_name: tlink_areq7_wrapped_token_and_wide_cells
+      description: A token split over two wrapped rows maps to one two-row range; a wide character before it does not shift columns
+      status: pending
+      file: webui/shared/src/lib/terminal-buffer-text.test.ts
+
+** M2: Resolution and the link provider (TLINK-AREQ2, TLINK-AREQ3, TLINK-AREQ7)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - [ ] terminal-smart-links.ts: resolver (span, resolve-path, metadata fallback), per-page cache with shared in-flight requests, provider producing ILink ranges
+    - [ ] rest-client: resolveSessionPath; Session.description and Session.withheld typed
+
+*** Verification
+    - test_name: tlink_areq2_path_resolution_order_and_cache
+      description: Span wins; resolve-path used when the workspace is not withheld; metadata check otherwise; zero candidates is no link; one request per token
+      status: pending
+      file: webui/app/src/lib/__tests__/terminal-smart-links.test.ts
+    - test_name: tlink_areq2_full_uuid_asks_the_hub
+      description: A UUID outside the directory links only when GET /sessions/{id} answers it
+      status: pending
+      file: webui/app/src/lib/__tests__/terminal-smart-links.test.ts
+    - test_name: tlink_areq7_provider_reads_the_active_buffer
+      description: Provider ranges come from the active buffer at call time, alternate screen included
+      status: pending
+      file: webui/app/src/lib/__tests__/terminal-smart-links.test.ts
+
+** M3: Panel and page wiring (TLINK-AREQ3 to TLINK-AREQ6, TLINK-AREQ8)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :END:
+
+*** Deliverables
+    - [ ] TerminalPanel registers one provider (spans plus smart links) with hover tooltip; read-only and recording paths included
+    - [ ] TerminalLinksMenu: Links… button and Ctrl+Shift+L list; candidate menu for ambiguous paths
+    - [ ] Route: app-level session directory store, file opener, router navigation, warm hook for TDP-AREQ1
+
+*** Verification
+    - test_name: tlink_areq4_hover_names_the_action
+      description: Hovering a link shows a tooltip naming its action
+      status: pending
+      file: webui/app/src/__tests__/terminal-smart-links-panel.test.tsx
+    - test_name: tlink_areq5_keyboard_link_list
+      description: Ctrl+Shift+L opens the list, is not sent to the agent, Enter follows, Escape closes
+      status: pending
+      file: webui/app/src/__tests__/terminal-smart-links-panel.test.tsx
+    - test_name: tlink_areq6_read_only_terminal_links
+      description: A read-only terminal registers the same links and following one sends no input
+      status: pending
+      file: webui/app/src/__tests__/terminal-smart-links-panel.test.tsx
+    - test_name: tlink_areq8_bytes_written_unchanged
+      description: The bytes written to xterm equal the bytes received
+      status: pending
+      file: webui/app/src/__tests__/terminal-smart-links-panel.test.tsx
+
+** M4: Browser test against a real daemon (TLINK-AREQ3, TLINK-AREQ7)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :END:
+
+*** Deliverables
+    - [ ] Playwright spec on the webui-term harness: an isolated daemon, two real sessions, a stand-in agent printing a path, a wrapped path, the other session's short id and near-misses
+
+*** Verification
+    - test_name: tlink_areq3_click_path_opens_sidebar_and_session_id_navigates
+      description: Clicking the path shows the file's content in the sidebar; clicking the wrapped path's second row opens it too; clicking the short id changes the route to the other session with no document load; near-misses are not links
+      status: pending
+      file: webui/e2e-tests/webui-term/test_webui_terminal_smart_links.spec.ts
+
+*** Outstanding Tasks
+    - webui-qa re-tests on the real hub after the push.

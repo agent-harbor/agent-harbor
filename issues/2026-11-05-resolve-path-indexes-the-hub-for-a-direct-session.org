@@ -1,0 +1,50 @@
+#+TITLE: resolve-path of a direct session indexes the hub's own working directory
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-05
+  :observed_in: agent-harbor agents 8d1e226742, crates/ah-rest-server/src/handlers/sessions.rs resolve_session_path (code reading)
+  :area: REST server, POST /api/v1/sessions/{id}/resolve-path
+  :END:
+
+* Observed
+
+  =resolve_session_path= has two branches: hosted (forwarded to the
+  executor) and local (=WorkspaceIndex::build(mount_path)=). A direct
+  session — one a machine's daemon registered with =PUT
+  /sessions/{id}/direct=, which is every =ai --ah-lite= session on the fleet
+  hub — takes the local branch. Its workspace is withheld, so =mountPath= is
+  the empty string, and =PathBuf::from("")= is the hub process's current
+  directory: the endpoint walks and answers from the hub's own disk.
+
+  The sibling routes do not have this gap: file metadata, file content, the
+  file list and the diff all ask the session's origin over the daemon
+  reverse stream (Self-Hosted-Fleet M20, =daemon_channels.request_file_*=).
+
+  The index is also rebuilt on every call, so each request walks the whole
+  workspace.
+
+* Expected
+
+  Click-To-Open-File.md § Transport: resolve-path "reuses the executor's
+  index … the broker forwards it to the executor that owns the workspace".
+  For a direct session that is the origin's daemon, over the reverse stream,
+  as for the other file routes. A session with no reachable workspace
+  answers an error, never candidates from another filesystem.
+
+* Impact
+
+  WebUI terminal links (WebUI-Terminal-Links.md TLINK-AREQ2) do not call
+  resolve-path for a session whose =withheld= names =workspace=; they check
+  workspace-relative tokens by file metadata instead, so bare file names and
+  partial paths printed by fleet sessions are not linked until this is
+  fixed.
+
+* Fix direction
+
+  Add a =resolve_path= request to the daemon channel beside
+  =request_file_metadata=, answered by the origin daemon with
+  =resolve_path_in_workspace= on the session's workspace; refuse the local
+  branch when the mount path is empty. Cache the index per (session,
+  snapshot) as the spec's Resolution section says.

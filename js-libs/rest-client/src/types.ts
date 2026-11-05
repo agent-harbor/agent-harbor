@@ -1038,6 +1038,18 @@ export interface Session {
    * `reconnecting`, never as `stopped`. Absent otherwise.
    */
   reconnecting?: boolean | undefined;
+  /**
+   * The one-line label the operator gave the launch (`ah --description`,
+   * specs/CLI/session.md), the name the hub knows the session by. Absent when
+   * none was given.
+   */
+  description?: string | undefined;
+  /**
+   * The fields this server does not know because the machine running the
+   * session withholds them (`workspace`, `prompt`, `vcs`): a withheld field
+   * reads back empty, never as a placeholder. Absent when nothing is withheld.
+   */
+  withheld?: string[] | undefined;
 }
 
 /** A session's user-set priority, most urgent first. */
@@ -1626,6 +1638,31 @@ export interface LinkTargetWire {
   line?: number | null;
   /** Optional 1-based column location. */
   col?: number | null;
+}
+
+/**
+ * Request body of `POST /api/v1/sessions/{id}/resolve-path`
+ * (`ah_rest_api_contract::link_map::ResolvePathRequest`, specs/Click-To-Open-File.md
+ * § Transport): resolve one path token against the session's workspace.
+ */
+export interface ResolvePathRequest {
+  /** The path token, without its `:line[:col]` suffix. */
+  token: string;
+  /** 1-based line to attach to every candidate. */
+  line?: number;
+  /** 1-based column to attach to every candidate. */
+  col?: number;
+  /** Snapshot to resolve at (time travel); the live workspace when absent. */
+  at_snapshot?: string;
+  /** Agent working directory (workspace-relative) that ranks candidates. */
+  cwd?: string;
+}
+
+/** Response of `POST /api/v1/sessions/{id}/resolve-path`. */
+export interface ResolvePathResponse {
+  /** Ranked candidates; empty when the token names nothing. */
+  candidates: LinkTargetWire[];
+  resolution: 'none' | 'unique' | 'ambiguous';
 }
 
 /**

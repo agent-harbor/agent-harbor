@@ -1,0 +1,110 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+/**
+ * Session directory tests (specs/WebUI-Terminal-Links.md TLINK-AREQ2): a
+ * session id or name links only when the hub's session list holds it, under
+ * the prefix rules of specs/CLI/session.md § "Session id prefixes".
+ *
+ * The directory is pure; its entries are the shape `GET /api/v1/sessions`
+ * returns (id, `description`, `workspace.host`), so nothing is mocked.
+ */
+
+import { describe, expect, it } from 'vitest';
+
+import { SessionLinkDirectory, type SessionDirectoryEntry } from './session-link-directory';
+
+const MANAGER = '6c1e2a4f-0000-4000-8000-000000000001';
+const WEBUI_TERM = '1b2c3d4e-5f60-4718-9a2b-3c4d5e6f7a8b';
+const REVIEWER = `${WEBUI_TERM}.corner-cases`;
+const LOOKALIKE = '1b2c3d4f-0000-4000-8000-000000000002';
+const SAME_PREFIX_A = 'abcdef01-1111-4000-8000-000000000003';
+const SAME_PREFIX_B = 'abcdef01-2222-4000-8000-000000000004';
+const PLAIN_NAMED = '9f9f9f9f-0000-4000-8000-000000000005';
+const DUP_1 = '7a7a7a7a-0000-4000-8000-000000000006';
+const DUP_2 = '7b7b7b7b-0000-4000-8000-000000000007';
+
+const ENTRIES: SessionDirectoryEntry[] = [
+  { id: MANAGER, label: 'ai:ahlite-default@agent-upgrades', host: 'nixos-ci-bare-001' },
+  { id: WEBUI_TERM, label: 'webui-term@agent-upgrades', host: 'nixos-ci-bare-003' },
+  { id: REVIEWER },
+  { id: LOOKALIKE },
+  { id: SAME_PREFIX_A },
+  { id: SAME_PREFIX_B },
+  { id: PLAIN_NAMED, label: 'review', host: 'build-03' },
+  { id: DUP_1, label: 'shared-name' },
+  { id: DUP_2, label: 'shared-name' },
+];
+
+const directory = new SessionLinkDirectory(ENTRIES);
+
+describe('TLINK-AREQ2: session ids', () => {
+  it('tlink_areq2_directory_links_only_known_sessions', () => {
+    // A full id the list holds, in any case.
+    expect(directory.resolveId(WEBUI_TERM)).toEqual({ kind: 'match', id: WEBUI_TERM });
+    expect(directory.resolveId(WEBUI_TERM.toUpperCase())).toEqual({
+      kind: 'match',
+      id: WEBUI_TERM,
+    });
+    // A unique short id, as `ah session list` prints it.
+    expect(directory.resolveId('6c1e2a4f')).toEqual({ kind: 'match', id: MANAGER });
+    // A short id is a prefix of the parent, so it prefers the top-level
+    // session over its own children.
+    expect(directory.resolveId('1b2c3d4e')).toEqual({ kind: 'match', id: WEBUI_TERM });
+    // `.` matches segment-wise: head as a parent prefix, rest as a suffix prefix.
+    expect(directory.resolveId('1b2c3d4e.corner')).toEqual({ kind: 'match', id: REVIEWER });
+    expect(directory.resolveId(REVIEWER)).toEqual({ kind: 'match', id: REVIEWER });
+    // Ambiguous prefixes and unknown ids are not links.
+    expect(directory.resolveId('abcdef01')).toEqual({ kind: 'ambiguous' });
+    expect(directory.resolveId('deadbeef')).toEqual({ kind: 'none' });
+    // The terminal asks for 8 characters; the CLI's 4 is too few for text
+    // that was not typed as an id.
+    expect(directory.resolveId('1b2c3d4')).toEqual({ kind: 'none' });
+  });
+
+  it('tlink_areq2_full_uuid_outside_the_list_is_asked_of_the_hub', () => {
+    expect(directory.resolveId('00000000-1111-4222-8333-444444444444')).toEqual({
+      kind: 'ask-hub',
+      id: '00000000-1111-4222-8333-444444444444',
+    });
+  });
+
+  it('tlink_areq2_the_viewed_session_is_not_linked_to_itself', () => {
+    expect(directory.resolveId('1b2c3d4e', { excludeId: WEBUI_TERM })).toEqual({ kind: 'none' });
+    expect(
+      directory.findNames('ping webui-term@agent-upgrades', { excludeId: WEBUI_TERM }),
+    ).toEqual([]);
+  });
+});
+
+describe('TLINK-AREQ2: session names', () => {
+  it('tlink_areq2_names_in_three_spellings', () => {
+    const line =
+      'tell nixos-ci-bare-003:webui-term@agent-upgrades, or @webui-term@agent-upgrades, or webui-term@agent-upgrades.';
+    const found = directory.findNames(line);
+    expect(found.map(match => [line.slice(match.start, match.end), match.id])).toEqual([
+      ['nixos-ci-bare-003:webui-term@agent-upgrades', WEBUI_TERM],
+      ['@webui-term@agent-upgrades', WEBUI_TERM],
+      ['webui-term@agent-upgrades', WEBUI_TERM],
+    ]);
+    expect(found[0]?.label).toBe('webui-term@agent-upgrades');
+  });
+
+  it('tlink_areq2_a_letters_only_label_needs_at_or_host', () => {
+    const line = 'please review this; then ask @review or build-03:review';
+    expect(directory.findNames(line).map(match => line.slice(match.start, match.end))).toEqual([
+      '@review',
+      'build-03:review',
+    ]);
+  });
+
+  it('tlink_areq2_names_are_bounded_and_case_sensitive', () => {
+    expect(directory.findNames('xwebui-term@agent-upgrades')).toEqual([]);
+    expect(directory.findNames('webui-term@agent-upgrades-2')).toEqual([]);
+    expect(directory.findNames('WEBUI-TERM@agent-upgrades')).toEqual([]);
+  });
+
+  it('tlink_areq2_a_label_two_sessions_share_is_not_a_link', () => {
+    expect(directory.findNames('see shared-name now')).toEqual([]);
+  });
+});
