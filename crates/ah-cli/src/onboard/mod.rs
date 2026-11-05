@@ -405,24 +405,11 @@ impl OnboardArgs {
             );
         }
 
-        // Check preconditions: at least one agent must be authenticated.
+        // No authentication precondition here. Zero authenticated agents is a
+        // normal starting point: the wizard's sign-in and vault-sync steps are
+        // what make an agent authenticated, and they run after this point.
         // Agents that are installed but not authenticated are shown in the
-        // wizard but cannot be selected.
-        let has_authenticated_agent = agents.iter().any(|a| a.available && a.authenticated);
-        if !has_authenticated_agent {
-            anyhow::bail!(
-                "No authenticated coding agent found.\n\n\
-                 The following agents are installed but not authenticated:\n\
-                 {}\n\n\
-                 Please authenticate at least one agent and re-run `ah onboard`.",
-                agents
-                    .iter()
-                    .filter(|a| a.available && !a.authenticated)
-                    .map(|a| format!("  • {}", a.display_name))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            );
-        }
+        // wizard but cannot be selected until they are.
 
         // ---- Read existing config for re-run defaults ----
         let (default_mux, default_agents) = config_writer::read_existing_selections();

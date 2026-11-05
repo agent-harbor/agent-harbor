@@ -93,7 +93,11 @@ fn filter(mut inbox: InboxResponse, args: &InboxListArgs) -> Result<InboxRespons
 pub fn list_lines(items: &[InboxItem]) -> Vec<String> {
     let mut lines = Vec::new();
     for item in items {
-        let label = item.session.label();
+        // An item a daemon relays from a connected server names it.
+        let label = match &item.server {
+            Some(server) => format!("{} [{server}]", item.session.label()),
+            None => item.session.label(),
+        };
         lines.push(format!(
             "{:>2}. {:<16} {}  {}  {}",
             item.position,

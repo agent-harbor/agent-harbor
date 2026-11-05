@@ -256,8 +256,11 @@ impl WizardState {
 
         let browser_selected = vec![false; browser_profiles.len()];
 
+        // The migration step is offered only when some profile still has a
+        // service the managed profile does not hold; otherwise vault sync
+        // already covers every local session and the step is omitted.
         let plan = StepPlan::compute(
-            !browser_profiles.is_empty(),
+            browser_profiles.iter().any(DetectedBrowserProfile::has_unsynced_services),
             &connection,
             &modes,
             sign_in_previously_skipped,
@@ -1817,16 +1820,58 @@ mod tests {
             version: None,
             available: true,
             authenticated: true,
+            already_synced: false,
+            credential_source: ah_core::onboard::CredentialSource::SystemImportable,
         }]
     }
 
+    /// One browser profile with a ChatGPT session the managed profile does not
+    /// hold yet. Detection only reports profiles with a session to offer, so
+    /// the fixture must have one too; otherwise the migration step is rightly
+    /// omitted and the step plan under test would not be the real one.
     fn sample_browser_profiles() -> Vec<DetectedBrowserProfile> {
         vec![DetectedBrowserProfile {
             browser_name: "chrome".into(),
             profile_name: "Default".into(),
             profile_path: std::path::PathBuf::from("/tmp/profile"),
-            services: vec![],
+            services: vec![ServiceCookieStatus {
+                service: "ChatGPT".into(),
+                has_cookies: true,
+                already_synced: false,
+            }],
         }]
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_browser_step_is_omitted_when_vault_sync_covers_every_session() {
+        // Every local session is already in the managed profile, so there is
+        // nothing to migrate and the step must not be offered.
+        let synced = vec![DetectedBrowserProfile {
+            browser_name: "chrome".into(),
+            profile_name: "Default".into(),
+            profile_path: std::path::PathBuf::from("/tmp/profile"),
+            services: vec![ServiceCookieStatus {
+                service: "ChatGPT".into(),
+                has_cookies: true,
+                already_synced: true,
+            }],
+        }];
+        let (muxes, agents) = (sample_muxes(), sample_agents());
+        let mut connection =
+            PlatformConnectionStatus::signed_out("agent-harbor.com", "test-machine");
+        connection.signed_in = true;
+        let state = WizardState::new(
+            inputs(muxes, agents, connection, both_modes_on_offer(), synced),
+            None,
+            &[],
+        );
+        assert_eq!(state.plan.number_of(WizardPhase::BrowserMigration), None);
+        assert_eq!(
+            state.plan.len(),
+            3,
+            "agents, run-modes and the mux step only"
+        );
     }
 
     use ah_core::resident::ModeStatus;
@@ -1893,6 +1938,8 @@ mod tests {
                 version: Some("1.0".into()),
                 available: true,
                 authenticated: true,
+                already_synced: false,
+                credential_source: ah_core::onboard::CredentialSource::SystemImportable,
             },
             DetectedAgent {
                 id: "codex".into(),
@@ -1900,6 +1947,8 @@ mod tests {
                 version: None,
                 available: true,
                 authenticated: false,
+                already_synced: false,
+                credential_source: ah_core::onboard::CredentialSource::None,
             },
             DetectedAgent {
                 id: "copilot".into(),
@@ -1907,6 +1956,8 @@ mod tests {
                 version: None,
                 available: false,
                 authenticated: false,
+                already_synced: false,
+                credential_source: ah_core::onboard::CredentialSource::None,
             },
         ];
         WizardState::new(
@@ -2035,6 +2086,8 @@ mod tests {
                 version: None,
                 available: true,
                 authenticated: true, // must be authenticated to be pre-selectable
+                already_synced: false,
+                credential_source: ah_core::onboard::CredentialSource::SystemImportable,
             },
             DetectedAgent {
                 id: "gemini".into(),
@@ -2042,6 +2095,8 @@ mod tests {
                 version: None,
                 available: true,
                 authenticated: true,
+                already_synced: false,
+                credential_source: ah_core::onboard::CredentialSource::SystemImportable,
             },
         ];
 
@@ -2076,6 +2131,8 @@ mod tests {
                 version: None,
                 available: true,
                 authenticated: false, // installed but NOT authenticated
+                already_synced: false,
+                credential_source: ah_core::onboard::CredentialSource::None,
             },
             DetectedAgent {
                 id: "gemini".into(),
@@ -2083,6 +2140,8 @@ mod tests {
                 version: None,
                 available: true,
                 authenticated: true,
+                already_synced: false,
+                credential_source: ah_core::onboard::CredentialSource::SystemImportable,
             },
         ];
 
@@ -2114,6 +2173,8 @@ mod tests {
                 version: None,
                 available: true,
                 authenticated: true,
+                already_synced: false,
+                credential_source: ah_core::onboard::CredentialSource::SystemImportable,
             },
             DetectedAgent {
                 id: "codex".into(),
@@ -2121,6 +2182,8 @@ mod tests {
                 version: None,
                 available: true,
                 authenticated: false, // should be skipped
+                already_synced: false,
+                credential_source: ah_core::onboard::CredentialSource::None,
             },
             DetectedAgent {
                 id: "gemini".into(),
@@ -2128,6 +2191,8 @@ mod tests {
                 version: None,
                 available: true,
                 authenticated: true,
+                already_synced: false,
+                credential_source: ah_core::onboard::CredentialSource::SystemImportable,
             },
         ];
 
@@ -2165,6 +2230,8 @@ mod tests {
             version: None,
             available: true,
             authenticated: false,
+            already_synced: false,
+            credential_source: ah_core::onboard::CredentialSource::None,
         }];
 
         let mut state = WizardState::new(
@@ -2198,6 +2265,8 @@ mod tests {
             version: Some("1.0".into()),
             available: true,
             authenticated: true,
+            already_synced: false,
+            credential_source: ah_core::onboard::CredentialSource::SystemImportable,
         }];
         let browsers = vec![
             DetectedBrowserProfile {
@@ -2208,14 +2277,17 @@ mod tests {
                     ServiceCookieStatus {
                         service: "ChatGPT".into(),
                         has_cookies: true,
+                        already_synced: false,
                     },
                     ServiceCookieStatus {
                         service: "Claude".into(),
                         has_cookies: true,
+                        already_synced: false,
                     },
                     ServiceCookieStatus {
                         service: "Gemini".into(),
                         has_cookies: false,
+                        already_synced: false,
                     },
                 ],
             },
@@ -2226,6 +2298,7 @@ mod tests {
                 services: vec![ServiceCookieStatus {
                     service: "Gemini".into(),
                     has_cookies: true,
+                    already_synced: false,
                 }],
             },
         ];
