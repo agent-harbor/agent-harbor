@@ -256,22 +256,22 @@
     - spec: specs/Public-Telemetry-Badges.md
       sections: Session-Level Git & PR Attribution in .ahr Recordings (item 4, SessionGitCommitAttributed); Analytics Store & Rollup Extensions (derivation validation)
       summary: Adds the patch_id_sha256 field the ledger's secondary key needs and no M1 event carried: hex(SHA256("ah-badge-patch-v1:" || git patch-id --stable of the commit's diff-tree -p -M --root patch)), empty for a merge or an empty commit and for JSON recorded before the field existed; private like the fingerprints. Derivations and the ledger refuse a patch id that is neither empty nor 64 lowercase hex.
-      commits: (uncommitted)
+      commits: 3833a27ae
       approval: pending
     - spec: specs/Public-Telemetry-Badges.md
       sections: Server-Side Verification & Deduplication (item 2, Commit & PR Deduplication Ledger)
       summary: States what the spec left open: a session belongs to the user who created its task (tasks.created_by_user_id); a commit id already in the ledger only widens its observation times; the same patch id in the same repository is the same change, whose row moves to the most recently observed id and keeps its first line counts; another repository's copy is a different commit; a commit counts in the windows at the earliest observation of any of its forms; opened/merged requests fold into one row (merged final, earliest times kept, newest head), and an updated observation alone admits no request.
-      commits: (uncommitted)
+      commits: 3833a27ae
       approval: pending
     - spec: specs/Public-Telemetry-Badges.md
       sections: Analytics Store & Rollup Extensions (What each window counts; retention window); HTTP Endpoints & Caching Contract (Rate Limiting & Pre-Computed Materialization)
       summary: Events count in a window by their own timestamps, nothing after the evaluation instant; autonomous sessions are sessions with activity in the window that are in progress or completed (failed, cancelled, stopped, finished and reclaimed are not runs); agent families are the agent display names of sessions with activity in the window; the retention window is 90 days, and the active project count takes commit projects only (only commit events carry a project fingerprint). The rollup materialized in a 5-minute bucket is evaluated at the bucket's start, and its row records the bucket and the configuration revision; a save deletes it in the save's transaction.
-      commits: (uncommitted)
+      commits: 3833a27ae
       approval: pending
     - spec: specs/Public-Telemetry-Badges.md
       sections: Privacy & Opt-In Controls (opening paragraph); Privacy & Redaction Rules (item 2)
       summary: Every visibility flag defaults to false, not only enabled, matching the initiative's "default-off per-category opt-in"; the token breakdown shows only together with expose_token_counts, since the split sums to the total it would otherwise reveal; and expose_codebase_totals shows the code, documentation and test totals but no repository count, which only expose_project_and_repo_counts reveals (added in review: the public rollup had carried the inventory's repository count under the codebase flag).
-      commits: (uncommitted)
+      commits: 3833a27ae
       approval: pending
 
 *** Implementation Details
