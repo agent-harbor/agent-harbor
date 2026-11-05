@@ -1,0 +1,66 @@
+#+TITLE: A quarantined FSKit attachment that will not detach fails every reconcile pass on a Mac, every five minutes
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-05
+  :observed_in: fleet Mac m3, daemon.log of its primary daemon (agent-harbor-cli 0.6.16), reported by the fleet manager
+  :area: crates/ah-fs-snapshots/src/reconciler.rs (the quarantine =Destroy= arm), crates/ah-fs-snapshots/src/resource_provider/fskit.rs (=destroy=)
+  :specs: [[file:../specs/Task-Resource-Management.md][Task-Resource-Management.md]] "Unknown resources are quarantined, never deleted on first sight"; [[file:../specs/Durable-Execution-State-and-HA.md][Durable-Execution-State-and-HA.md]] §3
+  :blocking: no
+  :END:
+
+* Observed
+
+  Every five minutes, m3's daemon logs:
+
+  #+begin_example
+  WARN ah_fs_snapshots::reconciler: destroying quarantined unknown resource after scan/age threshold provider=agentharborfs-fskit identity=/dev/disk13
+  WARN ... M3: full reconcile pass failed; continuing ... destroy /dev/disk13 failed: Snapshot clea…
+  #+end_example
+
+  =/dev/disk13= is a disk image attached from the Agent Harbor cache
+  directory (the FSKit provider inventories =hdiutil info= entries whose
+  backing image lies under the cache marker, and names each by its whole-disk
+  device). No intent row names it, so it is quarantined; once it has been seen
+  in enough scans and is old enough, the reconciler destroys it with a plain
+  =hdiutil detach /dev/disk13=, and that fails (the message is cut off in the
+  report; the error is =Error::snapshot_cleanup("fskit destroy … failed: <hdiutil stderr>")=).
+
+  The reconciler propagates the failure with =?= out of the provider's whole
+  pass (=reconciler.rs=, the =QuarantineDecision::Destroy= arm). So:
+
+  - the rest of that provider's quarantine candidates and the
+    confirm-before-terminal re-inventory (step 7) are skipped for the pass,
+    including confirmations for resources reaped earlier in it;
+  - the next pass reaches the same device first, fails the same way, and the
+    loop repeats for as long as the image stays attached;
+  - an operator is "alerted" (=mark_alerted=, the WARN) on every pass, which
+    turns the alert into log noise.
+
+* Expected
+
+  - One resource that cannot be destroyed must not fail the provider's pass.
+    The failure belongs in the pass report against that identity (held with
+    the reason, or a per-resource destroy error), and the pass carries on with
+    the other candidates and the confirmation step.
+  - A destroy that keeps failing is held with its reason and alerted once, not
+    retried and re-alerted every pass; the spec's quarantine sequence ends in
+    deletion "only then", so a deletion that cannot complete needs a recorded,
+    operator-visible state rather than an endless retry.
+  - The reason the detach fails should be found. Likely candidates, not yet
+    checked on m3: the attachment still has a mounted volume (=hdiutil detach=
+    without =-force= refuses a busy disk, and the provider deliberately never
+    forces, [[file:../specs/AgentHarborFS/FsKit-Resource-Management.md][FsKit-Resource-Management.md]] A3), so the mount (teardown rank 0)
+    must be torn down first but was not inventoried; or the image belongs to a
+    live session of another daemon on the host that shares the cache
+    directory, in which case the cache-dir scope (=deployment_id: None=) is
+    too wide an ownership test for destruction.
+
+* Next step
+
+  Read the full error line on m3 (=hdiutil info= for =/dev/disk13= and its
+  mounts, and which process holds the backing image), then fix the
+  reconciler's per-resource error handling test-first: a provider stub whose
+  =destroy= fails for one identity must leave the pass =Ok=, report that
+  identity, and still destroy and confirm the others.

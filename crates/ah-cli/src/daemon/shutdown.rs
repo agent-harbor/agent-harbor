@@ -99,13 +99,57 @@ impl StallPoint {
 /// The endpoints the watchdog releases when it forces the exit. PID files are
 /// removed only while they still name this process; sockets only while the
 /// main PID file still names it (once it does not, a successor may already be
-/// bound at the same paths).
+/// bound at the same paths) and only while each is still the file this daemon
+/// bound ([`OwnedSocket`]).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct OwnedEndpoints {
     pub owner_pid: u32,
     pub pid_file: PathBuf,
     pub extra_pid_files: Vec<PathBuf>,
-    pub sockets: Vec<PathBuf>,
+    pub sockets: Vec<OwnedSocket>,
+}
+
+/// A socket path and the file this daemon bound there, by device and inode.
+///
+/// A path alone does not say whose socket it is: another daemon may have
+/// rebound it, the primary's shared task-manager socket that an isolated
+/// daemon also records, for one. The watchdog unlinks only a socket whose
+/// file is still the one recorded, as `SocketCleanup` does on the ordinary
+/// path, and never one it could not identify.
+#[derive(Debug, Clone)]
+pub(crate) struct OwnedSocket {
+    pub path: PathBuf,
+    identity: Option<(u64, u64)>,
+}
+
+impl OwnedSocket {
+    /// The socket at `path` as it is now (called once this daemon has bound
+    /// it).
+    pub(crate) fn bound(path: PathBuf) -> Self {
+        let identity = file_identity(&path);
+        Self { path, identity }
+    }
+
+    /// Whether `path` still holds the file this daemon bound.
+    fn still_ours(&self) -> bool {
+        self.identity.is_some() && file_identity(&self.path) == self.identity
+    }
+}
+
+fn file_identity(path: &std::path::Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(path)
+            .ok()
+            .map(|metadata| (metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        // A Windows named pipe has no file to compare; it is not unlinked.
+        let _ = path;
+        None
+    }
 }
 
 struct PhaseState {
@@ -298,7 +342,7 @@ impl Drop for ShutdownWatchdog {
 /// (and coverage dumps of an instrumented build). On Windows the process ends
 /// with `std::process::exit` (`ExitProcess`), which can still wedge in DLL
 /// detach; that is not covered here.
-fn exit_now(code: i32) -> ! {
+pub(crate) fn exit_now(code: i32) -> ! {
     #[cfg(unix)]
     {
         // SAFETY: `_exit` takes an integer and never returns.
@@ -337,8 +381,8 @@ fn release_owned_endpoints(endpoints: &OwnedEndpoints) {
         .flatten()
         .is_some_and(|pf| pf.pid == endpoints.owner_pid);
     if still_named {
-        for socket in &endpoints.sockets {
-            remove_if_present(socket);
+        for socket in endpoints.sockets.iter().filter(|socket| socket.still_ours()) {
+            remove_if_present(&socket.path);
         }
     }
     for path in std::iter::once(&endpoints.pid_file).chain(endpoints.extra_pid_files.iter()) {
@@ -397,7 +441,7 @@ mod tests {
             owner_pid: 111,
             pid_file: pid_path.clone(),
             extra_pid_files: vec![legacy.clone()],
-            sockets: vec![sock.clone()],
+            sockets: vec![OwnedSocket::bound(sock.clone())],
         });
         assert!(!pid_path.exists(), "own PID file must be released");
         assert!(!sock.exists(), "own socket must be released");
@@ -419,10 +463,40 @@ mod tests {
             owner_pid: 111,
             pid_file: pid_path.clone(),
             extra_pid_files: vec![],
-            sockets: vec![sock.clone()],
+            sockets: vec![OwnedSocket::bound(sock.clone())],
         });
         assert!(pid_path.exists());
         assert!(sock.exists(), "a successor's socket must never be unlinked");
+    }
+
+    /// A socket path another daemon has rebound is not this daemon's, even
+    /// while its own PID file still names it: an isolated daemon records the
+    /// primary's shared task-manager socket path, and its stuck shutdown must
+    /// not unlink the primary's socket.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_socket_another_daemon_rebound_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_path = dir.path().join("server.pid");
+        let shared = dir.path().join("task-manager.sock");
+        write_pid_file_atomic(&pid_path, &pid_file_for(&pid_path, 111)).unwrap();
+        std::fs::write(&shared, b"ours").unwrap();
+        let ours = OwnedSocket::bound(shared.clone());
+        // The primary rebinds the path: a new file in its place.
+        std::fs::remove_file(&shared).unwrap();
+        std::fs::write(&shared, b"the primary's").unwrap();
+        release_owned_endpoints(&OwnedEndpoints {
+            owner_pid: 111,
+            pid_file: pid_path.clone(),
+            extra_pid_files: vec![],
+            sockets: vec![ours],
+        });
+        assert!(!pid_path.exists(), "own PID file must be released");
+        assert_eq!(
+            std::fs::read(&shared).unwrap(),
+            b"the primary's",
+            "the rebound socket must not be unlinked"
+        );
     }
 
     /// Status the helper process exits with when the watchdog let it live.

@@ -617,6 +617,12 @@ prepare-nix-home-manager-switch-base:
 test-nix-home-manager-switch:
     {{root-dir}}/tests/nix-home-manager-switch/run-switch-test.sh
 
+# The Home Manager module's activation step hands the user's daemon over on
+# macOS as on Linux: it evaluates the module per platform and runs the
+# generated step with stub `ah` and `nix-store`. No VM, no Docker.
+test-nix-home-manager-module:
+    {{root-dir}}/tests/nix-home-manager-module/activation-hands-over-on-every-platform.sh
+
 # Run the NixOS VM-backed N -> N+1 system switch-flow integration test.
 test-nixos-system-switch:
     {{root-dir}}/tests/nix-nixos-system-switch/run-switch-test.sh
@@ -1148,6 +1154,11 @@ test-incremental-migration-embedding *args:
 [positional-arguments]
 test-rust-package-focused pkg *args: clean-ci-skipped-tests
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single'"$(shift; {{quote-args}})"
+
+[doc("Run the LU-M3 attached-viewer tests (they need the attach-tui-seam feature)")]
+[positional-arguments]
+test-live-upgrades-viewer *args: clean-ci-skipped-tests
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --features attach-tui-seam --profile single -E "binary(live_upgrades_m3)" '"$({{quote-args}})"
 
 # Plugin Framework X10: the complete `ah-plugin-host` package — its unit tests
 # and the integration tests the generic `--lib` shard never runs — except the

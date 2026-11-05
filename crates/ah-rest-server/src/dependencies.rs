@@ -4892,10 +4892,24 @@ impl DefaultServerDependencies {
                         Some(Arc::clone(db.account_limit_changes())),
                     );
             }
+            // An account's auth mode: this server's own credential registry
+            // first, then the limit provider its account limits name, which
+            // on a hub covers the accounts a remote proxy host pushed (a
+            // remote-mode fleet session's serving account is one of those).
+            let mut auth_modes: Vec<Arc<dyn crate::cache_warmth::AccountAuthModes>> = Vec::new();
             if let Some(registry) = config.credential_registry.clone() {
-                builder = builder.auth_modes(Arc::new(
-                    crate::cache_warmth::RegistryAuthModes::new(registry),
-                ));
+                auth_modes.push(Arc::new(crate::cache_warmth::RegistryAuthModes::new(
+                    registry,
+                )));
+            }
+            if !real_hosted {
+                auth_modes.push(Arc::new(crate::cache_warmth::DatabaseAuthModes::new(
+                    Arc::clone(&db),
+                )));
+            }
+            if !auth_modes.is_empty() {
+                builder =
+                    builder.auth_modes(Arc::new(crate::cache_warmth::ChainedAuthModes(auth_modes)));
             }
             builder.build()
         };
