@@ -3285,6 +3285,15 @@ pub struct SessionActivity {
         skip_serializing_if = "Option::is_none"
     )]
     pub cache_warmth: Option<SessionCacheWarmth>,
+    /// The session is `running`, but the daemon that answered restarted and
+    /// has not heard from the session's recorder since: the recorder still
+    /// runs and is expected to reconnect (`specs/Live-Upgrades.md` § Display,
+    /// OD-5). Clients show it as `reconnecting`, never as `stopped`. It is a
+    /// field beside the status rather than a `SessionStatus`, because older
+    /// clients and servers reject a status they do not know. Absent (false)
+    /// otherwise, and from servers that predate it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reconnecting: bool,
 }
 
 /// The state of a session's prompt-cache warmth estimate.

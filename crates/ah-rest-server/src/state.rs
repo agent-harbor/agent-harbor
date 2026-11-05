@@ -2455,6 +2455,11 @@ pub struct AppState {
     /// default tracker hydrates each session from its history when the inbox
     /// first reads it.
     pub inbox: crate::inbox::InboxTracker,
+    /// The sessions whose recorder has not reconnected since this daemon
+    /// started (`specs/Live-Upgrades.md` OD-5): `reconnecting` on session list
+    /// and detail responses. The daemon's recording aggregator opens and
+    /// closes it; elsewhere it stays empty.
+    pub reconnect_window: crate::reconnect_window::ReconnectWindow,
 
     /// Bounded store for server-side always-on voice VAD sessions.
     pub voice_always_on: Arc<VoiceAlwaysOnStore>,
