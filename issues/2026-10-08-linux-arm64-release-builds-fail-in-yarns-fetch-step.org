@@ -284,7 +284,8 @@
     The candidate fix is =taskPoolMode: async= in =.yarnrc.yml= (or
     =YARN_TASK_POOL_MODE=async= in the three arm64 jobs only), which kept the
     fetch under 3 GiB here at the cost of about 15 s. A contract test can
-    pin the setting, and the fix lands as interim milestone BPP-M2j. Raising
+    pin the setting, and the fix lands as an interim milestone (BPP-M2k:
+    BPP-M2j became the diagnostic, see the next section). Raising
     the guests' memory is the infra-side alternative (=metacraft-pm/issues/=,
     see "Where the runner half belongs" above).
   - 139 or 135: a native crash of =node= on aarch64. Keep the guest and
@@ -294,3 +295,105 @@
 
   Changing the workflow to run this needs the operator's approval and a CI
   slot, so this record does not change =release.yml=.
+
+* 2026-11-05: the next release dry run collects the answer (BPP-M2j)
+
+  The operator asked for the diagnostic to run in the next release dry run,
+  which runs anyway to confirm BPP-M2h. It is not a fix: nothing about the
+  install changes, and the arm64 artifacts stay best-effort.
+
+** What changed
+
+  =release.yml= has a temporary step, "Diagnose the failed arm64 Yarn
+  install (temporary)", in exactly the three Linux arm64 jobs. It directly
+  follows the step that runs their Yarn install, now marked =id: arm64-yarn=:
+  "Build WebUI CSR assets for embedding" (portable aarch64), "Install
+  dependencies" (Electron arm64) and "Build WebUI CSR assets + Docker image"
+  (Docker arm64, which also builds the image, so its Docker half failing runs
+  the step too). It is one YAML anchor in =build-portable-linux-aarch64= and
+  two aliases.
+
+  It runs only if that step failed (=failure() && steps.arm64-yarn.outcome ==
+  'failure'=). It has =continue-on-error: true= and a 5-minute timeout, and
+  its script starts with =set +e=, ends with =exit 0= and runs every command
+  with =|| true=. So a passing job never runs it, and a failing job still
+  fails with the same step's exit 1. It prints no environment and holds no
+  =${{ }}= expression, so no secret. =tests/arm64_yarn_failure_diagnostics_contract.py=
+  (=just test-arm64-yarn-failure-diagnostics-contract=, also in ci.yml's lint
+  job) pins all of that and executes the script with every tool present,
+  with all of them failing, and with only one kernel log source working.
+
+  It prints, in order:
+
+  - =nproc=, =free -m= and =swapon --show=: the guest's CPUs, memory and
+    swap, which this record could not find anywhere;
+  - =oom_kill= from =/proc/vmstat=: OOM kills since boot, readable without
+    root;
+  - =memory.max=, =memory.peak=, =memory.swap.max= and =memory.events= of the
+    step's cgroup and of each ancestor up to the root. The step runs in the
+    runner's cgroup, like the Yarn that failed, and =memory.events=
+    =oom_kill= counts kills by any OOM killer (cgroup or global) in that
+    subtree
+    (https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-interface-files);
+  - the kernel log's lines matching =out of memory=, =oom-kill=,
+    =oom_reaper=, =killed process=, =segfault=, =unhandled= or =bus error=,
+    the last 40. It tries =sudo -n dmesg -T=, =dmesg -T=, =sudo -n
+    journalctl -k -b= and =journalctl -k -b= in turn. No document in this
+    workspace says whether these guests have passwordless sudo (the
+    workflow's IPv6 step uses =sudo= and tolerates its failure), and
+    =kernel.dmesg_restrict=1= denies an unprivileged =dmesg=, so =-n= keeps
+    sudo from prompting and a failed source falls through to the next. When
+    none works it prints "(no kernel log readable: ...)";
+  - =/proc/sys/debug/exception-trace= (a native crash is logged only when it
+    is 1) and =/proc/sys/kernel/core_pattern=;
+  - =ulimit -a=.
+
+  On home-pc the script was run after a real OOM kill: =python3= allocating
+  600 MiB in a =systemd-run --user --scope -p MemoryMax=200M -p
+  MemorySwapMax=0= scope, the script then run in the same scope. It printed
+  the scope's =memory.events= with =oom_kill 1= and =memory.peak= at the
+  limit, and the kernel's "Memory cgroup out of memory: Killed process …
+  (python3)" line. home-pc's sudo needs a password and has
+  =dmesg_restrict=1=, so both =dmesg= forms failed and the line came from
+  the unprivileged =journalctl -k=. It exited 0.
+
+** Why the install command is unchanged
+
+  The diagnostic under "Next: the diagnostic" runs =node
+  .yarn/releases/yarn-4.13.0.cjs install= in place of =yarn install=, so the
+  shell sees the inner Yarn's 128+signal status. That changes the step's
+  exit status (1 becomes 137, 139, …), and in two of the three jobs the
+  install runs inside =scripts/build-webui-csr-embed.sh=, which the x64 and
+  macOS jobs share. Preserving the status and output exactly would need a
+  wrapper in that shared script, a change to every job's install that a
+  diagnostic for three jobs should not make. The kernel's evidence
+  is used instead. It names an OOM kill always, and a native crash when
+  =exception-trace= is 1. It cannot name a signal sent from user space,
+  which is the one case this run can leave open.
+
+** How to read the next dry run
+
+  Open the diagnostic step of each failed Linux arm64 job.
+
+  - OOM kill: =oom_kill= above 0 in =/proc/vmstat= or in the runner cgroup's
+    =memory.events=, and an "Out of memory: Killed process <pid> (node)" or
+    "Memory cgroup out of memory" line. The =oom-kill:constraint== line says
+    which limit was hit: =CONSTRAINT_MEMCG= is a cgroup limit (its
+    =memory.max= is printed), =CONSTRAINT_NONE= the whole guest (=free -m=
+    gives its size). The cause is the guests' memory. The candidate fix is
+    =taskPoolMode: async= (see "Next: the diagnostic"), as interim milestone
+    BPP-M2k after the operator approves it, or more guest memory on the
+    infra side. Then remove this diagnostic, its contract and its ci.yml
+    step.
+  - Native crash: a =node[<pid>]: segfault …= or =unhandled …= line, and
+    =oom_kill= unchanged. Keep a guest and collect a core, as that section
+    says.
+  - Neither, with a readable kernel log: the inner Yarn was not killed by the
+    kernel. A signal from user space, or a cause this record has not
+    considered. Record it here before changing anything.
+  - Neither, and the kernel log unreadable: the counters still answer the OOM
+    question (0 means no OOM kill in the guest), but a native crash is not
+    ruled out. Record the sudo result here, for the infra runbook.
+  - The jobs pass: the step does not run. The failure needs the overloaded
+    host; record that here and keep the diagnostic for the next run.
+
