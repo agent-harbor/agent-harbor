@@ -2341,7 +2341,23 @@ jobs:
             ~\.cargo\git\db
             ~\.cargo\git\checkouts
             target
-          key: cargo-windows-v3-${{ runner.arch }}-${{ hashFiles('**/Cargo.lock') }}
+          # `hashFiles('**/Cargo.lock')` fails here, and fails the whole job with
+          # "The template is not valid ... couldn't finish within 120 seconds".
+          # The `**` walks the entire worktree, which by this point holds
+          # `node_modules` (yarn install runs just above it) and `target`
+          # -- over 177,000 files between them -- on a filesystem where that
+          # traversal does not finish inside GitHub's 120 s cap for hashFiles.
+          # It was invisible for a month because `Install Playwright browsers`
+          # always consumed the job before this step was reached; run
+          # 41980483455 is the first that got here.
+          #
+          # Naming the lock files removes the traversal, and is also more
+          # correct: `**` additionally matched `PoC/voice-mode/*/Cargo.lock`
+          # and a test fixture's lock under `crates/cargo-test-catalog`, none
+          # of which this cache's contents depend on, so unrelated edits to
+          # them churned the key. The `v3` prefix and its `restore-keys` are
+          # kept so an existing cache still restores by prefix.
+          key: cargo-windows-v3-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'platform/Cargo.lock') }}
           restore-keys: |
             cargo-windows-v3-${{ runner.arch }}-
 

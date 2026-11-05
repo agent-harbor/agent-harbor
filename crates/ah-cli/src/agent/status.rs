@@ -622,8 +622,11 @@ impl AgentStatusArgs {
             SessionEvent::SessionRepoInventorySample(e) => {
                 let timestamp = format_timestamp(e.timestamp);
                 println!(
-                    "[{}] REPOSITORY INVENTORY: {} code / {} doc lines, {} tests",
-                    timestamp, e.tracked_code_loc, e.tracked_doc_loc, e.tracked_test_count
+                    "[{}] REPOSITORY INVENTORY: {} code / {} doc lines, {}",
+                    timestamp,
+                    e.tracked_code_loc,
+                    e.tracked_doc_loc,
+                    e.test_count_label()
                 );
             }
             SessionEvent::SessionDeepResearchCompleted(e) => {
