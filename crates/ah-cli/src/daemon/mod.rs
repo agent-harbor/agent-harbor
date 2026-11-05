@@ -53,6 +53,7 @@ pub fn this_process_exits_after_the_daemon() {
 }
 pub mod footprint;
 pub(crate) mod handover;
+pub mod idle;
 pub mod modes;
 pub mod runtime;
 pub mod serve;
@@ -273,7 +274,7 @@ pub enum InstalledVersionStorageMode {
 impl DaemonArgs {
     pub async fn run(self, config: &crate::config::ConfigResult, json: bool) -> Result<()> {
         match self.command {
-            DaemonSubcommands::Autostart(args) => args.run(json).await,
+            DaemonSubcommands::Autostart(args) => args.run(config, json).await,
             DaemonSubcommands::RemoteTasks(args) => args.run(config, json).await,
             DaemonSubcommands::Serve(args) => args.run().await,
             DaemonSubcommands::Status(args) => args.run(json).await,

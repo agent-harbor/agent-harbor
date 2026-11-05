@@ -380,6 +380,14 @@ pub trait TaskController: Send + Sync {
         AgentProcessOwnership::NotRunning
     }
 
+    /// How many sessions this controller launched whose agent process it still
+    /// runs. The per-user daemon does not idle out while any does, because its
+    /// sessions end with it (Auto-Daemonization.md §_Activity and idle
+    /// shutdown_). Controllers that own no processes run none.
+    async fn running_session_count(&self) -> usize {
+        0
+    }
+
     /// Reserve the complete dormant-resume recipe before it can allocate a
     /// workspace. Implementations without local allocation may use the no-op
     /// default; the production executor rejects duplicate or already-running
@@ -671,6 +679,10 @@ impl TaskController for TaskExecutor {
 
     async fn agent_process_ownership(&self, session_id: &str) -> AgentProcessOwnership {
         self.agent_process_ownership(session_id).await
+    }
+
+    async fn running_session_count(&self) -> usize {
+        self.running_session_count().await
     }
 
     async fn reserve_resumed_task(

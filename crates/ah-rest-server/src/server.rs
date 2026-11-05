@@ -3232,6 +3232,24 @@ impl Server {
         app
     }
 
+    /// Report every REST request to `observer`, from its arrival until its
+    /// response body has been sent or dropped.
+    ///
+    /// The per-user daemon's idle timer uses this: REST traffic never touches
+    /// its IPC sockets, so without it a daemon serving only REST clients would
+    /// look idle (Auto-Daemonization.md §_Activity and idle shutdown_). The
+    /// layer wraps the whole application, the WebUI assets included.
+    pub fn with_request_activity(
+        mut self,
+        observer: std::sync::Arc<dyn crate::request_activity::RequestActivityObserver>,
+    ) -> Self {
+        self.app = self.app.layer(axum::middleware::from_fn_with_state(
+            observer,
+            crate::request_activity::observe_request,
+        ));
+        self
+    }
+
     /// Bind the server to its configured address without starting to serve requests.
     ///
     /// This allows callers to discover the actual bound address before the server

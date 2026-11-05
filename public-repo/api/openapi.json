@@ -14126,6 +14126,11 @@
             },
             "description": "Minimal AHR `Data`/`Resize` event range needed to render the state,\nwhen requested."
           },
+          "firstLineIndex": {
+            "type": "integer",
+            "description": "Absolute line index (the numbering of [`RecordingMoment::terminal_line`])\nof `grid[0]`: 0 until the replay passes its scrollback cap, then the\nnumber of lines that have dropped off the top. Absolute line `n` is\n`grid[n - firstLineIndex]` (specs/ah-agent-record.md section 7.7).\nServers that predate the field omit it, which reads as 0.",
+            "minimum": 0
+          },
           "grid": {
             "type": [
               "array",
@@ -14134,7 +14139,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Rendered plain-text grid lines (scrollback + screen), when requested."
+            "description": "Rendered plain-text grid lines (scrollback + screen), when requested:\nthe lines the replay still holds, oldest to newest."
           },
           "moment": {
             "oneOf": [

@@ -14289,9 +14289,17 @@ pub struct RecordingSeekResponse {
     /// Terminal dimensions of the rendered state.
     pub cols: u16,
     pub rows: u16,
-    /// Rendered plain-text grid lines (scrollback + screen), when requested.
+    /// Rendered plain-text grid lines (scrollback + screen), when requested:
+    /// the lines the replay still holds, oldest to newest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grid: Option<Vec<String>>,
+    /// Absolute line index (the numbering of [`RecordingMoment::terminal_line`])
+    /// of `grid[0]`: 0 until the replay passes its scrollback cap, then the
+    /// number of lines that have dropped off the top. Absolute line `n` is
+    /// `grid[n - firstLineIndex]` (specs/ah-agent-record.md section 7.7).
+    /// Servers that predate the field omit it, which reads as 0.
+    #[serde(default)]
+    pub first_line_index: usize,
     /// Minimal AHR `Data`/`Resize` event range needed to render the state,
     /// when requested.
     #[serde(default, skip_serializing_if = "Option::is_none")]

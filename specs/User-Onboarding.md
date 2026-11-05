@@ -781,9 +781,9 @@ was previously unset.
 
 **What these are, mechanically.** Neither checkbox installs software. The
 service artifacts were laid down by the installer or the OS package, with the
-privileges that step already had; these toggles activate _modes_ of
-already-installed software — a per-user login registration and a data row
-respectively. The full model, including the modes onboarding does **not** ask
+privileges that step already had, including the per-user startup service; these
+toggles activate _modes_ of already-installed software — the run-at-startup
+setting and a data row respectively. The full model, including the modes onboarding does **not** ask
 about (quick-launch shortcuts, always-on voice), is in
 [Auto-Daemonization.md](Auto-Daemonization.md) §_Resident modes_.
 
@@ -795,10 +795,17 @@ much of a fleet if the machine they are sitting at contributes nothing to it.
 
 **Behavior — "Start Agent Harbor automatically":**
 
-- Confirming with the box checked calls `set_mode(Autostart, true)`, which
-  writes the per-user login registration (LaunchAgent / `systemd --user` unit /
-  `HKCU\…\Run` entry) through the same three backends
-  `crates/ah-background/src/autostart.rs` already implements for the Tier-1 launcher.
+- Confirming with the box checked calls `set_mode(Autostart, true)`
+  (`ah server autostart enable`), which sets `daemon.autostart = true`; with
+  it unchecked, `set_mode(Autostart, false)` (`ah server autostart disable`)
+  sets it to `false`. Either answer leaves the per-user startup service
+  (LaunchAgent / `systemd --user` unit / `HKCU\…\Run` entry) registered,
+  registering it first through the backends
+  `crates/ah-background/src/autostart.rs` already implements where the
+  installer did not. The setting decides whether that service starts a daemon
+  at login (product-owner decision of 2026-11-04,
+  [Auto-Daemonization.md](Auto-Daemonization.md) §_Toggling afterwards_).
+  Signing in during Step 1 does not change it.
 - **No elevation, ever.** If a platform offers no non-elevating per-user
   registration, `detect_modes()` reports it `unsupported`, the checkbox is
   omitted, and the step counter adjusts. It is never degraded into a sudo
@@ -850,11 +857,11 @@ autostart = true
 accept-remote-tasks = true
 ```
 
-Both keys record the user's **intent**. For `autostart` the platform
-supervisor's own registration is the source of truth for whether it is in
-effect, reported by `ah server autostart status`; for `accept-remote-tasks` the
-live enrollment state is, reported by `ah server remote-tasks status` and
-`ah enroll status`.
+Both keys record the user's choice. `autostart` is the run-at-startup setting
+the startup service reads at login; `ah server autostart status` reports it
+together with the registration the platform supervisor holds. For
+`accept-remote-tasks` the live enrollment state is reported by
+`ah server remote-tasks status` and `ah enroll status`.
 
 #### Step 3: Terminal Multiplexer Selection (Mandatory)
 
@@ -2369,9 +2376,9 @@ agents = ["codex", "claude-code", "copilot"]
 remote-server = "https://agent-harbor.com"
 
 [daemon]
-# "Start Agent Harbor automatically when this computer starts." Records the
-# user's intent; the platform supervisor's own login registration is the source
-# of truth for whether it is in effect (`ah server autostart status`).
+# "Start Agent Harbor automatically when this computer starts." The run-at-startup
+# setting: the always-registered startup service starts a daemon at login only
+# when this is true (`ah server autostart status`).
 autostart = true
 
 # "Let me start tasks on this computer from anywhere." When true and a platform

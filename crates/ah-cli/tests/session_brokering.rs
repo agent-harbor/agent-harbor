@@ -161,7 +161,7 @@ impl Fleet {
         let pid_file = tmp.path().join("daemon.pid");
         let control_sock = tmp.path().join("daemon.sock");
         let args = ServeArgs {
-            idle_timeout: 300,
+            idle_timeout: Some(300),
             daemon_child: false,
             pid_file: Some(pid_file.clone()),
             control_sock: Some(control_sock.clone()),

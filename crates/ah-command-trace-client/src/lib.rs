@@ -391,8 +391,11 @@ impl<IO: SocketIO> CommandTraceClient<IO> {
         if self.owns_connection() {
             Ok(self.fd)
         } else {
+            // `{:?}`, not `{}`: `SocketHandle` is a raw `c_void` pointer on
+            // Windows, which has no `Display`. A unix descriptor (`i32`)
+            // prints the same either way.
             Err(anyhow!(
-                "the command trace connection's descriptor {} was closed or reused by the program",
+                "the command trace connection's descriptor {:?} was closed or reused by the program",
                 self.fd
             ))
         }

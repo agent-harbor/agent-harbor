@@ -62,7 +62,7 @@ impl TestEnv {
 
     fn serve_args_with_recording(&self, idle_timeout: u64) -> ServeArgs {
         ServeArgs {
-            idle_timeout,
+            idle_timeout: Some(idle_timeout),
             daemon_child: false,
             pid_file: Some(self.pid_file.clone()),
             control_sock: Some(self.control_sock.clone()),
@@ -313,7 +313,7 @@ async fn recorder_auto_spawns_daemon_when_absent() {
         Box::pin(async move {
             counter.fetch_add(1, Ordering::SeqCst);
             ServeArgs {
-                idle_timeout: 30,
+                idle_timeout: Some(30),
                 daemon_child: false,
                 pid_file: Some(pid_file),
                 control_sock: Some(control_sock),
