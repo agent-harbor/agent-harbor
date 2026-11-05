@@ -121,7 +121,7 @@
 
 *** Deliverables
     - [X] One chunk reassembly (ah_rest_api_contract::llm_traffic_chunks) shared by ah_recorder::llm_traffic and TrafficView.
-    - [ ] The traffic routes and types in the OpenAPI document.
+    - [X] The traffic routes and types in the OpenAPI document.
     - [ ] The terminal recording at an exchange's time: ah agent replay --at, and a Terminal tab in both views.
 
 *** Verification
@@ -133,6 +133,15 @@
       status: passing
     - test_name: an_unknown_part_or_an_unreadable_head_is_not_fatal
       description: Unknown parts are refused and an unparsable head leaves the part readable.
+      status: passing
+    - test_name: test_openapi_spec_documents_the_llm_traffic_routes
+      description: The four traffic routes, their parameters and response schemas are documented.
+      status: passing
+    - test_name: test_openapi_spec_documents_the_llm_traffic_errors_and_defaults
+      description: The 403 body, the 400 and the inference default are documented.
+      status: passing
+    - test_name: llm_traffic_an_unparsable_request_still_has_object_params
+      description: params is an object on the parse-error path, as documented.
       status: passing
 
 *** Implementation Details
