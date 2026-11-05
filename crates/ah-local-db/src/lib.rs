@@ -81,6 +81,7 @@ pub mod task_operations;
 pub mod task_wait_events;
 pub mod team_members;
 pub mod team_membership;
+pub mod telemetry_badges;
 pub mod tenant;
 pub mod vault_storage;
 pub mod vm_lifecycle;
@@ -402,6 +403,13 @@ pub use session_parentage::SpawnParentage;
 /// session worktrees").
 pub use session_workspace_cleanups::{
     NewSessionWorkspaceCleanup, SessionWorkspaceCleanup, SessionWorkspaceCleanupStore,
+};
+/// Public telemetry badges (Public-Telemetry-Badges.md): a user's badge
+/// settings, the per-user deduplicated commit / request ledger, and the
+/// materialized per-user rollup.
+pub use telemetry_badges::{
+    BadgeLedgerStore, BadgeUserRollupStore, CommitLedgerOutcome, MaterializedBadgeRollup,
+    PullRequestLedgerOutcome, StoredTelemetryBadgeConfig, TelemetryBadgeConfigStore,
 };
 
 /// Admission control + per-workload connection budgets (Durable-Execution-

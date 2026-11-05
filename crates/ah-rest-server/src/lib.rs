@@ -168,6 +168,10 @@ pub mod task_graph;
 /// shared by program mode and graph execution.
 pub mod task_operations;
 pub mod task_socket;
+/// Public telemetry badges (badge M2): materializing a user's badge rollup
+/// per 5-minute bucket over the per-user deduplicated ledger, its default-off
+/// gate, and the settings save that invalidates it.
+pub mod telemetry_badges;
 pub mod terminal_logs;
 /// The screen snapshot an attaching terminal follower is painted from.
 pub mod terminal_snapshot;

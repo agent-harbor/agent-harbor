@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M2 per-user badge rollup store, cross-session deduplication, and opt-in privacy configuration, including the partial test total (sum the repositories with a reported count, flag it tests_partial, render it as a lower bound)
+  :next_steps: Operator approval of M2's four pending Spec Changes entries (patch_id_sha256 on commit events, the ledger rules, what each rolling window counts and the materialization bucket, every visibility flag default-off with the breakdown tied to the token counts); then M3 forge webhook confirmation and M4 endpoints, which must first settle the hosted posture of the badge tables and whose badge a single-user installation serves
   :last_updated: 2026-11-05
   :current_milestone: M2
   :executive_summary: Serve live, server-generated SVG telemetry badges at /badges/users/<handle>/telemetry.svg backed exclusively by work executed inside Agent Harbor sessions (LLM token capture, autonomous session runs, anti-halting recoveries, deep research briefs, and session-attributed Git commits/PRs/LOC deltas), with default-off granular privacy controls and ETag/Cache-Control edge caching.
@@ -195,34 +195,112 @@
 
 ** M2: Per-user badge rollup store, cross-session deduplication, and opt-in privacy configuration
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M1
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Add database migration in =crates/ah-local-db= creating =user_telemetry_badge_configs=, =badge_attributed_commits=, =badge_attributed_prs=, and =badge_user_rollups=.
-    - [ ] Implement cross-session commit deduplication by =(user_id, repo_fingerprint, commit_sha)= and =(user_id, repo_fingerprint, patch_id_sha256)= so cherry-picked or rebased Agent Harbor commits never double-count commits or LOC deltas.
-    - [ ] Implement =UserBadgeRollup= in =crates/ah-analytics/src/user_rollup.rs= computing rolling =7d=, =30d=, and =90d= totals for LLM tokens (cached/input/output), agent families, autonomous sessions, prevented halts, deep research briefs, Git throughput, and latest per-repo tracked LOC/test inventory.
-    - [ ] Implement =TelemetryBadgeConfig= default-off gate and per-category visibility redaction (=expose_token_counts=, =expose_agent_families=, =expose_autonomous_sessions=, =expose_deep_research=, =expose_git_throughput=, =expose_codebase_totals=).
+    - [X] Add database migration in =crates/ah-local-db= creating =user_telemetry_badge_configs=, =badge_attributed_commits=, =badge_attributed_prs=, and =badge_user_rollups=.
+    - [X] Implement cross-session commit deduplication by =(user_id, repo_fingerprint, commit_sha)= and =(user_id, repo_fingerprint, patch_id_sha256)= so cherry-picked or rebased Agent Harbor commits never double-count commits or LOC deltas.
+    - [X] Implement =UserBadgeRollup= in =crates/ah-analytics/src/user_rollup.rs= computing rolling =7d=, =30d=, and =90d= totals for LLM tokens (cached/input/output), agent families, autonomous sessions, prevented halts, deep research briefs, Git throughput, and latest per-repo tracked LOC/test inventory.
+    - [X] Implement =TelemetryBadgeConfig= default-off gate and per-category visibility redaction (=expose_token_counts=, =expose_agent_families=, =expose_autonomous_sessions=, =expose_deep_research=, =expose_git_throughput=, =expose_codebase_totals=).
 
 *** Verification
     - test_name: test_badge_commit_deduplication_across_sessions_and_rebases
       file: crates/ah-analytics/tests/badge_attribution.rs
       description: Replaying two sessions that touch the same commit SHA or rebase patch_id counts the commit and its +LOC/-LOC exactly once for the user
-      status: pending
+      status: passing 2026-11-05
     - test_name: test_telemetry_badge_config_default_off_and_category_redaction
       file: crates/ah-rest-server/tests/telemetry_badge_privacy.rs
       description: Badge config defaults to enabled=false and disabling individual visibility flags masks only those categories in the rollup output
-      status: pending
+      status: passing 2026-11-05
+    - test_name: analytics_endpoint_counts_a_session_s_badge_attribution
+      file: crates/ah-rest-server/tests/telemetry_badge_privacy.rs
+      description: Over the real bound server, GET /api/v1/analytics now replays the badge derivations: a session's attributed commit (recorded twice), its lines and its brief appear once as session-tier counters, and a frame attributed to another session does not
+      status: passing 2026-11-05
+    - test_name: rebased_and_cherry_picked_commits_keep_their_patch_id
+      file: crates/ah-badge-attribution/tests/git_attribution.rs
+      description: Against a real repository, a rebased and a cherry-picked commit keep the commit's blinded patch_id_sha256 while their ids change; a different change has another id; a merge and an empty commit have none; the event carries the digest
+      status: passing 2026-11-05
+    - test_name: windows_include_their_edges_and_nothing_after_now
+      file: crates/ah-analytics/tests/user_badge_rollup.rs
+      description: Every window is [now - length, now] inclusive at both edges, for events and ledger rows; one second outside an edge, and anything after now, is excluded
+      status: passing 2026-11-05
+    - test_name: session_categories_roll_up_per_window
+      file: crates/ah-analytics/tests/user_badge_rollup.rs
+      description: Tokens by direction, agent families, completed + active runs (a failed session is not a run), deduplicated recoveries and briefs with providers, per window
+      status: passing 2026-11-05
+    - test_name: tracked_totals_and_the_partial_test_total
+      file: crates/ah-analytics/tests/user_badge_rollup.rs
+      description: Latest inventory per repository; the test total is unknown (never 0) when no repository reported, the sum marked partial when some did, exact when all did (a reported 0 counts); a later sample without a count keeps the earlier one; foreign and stale samples are ignored
+      status: passing 2026-11-05
+    - test_name: default_off_gate_and_each_redaction_flag_alone
+      file: crates/ah-analytics/tests/user_badge_rollup.rs
+      description: The default config exposes nothing, enabled-with-defaults hides every category, each flag alone exposes exactly its category, and the token breakdown shows only with the token counts
+      status: passing 2026-11-05
+    - test_name: buckets_and_the_materialized_form
+      file: crates/ah-analytics/tests/user_badge_rollup.rs
+      description: The 5-minute bucket start, and a materialized rollup's JSON carries no fingerprint, commit id or session id and round-trips
+      status: passing 2026-11-05
+    - test_name: telemetry_badge_storage_on_sqlite
+      file: crates/ah-local-db/tests/telemetry_badges.rs
+      description: On a migrated SQLite file, settings default off and save with growing revisions, a taken handle is a conflict, a save invalidates the materialized rollup, the commit ledger counts once by id and by patch id (row moves to the newest id, first lines kept, another repository and another user separate, no patch id never matches), sixteen concurrent writers of one change under two ids leave one row counted once, the request ledger folds opened/merged and admits nothing on an update alone, and a user's sessions are their tasks' sessions
+      status: passing 2026-11-05
+    - test_name: telemetry_badge_storage_on_postgres
+      file: crates/ah-local-db/tests/telemetry_badges.rs
+      description: The same scenarios on the ephemeral PostgreSQL of scripts/with-ephemeral-postgres.sh (fails, never skips, without DATABASE_URL)
+      status: passing 2026-11-05
+
+*** Spec Changes
+    - spec: specs/Public-Telemetry-Badges.md
+      sections: Session-Level Git & PR Attribution in .ahr Recordings (item 4, SessionGitCommitAttributed); Analytics Store & Rollup Extensions (derivation validation)
+      summary: Adds the patch_id_sha256 field the ledger's secondary key needs and no M1 event carried: hex(SHA256("ah-badge-patch-v1:" || git patch-id --stable of the commit's diff-tree -p -M --root patch)), empty for a merge or an empty commit and for JSON recorded before the field existed; private like the fingerprints. Derivations and the ledger refuse a patch id that is neither empty nor 64 lowercase hex.
+      commits: (uncommitted)
+      approval: pending
+    - spec: specs/Public-Telemetry-Badges.md
+      sections: Server-Side Verification & Deduplication (item 2, Commit & PR Deduplication Ledger)
+      summary: States what the spec left open: a session belongs to the user who created its task (tasks.created_by_user_id); a commit id already in the ledger only widens its observation times; the same patch id in the same repository is the same change, whose row moves to the most recently observed id and keeps its first line counts; another repository's copy is a different commit; a commit counts in the windows at the earliest observation of any of its forms; opened/merged requests fold into one row (merged final, earliest times kept, newest head), and an updated observation alone admits no request.
+      commits: (uncommitted)
+      approval: pending
+    - spec: specs/Public-Telemetry-Badges.md
+      sections: Analytics Store & Rollup Extensions (What each window counts; retention window); HTTP Endpoints & Caching Contract (Rate Limiting & Pre-Computed Materialization)
+      summary: Events count in a window by their own timestamps, nothing after the evaluation instant; autonomous sessions are sessions with activity in the window that are in progress or completed (failed, cancelled, stopped, finished and reclaimed are not runs); agent families are the agent display names of sessions with activity in the window; the retention window is 90 days, and the active project count takes commit projects only (only commit events carry a project fingerprint). The rollup materialized in a 5-minute bucket is evaluated at the bucket's start, and its row records the bucket and the configuration revision; a save deletes it in the save's transaction.
+      commits: (uncommitted)
+      approval: pending
+    - spec: specs/Public-Telemetry-Badges.md
+      sections: Privacy & Opt-In Controls (opening paragraph); Privacy & Redaction Rules (item 2)
+      summary: Every visibility flag defaults to false, not only enabled, matching the initiative's "default-off per-category opt-in"; the token breakdown shows only together with expose_token_counts, since the split sums to the total it would otherwise reveal; and expose_codebase_totals shows the code, documentation and test totals but no repository count, which only expose_project_and_repo_counts reveals (added in review: the public rollup had carried the inventory's repository count under the codebase flag).
+      commits: (uncommitted)
+      approval: pending
 
 *** Implementation Details
     - Materialize =badge_user_rollups= on a 5-minute bucket boundary and invalidate immediately on =PUT /api/v1/user/telemetry-badge-config=.
+    - Shared types live in =ah-domain-types::telemetry_badge= (=TelemetryBadgeConfig=, =TelemetryBadgeVisibility=, =BadgeWindow=, =BadgeTheme=, the ledger observation and row types), because =ah-local-db= (which must not depend on the REST contract) stores them and =ah-analytics= reads them. =TelemetryBadgeConfig::default()= is disabled with every flag off.
+    - Producer: =ah_badge_attribution::git::patch_id= pipes the commit's =diff-tree -p -M --root= patch through =git patch-id --stable= (hardened plumbing) and =identity::patch_id_digest= blinds it; =commit_stats= fills =CommitStats::patch_id_sha256= for non-merge commits, so both producers (=session_git= finalization and the command-trace observer) carry it. =SessionGitCommitAttributedEvent.patch_id_sha256= is a =Vec<u8>= with serde =default=; only the struct's SSZ layout changed (the union index is unchanged), as M1's =tracked_test_count= change did.
+    - Migration =20261105000100_telemetry_badges= (SQLite and PostgreSQL, pinned in =migration_checksums.sha384=): =user_telemetry_badge_configs= (user-keyed, 0/1 flags with CHECKs, unique =handle=, =revision=), =badge_attributed_commits= (PK =(user_id, repo_fingerprint, commit_sha)=, partial unique index on =(user_id, repo_fingerprint, patch_id_sha256)=), =badge_attributed_prs= (PK =(user_id, repo_fingerprint, forge_kind, pr_number)=, =forge_verified= for M3) and =badge_user_rollups= (one row per user: bucket, config revision, rollup JSON). No tenant column: the relations are outside the hosted tenant predicate and no hosted serving path reaches them in M2 (see M4's outstanding tasks).
+    - =ah_local_db::telemetry_badges=: =TelemetryBadgeConfigStore= (=get= returns the default at revision 0 for a user who never saved; =save= upserts, bumps the revision and deletes the user's =badge_user_rollups= row in one transaction — the invalidation hook M4's =PUT= calls through =ah_rest_server::telemetry_badges::save_telemetry_badge_config=; a taken handle is =Error::Conflict=), =BadgeLedgerStore= (=record_commit= / =record_pull_request= as single self-deciding statements, retried from the top when a uniqueness race is lost; =user_session_ids= joins =sessions= to =tasks.created_by_user_id=) and =BadgeUserRollupStore=.
+    - =ah_analytics::ledger_observations= extracts the ledger's input from a session's events under the derivations' own validation (shared =valid_commit= / =valid_request=). =compute_user_badge_rollup= replays each session's in-window events through the default generic derivations plus =PreventedHaltsDerivation=, =DeepResearchDerivation= and (90 d only, for inventory) =GitThroughputDerivation=, and counts Git throughput from the ledger rows. =public_badge_rollup= is the default-off gate and per-category redaction (=None= marks a private category).
+    - =ah_rest_server::telemetry_badges::user_badge_rollup= serves the stored row when its bucket and config revision match, else replays the user's sessions into the ledger, computes the rollup at the bucket start and stores it; =public_user_badge_rollup= computes nothing for a disabled badge. =GET /api/v1/analytics= now registers =GitThroughputDerivation= and =DeepResearchDerivation= (authenticated, tenant-scoped; the fingerprint buckets never reach a public output).
 
 *** Key Source Files
-    - crates/ah-analytics/src/user_rollup.rs
-    - crates/ah-local-db/src/lib.rs
-    - crates/ah-rest-server/src/handlers/analytics.rs
+    - crates/ah-analytics/src/user_rollup.rs - =UserBadgeRollup=, =compute_user_badge_rollup=, =public_badge_rollup=
+    - crates/ah-analytics/src/badge.rs - =ledger_observations= and the shared event validation
+    - crates/ah-local-db/src/lib.rs - Re-exports of the badge stores
+    - crates/ah-local-db/src/telemetry_badges.rs - Settings store, per-user ledger, materialized rollup store
+    - crates/ah-local-db/migrations/20261105000100_telemetry_badges.up.sql - The four tables (PostgreSQL half under =migrations/postgres/=)
+    - crates/ah-domain-types/src/telemetry_badge.rs - Shared config, window, observation and ledger types
+    - crates/ah-badge-attribution/src/git.rs - =patch_id=
+    - crates/ah-rest-api-contract/src/types.rs - =SessionGitCommitAttributedEvent.patch_id_sha256=
+    - crates/ah-rest-server/src/telemetry_badges.rs - Materialization per 5-minute bucket, default-off gate, config save with invalidation
+    - crates/ah-rest-server/src/handlers/analytics.rs - The badge derivations registered in =GET /api/v1/analytics=
+
+*** Outstanding Tasks
+    - [ ] Operator approval of the four =approval: pending= Spec Changes entries above. Until then M2 stays =partially_completed=.
+    - [ ] For M4 (recorded here because M2 creates the relations): the hosted posture of the four user-keyed tables. They carry no tenant column, so the tenant guardrail does not classify them, and nothing hosted reads them in M2; before M4 mounts the badge endpoints on the hosted plane they need a classification and convergence (for example class S, forced =ah_user_isolation= on =user_id=, as the personal vault has) with a boot posture check — =specs/Hosted-Tenant-Isolation.md= § Classes. The materialization also lists a user's sessions across organizations, which a request signed for one organization cannot see under the forced floor.
+    - [ ] For M4: single-user deployments record no =tasks.created_by_user_id= (=handlers/tasks.rs= deliberately records no synthetic owner), so their sessions belong to no user's badge. Which user a single-user installation's badge belongs to is a product decision M4 must get before it serves one there.
+    - [X] Recorded (not M2 work): in the =ah-local-db= package run (751 tests, 2026-11-05) the one failure is =sds3_migration interrupted_migration_resumes_and_keeps_one_copy= (SIGSEGV), code M2 does not touch; it passed when rerun alone (=just test-rust-package-focused ah-local-db interrupted_migration_resumes_and_keeps_one_copy=), so it is intermittent; the test body had passed and the process crashed at exit, filed as =issues/2026-11-05-sds3-migration-test-process-segfaults-at-exit-after-passing.org=. A review rerun of the whole package (=env -u LD_PRELOAD just test-rust-package-focused ah-local-db=, 2026-11-05) passed all 751, PostgreSQL included. Every other test of the changed crates passed: =ah-domain-types= badge tests, =ah-badge-attribution= (25), =ah-analytics= (61), =ah-local-db= (750 of 751), =ah-rest-api-contract= (376, after regenerating =public-repo/api/openapi.json= for the new field), =ah-command-trace-server= badge tests, and the =ah-rest-server= binaries =telemetry_badge_privacy=, =badge_session_git_attribution=, =badge_sdk_ask_attribution= and =sse_event_filtering_tests= (15 passed, 4 pre-existing =#[ignore]=); clippy =-D warnings= clean on the six changed crates with all targets; prek clean on every changed file.
+    - [X] Review (2026-11-05). Fixed: the public rollup carried the inventory's repository count under =expose_codebase_totals=, which leaked a repository count that =expose_project_and_repo_counts= hides. Public output now uses =PublicCodebaseTotals= (code, documentation, tests), and =default_off_gate_and_each_redaction_flag_alone= asserts that no flag alone emits a repository count. The fourth pending Spec Changes entry records the rule. Added a concurrent-writer scenario to both =telemetry_badge_storage_*= tests: sixteen writers of one change under two ids leave one row, counted once. Reran under =env -u LD_PRELOAD=, all green: =ah-badge-attribution= 25, =ah-domain-types= 312, =ah-rest-api-contract= 376 (5 pre-existing skips), =ah-local-db= 751 (PostgreSQL included), =ah-analytics= 61, =ah-command-trace-server= =badge_attribution= 3, and =ah-rest-server= 76: =telemetry_badge_privacy=, =badge_session_git_attribution=, =badge_sdk_ask_attribution=, =hosted_rls_boot=, =migrations=, =sse_event_filtering_tests= and the analytics / session_git lib tests. The 4 ignored tests are =sse_event_filtering_tests='s =NOT YET IMPLEMENTED= SSE filters, pre-existing in a file M2 does not touch.
 
 ** M3: Optional forge webhook PR merge confirmation for AH-attributed sessions
    :PROPERTIES:

@@ -19404,6 +19404,15 @@
             },
             "description": "The commit's parent object ids, in parent order."
           },
+          "patch_id_sha256": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The commit's blinded patch id, 64 lowercase hex chars:\n`SHA256(\"ah-badge-patch-v1:\" || git patch-id --stable)`. Stable across\na rebase or cherry-pick that leaves the change itself unchanged, so\nthe per-user ledger counts such a commit once. Empty for a commit\nwithout a patch (a merge, an empty commit), and absent from JSON\nrecorded before the field existed (decoded as empty)."
+          },
           "project_fingerprint": {
             "type": "array",
             "items": {

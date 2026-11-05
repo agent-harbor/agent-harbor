@@ -1023,6 +1023,7 @@ dependencies = [
  "ah-domain-types",
  "ah-hang-diag",
  "ah-llm-cost",
+ "ah-local-db",
  "ah-rest-api-contract",
  "chrono",
  "llm-api-proxy",
@@ -1030,6 +1031,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 1.0.69",
+ "tokio",
 ]
 
 [[package]]
