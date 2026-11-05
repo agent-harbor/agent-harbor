@@ -2858,7 +2858,7 @@ calibration. No calibration means "capacity unknown", and the model has no plan.
 
 <a id="mas-plan-cost"></a>
 
-**Plan cost and the dollar capacity $K$** `[status:proposed]` (operator decision, 2026-11-04).
+**Plan cost and the dollar capacity $K$** (operator decision, 2026-11-04).
 The same calibration, with API-equivalent dollars as the unit, prices subscription traffic in
 money. It serves the session cost of
 [LLM-Request-Capture.md § LRC-AREQ2](LLM-Request-Capture.md#lrc-areq2), the cost segment of the
@@ -4362,7 +4362,7 @@ the design only where the findings say so.
     desktop, IDE and CLI, and Claude Code's `/usage` excludes other devices. Who can settle it:
     account-limits (a served-units series per account from `LlmRequest` events or proxy counters)
     plus one live comparison (probe P10). _(EV8, EV22)_
-    `[status:proposed]` (2026-11-04): the served series is the per-request usage record of
+    Approved 2026-11-05 (operator): the served series is the per-request usage record of
     [LLM-Request-Capture.md LRC-AREQ1](LLM-Request-Capture.md#lrc-areq1), and the dollar calibration
     of [Plan cost](#mas-plan-cost) uses it; probe P10 is that calibration's first live check.
 

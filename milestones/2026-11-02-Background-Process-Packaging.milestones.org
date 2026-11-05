@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: BPP-M0 and BPP-M3 are completed. Validate BPP-M1 with a real release cut from agents: a release.yml workflow_dispatch dry run on agents, then the version bump to 0.6.17 and tag v0.6.17; the macOS DMG check steps must pass in that run (BPP-M1 Outstanding Tasks). BPP-M2a/b/c/d/e/f are landed (the BPP-M2f lock edge itself came from upstream eb8fb6e785); BPP-M2 and its interim prerequisite BPP-M2g are implemented, reviewed and on agents (home-pc); they stay partially_completed until the operator approves their Spec Changes entries (specs/Packaging.md, specs/Agent-Harbor-GUI.md; approval: pending), and BPP-M2 also until the first arm64 packages are built. BPP-M2h (the two v0.6.17 dry-run regressions from BPP-M2c, run 41732659870: the Docker amd64 platform 404 and the Linux packages dirty-tree refusal) is implemented, reviewed and verified locally on home-pc (after merging origin/agents) and on agents; it stays partially_completed until the operator approves its specs/Packaging.md entry, and the next release dry run on agents confirms it in CI. The first arm64 Linux packages will be the release workflow's (home-pc has no aarch64 builder; BPP-M2 Outstanding Tasks), whose Linux arm64 jobs fail in Yarn's fetch step before reaching the helper (issues/2026-10-08-linux-arm64-release-builds-fail-in-yarns-fetch-step.org: a silent exit 1 is what the outer Yarn returns when the inner Yarn dies of a signal, reproduced on x86_64 as an OOM kill of the cold fetch under a 3 GiB limit; BPP-M2j, completed and on agents (commit 6a830d671e), makes the next release dry run print the arm64 guests' memory and the kernel's OOM-kill and fatal-signal evidence only when that Yarn step fails; read it as the issue's "How to read the next dry run" says, and if it shows an OOM kill the operator decides on the taskPoolMode: async fix as BPP-M2k). BPP-M2i (an AppImage's login registration survives the app quitting) is blocked on the operator: approve or amend specs/Agent-Harbor-GUI.md § "Background Process Login Start From an AppImage (proposed)" and choose Option 1, 2 (recommended) or 3, plus its two sub-choices; BPP-M2 now depends on it. Filed during BPP-M2: issues/2026-11-03-the-daemon-startup-probe-waits-10-s-per-zfs-call-when-dev-zfs-is-absent.org and issues/2026-11-03-linux-electron-packages-map-both-architectures-cli-binaries-to-one-destination.org. For BPP-M2 on Windows, issues/2026-11-02-the-windows-cli-recipes-unify-ah-clis-voice-and-semantic-index-features-into-ah-background-exe.org records that the build-cli-windows-* recipes' single cargo invocation unifies ort and whisper-rs into ah-background.exe.
+  :next_steps: BPP-M0 and BPP-M3 are completed. Validate BPP-M1 with a real release cut from agents: a release.yml workflow_dispatch dry run on agents, then the version bump to 0.6.17 and tag v0.6.17; the macOS DMG check steps must pass in that run (BPP-M1 Outstanding Tasks). BPP-M2a/b/c/d/e/f are landed (the BPP-M2f lock edge itself came from upstream eb8fb6e785); BPP-M2g is completed: the operator approved its specs/Agent-Harbor-GUI.md entry on 2026-11-05, as he did BPP-M2's and BPP-M2h's entries (specs/Packaging.md, specs/Agent-Harbor-GUI.md). BPP-M2 is implemented, reviewed and on agents (home-pc); it stays partially_completed until the first arm64 packages are built, BPP-M2i is done and BPP-M2h is confirmed in CI. BPP-M2h (the two v0.6.17 dry-run regressions from BPP-M2c, run 41732659870: the Docker amd64 platform 404 and the Linux packages dirty-tree refusal) is implemented, reviewed and verified locally on home-pc (after merging origin/agents) and on agents; it stays partially_completed until a release dry run on agents confirms it in CI. The first arm64 Linux packages will be the release workflow's (home-pc has no aarch64 builder; BPP-M2 Outstanding Tasks), whose Linux arm64 jobs fail in Yarn's fetch step before reaching the helper (issues/2026-10-08-linux-arm64-release-builds-fail-in-yarns-fetch-step.org: a silent exit 1 is what the outer Yarn returns when the inner Yarn dies of a signal, reproduced on x86_64 as an OOM kill of the cold fetch under a 3 GiB limit; BPP-M2j, completed and on agents (commit 6a830d671e), makes the next release dry run print the arm64 guests' memory and the kernel's OOM-kill and fatal-signal evidence only when that Yarn step fails; read it as the issue's "How to read the next dry run" says, and if it shows an OOM kill the operator decides on the taskPoolMode: async fix as BPP-M2k). BPP-M2i (an AppImage's login registration survives the app quitting) is blocked on the operator: approve or amend specs/Agent-Harbor-GUI.md § "Background Process Login Start From an AppImage (proposed)" and choose Option 1, 2 (recommended) or 3, plus its two sub-choices; BPP-M2 now depends on it. Filed during BPP-M2: issues/2026-11-03-the-daemon-startup-probe-waits-10-s-per-zfs-call-when-dev-zfs-is-absent.org and issues/2026-11-03-linux-electron-packages-map-both-architectures-cli-binaries-to-one-destination.org. For BPP-M2 on Windows, issues/2026-11-02-the-windows-cli-recipes-unify-ah-clis-voice-and-semantic-index-features-into-ah-background-exe.org records that the build-cli-windows-* recipes' single cargo invocation unifies ort and whisper-rs into ah-background.exe.
   :last_updated: 2026-11-05
   :current_milestone: BPP-M1
-  :executive_summary: The Background Process (crates/ah-background: tray, global shortcuts, launcher, voice entry, notifications) is built and on agents/dev. The GUI starts it from Contents/Library/LoginItems/Agent Harbor Background Process.app. BPP-M0 is completed: the Nix-built macOS app carries that bundle, its Packaging.md amendment is approved, and m4's home-manager installs it (dotfiles pins agent-harbor 7611e7b66; GUI relaunch left to the operator, since m4's always-on voice would open the microphone). BPP-M1 (on agents, amendment approved) ships the bundle in the DMG with its entitlements, without ONNX Runtime from /nix/store, and release.yml fails a build that lacks it; it stays partially_completed until the v0.6.17 release run, cut after BPP-M3, passes those checks. BPP-M3 (a visible missing Background Process: one-time notification, record, Option A Help-menu dialog) is implemented and its tests pass; its implementation amendments are approved and it is completed. BPP-M2 (partially_completed until its amendments are approved): the AppImage, deb and rpm ship a portable ah-background (own loader and ELF closure under resources/lib/ah-background/), the Nix Linux agent-harbor package installs it beside ah, and the x64 AppImage starts it with a real tray on a private headless desktop; BPP-M2g fixed two GUI startup defects that qualification found (webui.pid under AH_HOME, and a window that never showed under Wayland).
+  :executive_summary: The Background Process (crates/ah-background: tray, global shortcuts, launcher, voice entry, notifications) is built and on agents/dev. The GUI starts it from Contents/Library/LoginItems/Agent Harbor Background Process.app. BPP-M0 is completed: the Nix-built macOS app carries that bundle, its Packaging.md amendment is approved, and m4's home-manager installs it (dotfiles pins agent-harbor 7611e7b66; GUI relaunch left to the operator, since m4's always-on voice would open the microphone). BPP-M1 (on agents, amendment approved) ships the bundle in the DMG with its entitlements, without ONNX Runtime from /nix/store, and release.yml fails a build that lacks it; it stays partially_completed until the v0.6.17 release run, cut after BPP-M3, passes those checks. BPP-M3 (a visible missing Background Process: one-time notification, record, Option A Help-menu dialog) is implemented and its tests pass; its implementation amendments are approved and it is completed. BPP-M2 (amendments approved 2026-11-05; partially_completed until the first arm64 packages, BPP-M2i and BPP-M2h's CI confirmation): the AppImage, deb and rpm ship a portable ah-background (own loader and ELF closure under resources/lib/ah-background/), the Nix Linux agent-harbor package installs it beside ah, and the x64 AppImage starts it with a real tray on a private headless desktop; BPP-M2g (completed) fixed two GUI startup defects that qualification found (webui.pid under AH_HOME, and a window that never showed under Wayland).
   :status: active
   :END:
 
@@ -746,7 +746,7 @@
 
 ** BPP-M2g: The packaged Linux GUI finds the daemon and shows its window
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :depends_on: BPP-M2e
    :complexity: small
    :requires: linux
@@ -755,8 +755,8 @@
    Interim prerequisite found by BPP-M2's AppImage qualification on home-pc
    (2026-11-03). Both defects are in the GUI's own startup, and either one
    leaves a packaged Linux GUI unusable while =ah-background= runs fine.
-   The code and tests are done; it stays =partially_completed= until the
-   operator approves its Spec Changes entry.
+   The code and tests are done, and the operator approved its Spec Changes
+   entry on 2026-11-05.
 
 *** Deliverables
     - [x] The GUI looks for the =webui.pid= shim where the daemon writes it. With =AH_HOME= set, the daemon writes it beside its =server.pid= at =$AH_HOME/webui.pid= (=crates/ah-cli/src/daemon/runtime.rs= =resolve_configured_webui_shim_path=; specs/Auto-Daemonization.md § "PID file"), but =getPidFilePath= ignored =AH_HOME=, waited 10 s for a file that never came, and showed "Agent Harbor - Error" although the daemon was serving.
@@ -768,7 +768,7 @@
       sections: PID File and Port Discovery (PID File Location)
       summary: Adds the AH_HOME rule. On any platform, when AH_HOME is set, the shim is $AH_HOME/webui.pid, because the daemon writes it beside its server.pid, which AH_HOME relocates (Auto-Daemonization.md § PID file), and the GUI, whose userData also follows AH_HOME, reads it there. The list had only the default locations, which the GUI followed and the daemon does not when AH_HOME is set.
       commits: d34ff7a182
-      approval: pending
+      approval: approved 2026-11-05 by Zahary Karadjov (operator decision relayed by voice-mgr, bpp-m2-operator-decisions-2026-11-05.md)
 
 *** Verification
     - test_name: follows AH_HOME, where the daemon writes the webui.pid shim beside server.pid
@@ -834,10 +834,10 @@
 
    Interim prerequisite found by the v0.6.17 release dry run 41732659870 on
    agents, which failed two jobs on changes 332af7f287 (BPP-M2c) made. The
-   code and tests are done; it stays =partially_completed= until the operator
-   approves its Spec Changes entry, and the next release dry run is its CI
-   confirmation (the fixes were verified locally only, as the CI capacity
-   rule asks).
+   code and tests are done, and the operator approved its Spec Changes entry
+   on 2026-11-05. It stays =partially_completed= until a release dry run on
+   agents confirms it in CI (the fixes were verified locally only, as the CI
+   capacity rule asks).
 
 *** Deliverables
     - [x] Release-channel Nix invocations take =platform= from the authenticated local checkout, with no GitHub fetch, no credential and no dependence on a store path surviving: the release branch of =nix()= in =scripts/nix-override-shim.sh= evaluates an unchanged reference lock whose platform entry names that checkout, so =self.rev= / =self.dirtyRev= still reach the release guard.
@@ -849,7 +849,7 @@
       sections: WebUI embedding and verification (Build contract)
       summary: States that a release job step evaluating the release-channel Nix outputs runs before the WebUI embed in its job, because git-adding the bundle dirties the tree and those outputs refuse a dirty tree. The Linux packages job therefore builds the Electron x64 app first; its staged `*-portable-release` CLI embeds the bundle the flake builds itself when none is git-tracked, as the dedicated Electron x64 job already did.
       commits: c5f0a06d97
-      approval: pending
+      approval: approved 2026-11-05 by Zahary Karadjov (operator decision relayed by voice-mgr, bpp-m2-operator-decisions-2026-11-05.md)
 
 *** Verification
     - test_name: release_platform_source_is_local
@@ -966,6 +966,10 @@
       that are still in use. The review restored them in =.cspell.json= and
       recorded
       [[file:../issues/2026-11-04-a-merge-into-monitor-spec-dropped-spell-dictionary-words-that-agents-had-added.org][the lost dictionary words]].
+
+*** Outstanding Tasks
+    - [ ] A =release.yml= =workflow_dispatch= dry run on =agents= confirms both fixes in CI: the Docker amd64 job and "Build Linux packages" pass the steps that failed in run 41732659870.
+    - [x] Operator approval of the specs/Packaging.md Spec Changes entry. Approved 2026-11-05 by Zahary Karadjov.
 
 *** Key Source Files
     - scripts/nix-override-shim.sh - Release branch evaluates a reference lock naming the authenticated local platform source.
@@ -1115,11 +1119,12 @@
    :requires: linux
    :END:
 
-   All four deliverables are done and verified for x64. It stays
-   =partially_completed= until the operator approves the two Spec Changes
-   entries below (=approval: pending=), as BPP-M0 and BPP-M1 do, until the
-   first real arm64 packages are built and checked, and until BPP-M2i makes an
-   AppImage's login registration survive the app quitting (Outstanding Tasks).
+   All four deliverables are done and verified for x64, and the operator
+   approved the two Spec Changes entries below on 2026-11-05. It stays
+   =partially_completed= until the first real arm64 packages are built and
+   checked, until BPP-M2i makes an AppImage's login registration survive the
+   app quitting, and until a release dry run on agents confirms BPP-M2h in CI
+   (Outstanding Tasks).
 
 *** Deliverables
     - [x] A portable Linux =ah-background= (with GTK and fontconfig) is built by =build-cli-linux-x64/arm64= and placed by =build-electron-linux-*=. This resolves =TODO(linux-background-package)= in =electron-app/electron-builder.yml=.
@@ -1135,12 +1140,12 @@
       sections: Linux Packaging (Package Hierarchy table); Linux (portable binary verification table)
       summary: The unified agent-harbor package lists ah-background. A new verification row for the Background Process covers its form: GTK cannot be linked statically, so it ships its own glibc loader and its complete ELF closure (including its dlopen libraries) with a font, fonts.conf and XKB data under lib/ah-background/. A launcher (bin/ in the portable Nix output, resources/cli/ in the Electron packages) runs it through that loader with FONTCONFIG_FILE and XKB_CONFIG_ROOT set, so it needs neither the system linker nor a minimum host glibc. The row also states the checks scripts/linux-background-package.py verify makes (no /nix/store loader, RPATH or path NEEDED; every NEEDED bundled; manifest hashes; architecture) and where it runs. The table had said portable binaries use the system linker, which this one cannot.
       commits: 9aa75e9ff0
-      approval: pending
+      approval: approved 2026-11-05 by Zahary Karadjov (operator decision relayed by voice-mgr, bpp-m2-operator-decisions-2026-11-05.md)
     - spec: specs/Agent-Harbor-GUI.md
       sections: Background Process Problems - Current behavior B2; Scope (Linux row and the paragraph after the table)
       summary: These are facts in the BPP-M3 section that BPP-M2 changed; its rules are untouched. B2: an unpackaged run on Linux also finds ah-background beside the selected ah CLI, in its directory when getAhBinaryPath returns an absolute path, or beside the first executable ah on PATH, and only there, when it returns the bare fallback; that is where the Nix Linux packages install it. Scope: the Nix Linux packages have no GUI and install ah-background beside ah. The Linux electron-builder packages ship it from BPP-M2 on, as a resources/cli launcher with its runtime in resources/lib/ah-background/, and a Linux build made before BPP-M2 reports missing.
       commits: 9aa75e9ff0
-      approval: pending
+      approval: approved 2026-11-05 by Zahary Karadjov (operator decision relayed by voice-mgr, bpp-m2-operator-decisions-2026-11-05.md)
     - spec: specs/Repository-Layout.md
       sections: nix/ tree
       summary: Lists nix/linux-background.nix (native and portable Linux Background Process builds). docs/Component-Architecture.md § 3.15 likewise gained the Linux packaging facts. No rule changes.
@@ -1423,7 +1428,8 @@
 *** Outstanding Tasks
     - [ ] Build the arm64 packages for real (=just build-electron-linux-arm64=) on an aarch64 Linux builder, which home-pc lacks; the first will be the release workflow's. That is blocked today: in dry run 41732659870 all four arm64 release jobs failed before reaching the helper, the three Linux ones in Yarn's fetch step ([[file:../issues/2026-10-08-linux-arm64-release-builds-fail-in-yarns-fetch-step.org][open since 2026-10-08]]). Its 2026-11-05 section shows from Yarn's code that a silent exit 1 is what the outer Yarn returns when the inner Yarn dies of a signal, and reproduces that on x86_64 as a kernel OOM kill of a cold fetch under a 3 GiB limit; the guests' memory and kernel log were not available, so the cause on arm64 is not confirmed. BPP-M2j (completed) adds a failure-only diagnostic to the three Linux arm64 jobs, so the next release dry run, which runs anyway to confirm BPP-M2h, prints the guests' memory, the cgroup and kernel OOM-kill counters and the kernel log's OOM and fatal-signal lines. Next: read that step's output in each failed arm64 job, as the issue's section "How to read the next dry run" says, and record the result there. If it shows an OOM kill, the operator decides on the candidate fix (=taskPoolMode: async=, which halved the fetch's peak memory on x86_64) as interim milestone BPP-M2k, and BPP-M2j's diagnostic, contract and ci.yml step are removed. Then run =just test-linux-background-artifacts= on the packages, and the AppImage smoke on an aarch64 desktop if one is available.
     - [ ] BPP-M2i (blocked on the operator's decision): an AppImage's login registration survives the app quitting.
-    - [ ] Operator approval of the Spec Changes entries for specs/Packaging.md and specs/Agent-Harbor-GUI.md (and BPP-M2g's and BPP-M2h's).
+    - [ ] BPP-M2h: a release dry run on agents confirms its fixes in CI.
+    - [x] Operator approval of the Spec Changes entries for specs/Packaging.md and specs/Agent-Harbor-GUI.md (and BPP-M2g's and BPP-M2h's). Approved 2026-11-05 by Zahary Karadjov.
 
 ** BPP-M3: A missing Background Process is visible
    :PROPERTIES:

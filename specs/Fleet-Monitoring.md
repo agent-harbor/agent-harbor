@@ -715,8 +715,8 @@ for the session, the highest the hub has accepted for the session + 1)` and send
   principal the session runs as, in which the hub **supersedes** the old registrant (it
   records the old registrant as superseded from that epoch on). That spec does not say
   this today (it flushes the AHR recording and keeps the session id, and its word "fence" is the filesystem
-  snapshot fence), so the move is a pending amendment of it (§ Dependencies), not an
-  existing mechanism. Any other daemon's
+  snapshot fence), so the move is an amendment of it, made 2026-11-05 (§ Dependencies), and was not
+  an existing mechanism before it. Any other daemon's
   registration of an existing id is rejected as `session_exists`, with no floor and no
   detail, so a daemon that has merely seen a session id cannot take the session over.
   A **superseded registrant** is told on its connection (`superseded`, with the epoch
@@ -1269,7 +1269,7 @@ Serves: FMON-AREQ5, FMON-AREQ8.
    floor to the current registrant only; any other daemon's registration of
    an existing session id is rejected, and a different executor takes a session only
    through an authenticated executor migration that supersedes the old registrant (§ Events,
-   Epoch; a pending amendment of Session-Leadership-Migration.md). An event whose id is
+   Epoch; the amendment of Session-Leadership-Migration.md, made 2026-11-05). An event whose id is
    above `accepted_through + 1` for its queue is accepted and the hub appends a gap
    marker for that queue (the first event of a queue at a hub sets its base instead). A row the hub rejects for good
    (`session_exists`, `superseded`, not the registrant) is dropped by the daemon, counted
@@ -1431,7 +1431,7 @@ as the hub's copy of the session's retained history, and the hub's `seq` is the 
 of that log. **Said plainly:** no spec read for this draft states how long a hub keeps
 per-session notification-queue events (Auto-Daemonization says only that a server
 learns "events"; `REST-Service/API.md` mentions a notification queue for finalization
-and feedback only), so this spec **assumes** that the hub keeps a session's relayed
+and feedback only), so this spec **assumes** (confirmed by the operator, 2026-11-05) that the hub keeps a session's relayed
 events for as long as it keeps that session's record and recording, adds no expiry
 setting of its own, and treats the log as a copy of data retained elsewhere, not a store
 of results. If the operator wants a different lifetime that is a decision about the hub's
@@ -1496,8 +1496,8 @@ alignments this spec proposes (D16):
   its last heard is older than the threshold, and `executor.recovered` when either
   returns. The threshold is FOBS's to fix; this spec does not set it, and `source_timeout`
   (90 s) is only the monitor's own figure for a source that has no presence threshold,
-  such as a hub as seen from a reader's daemon (a pending amendment of FOBS-AREQ10 and
-  FOBS-AREQ11: the transition source for both kinds of executor, the "last heard" per origin
+  such as a hub as seen from a reader's daemon (FOBS-AREQ10 and
+  FOBS-AREQ11, amended 2026-11-05: the transition source for both kinds of executor, the "last heard" per origin
   device rather than per session, and the threshold).
 - _Routing._ A session's events are relayed to the hub(s) the session is routed to,
   the ones it is "owed" to ([Session-Routing.md](Session-Routing.md); FOBS § 3
@@ -1804,13 +1804,13 @@ sound choice is fine"). The shape follows the CLI specs that define a table, suc
 usage, then specific codes from 3), over the general `0` success / non-zero otherwise
 of [CLI/README.md](CLI/README.md) § General Exit Codes.
 
-| Status | `ah agent monitor`                                                                                                                                                                | `ah session prompt --answer`                                                                                                                                                                                                                      | `ah session complete`                                                                                                                                                |
-| ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 0      | `--snapshot` or `--until-event` printed; a stream ended because its scope ended (the single `--session`, or the own session in the default scope)                                 | the answer is in place: the keys were sent and landed, or `already_answered` (nothing sent)                                                                                                                                                       | every named session was marked complete                                                                                                                              |
-| 1      | An error: an unreadable database, a daemon refusal not listed below, a `--session` the caller may not see ("no such session"), the sandbox route missing for an explicit selector | An error: no such session (including one the caller may not see), the daemon could not be reached                                                                                                                                                 | As `--answer`, for any named id that is unknown or invisible                                                                                                         |
-| 2      | Usage: no scope outside a session, `--database` with a fleet scope, a bare integer `--since` with a selector, a `--since` that is not a cursor, `start`, `now` or an integer      | Usage: no `--answer`; `--text` given for an option that takes none, containing a control character, or longer than `answer_text_max`                                                                                                              | Usage: no `SESSION_ID`                                                                                                                                               |
-| 3      | (not used)                                                                                                                                                                        | Refused, nothing further sent: the prompt changed (`stale_question`, `no_question`, `unsettled`, `no_such_option`, `not_landed`, `interrupted`; the current prompt is printed), or `denied` (the caller lacks Drive or the consent-boundary flag) | Refused, nothing changed: the session has not ended, its ending is only `lost` (unconfirmed), or `denied` (the caller lacks `session.complete` or the boundary flag) |
-| 75     | The stream cannot be maintained (the local daemon cannot be reached or started): restart it                                                                                       | (not used)                                                                                                                                                                                                                                        | (not used)                                                                                                                                                           |
+| Status | `ah agent monitor`                                                                                                                                                                | `ah session prompt --answer`                                                                                                                                                                                                                      | `ah session complete`                                                                                                                                                                                                          |
+| ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 0      | `--snapshot` or `--until-event` printed; a stream ended because its scope ended (the single `--session`, or the own session in the default scope)                                 | the answer is in place: the keys were sent and landed, or `already_answered` (nothing sent)                                                                                                                                                       | every named session was marked complete (or, with `--undo`, unmarked)                                                                                                                                                          |
+| 1      | An error: an unreadable database, a daemon refusal not listed below, a `--session` the caller may not see ("no such session"), the sandbox route missing for an explicit selector | An error: no such session (including one the caller may not see), the daemon could not be reached                                                                                                                                                 | As `--answer`, for any named id that is unknown or invisible, or a stop of a running session that failed                                                                                                                       |
+| 2      | Usage: no scope outside a session, `--database` with a fleet scope, a bare integer `--since` with a selector, a `--since` that is not a cursor, `start`, `now` or an integer      | Usage: no `--answer`; `--text` given for an option that takes none, containing a control character, or longer than `answer_text_max`                                                                                                              | Usage: no `SESSION_ID`                                                                                                                                                                                                         |
+| 3      | (not used)                                                                                                                                                                        | Refused, nothing further sent: the prompt changed (`stale_question`, `no_question`, `unsettled`, `no_such_option`, `not_landed`, `interrupted`; the current prompt is printed), or `denied` (the caller lacks Drive or the consent-boundary flag) | Refused, nothing changed: its ending is only `lost` (unconfirmed), a stop of a running session was refused, `denied` (the caller lacks `session.complete` or the boundary flag), or with `--undo` `cleaned_up` or `not_marked` |
+| 75     | The stream cannot be maintained (the local daemon cannot be reached or started): restart it                                                                                       | (not used)                                                                                                                                                                                                                                        | (not used)                                                                                                                                                                                                                     |
 
 **Choices behind the table.** A missing sandbox route is neither a usage error (the
 flags are right) nor transient (re-running the same command in the same sandbox
@@ -1825,7 +1825,7 @@ succeeds without sending keys, which is why exit 0 for `--answer` means "the ans
 is in place", not "keys were sent". `ah session complete` takes several ids and
 handles them independently, in order; it exits 0 only if every id was marked,
 otherwise with the highest-ranked failure (1 over 3), with one stderr line per failed
-id, and the ids already marked stay marked (the mark is per session).
+id, and the ids already marked stay marked (the mark is per session). `--undo` follows the same rules.
 "No such session" and "a session the caller may not see" are one answer (§ Session
 visibility).
 
@@ -2104,8 +2104,15 @@ complete is a **mark, not a destruction**. The semantics below are an author
 proposal (D3):
 
 - It applies to a session whose state is `ended`, whether or not its attention is
-  actionable. A session that has not ended is refused, naming its state (stop it
-  first with `ah agent kill`). **`lost` is excluded** (author proposal, D3): `lost` is
+  actionable. **On a running session it stops the session first** (operator,
+  2026-11-05): the stop is that of `ah agent kill` with its usual semantics (the same
+  permission check, the same graceful-then-forced sequence, the same `killed` ending),
+  and the mark is recorded only once the session has ended. If the stop is refused or
+  fails, nothing is marked and the call fails with the stop's own reason (exit 3 for a
+  refusal, exit 1 for a failure), so completing never leaves a half-stopped session
+  marked. A caller needs both `session.complete` and what stopping the session needs;
+  an agent caller is bounded by `allow_session_complete` and by the consent boundary of
+  the stop. **`lost` is excluded** (author proposal, D3): `lost` is
   the reconciler's finding that the agent process is gone with no recorded exit
   ([Agent-Session-Supervision.md](Agent-Session-Supervision.md) §4), which can be
   wrong, and `complete` tells the reaper the session's work is finished and its
@@ -2138,20 +2145,46 @@ proposal (D3):
 - It records who marked it complete and when, ends the session's attention, takes the
   session out of the standard views and default snapshots at once instead of after
   the view-clearing delay, and emits an informational `session.marked_complete`.
-- It destroys nothing, and the session can still be brought back, but **no verb in
-  this spec clears the mark** (author proposal, D3): a session can be marked only once it
-  has `ended`, an in-place resume applies to paused and dormant sessions only, and a
+- It destroys nothing, and the session can still be brought back. A
   **continuation** (`resume --agent`) is a new session that leaves the mark on the
   original, which stays marked complete, while the continuation has its own attention. The
   continuation's own end restarts `view_clear_after` and `resource_cleanup_after` for the
-  continuation, from that end (§ After a session ends). Whether a mark can be undone is
-  open (D3(f)); nothing in the requirements asks for it, so no `--undo` flag is added. It
+  continuation, from that end (§ After a session ends). The mark is cleared by
+  `ah session complete --undo` (below). It
   tells the reaper the session's work is finished and its
   resources may go, so the cleanup delay starts from the mark when that is
   earlier than the session's end plus the delay; the reaper
   ([Task-Resource-Management.md](Task-Resource-Management.md) § 4, which already
   publishes cleanup candidates as level-triggered inbox notifications) decides when
   and how, and this spec does not redefine its mechanism.
+
+**Undoing the mark** (operator, 2026-11-05):
+
+```text
+ah session complete --undo <SESSION_ID>...
+```
+
+- It clears the mark of a session that is marked complete and records who cleared it
+  and when. It needs the same permission as setting the mark (`session.complete`, or
+  `allow_session_complete` and the grants of the person an agent acts for), and the same
+  visibility rule.
+- The session's attention returns to what its ending says: an abnormal ending is
+  actionable again, a normal one is not. Its end time is unchanged, so the delays run
+  from the end again: the session returns to the standard views only if
+  `view_clear_after` from the end has not yet passed (otherwise it stays out of the
+  default views, as an unmarked ended session would, and is listed with
+  `--include-cleared`). A cleanup candidate the reaper published for the mark and has not
+  acted on is withdrawn; `resource_cleanup_after` counts from the end again.
+- **It is refused once resources were cleaned up** (exit 3, nothing changed, with the
+  reason `cleaned_up`): after the reaper has reclaimed the workspace view, branch or other
+  working state, the mark's purpose has been served and the state it protected is gone.
+  The session can still be continued from its recording (`resume --agent`). A session
+  that is not marked is refused the same way with the reason `not_marked`.
+- It emits the same informational `session.marked_complete` with the detail `mark=cleared`
+  (a set mark has `mark=set`), so no new kind is added. Monitors that retracted the
+  ending's line when it was marked do not reprint it; the session reappears in the next
+  snapshot with its attention.
+- `--undo` takes several ids, handled independently as `complete` does.
 
 Answering a question or menu (`prompt --answer`) is governed in the same way for
 agent callers: Drive, intersected with the consent boundary (§ Acting on events, Who
@@ -2164,12 +2197,12 @@ Serves: FMON-AREQ14, FMON-AREQ17, FMON-AREQ19, FMON-AREQ20, FMON-AREQ21.
 An ended session passes through three stages, each later than the last (FMON-AREQ17).
 The delays are configuration (§ Configuration) and their defaults are open (D3).
 
-| Stage                 | What happens                                                                                                                                                                                                                                 | Owned by                                                                                       |
-| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| Ended                 | `ended` attention (actionable only for abnormal endings), in the standard views                                                                                                                                                              | this spec                                                                                      |
-| View clearing         | After `view_clear_after` from the end, or at once on `ah session complete`, the session leaves the default `ah session list`, default snapshots and `--status ended` unless the caller asks (`--all`, or `--status ended --include-cleared`) | this spec                                                                                      |
-| Resource cleanup      | After `resource_cleanup_after`, the reaper may reclaim the workspace view, branch and other working state, offered as cleanup candidates                                                                                                     | [Task-Resource-Management.md](Task-Resource-Management.md) § 4; this spec only names the delay |
-| Recording persistence | The AHR recording outlives both. Retention is whatever the recording store's policy says; this spec adds none                                                                                                                                | the recording store (assumption: no spec for AHR recording retention was found; see D3)        |
+| Stage                 | What happens                                                                                                                                                                                                                                                  | Owned by                                                                                       |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| Ended                 | `ended` attention (actionable only for abnormal endings), in the standard views                                                                                                                                                                               | this spec                                                                                      |
+| View clearing         | After `view_clear_after` from the end, or at once on `ah session complete` (until `--undo`), the session leaves the default `ah session list`, default snapshots and `--status ended` unless the caller asks (`--all`, or `--status ended --include-cleared`) | this spec                                                                                      |
+| Resource cleanup      | After `resource_cleanup_after`, the reaper may reclaim the workspace view, branch and other working state, offered as cleanup candidates                                                                                                                      | [Task-Resource-Management.md](Task-Resource-Management.md) § 4; this spec only names the delay |
+| Recording persistence | The AHR recording outlives both. Retention is whatever the recording store's policy says; this spec adds none                                                                                                                                                 | the recording store (assumption: no spec for AHR recording retention was found; see D3)        |
 
 **Resurrection.** Two verbs with two meanings, as
 [CLI/session.md](CLI/session.md#ah-session-resume) defines them:
@@ -2554,7 +2587,7 @@ timeline, proposed 2026-10-21). Until they are approved the `idle` row of the
 attention table has no detector and `--launched-by` has no recorded relation; the
 first slice (§ Implementation gap) is written to need neither idle nor the inbox.
 
-**Pending amendments** (not yet made, each needed before implementation): REST
+**Pending amendments** (not yet made, each needed before implementation; the amendments to the team ACL specs, the migration spec, Fleet-Observability.md and `CLI/inbox.md` were made on 2026-11-05 and are listed under "Amendments made" below): REST
 `/api/v1/feed/*` in `REST-Service/API.md`; the recorded launcher session id (and the
 alias successor of a rolling restart, [Manager-Agent.md](Manager-Agent.md)
 FM-AREQ24) on the session registration and the REST session object; a daemon-channel
@@ -2564,7 +2597,7 @@ incognito flag; § Architecture, step 2); the capability-token route in
 `Sensitive-Data-Sources.md`; per-instance monitor presence rows in the channel spec (a heartbeat per
 monitor, withdrawn per monitor; the proxy bootstrap reads "any row fresh"); the full synopsis of `ah agent monitor` in the channel
 spec; the hook protocol bump; new kinds in the Triggers table's immediate list; four
-amendments to the team ACL specs, none made here: [Organizational-Context.md](Organizational-Context.md)
+amendments to the team ACL specs, made 2026-11-05: [Organizational-Context.md](Organizational-Context.md)
 (§ Request categories gains `session.observe` and `session.complete`; § Consent-boundary
 mapping gains a row for `session.complete` and marks `session.observe` read-only and
 not boundary-gated; § `org` configuration schema gains the `data_sources` scope key
@@ -2605,8 +2638,8 @@ epoch, rejecting an epoch below the highest it has accepted, and rejecting any
 registration of an existing session id other than by the current registrant (daemon
 instance and device) or an authenticated executor migration, and accepting old-epoch
 events from the registrant that held the epoch; and the epoch carried in question and option ids (no counter hand-over);
-**an amendment of [Session-Leadership-Migration.md](Session-Leadership-Migration.md)**,
-which today says nothing of the hub's notification feed and is **not** an existing
+**an amendment of [Session-Leadership-Migration.md](Session-Leadership-Migration.md)** (made 2026-11-05, § Notification feed and registration),
+which before it says nothing of the hub's notification feed and is **not** an existing
 mechanism for what this spec needs: its steps 1–3 flush the AHR recording and keep the
 session id, resuming it `Dormant` on the target, and its word "fence" means the
 filesystem snapshot fence. The amendment: the server marks a pending migration of the
@@ -2640,10 +2673,25 @@ direct daemon, which needs those two requirements to name the transition source,
 heard" per origin device rather than per session, and the threshold (the threshold is
 theirs to set), and the event relay's state under
 `event_relay` in `ah sessions show --json` (not `relay`, which FOBS uses for the live
-recorder). The renames that spec decides (`ah sessions`, `--hub`) are not made here,
-including the `--server <NAME|URL>` still written in [CLI/inbox.md](CLI/inbox.md),
-which FOBS-AREQ16 renames `--hub`; the hub's lifetime for the relayed events (D17) is a
-statement for the hub's session-history spec to make.
+recorder). The `ah sessions` rename of that spec is not made here (this spec writes `ah session`
+until it lands); the `--server <NAME|URL>` of [CLI/inbox.md](CLI/inbox.md) was renamed
+`--hub <NAME>` there on 2026-11-05. The hub's lifetime for the relayed events (D17) is
+confirmed by the operator as the lifetime of the session record and recording; the spec
+that owns that lifetime is not named and is a stated gap.
+
+Amendments made on 2026-11-05 (operator-approved, all minimal and marked draft with the
+specs they amend): [Organizational-Context.md](Organizational-Context.md) (the reviewer role
+example with `data_sources`, the categories `session.observe` and `session.complete`, the
+`data_sources` scope key, two consent-boundary rows), [Manager-Agent.md](Manager-Agent.md)
+(§ The consent boundary: `allow_session_complete`), [Session-Sharing.md](Session-Sharing.md)
+(§ Access Control, Baseline: observation is a weaker grant than Drive),
+[Organizations-and-Teams.md](Organizations-and-Teams.md) (§ Membership and Access: the
+viewer-or-above gate), [Session-Leadership-Migration.md](Session-Leadership-Migration.md)
+(§ Notification feed and registration), [Fleet-Observability.md](Fleet-Observability.md)
+(FOBS-AREQ10 and FOBS-AREQ11: the executor transition source, "last heard" per origin
+device, and the threshold left unset; the D1 row reads `ah hubs`) and
+[CLI/inbox.md](CLI/inbox.md) (`--server` to `--hub`). Not made: the amendments listed above
+as pending, the Agent-Question-Automation.md status paragraph and Auto-Daemonization.
 
 Amendments made with this draft, all marked draft: the channel spec (many-session
 form; new kinds; delivery to a launcher on another executor is by the feed, since a
@@ -2725,6 +2773,9 @@ changes while the monitor is away.
   still needs action, not for edges, and an `--until-event` loop that wakes an agent on each
   exit pays the preface on every run. It also contradicts the operator's confirmation that
   `--since <cursor>` is good.
+
+**Decision (operator, 2026-11-05): Option A, delivered in the slice order below; the
+known issues stay listed as work to resolve during the slices (D20).**
 
 **Recommendation.** Keep Option A as the specified target, and **deliver it in slices so
 the costly parts are built only when they pay**: first the local feed with its cursor
@@ -2916,8 +2967,8 @@ Approved by the operator and no longer open: completion is the request category
 default is launcher-chain only. Still open author proposals: (a) `complete` is a
 non-destructive mark on an `ended` session: attention ends, the session leaves the
 standard views at once, the reaper is told the work is finished, nothing is
-destroyed, `session.marked_complete` is emitted _(recommended)_; (b) also usable on a
-running session, which then stops it; (c) complete is a lifecycle feature specified
+destroyed, `session.marked_complete` is emitted _(recommended)_; (b) **decided by the operator (2026-11-05):** also
+usable on a running session, which then stops it with the semantics of `ah agent kill` and is marked once ended; (c) complete is a lifecycle feature specified
 elsewhere and this spec only references it; (d) `lost` is refused until the
 reconciler confirms it, and is excluded from early cleanup. A normal ending
 (`completed` with `outcome: done`, or `killed`) is **not** actionable and appears
@@ -2935,7 +2986,7 @@ a live continuation must hold its original's working directory against the reape
 Task-Resource-Management.md has no per-session default and may prefer its own name),
 and recording retention left to the recording store, because no spec for AHR
 recording retention was found (assumption: one is needed, or the operator knows where
-it lives). A continuation's own end restarts both timers for the continuation. Also open: (f) whether a mark can be undone (no verb clears it in this draft, because nothing requires it _(recommended)_; the alternative is `ah session complete --undo`); the
+it lives). A continuation's own end restarts both timers for the continuation. (f) **decided by the operator (2026-11-05):** a mark can be undone with `ah session complete --undo`, refused once the reaper has cleaned up resources; still open: the
 `--all` and `--include-cleared` spellings, the flag spelling `allow_session_complete`
 and its CLI form, and whether `resume` of a cleaned-up session may rebuild from the
 recording alone; and (e) `--launched-by X` also selects what continuations of X launched,
@@ -2943,9 +2994,8 @@ walking `continuesFrom` downward _(recommended: naming the manager's old id afte
 `resume --agent` still selects its fleet)_.
 
 **D4. Outside-session scope, recovery by state and presence.** The command refuses
-without `--launched-by` or `--session` (as drafted). Alternative: also accept a lone
-`--executor` or `--status` as a fleet-wide scope, relying on the visibility decision
-to bound it. Reader slots, `--name` and `--takeover` were removed in answer to the
+without `--launched-by` or `--session` (as drafted; confirmed by the operator,
+2026-11-05, so a lone `--executor` or `--status` is not a fleet-wide scope). Reader slots, `--name` and `--takeover` were removed in answer to the
 operator's question; `--since <cursor>` is kept (operator-confirmed). Settled by the
 operator: stateless coexisting monitors, and the actionable set printed at every
 attach. Open for confirmation: (b) presence means "at least one live monitor", with
@@ -3130,11 +3180,12 @@ results. Replay across executors nevertheless needs the hub to hold the events i
 executors relayed. No spec read for this draft says how long a hub keeps per-session
 notification-queue events. (a) Assume the hub keeps a session's relayed events for as
 long as it keeps the session's record and recording, with no expiry setting of its own
-_(recommended: it adds no knob and cannot outlive the history it copies)_; (b) give the
+_(decided by the operator, 2026-11-05: it adds no knob and cannot outlive the history it copies)_; (b) give the
 hub log its own lifetime, which is then a retention setting that FMON-AREQ15 argued
 against; (c) keep no hub log and replay only from each origin, which makes `--since`
-depend on every executor being reachable. The operator should also say which spec owns
-the hub's session-history lifetime, since this spec cannot.
+depend on every executor being reachable. The operator did not name the spec that owns
+the hub's session-history lifetime, and this spec cannot; that remains a stated gap,
+to be closed when that lifetime is specified.
 
 **D18. Simplifications applied, and what each gives up.** Rounds 8 and 9 of the review
 asked whether the cursor and dedup machinery could shrink; four parts were removed or
@@ -3200,8 +3251,8 @@ re-registration. (f) **Retractions of attach-output entries** name their target 
 `<session id>/<question id>` or `<session id>/<state>`. (g) **Answering lives in the
 recorder** (§ Acting on events, Dependency): the recorder holds the screen model, the
 fingerprint and the single PTY writer, and the daemon persists the records and counters
-and relays over the recorder's control link. (h) **Executor migration** is a pending
-amendment of Session-Leadership-Migration.md, not an existing mechanism (§ Dependencies).
+and relays over the recorder's control link. (h) **Executor migration** is a an
+amendment of Session-Leadership-Migration.md (made 2026-11-05), not a mechanism that existed before it (§ Dependencies).
 (i) **Multi-hub rules:** an outbox row is kept until every hub the session is routed to
 has acknowledged it; a reader of two hubs merges a session's two levels by the greater
 `(epoch, version)` and prefers the default hub on a tie; a session is `unknown` only when
@@ -3212,11 +3263,13 @@ events** are informational and never make a session actionable. (l) **Executor e
 are written to an executor journal that is a queue like any other (epoch, id,
 `accepted_through`), one per `(executor, source)` with source `daemon` or `hub`.
 
-**D20. Resolve the Known issues, or simplify.** Resolve the eight medium items of
-§ Known issues after review round 10 and run further review rounds, or simplify per
-§ Cursor and delivery machinery (the recommendation there is Option A in slices, or
-Option C′ if fewer moving parts are wanted). The review cap set for this draft is
-reached, so the choice is the operator's.
+**D20. Option A, delivered in slices (decided by the operator, 2026-11-05).** The
+cursor and delivery machinery stays as specified (Option A) and is built in the order
+of § Cursor and delivery machinery: the local cursor, then the hub feed, then the
+visibility generation together with the first multi-user hub release. The eight medium
+items of § Known issues after review round 10 stay listed as work to resolve: each is
+resolved, and its spec text corrected, before the slice that builds the part it concerns
+is accepted. No further review rounds are scheduled for the draft as it stands.
 
 ## Tests to add
 
@@ -3267,8 +3320,8 @@ object is faked.
    `session_exists` with no floor and no detail; the current registrant (daemon
    instance and device) re-registering with its current epoch is accepted unchanged, and
    one that is behind is given the floor once and succeeds on retry (test 72); an
-   authenticated executor migration (a pending amendment of
-   Session-Leadership-Migration.md) supersedes the old registrant, which is
+   authenticated executor migration (the amendment of
+   Session-Leadership-Migration.md, made 2026-11-05) supersedes the old registrant, which is
    told `superseded` (at its next connection if unreachable at the move), accepts no new
    events, drains its old-epoch outbox and never retries a registration. **One commit:**
    an outbox row carries an event and its attention level, and the hub appends the event,
@@ -3406,8 +3459,13 @@ object is faked.
     id and refuses navigation keys; a TUI kind or version different from the record's
     is refused.
 19. **Complete:** `ah session complete` on an `ended` session removes it from the
-    snapshot, emits `session.marked_complete`, tells the reaper the work is finished and
-    requires the `session.complete` grant; on a running session it is refused.
+    snapshot, emits `session.marked_complete` (`mark=set`), tells the reaper the work is
+    finished and requires the `session.complete` grant. On a running session it stops the
+    session first with the semantics of `ah agent kill` and marks it once it has ended; a
+    refused or failed stop marks nothing (exits 3 and 1). `ah session complete --undo`
+    restores the ending's attention and, within `view_clear_after`, the standard views,
+    emits `mark=cleared`, and is refused with `not_marked` for an unmarked session and
+    with `cleaned_up` (exit 3, nothing changed) once the reaper has reclaimed resources.
     **Quiet fleet:** two hundred workers finishing with `outcome: done`
     leave an empty default snapshot and `--until-event` blocked; a crashed worker
     stays until marked complete.
