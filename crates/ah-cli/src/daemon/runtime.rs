@@ -3165,6 +3165,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         sockets: std::iter::once(control_sock_path.clone())
             .chain(acp_sock_path.clone())
             .chain(task_manager_sock_path.clone())
+            .map(super::shutdown::OwnedSocket::bound)
             .collect(),
     };
     let mut watchdog: Option<ShutdownWatchdog> = None;
