@@ -6516,10 +6516,28 @@ pub struct SessionRepoInventorySampleEvent {
     /// Tracked non-blank documentation lines (`docs/`, `specs/`,
     /// `milestones/`, `*.md`, `*.org`).
     pub tracked_doc_loc: u64,
-    /// Discovered test count.
-    pub tracked_test_count: u64,
+    /// The repository's test count as a test catalog or the session's test
+    /// runner reported it; `None` when neither reported one. Unknown is not
+    /// zero: a reader shows no test count for it rather than `0`, and JSON
+    /// omits the field. SSZ carries it as `Union[None, uint64]`, the
+    /// encoding every other optional field of this crate uses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracked_test_count: Option<u64>,
     /// Unix timestamp (seconds) of the sample.
     pub timestamp: u64,
+}
+
+impl SessionRepoInventorySampleEvent {
+    /// The test count as the human-readable renderings of this event show
+    /// it: `"<n> tests"` for a reported count (including `"0 tests"`) and
+    /// `"tests unknown"` when none was reported, so no view renders an
+    /// unknown count as zero.
+    pub fn test_count_label(&self) -> String {
+        match self.tracked_test_count {
+            Some(count) => format!("{count} tests"),
+            None => "tests unknown".to_string(),
+        }
+    }
 }
 
 /// Badge attribution: a deep-research run of the session produced a brief.

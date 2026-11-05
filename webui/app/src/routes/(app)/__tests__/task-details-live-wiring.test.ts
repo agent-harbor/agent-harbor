@@ -205,7 +205,7 @@ describe('Task details live wiring', () => {
       [
         `route=${routePath}`,
         `scrubber_secondary=${source.includes('class="hidden border-b border-bdr px-3 py-3 sm:block"')}`,
-        `composer_secondary=${source.includes('class="hidden border-t border-bdr sm:block"')}`,
+        `composer_secondary=${source.includes("'hidden sm:block': centerView() !== 'terminal'")}`,
         `activity_still_flex=${source.includes('class="min-h-0 flex-1"')}`,
       ].join('\n'),
     );
@@ -213,7 +213,7 @@ describe('Task details live wiring', () => {
     expect(source, `log: ${logPath}`).toContain(
       'class="hidden border-b border-bdr px-3 py-3 sm:block"',
     );
-    expect(source, `log: ${logPath}`).toContain('class="hidden border-t border-bdr sm:block"');
+    expect(source, `log: ${logPath}`).toContain("'hidden sm:block': centerView() !== 'terminal'");
     expect(source, `log: ${logPath}`).toContain('class="min-h-0 flex-1"');
   });
 

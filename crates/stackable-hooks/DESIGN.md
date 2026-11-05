@@ -1,3 +1,5 @@
+<!-- cspell:ignore LINKMAP NOLOAD -->
+
 # stackable-hooks Design Document
 
 This document describes the implementation details and design rationales behind
@@ -115,21 +117,43 @@ This design ensures that:
 
 #### Linux (`ld_preload.rs`)
 
-On Linux with glibc, we use the classic `LD_PRELOAD` mechanism:
+On Linux with glibc, we use the classic `LD_PRELOAD` mechanism, with the
+same shared registry as macOS:
 
-1. **dlsym(RTLD_NEXT)**: Each hook uses `dlsym(RTLD_NEXT)` to find the next function
-   in the symbol resolution chain.
+1. **Dispatcher**: each library exports the hooked symbol, whose body calls
+   `__stackable_dispatch_<symbol>`. The dispatcher, the registry
+   (`__STACKABLE_SHARED_<symbol>`) and the helper functions are exported with
+   default visibility, so when several copies are loaded ordinary ELF
+   interposition binds every copy's calls to the **first** copy's
+   definitions, and every copy registers its hooks in that one registry
+   (`canonical_symbol()`). Each copy registers its own nodes, so with two
+   copies of the same library every hook body runs twice per call (two
+   `CommandStart` events from two command-trace shims, for example); the
+   real function is reached once.
 
-2. **No Shared Registry**: Unlike macOS, there's no shared registry. Each library's
-   hook wraps the next in line according to `LD_PRELOAD` order.
-
-3. **Simpler Dispatch**: The `call_next!` macro simply calls the function pointer
-   obtained from `dlsym(RTLD_NEXT)`.
+2. **The real function**: the registry caches one pointer to the real
+   function, resolved with `dlsym(RTLD_NEXT)` from the first copy. With a
+   second copy loaded, that is the second copy's exported hook, whose body
+   calls the first copy's dispatcher again, and the process recurses until
+   its stack overflows. `resolve_original` therefore skips every object that
+   defines the symbol's registry and takes the first definition loaded after
+   the **last** copy, walking glibc's link map (`dladdr1` with
+   `RTLD_DL_LINKMAP`, then `dlsym` on each later object's
+   `dlopen(RTLD_NOLOAD)` handle; glibc's `link_map` of a preloaded object is
+   not a usable handle, because its own search list is empty). An unrelated
+   library interposing the symbol between two copies is skipped with them.
+   Whether other copies are loaded at all is decided once, in a constructor,
+   by counting the objects that export `__STACKABLE_PROPAGATION_REGISTRY`;
+   with one copy the resolution is `dlsym(RTLD_NEXT)` alone, as before.
 
 **Limitations:**
 
-- Hook order determined by `LD_PRELOAD` order, not priorities
-- No built-in mechanism for multiple hooks from different libraries to coordinate
+- The fixed resolver is the first copy's: a process whose first copy is an
+  older, unfixed library still recurses.
+- A copy loaded later with `dlopen` is not counted.
+- The copies share the registry's layout. Copies built from versions whose
+  `__StackableShared_<symbol>` or node layout differ must not be loaded
+  together (unchanged since v0.6.16).
 
 ### Hook Macro (`hook!`)
 
@@ -232,7 +256,15 @@ struct PropagationRegistry {
 }
 ```
 
-Each library gets one static `__STACKABLE_PROPAGATION_NODE`. During library
+Each library gets one static `__STACKABLE_PROPAGATION_NODE`. It is private to
+the library (not exported): exported, it was interposed like any exported
+symbol, so a second copy of the library registered the first copy's node a
+second time and linked it to itself, and every walk of the registry (each
+`execve`) then looped forever, growing the process until the host ran out of
+memory. Every walk also stops after 64 nodes, which keeps this version's walks
+finite when two older copies (which still export their node) have linked the
+registry into a loop; those older copies' own walks still loop, so two older
+copies must not be loaded together. During library
 initialization (`#[ctor::ctor]`):
 
 1. **Capture Library Path**: Use `dladdr()` on a symbol from the library to get

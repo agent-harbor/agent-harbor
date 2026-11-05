@@ -1,0 +1,39 @@
+#+TITLE: Untouched New Task form shows errors; header executor count disagrees with the CLI
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-05
+  :observed_in: fleet hub on macbook-2012, agent-harbor pin8 (f0c31f91), WebUI
+  :area: WebUI New Task form validation; header executor summary; branch-maintenance status
+  :owner: ux-hunt
+  :END:
+
+* Observed
+
+  - The New Task form shows "Prompt is required" and "Select at least
+    one model" before the user touched it.
+  - The header shows "11/11 executors" while =ah executor list= showed 12
+    usable.
+  - =GET /api/v1/starting-points/branch-maintenance/status= answers 400
+    "has no configured tracked refs" on every dashboard load: a normal
+    unconfigured state reported as an error (intermittently visible as a
+    console error).
+  - The manager also saw one unexplained 404 resource on the dashboard; not
+    reproduced with the API key (signed out, the 404 is
+    =/api/v1/platform/capabilities='s neighbour in the console and cannot be
+    attributed).
+
+* Expected
+
+  Validation appears after interaction or submit; the executor count
+  equals the CLI's usable count (or says what it counts); an unconfigured
+  branch-maintenance is an empty/disabled state with a 200. Checks
+  =F6-no-premature-validation=, =F7-executor-count= (set
+  =EXECUTORS_USABLE=), =F5-no-4xx-on-dashboard=.
+
+* Reproduction
+
+  =2026-11-05-webui-fleet-qa-repro.mjs= (this folder) drives the real hub in
+  headless Chromium, read-only; it exits non-zero while the finding
+  reproduces. Check ids are named below.

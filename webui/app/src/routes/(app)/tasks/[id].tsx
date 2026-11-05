@@ -83,6 +83,8 @@ import { subscribeToSession } from '../../../lib/sse-manager.js';
 import { useBreadcrumbs } from '../../../contexts/BreadcrumbContext';
 import { usePlatform } from '../../../contexts/PlatformContext';
 import { apiClient, ApiClientError } from '../../../lib/api.js';
+import { createSessionListStore, type ListReadResult } from '../../../state/session-list-store';
+import { staleMessage } from '../../../viewmodel/session-list-state-vm';
 import type { ModifiedFile } from '../../../components/task-details/file-types';
 import { createFileLinkOpener, type OpenedReadonlyFile } from '../../../lib/file-link-opener';
 import { OpenedFileReadonly } from '../../../components/task-details/OpenedFileReadonly';
@@ -567,36 +569,59 @@ export interface ChatHistorySessionDetailDto {
  * showing an empty history. `stepUp` is set when the daemon asks for a
  * step-up before it serves more history (SDS6), so the page can prompt.
  */
-async function fetchChatHistorySessions(params: Record<string, string>): Promise<{
-  items: ChatHistorySessionItemDto[];
-  signInRequired: boolean;
-  stepUp: StepUpRequirement | null;
-}> {
-  const none = { items: [], signInRequired: false, stepUp: null };
+/**
+ * A history read the daemon refused. It is a failed read (TDP-AREQ12), never an
+ * empty list: the sidebar keeps the last good list and shows why it is stale.
+ */
+class HistoryReadRefused extends ApiClientError {
+  constructor(
+    status: number,
+    readonly signInRequired: boolean,
+    readonly stepUp: StepUpRequirement | null,
+  ) {
+    super('The history read was refused', status);
+  }
+}
+
+/**
+ * The result of one history read for the sidebar's list store. Success carries
+ * the items (an empty list is a real answer); a refusal or a transport error
+ * carries the failure, so the store keeps the last good list.
+ */
+async function readChatHistorySessions(
+  params: Record<string, string>,
+): Promise<ListReadResult<ChatHistorySessionItemDto>> {
   if (typeof window === 'undefined' || typeof window.fetch !== 'function') {
-    return none;
+    return { ok: true, items: [] };
   }
   try {
     const search = new URLSearchParams(params);
     const response = await window.fetch(`/api/v1/chat-history/sessions?${search.toString()}`);
-    if (!response) return none;
+    if (!response) return { ok: false, error: new TypeError('No response') };
     if (!response.ok) {
       return {
-        items: [],
-        signInRequired: await isSignInRequired(response),
-        stepUp: await stepUpRequirement(response),
+        ok: false,
+        error: new HistoryReadRefused(
+          response.status,
+          await isSignInRequired(response),
+          await stepUpRequirement(response),
+        ),
       };
     }
     const data = (await response.json()) as ChatHistorySessionsResponseDto;
-    return {
-      items: Array.isArray(data?.items) ? data.items : [],
-      signInRequired: false,
-      stepUp: null,
-    };
-  } catch {
-    return none;
+    return { ok: true, items: Array.isArray(data?.items) ? data.items : [] };
+  } catch (error) {
+    return { ok: false, error };
   }
 }
+
+/**
+ * The sidebar's list, held for the whole app rather than per page (TDP-AREQ12,
+ * TDP-AREQ14): a page that mounts finds the last list already here and paints
+ * it on its first frame, instead of starting from empty and waiting for a read
+ * that the next navigation may abort.
+ */
+const sidebarSessionList = createSessionListStore(readChatHistorySessions);
 
 /** Completion and advanced-search values (`GET /api/v1/chat-history/facets`). */
 async function fetchChatHistoryFacets(): Promise<HistoryFacets> {
@@ -765,11 +790,34 @@ function ChatConversationHistoryView(props: {
   );
 }
 
+/**
+ * A `ref` that keeps `inert` on the element while `hidden()` is true. Views that
+ * stay mounted while another is shown (TDP-AREQ4, TDP-AREQ11) are removed from
+ * the layout by their `hidden` class and from the tab order and the
+ * accessibility tree by `inert`. Set as an attribute, which every browser
+ * reflects to the `inert` property, so it also holds where the property is
+ * missing.
+ */
+function hiddenWhen(hidden: () => boolean): (element: HTMLElement) => void {
+  return element => createEffect(() => element.toggleAttribute('inert', hidden()));
+}
+
 export default function TaskDetailsPage() {
   const params = useParams();
   return (
     <Suspense fallback={<TaskDetailsLoadingState taskId={params['id']} />}>
-      <TaskDetailsPageInner />
+      {/*
+        Keyed on the route's id (TDP-AREQ14): a navigation to another task
+        builds a fresh page, so no resource, terminal or timeline of the first
+        session can linger through the router's transition
+        (`resource.latest` keeps the previous value while the next one loads).
+        That lets Prev/Next be a client-side route change instead of a document
+        reload. App-level state, such as the sidebar's session list, lives
+        outside this key and survives it. (`For` over a one-element array, not a
+        keyed `Show`: the keyed `Show` tracks the page's own reads and rebuilds
+        it in a loop.)
+      */}
+      <For each={[params['id']]}>{() => <TaskDetailsPageInner />}</For>
     </Suspense>
   );
 }
@@ -853,6 +901,13 @@ function TaskDetailsPageInner() {
   // terminal output: it has nothing to show in the Terminal view.
   const [recordingHadNoTerminal, setRecordingHadNoTerminal] = createSignal(false);
   const [centerView, setCenterView] = createSignal<CenterView>('activity');
+  // TDP-AREQ11: the terminal is created the first time the Terminal view is shown
+  // and then kept (hidden, not destroyed) so switching back and forth is a
+  // visibility swap and the xterm instance and its socket survive.
+  const [terminalOpened, setTerminalOpened] = createSignal(false);
+  createEffect(() => {
+    if (centerView() === 'terminal') setTerminalOpened(true);
+  });
   const [terminalGrid, setTerminalGrid] = createSignal<TerminalGridSize>({ cols: 80, rows: 24 });
   let filesVisibleBeforeTerminal = true;
 
@@ -1077,7 +1132,7 @@ function TaskDetailsPageInner() {
     // Only build the WS URL when the Terminal view is active — avoids opening a
     // socket for sessions the user never inspects, and keeps the memo inert
     // (and independent of the rest-client method) until then.
-    if (centerView() !== 'terminal') return '';
+    if (!terminalOpened()) return '';
     const sessionId = focusedSessionId();
     if (!sessionId) return '';
     const build = apiClient.getSessionTerminalWsUrl?.bind(apiClient);
@@ -1106,7 +1161,7 @@ function TaskDetailsPageInner() {
   // Session Terminal"). Its `/pty` stream replays the recorded terminal and
   // ends, so that is what the panel plays back instead.
   const terminalRecordingUrl = createMemo(() => {
-    if (centerView() !== 'terminal') return '';
+    if (!terminalOpened()) return '';
     const sessionId = focusedSessionId();
     if (!sessionId || !focusedSessionIsTerminal()) return '';
     return sessionPtyUrlFromEventsUrl(apiClient.getSessionEventsUrl(sessionId));
@@ -1337,11 +1392,18 @@ function TaskDetailsPageInner() {
   };
 
   const [historyFacets, setHistoryFacets] = createSignal<HistoryFacets>(emptyHistoryFacets());
-  const [unifiedSidebarSessions, setUnifiedSidebarSessions] = createSignal<
-    ChatHistorySessionItemDto[]
-  >([]);
+  // The sidebar's list lives in the app-wide store (TDP-AREQ12, TDP-AREQ14): a
+  // refused or failed read leaves the last good list in place.
+  const unifiedSidebarSessions = () => sidebarSessionList.state().items;
+  const sidebarListStale = createMemo(() => {
+    const status = sidebarSessionList.state().status;
+    return status.kind === 'stale' ? status : null;
+  });
   // SDS5: the daemon refused the history because this WebUI has not signed in.
-  const [historySignInRequired, setHistorySignInRequired] = createSignal(false);
+  const historySignInRequired = () => {
+    const error = sidebarListStale()?.error;
+    return error instanceof HistoryReadRefused && error.signInRequired;
+  };
   // SDS6: the daemon asked for a step-up before serving more history. After a
   // granted step-up the generation moves on, so the history reads again.
   const [historyStepUp, setHistoryStepUp] = createSignal<StepUpRequirement | null>(null);
@@ -1373,12 +1435,10 @@ function TaskDetailsPageInner() {
     const params = historyQueryToRestParams(parsedSidebarQuery(), { limit: 100 });
     historyReadGeneration();
     let cancelled = false;
-    void fetchChatHistorySessions(params).then(({ items, signInRequired, stepUp }) => {
-      if (!cancelled) {
-        setUnifiedSidebarSessions(items);
-        setHistorySignInRequired(signInRequired);
-        if (stepUp) setHistoryStepUp(stepUp);
-      }
+    void sidebarSessionList.refresh(params).then(() => {
+      if (cancelled) return;
+      const error = sidebarListStale()?.error;
+      if (error instanceof HistoryReadRefused && error.stepUp) setHistoryStepUp(error.stepUp);
     });
     onCleanup(() => {
       cancelled = true;
@@ -2791,6 +2851,24 @@ function TaskDetailsPageInner() {
                     />
                   )}
                 </Show>
+                <Show when={sidebarListStale() && !historySignInRequired() && !historyStepUp()}>
+                  {/* TDP-AREQ12: a refused or failed read keeps the last good list and says so. */}
+                  <div
+                    role="status"
+                    data-testid="sessions-list-stale"
+                    class="mb-2 flex items-center justify-between gap-2 rounded-lg border border-bdr bg-surface-card px-3 py-2 text-xs text-secondary"
+                  >
+                    <span>{staleMessage(sidebarListStale()!.reason)}</span>
+                    <button
+                      type="button"
+                      data-testid="sessions-list-retry"
+                      class="rounded px-2 py-1 font-medium text-brand hover:bg-surface-hover"
+                      onClick={() => setHistoryReadGeneration(generation => generation + 1)}
+                    >
+                      Retry
+                    </button>
+                  </div>
+                </Show>
                 <Show when={historySignInRequired()}>
                   <div
                     role="status"
@@ -3050,44 +3128,52 @@ function TaskDetailsPageInner() {
                       </button>
                     </Show>
                   </div>
-                  <Show
-                    when={centerView() === 'terminal'}
-                    fallback={
-                      <Show when={focusedSessionId()} keyed>
-                        {ownerSessionId => (
-                          <ActivityTimeline
-                            sessionId={ownerSessionId}
-                            sessionStatus={focusedSessionStatus()!}
-                            initialEvents={initialActivityEvents}
-                            initialEventsOwnerSessionId={initialActivityEventsOwnerSessionId}
-                            class="min-h-0 flex-1"
-                            onAnswerQuestion={answerOwnedQuestion(
-                              ownerSessionId,
-                              focusedSessionId,
-                              // A stopped (dormant) session's question is still
-                              // answered here; answering resumes it
-                              // (Agent-Question-Automation, inbox-on-stop).
-                              () =>
-                                focusedSessionIsTerminal() && focusedSessionStatus() !== 'stopped',
-                              (session, request, answer) =>
-                                apiClient.answerQuestion(session, request, answer),
-                            )}
-                            onHeroStop={handleStopFocusedSession}
-                            onSessionTerminal={() =>
-                              setStreamTerminalSessionId(focusedSessionId() ?? null)
-                            }
-                            onBranch={handleTimelineBranch}
-                            onOpenFileLink={handleOpenFileLink}
-                            {...(timelineFocusMoment() !== undefined
-                              ? { focusTimestampMs: timelineFocusMoment()! }
-                              : {})}
-                          />
-                        )}
-                      </Show>
-                    }
+                  {/* TDP-AREQ11: both views stay mounted; the other one is hidden and inert. */}
+                  <div
+                    class="flex min-h-0 flex-1 flex-col"
+                    classList={{ hidden: centerView() === 'terminal' }}
+                    data-testid="center-view-activity-host"
+                    ref={hiddenWhen(() => centerView() === 'terminal')}
+                    aria-hidden={centerView() === 'terminal' ? 'true' : undefined}
                   >
+                    <Show when={focusedSessionId()} keyed>
+                      {ownerSessionId => (
+                        <ActivityTimeline
+                          sessionId={ownerSessionId}
+                          sessionStatus={focusedSessionStatus()!}
+                          initialEvents={initialActivityEvents}
+                          initialEventsOwnerSessionId={initialActivityEventsOwnerSessionId}
+                          class="min-h-0 flex-1"
+                          onAnswerQuestion={answerOwnedQuestion(
+                            ownerSessionId,
+                            focusedSessionId,
+                            // A stopped (dormant) session's question is still
+                            // answered here; answering resumes it
+                            // (Agent-Question-Automation, inbox-on-stop).
+                            () =>
+                              focusedSessionIsTerminal() && focusedSessionStatus() !== 'stopped',
+                            (session, request, answer) =>
+                              apiClient.answerQuestion(session, request, answer),
+                          )}
+                          onHeroStop={handleStopFocusedSession}
+                          onSessionTerminal={() =>
+                            setStreamTerminalSessionId(focusedSessionId() ?? null)
+                          }
+                          onBranch={handleTimelineBranch}
+                          onOpenFileLink={handleOpenFileLink}
+                          {...(timelineFocusMoment() !== undefined
+                            ? { focusTimestampMs: timelineFocusMoment()! }
+                            : {})}
+                        />
+                      )}
+                    </Show>
+                  </div>
+                  <Show when={terminalOpened()}>
                     <div
                       class="min-h-0 flex-1 overflow-auto"
+                      classList={{ hidden: centerView() !== 'terminal' }}
+                      ref={hiddenWhen(() => centerView() !== 'terminal')}
+                      aria-hidden={centerView() !== 'terminal' ? 'true' : undefined}
                       data-testid="center-view-terminal"
                       data-terminal-grid-cols={terminalGrid().cols}
                       data-terminal-grid-rows={terminalGrid().rows}
@@ -3168,7 +3254,22 @@ function TaskDetailsPageInner() {
                     />
                   </div>
                 </Show>
-                <div class="hidden border-t border-bdr sm:block">
+                {/*
+                  TDP-AREQ4: in the Terminal view the agent's native TUI has its own
+                  input box, so this card is hidden and inert (it stays mounted, so
+                  a half-typed instruction survives a tab switch) and gives its
+                  space to the terminal.
+                */}
+                <div
+                  class="border-t border-bdr"
+                  classList={{
+                    'hidden sm:block': centerView() !== 'terminal',
+                    hidden: centerView() === 'terminal',
+                  }}
+                  data-testid="instructions-card-host"
+                  ref={hiddenWhen(() => centerView() === 'terminal')}
+                  aria-hidden={centerView() === 'terminal' ? 'true' : undefined}
+                >
                   <InstructionsCard
                     onSubmit={text => void handleSubmitPrompt(text)}
                     onStop={() => void handleStopFocusedSession()}
