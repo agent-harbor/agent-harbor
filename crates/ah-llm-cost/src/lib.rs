@@ -53,5 +53,5 @@ pub use usage::{
 pub use warmth::{
     ActivityAnchor, CacheWarmth, GapSample, ObservedRequest, ReachMargin, RequestShape,
     SessionChange, SessionChangeKind, SessionContext, SessionObservations, Stake, WarmthConfidence,
-    WarmthSource, WarmthState, fit_learned_lifetime, warmth,
+    WarmthSource, WarmthState, deadline_state, fit_learned_lifetime, warmth,
 };

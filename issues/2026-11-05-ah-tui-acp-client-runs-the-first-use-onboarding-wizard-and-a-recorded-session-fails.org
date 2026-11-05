@@ -1,0 +1,87 @@
+#+TITLE: =ah tui acp-client= runs the first-use onboarding wizard, so a recorded session in an un-onboarded home fails
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-05
+  :observed_in: =origin/agents= 617e91a12 (nixos-ci-bare-003), test =fleet_connect_m4_e2e e2e_both_modes_off_preserves_every_local_feature=
+  :area: crates/ah-cli/src/main.rs (=should_auto_run_onboarding=)
+  :spec: specs/User-Onboarding.md § Automatic CLI Trigger
+  :regressed_by: d5d73d2c5 (feat(onboard): track completion and auto-run first-use wizard)
+  :END:
+
+* Observed
+
+  =e2e_both_modes_off_preserves_every_local_feature= fails on a clean
+  =origin/agents= 617e91a12 build. Its session step runs
+
+  #+begin_example
+  ah agent record --out-file …/both-off-session.ahr --headless \
+     --session-id m4-both-off-session -- ah tui acp-client --acp-agent-cmd … --prompt …
+  #+end_example
+
+  in a fresh test home with no onboarding record. The recorded =ah tui acp-client=
+  prints the onboarding banner and exits 1:
+
+  #+begin_example
+  Error: No authenticated coding agent found.
+
+  The following agents are installed but not authenticated:
+    • Codex
+    • Gemini
+    • Amp Code
+    • OpenCode
+
+  Please authenticate at least one agent and re-run `ah onboard`.
+  #+end_example
+
+  The same test passed on a branch whose base predates d5d73d2c5
+  (=origin/agents= 63ca11e46; 50/50 in that suite at 04:12 on 2026-11-05).
+  After rebasing that branch onto 617e91a12, which contains d5d73d2c5, it
+  failed the same way, and it fails on 617e91a12 itself.
+
+* Expected
+
+  User-Onboarding.md § Automatic CLI Trigger lists the entrypoints that run the
+  wizard: bare =ah=, =ah tui= and =ah webui=. Its "Non-interactive and
+  automation safety" note says direct subcommands never auto-trigger it, so
+  that harnesses and remote daemon spawns never wait for terminal input.
+
+  =ah tui acp-client= is not a user-facing UI entrypoint. It is the ACP client
+  that a recorded session runs as its agent (=ah agent record … -- ah tui
+  acp-client …=), including sessions placed on an executor. Such a run must
+  never start the onboarding wizard. A fleet host that has never run
+  onboarding would otherwise fail every recorded session the same way.
+
+* Evidence
+
+  =should_auto_run_onboarding= (crates/ah-cli/src/main.rs) treats every
+  =Some(Commands::Tui(_))= as an entrypoint, whatever its =TuiSubcommands=:
+
+  #+begin_src rust
+  let entrypoint = matches!(
+      cli.command,
+      None | Some(Commands::Tui(_)) | Some(Commands::Webui(_))
+  );
+  #+end_src
+
+  =ah agent record= gives the recorded command a PTY, so the
+  interactive-terminal condition holds. The test home has no onboarding record, so
+  =is_onboarding_completed()= is false. No test harness sets
+  =AH_SKIP_ONBOARDING=; =git grep AH_SKIP_ONBOARDING= finds it only in
+  main.rs.
+
+  The test's own log:
+  =crates/ah-cli/target/test-logs/ah-cli/fleet-connect-m4-e2e/e2e_both_modes_off_preserves_every_local_feature-fa7a9dbd-….log=
+  (on nixos-ci-bare-003).
+
+* Suggested direction
+
+  Count =ah tui= as an entrypoint only when it has no subcommand, so
+  =ah tui acp-client= and the other =TuiSubcommands= keep their own
+  behaviour. Extend =test_first_use_auto_triggers_onboarding_only_for_interactive_ui_entrypoints=
+  with =ah tui acp-client …=, which must not trigger.
+
+* Related
+
+  - d5d73d2c5, which added the trigger.

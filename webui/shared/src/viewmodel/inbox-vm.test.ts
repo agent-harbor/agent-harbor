@@ -1,0 +1,226 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+/**
+ * Unit tests of the inbox view model (Inbox Prioritization M5). Time is the
+ * shared Clock service's TestClock, read through the navigator's injected
+ * `now()` and moved with `advanceTime`; the server responses are built in
+ * the shape `GET /api/v1/inbox` serves. Nothing else is stood in for.
+ *
+ * @tag inbox-prioritization
+ * @spec specs/Inbox-Prioritization.md#stability
+ */
+
+import { Effect } from 'effect';
+import { beforeEach, describe, expect, it } from 'vitest';
+
+import type { InboxItem, InboxResponse, SessionPriority } from '@agent-harbor/rest-client';
+import { TestClockImpl, advanceTime, resetTestTime } from '../services/clock.js';
+import {
+  InboxNavigator,
+  liveExplanation,
+  priorityChip,
+  sortByInbox,
+  warmthChip,
+} from './inbox-vm.js';
+
+/** The server's clock is 5 s ahead of this one in every case. */
+const SERVER_AHEAD_MS = 5_000;
+const T0 = Date.parse('2026-11-04T21:00:00Z');
+
+const now = () => Effect.runSync(TestClockImpl.now);
+const iso = (ms: number) => new Date(ms).toISOString();
+
+function item(
+  session: string,
+  position: number,
+  patch: Partial<InboxItem> = {},
+  priority: SessionPriority = 'normal',
+): InboxItem {
+  return {
+    id: `${session}@1`,
+    kind: 'ended_turn',
+    session: { id: session, agent: 'Claude', status: 'running' },
+    priority,
+    effectivePriority: priority,
+    position,
+    explanation: `${priority} priority`,
+    enteredAt: iso(T0 - 60_000),
+    ...patch,
+  };
+}
+
+/** A response generated at this clock's now plus the server's lead. */
+function response(items: InboxItem[]): InboxResponse {
+  return { items, generatedAt: iso(now() + SERVER_AHEAD_MS) };
+}
+
+beforeEach(() => {
+  Effect.runSync(resetTestTime(T0));
+});
+
+describe('InboxNavigator', () => {
+  it('inbox view model keeps the visible item while the order changes', () => {
+    const navigator = new InboxNavigator(now);
+    navigator.update(response([item('a', 1), item('b', 2), item('c', 3)]));
+    expect(navigator.current()).toBeNull();
+    expect(navigator.next()?.session.id).toBe('a');
+    expect(navigator.position()).toEqual({ index: 1, total: 3 });
+
+    // The order changes under the item on screen: c jumps to the top, a
+    // drops to last. The item shown stays a.
+    navigator.update(response([item('c', 1), item('b', 2), item('a', 3)]));
+    expect(navigator.current()?.session.id).toBe('a');
+    expect(navigator.position()).toEqual({ index: 3, total: 3 });
+
+    // Next goes to the top of the new order, excluding the one on screen.
+    expect(navigator.next()?.session.id).toBe('c');
+    // ... and again: c is on screen, so b (the top without c) follows.
+    expect(navigator.next()?.session.id).toBe('b');
+
+    // Prev walks the visited items, not the order: c, then a.
+    expect(navigator.prev()?.session.id).toBe('c');
+    expect(navigator.prev()?.session.id).toBe('a');
+    expect(navigator.canPrev()).toBe(false);
+    expect(navigator.prev()).toBeNull();
+
+    // An item that left the inbox (answered elsewhere) is still shown while
+    // on screen, and no longer counts as waiting.
+    navigator.update(response([item('c', 1), item('b', 2)]));
+    expect(navigator.current()?.session.id).toBe('a');
+    expect(navigator.currentWaits()).toBe(false);
+    expect(navigator.position()).toBeNull();
+    expect(navigator.peekNext()?.session.id).toBe('c');
+
+    // Opening a session's page some other way makes it the item on screen.
+    navigator.show('b');
+    expect(navigator.current()?.session.id).toBe('b');
+    expect(navigator.prev()?.session.id).toBe('a');
+  });
+
+  it('walks back only through inbox items, and forgets the screen when the operator leaves', () => {
+    const navigator = new InboxNavigator(now);
+    navigator.update(response([item('a', 1), item('b', 2)]));
+    // A page that is not an inbox item (a working session), then Next.
+    navigator.show('working');
+    expect(navigator.next()?.session.id).toBe('a');
+    // Prev has nowhere to go: the working session was never an item.
+    expect(navigator.canPrev()).toBe(false);
+    expect(navigator.prev()).toBeNull();
+    expect(navigator.current()?.session.id).toBe('a');
+
+    // On the dashboard nothing is on screen: Next considers the whole order
+    // again, and Prev still comes back to the item that was shown.
+    navigator.leave();
+    expect(navigator.current()).toBeNull();
+    expect(navigator.peekNext()?.session.id).toBe('a');
+    expect(navigator.prev()?.session.id).toBe('a');
+  });
+
+  it('carries the place across a page load', () => {
+    const before = new InboxNavigator(now);
+    before.update(response([item('a', 1), item('b', 2)]));
+    before.next();
+    before.next();
+    // A new page: a fresh navigator takes up the saved place, before and
+    // after it has an order of its own.
+    const after = new InboxNavigator(now);
+    after.restore(JSON.parse(JSON.stringify(before.place())));
+    expect(after.current()?.session.id).toBe('b');
+    after.update(response([item('b', 1)]));
+    expect(after.prev()?.session.id).toBe('a');
+    expect(after.canPrev()).toBe(false);
+  });
+
+  it('stops at the end of the inbox', () => {
+    const navigator = new InboxNavigator(now);
+    navigator.update(response([item('only', 1)]));
+    expect(navigator.next()?.session.id).toBe('only');
+    expect(navigator.next()).toBeNull();
+    expect(navigator.current()?.session.id).toBe('only');
+  });
+});
+
+describe('countdown and chips', () => {
+  it('inbox view model counts down and drops the countdown for learned confidence', () => {
+    const navigator = new InboxNavigator(now);
+    // Deadlines are server times: 3:12 left by the server's clock.
+    const deadline = iso(T0 + SERVER_AHEAD_MS + 192_000);
+    const exact = item('exact', 1, {
+      cacheWarmth: { state: 'warm', confidence: 'exact', deadline },
+      explanation: 'High priority · cache warm, 3:12 left',
+    });
+    const estimated = item('estimated', 2, {
+      cacheWarmth: { state: 'warm', confidence: 'estimated', deadline },
+    });
+    const learned = item('learned', 3, {
+      cacheWarmth: { state: 'warm', confidence: 'learned', deadline },
+      explanation: 'Normal priority · cache likely warm',
+    });
+    navigator.update(response([exact, estimated, learned]));
+    expect(navigator.serverNow()).toBe(T0 + SERVER_AHEAD_MS);
+
+    const chip = (it: InboxItem) => warmthChip(it.cacheWarmth, navigator.serverNow());
+    expect(chip(exact)).toEqual({ tone: 'warm', label: 'warm 3:12', countdown: '3:12' });
+    expect(chip(estimated)?.label).toBe('warm 3:12');
+    expect(chip(learned)).toEqual({ tone: 'warm', label: 'likely warm' });
+    expect(liveExplanation(exact, navigator.serverNow())).toBe(
+      'High priority · cache warm, 3:12 left',
+    );
+
+    // The clock moves 72 s: the countdowns decrease, the learned chip does not
+    // gain one.
+    Effect.runSync(advanceTime(72_000));
+    expect(chip(exact)?.label).toBe('warm 2:00');
+    expect(chip(estimated)?.label).toBe('warm 2:00');
+    expect(chip(learned)?.label).toBe('likely warm');
+    expect(liveExplanation(exact, navigator.serverNow())).toBe(
+      'High priority · cache warm, 2:00 left',
+    );
+    expect(liveExplanation(learned, navigator.serverNow())).toBe(
+      'Normal priority · cache likely warm',
+    );
+
+    // Past the deadline it is cold, whatever the server said at its read.
+    Effect.runSync(advanceTime(121_000));
+    expect(chip(exact)).toEqual({ tone: 'cold', label: 'cold' });
+    expect(liveExplanation(exact, navigator.serverNow())).toBe('High priority · cache cold');
+  });
+
+  it('shows the compact card indicator and nothing for neutral or unknown surfaces', () => {
+    const at = T0;
+    const deadline = iso(at + 12 * 60_000 + 30_000);
+    expect(warmthChip({ state: 'warm', confidence: 'exact', deadline }, at, true)?.label).toBe(
+      'warm 12m',
+    );
+    expect(warmthChip({ state: 'expiring', confidence: 'exact', deadline }, at, true)?.label).toBe(
+      'expiring',
+    );
+    expect(warmthChip({ state: 'cold', confidence: 'exact' }, at, true)?.label).toBe('cold');
+    expect(warmthChip({ state: 'neutral', confidence: 'estimated' }, at)).toBeNull();
+    expect(warmthChip({ state: 'unknown', confidence: 'estimated' }, at)).toBeNull();
+    expect(warmthChip(undefined, at)).toBeNull();
+    const long = iso(at + 70 * 60_000 + 5_000);
+    expect(warmthChip({ state: 'warm', confidence: 'exact', deadline: long }, at)?.label).toBe(
+      'warm 1:10:05',
+    );
+  });
+
+  it('shows a priority chip for every level but normal', () => {
+    expect(priorityChip('urgent')?.label).toBe('Urgent');
+    expect(priorityChip('high')?.label).toBe('High');
+    expect(priorityChip('low')?.label).toBe('Low');
+    expect(priorityChip('normal')).toBeNull();
+    expect(priorityChip(undefined)).toBeNull();
+  });
+});
+
+describe('sortByInbox', () => {
+  it('puts waiting sessions first in the server order, the rest as given', () => {
+    const sessions = [{ id: 'x' }, { id: 'b' }, { id: 'y' }, { id: 'a' }];
+    const sorted = sortByInbox(sessions, [item('a', 1), item('b', 2)]);
+    expect(sorted.map(session => session.id)).toEqual(['a', 'b', 'x', 'y']);
+  });
+});

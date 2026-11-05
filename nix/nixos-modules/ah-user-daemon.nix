@@ -64,7 +64,7 @@ in
     enableService = lib.mkOption {
       type = lib.types.bool;
       default = true;
-      description = "Configure the system-wide systemd user service for Agent Harbor.";
+      description = "Install the Agent Harbor per-user startup service as a system-wide systemd user unit (agent-harbor-daemon.service). It starts the daemon at login only for users whose run-at-startup setting (daemon.autostart) is on.";
     };
 
     activationStore = lib.mkOption {
@@ -129,13 +129,29 @@ in
       fi
     '';
 
-    systemd.user.services.agent-harbor = lib.mkIf cfg.enableService {
-      description = "Agent Harbor user daemon";
+    # The per-user startup service, as a system-wide user unit under the name
+    # `ah server autostart` uses (agent-harbor-daemon.service), so the two are
+    # one unit. `--at-startup` exits 0 unless the user's run-at-startup setting
+    # (daemon.autostart) is on; exit 3 ("a daemon is already serving") counts
+    # as success so Restart=on-failure does not loop beside a running daemon.
+    # AH_STARTUP_SERVICE_MANAGER marks the unit as this module's.
+    systemd.user.services.agent-harbor-daemon = lib.mkIf cfg.enableService {
+      description = "Agent Harbor per-user daemon";
       documentation = [ "https://github.com/agent-harbor/agent-harbor" ];
       wantedBy = [ "default.target" ];
       restartIfChanged = false;
 
+      # Bound Restart=on-failure explicitly instead of relying on systemd's
+      # defaults (5 starts in 10 s, which the host may change), so a start
+      # that fails every time stops after a known number of tries. Same
+      # values as the CLI's unit.
+      unitConfig = {
+        StartLimitIntervalSec = 300;
+        StartLimitBurst = 5;
+      };
+
       environment = {
+        AH_STARTUP_SERVICE_MANAGER = "nixos";
         AH_ACTIVATION_STORE = activationStore;
         AH_RUNTIME_ROOT = "${cfg.package}";
         AH_RUNTIME_ROOT_CHANNEL = "nix";
@@ -147,9 +163,10 @@ in
 
       serviceConfig = {
         Type = "simple";
-        ExecStart = "${cfg.package}/bin/ah server start --no-access-point-loop";
+        ExecStart = "${cfg.package}/bin/ah server start --no-access-point-loop --at-startup";
         Restart = "on-failure";
         RestartSec = 2;
+        SuccessExitStatus = "3";
       };
     };
   };

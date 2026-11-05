@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M5 (server Org-Chart and Heartbeat projection REST API); first decide where the Org-Chart reads a role's department tag (OrgRole has no department field; M3 stores only the role title as its description), and read the circuit-breaker status from OrgContext::circuit_breaker_policy / circuit_breaker_status (M4). M4 remainder (status in_progress): (1) the server-side cumulative spend enforcement (task-dispatch and branch-promotion freeze, tripped transition, escalation alert) waits for Spend-Circuit-Breakers M2 (SpendLedgerStore and daily/monthly rollups) and M4 (SpendEnforcer::check_dispatch_admission) on origin/agents - feed the ledger totals into OrgContext::circuit_breaker_status and gate dispatch on CircuitBreakerPolicy::admit_spend_proposal, building no second ledger; (2) forking the @spec-index and @coordinator oracle sessions and tallying min_consensus_vendors needs persistent oracle sessions that do not exist yet (the mode already keeps questions out of the human Inbox; the Manager answers them meanwhile). Open: the practice names the templates use are still not defined by Enabled-Practices.md (see issues/2026-11-04-workspace-templates-name-practices-the-standard-practice-set-does-not-define.org), so no practice is enabled by ah workspace init until that is aligned.
-  :last_updated: 2026-11-04
-  :current_milestone: M5
+  :next_steps: Implement M6 (WebUI Org-Chart and Heartbeat view and template picker) against GET /api/v1/workspaces/{id}/org-chart (M5; the response shape is fixed, and liveSources says which live sources were read). M5 remainder (status in_progress): the endpoint projects oracles, trigger heartbeats and spend from configuration only until the persistent-session store, a TriggerBindingStore and the Spend-Circuit-Breakers ledger exist; when they land, fill OracleHeartbeatNode.live, the trigger heartbeats live and the circuit-breaker spend (SpentSoFar into project_org_chart via OrgChartLive), and replace the name-based scheduled-task join with the Extension-Owned Schedules owner key. M4 remainder (status in_progress): (1) the server-side cumulative spend enforcement (task-dispatch and branch-promotion freeze, tripped transition, escalation alert) waits for Spend-Circuit-Breakers M2 (SpendLedgerStore and daily/monthly rollups) and M4 (SpendEnforcer::check_dispatch_admission) on origin/agents - feed the ledger totals into OrgContext::circuit_breaker_status and gate dispatch on CircuitBreakerPolicy::admit_spend_proposal, building no second ledger; (2) forking the @spec-index and @coordinator oracle sessions and tallying min_consensus_vendors needs persistent oracle sessions that do not exist yet (the mode already keeps questions out of the human Inbox; the Manager answers them meanwhile). Open: the practice names the templates use are still not defined by Enabled-Practices.md (see issues/2026-11-04-workspace-templates-name-practices-the-standard-practice-set-does-not-define.org), so no practice is enabled by ah workspace init until that is aligned.
+  :last_updated: 2026-11-05
+  :current_milestone: M6
   :executive_summary: Workspace Templates (ah workspace init --template) with 4 Department-Owner and 2 Zero-Human built-in templates in ah-lib, parameter overrides, dry-run preview, and the WebUI Org-Chart & Heartbeat view rendered from [org.roles], [org.escalation], [org.spend], and scheduled tasks.
   :status: active
   :END:
@@ -595,37 +595,93 @@
 
 ** M5: Server Org-Chart & Heartbeat Projection REST API
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M3, M4
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Define `WorkspaceOrgChartResponse`, `OrgRoleNode`, `OrgPersonNode`, `EscalationChainProjection`, `OracleHeartbeatNode`, `DepartmentScheduleHeartbeat`, and `CircuitBreakerStatus` in `crates/ah-rest-api-contract/src/org.rs`.
+    - [X] Define `WorkspaceOrgChartResponse`, `OrgRoleNode`, `OrgPersonNode`, `EscalationChainProjection`, `OracleHeartbeatNode`, `DepartmentScheduleHeartbeat`, and `CircuitBreakerStatus` in `crates/ah-rest-api-contract/src/org.rs`.
     - [ ] Implement `GET /api/v1/workspaces/{id}/org-chart` in `crates/ah-rest-server/` joining the workspace's resolved `[org.roles]`, `[[org.people]]`, `[org.escalation]`, `[org.spend]`, persistent agent sessions (`@coordinator`, `@spec-index`), and scheduled tasks / trigger bindings.
-    - [ ] Add `ah workspace org-chart [--json]` CLI subcommand in `crates/ah-cli/src/workspace_cmd.rs` rendering the ASCII/styled org-chart and heartbeat table in the terminal.
+      - [X] The handler, the pure projection (`ah_org_context::org_chart::project_org_chart`, shared with the CLI), the scheduler-state join, the OpenAPI registration, the published `public-repo/api/openapi.json` golden, the `RestClient::get_workspace_org_chart` client method and the REST/Workspace-Templates spec text.
+      - [ ] Deferred until the stores exist: projected from configuration only (the response says so in `liveSources`): live persistent-session state (`oracles[].live`; no persistent-session store exists, the same gap as the M4 oracle-fork remainder), trigger-binding run state (`TriggerBindingStore` does not exist), and the spend ledger (`circuitBreaker` spend fields and the per-role accumulated spend / remaining-envelope percentage the spec lists, which need the same ledger; Spend-Circuit-Breakers M2 has not landed, so the breaker reads `unobserved` while a ceiling is configured). Each fills in with no change to the response shape when its store lands; see the M4 remainder.
+    - [X] Add `ah workspace org-chart [--json]` CLI subcommand in `crates/ah-cli/src/workspace_cmd.rs` rendering the ASCII/styled org-chart and heartbeat table in the terminal.
 
 *** Verification
     - test_name: test_workspace_org_chart_endpoint_projects_roles_escalation_and_heartbeats
       file: crates/ah-rest-api-contract/src/org.rs
-      description: Verifies that GET /api/v1/workspaces/{id}/org-chart returns the complete role topology, category escalation chains, spend utilization, persistent oracle statuses, and scheduled task heartbeats
-      status: pending
+      description: Verifies the wire contract of GET /api/v1/workspaces/{id}/org-chart (WorkspaceOrgChartResponse): the complete role topology, category escalation chains, spend utilization, persistent oracle statuses and scheduled task heartbeats in the documented camelCase/kebab-case spelling, absent-not-zero live fields, and closed enums. This test is in the contract crate, as the plan placed it, so it pins the contract only; the endpoint over a real server is the next entry
+      status: passed
+
+    - test_name: test_get_workspace_org_chart_endpoint_projects_roles_escalation_and_heartbeats
+      file: crates/ah-rest-server/tests/workspace_org_chart.rs
+      description: Added in M5. Verifies over a real server, workspace catalog row, workspace-layer configuration fragment (built from the real zero-human-company manifest) and scheduled-task rows that the endpoint returns the role topology with manifest departments, the category escalation chains with their people, the persistent oracles as consensus voters, every declared schedule with live run state only on the schedule whose task matches (a same-named task aimed at another workspace is not matched), and an unobserved circuit-breaker with the configured ceilings; the typed REST client reads the same document
+      status: passed
+
+    - test_name: test_get_workspace_org_chart_empty_missing_and_invalid_workspaces
+      file: crates/ah-rest-server/tests/workspace_org_chart.rs
+      description: Added in M5. Verifies that a workspace with no configuration renders an empty department-owner chart, an unknown workspace is 404, a malformed identity 400, and a configuration the organization resolver refuses (a dangling escalation role, a schedule without a cron) is 422
+      status: passed
+
+    - test_name: every_shipped_template_projects_offline_with_declared_cadences
+      file: crates/ah-org-context/src/org_chart.rs
+      description: Added in M5. Verifies that each of the six shipped templates projects offline (no server, scheduler, session or ledger) to its full role topology, declared schedules and both persistent oracles, with every live field absent and the projection deterministic
+      status: passed
 
     - test_name: test_cli_workspace_org_chart_renders_text_and_json
       file: crates/ah-cli/src/workspace_cmd.rs
-      description: Verifies that ah workspace org-chart and ah workspace org-chart --json output matches the workspace's configured roles, escalation paths, and schedules
-      status: pending
+      description: Verifies that ah workspace org-chart and ah workspace org-chart --json output matches the workspace's configured roles, escalation paths, schedules and circuit-breaker ceilings (from the real ah workspace init output), groups roles by manifest department, follows an edited workspace file, notes a template that is not installed, and refuses a schedule without a cron
+      status: passed
 
 *** Implementation Details
     Build the projection deterministically from the merged workspace configuration
-    plus live session/schedule state from `ScheduledTaskStore` so that even an
+    plus live session/schedule state from `ScheduledTasksStore` so that even an
     offline or newly initialized workspace renders its complete structural
     org-chart and declared schedule cadences.
 
+    One pure function, =ah_org_context::org_chart::project_org_chart=, builds
+    the response from the merged configuration JSON, the applied template's
+    manifest data (=ExtraManifest::org_chart_template_info=) and an
+    =OrgChartLive= of whatever the caller could read. The REST handler
+    (resolved database layers + scheduler state) and the offline CLI (the
+    configuration the machine resolves, no live state) call it, so they cannot
+    disagree. It resolves =OrgContext= exactly as the authority consumers do and
+    fails closed on a configuration they would refuse.
+
+    Decision (the M3 carry-over): the role's department tag and title are read
+    from the template manifest named by =workspace_template.name=. =OrgRole=
+    gains no field, so =Organizational-Context.md= and the configuration schema
+    are unchanged; a role the template does not declare, or a template that is
+    not installed, has no department. The Workspace-Templates "Materialization
+    Details" note already said this is where the Org-Chart reads it.
+
+    Spend: the Spend-Circuit-Breakers ledger (=SpendLedgerStore=,
+    =SpendEnforcer=) had not landed on origin/agents (checked 2026-11-05), so
+    the projection takes spend as optional. Ceilings, the reviewer count and
+    the page target come from =CircuitBreakerPolicy=; with no reading the
+    breaker is =unobserved= (a fourth state beside unlimited/armed/tripped, so
+    "no data" can never be drawn as "armed"), and a caller that has a reading
+    passes it as =SpentSoFar= and gets =CircuitBreakerPolicy::evaluate=. No
+    second ledger is built.
+
+    Spec amendments made here (Workspace-Templates.md, "Projection Details"):
+    camelCase wire shape; dotted request categories with =grantsAll=; the
+    =unobserved= state; the heartbeat run statuses gain =skipped= and
+    =cancelled=; escalation chains cover every category plus =default= with a
+    =source=; the heartbeat-to-scheduled-task join is by task name until the
+    Extension-Owned Schedules owner key lands (scheduled tasks carry no
+    workspace column); the server resolves database layers only while the CLI
+    adds the workspace file; per-role accumulated spend is not projected.
+    =specs/REST-Service/API.md= lists the endpoint; =specs/CLI/workspace.md=
+    documents =ah workspace org-chart=; =cli_doc_flag_parity= pins its flags.
+
 *** Key Source Files
     - crates/ah-rest-api-contract/src/org.rs - REST contract types for Org-Chart & Heartbeat projection
+    - crates/ah-org-context/src/org_chart.rs - the shared deterministic projection
     - crates/ah-rest-server/src/handlers/workspaces.rs - `GET /api/v1/workspaces/{id}/org-chart` handler
-    - crates/ah-cli/src/workspace_cmd.rs - `ah workspace org-chart` CLI command
+    - crates/ah-rest-server/src/handlers/workspace_org_chart.rs - scheduler-state join and template manifest lookup
+    - crates/ah-cli/src/workspace_cmd.rs - `ah workspace org-chart` command
+    - crates/ah-cli/src/workspace_org_chart.rs - text rendering and offline projection
 
 ** M6: WebUI Org-Chart & Heartbeat View and New-Workspace Template Picker
    :PROPERTIES:

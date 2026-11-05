@@ -9,7 +9,7 @@ REPO_ROOT=$(cd "$SCRIPT_DIR/../.." && pwd)
 EVIDENCE_DIR=${AH_NIX_DARWIN_SWITCH_EVIDENCE_DIR:-"$REPO_ROOT/target/test-logs/nix-darwin-switch/guest-$(date -u +%Y%m%dT%H%M%SZ)-$$"}
 AH_ATTR=${AH_NIX_DARWIN_SWITCH_AH_ATTR:-ah}
 CONFIG_NAME=${AH_NIX_DARWIN_SWITCH_CONFIG_NAME:-ah-darwin-switch-test}
-LABEL=${AH_NIX_DARWIN_SWITCH_LAUNCHD_LABEL:-org.nixos.agent-harbor}
+LABEL=${AH_NIX_DARWIN_SWITCH_LAUNCHD_LABEL:-com.agent-harbor.daemon}
 SUDO_CMD=${AH_NIX_DARWIN_SWITCH_SUDO:-sudo -n}
 export NIX_CONFIG="${NIX_CONFIG:-experimental-features = nix-command flakes}"
 
@@ -395,6 +395,15 @@ ah_env() {
     AH_NIX_STORE_BIN="$TEST_TOOLS/bin/nix-store" \
     "$@"
 }
+
+# The LaunchAgent is the per-user startup service: it starts a daemon only
+# when the user's run-at-startup setting is on (Packaging.md "Installed
+# Services vs. Activated Modes"), so turn it on before the first switch loads
+# the job, the way onboarding records it, as a boolean.
+user_config_dir="$USER_HOME/Library/Application Support/agent-harbor"
+mkdir -p "$user_config_dir"
+printf '[daemon]\nautostart = true\n' >"$user_config_dir/config.toml"
+chown -R "$USER_NAME" "$user_config_dir" 2>/dev/null || true
 
 run_darwin_switch "n" "$VERSION_N" "versionN"
 wait_for_json_root "$ACTIVATION_STORE/current.json" "$VERSION_N"

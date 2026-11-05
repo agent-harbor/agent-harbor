@@ -818,7 +818,6 @@ const RUNNER_ENV_FILE_NAME: &str = "runner.env";
 /// debug line each.
 fn write_runner_env_file(path: &Path, env: &[(OsString, OsString)]) -> Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     let mut body = String::new();
     for (name, value) in env {
         if !is_valid_systemd_env_name(name) {
@@ -856,23 +855,41 @@ fn write_runner_env_file(path: &Path, env: &[(OsString, OsString)]) -> Result<()
     // Remove any file a previous launch left under the same name, so the mode
     // below applies to the new one.
     let _ = std::fs::remove_file(path);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .with_context(|| {
-            format!(
-                "failed to create the runner's environment file {}",
-                path.display()
-            )
-        })?;
+    let mut file = create_owner_only_file(path).with_context(|| {
+        format!(
+            "failed to create the runner's environment file {}",
+            path.display()
+        )
+    })?;
     file.write_all(body.as_bytes()).with_context(|| {
         format!(
             "failed to write the runner's environment file {}",
             path.display()
         )
     })
+}
+
+/// Create `path` exclusively (`O_EXCL`) with mode `0600`, so only this user can
+/// read the secrets the runner's environment carries (`specs/Live-Upgrades.md`
+/// § Who starts the runner, rule 2).
+#[cfg(unix)]
+fn create_owner_only_file(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
+}
+
+/// Off Unix the file is refused, never written with the directory's inherited
+/// ACL: nothing there would make it readable only by this user, and nothing
+/// reads it. Its only reader is a systemd runner unit, which
+/// [`user_service_manager_available`] never offers off Linux; the Windows
+/// runner is a track of its own (`specs/Live-Upgrades.md` § Windows, LU-W1).
+#[cfg(not(unix))]
+fn create_owner_only_file(_path: &Path) -> std::io::Result<std::fs::File> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "a runner environment file readable only by this user is written only on unix; \
+         the Windows runner is specified separately (specs/Live-Upgrades.md § Windows)",
+    ))
 }
 
 /// Read the unit's main process and wait out the liveness grace. Returns the
@@ -3434,5 +3451,49 @@ mod tests {
         assert!(!foreground_viewer_wanted(Some(OsStr::new("0"))));
         assert!(!foreground_viewer_wanted(Some(OsStr::new("true"))));
         assert!(foreground_viewer_wanted(Some(OsStr::new("1"))));
+    }
+
+    /// The runner's environment file is created afresh with mode `0600` and
+    /// holds each passable variable as a quoted systemd assignment.
+    #[cfg(unix)]
+    #[test]
+    fn runner_env_file_is_readable_only_by_this_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join(RUNNER_ENV_FILE_NAME);
+        // A file a previous launch left, with a wider mode, is replaced.
+        std::fs::write(&path, "STALE=1\n").expect("the stale file");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .expect("widen the stale file");
+
+        let env = [
+            (OsString::from("PLAIN"), OsString::from("a b")),
+            (OsString::from("QUOTED"), OsString::from(r#"x"y\z"#)),
+            (OsString::from("1BAD"), OsString::from("left out")),
+        ];
+        write_runner_env_file(&path, &env).expect("the environment file");
+
+        let mode = std::fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "the environment file is this user's alone");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read back"),
+            "PLAIN=\"a b\"\nQUOTED=\"x\\\"y\\\\z\"\n"
+        );
+    }
+
+    /// Off Unix the runner's environment file is refused rather than written
+    /// with an ACL that does not keep it to this user, and nothing is left.
+    #[cfg(not(unix))]
+    #[test]
+    fn runner_env_file_is_refused_off_unix() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join(RUNNER_ENV_FILE_NAME);
+        let env = [(OsString::from("SECRET"), OsString::from("value"))];
+        let error = write_runner_env_file(&path, &env).expect_err("refused off unix");
+        assert!(
+            format!("{error:#}").contains("written only on unix"),
+            "the refusal says why: {error:#}"
+        );
+        assert!(!path.exists(), "no environment file is left behind");
     }
 }

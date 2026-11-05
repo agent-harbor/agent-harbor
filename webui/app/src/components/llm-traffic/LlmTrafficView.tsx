@@ -9,13 +9,14 @@
  * filters and the selection.
  */
 
-import { createMemo, createSignal, For, Show, type JSX } from 'solid-js';
+import { createMemo, createResource, createSignal, For, Show, type JSX } from 'solid-js';
 
 import type {
   LlmTrafficExchangeDetail,
   LlmTrafficExchangeSummary,
   LlmTrafficPart,
   LlmTrafficThread,
+  TerminalAtMoment,
 } from '@agent-harbor/rest-client';
 import {
   conversationSections,
@@ -49,6 +50,8 @@ export interface LlmTrafficViewProps {
   jsonlUrl: string;
   onFilter: (filter: TrafficPageFilter) => void;
   onSelect: (id: string) => void;
+  /** Reads the terminal recording at a moment; the Terminal tab is empty without it. */
+  loadTerminal?: TerminalLoader;
 }
 
 /** Lane colours, cycled (the terminal view uses the same order). */
@@ -232,13 +235,63 @@ function PartView(props: { part: LlmTrafficPart | undefined; what: string }): JS
   );
 }
 
-type DetailTab = 'conversation' | 'request' | 'response' | 'timing';
+type DetailTab = 'conversation' | 'request' | 'response' | 'timing' | 'terminal';
+
+/** Loads the session's terminal as it was at a moment (Unix milliseconds). */
+export type TerminalLoader = (atMs: number) => Promise<TerminalAtMoment>;
+
+/** The terminal recording at the exchange's start, read on demand. */
+function TerminalAt(props: {
+  atMs: number | undefined;
+  load: TerminalLoader | undefined;
+  utc: boolean;
+}): JSX.Element {
+  const [terminal] = createResource(
+    () => (props.atMs !== undefined && props.load ? props.atMs : undefined),
+    atMs => props.load!(atMs),
+  );
+  return (
+    <Show
+      when={props.load && props.atMs !== undefined}
+      fallback={<p class="p-3 text-sm text-muted">The terminal recording is not available here.</p>}
+    >
+      <Show
+        when={!terminal.error}
+        fallback={
+          <p class="p-3 text-sm text-danger" role="alert">
+            {terminal.error instanceof Error ? terminal.error.message : String(terminal.error)}
+          </p>
+        }
+      >
+        <p class="px-3 pt-2 text-xs font-semibold" data-testid="terminal-moment">
+          Terminal at {formatClock(props.atMs, props.utc)}
+        </p>
+        {/* A resource keeps its last value while it refetches: show the
+            loading line rather than the previous exchange's terminal. */}
+        <Show
+          when={!terminal.loading && terminal()}
+          fallback={<p class="p-3 text-sm text-muted">Loading the terminal…</p>}
+        >
+          {loaded => (
+            <pre
+              class="overflow-auto whitespace-pre p-3 font-mono text-xs"
+              data-testid="terminal-grid"
+            >
+              {(loaded().grid ?? []).join('\n')}
+            </pre>
+          )}
+        </Show>
+      </Show>
+    </Show>
+  );
+}
 
 function Detail(props: {
   sessionId: string;
   detail: LlmTrafficExchangeDetail;
   thread: LlmTrafficThread | undefined;
   utc: boolean;
+  loadTerminal: TerminalLoader | undefined;
 }): JSX.Element {
   const [tab, setTab] = createSignal<DetailTab>('conversation');
   const summary = () => props.detail.summary;
@@ -248,6 +301,7 @@ function Detail(props: {
     ['request', 'Request'],
     ['response', 'Response'],
     ['timing', 'Timing'],
+    ['terminal', 'Terminal'],
   ];
   const timeline = () => timelineHref(props.sessionId, summary());
   return (
@@ -288,6 +342,9 @@ function Detail(props: {
         </Show>
         <Show when={tab() === 'response'}>
           <PartView part={props.detail.response} what="response" />
+        </Show>
+        <Show when={tab() === 'terminal'}>
+          <TerminalAt atMs={summary().startedAtMs} load={props.loadTerminal} utc={props.utc} />
         </Show>
         <Show when={tab() === 'timing'}>
           <dl class="grid grid-cols-[8rem_1fr] gap-x-3 gap-y-1 p-3 font-mono text-xs">
@@ -469,6 +526,7 @@ export function LlmTrafficView(props: LlmTrafficViewProps): JSX.Element {
             {detail => (
               <Detail
                 sessionId={props.sessionId}
+                loadTerminal={props.loadTerminal}
                 detail={detail()}
                 thread={selectedThread()}
                 utc={utc()}

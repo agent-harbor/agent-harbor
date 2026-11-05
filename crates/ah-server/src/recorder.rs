@@ -125,6 +125,9 @@ struct RecordingAggregatorInner {
     next_connection_generation: AtomicU64,
     session_connections: Mutex<HashMap<String, SessionConnectionState>>,
     disconnected_recorder_grace: Duration,
+    /// Set once the daemon's shutdown has begun ([`RecordingAggregator::begin_shutdown`]):
+    /// from then on a recorder's disconnect stops no session.
+    shutting_down: std::sync::atomic::AtomicBool,
     /// How long the startup reconciliation waits for recorders to return
     /// ([`DEFAULT_STARTUP_RECONCILIATION_GRACE`]).
     startup_reconciliation_grace: Duration,
@@ -271,6 +274,7 @@ impl RecordingAggregator {
                 next_connection_generation: AtomicU64::new(0),
                 session_connections: Mutex::new(HashMap::new()),
                 disconnected_recorder_grace,
+                shutting_down: std::sync::atomic::AtomicBool::new(false),
                 startup_reconciliation_grace,
                 adoption: tokio::sync::Mutex::new(()),
                 startup_reconciliation_candidates,
@@ -845,6 +849,13 @@ impl RecordingAggregator {
             }
             state.generation
         };
+        if !self.disconnect_may_stop(session_id) {
+            debug!(
+                session_id = %session_id,
+                "the daemon is shutting down; a recorder disconnect stops no session"
+            );
+            return;
+        }
 
         let this = self.clone();
         let session_id = session_id.to_string();
@@ -862,12 +873,43 @@ impl RecordingAggregator {
         });
     }
 
+    /// The daemon's shutdown has begun: a recorder disconnect from now on
+    /// stops no session. A recorder that loses its connection because this
+    /// daemon is going away still runs; whether its session ended is the next
+    /// daemon's to decide, by its startup reconciliation, which marks its stop
+    /// so the returning recorder revives the session
+    /// (`specs/Auto-Daemonization.md` § Foreground reconnection, "Adoption";
+    /// issue `2026-11-04-a-returning-recorder-no-longer-gets-its-session-adopted-back-to-running`).
+    pub fn begin_shutdown(&self) {
+        self.inner.shutting_down.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        self.inner.shutting_down.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether a recorder disconnect may stop `session_id` now: always while
+    /// the daemon runs. Once its shutdown has begun, only when the session's
+    /// agent exit is recorded. That session has ended, and a hot-upgrade
+    /// successor, which runs no startup reconciliation, would not stop it.
+    fn disconnect_may_stop(&self, session_id: &str) -> bool {
+        if !self.is_shutting_down() {
+            return true;
+        }
+        RecordedLifecycle::read(&events_ahr_path(&self.inner.recordings_dir, session_id))
+            .is_ok_and(|lifecycle| lifecycle.exited)
+    }
+
     async fn mark_disconnected_recorder_if_stale(
         &self,
         session_id: &str,
         connection_generation: u64,
         disconnected_status: SessionStatus,
     ) {
+        // Checked again after the grace: the shutdown may have begun within it.
+        if !self.disconnect_may_stop(session_id) {
+            return;
+        }
         let should_mark = {
             let guard = match self.inner.session_connections.lock() {
                 Ok(g) => g,

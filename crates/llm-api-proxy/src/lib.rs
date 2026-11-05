@@ -9,6 +9,7 @@ pub mod anti_halting;
 pub mod backends;
 pub mod breakage_outbox;
 pub mod browser_backend;
+pub mod build_info;
 pub mod collection_mode;
 pub mod compaction;
 pub mod config;

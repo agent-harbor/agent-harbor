@@ -1497,8 +1497,7 @@ direct launchers, the host-home launch of the dotfiles `ai --ah-lite`) and the r
    policy applies the same rule inside `select_assignments` (`ah_credentials::selection`), so
    `ah review`, session forks, the resume fallback and the remote proxy's ranking follow it too.
    When **every** permitted account is at a limit, the launch is not refused: the account whose
-   limit lifts first is chosen (`SelectionReason::AllAtLimit`), and a line on stderr says so and
-   names when its limit lifts.
+   limit lifts first is chosen (`SelectionReason::AllAtLimit`), and the launch says so (rule 5).
 2. **A pin is a preference, not an override.** A configured default
    (`[credentials] default-accounts`), a task's account hint, and a continuation's session affinity
    (its persisted `associated_account`, re-bound by
@@ -1514,6 +1513,60 @@ direct launchers, the host-home launch of the dotfiles `ai --ah-lite`) and the r
 4. **The local proxy's alternates** (`--llm-api-proxy-url` sessions, the automated switcher of
    `RAR5`) are ordered with every free account before those at a limit, so the switcher, which
    takes alternates in order, tries free accounts first.
+5. **A launch says which account it chose and why, at once** (issue
+   `2026-11-04-a-launch-with-every-account-at-its-limit-hangs-blank-and-never-says-why`). Every
+   implicit choice among stored accounts (no `--account`, no prompt), and every continuation that
+   re-binds its persisted account (or a permitted fallback), prints on stderr, before the agent
+   starts (a recorded launch's terminal shows it), an **account notice**, one line per entry,
+   each prefixed `ah: <agent> accounts:`. Its first line names the account it starts on and that
+   account's state; on an account known to be at a limit it says that every usable account is at
+   a usage limit, and in how long and when the chosen one's limit lifts. Then one line per usable
+   account considered, with its state: `room` (a reading within the freshness budget of decision
+   Q86, 15 minutes), `full` (known to be at a limit), `stale, unknown` (an older reading) or
+   `unknown: no data`, each with its windows' shares (`weekly 2%`, `5h 1%`), resets and the age of
+   the reading (`read 2h39m ago`). Then one line per registry account of the agent the launch
+   could not use, with why (`signed out: refresh token expired on <date>`, `no credential is
+stored on this host`, `its credential is on other devices only`, `it is encrypted, and a launch
+has no passphrase`, its status, the repository LLM policy) and that account's windows when
+   known. A launch with no usable stored account says so and that the agent keeps its own login.
+   A **routine** choice — one usable account, not at a limit, no account passed over and no
+   refresh made — has nothing to explain and is not printed, so the ordinary single-account launch
+   stays quiet. Every notice, routine or not, is appended to the session's durable event log as a
+   log event whose message begins `account_selection:` (`account_selection:
+every_account_at_limit:` and level `warn` when the launch starts on an account at its limit,
+   level `info` otherwise), which `ah session show`, the hub and the monitor read. A launch never
+   waits for a limit to lift: an interactive agent shows the limit itself, and a one-shot launch
+   moves ([§ A limit met at start](#a-limit-met-at-start)). Whether an interactive launch with
+   every usable account full should wait with a countdown or refuse instead is an open product
+   decision; until it is made, it starts. An explicit `--account` prints no notice: the person
+   chose. Implementation: `account_resolution::AccountNotice`,
+   `account_resolution::notice_for_rebound`, `LaunchAccountAffinity::record_account_notice`.
+6. **A signed-out account is not usable; a stale one is unknown, not full.** An account whose
+   stored login is signed out — its refresh token, or its issued token, past its expiry; an
+   expired access token with no refresh token; or a last verification that found the login
+   expired — is never chosen implicitly, never re-bound by a continuation, and does not count as
+   free when a continuation decides whether to leave an account at its limit; the notice names
+   it. The same holds for every account this host cannot launch (no credential stored here, held
+   by the remote proxy, encrypted). A stale reading (or none) makes an account unknown: it stays
+   usable and ranks ahead of every account known to be at a limit (rule 1); it is never taken
+   for full.
+7. **Stale readings are refreshed first.** Before a launch without `--account` chooses among two
+   or more accounts this host can launch (and before a continuation re-binds), the readings of
+   those accounts that are missing or older than the freshness budget of decision Q86 (15
+   minutes) are refreshed through the running local daemon's manual refresh (the path
+   `ah credentials status --refresh` takes), within 6 s in total, connecting to the daemon
+   included; the launch then chooses on the reloaded store, and the first line of its notice says
+   how many of those readings came back (`refreshed 1 of 3 stale or missing readings before
+choosing (within 6s); the others count as unknown, not full`). An account known to be at a
+   limit is not refreshed (a held limit does not age), nor is one the host cannot launch (a
+   signed-out login's reading never comes back). With a single launchable account there is no
+   choice and nothing is refreshed. No daemon is started for it, and a refresh that fails or runs
+   out of time is not a launch failure: the launch chooses on the readings it has, and the notice
+   of rule 5 shows their age. Implementation: `account_resolution::stale_for_selection`,
+   `credentials::status::refresh_before_selection`,
+   `AgentStartArgs::refresh_stale_readings_before_selection`. Remote-mode launches choose on the
+   proxy host and are not refreshed here, nor are host-home launches that keep the agent's own
+   login.
 
 The window component is consistent with this: a spent weekly quota is the floor of
 `weekly_pressure` (`log2` of zero clamped to −2), never the neutral 0 of "no telemetry".
@@ -5082,6 +5135,12 @@ Local files are paths in this repository at `57e007a8561` unless marked; web pag
 > below and the conditions agreed with the credential-acquisition campaign. The text of this
 > subsection is unchanged; AL48-SEL is what AL52 builds, and its open choices are in its own
 > decision table.
+>
+> **Update (AL52, 2026-11-05):** points 1, 2, 4 (the `ah accounts rotate` picker; the `auto`
+> launch path reads the same `score_account`) and 5 are implemented as AL48-SEL; point 3 (the
+> multi-slot preference and the cap) waits for rows 2 and 3 of the AL48-SEL decision table, and
+> point 6 (pacing) is not adopted by selection. See
+> [As implemented (AL52)](#al48-sel-as-implemented-al52).
 
 **The fact.** Source: the Anthropic @claudeai announcement of 2026-10-30 and secondary reports,
 relayed by the operator on 2026-11-03. It has not been verified live.
@@ -5137,7 +5196,12 @@ stored rows, or read the served object
 
 ### AL48-SEL: account selection reads an absent 5-hour limit (account-limits AL52)
 
-> **Status:** ☐ Planned: milestone AL52 of the account-limits campaign
+> **Status:** ⚠ Implemented except the proposed rows (AL52, 2026-11-05): clauses 1 to 5 are in
+> code for `score_account`, the held-limit rule and `ah accounts rotate`; rows 2 and 3 of the
+> decision table await the operator and keep today's behaviour; the clause-4 admission bullet
+> and the entitlement leg of clause 3 wait for code that does not exist yet (see
+> [As implemented (AL52)](#al48-sel-as-implemented-al52)). Milestone AL52 of the account-limits
+> campaign
 > ([2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org](../milestones/2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org)),
 > decided by the operator on 2026-11-04. The rule below is the decision; the
 > [decision table](#al48-sel-decisions) holds what is still proposed. This subsection is
@@ -5197,6 +5261,47 @@ row 2 or row 3 is approved, AL52 keeps today's behaviour for it.
 Tests: AL52's verification (`test_al52_*` in `crates/ah-credentials`), among them
 `test_al52_an_absent_state_never_readmits_an_excluded_account` for clause 3 and
 `test_al52_unknown_reads_exactly_as_before_al48` for row 1.
+
+<a id="al48-sel-as-implemented-al52"></a>
+
+**As implemented (AL52, 2026-11-05).**
+
+- **Input (clause 1).** `AccountLimits.five_hour_limit` (`FiveHourLimitState`, default `unknown`)
+  in `crates/ah-credentials/src/account_limits/snapshot.rs`, from
+  `LimitSnapshotSource::five_hour_limit`. `StoreLimitSnapshots` derives it with
+  `ah_account_limits::five_hour_limit_state` over the account's latest `five_hour_limit/api` and
+  `five_hour_limit/page` marker rows and its account-wide `rolling_5h` row (with that row's source,
+  so a header reading flips an `absent` back only when it is `limited`), the derivation the REST
+  server's account view applies. `InMemoryLimitSnapshots::with_five_hour_limit` seeds it; the
+  trait's default is `unknown`. `AccountLimits` also carries `limit_reached_beyond_five_hour`, the
+  latest held window with the account-wide `rolling_5h` row left out
+  (`LimitSnapshotSource::exhausted_window_beyond_five_hour`).
+- **Order and never re-admits (clauses 2 and 3).** `score_account` reads the 5-hour state only
+  after its hard exclusions (registry status, the per-account cap, back-off, an expired
+  credential), and `select_assignments_biased` applies the held-limit rule to what it scored. A
+  reset-backed depleted account stays held by its weekly window until a fresh reading shows the
+  window restored. Rule 0 (`MAS-AREQ6`) and the banked-reset candidate rule have no code in
+  `crates/ah-credentials`; when they are built they run before this point, and their leg of
+  `test_al52_an_absent_state_never_readmits_an_excluded_account` is added then.
+- **Absent (clause 4).** `five_hour_risk_score` is 0 for an `absent` account, including the load
+  term of "no telemetry"; `AccountLimits::five_hour_window` returns no row for it;
+  `AccountLimits::limited_until` reads `limit_reached_beyond_five_hour`, so the superseded row holds
+  nothing and a held weekly window still does. `weekly_pressure` and `new_window_bonus` are
+  unchanged. The proxy's reset fallback (`exhausted_window`) and `AccountLimits::usage_window` (the
+  cost report, the highest-limit strategy, `ah credentials verify --json`) are not selection
+  stages and are unchanged. The five-hour admission stage has no code, so no admission code
+  changed.
+- **`ah accounts rotate` (clause 4).** `pick_claude_account` reports `PickReadings::of` (the
+  5-hour share through `five_hour_window`, and the state), and applies the same held-limit rule as
+  `select_assignments`: while any scored candidate is free, a held one is listed under `excluded`;
+  when every one is held, the one whose limit lifts first ranks first. The text prints
+  `no 5h cap` for an absent account (`selected '<name>' (no 5h cap, weekly 10% used)`, and in the
+  runners-up); `--json` prints `fiveHour: null` and `fiveHourLimit: "absent"`, and
+  `fiveHourLimit` (`present` / `unknown`) for every other account.
+- **Present and unknown (clause 5, row 1).** Unchanged: a property test over 256 cases compares
+  the scores, held-until times and assignments with the state left at its default.
+- **Rows 2 and 3.** Not approved; not built. No multi-slot preference, and the per-account cap
+  stays `PolicyWeights::max_concurrent_per_account` (2) for every account.
 
 ## Repository-Scoped Provider and Account Routing & Restrictions ✓
 

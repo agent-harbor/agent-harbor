@@ -10,6 +10,8 @@ import type { SessionsResponse } from '../../../lib/server-data.js';
 import { SessionCard } from './SessionCard';
 import { useDrafts } from '../../../contexts/DraftContext';
 import { useSession } from '../../../contexts/SessionContext';
+import { useInbox } from '../../../contexts/InboxContext';
+import { sortByInbox } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
 
 interface TaskFeedSessionsSectionProps {
   /** Initial sessions for SSR rendering - bypasses context for immediate availability */
@@ -28,7 +30,9 @@ export const TaskFeedSessionsSection = (props: TaskFeedSessionsSectionProps) => 
     filteredSessions: contextFilteredSessions,
     sessionsData: contextSessionsData,
     statusFilter,
+    sortOrder,
   } = useSession();
+  const inbox = useInbox();
 
   const draftsCount = () => drafts().length;
 
@@ -53,11 +57,13 @@ export const TaskFeedSessionsSection = (props: TaskFeedSessionsSectionProps) => 
     // Otherwise use context (client-side with reactive updates)
     return contextSessions;
   });
-  const filteredSessions = createMemo<Session[]>(() =>
-    props.fleetOnly
+  const filteredSessions = createMemo<Session[]>(() => {
+    const sessions = props.fleetOnly
       ? visibleSessions().filter(session => sessionOrigin(session) !== undefined)
-      : visibleSessions(),
-  );
+      : visibleSessions();
+    // "Inbox order": the waiting sessions first, in the server's order.
+    return sortOrder() === 'inbox' && inbox ? sortByInbox(sessions, inbox.items()) : sessions;
+  });
 
   const sessionsInfo = createMemo<SessionsResponse>(() => {
     const propData = props.initialSessions;

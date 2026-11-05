@@ -109,6 +109,7 @@ pub fn parse_request(api: ApiKind, path: &str, body: &str) -> (Conversation, Req
         Err(error) => {
             let conversation = Conversation {
                 parse_error: (!body.trim().is_empty()).then(|| format!("not JSON: {error}")),
+                params: Value::Object(Map::new()),
                 ..Conversation::default()
             };
             return (conversation, RequestFacts::default());
@@ -127,6 +128,7 @@ pub fn parse_request(api: ApiKind, path: &str, body: &str) -> (Conversation, Req
         return (
             Conversation {
                 parse_error: Some("the body is not a JSON object".to_string()),
+                params: Value::Object(Map::new()),
                 ..Conversation::default()
             },
             RequestFacts::default(),

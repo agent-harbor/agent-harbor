@@ -5,10 +5,12 @@
  * promotion-monitor — where each repository's `agents` -> `dev` promotion
  * stands (milestones/2026-11-04-Promotion-Monitor.milestones.org).
  *
- * PMON-M1 scope: the phase model (`phases.mjs`) over the facts the GitHub
- * GraphQL reader (`github-graphql.mjs`) returns, and a minimal panel listing
- * one line per repository. The full panel (columns, filter, polling) is PMON-M2;
- * owning sessions and inbox items are PMON-M3.
+ * The phase model (`phases.mjs`) runs over the facts the GitHub GraphQL reader
+ * (`github-graphql.mjs`) returns; the rows become a panel state
+ * (`panel-state.mjs`) that the pure renderers turn into the web frame
+ * (`render-web.mjs`) and the TUI frame (`render-tui.mjs`). PMON-P1 shows those
+ * renderers as StoryBook prototypes; polling is PMON-M2, owning sessions and
+ * the inbox items (`inbox-items.mjs`) are wired in PMON-M3.
  *
  * Like every plugin it runs only when the server enables `experimental.plugins`
  * and the plugin is installed with its capabilities granted.
@@ -18,8 +20,9 @@
 
 import { byUrgency, classify } from './phases.mjs';
 import { createGithubReader } from './github-graphql.mjs';
-
-const PANEL = 'promotions';
+import { panelState, reduceEvent } from './panel-state.mjs';
+import { PANEL_ID, renderWeb } from './render-web.mjs';
+import { DEFAULT_TUI_BOX, renderTui } from './render-tui.mjs';
 
 /**
  * Read and classify every repository.
@@ -37,51 +40,38 @@ export async function collectRows(reader, repos, nowMs) {
   return byUrgency(rows);
 }
 
-/** Escape text for an HTML fragment. */
-function escapeHtml(/** @type {unknown} */ s) {
-  return String(s).replace(
-    /[&<>"']/g,
-    c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] ?? c,
-  );
-}
-
-/** Drop control characters (ESC included) from text placed in an ANSI frame. */
-function stripControls(/** @type {unknown} */ s) {
-  // eslint-disable-next-line no-control-regex
-  return String(s).replace(/[\u0000-\u001f\u007f-\u009f]/g, '');
-}
-
-/** One line per row: phase, repository, stabilisation branch. */
-function lineOf(/** @type {any} */ row) {
-  return [row.phase ?? row.unclassified, row.repo, row.stabilisation ?? '-'];
-}
-
 /**
- * Push the panel's web and TUI frames.
+ * Push the panel's web and TUI frames for a state.
+ *
+ * The worker is not told its TUI box size (the host does not forward
+ * `contribution/resize` to plugins yet; an open question in PMON-P1), so the
+ * TUI frame is laid out for {@link DEFAULT_TUI_BOX}.
  *
  * @param {any} ctx the plugin context
  * @param {string} contributionId
- * @param {{ message?: string, rows?: any[] }} view
+ * @param {import('./panel-state.mjs').PanelState} state
  */
-export function render(ctx, contributionId, { message, rows = [] }) {
-  const lines = rows.map(lineOf);
-  const web =
-    `<section data-ah-panel="${PANEL}"><h3>Promotions</h3>` +
-    (message ? `<p class="message">${escapeHtml(message)}</p>` : '') +
-    `<ul>${lines.map(l => `<li>${l.map(escapeHtml).join(' ')}</li>`).join('')}</ul></section>`;
-  const tui =
-    `\u001b[1mPromotions\u001b[0m` +
-    (message ? `\r\n${stripControls(message)}` : '') +
-    lines.map(l => `\r\n${l.map(stripControls).join('  ')}`).join('');
-  ctx.pushWebFrame(contributionId, web, 'outer');
-  ctx.pushTuiFrame(contributionId, tui);
+export function render(ctx, contributionId, state) {
+  ctx.pushWebFrame(contributionId, renderWeb(state), 'outer');
+  ctx.pushTuiFrame(contributionId, renderTui(state, DEFAULT_TUI_BOX));
 }
 
 export async function activate(ctx) {
   const contributionId = ctx.registerPanel({
-    id: PANEL,
+    id: PANEL_ID,
     title: 'Promotions',
     minSize: { w: 40, h: 3 },
+  });
+
+  let state = panelState();
+  const show = (/** @type {typeof state} */ next) => {
+    state = next;
+    render(ctx, contributionId, state);
+  };
+
+  ctx.onEvent((/** @type {unknown} */ event) => {
+    const next = reduceEvent(state, event);
+    if (next) show(next);
   });
 
   // The host has no plugin-options channel yet (open question in PMON-M1):
@@ -91,20 +81,25 @@ export async function activate(ctx) {
     ? ctx.options.repos.filter((/** @type {unknown} */ r) => typeof r === 'string')
     : [];
   if (repos.length === 0) {
-    render(ctx, contributionId, { message: 'No repositories configured.' });
+    show(panelState({ message: 'No repositories configured.' }));
     return;
   }
   const token = ctx.secret('github_token');
   if (!token) {
-    render(ctx, contributionId, { message: 'The github_token secret is not granted.' });
+    show(panelState({ status: 'forge-error', message: 'The github_token secret is not granted.' }));
     return;
   }
+  show(panelState({ status: 'loading' }));
   try {
     const rows = await collectRows(createGithubReader({ token }), repos, Date.now());
-    render(ctx, contributionId, { rows });
+    show(panelState({ rows, refreshedAt: new Date().toISOString(), filter: state.filter }));
   } catch (err) {
-    render(ctx, contributionId, {
-      message: `Reading GitHub failed: ${err instanceof Error ? err.message : String(err)}`,
-    });
+    show(
+      panelState({
+        status: 'forge-error',
+        message: `Reading GitHub failed: ${err instanceof Error ? err.message : String(err)}`,
+        filter: state.filter,
+      }),
+    );
   }
 }

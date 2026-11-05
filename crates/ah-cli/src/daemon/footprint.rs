@@ -298,7 +298,7 @@ impl DaemonRunner {
 
     async fn start_inproc(env: &FootprintEnv) -> Result<Self> {
         let serve_args = super::ServeArgs {
-            idle_timeout: 300,
+            idle_timeout: Some(300),
             daemon_child: false,
             pid_file: Some(env.pid_file.clone()),
             control_sock: Some(env.control_sock.clone()),

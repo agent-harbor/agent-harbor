@@ -391,9 +391,11 @@ pub async fn run_bound_with_handlers(
 
 /// Run the accept loop until its owning task is aborted or a listener errors.
 ///
-/// REST-enabled daemons use this path because REST requests do not touch the
-/// IPC control/task sockets and therefore cannot safely participate in
-/// the IPC idle timer.
+/// The unified daemon uses this path: its idle shutdown also has to see REST
+/// requests, running sessions and fleet enrollments, none of which touch the
+/// IPC sockets, so it runs its own idle watcher and records each connection as
+/// activity in the handlers it passes here (Auto-Daemonization.md §_Activity
+/// and idle shutdown_).
 pub async fn run_bound_with_handlers_without_idle(
     handlers: Vec<BoundListenerWithHandler>,
     cleanups: PreBoundListeners,

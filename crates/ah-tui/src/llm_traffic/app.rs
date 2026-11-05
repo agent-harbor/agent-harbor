@@ -37,11 +37,19 @@ pub enum Tab {
     Response,
     /// Times, account and route.
     Timing,
+    /// The terminal recording at the exchange's start.
+    Terminal,
 }
 
 impl Tab {
     /// Every tab, in key order (`1`–`4`).
-    pub const ALL: [Tab; 4] = [Tab::Conversation, Tab::Request, Tab::Response, Tab::Timing];
+    pub const ALL: [Tab; 5] = [
+        Tab::Conversation,
+        Tab::Request,
+        Tab::Response,
+        Tab::Timing,
+        Tab::Terminal,
+    ];
 
     /// The tab's title.
     pub fn title(self) -> &'static str {
@@ -50,6 +58,7 @@ impl Tab {
             Tab::Request => "Request",
             Tab::Response => "Response",
             Tab::Timing => "Timing",
+            Tab::Terminal => "Terminal",
         }
     }
 }
@@ -282,6 +291,9 @@ pub struct TrafficApp {
     pub tab: Tab,
     /// Fetched details, by id.
     pub details: HashMap<String, ExchangeDetail>,
+    /// The terminal at each exchange's start, read for the Terminal tab:
+    /// its lines, or why it could not be read.
+    pub terminals: HashMap<String, Result<Vec<String>, String>>,
     /// Sections toggled away from their default, by (exchange, section key).
     pub toggled: HashSet<(String, String)>,
     /// The section under the cursor in the conversation tab.
@@ -316,6 +328,7 @@ impl TrafficApp {
             focus: Focus::List,
             tab: Tab::Conversation,
             details: HashMap::new(),
+            terminals: HashMap::new(),
             toggled: HashSet::new(),
             section_cursor: 0,
             scroll: 0,
@@ -337,6 +350,7 @@ impl TrafficApp {
         self.all = list.exchanges;
         self.sort();
         self.details.clear();
+        self.terminals.clear();
         self.reselect();
     }
 
@@ -421,6 +435,33 @@ impl TrafficApp {
     pub fn wanted_detail(&self) -> Option<String> {
         let id = self.selected.as_ref()?;
         (!self.details.contains_key(id)).then(|| id.clone())
+    }
+
+    /// The terminal moment the view needs and does not have: the selected
+    /// exchange and its start, while the Terminal tab shows.
+    pub fn wanted_terminal(&self) -> Option<(String, u64)> {
+        if self.tab != Tab::Terminal {
+            return None;
+        }
+        let summary = self.selected_summary()?;
+        let started = summary.started_at_ms?;
+        (!self.terminals.contains_key(&summary.id)).then(|| (summary.id.clone(), started))
+    }
+
+    /// Scroll the detail pane by `lines` (positive is down). The terminal
+    /// tab is anchored at its bottom, so its offset counts up from there.
+    fn scroll_detail(&mut self, lines: isize) {
+        let lines = if self.tab == Tab::Terminal {
+            -lines
+        } else {
+            lines
+        };
+        self.scroll = self.scroll.saturating_add_signed(lines);
+    }
+
+    /// Store the terminal at an exchange (or why it could not be read).
+    pub fn set_terminal(&mut self, id: String, terminal: Result<Vec<String>, String>) {
+        self.terminals.insert(id, terminal);
     }
 
     /// Store a fetched detail.
@@ -588,6 +629,14 @@ impl TrafficApp {
                 }
                 self.status = format!("follow: {}", if self.follow { "on" } else { "off" });
             }
+            KeyCode::Char('r') if self.tab == Tab::Terminal => {
+                // Read the terminal again: a failed read, or a live session
+                // whose recording had not caught up yet.
+                if let Some(id) = self.selected.clone() {
+                    self.terminals.remove(&id);
+                    self.status = "reading the terminal again".to_string();
+                }
+            }
             KeyCode::Char('o') => {
                 return match self.timeline_url() {
                     Some(url) => Some(AppCommand::Open(url)),
@@ -597,7 +646,7 @@ impl TrafficApp {
                     }
                 };
             }
-            KeyCode::Char(digit @ '1'..='4') => {
+            KeyCode::Char(digit @ '1'..='5') => {
                 self.tab = Tab::ALL[(digit as usize) - ('1' as usize)];
                 self.scroll = 0;
             }
@@ -614,22 +663,22 @@ impl TrafficApp {
                     let count = self.sections().len();
                     self.section_cursor = (self.section_cursor + 1).min(count.saturating_sub(1));
                 }
-                Focus::Detail => self.scroll += 1,
+                Focus::Detail => self.scroll_detail(1),
             },
             KeyCode::Up | KeyCode::Char('k') => match self.focus {
                 Focus::List => self.move_selection(-1),
                 Focus::Detail if self.tab == Tab::Conversation => {
                     self.section_cursor = self.section_cursor.saturating_sub(1)
                 }
-                Focus::Detail => self.scroll = self.scroll.saturating_sub(1),
+                Focus::Detail => self.scroll_detail(-1),
             },
             KeyCode::PageDown => match self.focus {
                 Focus::List => self.move_selection(10),
-                Focus::Detail => self.scroll += 20,
+                Focus::Detail => self.scroll_detail(20),
             },
             KeyCode::PageUp => match self.focus {
                 Focus::List => self.move_selection(-10),
-                Focus::Detail => self.scroll = self.scroll.saturating_sub(20),
+                Focus::Detail => self.scroll_detail(-20),
             },
             KeyCode::Char('g') | KeyCode::Home if self.focus == Focus::List => {
                 self.move_selection(isize::MIN / 2)
