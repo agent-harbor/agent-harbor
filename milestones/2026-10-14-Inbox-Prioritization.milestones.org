@@ -898,7 +898,7 @@
     - [ ] Fleet sessions on the hub carry no title (issues/2026-11-02-a-direct-session-on-the-hub-has-no-label-without-description-and-no-branch-or-commit.org, needs a product decision): items are labelled by host and session id.
     - [ ] Stale "running" sessions on the hub whose last event is a park stay in the inbox until their row settles.
     - [ ] Sessions of crashed hosts and dead daemons read `stopped` and stay as inbox-on-stop items (78 items on the hub on 2026-11-05, most waiting for days). Needs an end cause on registrations from hub-session-identity; the inbox filter lands with it. issues/2026-11-05-the-hub-inbox-offers-sessions-of-crashed-hosts-as-waiting-for-the-user.org.
-    - [ ] A ToolUse releases a wait, as in the session list's awaiting_input fold; a transcript watcher reporting the parked question's own tool call after the park would release it early (review finding, kept consistent with the list for now).
+    - [x] A ToolUse releases a wait (closed 2026-11-05: the operator confirmed the spec governs; specs/Inbox-Prioritization.md § How the server serves it, "released by a resume, user input, a tool call or a final status". test_wait_fold_parks_and_releases now asserts the tool call and the user input as well). A transcript watcher that reports the parked question's own tool call after the park would release it early; the spec rule stands, and such a report is the watcher's defect to fix where it lives.
     - [ ] Next does not yet scroll the task-details page to the question card.
 
 *** Modules to Study & Entry Points
@@ -977,7 +977,7 @@
     - No inbox SSE (Front-End-Surfaces FES-M13 builds GET /api/v1/inbox/events): a new item reaches the bell with the session list's refresh (30 s) at worst. The card chip updates when the list is re-read, not over SSE.
     - The bell lists the waiting items in a dropdown (WebUI-PRD) rather than doing Next.
     - Next does not scroll to the question card yet; the item's page opens on the native terminal for coding sessions (webui-term's e0deb90fd), Activity otherwise.
-    - Next is the top of the order excluding the item on screen (the spec's rule): an operator who presses Next without answering alternates between the top two items. Product question raised: should Next skip items visited in this pass?
+    - Next is the top of the order excluding the item on screen (the spec's rule): an operator who presses Next without answering alternates between the top two items. Closed 2026-11-05: the operator confirmed the spec governs (specs/Inbox-Prioritization.md § Stability, "Next goes to the top of the recomputed order, excluding the current item"), so Next does not skip visited items; "Next does not skip visited items" in webui/shared/src/viewmodel/inbox-vm.test.ts asserts it (skipping visited items turns it red).
 
 *** Outstanding Tasks
     - [ ] Push updates once the inbox stream exists; tick card countdowns.
@@ -1158,6 +1158,44 @@
     - tests/e2e-tests/claude-code-fork/ - Claude Code fork tests
     - specs/Persistent-Agents.md, section How a fork is made
     - docs/research/Prompt-Cache-Lifetimes/ - Fork-Keep-Warm.md and the three experiment files
+
+** M10: Instant Next, the inbox side of TDP-AREQ1
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5
+   :complexity: small
+   :END:
+
+   Operator request R9 (2026-11-05), shared with the task-details page:
+   [[file:2026-11-05-WebUI-Task-Details-Page.milestones.org][2026-11-05-WebUI-Task-Details-Page.milestones.org]]
+   M5 builds the =WarmItemCache= and owns the Playwright check
+   =tdp_areq1_next_click_issues_no_request=. This milestone gives it the items
+   to warm and stops Next from loading a page. Its spec section was approved
+   by the operator on 2026-11-05. Which item Next picks is not this
+   milestone's: it is specs/Inbox-Prioritization.md § Order and § Stability, as
+   the operator confirmed for R16 on 2026-11-05.
+
+*** Deliverables
+    - [ ] =InboxNavigator.peek()=: the items Next and Prev would open now, without moving; a change of answer is observable so the cache re-warms.
+    - [ ] Next and Prev between task pages move the navigator and show the cached entry, with =history.pushState=; =window.location.assign= remains only for an item the cache does not hold. The =ah.inbox.place= round trip through sessionStorage stays for full page loads.
+    - [ ] specs/Inbox-Prioritization.md § Navigation, Instant Next (done with this milestone's plan).
+
+*** Verification
+    - test_name: inbox navigator peek reports what Next and Prev would open
+      file: webui/shared/src/viewmodel/inbox-vm.test.ts
+      description: Vitest with TestClock. peek() equals the item next() then opens, excludes the item on screen, changes when the order changes, and does not move the navigator.
+      status: pending
+    - test_name: inbox_next_swaps_without_rerender
+      file: webui/app/src/test/__tests__/inbox-instant-next.test.tsx
+      description: Component test of the header's Next with the task-details route and its warm cache, the inbox served by a fake selector. Clicking Next makes the hidden entry visible and hides the shown one; the newly visible page's root is the same DOM node that existed before the click, the task page component mounts no new instance, no fetch is issued and window.location is not assigned (pushState is).
+      status: pending
+      falsifying_mutation: Opening the next item with window.location.assign (today's path) fails it
+      allowed_mocks: a fake selector in place of GET /api/v1/inbox; the warm cache is the real one
+
+*** Modules to Study & Entry Points
+    - webui/shared/src/viewmodel/inbox-vm.ts - InboxNavigator (place, restore, leave, show)
+    - webui/app/src/components/common/InboxNavigation.tsx - the Next and Prev buttons and the full page load they do today
+    - specs/WebUI-Task-Details-Page.md, TDP-AREQ1 - the warm cache's design
 
 * References
   - docs/research/Prompt-Cache-Lifetimes/README.md - evidence index

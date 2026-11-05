@@ -135,6 +135,23 @@ describe('InboxNavigator', () => {
     expect(after.canPrev()).toBe(false);
   });
 
+  it('Next does not skip visited items: it is the top of the order without the item on screen', () => {
+    // specs/Inbox-Prioritization.md § Stability: "Next goes to the top of
+    // the recomputed order, excluding the current item." Visiting an item
+    // does not remove it from what Next considers.
+    const navigator = new InboxNavigator(now);
+    navigator.update(response([item('a', 1), item('b', 2), item('c', 3)]));
+    expect(navigator.next()?.session.id).toBe('a');
+    expect(navigator.next()?.session.id).toBe('b');
+    // From b, Next goes back to a, already visited and still the top.
+    expect(navigator.peekNext()?.session.id).toBe('a');
+    expect(navigator.next()?.session.id).toBe('a');
+    // A raised priority reorders what Next picks, visited or not.
+    navigator.update(response([item('c', 1), item('b', 2), item('a', 3)]));
+    expect(navigator.next()?.session.id).toBe('c');
+    expect(navigator.next()?.session.id).toBe('b');
+  });
+
   it('stops at the end of the inbox', () => {
     const navigator = new InboxNavigator(now);
     navigator.update(response([item('only', 1)]));

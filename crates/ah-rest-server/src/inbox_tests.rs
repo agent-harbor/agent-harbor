@@ -110,6 +110,24 @@ fn test_wait_fold_parks_and_releases() {
     // a non-terminal status changes nothing.
     let resumed = SessionEvent::session_resumed(SessionDeliverer::Human, at(51));
     assert_eq!(WaitFold::of(&[parked(50), resumed]).waiting(), None);
+    let input = SessionEvent::user_input("go on".to_string(), "text", None, None, at(51));
+    assert_eq!(
+        WaitFold::of(&[parked(50), input]).waiting(),
+        None,
+        "user input"
+    );
+    let tool = SessionEvent::tool_use(
+        "Bash".to_string(),
+        "ls".to_string(),
+        "t-1".to_string(),
+        ah_rest_api_contract::SessionToolStatus::Started,
+        at(51),
+    );
+    assert_eq!(
+        WaitFold::of(&[parked(50), tool]).waiting(),
+        None,
+        "a tool call"
+    );
     assert_eq!(
         WaitFold::of(&[parked(50), status(51, SessionStatus::Completed)]).waiting(),
         None
