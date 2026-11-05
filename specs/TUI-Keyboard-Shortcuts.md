@@ -121,7 +121,7 @@ All such variables are in under the "[tui.keymap]" section.
 |                                 | Open the recorded-changes management modal                                   | `show-recorded-changes`          | Ctrl+Shift+S                                                                    |
 |                                 | Scroll the session view up three lines                                       | `scroll-up-three-lines`          | Ctrl+Up                                                                         |
 |                                 | Scroll the session view down three lines                                     | `scroll-down-three-lines`        | Ctrl+Down                                                                       |
-| **Session Viewer Views**        | Leader for Agent Harbor commands in the live recorder's native view          | `ah-leader`                      | Ctrl+^ (Ctrl+6)                                                                 |
+| **Session Viewer Views**        | Leader for Agent Harbor commands in the live recorder's native view          | `ah-leader`                      | Ctrl+6 (0x1E; also accepted as Ctrl+Shift+6 and Ctrl+^)                         |
 |                                 | Toggle between the native agent TUI and the Agent Harbor Activity UI         | `toggle-agent-activity-ui`       | F4 (in the live recorder's native view: leader, then F4)                        |
 |                                 | Close the live recorder (stop the agent) and return to the dashboard         | `close-session-to-dashboard`     | F10 (in the live recorder `Esc` is the agent's)                                 |
 |                                 | Open/cycle the status-bar view switcher (all session views + opened files)   | `open-view-switcher`             | F6                                                                              |
@@ -146,10 +146,11 @@ followed by the command's own key from this table (leader `F4`, leader `F10`,
 leader `PgUp`, ...), and leader `?` opens the command palette, which lists and
 runs every command by name. The one exception is `keys:inbox-next` /
 `keys:inbox-prev`, which need no leader while inbox navigation is available.
-The leader, its default (`Ctrl+^`) and why, the follower rules, the palette and
-the status bar are specified in
+The leader, its default (`Ctrl+6`) and why, the follower rules and the palette
+are specified in
 [`ah-agent-record.md` §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder)
-(LRK-AREQ1..8). Elsewhere (the dashboard, the post-record viewer, the Agent
+(LRK-AREQ1..8); the status bar's leader caption in
+[`Session-Viewer-Status-Bar.md`](Session-Viewer-Status-Bar.md). Elsewhere (the dashboard, the post-record viewer, the Agent
 Activity view) the keys in this table are bare, as before.
 
 ### Emacs Key Binding Conflicts
