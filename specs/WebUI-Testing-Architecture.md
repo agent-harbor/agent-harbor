@@ -470,6 +470,176 @@ clipped to the ancestor's box before comparison, and zero-size and
 `visibility: hidden` elements are ignored. The result is deterministic at a
 fixed viewport (1280x800, set by the runner).
 
+### Page Views and ViewModels
+
+`[status:proposed]`: drafted from the operator's decision of 2026-11-05 (ledger
+row R27). Not approved: a human must approve it before implementation starts.
+
+The operator, verbatim: "I just examined the Story Book designs and they look
+much better than the production page. A lot of the things I requested are
+already done better there. Both the dashboard and the task details page look
+better. This begs the question how this discrepancy is even possible when our
+architecture calls for reusing ViewModels and Views between the production code
+and the StoryBook. StoryBook is supposed to mock only services used by the
+ViewModels."
+
+The rule above is stated for components. It was never applied to pages, so the
+Storybook page stories (`stories/Pages.stories.tsx`, 3,065 lines) compose
+their own layouts (`AppPageLayout`, `TaskFeedContent`, `TaskDetailsContent`,
+`TaskDetailsBreadcrumbs`) from leaf components and fixture props, and the
+routes (`routes/(app)/tasks/[id].tsx`, 3,384 lines; `routes/(app)/index.tsx`)
+build a different layout and call `apiClient`, stores and SSE directly. The
+two drifted apart, and the story, which the operator reviews, is the better
+design. These requirements make that drift impossible.
+
+#### WTA-AREQ3: A page is a View driven by a page ViewModel
+
+☐ Planned.
+
+Every page has one `<Page>PageView` component and one `<Page>PageVM`. The View
+renders only from the ViewModel and from child components; the ViewModel holds
+the page's state and actions and reaches the world only through its services.
+
+- _Rationale:_ the operator's decision above: production and Storybook reuse
+  Views and ViewModels.
+- _Design:_ per page, under `webui/app/src/pages/<page>/`:
+  `<Page>PageView.tsx` (props `{ vm }`; imports components, VM types and
+  `@solidjs/router`'s `A` only), `<page>-page-vm.ts` (constructed with
+  `<Page>Services` and the route parameters; reactive accessors and actions;
+  no DOM, no `fetch`, no `EventSource`, no `WebSocket`, no `apiClient`),
+  `services.ts` (the `<Page>Services` interface, split by concern: sessions,
+  timeline, files, terminal, events, inbox, session list, preferences,
+  navigation), `live-services.ts` (the implementation over `apiClient`, the
+  SSE manager and the router) and `mock-services.ts` (a fake implementation
+  over fixtures, with an injectable clock). A page ViewModel composes the
+  existing component ViewModels and may own sub-ViewModels (header, sidebar,
+  center, files) so that no single file grows past what a reviewer can read.
+- _Observed:_ the checks of WTA-AREQ6 and the parity test of WTA-AREQ7.
+
+#### WTA-AREQ4: A route only wires services into the ViewModel
+
+☐ Planned.
+
+A route module reads its route parameters, builds the live services, constructs
+the page ViewModel and renders the page View. Nothing else.
+
+- _Rationale:_ a route that builds layout or calls services is a second
+  implementation of the page.
+- _Design:_ a route's default export is, in effect,
+  `() => <XPageView vm={new XPageVM(useXServices(), params)} />`. The services
+  come from a `PageServicesProvider` context whose default value is the live
+  implementation, so a test or a story supplies the mock by wrapping the same
+  route component or View in the provider. The route module does not import
+  `apiClient`, `lib/api`, `state/*`, `fetch` or any component other than the
+  page View.
+- _Observed:_ the route check of WTA-AREQ6.
+
+#### WTA-AREQ5: A page story renders the production View and ViewModel with mocked services
+
+☐ Planned.
+
+A story under `Pages/` renders `<XPageView>` with `<XPageVM>` built over
+`mock-services.ts`. It defines no page or layout component of its own.
+Storybook mocks only the services the ViewModel uses.
+
+- _Rationale:_ the operator: "StoryBook is supposed to mock only services used
+  by the ViewModels."
+- _Design:_ a story variant (manager popup open, narrow viewport, left sidebar
+  collapsed, ...) is a fixture and an initial ViewModel state passed to the
+  mock services and the ViewModel, never a different arrangement of
+  components. The existing page stories are migrated by moving their layout
+  into the View and keeping only the fixtures in the story.
+- _Observed:_ the story check of WTA-AREQ6 and the parity test of WTA-AREQ7.
+
+#### WTA-AREQ6: An enforcement check fails on a route or a story that diverges
+
+☐ Planned.
+
+A check in the unit-test suite fails when a route builds layout or reaches
+services, when a page View reaches services, or when a page story defines its
+own page or layout components.
+
+- _Rationale:_ the discrepancy went unnoticed because nothing checked it.
+- _Design:_ `webui/app/src/__tests__/page-architecture.test.ts` parses
+  `routes/**/*.tsx`, `pages/**/*View.tsx` and `stories/**/*.stories.tsx` with
+  the TypeScript compiler API (already a dependency; no new tool) and applies
+  three rules. (1) A route module imports no `apiClient`, `lib/api`, `state/*`
+  and uses no `fetch`, `EventSource` or `WebSocket`, and its default export's
+  JSX is one `*PageView` element. (2) A `pages/**/*View.tsx` imports no
+  services, `apiClient`, `lib/api`, `state/*` and uses no `fetch`,
+  `EventSource` or `WebSocket`. (3) A story whose title starts with `Pages/`
+  imports a `*PageView` from `pages/` and declares no module-level function or
+  arrow component that returns JSX, except a `render` that only wraps the page
+  View in providers. The three rules ship with an allowlist of the files that
+  violate them today (`routes/(app)/tasks/[id].tsx`, `routes/(app)/index.tsx`,
+  `stories/Pages.stories.tsx`); a second test fails when the allowlist grows
+  or names a file that no longer violates, so it only shrinks, and the final
+  milestone empties it. A deliberately violating fixture file proves each rule
+  can fail.
+- _Observed:_ the test itself, including one failing fixture per rule.
+
+#### WTA-AREQ7: A parity test renders the same View from the route and from the story
+
+☐ Planned.
+
+For each page, one test renders the route and the page story against the same
+mock services and asserts that their DOM structure is equal.
+
+- _Rationale:_ equal structure is the observable meaning of "the same View".
+- _Design:_ `webui/app/src/pages/__tests__/<page>-parity.test.tsx` renders (a)
+  the route component inside `PageServicesProvider` with the mock services and
+  (b) the page story (via `composeStories`) with the same mock, awaits the
+  ViewModel to settle on the fake clock, and reduces each DOM to a structural
+  signature: the tree of tag, `role`, `aria-label`, `data-testid` and
+  `aria-hidden`/`inert`, without text, class or style. The signatures must be
+  equal; the failure prints the first differing path. Views therefore carry
+  `data-testid` on every region (header, header slot, sidebar, center,
+  files).
+- _Observed:_ the test, and a negative control that mutates one region and is
+  expected to differ.
+
+#### WTA-AREQ8: The task details page is extracted as a View and a ViewModel, adopting the story design
+
+☐ Planned.
+
+`TaskDetailsPageView` and `TaskDetailsPageVM` exist; the route and the page
+stories use them; the story-local task details layouts are deleted.
+
+- _Rationale:_ the operator prefers the story design, and the TDP requirements
+  of [WebUI-Task-Details-Page.md](WebUI-Task-Details-Page.md) must be built
+  once, in the shared View.
+- _Design:_ the target is the `Pages.stories.tsx` `TaskDetailsPage`
+  composition, moved into `TaskDetailsPageView` (header row, left sidebar,
+  center, right files panel, footer). Sub-ViewModels: `TaskDetailsHeaderVM`
+  (breadcrumbs, live agents, priority, health chips, inbox indicator, search,
+  menu), `TaskDetailsSidebarVM` (session list store, focus from the route,
+  history query), `TaskDetailsCenterVM` (activity and terminal views, the
+  instructions card, the strip, warm items), `TaskDetailsFilesVM` (diff,
+  files, context files). Services: `sessions`, `timeline`, `files`, `terminal`
+  (the bridge, its grid and its link-span source; owned by the terminal work),
+  `events` (SSE), `inbox`, `sessionList` (the app-wide store), `preferences`,
+  `navigation`. The live wiring now in the route (resources, effects,
+  handlers) moves into the ViewModels and `live-services.ts` in slices, each
+  slice keeping the existing route tests green. The review sidebar plugs into
+  the files panel slot of the View; the terminal link providers plug into the
+  `terminal` service.
+- _Observed:_ the parity test for the page, the existing route tests running
+  against the ViewModel, and the removal of the page's entries from the
+  WTA-AREQ6 allowlist.
+
+#### WTA-AREQ9: The dashboard is extracted the same way
+
+☐ Planned.
+
+`DashboardPageView` and `DashboardPageVM` exist and are shared by the route and
+the stories.
+
+- _Design:_ as WTA-AREQ8, from the `Pages.stories.tsx` `DashboardPage`
+  composition; the dashboard's session data (the sessions endpoint and its
+  view model) stays with the terminal work and enters through the `sessions`
+  service.
+- _Observed:_ the parity test for the dashboard and the allowlist shrinking.
+
 ## Programmable Mock Server
 
 ### Overview
