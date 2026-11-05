@@ -325,6 +325,14 @@ import type {
   AccountLimitsRefreshRequest,
   AccountLimitsRefreshResult,
 } from './types.js';
+import { llmTrafficFilterQuery } from './llm-traffic.js';
+import type {
+  LlmTrafficExchangeDetail,
+  LlmTrafficExportFormat,
+  LlmTrafficFilter,
+  LlmTrafficList,
+  TerminalAtMoment,
+} from './llm-traffic.js';
 
 /**
  * Name of the JS-readable CSRF mirror cookie set alongside the `__Host-`
@@ -4214,6 +4222,56 @@ export class ApiClient {
    */
   async getSessionTimeline(id: string): Promise<SessionTimelineResponse> {
     return this.request(`/sessions/${encodeURIComponent(id)}/timeline`);
+  }
+
+  // ===========================================================================
+  // LLM traffic visualizer (specs/LLM-Traffic-Visualizer.md § "REST API")
+  // ===========================================================================
+
+  /**
+   * A session's LLM exchanges and threads that pass `filter`
+   * (`GET /api/v1/sessions/{id}/llm-traffic`).
+   */
+  async getLlmTraffic(sessionId: string, filter: LlmTrafficFilter = {}): Promise<LlmTrafficList> {
+    const query = llmTrafficFilterQuery(filter);
+    return this.request(
+      `/sessions/${encodeURIComponent(sessionId)}/llm-traffic${query ? `?${query}` : ''}`,
+    );
+  }
+
+  /**
+   * One exchange's headers, bodies and parsed conversation
+   * (`GET /api/v1/sessions/{id}/llm-traffic/exchanges/{exchangeId}`).
+   */
+  async getLlmTrafficExchange(
+    sessionId: string,
+    exchangeId: string,
+  ): Promise<LlmTrafficExchangeDetail> {
+    return this.request(
+      `/sessions/${encodeURIComponent(sessionId)}/llm-traffic/exchanges/${encodeURIComponent(exchangeId)}`,
+    );
+  }
+
+  /**
+   * The session's terminal as it was at `atMs` (Unix milliseconds), replayed
+   * from its recording (`POST /api/v1/sessions/{id}/recording/seek` with
+   * `tsNs`). The traffic views show it beside an exchange.
+   */
+  async getTerminalAt(sessionId: string, atMs: number): Promise<TerminalAtMoment> {
+    return this.request(`/sessions/${encodeURIComponent(sessionId)}/recording/seek`, {
+      method: 'POST',
+      body: JSON.stringify({ tsNs: Math.round(atMs) * 1_000_000, includeGrid: true }),
+    });
+  }
+
+  /** The URL of a session's traffic export, for a download link. */
+  llmTrafficExportUrl(sessionId: string, format: LlmTrafficExportFormat): string {
+    return `${this.baseUrl}/sessions/${encodeURIComponent(sessionId)}/llm-traffic/export?format=${format}`;
+  }
+
+  /** The URL of a session's live traffic stream, for an `EventSource`. */
+  llmTrafficStreamUrl(sessionId: string): string {
+    return `${this.baseUrl}/sessions/${encodeURIComponent(sessionId)}/llm-traffic/stream`;
   }
 
   // ===========================================================================

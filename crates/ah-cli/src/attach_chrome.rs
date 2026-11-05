@@ -12,12 +12,43 @@
 /// The text the status row shows; the same caption as the in-process viewer's.
 pub const STATUS_CAPTION: &str = "Ctrl+^ to execute AH commands";
 
-/// The palette's entries, drawn in order above the status row.
-pub const PALETTE_LINES: &[&str] = &[
-    " F4   Switch to AH TUI ",
-    " F10  Close session ",
-    " Esc  Cancel ",
-];
+/// One palette row: a command's name and its full key sequence, as the
+/// in-process palette shows them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row {
+    pub name: String,
+    pub keys: String,
+}
+
+/// The palette's rows: the in-process palette's own entries, so the two never
+/// drift apart (`ah_tui::live_keys::palette_entries`), with the default keymap
+/// the recorder uses. Commands without a binding are left out, as they are in
+/// the in-process palette.
+pub fn palette_rows() -> Vec<Row> {
+    let keymap = ah_tui::settings::KeymapConfig::default();
+    ah_tui::live_keys::palette_entries(&keymap, false)
+        .into_iter()
+        .filter(|entry| !entry.keys.is_empty())
+        .map(|entry| Row {
+            name: entry.name,
+            keys: entry.keys,
+        })
+        .collect()
+}
+
+/// The rows the palette shows for what the user has typed: every row whose
+/// name or keys contain each typed word, case-insensitively. An empty filter
+/// shows every row.
+pub fn filtered_rows(rows: &[Row], filter: &str) -> Vec<Row> {
+    let words: Vec<String> = filter.split_whitespace().map(str::to_lowercase).collect();
+    rows.iter()
+        .filter(|row| {
+            let haystack = format!("{} {}", row.name, row.keys).to_lowercase();
+            words.iter().all(|word| haystack.contains(word))
+        })
+        .cloned()
+        .collect()
+}
 
 /// The rows the agent's terminal gets: the window minus the status row. A
 /// window too short for a status row gives the agent the whole of it.
@@ -43,17 +74,28 @@ pub fn status_row(rows: u16, cols: u16) -> Vec<u8> {
     bytes
 }
 
-/// Escape stream that draws the palette over the rows above the status row.
-pub fn palette(rows: u16, cols: u16) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(b"\x1b7");
-    for (offset, line) in PALETTE_LINES.iter().enumerate() {
-        let row = rows.saturating_sub(1 + PALETTE_LINES.len() as u16) + offset as u16;
-        let padded: String = format!("{line:<width$}", width = usize::from(cols))
-            .chars()
-            .take(usize::from(cols))
-            .collect();
-        bytes.extend_from_slice(format!("\x1b[{};1H\x1b[7m{padded}\x1b[0m", row.max(1)).as_bytes());
+/// Escape stream that draws the palette over the rows above the status row:
+/// the filter the user has typed on the first line, then the rows it leaves.
+/// Rows past the space above the status row are not drawn.
+pub fn palette(rows: u16, cols: u16, filter: &str, shown: &[Row]) -> Vec<u8> {
+    let width = usize::from(cols);
+    let mut lines = vec![format!("  > {filter}")];
+    lines.extend(shown.iter().map(|row| format!("  {}  {}", row.keys, row.name)));
+    let room = usize::from(rows.saturating_sub(2));
+    lines.truncate(room.max(1));
+    let top = rows.saturating_sub(1 + lines.len() as u16).max(1);
+    let mut bytes = b"\x1b7".to_vec();
+    // Clear the whole palette area first: a narrowed list is shorter than the one
+    // it replaces, and the rows it leaves must not survive under the new ones.
+    let area_top = rows.saturating_sub(1 + room as u16).max(1);
+    for row in area_top..rows.saturating_sub(1).max(area_top) {
+        bytes.extend_from_slice(format!("\x1b[{row};1H\x1b[2K").as_bytes());
+    }
+    for (offset, line) in lines.iter().enumerate() {
+        let padded: String = format!("{line:<width$}").chars().take(width).collect();
+        bytes.extend_from_slice(
+            format!("\x1b[{};1H\x1b[7m{padded}\x1b[0m", top + offset as u16).as_bytes(),
+        );
     }
     bytes.extend_from_slice(b"\x1b8");
     bytes
@@ -88,10 +130,11 @@ mod tests {
 
     /// The palette names the AH TUI switch and the close command.
     #[test]
-    fn palette_lists_the_tui_switch_and_close() {
-        let bytes = String::from_utf8_lossy(&palette(40, 120)).to_string();
-        assert!(bytes.contains("Switch to AH TUI"));
-        assert!(bytes.contains("Close session"));
+    fn palette_lists_the_rows_it_is_given() {
+        let rows = palette_rows();
+        let bytes = String::from_utf8_lossy(&palette(40, 120, "", &rows)).to_string();
+        assert!(bytes.contains("Switch between native and Agent Activity UI"));
+        assert!(bytes.contains("Close session, return to dashboard"));
     }
 
     /// A repaint clears, paints the snapshot, then draws the status row.
@@ -105,6 +148,41 @@ mod tests {
             .position(|w| w == STATUS_CAPTION.as_bytes())
             .expect("status row");
         assert!(snap_at < row_at);
+    }
+
+    /// The filter keeps the rows whose name or keys contain every typed word,
+    /// case-insensitively; an empty filter keeps them all.
+    #[test]
+    fn filter_narrows_by_name_or_keys() {
+        let rows = vec![
+            Row {
+                name: "Close session".into(),
+                keys: "Ctrl+^ F10".into(),
+            },
+            Row {
+                name: "Switch to AH TUI".into(),
+                keys: "Ctrl+^ F4".into(),
+            },
+        ];
+        assert_eq!(filtered_rows(&rows, "").len(), 2);
+        assert_eq!(filtered_rows(&rows, "clos")[0].name, "Close session");
+        assert_eq!(filtered_rows(&rows, "F4")[0].name, "Switch to AH TUI");
+        assert!(filtered_rows(&rows, "zzz").is_empty());
+    }
+
+    /// A redraw clears the palette's rows before drawing, so a narrowed list
+    /// does not leave the rows it dropped on the screen.
+    #[test]
+    fn palette_clears_its_area_before_drawing() {
+        let rows = palette_rows();
+        let bytes = String::from_utf8_lossy(&palette(40, 120, "clos", &rows[..1])).to_string();
+        assert!(
+            bytes.contains("\x1b[2K"),
+            "the palette area must be cleared"
+        );
+        let clear_at = bytes.find("\x1b[2K").expect("clear");
+        let draw_at = bytes.find("> clos").expect("filter line");
+        assert!(clear_at < draw_at, "clearing must come before drawing");
     }
 
     /// The agent gets every row but the status row, and never zero rows.

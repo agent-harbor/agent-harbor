@@ -36,7 +36,7 @@
 
 ```
 Usage: ah agent record [OPTIONS] -- <CMD> [ARGS...]
-       ah agent replay [--session <session-id|file.ahr>] [--fast] [--no-colors] [--print-meta] [--print-llm-traffic [--json]]
+       ah agent replay [--session <session-id|file.ahr>] [--fast [--at <TIME>]] [--no-colors] [--print-meta] [--print-llm-traffic [--json]]
        ah agent branch-points [--session <session-id|file.ahr>]
        ah show-sandbox-execution "<CMD...>" --id <execution-id> [--session <session-id|file.ahr>] [--follow]
 ```
@@ -75,6 +75,13 @@ Usage: ah agent record [OPTIONS] -- <CMD> [ARGS...]
 - The final state is every line the replay still holds, oldest to newest, one per output line: the scrollback above the screen and then every row of the screen, a row the agent never wrote printing as an empty line. The lines are walked in the absolute numbering of §7.7, so past the scrollback cap printing starts at the oldest held line.
 - Each line is the row as the terminal formats it: the agent's colors and attributes (bold, dim, italic, underline, inverse) as SGR escapes, starting from default attributes; a run of cells the agent skipped as a cursor-forward (`ESC[<n>C`); and cells that hold only a background color as an erase (`ESC[<n>X`, or `ESC[K` to the end of the row). Every line ends with an SGR reset (`ESC[0m`), so an attribute a line ends in reaches neither the next line nor the shell prompt after the output. Colors are printed whether or not stdout is a terminal; `--no-colors` turns them off.
 - When stdout's reader closes early (`ah agent replay --fast | head -1`), the replay ends silently by `SIGPIPE`, as other `ah` commands do.
+
+#### `--at <TIME>`
+
+- With `--fast`: print the state as it was at `TIME` instead of at the end. Every output and resize record whose time is at or before `TIME` is replayed, and later ones are not.
+- `TIME` is Unix milliseconds (as the LLM traffic views show an exchange's start) or an RFC 3339 time. Anything else is refused with a message that names `--at`.
+- Replay stops at the first record later than `TIME`, so a clock that stepped back mid-recording cannot apply later output after a gap. `--at` does not combine with `--viewer`.
+- The LLM traffic views use the same replay for their Terminal tab ([LLM-Traffic-Visualizer.md § Terminal at an exchange](LLM-Traffic-Visualizer.md#terminal-at-an-exchange)).
 
 #### `--no-colors`
 

@@ -1396,6 +1396,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             recordings_dir: recordings_dir
                 .clone()
                 .or_else(|| Some(ah_server::recorder::default_recordings_dir())),
+            // Where the sessions this daemon launches write `recording.ahr`;
+            // not `recordings_dir` unless AH_HOME makes them one.
+            local_recordings_dir: ah_core::AgentExecutor::get_recordings_dir().ok(),
             // Index recordings as they are uploaded (Fleet-Session-Archive.md
             // §4), under the history key this server configures below.
             index_recordings_on_upload: true,

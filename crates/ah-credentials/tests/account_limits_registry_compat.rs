@@ -368,3 +368,207 @@ async fn test_clear_holds_the_registry_lock_across_its_read_and_write() {
     assert!(!after.contains("rate-limits"), "{after}");
     assert_eq!(after, concurrent.replace(ANNOTATED_SNAPSHOT, ""));
 }
+
+/// One reading of `account`'s account-wide `kind` window, as stored by the
+/// usage-API collector (`provider_api`) or, with `from_headers`, by the
+/// proxy's header sink.
+fn al52_reading(
+    account: &str,
+    kind: WindowKind,
+    used_percent: f64,
+    observed_at_ms: i64,
+    from_headers: bool,
+) -> ah_account_limits::WindowObservation {
+    use ah_account_limits::{
+        LimitProvider, ObservationId, ResetBasis, WindowObservation, WindowStatus, WindowValues,
+    };
+    WindowObservation {
+        values: WindowValues {
+            account_id: format!("claude:{account}"),
+            agent: "claude".into(),
+            limit_provider: LimitProvider::Anthropic,
+            window_kind: kind,
+            scope: String::new(),
+            label: None,
+            used_percent: Some(used_percent),
+            used: None,
+            limit_value: None,
+            unit: None,
+            status: WindowStatus::Ok,
+            reset_at_ms: Some(observed_at_ms + 3 * 3_600_000),
+            window_seconds: Some(18_000),
+            observed_at_ms,
+            source: if from_headers {
+                LimitSource::ProxyHeader
+            } else {
+                LimitSource::ProviderApi
+            },
+            source_detail: None,
+            device_id: DEVICE.into(),
+            observation_id: ObservationId::generate(observed_at_ms),
+        },
+        observed_at_raw_ms: observed_at_ms,
+        reset_basis: ResetBasis::Absolute,
+    }
+}
+
+/// The marker of `verdict` from `signal` for `account`, observed at `at_ms`.
+fn al52_marker(
+    account: &str,
+    signal: ah_account_limits::FiveHourSignal,
+    verdict: ah_account_limits::FiveHourVerdict,
+    at_ms: i64,
+) -> ah_account_limits::WindowObservation {
+    ah_account_limits::five_hour_marker_observation(
+        &ah_account_limits::ObservedAccount {
+            account_id: format!("claude:{account}"),
+            agent: "claude".into(),
+            limit_provider: ah_account_limits::LimitProvider::Anthropic,
+        },
+        signal,
+        verdict,
+        LimitSource::ProviderApi,
+        None,
+        DEVICE,
+        at_ms,
+    )
+}
+
+/// AL52 (`specs/Credentials-Management.md` § AL48-SEL, clause 1): the store
+/// source derives each account's 5-hour state from the stored markers and
+/// its account-wide `rolling_5h` row with `five_hour_limit_state`, the
+/// derivation the REST server serves. In a real SQLite daemon database: an
+/// `absent` marker newer than a 5-hour row gives `absent`, and the
+/// superseded row is then no held limit; a newer body reading of the 5-hour
+/// window flips it to `present`, a newer header reading does not; a newer
+/// page marker without the bar against an API that showed it gives
+/// `unknown`; with no marker, a 5-hour window gives `present` and none gives
+/// `unknown`. Falsified by `StoreLimitSnapshots` ignoring the markers.
+#[tokio::test]
+async fn test_al52_the_store_source_derives_the_five_hour_state() {
+    use ah_account_limits::FiveHourLimitState::{Absent, Present, Unknown};
+    use ah_account_limits::FiveHourSignal::{UsageApi, UsagePage};
+    use ah_account_limits::FiveHourVerdict;
+    use ah_credentials::types::Account;
+
+    let home = tempfile::tempdir().expect("tempdir");
+    let database =
+        Database::open_sqlite_path(&home.path().join("daemon.sqlite"), &PoolConfig::default())
+            .await
+            .expect("daemon database");
+    let store = AccountLimitStore::new(database.pool());
+    let now = Utc::now().timestamp_millis();
+    let hour = 3_600_000;
+    let record = |observation: ah_account_limits::WindowObservation| {
+        let store = &store;
+        async move {
+            store
+                .record_observation(DEFAULT_TENANT_ID, &observation, None, now)
+                .await
+                .expect("record");
+        }
+    };
+    let state_of = |source: &StoreLimitSnapshots, name: &str| {
+        source.account_limits(&Account::new(name.into(), AgentSoftware::Claude))
+    };
+
+    // `verified`: a 5-hour row at 100 % (held), then an absent API marker.
+    let mut held = al52_reading(
+        "verified",
+        WindowKind::Rolling5h,
+        100.0,
+        now - 3 * hour,
+        false,
+    );
+    held.values.status = ah_account_limits::WindowStatus::Limited;
+    record(held).await;
+    record(al52_marker(
+        "verified",
+        UsageApi,
+        FiveHourVerdict::Absent,
+        now - 2 * hour,
+    ))
+    .await;
+    // `disagree`: the API showed the limit, a newer page shows no bar.
+    record(al52_marker(
+        "disagree",
+        UsageApi,
+        FiveHourVerdict::Present,
+        now - 2 * hour,
+    ))
+    .await;
+    record(al52_marker(
+        "disagree",
+        UsagePage,
+        FiveHourVerdict::Absent,
+        now - hour,
+    ))
+    .await;
+    // `windowed`: a 5-hour window and no marker; `blind`: a weekly window only.
+    record(al52_reading(
+        "windowed",
+        WindowKind::Rolling5h,
+        40.0,
+        now - hour,
+        false,
+    ))
+    .await;
+    record(al52_reading(
+        "blind",
+        WindowKind::Weekly,
+        20.0,
+        now - hour,
+        false,
+    ))
+    .await;
+
+    let source = StoreLimitSnapshots::load(&store, DEFAULT_TENANT_ID).await.expect("load");
+    let verified = state_of(&source, "verified");
+    assert_eq!(verified.five_hour_limit, Absent);
+    assert!(
+        verified.rolling_5h.is_some(),
+        "the superseded row stays in the store"
+    );
+    assert_eq!(verified.five_hour_window(), None);
+    assert!(verified.limit_reached.is_some(), "the row itself is held");
+    assert_eq!(
+        verified.limited_until(Utc::now()),
+        None,
+        "a superseded held row holds nothing"
+    );
+    assert_eq!(state_of(&source, "disagree").five_hour_limit, Unknown);
+    assert_eq!(state_of(&source, "windowed").five_hour_limit, Present);
+    assert_eq!(state_of(&source, "blind").five_hour_limit, Unknown);
+    assert_eq!(state_of(&source, "never-seen").five_hour_limit, Unknown);
+
+    // A newer header reading that is not limited cannot flip it back.
+    record(al52_reading(
+        "verified",
+        WindowKind::Rolling5h,
+        10.0,
+        now - hour,
+        true,
+    ))
+    .await;
+    let source = StoreLimitSnapshots::load(&store, DEFAULT_TENANT_ID).await.expect("load");
+    assert_eq!(state_of(&source, "verified").five_hour_limit, Absent);
+
+    // A newer body reading of the 5-hour window flips it to present.
+    record(al52_reading(
+        "verified",
+        WindowKind::Rolling5h,
+        12.0,
+        now - 30 * 60_000,
+        false,
+    ))
+    .await;
+    let source = StoreLimitSnapshots::load(&store, DEFAULT_TENANT_ID).await.expect("load");
+    let flipped = state_of(&source, "verified");
+    assert_eq!(flipped.five_hour_limit, Present);
+    assert_eq!(
+        flipped.five_hour_window().and_then(|info| info.usage_percent),
+        Some(12)
+    );
+
+    database.close().await;
+}

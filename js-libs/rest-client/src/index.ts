@@ -797,3 +797,30 @@ export {
   isAgentQuestionEvent,
   isLinkSpansEvent,
 } from './types.js';
+
+// LLM traffic visualizer (specs/LLM-Traffic-Visualizer.md)
+export { LLM_TRAFFIC_SSE_EVENTS, llmTrafficFilterQuery } from './llm-traffic.js';
+export type {
+  LlmTrafficApi,
+  LlmTrafficBlock,
+  LlmTrafficBlockKind,
+  LlmTrafficBodies,
+  LlmTrafficCapNotice,
+  LlmTrafficConversation,
+  LlmTrafficExchangeDetail,
+  LlmTrafficExchangeSummary,
+  LlmTrafficExportFormat,
+  LlmTrafficFilter,
+  LlmTrafficLinks,
+  LlmTrafficList,
+  LlmTrafficMessage,
+  LlmTrafficParsedResponse,
+  LlmTrafficPart,
+  LlmTrafficState,
+  LlmTrafficThread,
+  LlmTrafficThreadKind,
+  LlmTrafficTimingPrecision,
+  LlmTrafficToolCall,
+  LlmTrafficUsage,
+  TerminalAtMoment,
+} from './llm-traffic.js';

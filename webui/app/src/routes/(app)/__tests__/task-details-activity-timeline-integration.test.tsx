@@ -221,9 +221,13 @@ vi.mock('../../../components/task-details/cards/SudoApprovalCard', () => ({
 }));
 
 import TaskDetailsPage from '../tasks/[id]';
+import { CENTER_VIEW_STORAGE_KEY, writeCenterViewPreference } from '~/viewmodel/center-view-vm';
 
 describe('TaskDetails durable activity timeline integration', () => {
   beforeEach(() => {
+    // These tests are about the Activity feed: the viewer chose it (a coding
+    // session otherwise opens on its terminal, specs/WebUI-PRD.md "View switch").
+    writeCenterViewPreference('activity');
     for (const fn of Object.values(apiClientMock)) {
       fn.mockReset();
     }
@@ -302,6 +306,7 @@ describe('TaskDetails durable activity timeline integration', () => {
 
   afterEach(() => {
     cleanup();
+    window.localStorage.removeItem(CENTER_VIEW_STORAGE_KEY);
   });
 
   it('hydrates the real activity feed from the focused session REST timeline', async () => {

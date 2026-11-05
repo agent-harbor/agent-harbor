@@ -11,12 +11,12 @@
 //! renders them: it is what `ah agent replay --print-llm-traffic` prints, and
 //! what the halt investigator reads.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::Path;
 
+use ah_rest_api_contract::llm_traffic_chunks::{LlmTrafficExchangeChunks, LlmTrafficPartChunks};
 use ah_rest_api_contract::{
-    LLM_TRAFFIC_PART_REQUEST, LLM_TRAFFIC_PART_RESPONSE, LlmTrafficHead, SessionEvent,
-    SessionLlmRequestEvent, SessionLlmTrafficCapReachedEvent,
+    LlmTrafficHead, SessionEvent, SessionLlmRequestEvent, SessionLlmTrafficCapReachedEvent,
 };
 use serde::Serialize;
 
@@ -74,35 +74,24 @@ pub struct LlmTrafficReport {
     pub unmatched_llm_requests: usize,
 }
 
-/// Chunks of one part, as they arrive.
-#[derive(Default)]
-struct PartChunks {
-    head: Option<LlmTrafficHead>,
-    chunk_count: u32,
-    chunks: BTreeMap<u32, String>,
-}
-
-impl PartChunks {
-    fn finish(self) -> CapturedPart {
-        let missing_chunks =
-            (0..self.chunk_count).filter(|index| !self.chunks.contains_key(index)).collect();
-        CapturedPart {
-            head: self.head.unwrap_or_default(),
-            body: self.chunks.into_values().collect(),
-            chunk_count: self.chunk_count,
-            missing_chunks,
-        }
+/// A part as the report holds it, from its reassembled chunks.
+fn captured_part(chunks: &LlmTrafficPartChunks) -> CapturedPart {
+    CapturedPart {
+        head: chunks.head().cloned().unwrap_or_default(),
+        body: chunks.body(),
+        chunk_count: chunks.chunk_count(),
+        missing_chunks: chunks.missing_chunks(),
     }
 }
 
 /// Reassemble the captured traffic of `events` (the session events of one
-/// AHR file, in file order).
+/// AHR file, in file order). The chunks are joined by
+/// [`ah_rest_api_contract::llm_traffic_chunks`], which the visualizer shares.
 pub fn assemble_llm_traffic<'a>(
     events: impl IntoIterator<Item = &'a SessionEvent>,
 ) -> LlmTrafficReport {
     let mut order: Vec<(String, u64)> = Vec::new();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut parts: HashMap<(String, String), PartChunks> = HashMap::new();
+    let mut parts: HashMap<String, LlmTrafficExchangeChunks> = HashMap::new();
     let mut llm_requests: HashMap<String, SessionLlmRequestEvent> = HashMap::new();
     let mut cap_reached = None;
 
@@ -110,19 +99,11 @@ pub fn assemble_llm_traffic<'a>(
         match event {
             SessionEvent::LlmTraffic(chunk) => {
                 let exchange_id = String::from_utf8_lossy(&chunk.exchange_id).into_owned();
-                if seen.insert(exchange_id.clone()) {
-                    order.push((exchange_id.clone(), chunk.timestamp));
-                }
-                let part = String::from_utf8_lossy(&chunk.part).into_owned();
-                let entry = parts.entry((exchange_id, part)).or_default();
-                entry.chunk_count = entry.chunk_count.max(chunk.chunk_count);
-                if chunk.chunk_index == 0 && !chunk.head.is_empty() {
-                    entry.head = serde_json::from_slice(&chunk.head).ok();
-                }
-                entry.chunks.insert(
-                    chunk.chunk_index,
-                    String::from_utf8_lossy(&chunk.body).into_owned(),
-                );
+                let exchange = parts.entry(exchange_id.clone()).or_insert_with(|| {
+                    order.push((exchange_id, chunk.timestamp));
+                    LlmTrafficExchangeChunks::default()
+                });
+                exchange.push(chunk);
             }
             SessionEvent::LlmTrafficCapReached(notice) => {
                 cap_reached.get_or_insert_with(|| notice.clone());
@@ -140,18 +121,13 @@ pub fn assemble_llm_traffic<'a>(
 
     let mut exchanges = Vec::with_capacity(order.len());
     for (exchange_id, timestamp) in order {
-        let request = parts
-            .remove(&(exchange_id.clone(), LLM_TRAFFIC_PART_REQUEST.to_string()))
-            .map(PartChunks::finish);
-        let response = parts
-            .remove(&(exchange_id.clone(), LLM_TRAFFIC_PART_RESPONSE.to_string()))
-            .map(PartChunks::finish);
+        let chunks = parts.remove(&exchange_id).unwrap_or_default();
         let llm_request = llm_requests.remove(&exchange_id);
         exchanges.push(CapturedExchange {
+            request: chunks.request().map(captured_part),
+            response: chunks.response().map(captured_part),
             exchange_id,
             timestamp,
-            request,
-            response,
             llm_request,
         });
     }

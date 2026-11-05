@@ -545,26 +545,8 @@ pub struct ExtraOption {
 
 /// The operating model a Workspace Template configures
 /// (`specs/Workspace-Templates.md` §"The Six Built-In Workspace Templates").
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum AutonomyMode {
-    /// One human owns each department; agents do the work and humans approve at
-    /// the consent gates.
-    DepartmentOwner,
-    /// Unattended operation: oracle consensus answers questions and a human is
-    /// paged only when a circuit-breaker trips.
-    ZeroHuman,
-}
-
-impl AutonomyMode {
-    /// The manifest token (`department-owner`, `zero-human`).
-    pub fn token(self) -> &'static str {
-        match self {
-            AutonomyMode::DepartmentOwner => "department-owner",
-            AutonomyMode::ZeroHuman => "zero-human",
-        }
-    }
-}
+/// Defined once, in `ah-org-context`, next to the governance that consumes it.
+pub use ah_org_context::AutonomyMode;
 
 /// A `[[workspace_template.directories]]` entry: a workspace-relative directory
 /// the template scaffolds, with the starter `README.md` text written into it

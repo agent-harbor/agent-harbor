@@ -312,3 +312,84 @@ async fn test_webui_terminal_mode_ro_is_read_only() {
 
     harness.shutdown();
 }
+
+/// A session's stream reached this server with a gap (here: its first
+/// announcement is a floor past the start), so the hub's screen model cannot
+/// show what was drawn before it. The snapshot is then rebuilt from the
+/// session's `recording.ahr` — which the session's recorder wrote in the
+/// local recorders' directory, not in the server's own recordings directory
+/// (the two differ on a daemon without `AH_HOME`). Before the server looked
+/// there, the browser was painted only the frames after the gap.
+#[tokio::test]
+async fn test_webui_terminal_ws_rebuilds_a_gap_from_the_recorders_recording() {
+    use ah_recorder::format::{RecData, RecResize, Record};
+    use ah_recorder::writer::{AhrWriter, WriterConfig};
+
+    let server_recordings = tempfile::tempdir().expect("tempdir");
+    let recorder_recordings = tempfile::tempdir().expect("tempdir");
+    let controller = Arc::new(TestTaskController::new());
+    let config = ah_rest_server::ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("bind addr"),
+        api_key: None,
+        enable_cors: true,
+        acp: ah_rest_server::config::AcpConfig {
+            enabled: false,
+            bind_addr: "127.0.0.1:0".parse().expect("ACP bind addr"),
+            ..ah_rest_server::config::AcpConfig::default()
+        },
+        recordings_dir: Some(server_recordings.path().to_path_buf()),
+        local_recordings_dir: Some(recorder_recordings.path().to_path_buf()),
+        ..ah_rest_server::ServerConfig::default()
+    };
+    let harness = RestHarness::start_with_config(controller.clone(), config).await;
+    let session_id = harness.create_session().await;
+
+    // What the recorder wrote before the gap, in its own directory.
+    let drawn = b"\x1b[?1049h\x1b[H\x1b[1mHEADER-BEFORE-THE-GAP\x1b[0m".to_vec();
+    let recording = recorder_recordings.path().join(&session_id).join("recording.ahr");
+    std::fs::create_dir_all(recording.parent().expect("session dir")).expect("mkdir");
+    let mut writer = AhrWriter::create(&recording, WriterConfig::default()).expect("AHR writer");
+    writer
+        .append_record(Record::Resize(RecResize::new(1, 80, 24)))
+        .expect("resize record");
+    writer
+        .append_record(Record::Data(RecData::new(2, 0, drawn.clone())))
+        .expect("data record");
+    writer.finalize().expect("finalize AHR");
+
+    // The server's stream starts after it.
+    let gap = drawn.len() as u64;
+    controller.push(&session_id, TaskManagerMessage::BacklogFloor(gap)).await;
+    controller
+        .push(
+            &session_id,
+            TaskManagerMessage::PtyData(b"\x1b[5;1HAFTER-THE-GAP".to_vec()),
+        )
+        .await;
+
+    let url = harness.terminal_ws_url(&session_id, "mode=auto");
+    let (mut ws, _resp) = connect_async(&url).await.expect("terminal WS connects");
+    expect_hello(&mut ws, "rw").await;
+    // Paint everything the attach sends on a fresh terminal.
+    let mut screen = ScreenModel::new(80, 24);
+    loop {
+        let frame = next_json(&mut ws).await;
+        if frame.get("type").and_then(Value::as_str) == Some("pty") {
+            screen.process(&decode_pty(&frame));
+        }
+        if screen.screen().contents().contains("AFTER-THE-GAP") {
+            break;
+        }
+    }
+    let text = screen.screen().contents();
+    assert!(
+        text.contains("HEADER-BEFORE-THE-GAP"),
+        "what was drawn before the gap, from the recorder's recording: {text}"
+    );
+    assert!(
+        screen.screen().alternate_screen(),
+        "the mode set before the gap"
+    );
+
+    harness.shutdown();
+}
